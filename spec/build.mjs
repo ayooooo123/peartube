@@ -98,4 +98,28 @@ struct('guard-open', [req('routeToken', 'fixed32'), req('udxId', 'uint')])
 struct('guard-ready', [req('status', 'uint'), req('udxId', 'uint')]) // 0 = failed, 1 = ready, 2 = not diverse (dial only)
 struct('guard-circuit-dead', [req('udxId', 'uint')])
 
+// ---- peartube/account-auth/v1 ----
+
+struct('account-auth-hello', [req('nonce', 'fixed32')])
+struct('account-auth-challenge', [req('nonce', 'fixed32'), req('mac', 'fixed32')])
+struct('account-auth-confirm', [req('nonceA', 'fixed32'), req('nonceB', 'fixed32'), req('mac', 'fixed32')])
+struct('account-auth-ack', [req('ok', 'bool')], { flagsPosition: 0 })
+
+// ---- peartube/pair/v1 ----
+
+struct('pair-request', [
+  req('sessionId', 'fixed16'),
+  req('nonceC', 'fixed32'),
+  req('mac', 'fixed32'),
+  req('deviceName', 'string'),
+  req('channelWriterKey', 'fixed32'),
+  req('accountWriterKey', 'fixed32')
+])
+struct('pair-decision', [
+  req('approved', 'bool'),
+  req('nonce', 'fixed24'),
+  req('ciphertext', 'buffer'),
+  req('error', 'string')
+], { flagsPosition: 0 })
+
 Hyperschema.toDisk(schema)

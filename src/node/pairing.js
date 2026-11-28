@@ -204,7 +204,7 @@ export function createDevicePairing (ctx) {
       nonceC: req.nonceC
     })
     try {
-      if (ctx.channel.channel.writable && req.channelWriterKeyHex) {
+      if (ctx.channel.channel.writable && req.channelWriterKeyHex && !/^0+$/.test(req.channelWriterKeyHex)) {
         await ctx.channel.grantWriter(req.channelWriterKeyHex, { role: 'owner', alias: req.deviceName }).catch(() => {})
       }
       const { nonce, ciphertext } = encryptPairPayload(sessionKey, {
@@ -309,7 +309,9 @@ export function createDevicePairing (ctx) {
       joining = { sasCode, deviceName: cleanDevName, startedAt: Date.now() }
       notify()
 
-      const chWriter = ctx.channel.channel.local.key
+      const chWriter = b4a.equals(ctx.channel.channel.local.key, ctx.channel.channel.key)
+        ? b4a.alloc(32)
+        : ctx.channel.channel.local.key
       const accWriter = b4a.alloc(32)
       const decision = await ctrl.call('request', {
         sessionId: invite.sessionId,

@@ -52,7 +52,8 @@ export function validateMnemonic (phrase) {
   return bits.slice(entBits) === expected
 }
 
-// Derives the deterministic genesis keypair, detached owner-claim signer, and paid-epoch vault root from a validated 12/24-word phrase.
+// Derives the deterministic genesis keypair, detached owner-claim signer, paid-epoch vault root,
+// private account sync keys, and write-only sealed-box keypair from a validated 12/24-word phrase.
 export function deriveIdentity (phrase) {
   const mnemonic = normalizeMnemonic(phrase)
   if (!validateMnemonic(mnemonic)) throw new Error('Invalid 12- or 24-word recovery phrase')
@@ -63,12 +64,31 @@ export function deriveIdentity (phrase) {
   const ownerKeyPair = hypercoreCrypto.keyPair(sha256('peartube:owner:v1:', seed))
   const ownerPublicKey = b4a.toString(ownerKeyPair.publicKey, 'hex')
   const vaultKey = sha256('peartube:vault:v1:', seed)
+  const accountKeyPair = hypercoreCrypto.keyPair(sha256('peartube:account-genesis:v1:', seed))
+  const accountKeyBuf = Hypercore.key({ version: 1, signers: [{ publicKey: accountKeyPair.publicKey }] })
+  const accountKey = b4a.toString(accountKeyBuf, 'hex')
+  const accountEncryptionKey = sha256('peartube:account-enc:v1:', seed)
+  const accountAuthKey = sha256('peartube:account-auth:v1:', seed)
+  const sealSeed = sha256('peartube:seal:v1:', seed)
+  const sealPub = b4a.alloc(sodium.crypto_box_PUBLICKEYBYTES)
+  const sealSec = b4a.alloc(sodium.crypto_box_SECRETKEYBYTES)
+  sodium.crypto_box_seed_keypair(sealPub, sealSec, sealSeed)
+  sodium.sodium_memzero(sealSeed)
+  sodium.sodium_memzero(seed)
+  const sealKeyPair = { publicKey: sealPub, secretKey: sealSec }
+  const sealPublicKey = b4a.toString(sealPub, 'hex')
   return {
     mnemonic,
     genesisKeyPair,
     channelKey,
     ownerPublicKey,
     vaultKey,
+    accountKeyPair,
+    accountKey,
+    accountEncryptionKey,
+    accountAuthKey,
+    sealKeyPair,
+    sealPublicKey,
     signClaim (targetChannelHex, writerHex) {
       const sig = b4a.alloc(sodium.crypto_sign_BYTES)
       sodium.crypto_sign_detached(sig, b4a.from(`peartube:claim:${targetChannelHex}:${writerHex}`), ownerKeyPair.secretKey)
@@ -76,8 +96,42 @@ export function deriveIdentity (phrase) {
     },
     epochKey (targetChannelHex, epoch) {
       return deriveEpochKey(vaultKey, targetChannelHex, epoch)
+    },
+    zeroize () {
+      for (const buf of [
+        vaultKey,
+        accountEncryptionKey,
+        accountAuthKey,
+        genesisKeyPair.secretKey,
+        ownerKeyPair.secretKey,
+        accountKeyPair.secretKey,
+        sealKeyPair.secretKey
+      ]) {
+        if (buf && buf.byteLength > 0) sodium.sodium_memzero(buf)
+      }
     }
   }
+}
+
+export function sealForPublicKey (plaintext, sealPublicKeyHex) {
+  const pubHex = String(sealPublicKeyHex || '').trim().toLowerCase()
+  if (!HEX64.test(pubHex)) throw new Error('Invalid seal public key')
+  const msg = typeof plaintext === 'string' ? b4a.from(plaintext) : plaintext
+  const pk = b4a.from(pubHex, 'hex')
+  const out = b4a.alloc(msg.byteLength + sodium.crypto_box_SEALBYTES)
+  sodium.crypto_box_seal(out, msg, pk)
+  return b4a.toString(out, 'hex')
+}
+
+export function unsealWithKeyPair (sealedHex, sealKeyPair) {
+  if (typeof sealedHex !== 'string' || sealedHex.length < sodium.crypto_box_SEALBYTES * 2 || sealedHex.length % 2 !== 0) {
+    return null
+  }
+  if (!/^[0-9a-f]+$/i.test(sealedHex)) return null
+  if (!sealKeyPair?.publicKey || !sealKeyPair?.secretKey) return null
+  const ct = b4a.from(sealedHex, 'hex')
+  const out = b4a.alloc(ct.byteLength - sodium.crypto_box_SEALBYTES)
+  return sodium.crypto_box_seal_open(out, ct, sealKeyPair.publicKey, sealKeyPair.secretKey) ? out : null
 }
 
 export function verifyClaim (channelHex, writerHex, ownerPubHex, sigHex) {

@@ -37,7 +37,10 @@ export async function createChannel (ctx) {
 
   let founderKeyPair = null
   if (!targetKey) {
-    if (hasPreMnemonicLocal && !ctx.identity.foundedKey()) {
+    if (ctx.identity.isVaultLocked()) {
+      const meta = ctx.identity.vaultMetadata()
+      targetKey = ctx.identity.foundedKey() || meta?.founded || meta?.channelKey || null
+    } else if (hasPreMnemonicLocal && !ctx.identity.foundedKey()) {
       ctx.identity.ensureVault()
     } else {
       ctx.identity.ensureVault()
@@ -47,7 +50,7 @@ export async function createChannel (ctx) {
         founderKeyPair = ctx.identity.idVault.genesisKeyPair
       }
     }
-  } else if (!ctx.identity.idVault && !joinOpt) {
+  } else if (!ctx.identity.idVault && !joinOpt && !ctx.identity.isVaultLocked()) {
     ctx.identity.ensureVault()
   }
 

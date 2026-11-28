@@ -39,11 +39,13 @@ const send = msg => ipc.write(JSON.stringify(msg, wellFormed) + '\n')
 let updateTimer = null
 let lastUpdateAt = 0
 const update = () => {
+  if (!node) return
   peerApi?.notify('update')
   if (updateTimer) return
   const delay = Date.now() - lastUpdateAt < 3000 ? 1500 : 200
   updateTimer = setTimeout(() => {
     updateTimer = null
+    if (!node) return
     lastUpdateAt = Date.now()
     send({ event: 'update' })
   }, delay)
@@ -137,6 +139,8 @@ function attachNode (next, owner) {
   node = next
   nodeOwner = owner
   node.swarm.on('update', update)
+  node.onAccountChange?.(() => send({ event: 'account' }))
+  node.onPairChange?.(pair => send({ event: 'pair', pair }))
   if (suspended) node.suspend().catch(fatal)
 }
 
@@ -214,7 +218,7 @@ const methods = {
   init: async ({ castStorage: castDir }) => { castStorage = castDir; return { ok: true } },
   // `settings` is the app's settings.json as saved; `trackersDir` and `defaultFolder` say where this platform keeps
   // its node folders.
-  start: ({ trackersDir, defaultFolder, settings }) => serial(async () => {
+  start: ({ trackersDir, defaultFolder, settings, vaultKey = null }) => serial(async () => {
     await close()
     lastSettings = normalizeAppSettings(settings)
     const opts = nodeOptions(lastSettings, { trackersDir, defaultFolder })
@@ -222,6 +226,7 @@ const methods = {
       storage: opts.storage,
       tracker: opts.tracker,
       mnemonic: opts.mnemonic,
+      vaultKey: vaultKey || null,
       join: opts.join,
       sources: opts.sources,
       relayThrough: opts.relayThrough,
@@ -301,6 +306,68 @@ const methods = {
   },
   remove: async ({ key }) => { await (await current()).remove(key); update(); return { removed: true, key } },
   identity: async ({ revealMnemonic = false } = {}) => (await current()).identity({ revealMnemonic }),
+  vaultStatus: async () => (await current()).vaultStatus(),
+  vaultSetup: async params => {
+    const n = await current()
+    const res = n.setupVault(params)
+    send({ event: 'vault', vault: res.status })
+    update()
+    return res
+  },
+  vaultUnlock: async params => {
+    const n = await current()
+    const res = n.unlockVault(params)
+    send({ event: 'vault', vault: res.status })
+    update()
+    return res
+  },
+  vaultLock: async () => {
+    const n = await current()
+    const st = n.lockVault()
+    send({ event: 'vault', vault: st })
+    update()
+    return st
+  },
+  vaultAddSlot: async params => {
+    const n = await current()
+    const slot = n.addVaultSlot(params)
+    send({ event: 'vault', vault: n.vaultStatus() })
+    update()
+    return slot
+  },
+  vaultRemoveSlot: async ({ id, force = false } = {}) => {
+    const n = await current()
+    const res = n.removeVaultSlot(id, { force })
+    send({ event: 'vault', vault: n.vaultStatus() })
+    update()
+    return res
+  },
+  vaultSealPending: async ({ record } = {}) => (await current()).sealPending(record),
+  accountSyncStatus: async () => (await current()).accountSyncStatus(),
+  accountState: async () => (await current()).accountState(),
+  accountPut: async ({ key, value } = {}) => {
+    const res = await (await current()).accountPut(key, value)
+    send({ event: 'account' })
+    return res
+  },
+  accountDelete: async ({ key } = {}) => {
+    const res = await (await current()).accountDelete(key)
+    send({ event: 'account' })
+    return res
+  },
+  pairStart: async params => (await current()).pairStart(params),
+  pairCancel: async () => (await current()).pairCancel(),
+  pairStatus: async () => (await current()).pairStatus(),
+  pairApprove: async ({ requestId = '' } = {}) => (await current()).pairApprove(requestId),
+  pairDeny: async ({ requestId = '' } = {}) => (await current()).pairDeny(requestId),
+  pairJoin: async params => (await current()).pairJoin(params),
+  claimDevice: async ({ mnemonic, alias = '' } = {}) => {
+    const n = await current()
+    const res = await n.claimWithMnemonic(mnemonic, { alias })
+    if (!res.reopenNeeded) await n.accountClaimDevice(alias).catch(() => {})
+    update()
+    return res
+  },
   revokeWriter: async ({ writer, purgeEntries = false }) => { const res = await (await current()).revokeWriter(writer, { purgeEntries }); update(); return res },
   rotateEpoch: async () => { const res = await (await current()).rotateEpoch(); update(); return res },
   clearCache: async ({ key = null } = {}) => { const res = await (await current()).clearCache(key); update(); return res },
@@ -374,6 +441,11 @@ Bare.on('uncaughtException', fatal).on('unhandledRejection', fatal)
 // on by then.
 let suspending = null
 Bare.on('suspend', linger => {
+  // Zeroize secret vault keys immediately on suspend, before the linger window, even if media stays active.
+  if (node?.vaultStatus?.().configured) {
+    const st = node.lockVault()
+    send({ event: 'vault', vault: st })
+  }
   // A second suspend before the resume must not leave the first timer behind.
   clearTimeout(suspending)
   suspending = setTimeout(() => {

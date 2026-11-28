@@ -18,6 +18,7 @@ import { createMetaMirror } from '../src/meta-mirror.js'
 import { send as fetchArt } from '../src/art.js'
 import { identify, posterUrl, backdropUrl, ubitInfo, downloadPage } from '../src/identify.js'
 import { API_PORT } from '../src/protocol.js'
+import { readRelayEnvVmk } from '../src/vault.js'
 
 const env = process.env
 // A flag env var: unset, empty, `0` and `false` are off.
@@ -273,6 +274,7 @@ async function start () {
     storage,
     keyPair: relayKeyPair(storage),
     tracker: cfg('channel') || null,
+    vaultKey: readRelayEnvVmk(env) || null,
     sources: loadSavedSources(),
     allowedPeers: list(cfg('allowedPeers')),
     // The blob server stays on loopback; clients stream through /v1/blob on the API port.

@@ -29,11 +29,14 @@ export async function createChannel (ctx) {
   if (targetKey && !HEX64.test(targetKey)) throw new Error('Channel key must be 64 hex characters')
   if (joinOpt && ctx.identity.idVault && !targetKey) targetKey = ctx.identity.idVault.channelKey
 
-  const chNs = ctx.storage.store.namespace('tracker')
-  const probeLocal = chNs.get({ name: 'local', active: false })
+  const legacyNs = ctx.storage.store.namespace('tracker')
+  const probeLocal = legacyNs.get({ name: 'local', active: false })
   await probeLocal.ready()
   const hasPreMnemonicLocal = probeLocal.length > 0
+  const legacyRef = await probeLocal.getUserData('referrer')
+  const legacyLocalHex = b4a.toString(probeLocal.key, 'hex')
   await probeLocal.close()
+  const refHex = legacyRef ? b4a.toString(legacyRef, 'hex') : ''
 
   let founderKeyPair = null
   if (!targetKey) {
@@ -52,6 +55,27 @@ export async function createChannel (ctx) {
     }
   } else if (!ctx.identity.idVault && !joinOpt && !ctx.identity.isVaultLocked()) {
     ctx.identity.ensureVault()
+  }
+
+  let chNs = legacyNs
+  if (targetKey) {
+    let matchesLegacy = (!hasPreMnemonicLocal && !refHex) || refHex === targetKey || legacyLocalHex === targetKey
+    if (!matchesLegacy && hasPreMnemonicLocal && !refHex) {
+      const tb = legacyNs.get({ key: b4a.from(targetKey, 'hex'), active: false })
+      await tb.ready()
+      matchesLegacy = Boolean((await tb.getUserData('autobee/local')) || (await tb.getUserData('autobase/local')))
+      await tb.close()
+    }
+    if (!matchesLegacy) {
+      await legacyNs.close()
+      chNs = ctx.storage.store.namespace(`channel:${targetKey}`)
+    }
+  } else if (founderKeyPair) {
+    const founderHex = b4a.toString(founderKeyPair.publicKey, 'hex')
+    if ((refHex && refHex !== founderHex) || (hasPreMnemonicLocal && !refHex && legacyLocalHex !== founderHex)) {
+      await legacyNs.close()
+      chNs = ctx.storage.store.namespace(`channel:${founderHex}`)
+    }
   }
 
   let initScope = 'channel:primary'
@@ -363,13 +387,21 @@ export async function createChannel (ctx) {
     if (rotate) {
       const ep = await currentChannelEpoch()
       result.epoch = ep
-      const access = ctx.identity.epochAccess?.(ep)
+      const access = ctx.identity.epochAccess?.(ep, primaryKey)
       if (access) {
         result.epochKey = access.epochKey
         result.accessUri = access.accessUri
       }
     }
     return result
+  }
+
+  async function close () {
+    for (const wc of writerCores.values()) await wc.close().catch(() => {})
+    writerCores.clear()
+    for (const c of landedCores.values()) await c.close().catch(() => {})
+    landedCores.clear()
+    await channel.close()
   }
 
   return {
@@ -400,6 +432,7 @@ export async function createChannel (ctx) {
     hasEntries: () => channelHasEntries,
     markHasEntries: () => { channelHasEntries = true },
     viewEpoch: () => viewEpoch,
-    bumpView: () => { viewEpoch++ }
+    bumpView: () => { viewEpoch++ },
+    close
   }
 }

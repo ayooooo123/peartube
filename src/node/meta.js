@@ -97,19 +97,14 @@ export async function createMeta (ctx) {
     ctx.replication.registerTopic(topic, scopeId)
     await registerKnownMetaCores(ctx, src)
     ctx.net.joinOverlayTopic(scopeId, bee.key, topic)
-    if (!ctx.net.dht) {
-      const done = ns.findingPeers()
-      const t = setTimeout(done, 3_000)
-      t.unref?.()
-      ctx.net.swarm.flush().then(done, done).finally(() => clearTimeout(t))
-    }
+    ctx.net.syncDiscovery(() => ns.findingPeers())
     sources.set(actualKey, src)
     if (src.seedFull || globalSeedFull) seedMetaSource(ctx, src, globalSeedFull).catch(err => { void err })
     return src
   }
 
-  const onConn = () => {
-    if (!ctx.net.dht || ctx.life.closing) return
+  const onConn = conn => {
+    if (ctx.life.closing || ctx.replication.isSearchOnlyConn?.(conn)) return
     for (const src of sources.values()) src.bee.update().catch(err => { void err })
   }
   ctx.net.connListeners.add(onConn)

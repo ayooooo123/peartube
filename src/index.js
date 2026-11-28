@@ -1,5 +1,6 @@
 import b4a from 'b4a'
-import { BLOB_BLOCK_SIZE, HEX64, str } from './protocol.js'
+import { BLOB_BLOCK_SIZE, HEX64, cleanText, str } from './protocol.js'
+import { formatAccessUri } from './mnemonic.js'
 import { createStorage } from './node/storage.js'
 import { createIdentity } from './node/identity.js'
 import { createReplication } from './node/replication.js'
@@ -128,16 +129,56 @@ async function openNode ({
   }
 
   ctx.storage = await createStorage(ctx)
-  ctx.identity = createIdentity(ctx)
+  ctx.identity = createIdentity({ storage, mnemonic: mnemonicOpt, vaultKey, onUpdate: () => ctx.update() })
   ctx.replication = createReplication(ctx)
   ctx.channel = await createChannel(ctx)
   ctx.blobs = await createBlobs(ctx)
   ctx.net = await createNetwork(ctx)
-  ctx.sources = await createSources(ctx)
-  ctx.meta = await createMeta(ctx)
   ctx.account = await createAccountSync(ctx)
   undo.push(() => ctx.account.close())
-  ctx.pairing = createDevicePairing(ctx)
+  ctx.sources = await createSources(ctx)
+  ctx.meta = await createMeta(ctx)
+
+  async function claimWithMnemonic (phrase, { alias = '' } = {}) {
+    const nextVault = ctx.identity.switchMnemonic(phrase)
+    if (nextVault.channelKey !== ctx.channel.primaryKey) {
+      return { claimed: false, reopenNeeded: true, channel: nextVault.channelKey }
+    }
+    const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')
+    if (!ctx.channel.channel.writable) {
+      await ctx.channel.append({ type: 'claim', sig: nextVault.signClaim(ctx.channel.primaryKey, writerHex), alias: cleanText(alias) })
+    }
+    ctx.update()
+    return { claimed: true, reopenNeeded: false, channel: ctx.channel.primaryKey, writer: writerHex }
+  }
+
+  async function rotateEpoch () {
+    if (ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
+    if (!ctx.identity.idVault) throw new Error('12-word recovery vault required to rotate subscriber epochs')
+    const nextEpoch = (await ctx.channel.currentChannelEpoch()) + 1
+    await ctx.channel.append({ type: 'epoch', epoch: nextEpoch })
+    const epochKeyHex = b4a.toString(ctx.identity.idVault.epochKey(ctx.channel.primaryKey, nextEpoch), 'hex')
+    ctx.update()
+    return { epoch: nextEpoch, epochKey: epochKeyHex, accessUri: formatAccessUri(ctx.channel.primaryKey, nextEpoch, epochKeyHex) }
+  }
+
+  async function identity ({ revealMnemonic = false } = {}) {
+    const ep = await ctx.channel.currentChannelEpoch()
+    const role = await ctx.channel.localRole()
+    const access = ctx.identity.epochAccess(ep, ctx.channel.primaryKey)
+    return {
+      channel: ctx.channel.primaryKey,
+      writer: b4a.toString(ctx.channel.channel.local.key, 'hex'),
+      role,
+      writable: Boolean(ctx.channel.channel.writable || role === 'owner'),
+      ...ctx.identity.vaultIdentityFields({ revealMnemonic }),
+      writers: await ctx.channel.listWriters(),
+      epoch: ep,
+      ...(access ? { epochKey: access.epochKey, accessUri: access.accessUri } : {})
+    }
+  }
+
+  ctx.pairing = createDevicePairing(ctx, { claimWithMnemonic })
   undo.push(() => ctx.pairing.close())
   await ctx.net.initLan(createLan)
   await ctx.blobs.startServer()
@@ -146,7 +187,7 @@ async function openNode ({
     swarm: ctx.net.swarm,
     peerConnections: () => ctx.net.peerConns,
     connListeners: ctx.net.connListeners,
-    isPrivate: () => Boolean(ctx.net.dht),
+    isPrivate: () => ctx.net.isPrivate(),
     isLan: conn => ctx.net.lanPeers.has(conn),
     isSourcePeer: hex => ctx.blobs.sourcePeers.has(hex),
     joinLanTopic: ctx.net.joinLanTopic,
@@ -166,13 +207,7 @@ async function openNode ({
     // Mobile/TV BareKit worklets share Android's 256 KiB rmem_max UDP socket; never let background cores blast [16,48] retransmits over Wi-Fi.
     // Measured 2026-10-29: widening this to [24,64] made a 5 GHz phone worse (erratic 0.9–15.9 MB/s,
     // decoded fps 15.7 → 11.5). Keep the small window until the socket buffers are tuned with evidence.
-    const next = ctx.storage.isMobileWorklet
-      ? [6, 8]
-      : ctx.net.dht
-        ? (tier === 'seeder' ? [64, 192] : tier === 'peer' ? [48, 128] : [24, 64])
-        : isWorklet
-          ? [16, 48]
-          : (tier === 'seeder' ? [16, 48] : tier === 'peer' ? [12, 32] : [8, 24])
+    const next = ctx.net.recommendedInflightRange(tier)
     const cur = ctx.net.inflightRange()
     if (cur[0] !== next[0] || cur[1] !== next[1]) ctx.net.setInflightRange(next)
     const ratio = rxBytes > 0 ? Math.round((txBytes / rxBytes) * 100) / 100 : (txBytes > 0 ? 1 : 0)
@@ -292,6 +327,7 @@ async function openNode ({
       if (ctx.life.closing || ctx.life.suspended) return
       ctx.life.suspended = true
       ctx.search.suspend()
+      await ctx.account.suspend()
       await ctx.net.swarm.suspend()
       await ctx.storage.store.suspend()
     })
@@ -303,6 +339,7 @@ async function openNode ({
       await ctx.storage.store.resume()
       await ctx.net.swarm.resume()
       ctx.life.suspended = false
+      await ctx.account.resume()
     })
   }
 
@@ -313,41 +350,18 @@ async function openNode ({
     ctx.identity.lockVault()
     ctx.search.close()
     closingPromise = (async () => {
-      clearInterval(ctx.net.refreshTimer)
-      clearInterval(ctx.net.rotateTimer)
-      clearTimeout(ctx.sources.sourceRotateTimer)
-      ctx.sources.sourceRotateTimer = null
-      ctx.sources.flushCatalogCache()
-      for (const ranges of ctx.blobs.warmRanges.values()) for (const r of ranges) r.destroy()
-      ctx.blobs.warmRanges.clear()
-      ctx.storage.store.unwatch(ctx.blobs.onCoreWake)
       if (ctx.life.suspended) {
         await ctx.storage.store.resume().catch(() => {})
         ctx.life.suspended = false
       }
-      await ctx.blobs.server.close()
-      for (const rec of ctx.blobs.httpOwned.values()) { clearTimeout(rec.timer); await rec.core.close().catch(() => {}) }
-      ctx.blobs.httpOwned.clear()
-      for (const s of ctx.blobs.weakOwned.values()) await s.close().catch(() => {})
-      ctx.blobs.weakOwned.clear()
-      for (const wc of ctx.channel.writerCores.values()) await wc.close().catch(() => {})
-      ctx.channel.writerCores.clear()
-      for (const c of ctx.channel.landedCores.values()) await c.close().catch(() => {})
-      ctx.channel.landedCores.clear()
+      await ctx.blobs.close()
       await ctx.meta.close()
       ctx.replication.destroy()
       ctx.pairing.close()
-      await ctx.net.lan?.destroy()
-      await ctx.net.destroySwarm()
+      await ctx.net.close()
       await ctx.account.close()
-      for (const s of ctx.sources.extraSources.values()) {
-        if (s.opening) await s.opening.catch(() => {})
-        if (s.closing) await s.closing.catch(() => {})
-        if (s.bee) await s.bee.close().catch(() => {})
-      }
-      ctx.sources.extraSources.clear()
-      ctx.sources.activeSources.clear()
-      await ctx.channel.channel.close()
+      await ctx.sources.close()
+      await ctx.channel.close()
       await ctx.storage.store.close()
     })()
     return closingPromise
@@ -360,7 +374,7 @@ async function openNode ({
     const key = b4a.from(keyHex, 'hex')
     if (b4a.equals(key, ctx.net.swarm.keyPair.publicKey)) return
     const join = () => { try { ctx.net.swarm.joinPeer(key) } catch {} }
-    if (!lanFirst || ctx.net.dht || !ctx.net.lan) { join(); return () => {} }
+    if (!lanFirst || !ctx.net.prefersLanWait()) { join(); return () => {} }
     const t = setTimeout(() => { if (!ctx.life.closing && !ctx.net.hasLanPeer(key)) join() }, 1500)
     t.unref?.()
     return () => clearTimeout(t)
@@ -404,7 +418,7 @@ async function openNode ({
     findEntry: ctx.catalog.findEntry,
     blobCore: ctx.blobs.blobCore,
     seedableCores,
-    privateRouting: Boolean(ctx.net.dht),
+    privateRouting: ctx.net.isPrivate(),
     hasLan: () => Boolean(ctx.net.lan),
     lanEndpoint: () => ctx.net.lan?.port && ctx.net.lan?.host ? { host: ctx.net.lan.host, port: ctx.net.lan.port, publicKey: b4a.toString(ctx.net.swarm.keyPair.publicKey, 'hex') } : null,
     // This node's peer key, hex, as other peers and TV receivers name it.
@@ -461,7 +475,7 @@ async function openNode ({
     // Bytes of a file this node holds now, without asking any peer.
     heldBytes: async entry => ctx.blobs.isOwnedBlob(entry.blobs) ? entry.size : ctx.blobs.entryCachedBytes(ctx.blobs.blobCores.get(entry.blobs), entry),
     keepCopy: ctx.blobs.keepCopy,
-    identity: ctx.identity.identity,
+    identity,
     vaultStatus: ctx.identity.vaultStatus,
     setupVault: ctx.identity.setupVault,
     unlockVault: ctx.identity.unlockVault,
@@ -486,8 +500,8 @@ async function openNode ({
     onPairChange: ctx.pairing.onChange,
     grantWriter: ctx.channel.grantWriter,
     revokeWriter: ctx.channel.revokeWriter,
-    claimWithMnemonic: ctx.identity.claimWithMnemonic,
-    rotateEpoch: ctx.identity.rotateEpoch,
+    claimWithMnemonic,
+    rotateEpoch,
     setAllowedPeers: ctx.net.setAllowedPeers,
     clearCache: ctx.blobs.clearCache,
     setCacheMaxBytes: ctx.blobs.setCacheMaxBytes,

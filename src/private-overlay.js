@@ -553,7 +553,7 @@ export async function createPrivateSwarm ({
 
   const swarm = new EventEmitter()
   const connections = new Set(), activeByPeer = new Map(), dialingPeers = new Set()
-  const explicitPeers = new Map(), joinedSources = new Map(), highestSeqByPeer = new Map()
+  const explicitPeers = new Map(), joinedSources = new Map(), joinedTopics = new Map(), highestSeqByPeer = new Map()
   const guards = []
   let state = 'BOOTSTRAPPING', suspended = false, closing = false, listeningPromise = null
   let routeToken = rand(32), cardSeq = 1
@@ -716,6 +716,21 @@ export async function createPrivateSwarm ({
         src.nextRvRenewalAt = now + Math.floor(ROUTE_TTL_MS / 2)
       }
     }
+    for (const entry of [...joinedTopics.values()]) {
+      if (entry.serverCount === 0) continue
+      if (!needCardRenewal && entry.lastGuard === primary && entry.lastEpoch === epoch && entry.lastTokenHex === tokHex && now < entry.nextRvRenewalAt) continue
+      const rvTopic = sha256('peartube/private-rv/v1/', entry.topicBuf, epoch)
+      const sealedCard = sealBox(cachedCardBytes, sha256('peartube/private-rv-seal/v1/', entry.topicBuf))
+      const ok = await primary.rpc.call('rvRegister', { topic: rvTopic, slotId: entry.slotId, ttlMs: ROUTE_TTL_MS, sealedCard }, 6000).then(r => r.status === 1, () => false)
+      if (ok) {
+        if (joinedTopics.get(entry.topicHex) !== entry || entry.serverCount === 0) {
+          if (!isClosed(primary.rpc)) primary.rpc.emit('rvUnregister', { topic: rvTopic, slotId: entry.slotId })
+          continue
+        }
+        entry.lastEpoch = epoch; entry.lastGuard = primary; entry.lastTokenHex = tokHex
+        entry.nextRvRenewalAt = now + Math.floor(ROUTE_TTL_MS / 2)
+      }
+    }
     // A guard may have gone during the awaits above: READY only with two still usable; else the state stays what
     // that guard's close set.
     if (usableGuards() < 2) return false
@@ -818,6 +833,34 @@ export async function createPrivateSwarm ({
     }
   }
 
+  async function refreshTopicDiscovery (entry) {
+    if (closing || suspended || (usableGuards() < 2 && !(await ensureGuardsAndPublish()))) return
+    const g = guards[0]; if (!g || isClosed(g.rpc)) return
+    const epNow = Math.floor(Date.now() / RV_EPOCH_MS), sealKey = sha256('peartube/private-rv-seal/v1/', entry.topicBuf)
+    for (const ep of [String(epNow), String(epNow - 1)]) {
+      try {
+        const { cards } = await g.rpc.call('rvLookup', { key: sha256('peartube/private-rv/v1/', entry.topicBuf, ep) }, 6000)
+        const now = Date.now()
+        for (const s of cards) {
+          const plain = openBox(s, sealKey), card = plain && decodeAndVerifyCard(plain, now, null)
+          if (card && acceptValidCard(card)) dialCard(card, entry.topicBuf).catch(err => { void err })
+        }
+      } catch (err) {
+        void err
+      }
+    }
+  }
+
+  function unregisterTopicRv (entry) {
+    if (entry.lastGuard && !isClosed(entry.lastGuard.rpc) && entry.lastEpoch) {
+      entry.lastGuard.rpc.emit('rvUnregister', {
+        topic: sha256('peartube/private-rv/v1/', entry.topicBuf, entry.lastEpoch),
+        slotId: entry.slotId
+      })
+    }
+    entry.lastEpoch = null; entry.lastGuard = null; entry.lastTokenHex = null; entry.nextRvRenewalAt = 0
+  }
+
   async function pollAll () {
     if (closing || suspended) return
     await ensureGuardsAndPublish()
@@ -832,6 +875,7 @@ export async function createPrivateSwarm ({
     }
     await Promise.allSettled([
       ...uniqueSources.map(s => refreshSourceDiscovery(s)),
+      ...[...joinedTopics.values()].filter(e => e.clientCount > 0).map(e => refreshTopicDiscovery(e)),
       ...[...explicitPeers.values()].map(pk => lookupAndDialPeer(pk))
     ])
   }
@@ -873,11 +917,79 @@ export async function createPrivateSwarm ({
         src.lastGuard.rpc.emit('rvUnregister', { topic: sha256('peartube/private-rv/v1/', src.sourceKeyBuf, src.lastEpoch), slotId: src.slotId })
       }
     },
-    join: topic => ({ topic, isServer: false, isClient: true, refresh: () => pollAll(), destroy: () => Promise.resolve() }),
-    leave: () => Promise.resolve(),
+    join (topic, { server = true, client = true } = {}) {
+      if (!b4a.isBuffer(topic) || topic.byteLength !== 32) throw new Error('Topic must be a 32-byte Buffer')
+      const topicHex = b4a.toString(topic, 'hex')
+      let entry = joinedTopics.get(topicHex)
+      if (!entry) {
+        const topicBuf = b4a.from(topic)
+        entry = {
+          topicHex, topicBuf, slotId: rand(16), serverCount: 0, clientCount: 0,
+          lastEpoch: null, lastGuard: null, lastTokenHex: null, nextRvRenewalAt: 0,
+          sessions: new Set(), handle: null
+        }
+        entry.handle = {
+          topic: topicBuf,
+          get isServer () { return entry.serverCount > 0 },
+          get isClient () { return entry.clientCount > 0 },
+          refresh: () => pollAll(),
+          destroy: () => swarm.leave(topicBuf)
+        }
+        joinedTopics.set(topicHex, entry)
+      }
+      const isServer = Boolean(server)
+      const isClient = Boolean(client)
+      if (isServer) entry.serverCount++
+      if (isClient) entry.clientCount++
+      let destroyed = false
+      const sess = {
+        topic: entry.topicBuf,
+        isServer,
+        isClient,
+        refresh: () => (destroyed ? Promise.resolve() : pollAll()),
+        destroy: async () => {
+          if (destroyed) return
+          destroyed = true
+          entry.sessions.delete(sess)
+          if (isServer) entry.serverCount = Math.max(0, entry.serverCount - 1)
+          if (isClient) entry.clientCount = Math.max(0, entry.clientCount - 1)
+          if (entry.sessions.size === 0) {
+            if (joinedTopics.get(topicHex) === entry) joinedTopics.delete(topicHex)
+            unregisterTopicRv(entry)
+          } else if (entry.serverCount === 0) {
+            unregisterTopicRv(entry)
+          }
+        }
+      }
+      entry.sessions.add(sess)
+      pollAll().catch(err => { void err })
+      return sess
+    },
+    async leave (topic) {
+      if (!b4a.isBuffer(topic) || topic.byteLength !== 32) return
+      const topicHex = b4a.toString(topic, 'hex')
+      const entry = joinedTopics.get(topicHex)
+      if (!entry) return
+      joinedTopics.delete(topicHex)
+      entry.sessions.clear()
+      entry.serverCount = 0
+      entry.clientCount = 0
+      unregisterTopicRv(entry)
+    },
+    async flush () { if (!closing && !suspended) await pollAll() },
+    supportsTopicDiscovery: () => true,
+    recommendedInflightRange (tier) {
+      if (tier === 'seeder') return [64, 192]
+      if (tier === 'peer') return [48, 128]
+      return [24, 64]
+    },
     joinPeer (pk) { if (b4a.isBuffer(pk) && pk.byteLength === 32 && !b4a.equals(pk, keyPair.publicKey)) { explicitPeers.set(b4a.toString(pk, 'hex'), b4a.from(pk)); lookupAndDialPeer(pk).catch(() => {}) } },
     leavePeer (pk) { if (b4a.isBuffer(pk)) explicitPeers.delete(b4a.toString(pk, 'hex')) },
-    status (topic) { for (const s of joinedSources.values()) if (b4a.equals(s.handle.topic, topic)) return s.handle; return null },
+    status (topic) {
+      for (const s of joinedSources.values()) if (b4a.equals(s.handle.topic, topic)) return s.handle
+      const e = b4a.isBuffer(topic) ? joinedTopics.get(b4a.toString(topic, 'hex')) : null
+      return e ? e.handle : null
+    },
     topics: () => [...joinedSources.values()].map(s => s.handle),
     async suspend () {
       if (suspended || closing) return
@@ -893,7 +1005,11 @@ export async function createPrivateSwarm ({
       routeToken = rand(32); suspended = false; state = 'BOOTSTRAPPING'
       listeningPromise = pollAll(); await listeningPromise
     },
-    async clear () { for (const id of [...joinedSources.keys()]) await swarm.leaveSource(id); explicitPeers.clear() },
+    async clear () {
+      for (const id of [...joinedSources.keys()]) await swarm.leaveSource(id)
+      for (const e of [...joinedTopics.values()]) await swarm.leave(e.topicBuf)
+      explicitPeers.clear()
+    },
     async destroy () {
       if (closing) return
       closing = true; clearInterval(pollTimer); state = 'DESTROYED'

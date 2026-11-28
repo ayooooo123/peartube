@@ -3,20 +3,13 @@
 import b4a from 'b4a'
 import sodium from 'sodium-native'
 import hypercoreCrypto from 'hypercore-crypto'
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
+import { HEX48, hmacSha256, sha256 } from './crypto-primitives.js'
 import { HEX64, HEX128, cleanText, str } from './protocol.js'
 import { verifyClaim } from './mnemonic.js'
-import { hmacSha256 } from './vault.js'
 
-const HEX48 = /^[0-9a-f]{48}$/
 const MAX_KEY_LEN = 512
 const MAX_CT_HEX = 512 * 1024
-
-function sha256 (...parts) {
-  const h = createHash('sha256')
-  for (const p of parts) h.update(typeof p === 'string' ? b4a.from(p) : p)
-  return h.digest()
-}
 
 export function accountTopic (accountKeyHex) {
   const clean = String(accountKeyHex || '').trim().toLowerCase()

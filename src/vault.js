@@ -2,61 +2,17 @@
 // Runs identically under Node and Bare worklets (uses only node:crypto SHA-256 + sodium-native).
 import b4a from 'b4a'
 import sodium from 'sodium-native'
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { DEFAULT_PBKDF2_ITERATIONS, HEX48, hmacSha256, pbkdf2Sha256, sha256 } from './crypto-primitives.js'
 import { HEX64, HEX144, cleanText } from './protocol.js'
 import { sealForPublicKey, unsealWithKeyPair } from './mnemonic.js'
 
 export const VAULT_VERSION = 1
-export const DEFAULT_PBKDF2_ITERATIONS = 600_000
+export { DEFAULT_PBKDF2_ITERATIONS, hmacSha256, pbkdf2Sha256 }
 export const SLOT_KINDS = new Set(['keychain', 'passkey', 'passphrase', 'keyfile'])
-const HEX48 = /^[0-9a-f]{48}$/
 const MAX_PENDING_BYTES = 64 * 1024
-
-function sha256 (...parts) {
-  const h = createHash('sha256')
-  for (const p of parts) h.update(typeof p === 'string' ? b4a.from(p) : p)
-  return h.digest()
-}
-
-export function hmacSha256 (key, data) {
-  const k = typeof key === 'string' ? b4a.from(key) : key
-  const d = typeof data === 'string' ? b4a.from(data) : data
-  const blockKey = k.byteLength > 64 ? sha256(k) : k
-  const ipad = b4a.alloc(64, 0x36)
-  const opad = b4a.alloc(64, 0x5c)
-  for (let i = 0; i < blockKey.byteLength; i++) {
-    ipad[i] ^= blockKey[i]
-    opad[i] ^= blockKey[i]
-  }
-  const inner = sha256(ipad, d)
-  return sha256(opad, inner)
-}
-
-// Pure SHA-256 PBKDF2-HMAC-SHA256 so Node, Bare worklets, and Rust produce identical keys with zero extra libs.
-export function pbkdf2Sha256 (password, salt, iterations = DEFAULT_PBKDF2_ITERATIONS, dkLen = 32) {
-  const iters = Math.max(1, Math.floor(Number(iterations) || DEFAULT_PBKDF2_ITERATIONS))
-  const pwd = typeof password === 'string' ? b4a.from(password) : password
-  const saltBuf = typeof salt === 'string' ? b4a.from(salt, 'hex') : salt
-  const blocks = Math.ceil(dkLen / 32)
-  const out = b4a.alloc(blocks * 32)
-  const blockIdx = b4a.alloc(4)
-  for (let b = 1; b <= blocks; b++) {
-    blockIdx[0] = (b >>> 24) & 0xff
-    blockIdx[1] = (b >>> 16) & 0xff
-    blockIdx[2] = (b >>> 8) & 0xff
-    blockIdx[3] = b & 0xff
-    let u = hmacSha256(pwd, b4a.concat([saltBuf, blockIdx]))
-    const t = b4a.from(u)
-    for (let i = 1; i < iters; i++) {
-      u = hmacSha256(pwd, u)
-      for (let j = 0; j < 32; j++) t[j] ^= u[j]
-    }
-    out.set(t, (b - 1) * 32)
-  }
-  return out.subarray(0, dkLen)
-}
 
 export function derivePrfKek (saltHex, prfOutputHex) {
   const s = String(saltHex || '').trim().toLowerCase()
@@ -381,28 +337,64 @@ export function createVaultManager (storage) {
     return { queued: true, pendingCount: pendingCount() }
   }
 
-  function drainSealedPending (sealKeyPair) {
+  function readSealedPending (sealKeyPair) {
     if (!existsSync(pendingFile)) return []
     const raw = readFileSync(pendingFile, 'utf8')
     const out = []
-    for (const line of raw.split('\n')) {
-      const hex = line.trim()
-      if (!hex) continue
-      const buf = unsealWithKeyPair(hex, sealKeyPair)
+    for (const rawLine of raw.split('\n')) {
+      const line = rawLine.trim()
+      if (!line) continue
+      const buf = unsealWithKeyPair(line, sealKeyPair)
       if (!buf) continue
       try {
-        out.push(JSON.parse(b4a.toString(buf)))
+        const parsed = JSON.parse(b4a.toString(buf))
+        if (parsed && typeof parsed === 'object') out.push({ ...parsed, line })
       } catch (err) {
         if (err) continue
       } finally {
         sodium.sodium_memzero(buf)
       }
     }
-    if (existsSync(pendingFile)) {
+    return out
+  }
+
+  function clearSealedPending (consumedLines = null) {
+    if (!existsSync(pendingFile)) return 0
+    if (consumedLines === null || consumedLines === undefined) {
       // ast-grep-ignore: js-no-empty-catch -- pending file may already have been removed concurrently
       try { unlinkSync(pendingFile) } catch {}
+      return 0
     }
-    return out
+    const counts = new Map()
+    for (const raw of consumedLines) {
+      const line = String(raw || '').trim()
+      if (!line) continue
+      counts.set(line, (counts.get(line) || 0) + 1)
+    }
+    if (counts.size === 0) return pendingCount()
+    const currentLines = readFileSync(pendingFile, 'utf8').split('\n').map(l => l.trim()).filter(Boolean)
+    const remaining = []
+    for (const line of currentLines) {
+      const left = counts.get(line) || 0
+      if (left > 0) {
+        counts.set(line, left - 1)
+        continue
+      }
+      remaining.push(line)
+    }
+    if (remaining.length === 0) {
+      // ast-grep-ignore: js-no-empty-catch -- pending file may already have been removed concurrently
+      try { unlinkSync(pendingFile) } catch {}
+      return 0
+    }
+    writeAtomic0600(pendingFile, remaining.join('\n') + '\n')
+    return remaining.length
+  }
+
+  function drainSealedPending (sealKeyPair) {
+    const items = readSealedPending(sealKeyPair)
+    clearSealedPending(null)
+    return items.map(({ ts, record }) => ({ ts, record }))
   }
 
   return {
@@ -419,6 +411,8 @@ export function createVaultManager (storage) {
     removeSlot,
     lock,
     sealPending,
+    readSealedPending,
+    clearSealedPending,
     drainSealedPending,
     pendingCount
   }

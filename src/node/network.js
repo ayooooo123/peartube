@@ -97,7 +97,6 @@ export async function createNetwork (ctx) {
         keyPair: keyPair || undefined,
         relayThrough: relayThrough && (force => force ? relayThrough.map(k => b4a.from(k, 'hex')) : null)
       })
-  const dht = isPrivate ? swarm.dht : null
   if (!isPrivate) tuneDht(swarm.dht)
   // dht-rpc takes another port without an error when the fixed one is busy, so a port forward would point at nothing.
   // It binds one tick after construction: listen in the same turn, with no await in between.
@@ -113,8 +112,8 @@ export async function createNetwork (ctx) {
   }
   swarm.on('connection', (conn, peerInfo) => {
     if (hasLanPeer(conn.remotePublicKey)) { conn.destroy(); return }
-    trackConn(conn, dht ? traffic.private : traffic.public, peerInfo)
-    if (dht) ctx.channel.channel.update().catch(() => {})
+    trackConn(conn, isPrivate ? traffic.private : traffic.public, peerInfo)
+    if (isPrivate) ctx.channel.channel.update().catch(() => {})
   })
   swarm.on('update', () => {
     for (const [conn, info] of peerInfos) ctx.replication.grantScopeOnPeerTopics(conn, info)
@@ -130,7 +129,7 @@ export async function createNetwork (ctx) {
   // the private overlay's, which withdraws rendezvous routes so readers stop dialing a dead peer and is awaited.
   const destroySwarm = async () => {
     const cleared = swarm.clear()
-    if (dht) await cleared
+    if (isPrivate) await cleared
     await swarm.destroy({ force: true })
   }
   ctx.undo.push(destroySwarm)
@@ -155,7 +154,7 @@ export async function createNetwork (ctx) {
     if (discoveries.has(id)) return
     overlayDiscKeys.set(id, discKey)
     ctx.replication.registerTopic(discKey, scopeOfOverlayId(id))
-    if (dht) {
+    if (typeof swarm.joinSource === 'function') {
       discoveries.set(id, swarm.joinSource(id, keyBuf))
       return
     }
@@ -173,7 +172,7 @@ export async function createNetwork (ctx) {
     if (!disc?.refresh || now - (lastOverlayRefresh.get(id) || 0) < minIntervalMs) return false
     lastOverlayRefresh.set(id, now)
     disc.refresh().catch(() => {})
-    if (!dht && lanTopics.has(id)) lan?.join(lanTopics.get(id))
+    if (!isPrivate && lanTopics.get(id)) lan?.join(lanTopics.get(id))
     return true
   }
 
@@ -181,7 +180,7 @@ export async function createNetwork (ctx) {
 
   // A topic only this LAN hears: the peers on it connect to each other here, and it is never announced on the DHT.
   function joinLanTopic (id, topic) {
-    if (dht || lanTopics.has(id)) return
+    if (isPrivate || lanTopics.has(id)) return
     lanTopics.set(id, topic)
     lan?.join(topic)
   }
@@ -214,7 +213,7 @@ export async function createNetwork (ctx) {
       if (!stillHeldForScope) ctx.replication.unregisterTopic(discKey, scope)
       if (![...lanTopics.values()].some(held => b4a.equals(held, discKey))) lan?.leave?.(discKey)
     }
-    if (dht) await swarm.leaveSource(id).catch(() => {})
+    if (typeof swarm.leaveSource === 'function') await swarm.leaveSource(id).catch(() => {})
     else if (disc) await disc.destroy().catch(() => {})
   }
 
@@ -262,7 +261,7 @@ export async function createNetwork (ctx) {
   }
 
   function joinContentBucket (sha256Hex, { server = false, client = true } = {}) {
-    if (dht || ctx.life.closing || typeof sha256Hex !== 'string' || !HEX64_CI.test(sha256Hex)) return null
+    if (isPrivate || ctx.life.closing || typeof sha256Hex !== 'string' || !HEX64_CI.test(sha256Hex)) return null
     const prefix = sha256Hex.slice(0, 2).toLowerCase()
     const wantServer = Boolean(server)
     const wantClient = Boolean(client)
@@ -309,7 +308,7 @@ export async function createNetwork (ctx) {
   const announced = new Map() // blobsHex -> { topic, session }, least recently served first
   const lookups = new Map() // the same, least recently read first
   const lastLookupRefresh = new Map()
-  const usable = hex => !dht && !ctx.life.closing && str(hex, HEX64)
+  const usable = hex => !isPrivate && !ctx.life.closing && str(hex, HEX64)
   const holdsAll = hex => {
     const meta = ctx.blobs.cachedBlobs.get(hex)
     return Boolean(meta && meta.length > 0 && meta.blocks >= meta.length)
@@ -408,13 +407,15 @@ export async function createNetwork (ctx) {
   }, ANNOUNCE_ROTATE_MS)
   rotateTimer.unref?.()
   ctx.undo.push(() => clearInterval(rotateTimer))
+  function syncDiscovery (findingPeersFn) {
+    const done = findingPeersFn?.()
+    if (!done) return
+    const t = setTimeout(done, 3_000)
+    t.unref?.()
+    swarm.flush().then(done, done).finally(() => clearTimeout(t))
+  }
   if (ctx.channel.usePrimary()) {
-    const done = !dht ? ctx.channel.findingPeers() : null
-    if (done) {
-      const t = setTimeout(done, 3_000)
-      t.unref?.()
-      swarm.flush().then(done, done).finally(() => clearTimeout(t))
-    }
+    syncDiscovery(() => ctx.channel.findingPeers())
     ctx.channel.channel.update().then(() => ctx.life.closing ? null : ctx.blobs.hydrateOwned()).catch(() => {})
   }
 
@@ -424,7 +425,7 @@ export async function createNetwork (ctx) {
     const previous = lan
     lan = null
     await previous?.destroy()
-    if (!factory || ctx.life.closing || dht) return
+    if (!factory || ctx.life.closing || isPrivate) return
     const next = factory(swarm.keyPair)
     next.on('connection', (conn, info) => {
       if (allowedSet && conn.remotePublicKey && !allowedSet.has(b4a.toString(conn.remotePublicKey, 'hex'))) {
@@ -459,7 +460,7 @@ export async function createNetwork (ctx) {
   }
 
   async function initLan (createLan) {
-    if (dht) {
+    if (isPrivate) {
       refreshTimer = setInterval(() => {
         if (ctx.life.closing || swarm.connections.size >= 16) return
         for (const d of discoveries.values()) d.refresh().catch(() => {})
@@ -473,6 +474,20 @@ export async function createNetwork (ctx) {
   }
 
   let inflightRange = ctx.storage.isMobileWorklet ? [6, 8] : (isWorklet ? [16, 48] : [12, 32])
+  function recommendedInflightRange (tier) {
+    if (ctx.storage.isMobileWorklet) return [6, 8]
+    if (swarm.recommendedInflightRange) return swarm.recommendedInflightRange(tier)
+    if (isWorklet) return [16, 48]
+    if (tier === 'seeder') return [16, 48]
+    if (tier === 'peer') return [12, 32]
+    return [8, 24]
+  }
+  async function close () {
+    clearInterval(refreshTimer); refreshTimer = null
+    clearInterval(rotateTimer)
+    await lan?.destroy(); lan = null
+    await destroySwarm()
+  }
 
   // Bytes per route (live connections plus closed ones), whole-node totals, and rates; rates move at most every 500 ms.
   function sample () {
@@ -497,8 +512,8 @@ export async function createNetwork (ctx) {
       return { peers: connections?.size || 0, rxBytes, txBytes, downBps: path.downBps, upBps: path.upBps }
     }
     const routes = {
-      private: measure(traffic.private, dht ? swarm.connections : null),
-      public: measure(traffic.public, dht ? null : swarm.connections),
+      private: measure(traffic.private, isPrivate ? swarm.connections : null),
+      public: measure(traffic.public, isPrivate ? null : swarm.connections),
       lan: measure(traffic.lan, lanPeers)
     }
     const rxBytes = routes.private.rxBytes + routes.public.rxBytes + routes.lan.rxBytes
@@ -526,38 +541,20 @@ export async function createNetwork (ctx) {
   }
 
   return {
-    swarm,
-    destroySwarm,
-    dht,
+    swarm, destroySwarm, close,
+    isPrivate: () => isPrivate,
+    prefersLanWait: () => !isPrivate && Boolean(lan),
+    supportsTopicDiscovery: () => Boolean(swarm.supportsTopicDiscovery?.() ?? true),
+    recommendedInflightRange, syncDiscovery,
     get lan () { return lan },
-    hasLanPeer,
-    lanPeers,
-    peerConns,
-    connListeners,
-    sample,
-    discoveries,
-    joinOverlayTopic,
-    refreshOverlayTopic,
-    refreshAllOverlayTopics,
-    leaveOverlayTopic,
-    joinEphemeralSource,
-    leaveEphemeralSource,
-    joinContentBucket,
-    leaveContentBucket,
-    contentBuckets,
-    announceContent,
-    lookupContent,
-    wantContent,
-    leaveContent,
-    releaseContent,
-    offerCopy,
-    joinLanTopic,
-    leaveLanTopic,
+    hasLanPeer, lanPeers, peerConns, connListeners, sample, discoveries,
+    joinOverlayTopic, refreshOverlayTopic, refreshAllOverlayTopics, leaveOverlayTopic,
+    joinEphemeralSource, leaveEphemeralSource, joinContentBucket, leaveContentBucket, contentBuckets,
+    announceContent, lookupContent, wantContent, leaveContent, releaseContent, offerCopy,
+    joinLanTopic, leaveLanTopic,
     rotateTimer,
     get refreshTimer () { return refreshTimer },
-    setLan,
-    initLan,
-    setAllowedPeers,
+    setLan, initLan, setAllowedPeers,
     inflightRange: () => inflightRange,
     setInflightRange: r => { inflightRange = r },
     get downBps () { return downBps },

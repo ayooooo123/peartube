@@ -3,9 +3,9 @@
 import b4a from 'b4a'
 import sodium from 'sodium-native'
 import hypercoreCrypto from 'hypercore-crypto'
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
+import { hmacSha256, sha256 } from './crypto-primitives.js'
 import { HEX64, cleanName, parseUri } from './protocol.js'
-import { hmacSha256 } from './vault.js'
 
 export const PAIR_DEFAULT_TTL_MS = 5 * 60 * 1000
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
@@ -14,12 +14,6 @@ for (let i = 0; i < CROCKFORD.length; i++) CROCKFORD_MAP.set(CROCKFORD[i], i)
 CROCKFORD_MAP.set('O', 0)
 CROCKFORD_MAP.set('I', 1)
 CROCKFORD_MAP.set('L', 1)
-
-function sha256 (...parts) {
-  const h = createHash('sha256')
-  for (const p of parts) h.update(typeof p === 'string' ? b4a.from(p) : p)
-  return h.digest()
-}
 
 export function bytesToBase64Url (buf) {
   return b4a.toString(buf, 'base64').replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')

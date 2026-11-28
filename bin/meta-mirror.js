@@ -10,7 +10,10 @@ const VALUE_FLAGS = {
   '--storage': 'storage',
   '--alias': 'alias',
   '--channel': 'channel',
-  '--cinemeta': 'cinemeta'
+  '--cinemeta': 'cinemeta',
+  '--ratings': 'ratings',
+  '--min-votes': 'minVotes',
+  '--limit': 'limit'
 }
 
 function parseArgs (argv) {
@@ -21,7 +24,11 @@ function parseArgs (argv) {
     alias: '',
     channel: '',
     cinemeta: CINEMETA_URL,
-    allowPrivate: false
+    ratings: '',
+    minVotes: '1000',
+    limit: '10000',
+    allowPrivate: false,
+    transcode: false
   }
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]
@@ -30,6 +37,8 @@ function parseArgs (argv) {
       flags[VALUE_FLAGS[arg]] = argv[++i]
     } else if (arg === '--allow-private') {
       flags.allowPrivate = true
+    } else if (arg === '--transcode') {
+      flags.transcode = true
     } else if (arg.startsWith('--')) {
       throw new Error(`Unknown flag: ${arg}`)
     } else {
@@ -43,8 +52,9 @@ function usage () {
   console.error([
     'Usage: peartube-meta-mirror <command> [args] [options]',
     '  create [--storage <dir>] [--alias <name>]',
-    '  ingest-jsonl <file> --channel <key> [--storage <dir>] [--allow-private]',
-    '  mirror-imdb <tt1> [tt2...] --channel <key> [--storage <dir>] [--cinemeta <url>] [--allow-private]',
+    '  ingest-jsonl <file> --channel <key> [--storage <dir>] [--allow-private] [--transcode]',
+    '  ingest-imdb-tsv <basics.tsv> --channel <key> [--ratings <ratings.tsv>] [--min-votes 1000] [--limit 10000] [--storage <dir>]',
+    '  mirror-imdb <tt1> [tt2...] --channel <key> [--storage <dir>] [--cinemeta <url>] [--allow-private] [--transcode]',
     '  rebuild-snapshot --channel <key> [--storage <dir>]'
   ].join('\n'))
 }
@@ -75,13 +85,29 @@ async function runCommand ({ command, positional, flags }, node) {
     node,
     metaKey: src.key,
     cinemetaUrl: flags.cinemeta,
-    allowPrivate: flags.allowPrivate
+    allowPrivate: flags.allowPrivate,
+    transcode: flags.transcode
   })
   if (command === 'ingest-jsonl') {
     if (!positional[0]) throw new Error('ingest-jsonl requires a <file> path')
     const ingested = await mirror.ingestRecords(readJsonlRecords(resolve(positional[0])))
     const snapshot = await mirror.rebuildSnapshot()
     return { channel: src.key, ingested, snapshot }
+  }
+  if (command === 'ingest-imdb-tsv') {
+    if (!positional[0]) throw new Error('ingest-imdb-tsv requires a <basics.tsv> path')
+    const minVotes = Number(flags.minVotes)
+    const limit = Number(flags.limit)
+    if (!Number.isFinite(minVotes) || minVotes < 0) throw new Error(`Invalid --min-votes: ${flags.minVotes}`)
+    if (!Number.isFinite(limit) || limit < 0) throw new Error(`Invalid --limit: ${flags.limit}`)
+    const result = await mirror.ingestImdbTsv({
+      basicsPath: resolve(positional[0]),
+      ratingsPath: flags.ratings ? resolve(flags.ratings) : null,
+      minVotes,
+      limit,
+      rebuild: true
+    })
+    return { channel: src.key, ...result }
   }
   if (command === 'mirror-imdb') {
     if (positional.length === 0) throw new Error('mirror-imdb requires at least one IMDb ID')

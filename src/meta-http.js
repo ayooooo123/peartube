@@ -160,7 +160,8 @@ async function postMetaSources (req, state, { body, requireNode, srv }) {
     ...(source ? { source } : {}),
     sources,
     p2pOnlyMetadata: isClearnetMetaBlocked(state),
-    seedFullMetadata: Boolean(n.meta.isSeedFull?.())
+    seedFullMetadata: Boolean(n.meta.isSeedFull?.()),
+    peerMesh: n.meta.peerStats?.() || null
   }
 }
 
@@ -173,7 +174,8 @@ export async function handleMetaApiRoute (req, url, state, { body, requireNode, 
     return {
       sources: meta?.listSources?.() || [],
       p2pOnlyMetadata: isClearnetMetaBlocked(state),
-      seedFullMetadata: Boolean(meta?.isSeedFull?.())
+      seedFullMetadata: Boolean(meta?.isSeedFull?.()),
+      peerMesh: meta?.peerStats?.() || null
     }
   }
   if (req.method === 'POST' && path === '/v1/meta/sources') {
@@ -187,7 +189,7 @@ export async function handleMetaApiRoute (req, url, state, { body, requireNode, 
     const sources = n.meta.listSources()
     await state.onMetaSourcesChanged?.(sources)
     srv.notify('update')
-    return { ...res, sources }
+    return { ...res, sources, peerMesh: n.meta.peerStats?.() || null }
   }
   if (req.method === 'GET' && path === '/v1/meta/search') {
     const kind = (url.searchParams.get('kind') || '').trim().toLowerCase()

@@ -46,6 +46,7 @@ const SPEC = {
   metaSources: { env: 'PEARTUBE_META_SOURCES', type: 'keys', def: [], live: true },
   p2pOnlyMetadata: { env: 'PEARTUBE_P2P_ONLY_METADATA', type: 'bool', def: false, live: true, fromEnv: flag },
   seedFullMetadata: { env: 'PEARTUBE_SEED_FULL_METADATA', type: 'bool', def: false, live: true, fromEnv: flag },
+  autoMirrorMetadata: { env: 'PEARTUBE_AUTO_MIRROR_METADATA', type: 'bool', def: false, live: true, fromEnv: flag },
   slskUser: { env: 'PEARTUBE_SLSK_USER', type: 'text', def: '', live: true },
   slskPass: { env: 'PEARTUBE_SLSK_PASS', type: 'secret', def: '', live: true },
   slskServer: { env: 'PEARTUBE_SLSK_SERVER', type: 'hostport', def: 'vps.slsknet.org:2271', live: true },

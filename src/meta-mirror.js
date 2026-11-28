@@ -3,6 +3,8 @@ import { CINEMETA_URL, send } from './art.js'
 import { MAX_ART_BYTES, canonicalMetaId, foldPrefix3, foldText } from './meta-wire.js'
 import { cleanText } from './protocol.js'
 import { encodeThumbHash, sniffArtHeader } from './meta-image.js'
+import { transcodeArtAndThumbHash } from './meta-transcode.js'
+import { ingestImdbTsv as runIngestImdbTsv } from './meta-tsv.js'
 
 export { encodeThumbHash, sniffArtHeader }
 
@@ -103,7 +105,7 @@ function extractDirectors (meta) {
   return []
 }
 
-function buildCinemetaRecords ({ id, tt, kind, meta, posterHash, backdropHash }) {
+function buildCinemetaRecords ({ id, tt, kind, meta, posterHash, backdropHash, thumbHash }) {
   const genres = Array.isArray(meta.genres) ? meta.genres.map(g => cleanText(g)).filter(Boolean).slice(0, 16) : []
   const now = Date.now()
   const card = {
@@ -115,6 +117,7 @@ function buildCinemetaRecords ({ id, tt, kind, meta, posterHash, backdropHash })
     ratingX10: parseRatingX10(meta.imdbRating),
     genres,
     runtimeMin: parseRuntimeMin(meta.runtime),
+    thumbHash: thumbHash || b4a.alloc(0),
     posterHash: posterHash || '',
     backdropHash: backdropHash || '',
     updatedAt: now
@@ -145,7 +148,7 @@ function buildCinemetaRecords ({ id, tt, kind, meta, posterHash, backdropHash })
   return { card, detail }
 }
 
-function buildMusicRecords ({ id, uuid, rel, posterHash }) {
+function buildMusicRecords ({ id, uuid, rel, posterHash, thumbHash }) {
   const credits = Array.isArray(rel['artist-credit']) ? rel['artist-credit'] : []
   const artist = cleanText(credits.map(c => `${c?.name || c?.artist?.name || ''}${c?.joinphrase || ''}`).join('').trim())
   const rawTags = [...(rel.genres || []), ...(rel.tags || []), ...(rel['release-group']?.tags || [])]
@@ -180,6 +183,7 @@ function buildMusicRecords ({ id, uuid, rel, posterHash }) {
     ratingX10: 0,
     genres,
     runtimeMin: totalMs > 0 ? Math.min(0xffff, Math.max(1, Math.round(totalMs / 60_000))) : 0,
+    thumbHash: thumbHash || b4a.alloc(0),
     posterHash: posterHash || '',
     backdropHash: '',
     updatedAt: now
@@ -283,7 +287,9 @@ export function createMetaMirror ({
   cinemetaUrl = CINEMETA_URL,
   mbUrl = DEFAULT_MB_URL,
   caaUrl = DEFAULT_CAA_URL,
-  allowPrivate = false
+  allowPrivate = false,
+  transcode = false,
+  ffmpegBin = undefined
 } = {}) {
   if (!node?.meta) throw new Error('createMetaMirror requires a node with node.meta')
   const key = String(metaKey || '').trim().toLowerCase()
@@ -291,6 +297,8 @@ export function createMetaMirror ({
   const cinemetaBase = trimSlash(cinemetaUrl)
   const mbBase = trimSlash(mbUrl)
   const caaBase = trimSlash(caaUrl)
+  const defaultTranscode = Boolean(transcode)
+  const defaultFfmpeg = ffmpegBin
 
   const isClearnetBlocked = () => Boolean(node.privateRouting || node.meta.isP2pOnly?.())
 
@@ -321,29 +329,44 @@ export function createMetaMirror ({
     }
   }
 
-  async function storeArtBytes (rawBytes, { thumbHash = null } = {}) {
-    const bytes = toBytes(rawBytes)
-    const info = sniffArtHeader(bytes)
+  async function storeArtBytes (rawBytes, opts = {}) {
+    const {
+      thumbHash = null,
+      tier = 'poster',
+      transcode: wantTranscode = defaultTranscode,
+      ffmpegBin: bin = defaultFfmpeg
+    } = opts
+    let bytes = toBytes(rawBytes)
+    let info = sniffArtHeader(bytes)
     if (!info) throw new Error('Invalid or unsupported artwork bytes')
+    let finalThumb = thumbHash
+    let transcoded = false
+    if (wantTranscode) {
+      const out = await transcodeArtAndThumbHash(bytes, { tier, ...(bin ? { ffmpegBin: bin } : {}) })
+      bytes = out.bytes
+      info = { mime: out.mime, width: out.width, height: out.height }
+      transcoded = out.transcoded
+      if (!finalThumb && out.thumbHash?.byteLength > 0) finalThumb = out.thumbHash
+    }
     const put = await node.meta.putArt(key, bytes, { mime: info.mime, width: info.width, height: info.height })
-    return { ...put, mime: info.mime, width: info.width, height: info.height, ...(thumbHash ? { thumbHash } : {}) }
+    return { ...put, mime: info.mime, width: info.width, height: info.height, thumbHash: finalThumb || b4a.alloc(0), transcoded }
   }
 
-  async function mirrorArt (url, { thumbHash = null } = {}) {
+  async function mirrorArt (url, opts = {}) {
     const bytes = await requestBytes(url, { maxBytes: MAX_ART_BYTES })
-    return storeArtBytes(bytes, { thumbHash })
+    return storeArtBytes(bytes, opts)
   }
 
-  async function tryMirrorArt (url, counts) {
-    if (!url || typeof url !== 'string') return ''
+  async function tryMirrorArt (url, counts, tier = 'poster') {
+    if (!url || typeof url !== 'string') return { hash: '', thumbHash: b4a.alloc(0) }
     try {
-      const art = await mirrorArt(url)
+      const art = await mirrorArt(url, { tier })
       if (art.deduplicated) counts.artDeduped++
       else counts.artAdded++
-      return art.hash
+      return { hash: art.hash, thumbHash: art.thumbHash }
     } catch (err) {
       if (err?.code === 'P2P_ONLY') throw err
-      return ''
+      return { hash: '', thumbHash: b4a.alloc(0) }
     }
   }
 
@@ -362,9 +385,17 @@ export function createMetaMirror ({
     }
     if (!meta) throw new Error(`Cinemeta metadata not found for ${id}`)
     const counts = { artAdded: 0, artDeduped: 0 }
-    const posterHash = await tryMirrorArt(meta.poster, counts)
-    const backdropHash = await tryMirrorArt(meta.background || meta.backdrop, counts)
-    const { card, detail } = buildCinemetaRecords({ id, tt, kind, meta, posterHash, backdropHash })
+    const poster = await tryMirrorArt(meta.poster, counts, 'poster')
+    const backdrop = await tryMirrorArt(meta.background || meta.backdrop, counts, 'backdrop')
+    const { card, detail } = buildCinemetaRecords({
+      id,
+      tt,
+      kind,
+      meta,
+      posterHash: poster.hash,
+      backdropHash: backdrop.hash,
+      thumbHash: poster.thumbHash
+    })
     const savedCard = await node.meta.putCard(key, card)
     const savedDetail = await node.meta.putDetail(key, detail)
     return { skipped: false, id, card: savedCard, detail: savedDetail, ...counts }
@@ -379,8 +410,8 @@ export function createMetaMirror ({
     )
     if (!rel || typeof rel !== 'object' || !rel.title) throw new Error(`MusicBrainz release not found for ${id}`)
     const counts = { artAdded: 0, artDeduped: 0 }
-    const posterHash = await tryMirrorArt(`${caaBase}/release/${uuid}/front-500`, counts)
-    const { card, detail } = buildMusicRecords({ id, uuid, rel, posterHash })
+    const cover = await tryMirrorArt(`${caaBase}/release/${uuid}/front-500`, counts, 'cover')
+    const { card, detail } = buildMusicRecords({ id, uuid, rel, posterHash: cover.hash, thumbHash: cover.thumbHash })
     const savedCard = await node.meta.putCard(key, card)
     const savedDetail = await node.meta.putDetail(key, detail)
     return { skipped: false, id, card: savedCard, detail: savedDetail, ...counts }
@@ -418,27 +449,46 @@ export function createMetaMirror ({
     return { skipped: false, scanned: uniqueIds.size, mirrored, artAdded, artDeduped, errors }
   }
 
-  async function ingestArtSlot (bytes, url, fallback, counts) {
+  async function ingestArtSlot ({ bytes, url, fallback, tier = 'poster' }, counts) {
     if (bytes) {
-      const art = await storeArtBytes(bytes)
+      const art = await storeArtBytes(bytes, { tier })
       if (art.deduplicated) counts.artDeduped++
       else counts.artAdded++
-      return art.hash
+      return { hash: art.hash, thumbHash: art.thumbHash }
     }
-    if (url && !isClearnetBlocked()) return (await tryMirrorArt(url, counts)) || fallback
-    return fallback
+    if (url && !isClearnetBlocked()) {
+      const art = await tryMirrorArt(url, counts, tier)
+      return { hash: art.hash || fallback, thumbHash: art.thumbHash }
+    }
+    return { hash: fallback, thumbHash: b4a.alloc(0) }
   }
 
   async function ingestRecords (records) {
     const counts = { cards: 0, details: 0, artAdded: 0, artDeduped: 0 }
     for await (const rec of records) {
       if (!rec?.card) continue
-      const posterHash = await ingestArtSlot(rec.posterBytes, rec.posterUrl, rec.card.posterHash || '', counts)
-      const backdropHash = await ingestArtSlot(rec.backdropBytes, rec.backdropUrl, rec.card.backdropHash || rec.detail?.backdropHash || '', counts)
-      const card = await node.meta.putCard(key, { ...rec.card, posterHash, backdropHash })
+      const poster = await ingestArtSlot({
+        bytes: rec.posterBytes,
+        url: rec.posterUrl,
+        fallback: rec.card.posterHash || '',
+        tier: rec.card.kind === 'album' ? 'cover' : 'poster'
+      }, counts)
+      const backdrop = await ingestArtSlot({
+        bytes: rec.backdropBytes,
+        url: rec.backdropUrl,
+        fallback: rec.card.backdropHash || rec.detail?.backdropHash || '',
+        tier: 'backdrop'
+      }, counts)
+      const thumbHash = rec.card.thumbHash?.length ? rec.card.thumbHash : poster.thumbHash
+      const card = await node.meta.putCard(key, {
+        ...rec.card,
+        thumbHash,
+        posterHash: poster.hash,
+        backdropHash: backdrop.hash
+      })
       counts.cards++
       if (rec.detail) {
-        await node.meta.putDetail(key, { ...rec.detail, id: rec.detail.id || card.id, backdropHash })
+        await node.meta.putDetail(key, { ...rec.detail, id: rec.detail.id || card.id, backdropHash: backdrop.hash })
         counts.details++
       }
     }
@@ -452,5 +502,17 @@ export function createMetaMirror ({
     return { snapshot, listCount: lists.length, bucketCount: buckets.length, titleCount: cards.length }
   }
 
-  return { mirrorArt, mirrorCinemetaTitle, mirrorMusicRelease, mirrorNodeCatalog, ingestRecords, rebuildSnapshot }
+  function ingestImdbTsv (opts = {}) {
+    return runIngestImdbTsv({ ingestRecords, rebuildSnapshot }, opts)
+  }
+
+  return {
+    mirrorArt,
+    mirrorCinemetaTitle,
+    mirrorMusicRelease,
+    mirrorNodeCatalog,
+    ingestRecords,
+    ingestImdbTsv,
+    rebuildSnapshot
+  }
 }

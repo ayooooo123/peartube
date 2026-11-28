@@ -503,6 +503,10 @@ export function createReplication (ctx) {
     grantTopicsOnConn,
     grantScopeOnPeerTopics,
     allowCoreOnConn,
+    isSearchOnlyConn: conn => {
+      const s = conns.get(conn)
+      return Boolean(s && s.strict && s.scopes.size === 1 && s.scopes.has('search'))
+    },
     destroy
   }
 }

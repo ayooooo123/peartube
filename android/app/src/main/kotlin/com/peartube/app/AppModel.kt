@@ -7,9 +7,11 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.AtomicFile
+import androidx.fragment.app.FragmentActivity
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -37,6 +39,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -322,10 +325,22 @@ class AppModel(private val app: Application) {
     private val dataDir = app.filesDir
 
     val worker = Worker(app)
+    val vaultKeychain = VaultKeychain(app)
     val settings = MutableStateFlow(Settings.load(dataDir))
     val status = MutableStateFlow<Status?>(null)
     val networkHistory = MutableStateFlow(NetworkHistory())
     val identity = MutableStateFlow<IdentityInfo?>(null)
+    val vaultStatus = MutableStateFlow(VaultStatus())
+    val vaultBusy = MutableStateFlow(false)
+    val vaultError = MutableStateFlow<String?>(null)
+    val accountSyncStatus = MutableStateFlow(AccountSyncStatus())
+    val pairStatus = MutableStateFlow(PairStatus())
+    val pairBusy = MutableStateFlow(false)
+    val pairError = MutableStateFlow<String?>(null)
+    val showAddDeviceSheet = MutableStateFlow(false)
+    val showLinkDeviceSheet = MutableStateFlow(false)
+    val linkDeviceInitialCode = MutableStateFlow("")
+    val pendingLocalMigration = MutableStateFlow<PendingLocalMigration?>(null)
     val entries = MutableStateFlow<List<Entry>>(emptyList())
     val error = MutableStateFlow<String?>(null)
     val query = MutableStateFlow("")
@@ -392,7 +407,15 @@ class AppModel(private val app: Application) {
     private val downloadJobs = ConcurrentHashMap<String, Job>()
     private val historyFile = AtomicFile(File(dataDir, "watch-history.json"))
     val watchHistory = MutableStateFlow(loadWatchHistory())
+    val onboardingCompleted = MutableStateFlow(
+        loadOnboardingCompleted() || settings.value.hasSources || watchHistory.value.isNotEmpty() || vaultStatus.value.configured,
+    )
     private val historyWrites = Channel<Map<String, WatchProgress>>(Channel.CONFLATED)
+    private val accountSyncTriggers = Channel<Unit>(Channel.CONFLATED)
+    private val lastWatchSyncAt = ConcurrentHashMap<String, Long>()
+    private var lastMusicSyncAt = 0L
+    private var lastMusicSyncTrackKey = ""
+    @Volatile private var applyingRemoteSync = false
 
     val loopbackApi = LoopbackApi { status.value?.apiUrl }
     val acquireJobs = MutableStateFlow<List<AcquireJob>>(emptyList())
@@ -507,6 +530,9 @@ class AppModel(private val app: Application) {
             setPlayerActive(active || activeVideo.value != null || screen.value is Screen.Play)
             applyBackgroundPolicy()
         },
+        onStatePersisted = { snapshot ->
+            syncMusicStateToAccount(snapshot)
+        },
     )
     val musicState: StateFlow<MusicState> = music.state
 
@@ -529,10 +555,14 @@ class AppModel(private val app: Application) {
     private fun loadPodcastImportFormat(): PodcastImportFormat =
         PodcastImportFormat.fromId(readUiPrefsJson()?.optString("podcastImportFormat"))
 
+    private fun loadOnboardingCompleted(): Boolean =
+        readUiPrefsJson()?.optBoolean("onboardingCompleted", false) == true
+
     private fun saveUiPrefs(
         room: Room = currentRoom.value,
         shareMode: ShareImportMode = shareImportMode.value,
         podcastFormat: PodcastImportFormat = podcastImportFormat.value,
+        onboarding: Boolean = onboardingCompleted.value,
     ) {
         scope.launch(Dispatchers.IO) {
             var stream: java.io.FileOutputStream? = null
@@ -542,12 +572,25 @@ class AppModel(private val app: Application) {
                     .put("room", room.name)
                     .put("shareImportMode", shareMode.id)
                     .put("podcastImportFormat", podcastFormat.id)
+                    .put("onboardingCompleted", onboarding)
                 stream = prefsFile.startWrite()
                 stream.write(json.toString().toByteArray(Charsets.UTF_8))
                 prefsFile.finishWrite(stream)
             } catch (_: Exception) {
                 stream?.let(prefsFile::failWrite)
             }
+        }
+    }
+
+    fun completeOnboardingNewChannel() {
+        onboardingCompleted.value = true
+        saveUiPrefs(onboarding = true)
+    }
+
+    private fun markOnboardingCompleted() {
+        if (!onboardingCompleted.value) {
+            onboardingCompleted.value = true
+            saveUiPrefs(onboarding = true)
         }
     }
 
@@ -926,11 +969,39 @@ class AppModel(private val app: Application) {
         json.keys().asSequence().associateWith { WatchProgress.from(json.getJSONObject(it)) }
     }.getOrDefault(emptyMap())
 
-    fun recordWatchProgress(entry: Entry, positionMs: Long, durationMs: Long?) {
+    fun recordWatchProgress(entry: Entry, positionMs: Long, durationMs: Long?, forceSync: Boolean = false) {
         if (positionMs <= 0) return
-        val progress = WatchProgress(entry.key, entry.id, positionMs, durationMs ?: 0L, System.currentTimeMillis())
+        val now = System.currentTimeMillis()
+        val progress = WatchProgress(entry.key, entry.id, positionMs, durationMs ?: 0L, now)
         watchHistory.value = watchHistory.value + (entry.key to progress)
         historyWrites.trySend(watchHistory.value)
+        markOnboardingCompleted()
+        val lastSynced = lastWatchSyncAt[entry.key] ?: 0L
+        if (!forceSync && now - lastSynced < 10_000L) return
+        lastWatchSyncAt[entry.key] = now
+        if (vaultStatus.value.locked) {
+            val record = JSONObject()
+                .put("type", "watchProgress")
+                .put("key", entry.key)
+                .put("entryKey", entry.key)
+                .put("id", entry.id)
+                .put("positionMs", positionMs)
+                .put("durationMs", durationMs ?: 0L)
+                .put("updatedAt", progress.updatedAt)
+            scope.launch {
+                runCatching { worker.vaultSealPending(record) }.onSuccess { count ->
+                    vaultStatus.value = vaultStatus.value.copy(pendingCount = count)
+                }
+            }
+        } else {
+            val payload = JSONObject()
+                .put("key", entry.key)
+                .put("id", entry.id)
+                .put("positionMs", positionMs)
+                .put("durationMs", durationMs ?: 0L)
+                .put("updatedAt", progress.updatedAt)
+            pushAccountPut("watch:${entry.key}", payload)
+        }
     }
 
     private suspend fun resolveEntry(entry: Entry): Entry {
@@ -1763,9 +1834,21 @@ class AppModel(private val app: Application) {
                         val next = settings.value.copy(sources = event.list)
                         runCatching { next.save(dataDir) }
                         settings.value = next
+                        if (next.hasSources) markOnboardingCompleted()
                     }
                     is Worker.Event.Cast -> {
                         handleCastStatusUpdate(event.status)
+                    }
+                    is Worker.Event.Vault -> {
+                        vaultStatus.value = event.status
+                        if (event.status.configured) markOnboardingCompleted()
+                        if (!event.status.locked) accountSyncTriggers.trySend(Unit)
+                    }
+                    Worker.Event.Account -> {
+                        accountSyncTriggers.trySend(Unit)
+                    }
+                    is Worker.Event.Pair -> {
+                        pairStatus.value = event.status
                     }
                     is Worker.Event.Fatal -> error.value = event.message
                     Worker.Event.Exited -> error.value = "The P2P worker stopped"
@@ -1773,10 +1856,18 @@ class AppModel(private val app: Application) {
             }
         }
         scope.launch {
+            for (unit in accountSyncTriggers) {
+                syncFromAccount()
+                kotlinx.coroutines.delay(250)
+            }
+        }
+        scope.launch {
             for (next in starts) {
                 try {
                     worker.start(next)
                     refresh()
+                    accountSyncTriggers.trySend(Unit)
+                    refreshPairStatus()
                 } catch (e: Exception) {
                     error.value = e.message
                 }
@@ -1888,10 +1979,13 @@ class AppModel(private val app: Application) {
     }
 
     fun save(next: Settings) {
-        val privacyChanged = settings.value.privateRouting != next.privateRouting ||
-            settings.value.p2pOnlyMetadata != next.p2pOnlyMetadata
+        val prev = settings.value
+        val privacyChanged = prev.privateRouting != next.privateRouting ||
+            prev.p2pOnlyMetadata != next.p2pOnlyMetadata
         next.save(dataDir)
         settings.value = next
+        if (next.hasSources) markOnboardingCompleted()
+        syncSettingsDiffToAccount(prev, next)
         _metaSourcesState.value = _metaSourcesState.value.copy(
             p2pOnlyMetadata = next.p2pOnlyMetadata,
             seedFullMetadata = next.seedFullMetadata,
@@ -1914,6 +2008,11 @@ class AppModel(private val app: Application) {
     private val backgroundSyncWindowMs = 2 * 60_000L
 
     fun onBackground() {
+        // Immediately wipe secret vault keys from RAM on suspend, even while TransferService
+        // keeps music playback, TV casting, or active downloads running in the background.
+        scope.launch {
+            runCatching { worker.vaultLock() }.onSuccess { vaultStatus.value = it }
+        }
         if (settings.value.hasSources) {
             backgroundSyncUntil = System.currentTimeMillis() + backgroundSyncWindowMs
             scope.launch {
@@ -2077,6 +2176,15 @@ class AppModel(private val app: Application) {
     fun openUriOrKey(raw: String) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return
+        if (isPairInviteInput(trimmed)) {
+            showTvsDialog.value = false
+            showAddSheet.value = false
+            openLinkDeviceSheet(prefillCode = trimmed)
+            if (trimmed.startsWith("peartube://pair/", ignoreCase = true)) {
+                joinDeviceWithInvite(trimmed, activity = MainActivity.currentActivity())
+            }
+            return
+        }
         parsePeartubeAddUrl(trimmed)?.let { targetUrl ->
             openAddSheet(prefillUrl = targetUrl, autoIdentify = true)
             return
@@ -2096,6 +2204,15 @@ class AppModel(private val app: Application) {
                     val next = settings.value.withSource(SourceSpec(src.key, src.kind, src.alias))
                     next.save(dataDir)
                     settings.value = next
+                    markOnboardingCompleted()
+                    pushAccountPut(
+                        "source:${src.key.lowercase(Locale.ROOT)}",
+                        JSONObject()
+                            .put("key", src.key.lowercase(Locale.ROOT))
+                            .put("kind", src.kind.ifBlank { "channel" })
+                            .put("alias", src.alias)
+                            .put("addedAt", System.currentTimeMillis()),
+                    )
                     navStack.value = listOf(Screen.Main)
                     notice.value = "Followed ${src.alias.ifBlank { "channel" }}"
                     // The worklet only parsed the link: no node is running, so start one, whatever was followed before.
@@ -2480,10 +2597,141 @@ class AppModel(private val app: Application) {
         }
     }
 
+    fun enableBiometricVault(activity: FragmentActivity) {
+        if (vaultBusy.value) return
+        if (!vaultKeychain.canAuthenticate()) {
+            vaultError.value = "Set up biometrics or a screen lock in Android Settings first."
+            return
+        }
+        vaultBusy.value = true
+        vaultError.value = null
+        val deviceLabel = listOfNotNull(
+            Build.MODEL?.takeIf { it.isNotBlank() },
+            "Biometrics / PIN",
+        ).joinToString(" · ")
+        scope.launch {
+            val setupRes = try {
+                worker.vaultSetup(
+                    JSONObject()
+                        .put("slotKind", "keychain")
+                        .put("slotLabel", deviceLabel),
+                )
+            } catch (e: Exception) {
+                vaultBusy.value = false
+                vaultError.value = e.message ?: "Could not configure vault."
+                return@launch
+            }
+            val vmkBytes = VaultKeychain.hexToBytes(setupRes.vmkHex)
+            if (vmkBytes == null || vmkBytes.size != VaultKeychain.VMK_BYTES) {
+                vmkBytes?.let(VaultKeychain::zeroize)
+                vaultBusy.value = false
+                vaultError.value = "Engine returned an invalid vault master key."
+                return@launch
+            }
+            vaultKeychain.enrollAndWrap(
+                activity = activity,
+                vmkBytes = vmkBytes,
+                onSuccess = {
+                    vaultStatus.value = setupRes.status
+                    scrubMnemonicFromSettings()
+                    vaultBusy.value = false
+                    vaultError.value = null
+                    notice.value = "Vault protected with biometrics / PIN"
+                    scope.launch { refresh() }
+                },
+                onError = { msg ->
+                    vaultBusy.value = false
+                    vaultError.value = msg
+                },
+            )
+            VaultKeychain.zeroize(vmkBytes)
+        }
+    }
+
+    fun unlockVaultWithBiometrics(activity: FragmentActivity) {
+        if (vaultBusy.value) return
+        if (!vaultKeychain.hasStoredKey()) {
+            vaultError.value = "No biometric vault key is stored on this device."
+            return
+        }
+        vaultBusy.value = true
+        vaultError.value = null
+        vaultKeychain.authenticateAndUnwrap(
+            activity = activity,
+            onSuccess = { vmkBytes ->
+                val vmkHex = try {
+                    VaultKeychain.bytesToHex(vmkBytes)
+                } finally {
+                    VaultKeychain.zeroize(vmkBytes)
+                }
+                scope.launch {
+                    try {
+                        val unlocked = worker.vaultUnlock(JSONObject().put("vmkHex", vmkHex))
+                        vaultStatus.value = unlocked.status
+                        vaultError.value = null
+                        val count = unlocked.pending.size
+                        notice.value = if (count > 0) {
+                            "Vault unlocked ($count queued update${if (count == 1) "" else "s"} synced)"
+                        } else {
+                            "Vault unlocked"
+                        }
+                        refresh()
+                        syncFromAccount()
+                    } catch (e: Exception) {
+                        vaultError.value = e.message ?: "Could not unlock vault."
+                    } finally {
+                        vaultBusy.value = false
+                    }
+                }
+            },
+            onError = { msg ->
+                vaultBusy.value = false
+                vaultError.value = msg
+            },
+        )
+    }
+
+    fun lockVaultNow() {
+        if (vaultBusy.value) return
+        vaultBusy.value = true
+        vaultError.value = null
+        scope.launch {
+            try {
+                vaultStatus.value = worker.vaultLock()
+                notice.value = "Vault locked"
+                refresh()
+            } catch (e: Exception) {
+                vaultError.value = e.message ?: "Could not lock vault."
+            } finally {
+                vaultBusy.value = false
+            }
+        }
+    }
+
+    private fun scrubMnemonicFromSettings() {
+        val current = settings.value
+        val scrubbed = current.withoutMnemonic()
+        if (scrubbed != current) {
+            runCatching { scrubbed.save(dataDir) }
+            settings.value = scrubbed
+        } else {
+            runCatching { Settings.scrubMnemonic(dataDir) }
+        }
+    }
+
     fun handleSharedText(text: String) {
-        val extracted = extractSharedUrl(text)
+        val raw = text.trim()
+        if (isPairInviteInput(raw)) {
+            openUriOrKey(raw)
+            return
+        }
+        val extracted = extractSharedUrl(raw)
         if (extracted == null) {
             error.value = "Could not find a link or channel key in the shared text."
+            return
+        }
+        if (isPairInviteInput(extracted)) {
+            openUriOrKey(extracted)
             return
         }
         val addTarget = parsePeartubeAddUrl(extracted)
@@ -3094,10 +3342,24 @@ class AppModel(private val app: Application) {
         (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(VisitedShelf::from) }.filter { it.peer.isNotBlank() }
     }.getOrDefault(emptyList())
 
-    private fun recordVisitedShelf(peer: String, folderCount: Int) {
+    private fun recordVisitedShelf(peer: String, folderCount: Int, syncToAccount: Boolean = true) {
         val entry = VisitedShelf(peer = peer, folderCount = folderCount, visitedAt = System.currentTimeMillis())
         val updated = (listOf(entry) + visitedShelves.value.filterNot { it.peer.equals(peer, ignoreCase = true) }).take(30)
         visitedShelves.value = updated
+        persistVisitedShelves(updated)
+        if (syncToAccount) {
+            pushAccountPut(
+                "shelf:$peer",
+                JSONObject()
+                    .put("peer", peer)
+                    .put("label", peer)
+                    .put("folderCount", folderCount)
+                    .put("visitedAt", entry.visitedAt),
+            )
+        }
+    }
+
+    private fun persistVisitedShelves(updated: List<VisitedShelf>) {
         scope.launch(Dispatchers.IO) {
             var stream: java.io.FileOutputStream? = null
             try {
@@ -3142,6 +3404,19 @@ class AppModel(private val app: Application) {
                         "Saved Soulseek account for ${updated.username}."
                     } else {
                         "Cleared Soulseek account."
+                    }
+                    if (cleanUser.isNotBlank()) {
+                        pushAccountPut(
+                            "soulseek:config",
+                            AccountSoulseekConfig(
+                                username = cleanUser,
+                                password = effectivePassword.orEmpty(),
+                                server = "",
+                                sharePublicMusic = sharePublicMusic,
+                            ).toJson(),
+                        )
+                    } else {
+                        pushAccountDelete("soulseek:config")
                     }
                     refreshPlugins()
                 },
@@ -3362,6 +3637,22 @@ class AppModel(private val app: Application) {
                 onSuccess = { res ->
                     discoverCreators.value = res.creators
                     discoverFollowBusy.value = false
+                    res.creator?.let { creator ->
+                        val srcName = creator.source.ifBlank { source.orEmpty().lowercase(Locale.ROOT) }.ifBlank { "web" }
+                        val cId = creator.id.ifBlank { creator.url }
+                        if (cId.isNotBlank()) {
+                            pushAccountPut(
+                                "discover:$srcName:$cId",
+                                JSONObject()
+                                    .put("source", srcName)
+                                    .put("id", cId)
+                                    .put("name", creator.name)
+                                    .put("url", creator.url)
+                                    .put("handle", creator.handle)
+                                    .put("addedAt", if (creator.followedAt > 0L) creator.followedAt else System.currentTimeMillis()),
+                            )
+                        }
+                    }
                     val label = res.creator?.displayName?.takeIf { it.isNotBlank() }
                         ?: name?.trim()?.takeIf { it.isNotEmpty() }
                         ?: "creator"
@@ -3396,12 +3687,16 @@ class AppModel(private val app: Application) {
     fun unfollowDiscoverCreator(id: String) {
         val clean = id.trim()
         if (clean.isEmpty()) return
-        val unfollowedLabel = discoverCreators.value.firstOrNull { it.id == clean }?.displayName?.takeIf { it.isNotBlank() }
+        val existingCreator = discoverCreators.value.firstOrNull { it.id == clean }
+        val unfollowedLabel = existingCreator?.displayName?.takeIf { it.isNotBlank() }
         discoverError.value = null
         scope.launch {
             loopbackApi.unfollowDiscoverCreator(clean).fold(
                 onSuccess = { res ->
                     discoverCreators.value = res.creators
+                    if (existingCreator != null && existingCreator.source.isNotBlank()) {
+                        pushAccountDelete("discover:${existingCreator.source}:${existingCreator.id}")
+                    }
                     if (discoverCreatorFilter.value == clean) {
                         discoverCreatorFilter.value = ""
                     }
@@ -3796,6 +4091,609 @@ class AppModel(private val app: Application) {
     @Volatile
     var playStarted: Boolean = false
 
+    fun defaultDeviceName(): String = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
+
+    fun openAddDeviceSheet() {
+        pairError.value = null
+        showAddDeviceSheet.value = true
+        if (!pairStatus.value.active) {
+            startAddDevice()
+        }
+    }
+
+    fun closeAddDeviceSheet() {
+        showAddDeviceSheet.value = false
+    }
+
+    fun openLinkDeviceSheet(prefillCode: String = "") {
+        pairError.value = null
+        linkDeviceInitialCode.value = prefillCode
+        showLinkDeviceSheet.value = true
+    }
+
+    fun closeLinkDeviceSheet() {
+        showLinkDeviceSheet.value = false
+        pairError.value = null
+    }
+
+    fun startAddDevice(deviceName: String = defaultDeviceName(), ttlMs: Long = 300_000L) {
+        if (pairBusy.value) return
+        if (vaultStatus.value.configured && vaultStatus.value.locked) {
+            pairError.value = "Unlock your vault before adding a device."
+            showAddDeviceSheet.value = true
+            return
+        }
+        pairBusy.value = true
+        pairError.value = null
+        showAddDeviceSheet.value = true
+        scope.launch {
+            try {
+                pairStatus.value = worker.pairStart(deviceName = deviceName, ttlMs = ttlMs)
+            } catch (e: Exception) {
+                pairError.value = e.message ?: "Could not start pairing session."
+            } finally {
+                pairBusy.value = false
+            }
+        }
+    }
+
+    fun cancelAddDevice() {
+        showAddDeviceSheet.value = false
+        pairError.value = null
+        scope.launch {
+            runCatching { worker.pairCancel() }.onSuccess { pairStatus.value = it }
+        }
+    }
+
+    fun refreshPairStatus() {
+        scope.launch {
+            runCatching { worker.pairStatus() }.onSuccess { pairStatus.value = it }
+        }
+    }
+
+    fun approvePairing(requestId: String) {
+        if (pairBusy.value) return
+        pairBusy.value = true
+        pairError.value = null
+        scope.launch {
+            try {
+                val res = worker.pairApprove(requestId)
+                val device = res.optString("deviceName").ifBlank { "device" }
+                notice.value = "Approved & linked $device"
+                showAddDeviceSheet.value = false
+                runCatching { worker.pairStatus() }.onSuccess { pairStatus.value = it }
+                refresh()
+            } catch (e: Exception) {
+                pairError.value = e.message ?: "Could not approve pairing request."
+            } finally {
+                pairBusy.value = false
+            }
+        }
+    }
+
+    fun denyPairing(requestId: String) {
+        if (pairBusy.value) return
+        pairBusy.value = true
+        pairError.value = null
+        scope.launch {
+            try {
+                worker.pairDeny(requestId)
+                notice.value = "Pairing request denied"
+                runCatching { worker.pairStatus() }.onSuccess { pairStatus.value = it }
+            } catch (e: Exception) {
+                pairError.value = e.message ?: "Could not deny pairing request."
+            } finally {
+                pairBusy.value = false
+            }
+        }
+    }
+
+    fun joinDeviceWithInvite(
+        uriOrCode: String,
+        deviceName: String = defaultDeviceName(),
+        activity: FragmentActivity? = null,
+    ) {
+        val trimmed = uriOrCode.trim()
+        if (trimmed.isEmpty() || pairBusy.value) return
+        pairBusy.value = true
+        pairError.value = null
+        scope.launch {
+            try {
+                val localOwn = localOwnPublishedEntries()
+                val res = worker.pairJoin(
+                    uriOrCode = trimmed,
+                    deviceName = deviceName,
+                    applyNow = localOwn.isEmpty(),
+                )
+                if (!res.paired || res.mnemonic.isBlank()) {
+                    pairError.value = "Pairing did not complete."
+                    return@launch
+                }
+                val currentChannel = status.value?.channel.orEmpty()
+                if (localOwn.isNotEmpty() && res.channelKey.isNotBlank() && res.channelKey != currentChannel) {
+                    pendingLocalMigration.value = PendingLocalMigration(
+                        mnemonic = res.mnemonic,
+                        channelKey = res.channelKey,
+                        accountKey = res.accountKey,
+                        inviterName = res.inviterName,
+                        deviceName = deviceName,
+                        localChannelKey = currentChannel,
+                        localEntryCount = localOwn.size,
+                    )
+                    showLinkDeviceSheet.value = false
+                    return@launch
+                }
+                applyLinkedAccount(
+                    mnemonic = res.mnemonic,
+                    channelKey = res.channelKey,
+                    deviceName = deviceName,
+                    importLocalChannelKey = null,
+                    migrateLocalPersonalState = true,
+                    activity = activity,
+                )
+            } catch (e: Exception) {
+                pairError.value = e.message ?: "Could not link to that device."
+            } finally {
+                pairBusy.value = false
+            }
+        }
+    }
+
+    fun linkWithRecoveryPhrase(
+        rawMnemonic: String,
+        deviceName: String = defaultDeviceName(),
+        activity: FragmentActivity? = null,
+    ) {
+        val cleaned = rawMnemonic.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ").lowercase(Locale.ROOT)
+        val wordCount = cleaned.split(' ').count { it.isNotEmpty() }
+        if (wordCount != 12 && wordCount != 24) {
+            pairError.value = "Enter a valid 12- or 24-word recovery phrase."
+            return
+        }
+        if (pairBusy.value) return
+        val localOwn = localOwnPublishedEntries()
+        if (localOwn.isNotEmpty()) {
+            pendingLocalMigration.value = PendingLocalMigration(
+                mnemonic = cleaned,
+                channelKey = "",
+                deviceName = deviceName,
+                localChannelKey = status.value?.channel.orEmpty(),
+                localEntryCount = localOwn.size,
+            )
+            showLinkDeviceSheet.value = false
+            return
+        }
+        pairBusy.value = true
+        pairError.value = null
+        scope.launch {
+            try {
+                applyLinkedAccount(
+                    mnemonic = cleaned,
+                    channelKey = "",
+                    deviceName = deviceName,
+                    importLocalChannelKey = null,
+                    migrateLocalPersonalState = true,
+                    activity = activity,
+                )
+            } catch (e: Exception) {
+                pairError.value = e.message ?: "Could not link with that recovery phrase."
+            } finally {
+                pairBusy.value = false
+            }
+        }
+    }
+
+    fun resolveLocalMigration(importLocalItems: Boolean, activity: FragmentActivity? = null) {
+        val pending = pendingLocalMigration.value ?: return
+        pendingLocalMigration.value = null
+        pairBusy.value = true
+        pairError.value = null
+        scope.launch {
+            try {
+                applyLinkedAccount(
+                    mnemonic = pending.mnemonic,
+                    channelKey = pending.channelKey,
+                    deviceName = pending.deviceName.ifBlank { defaultDeviceName() },
+                    importLocalChannelKey = if (importLocalItems) pending.localChannelKey.takeIf { it.isNotBlank() } else null,
+                    migrateLocalPersonalState = importLocalItems,
+                    activity = activity,
+                )
+            } catch (e: Exception) {
+                error.value = e.message ?: "Could not complete device linking."
+            } finally {
+                pairBusy.value = false
+            }
+        }
+    }
+
+    fun dismissLocalMigration() {
+        pendingLocalMigration.value = null
+    }
+
+    private fun localOwnPublishedEntries(): List<Entry> {
+        val ownChannel = status.value?.channel.orEmpty()
+        return entries.value.filter { entry ->
+            entry.local && (ownChannel.isEmpty() || entry.source == ownChannel || !entry.key.startsWith("channel:"))
+        }
+    }
+
+    private suspend fun applyLinkedAccount(
+        mnemonic: String,
+        channelKey: String,
+        deviceName: String,
+        importLocalChannelKey: String?,
+        migrateLocalPersonalState: Boolean,
+        activity: FragmentActivity?,
+    ) {
+        val localSourcesSnapshot = settings.value.sources
+        val localWatchSnapshot = watchHistory.value
+        val localCreatorsSnapshot = discoverCreators.value
+        val localShelvesSnapshot = visitedShelves.value
+        val localSoulseekSnapshot = soulseekSettings.value
+        val hadBiometricVault = vaultStatus.value.configured || vaultKeychain.hasStoredKey()
+
+        val initialClaim = runCatching { worker.claimDevice(mnemonic, deviceName) }.getOrNull()
+        val resolvedChannel = channelKey.ifBlank { initialClaim?.channel.orEmpty() }
+        val baseSettings = settings.value
+        var updatedSources = if (migrateLocalPersonalState) {
+            baseSettings.sources.filterNot { it.key == resolvedChannel }
+        } else {
+            emptyList()
+        }
+        if (importLocalChannelKey != null && importLocalChannelKey != resolvedChannel) {
+            val prevSpec = SourceSpec(key = importLocalChannelKey, kind = "channel", alias = "Previous local channel")
+            updatedSources = updatedSources.filterNot { it.key == importLocalChannelKey } + prevSpec
+        }
+
+        val nextSettings = baseSettings.copy(
+            tracker = resolvedChannel,
+            mnemonic = mnemonic,
+            sources = updatedSources,
+        )
+
+        val needsReopen = initialClaim == null || initialClaim.reopenNeeded ||
+            (resolvedChannel.isNotBlank() && status.value?.channel != resolvedChannel)
+        if (needsReopen) {
+            worker.start(nextSettings)
+            runCatching { worker.claimDevice(mnemonic, deviceName) }
+        }
+        nextSettings.save(dataDir)
+        settings.value = nextSettings
+        markOnboardingCompleted()
+
+        if (hadBiometricVault && activity != null && vaultKeychain.canAuthenticate()) {
+            enableBiometricVault(activity)
+        } else if (vaultStatus.value.configured) {
+            scrubMnemonicFromSettings()
+        }
+
+        if (migrateLocalPersonalState && !vaultStatus.value.locked) {
+            migrateLocalStateToAccount(
+                sources = if (importLocalChannelKey != null) updatedSources else localSourcesSnapshot.filterNot { it.key == resolvedChannel },
+                watch = localWatchSnapshot,
+                creators = localCreatorsSnapshot,
+                shelves = localShelvesSnapshot,
+                soulseek = localSoulseekSnapshot,
+            )
+        }
+
+        refresh()
+        syncFromAccount()
+        showLinkDeviceSheet.value = false
+        linkDeviceInitialCode.value = ""
+        notice.value = "Linked to account"
+    }
+
+    private suspend fun migrateLocalStateToAccount(
+        sources: List<SourceSpec>,
+        watch: Map<String, WatchProgress>,
+        creators: List<DiscoverCreator>,
+        shelves: List<VisitedShelf>,
+        soulseek: SoulseekPeerSettings,
+    ) {
+        val now = System.currentTimeMillis()
+        for (src in sources) {
+            if (src.key.isBlank()) continue
+            runCatching {
+                worker.accountPut(
+                    "source:${src.key.lowercase(Locale.ROOT)}",
+                    JSONObject()
+                        .put("key", src.key.lowercase(Locale.ROOT))
+                        .put("kind", src.kind.ifBlank { "channel" })
+                        .put("alias", src.alias)
+                        .put("addedAt", now),
+                )
+            }
+        }
+        for ((key, prog) in watch) {
+            runCatching {
+                worker.accountPut(
+                    "watch:$key",
+                    JSONObject()
+                        .put("key", prog.entryKey)
+                        .put("id", prog.id)
+                        .put("positionMs", prog.positionMs)
+                        .put("durationMs", prog.durationMs)
+                        .put("updatedAt", prog.updatedAt),
+                )
+            }
+        }
+        for (creator in creators) {
+            if (creator.id.isBlank() || creator.source.isBlank()) continue
+            runCatching {
+                worker.accountPut(
+                    "discover:${creator.source}:${creator.id}",
+                    JSONObject()
+                        .put("source", creator.source)
+                        .put("id", creator.id)
+                        .put("name", creator.name)
+                        .put("url", creator.url)
+                        .put("handle", creator.handle)
+                        .put("addedAt", if (creator.followedAt > 0L) creator.followedAt else now),
+                )
+            }
+        }
+        for (shelf in shelves) {
+            if (shelf.peer.isBlank()) continue
+            runCatching {
+                worker.accountPut(
+                    "shelf:${shelf.peer}",
+                    JSONObject()
+                        .put("peer", shelf.peer)
+                        .put("label", shelf.peer)
+                        .put("folderCount", shelf.folderCount)
+                        .put("visitedAt", shelf.visitedAt),
+                )
+            }
+        }
+        if (soulseek.username.isNotBlank()) {
+            runCatching {
+                worker.accountPut(
+                    "soulseek:config",
+                    AccountSoulseekConfig(
+                        username = soulseek.username,
+                        password = "",
+                        server = "",
+                        sharePublicMusic = soulseek.sharePublicMusic,
+                    ).toJson(),
+                )
+            }
+        }
+    }
+
+    private fun pushAccountPut(key: String, value: JSONObject) {
+        if (applyingRemoteSync || vaultStatus.value.locked) return
+        scope.launch {
+            runCatching { worker.accountPut(key, value) }
+        }
+    }
+
+    private fun pushAccountDelete(key: String) {
+        if (applyingRemoteSync || vaultStatus.value.locked) return
+        scope.launch {
+            runCatching { worker.accountDelete(key) }
+        }
+    }
+
+    private fun syncSettingsDiffToAccount(prev: Settings, next: Settings) {
+        if (applyingRemoteSync || vaultStatus.value.locked) return
+        val prevByKey = prev.sources.associateBy { it.key.lowercase(Locale.ROOT) }
+        val nextByKey = next.sources.associateBy { it.key.lowercase(Locale.ROOT) }
+        val now = System.currentTimeMillis()
+        for ((key, spec) in nextByKey) {
+            if (prevByKey[key] != spec) {
+                pushAccountPut(
+                    "source:$key",
+                    JSONObject()
+                        .put("key", key)
+                        .put("kind", spec.kind.ifBlank { "channel" })
+                        .put("alias", spec.alias)
+                        .put("addedAt", now),
+                )
+            }
+        }
+        for (removedKey in prevByKey.keys - nextByKey.keys) {
+            pushAccountDelete("source:$removedKey")
+        }
+        if (prev.privateRouting != next.privateRouting ||
+            prev.relayThrough != next.relayThrough ||
+            prev.bootstrap != next.bootstrap
+        ) {
+            pushAccountPut(
+                "prefs:network",
+                AccountNetworkPrefs(
+                    privateRouting = next.privateRouting,
+                    relayThrough = next.relayThrough,
+                    bootstrap = next.bootstrap,
+                ).toJson(),
+            )
+        }
+    }
+
+    private fun syncMusicStateToAccount(snapshot: MusicState) {
+        if (applyingRemoteSync || vaultStatus.value.locked || !snapshot.hasQueue) return
+        val currentTrackKey = snapshot.currentTrack?.key.orEmpty()
+        if (currentTrackKey.isBlank()) return
+        val now = System.currentTimeMillis()
+        val trackChanged = currentTrackKey != lastMusicSyncTrackKey
+        if (!trackChanged && snapshot.playing && now - lastMusicSyncAt < 10_000L) return
+        lastMusicSyncAt = now
+        lastMusicSyncTrackKey = currentTrackKey
+        val payload = AccountMusicState(
+            trackKey = currentTrackKey,
+            queueKeys = snapshot.orderedTracks.map { it.key }.take(200),
+            index = snapshot.index.coerceAtLeast(0),
+            positionMs = snapshot.positionMs.coerceAtLeast(0L),
+            updatedAt = if (snapshot.updatedAt > 0L) snapshot.updatedAt else now,
+        ).toJson()
+        pushAccountPut("music:state", payload)
+    }
+
+    suspend fun syncFromAccount() {
+        runCatching { worker.accountSyncStatus() }.onSuccess { accountSyncStatus.value = it }
+        if (vaultStatus.value.locked) return
+        val remote = runCatching { worker.accountState() }.getOrNull() ?: return
+        applyingRemoteSync = true
+        try {
+            mergeRemoteSources(remote.sources)
+            mergeRemoteWatchHistory(remote.watchHistory)
+            remote.musicState?.let { music.applyRemoteState(it, entries.value) }
+            mergeRemoteDiscoverCreators(remote.discoverCreators)
+            remote.soulseek?.let { mergeRemoteSoulseek(it) }
+            mergeRemoteVisitedShelves(remote.visitedShelves)
+            remote.networkPrefs?.let { mergeRemoteNetworkPrefs(it) }
+        } finally {
+            applyingRemoteSync = false
+        }
+    }
+
+    private suspend fun mergeRemoteSources(remoteSources: List<SourceSpec>) {
+        if (remoteSources.isEmpty()) return
+        val cur = settings.value
+        val ownKey = status.value?.channel?.takeIf { it.isNotBlank() } ?: cur.tracker
+        val existingByKey = cur.sources.associateBy { it.key.lowercase(Locale.ROOT) }.toMutableMap()
+        val newlyAdded = mutableListOf<SourceSpec>()
+        var changed = false
+        for (src in remoteSources) {
+            val k = src.key.lowercase(Locale.ROOT)
+            if (k.isBlank() || k == ownKey.lowercase(Locale.ROOT)) continue
+            val existing = existingByKey[k]
+            if (existing == null) {
+                val clean = src.copy(key = k, kind = "channel")
+                existingByKey[k] = clean
+                newlyAdded.add(clean)
+                changed = true
+            } else if (existing.alias.isBlank() && src.alias.isNotBlank()) {
+                existingByKey[k] = existing.copy(alias = src.alias)
+                changed = true
+            }
+        }
+        if (changed) {
+            val next = cur.copy(sources = existingByKey.values.toList())
+            runCatching { next.save(dataDir) }
+            settings.value = next
+            markOnboardingCompleted()
+            for (added in newlyAdded) {
+                val querySuffix = if (added.alias.isNotBlank()) {
+                    "?name=${URLEncoder.encode(added.alias, "UTF-8")}"
+                } else {
+                    ""
+                }
+                runCatching { worker.openUri("peartube://channel/${added.key}$querySuffix") }
+            }
+            refreshes.trySend(Unit)
+        }
+    }
+
+    private fun mergeRemoteWatchHistory(remoteWatch: Map<String, WatchProgress>) {
+        if (remoteWatch.isEmpty()) return
+        val current = watchHistory.value.toMutableMap()
+        var changed = false
+        for ((key, remoteProg) in remoteWatch) {
+            val localProg = current[key]
+            if (localProg == null || remoteProg.updatedAt > localProg.updatedAt) {
+                current[key] = remoteProg
+                changed = true
+            }
+        }
+        if (changed) {
+            watchHistory.value = current
+            historyWrites.trySend(current)
+        }
+    }
+
+    private suspend fun mergeRemoteDiscoverCreators(remoteCreators: List<DiscoverCreator>) {
+        if (remoteCreators.isEmpty() || status.value?.apiUrl.isNullOrBlank()) return
+        val current = discoverCreators.value
+        val existingIds = current.map { it.id }.toSet()
+        val existingUrls = current.map { it.url.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
+        var anyFollowed = false
+        for (creator in remoteCreators) {
+            val urlLower = creator.url.lowercase(Locale.ROOT)
+            if (creator.id in existingIds || (urlLower.isNotBlank() && urlLower in existingUrls)) continue
+            val target = creator.url.ifBlank { creator.id }
+            if (target.isBlank()) continue
+            loopbackApi.followDiscoverCreator(
+                url = target,
+                source = creator.source.ifBlank { null },
+                name = creator.name.ifBlank { null },
+                channelId = creator.channelId.ifBlank { null },
+                handle = creator.handle.ifBlank { null },
+            ).onSuccess { res ->
+                discoverCreators.value = res.creators
+                anyFollowed = true
+            }
+        }
+        if (anyFollowed && currentRoom.value == Room.Discover && discoverActiveTopic.value == null) {
+            loadDiscoverFeed(refresh = false)
+        }
+    }
+
+    private suspend fun mergeRemoteSoulseek(remote: AccountSoulseekConfig) {
+        if (status.value?.apiUrl.isNullOrBlank() || remote.username.isBlank()) return
+        val cur = soulseekSettings.value
+        val needsUpdate = cur.username != remote.username ||
+            cur.sharePublicMusic != remote.sharePublicMusic ||
+            (!cur.passwordSet && remote.password.isNotEmpty())
+        if (!needsUpdate) return
+        loopbackApi.updateSoulseekSettings(
+            username = remote.username,
+            password = remote.password.takeIf { it.isNotEmpty() },
+            sharePublicMusic = remote.sharePublicMusic,
+        ).onSuccess { updated ->
+            soulseekSettings.value = updated
+            refreshPlugins()
+        }
+    }
+
+    private fun mergeRemoteVisitedShelves(remoteShelves: List<VisitedShelf>) {
+        if (remoteShelves.isEmpty()) return
+        val merged = linkedMapOf<String, VisitedShelf>()
+        for (s in visitedShelves.value) {
+            merged[s.peer.lowercase(Locale.ROOT)] = s
+        }
+        var changed = false
+        for (rs in remoteShelves) {
+            val k = rs.peer.lowercase(Locale.ROOT)
+            if (k.isBlank()) continue
+            val existing = merged[k]
+            if (existing == null) {
+                merged[k] = rs
+                changed = true
+            } else if (rs.visitedAt > existing.visitedAt || rs.folderCount > existing.folderCount) {
+                merged[k] = existing.copy(
+                    folderCount = maxOf(existing.folderCount, rs.folderCount),
+                    visitedAt = maxOf(existing.visitedAt, rs.visitedAt),
+                )
+                changed = true
+            }
+        }
+        if (changed) {
+            val sorted = merged.values.sortedByDescending { it.visitedAt }.take(30)
+            visitedShelves.value = sorted
+            persistVisitedShelves(sorted)
+        }
+    }
+
+    private fun mergeRemoteNetworkPrefs(prefs: AccountNetworkPrefs) {
+        val cur = settings.value
+        if (cur.privateRouting == prefs.privateRouting &&
+            cur.relayThrough == prefs.relayThrough &&
+            cur.bootstrap == prefs.bootstrap
+        ) {
+            return
+        }
+        // Explicitly preserve hardware-local cacheMaxGb and lanDiscovery.
+        val next = cur.copy(
+            privateRouting = prefs.privateRouting,
+            relayThrough = prefs.relayThrough,
+            bootstrap = prefs.bootstrap,
+        )
+        runCatching { next.save(dataDir) }
+        settings.value = next
+        starts.trySend(next)
+    }
+
     private fun recordStatus(st: Status) {
         status.value = st
         networkHistory.value = networkHistory.value.append(st.downBps, st.upBps, maxSamples = 40)
@@ -3812,11 +4710,21 @@ class AppModel(private val app: Application) {
                     val st = async { worker.status() }
                     val en = async { worker.search() }
                     val id = async { runCatching { worker.identity(false) }.getOrNull() }
+                    val vt = async { runCatching { worker.vaultStatus() }.getOrNull() }
+                    val ac = async { runCatching { worker.accountSyncStatus() }.getOrNull() }
                     recordStatus(st.await())
                     val loaded = en.await()
                     entries.value = loaded
                     music.refreshEntries(loaded)
                     id.await()?.let { identity.value = it }
+                    vt.await()?.let {
+                        vaultStatus.value = it
+                        if (it.configured) markOnboardingCompleted()
+                    }
+                    ac.await()?.let { accountSyncStatus.value = it }
+                    if (loaded.isNotEmpty() || settings.value.hasSources) {
+                        markOnboardingCompleted()
+                    }
                 }
             }
         } catch (e: Exception) {

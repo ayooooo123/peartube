@@ -5,6 +5,7 @@ import android.app.PictureInPictureParams
 import android.app.RemoteAction
 import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
@@ -12,10 +13,10 @@ import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -24,9 +25,10 @@ import com.peartube.app.ui.App
 import com.peartube.app.ui.PearTubeTheme
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 import kotlin.math.roundToInt
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private lateinit var player: PlayerHost
     private var pipReceiverRegistered = false
 
@@ -43,6 +45,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeRef = WeakReference(this)
         val model = (application as PearTubeApp).model
         if (savedInstanceState == null) {
             handleIncomingIntent(intent, model)
@@ -57,11 +60,24 @@ class MainActivity : ComponentActivity() {
         setContent { PearTubeTheme { App(model, player) } }
     }
 
+    override fun onResume() {
+        super.onResume()
+        activeRef = WeakReference(this)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         val model = (application as PearTubeApp).model
         handleIncomingIntent(intent, model)
+    }
+
+    /** Runs a biometric/PIN prompt callback on the UI thread while this activity is alive. */
+    fun withBiometricActivity(action: (FragmentActivity) -> Unit) {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) action(this)
+        }
     }
 
     override fun onUserLeaveHint() {
@@ -214,6 +230,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (activeRef?.get() === this) {
+            activeRef = null
+        }
         unregisterPipReceiver()
         val model = (application as PearTubeApp).model
         model.previewPlayer.stop()
@@ -222,8 +241,22 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        @Volatile
+        private var activeRef: WeakReference<FragmentActivity>? = null
+
+        fun currentActivity(): FragmentActivity? {
+            val act = activeRef?.get() ?: return null
+            return if (act.isFinishing || act.isDestroyed) null else act
+        }
+
         private const val ACTION_PIP_REWIND = "com.peartube.app.action.PIP_REWIND"
         private const val ACTION_PIP_PLAY_PAUSE = "com.peartube.app.action.PIP_PLAY_PAUSE"
         private const val ACTION_PIP_FORWARD = "com.peartube.app.action.PIP_FORWARD"
     }
+}
+
+tailrec fun Context.findFragmentActivity(): FragmentActivity? = when (this) {
+    is FragmentActivity -> this
+    is ContextWrapper -> baseContext.findFragmentActivity()
+    else -> null
 }

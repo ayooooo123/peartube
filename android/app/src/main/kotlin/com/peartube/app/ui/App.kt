@@ -37,10 +37,12 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -64,6 +66,7 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -76,10 +79,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.MainActivity
 import com.peartube.app.Room
 import com.peartube.app.Screen
 import com.peartube.app.Status
 import com.peartube.app.VideoDisplayMode
+import com.peartube.app.findFragmentActivity
 import com.peartube.app.player.PlayerHost
 
 @Composable
@@ -102,8 +107,17 @@ fun App(model: AppModel, player: PlayerHost) {
     val showTonightsPick by model.showTonightsPick.collectAsState()
     val acquireJobs by model.acquireJobs.collectAsState()
     val downloads by model.downloads.collectAsState()
+    val vaultStatus by model.vaultStatus.collectAsState()
+    val vaultBusy by model.vaultBusy.collectAsState()
+    val onboardingCompleted by model.onboardingCompleted.collectAsState()
+    val pairStatus by model.pairStatus.collectAsState()
+    val pairBusy by model.pairBusy.collectAsState()
+    val showAddDevice by model.showAddDeviceSheet.collectAsState()
+    val showLinkDevice by model.showLinkDeviceSheet.collectAsState()
+    val pendingMigration by model.pendingLocalMigration.collectAsState()
     val error by model.error.collectAsState()
     val notice by model.notice.collectAsState()
+    val context = LocalContext.current
     val activeTransferCount = remember(acquireJobs, downloads) {
         acquireJobs.count { it.isActive } + downloads.size
     }
@@ -129,9 +143,11 @@ fun App(model: AppModel, player: PlayerHost) {
 
     BackHandler(
         enabled = !videoFullscreen && !videoPip && !showMusicPlayer &&
-            (peekTarget != null || showTonightsPick || showTvs || showHood || showAdd || screen != Screen.Main || room != Room.Home),
+            (showAddDevice || showLinkDevice || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
     ) {
         when {
+            showAddDevice -> model.closeAddDeviceSheet()
+            showLinkDevice -> model.closeLinkDeviceSheet()
             peekTarget != null -> model.closePeek()
             showTonightsPick -> model.showTonightsPick.value = false
             showTvs -> model.cancelCast()
@@ -192,6 +208,8 @@ fun App(model: AppModel, player: PlayerHost) {
                 AmbientRoomWash(room = room)
 
                 Column(Modifier.fillMaxSize()) {
+                    val vaultLockedBanner = vaultStatus.configured && vaultStatus.locked
+                    val hasTopBanner = error != null || vaultLockedBanner
                     error?.let { message ->
                         Row(
                             Modifier
@@ -210,72 +228,93 @@ fun App(model: AppModel, player: PlayerHost) {
                             CinemaIcon(CloseIcon, "Dismiss error", Ink) { model.error.value = null }
                         }
                     }
-                    AnimatedContent(
-                        targetState = screen,
-                        transitionSpec = {
-                            fadeIn(tween(160)) togetherWith fadeOut(tween(120))
-                        },
-                        modifier = Modifier.weight(1f),
-                        label = "PearTube screens",
-                    ) { current ->
-                        when (current) {
-                            Screen.Main -> {
-                                // Content fills full viewport & scrolls smoothly underneath floating transparent bars!
-                                Box(Modifier.fillMaxSize()) {
-                                    val effectiveTop = if (error == null) floatingTopInset else 58.dp
-                                    val homeHasHero = catalog.albums.isNotEmpty() || catalog.videos.isNotEmpty()
-                                    val homeTopPadding = if (homeHasHero && error == null) 0.dp else effectiveTop
-                                    val homeHeroTopInset = if (error == null) statusBarTop + 52.dp else 52.dp
-                                    when (room) {
-                                        Room.Home -> HomeScreen(
-                                            model = model,
-                                            catalog = catalog,
-                                            onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
-                                            onOpenTitle = { model.pushScreen(Screen.TitleDetail(it)) },
-                                            onOpenMusicPlayer = { model.pushScreen(Screen.MusicPlayerFull) },
-                                            topPadding = homeTopPadding,
-                                            heroTopInset = homeHeroTopInset,
-                                            bottomPadding = floatingBottomInset,
-                                        )
-                                        Room.Discover -> DiscoverScreen(
-                                            model = model,
-                                            catalog = catalog,
-                                            onOpenTitle = { model.pushScreen(Screen.TitleDetail(it)) },
-                                            topPadding = effectiveTop,
-                                            bottomPadding = floatingBottomInset,
-                                        )
-                                        Room.Library, Room.Listen, Room.Watch -> LibraryScreen(
-                                            model = model,
-                                            catalog = catalog,
-                                            onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
-                                            onOpenArtist = { model.pushScreen(Screen.ArtistDetail(it)) },
-                                            onOpenTitle = { model.pushScreen(Screen.TitleDetail(it)) },
-                                            topPadding = effectiveTop,
-                                            bottomPadding = floatingBottomInset,
-                                        )
-                                        Room.Search -> SearchScreen(
-                                            model = model,
-                                            catalog = catalog,
-                                            onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
-                                            onOpenTitle = { model.pushScreen(Screen.TitleDetail(it)) },
-                                            topPadding = effectiveTop,
-                                            bottomPadding = floatingBottomInset,
-                                        )
+                    if (!onboardingCompleted) {
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            WelcomeScreen(model)
+                        }
+                    } else {
+                        if (vaultLockedBanner) {
+                            VaultLockedBanner(
+                                busy = vaultBusy,
+                                pendingCount = vaultStatus.pendingCount,
+                                applyStatusBarPadding = error == null,
+                                onUnlock = {
+                                    val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
+                                    if (activity != null) {
+                                        model.unlockVaultWithBiometrics(activity)
+                                    } else {
+                                        model.pushScreen(Screen.Settings)
                                     }
+                                },
+                            )
+                            HorizontalDivider(color = Line.copy(alpha = 0.7f))
+                        }
+                        AnimatedContent(
+                            targetState = screen,
+                            transitionSpec = {
+                                fadeIn(tween(160)) togetherWith fadeOut(tween(120))
+                            },
+                            modifier = Modifier.weight(1f),
+                            label = "PearTube screens",
+                        ) { current ->
+                            when (current) {
+                                Screen.Main -> {
+                                    // Content fills full viewport & scrolls smoothly underneath floating transparent bars!
+                                    Box(Modifier.fillMaxSize()) {
+                                        val effectiveTop = if (!hasTopBanner) floatingTopInset else 58.dp
+                                        val homeHasHero = catalog.albums.isNotEmpty() || catalog.videos.isNotEmpty()
+                                        val homeTopPadding = if (homeHasHero && !hasTopBanner) 0.dp else effectiveTop
+                                        val homeHeroTopInset = if (!hasTopBanner) statusBarTop + 52.dp else 52.dp
+                                        when (room) {
+                                            Room.Home -> HomeScreen(
+                                                model = model,
+                                                catalog = catalog,
+                                                onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
+                                                onOpenTitle = { model.pushScreen(Screen.TitleDetail(it)) },
+                                                onOpenMusicPlayer = { model.pushScreen(Screen.MusicPlayerFull) },
+                                                topPadding = homeTopPadding,
+                                                heroTopInset = homeHeroTopInset,
+                                                bottomPadding = floatingBottomInset,
+                                            )
+                                            Room.Discover -> DiscoverScreen(
+                                                model = model,
+                                                catalog = catalog,
+                                                onOpenTitle = { model.pushScreen(Screen.TitleDetail(it)) },
+                                                topPadding = effectiveTop,
+                                                bottomPadding = floatingBottomInset,
+                                            )
+                                            Room.Library, Room.Listen, Room.Watch -> LibraryScreen(
+                                                model = model,
+                                                catalog = catalog,
+                                                onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
+                                                onOpenArtist = { model.pushScreen(Screen.ArtistDetail(it)) },
+                                                onOpenTitle = { model.pushScreen(Screen.TitleDetail(it)) },
+                                                topPadding = effectiveTop,
+                                                bottomPadding = floatingBottomInset,
+                                            )
+                                            Room.Search -> SearchScreen(
+                                                model = model,
+                                                catalog = catalog,
+                                                onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
+                                                onOpenTitle = { model.pushScreen(Screen.TitleDetail(it)) },
+                                                topPadding = effectiveTop,
+                                                bottomPadding = floatingBottomInset,
+                                            )
+                                        }
 
-                                    // Single-row contextual top header (zero permanent logo chrome stack)
-                                    val homeHeroBleed = room == Room.Home && homeHasHero && error == null
-                                    RoomTopBar(
-                                        room = room,
-                                        homeHasHero = homeHeroBleed,
-                                        status = status,
-                                        activeTransferCount = activeTransferCount,
-                                        applyStatusBarPadding = error == null,
-                                        onOpenAdd = { model.openAddSheet() },
-                                        onToggleSearch = { model.toggleSearchRoom() },
-                                        onOpenHood = { showHood = true },
-                                        modifier = Modifier.align(Alignment.TopCenter),
-                                    )
+                                        // Single-row contextual top header (zero permanent logo chrome stack)
+                                        val homeHeroBleed = room == Room.Home && homeHasHero && !hasTopBanner
+                                        RoomTopBar(
+                                            room = room,
+                                            homeHasHero = homeHeroBleed,
+                                            status = status,
+                                            activeTransferCount = activeTransferCount,
+                                            applyStatusBarPadding = !hasTopBanner,
+                                            onOpenAdd = { model.openAddSheet() },
+                                            onToggleSearch = { model.toggleSearchRoom() },
+                                            onOpenHood = { showHood = true },
+                                            modifier = Modifier.align(Alignment.TopCenter),
+                                        )
 
                                     // Floating Bottom Stack: Auto-Acquire banner + Cast bar + MiniPlayerDock + 3-Tab Spatial Capsule
                                     Column(
@@ -427,6 +466,7 @@ fun App(model: AppModel, player: PlayerHost) {
                             is Screen.Play -> Box(Modifier.fillMaxSize().background(Bg))
                         }
                     }
+                    }
                 }
                 SnackbarHost(
                     snackbar,
@@ -536,6 +576,87 @@ fun App(model: AppModel, player: PlayerHost) {
                 onDismiss = { model.showTonightsPick.value = false },
                 onOpenTitle = { model.pushScreen(Screen.TitleDetail(it)) },
                 onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
+            )
+        }
+        if (showAddDevice) {
+            AddDeviceSheet(
+                model = model,
+                onClose = model::closeAddDeviceSheet,
+            )
+        }
+        if (showLinkDevice) {
+            LinkDeviceSheet(
+                model = model,
+                onClose = model::closeLinkDeviceSheet,
+            )
+        }
+        val incomingRequest = pairStatus.pendingRequest
+        if (incomingRequest != null && !showAddDevice) {
+            IncomingPairApprovalDialog(
+                request = incomingRequest,
+                busy = pairBusy,
+                onApprove = { model.approvePairing(incomingRequest.requestId) },
+                onDeny = { model.denyPairing(incomingRequest.requestId) },
+            )
+        }
+        val migration = pendingMigration
+        if (migration != null) {
+            val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
+            LocalMigrationDialog(
+                migration = migration,
+                busy = pairBusy,
+                onImport = { model.resolveLocalMigration(importLocalItems = true, activity = activity) },
+                onReplace = { model.resolveLocalMigration(importLocalItems = false, activity = activity) },
+                onCancel = model::dismissLocalMigration,
+            )
+        }
+    }
+}
+
+@Composable
+private fun VaultLockedBanner(
+    busy: Boolean,
+    pendingCount: Int,
+    applyStatusBarPadding: Boolean,
+    onUnlock: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(CardElevated)
+            .then(if (applyStatusBarPadding) Modifier.statusBarsPadding() else Modifier)
+            .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = LockIcon,
+            contentDescription = null,
+            tint = Warn,
+            modifier = Modifier.size(16.dp),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = if (pendingCount > 0) {
+                "Vault locked · $pendingCount queued"
+            } else {
+                "Vault locked · Public playback active"
+            },
+            color = Ink,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(
+            onClick = onUnlock,
+            enabled = !busy,
+        ) {
+            Text(
+                text = if (busy) "Unlocking…" else "Unlock",
+                color = if (busy) Dim else BrandRing,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
             )
         }
     }

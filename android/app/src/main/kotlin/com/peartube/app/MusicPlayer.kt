@@ -590,6 +590,7 @@ class MusicPlayerController(
     private val fetchAutoplayTracks: suspend (TrackItem, Set<String>) -> List<TrackItem> = { _, _ -> emptyList() },
     private val onStartingMusic: () -> Unit,
     private val onPlaybackActiveChanged: (Boolean) -> Unit,
+    private val onStatePersisted: (MusicState) -> Unit = {},
 ) {
     private val stateFile = AtomicFile(File(dataDir, "music-state.json"))
     private val _state = MutableStateFlow(loadPersisted())
@@ -609,7 +610,8 @@ class MusicPlayerController(
         MusicQueue.fromJson(JSONObject(text))
     }.getOrDefault(MusicState())
 
-    private fun persist(snapshot: MusicState) {
+    private fun persist(snapshot: MusicState, notifyRemote: Boolean = true) {
+        if (notifyRemote) onStatePersisted(snapshot)
         scope.launch(Dispatchers.IO) {
             var stream: FileOutputStream? = null
             try {
@@ -621,6 +623,48 @@ class MusicPlayerController(
                 stream?.let(stateFile::failWrite)
             }
         }
+    }
+
+    /** Applies a newer music playback snapshot synced from another linked device without auto-playing. */
+    fun applyRemoteState(remote: AccountMusicState, availableEntries: List<Entry>) {
+        val cur = _state.value
+        if (cur.playing) return
+        if (remote.updatedAt <= cur.updatedAt) return
+        val byKey = availableEntries.associateBy { it.key }
+        val keys = if (remote.queueKeys.isNotEmpty()) remote.queueKeys else listOfNotNull(remote.trackKey.takeIf { it.isNotBlank() })
+        val items = keys.mapNotNull { key ->
+            val entry = byKey[key] ?: return@mapNotNull null
+            TrackItem(
+                entry = entry,
+                title = trackName(entry),
+                artist = entry.music?.artist.orEmpty(),
+                album = entry.title,
+                albumKey = "album:${entry.seriesKey.ifEmpty { entry.id }}",
+                hue = (sleeveHash(fold(entry.title)) % 360L).toInt(),
+                seed = sleeveHash(fold(entry.title)),
+                trackNo = trackNo(entry),
+                disc = entry.season,
+                track = entry.episode,
+            )
+        }
+        if (items.isEmpty()) return
+        val targetIndex = remote.index.coerceIn(0, items.lastIndex)
+        val restored = cur.copy(
+            queue = items,
+            order = items.indices.toList(),
+            index = targetIndex,
+            sourceLabel = items[targetIndex].album.ifBlank { items[targetIndex].title },
+            pausedForVideo = false,
+            positionMs = remote.positionMs.coerceAtLeast(0L),
+            playing = false,
+            buffering = false,
+            error = null,
+            audioCodec = null,
+            audioOutput = null,
+            updatedAt = remote.updatedAt,
+        )
+        _state.value = restored
+        persist(restored, notifyRemote = false)
     }
 
     fun showExternalResolving(placeholder: TrackItem) {

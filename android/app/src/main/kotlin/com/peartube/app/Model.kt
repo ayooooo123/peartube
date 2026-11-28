@@ -48,6 +48,8 @@ data class Settings(
         return copy(sources = updated)
     }
 
+    fun withoutMnemonic(): Settings = if (mnemonic.isEmpty()) this else copy(mnemonic = "")
+
     fun toJson(): JSONObject = JSONObject()
         .put("tracker", tracker)
         .apply { if (mnemonic.isNotEmpty()) put("mnemonic", mnemonic) }
@@ -105,6 +107,13 @@ data class Settings(
             else fromJson(JSONObject(file.readText()))
         } catch (_: Exception) {
             Settings()
+        }
+
+        fun scrubMnemonic(dir: File): Settings {
+            val loaded = load(dir)
+            val clean = loaded.withoutMnemonic()
+            if (clean != loaded) clean.save(dir)
+            return clean
         }
     }
 }
@@ -358,6 +367,8 @@ data class IdentityInfo(
     val role: String? = null,
     val writable: Boolean = false,
     val mnemonicSet: Boolean = false,
+    val vaultConfigured: Boolean = false,
+    val vaultLocked: Boolean = false,
     val mnemonic: String = "",
     val writers: List<WriterInfo> = emptyList(),
     val epoch: Long = 1L,
@@ -372,6 +383,8 @@ data class IdentityInfo(
                 role = json.optString("role").takeUnless { json.isNull("role") || it.isEmpty() },
                 writable = json.optBoolean("writable"),
                 mnemonicSet = json.optBoolean("mnemonicSet"),
+                vaultConfigured = json.optBoolean("vaultConfigured"),
+                vaultLocked = json.optBoolean("vaultLocked"),
                 mnemonic = json.optString("mnemonic"),
                 writers = if (arr == null) emptyList() else List(arr.length()) { WriterInfo.from(arr.getJSONObject(it)) },
                 epoch = json.optLong("epoch", 1L),
@@ -379,6 +392,458 @@ data class IdentityInfo(
             )
         }
     }
+}
+
+data class VaultSlotInfo(
+    val id: String,
+    val kind: String,
+    val label: String = "",
+    val createdAt: Long = 0L,
+    val kdf: String = "",
+    val salt: String? = null,
+    val iterations: Int? = null,
+    val credentialId: String? = null,
+    val rpId: String? = null,
+) {
+    companion object {
+        fun from(json: JSONObject) = VaultSlotInfo(
+            id = json.optString("id"),
+            kind = json.optString("kind"),
+            label = json.optString("label"),
+            createdAt = json.optLong("createdAt"),
+            kdf = json.optString("kdf"),
+            salt = json.optString("salt").takeUnless { json.isNull("salt") || it.isEmpty() },
+            iterations = if (json.has("iterations") && !json.isNull("iterations")) json.optInt("iterations") else null,
+            credentialId = json.optString("credentialId").takeUnless { json.isNull("credentialId") || it.isEmpty() },
+            rpId = json.optString("rpId").takeUnless { json.isNull("rpId") || it.isEmpty() },
+        )
+    }
+}
+
+data class VaultStatus(
+    val configured: Boolean = false,
+    val locked: Boolean = false,
+    val channelKey: String = "",
+    val ownerPublicKey: String = "",
+    val sealPublicKey: String = "",
+    val slots: List<VaultSlotInfo> = emptyList(),
+    val pendingCount: Int = 0,
+) {
+    companion object {
+        fun from(json: JSONObject?): VaultStatus {
+            if (json == null) return VaultStatus()
+            val slotsArr = json.optJSONArray("slots")
+            return VaultStatus(
+                configured = json.optBoolean("configured"),
+                locked = json.optBoolean("locked"),
+                channelKey = json.optString("channelKey"),
+                ownerPublicKey = json.optString("ownerPublicKey"),
+                sealPublicKey = json.optString("sealPublicKey"),
+                slots = if (slotsArr == null) emptyList() else List(slotsArr.length()) {
+                    VaultSlotInfo.from(slotsArr.getJSONObject(it))
+                },
+                pendingCount = json.optInt("pendingCount"),
+            )
+        }
+    }
+}
+
+data class VaultSetupResult(
+    val vmkHex: String = "",
+    val status: VaultStatus = VaultStatus(),
+) {
+    companion object {
+        fun from(json: JSONObject?): VaultSetupResult {
+            if (json == null) return VaultSetupResult()
+            return VaultSetupResult(
+                vmkHex = json.optString("vmkHex"),
+                status = VaultStatus.from(json.optJSONObject("status") ?: json),
+            )
+        }
+    }
+}
+
+data class VaultUnlockResult(
+    val status: VaultStatus = VaultStatus(),
+    val pending: List<JSONObject> = emptyList(),
+) {
+    companion object {
+        fun from(json: JSONObject?): VaultUnlockResult {
+            if (json == null) return VaultUnlockResult()
+            val arr = json.optJSONArray("pending")
+            val pendingList = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+            return VaultUnlockResult(
+                status = VaultStatus.from(json.optJSONObject("status") ?: json),
+                pending = pendingList,
+            )
+        }
+    }
+}
+
+data class AccountSyncStatus(
+    val open: Boolean = false,
+    val writable: Boolean = false,
+    val blindMirror: Boolean = false,
+    val accountKey: String = "",
+    val authenticatedPeers: Int = 0,
+    val recordCount: Int = 0,
+    val lastSyncAt: Long = 0L,
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountSyncStatus {
+            if (json == null) return AccountSyncStatus()
+            val peers = if (json.has("authenticatedPeers") && !json.isNull("authenticatedPeers")) {
+                json.optInt("authenticatedPeers", 0)
+            } else {
+                json.optInt("peers", 0)
+            }
+            return AccountSyncStatus(
+                open = json.optBoolean("open", false),
+                writable = json.optBoolean("writable", false),
+                blindMirror = json.optBoolean("blindMirror", false),
+                accountKey = json.optString("accountKey"),
+                authenticatedPeers = peers.coerceAtLeast(0),
+                recordCount = json.optInt("recordCount", 0).coerceAtLeast(0),
+                lastSyncAt = json.optLong("lastSyncAt", 0L).coerceAtLeast(0L),
+            )
+        }
+    }
+}
+
+data class AccountMusicState(
+    val trackKey: String = "",
+    val queueKeys: List<String> = emptyList(),
+    val index: Int = 0,
+    val positionMs: Long = 0L,
+    val updatedAt: Long = 0L,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("trackKey", trackKey)
+        .put("queueKeys", JSONArray(queueKeys))
+        .put("index", index)
+        .put("positionMs", positionMs)
+        .put("updatedAt", updatedAt)
+
+    companion object {
+        fun from(json: JSONObject?): AccountMusicState? {
+            if (json == null) return null
+            val trackKey = json.optString("trackKey")
+            val queueKeys = json.optJSONArray("queueKeys").strings()
+            if (trackKey.isBlank() && queueKeys.isEmpty()) return null
+            return AccountMusicState(
+                trackKey = trackKey,
+                queueKeys = queueKeys,
+                index = json.optInt("index", 0).coerceAtLeast(0),
+                positionMs = json.optLong("positionMs", 0L).coerceAtLeast(0L),
+                updatedAt = json.optLong("updatedAt", 0L).coerceAtLeast(0L),
+            )
+        }
+    }
+}
+
+data class AccountAccessKey(
+    val channel: String,
+    val epoch: Long,
+    val key: String,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("channel", channel)
+        .put("epoch", epoch)
+        .put("key", key)
+
+    companion object {
+        fun from(json: JSONObject?): AccountAccessKey? {
+            if (json == null) return null
+            val channel = json.optString("channel").trim().lowercase(Locale.ROOT)
+            val key = json.optString("key").trim().lowercase(Locale.ROOT)
+            val epoch = json.optLong("epoch", 0L)
+            if (channel.isEmpty() || key.isEmpty() || epoch < 1L) return null
+            return AccountAccessKey(channel = channel, epoch = epoch, key = key)
+        }
+    }
+}
+
+data class AccountSoulseekConfig(
+    val username: String = "",
+    val password: String = "",
+    val server: String = "",
+    val sharePublicMusic: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("username", username)
+        .put("password", password)
+        .put("server", server)
+        .put("sharePublicMusic", sharePublicMusic)
+
+    companion object {
+        fun from(json: JSONObject?): AccountSoulseekConfig? {
+            if (json == null) return null
+            val username = json.optString("username").trim()
+            val password = json.optString("password")
+            val server = json.optString("server").trim()
+            val share = json.optBoolean("sharePublicMusic", false)
+            if (username.isEmpty() && password.isEmpty() && server.isEmpty() && !share) return null
+            return AccountSoulseekConfig(
+                username = username,
+                password = password,
+                server = server,
+                sharePublicMusic = share,
+            )
+        }
+    }
+}
+
+data class AccountNetworkPrefs(
+    val privateRouting: Boolean = false,
+    val relayThrough: List<String> = emptyList(),
+    val bootstrap: List<String> = emptyList(),
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("privateRouting", privateRouting)
+        .put("relayThrough", JSONArray(relayThrough))
+        .put("bootstrap", JSONArray(bootstrap))
+
+    companion object {
+        fun from(json: JSONObject?): AccountNetworkPrefs? {
+            if (json == null) return null
+            return AccountNetworkPrefs(
+                privateRouting = json.optBoolean("privateRouting", false),
+                relayThrough = json.optJSONArray("relayThrough").strings(),
+                bootstrap = json.optJSONArray("bootstrap").strings(),
+            )
+        }
+    }
+}
+
+data class AccountState(
+    val sources: List<SourceSpec> = emptyList(),
+    val watchHistory: Map<String, WatchProgress> = emptyMap(),
+    val musicState: AccountMusicState? = null,
+    val discoverCreators: List<DiscoverCreator> = emptyList(),
+    val accessKeys: Map<String, AccountAccessKey> = emptyMap(),
+    val soulseek: AccountSoulseekConfig? = null,
+    val visitedShelves: List<VisitedShelf> = emptyList(),
+    val networkPrefs: AccountNetworkPrefs? = null,
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountState {
+            if (json == null) return AccountState()
+
+            val srcArr = json.optJSONArray("sources")
+            val parsedSources = if (srcArr == null) {
+                emptyList()
+            } else {
+                (0 until srcArr.length()).mapNotNull { idx ->
+                    srcArr.optJSONObject(idx)?.let(SourceSpec::from)?.takeIf { it.key.isNotBlank() }
+                }
+            }
+
+            val watchObj = json.optJSONObject("watchHistory")
+            val parsedWatch = buildMap {
+                if (watchObj != null) {
+                    val keys = watchObj.keys()
+                    while (keys.hasNext()) {
+                        val mapKey = keys.next()
+                        val item = watchObj.optJSONObject(mapKey) ?: continue
+                        val entryKey = item.optString("key")
+                            .ifBlank { item.optString("entryKey") }
+                            .ifBlank { mapKey }
+                        if (entryKey.isBlank()) continue
+                        val id = item.optString("id").ifBlank { entryKey }
+                        put(
+                            entryKey,
+                            WatchProgress(
+                                entryKey = entryKey,
+                                id = id,
+                                positionMs = item.optLong("positionMs", 0L).coerceAtLeast(0L),
+                                durationMs = item.optLong("durationMs", 0L).coerceAtLeast(0L),
+                                updatedAt = item.optLong("updatedAt", 0L).coerceAtLeast(0L),
+                            ),
+                        )
+                    }
+                }
+            }
+
+            val creatorsArr = json.optJSONArray("discoverCreators")
+            val parsedCreators = if (creatorsArr == null) {
+                emptyList()
+            } else {
+                (0 until creatorsArr.length()).mapNotNull { idx ->
+                    val obj = creatorsArr.optJSONObject(idx) ?: return@mapNotNull null
+                    val base = DiscoverCreator.from(obj)
+                    if (base.id.isBlank() && base.url.isBlank()) return@mapNotNull null
+                    val addedAt = obj.optLong("addedAt", 0L).coerceAtLeast(0L)
+                    if (base.followedAt == 0L && addedAt > 0L) {
+                        base.copy(followedAt = addedAt, followed = true)
+                    } else {
+                        base.copy(followed = true)
+                    }
+                }
+            }
+
+            val accessObj = json.optJSONObject("accessKeys")
+            val parsedAccess = buildMap {
+                if (accessObj != null) {
+                    val keys = accessObj.keys()
+                    while (keys.hasNext()) {
+                        val mapKey = keys.next()
+                        val ak = AccountAccessKey.from(accessObj.optJSONObject(mapKey)) ?: continue
+                        put(mapKey, ak)
+                    }
+                }
+            }
+
+            val shelvesArr = json.optJSONArray("visitedShelves")
+            val parsedShelves = if (shelvesArr == null) {
+                emptyList()
+            } else {
+                (0 until shelvesArr.length()).mapNotNull { idx ->
+                    shelvesArr.optJSONObject(idx)?.let(VisitedShelf::from)?.takeIf { it.peer.isNotBlank() }
+                }
+            }
+
+            return AccountState(
+                sources = parsedSources,
+                watchHistory = parsedWatch,
+                musicState = AccountMusicState.from(json.optJSONObject("musicState")),
+                discoverCreators = parsedCreators,
+                accessKeys = parsedAccess,
+                soulseek = AccountSoulseekConfig.from(json.optJSONObject("soulseek")),
+                visitedShelves = parsedShelves,
+                networkPrefs = AccountNetworkPrefs.from(json.optJSONObject("networkPrefs")),
+            )
+        }
+    }
+}
+
+data class PairPendingRequest(
+    val requestId: String,
+    val deviceName: String,
+    val sasCode: String,
+    val channelWriterKey: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject?): PairPendingRequest? {
+            if (json == null) return null
+            val requestId = json.optString("requestId")
+            val sasCode = json.optString("sasCode")
+            if (requestId.isBlank() && sasCode.isBlank()) return null
+            val writerKey = json.optString("channelWriterKey").ifBlank { json.optString("writerKey") }
+            return PairPendingRequest(
+                requestId = requestId,
+                deviceName = json.optString("deviceName").ifBlank { "New Device" },
+                sasCode = sasCode,
+                channelWriterKey = writerKey,
+            )
+        }
+    }
+}
+
+data class PairJoining(
+    val sasCode: String,
+    val deviceName: String = "",
+    val startedAt: Long = 0L,
+) {
+    companion object {
+        fun from(json: JSONObject?): PairJoining? {
+            if (json == null) return null
+            val sasCode = json.optString("sasCode")
+            if (sasCode.isBlank()) return null
+            return PairJoining(
+                sasCode = sasCode,
+                deviceName = json.optString("deviceName"),
+                startedAt = json.optLong("startedAt", 0L).coerceAtLeast(0L),
+            )
+        }
+    }
+}
+
+data class PairStatus(
+    val active: Boolean = false,
+    val sessionId: String = "",
+    val uri: String = "",
+    val code: String = "",
+    val expiresAt: Long = 0L,
+    val pendingRequest: PairPendingRequest? = null,
+    val joining: PairJoining? = null,
+) {
+    companion object {
+        fun from(json: JSONObject?): PairStatus {
+            if (json == null) return PairStatus()
+            return PairStatus(
+                active = json.optBoolean("active", false),
+                sessionId = json.optString("sessionId"),
+                uri = json.optString("uri"),
+                code = json.optString("code"),
+                expiresAt = json.optLong("expiresAt", 0L).coerceAtLeast(0L),
+                pendingRequest = PairPendingRequest.from(json.optJSONObject("pendingRequest")),
+                joining = PairJoining.from(json.optJSONObject("joining")),
+            )
+        }
+    }
+}
+
+data class PairJoinResult(
+    val paired: Boolean = false,
+    val sasCode: String = "",
+    val mnemonic: String = "",
+    val channelKey: String = "",
+    val accountKey: String = "",
+    val inviterName: String = "",
+    val reopenNeeded: Boolean = false,
+) {
+    companion object {
+        fun from(json: JSONObject?): PairJoinResult {
+            if (json == null) return PairJoinResult()
+            return PairJoinResult(
+                paired = json.optBoolean("paired", false),
+                sasCode = json.optString("sasCode"),
+                mnemonic = json.optString("mnemonic"),
+                channelKey = json.optString("channelKey"),
+                accountKey = json.optString("accountKey"),
+                inviterName = json.optString("inviterName"),
+                reopenNeeded = json.optBoolean("reopenNeeded", false),
+            )
+        }
+    }
+}
+
+data class ClaimDeviceResult(
+    val claimed: Boolean = false,
+    val reopenNeeded: Boolean = false,
+    val channel: String = "",
+    val writer: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject?): ClaimDeviceResult {
+            if (json == null) return ClaimDeviceResult()
+            return ClaimDeviceResult(
+                claimed = json.optBoolean("claimed", false),
+                reopenNeeded = json.optBoolean("reopenNeeded", false),
+                channel = json.optString("channel"),
+                writer = json.optString("writer"),
+            )
+        }
+    }
+}
+
+data class PendingLocalMigration(
+    val mnemonic: String,
+    val channelKey: String,
+    val accountKey: String = "",
+    val inviterName: String = "",
+    val deviceName: String = "",
+    val localChannelKey: String = "",
+    val localEntryCount: Int = 0,
+)
+
+private val SHORT_PAIR_CODE_RE = Regex("^PT-[0-9A-Za-z-]+$", RegexOption.IGNORE_CASE)
+
+fun isPairInviteInput(raw: String): Boolean {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return false
+    if (trimmed.startsWith("peartube://pair/", ignoreCase = true)) return true
+    return trimmed.length >= 20 && SHORT_PAIR_CODE_RE.matches(trimmed)
 }
 
 data class OpenUriResult(

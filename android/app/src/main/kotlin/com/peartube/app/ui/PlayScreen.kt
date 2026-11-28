@@ -241,7 +241,7 @@ fun VideoSessionHost(
                 durationMs = 0L,
                 buffering = false,
             )
-            model.recordWatchProgress(liveEntry, latestState.positionMs, latestState.durationMs)
+            model.recordWatchProgress(liveEntry, latestState.positionMs, latestState.durationMs, forceSync = true)
             onMiniCutoutChanged(null)
             val opened = handle
             handle = 0L
@@ -338,7 +338,7 @@ fun VideoSessionHost(
                     }
 
                     override fun stop() {
-                        model.recordWatchProgress(liveEntry, latestState.positionMs, latestState.durationMs)
+                        model.recordWatchProgress(liveEntry, latestState.positionMs, latestState.durationMs, forceSync = true)
                         activity.setImmersive(false, view)
                         model.closeVideo()
                     }
@@ -383,7 +383,7 @@ fun VideoSessionHost(
                 resumePending = false
                 NativePlayer.seek(h, resumePosition.coerceAtMost(st.durationMs))
             }
-            if (ticks++ % 16 == 0 || st.ended) model.recordWatchProgress(entry, st.positionMs, st.durationMs)
+            if (ticks++ % 16 == 0 || st.ended) model.recordWatchProgress(entry, st.positionMs, st.durationMs, forceSync = st.ended)
             target?.let {
                 val timeoutMs = if (st.buffering) 12_000L else 2_500L
                 if (!scrubbing && ((!st.buffering && abs(st.positionMs - it) < 1_500) || SystemClock.uptimeMillis() - seekedAt > timeoutMs)) target = null
@@ -448,7 +448,7 @@ fun VideoSessionHost(
         landscapeMode = !landscapeMode
     }
     fun leave() {
-        model.recordWatchProgress(entry, state.positionMs, state.durationMs)
+        model.recordWatchProgress(entry, state.positionMs, state.durationMs, forceSync = true)
         activity.setImmersive(false, view)
         activity.requestedOrientation = exitOrientation
         model.closeVideo()

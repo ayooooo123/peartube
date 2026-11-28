@@ -114,7 +114,9 @@ fun QrScannerView(onScanned: (String) -> Unit, onClose: () -> Unit) {
                                 val source = PlanarYUVLuminanceSource(bytes, outWidth, outHeight, 0, 0, outWidth, outHeight, false)
                                 val text = reader.decode(BinaryBitmap(HybridBinarizer(source)), hints).text.trim()
                                 val uri = android.net.Uri.parse(text)
-                                val valid = uri.scheme.equals("peartube", true) || ((uri.scheme.equals("https", true) || uri.scheme.equals("http", true)) && !uri.host.isNullOrBlank())
+                                val valid = uri.scheme.equals("peartube", true) ||
+                                    text.startsWith("PT-", ignoreCase = true) ||
+                                    ((uri.scheme.equals("https", true) || uri.scheme.equals("http", true)) && !uri.host.isNullOrBlank())
                                 if (valid && matched.compareAndSet(false, true)) {
                                     a.clearAnalyzer()
                                     ContextCompat.getMainExecutor(context).execute {

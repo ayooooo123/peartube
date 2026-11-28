@@ -1,10 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
+import { PAIR } from '../spec/protocols.js'
+import { openChannel } from '../src/control-channel.js'
+import { generateMnemonic } from '../src/mnemonic.js'
 import {
   computePairRequestMac,
   computePairSasCode,
@@ -148,5 +153,163 @@ test('Keet blind-pairing E2E: approve matches 4-digit SAS, transfers vault, deni
     rmSync(dirInv, { recursive: true, force: true })
     rmSync(dirCand, { recursive: true, force: true })
     rmSync(dirDeny, { recursive: true, force: true })
+  }
+})
+
+test('pairing candidate previously joined to another channel omits foreign writer key, syncs, and publishes after claim', async () => {
+  const testnet = await createTestnet(3)
+  const dirInv = mkdtempSync(join(tmpdir(), 'pt-pair-rejoin-inv-'))
+  const dirOther = mkdtempSync(join(tmpdir(), 'pt-pair-rejoin-other-'))
+  const dirCand = mkdtempSync(join(tmpdir(), 'pt-pair-rejoin-cand-'))
+  const dirLinked = mkdtempSync(join(tmpdir(), 'pt-pair-rejoin-linked-'))
+  let inviter = null
+  let other = null
+  let candidate = null
+  let linked = null
+  try {
+    inviter = await createNode({ storage: dirInv, mnemonic: PHRASE_OWNER, bootstrap: testnet.bootstrap })
+    other = await createNode({ storage: dirOther, mnemonic: generateMnemonic(12), bootstrap: testnet.bootstrap })
+    await inviter.publish(
+      { id: 'imdb:tt0000111', title: 'Inviter Movie', file: 'movie.mp4' },
+      Readable.from([b4a.from('inviter-video-bytes')])
+    )
+
+    candidate = await createNode({
+      storage: dirCand,
+      tracker: other.status().channel,
+      join: true,
+      bootstrap: testnet.bootstrap
+    })
+    await candidate.connectPeer(other.peerKey)
+    await candidate.channel.update()
+    const foreignLocalHex = b4a.toString(candidate.channel.local.key, 'hex')
+
+    const started = inviter.pairStart({ deviceName: 'Inviter Relay' })
+    const joinPromise = candidate.pairJoin({ uri: started.uri, deviceName: 'Previously Joined', timeoutMs: 20_000, applyNow: false })
+    const pending = await waitFor(() => inviter.pairStatus().pendingRequest, { label: 'Inviter sees previously-joined candidate' })
+    assert.equal(pending.channelWriterKey, '00'.repeat(32))
+    await inviter.pairApprove(pending.requestId)
+
+    const joined = await joinPromise
+    assert.equal(joined.paired, true)
+    assert.equal(joined.mnemonic, PHRASE_OWNER)
+    assert.equal(joined.channelKey, inviter.status().channel)
+
+    const invIdentity = await inviter.identity()
+    assert.equal(invIdentity.writers.some(w => w.key === foreignLocalHex), false)
+
+    await candidate.close()
+    candidate = null
+    linked = await createNode({ storage: dirLinked, mnemonic: joined.mnemonic, join: true, bootstrap: testnet.bootstrap })
+    assert.equal(linked.status().channel, inviter.status().channel)
+
+    await linked.connectPeer(inviter.peerKey)
+    const syncedEntries = await waitFor(async () => {
+      const list = await linked.search('imdb:tt0000111')
+      return list.length > 0 ? list : null
+    }, { label: 'Linked node syncs inviter catalog' })
+    assert.equal(syncedEntries[0].title, 'Inviter Movie')
+
+    const claimed = await linked.claimWithMnemonic(joined.mnemonic, { alias: 'Previously Joined' })
+    assert.equal(claimed.claimed, true)
+    assert.equal(claimed.reopenNeeded, false)
+    await linked.publish(
+      { id: 'imdb:tt0000222', title: 'Paired Candidate Movie', file: 'cand.mp4' },
+      Readable.from([b4a.from('candidate-video-bytes')])
+    )
+    const inviterSeen = await waitFor(async () => {
+      const list = await inviter.search('imdb:tt0000222')
+      return list.length > 0 ? list : null
+    }, { label: 'Inviter sees movie published by paired candidate' })
+    assert.equal(inviterSeen[0].title, 'Paired Candidate Movie')
+  } finally {
+    await Promise.allSettled([inviter?.close(), other?.close(), candidate?.close(), linked?.close(), testnet.destroy()])
+    rmSync(dirInv, { recursive: true, force: true })
+    rmSync(dirOther, { recursive: true, force: true })
+    rmSync(dirCand, { recursive: true, force: true })
+    rmSync(dirLinked, { recursive: true, force: true })
+  }
+})
+
+test('fresh-node pairJoin succeeds without pre-connecting and approve protects primary writer alias', async () => {
+  const testnet = await createTestnet(3)
+  try {
+    for (let i = 0; i < 5; i++) {
+      const dirInv = mkdtempSync(join(tmpdir(), `pt-pair-fresh-inv-${i}-`))
+      const dirCand = mkdtempSync(join(tmpdir(), `pt-pair-fresh-cand-${i}-`))
+      let inviter = null
+      let candidate = null
+      try {
+        inviter = await createNode({ storage: dirInv, mnemonic: PHRASE_OWNER, bootstrap: testnet.bootstrap })
+        candidate = await createNode({ storage: dirCand, bootstrap: testnet.bootstrap })
+        const started = inviter.pairStart({ deviceName: 'Inviter' })
+        const joinPromise = candidate.pairJoin({ uri: started.uri, deviceName: `Fresh-${i}`, timeoutMs: 15_000, applyNow: false })
+        const pending = await waitFor(() => inviter.pairStatus().pendingRequest, { label: `Inviter sees fresh candidate ${i}` })
+        await inviter.pairApprove(pending.requestId)
+        const joined = await joinPromise
+        assert.equal(joined.paired, true)
+        assert.equal(joined.mnemonic, PHRASE_OWNER)
+        assert.equal(joined.channelKey, inviter.status().channel)
+      } finally {
+        await Promise.allSettled([inviter?.close(), candidate?.close()])
+        rmSync(dirInv, { recursive: true, force: true })
+        rmSync(dirCand, { recursive: true, force: true })
+      }
+    }
+
+    const dirInv = mkdtempSync(join(tmpdir(), 'pt-pair-alias-inv-'))
+    const dirCand = mkdtempSync(join(tmpdir(), 'pt-pair-alias-cand-'))
+    let inviter = null
+    let candidate = null
+    let ctrl = null
+    try {
+      inviter = await createNode({ storage: dirInv, mnemonic: PHRASE_OWNER, bootstrap: testnet.bootstrap })
+      candidate = await createNode({ storage: dirCand, bootstrap: testnet.bootstrap })
+      const primaryKey = inviter.status().channel
+      const started = inviter.pairStart({ deviceName: 'Inviter' })
+      const invite = parsePairInvite(started.uri)
+      const keys = derivePairKeys(invite.inviteSecret)
+      const conn = await candidate.connectPeer(inviter.peerKey)
+      ctrl = await openChannel(conn, {
+        spec: PAIR,
+        label: 'DevicePair',
+        refused: 'Refused',
+        duplicate: 'Duplicate',
+        timedOut: 'Timed out'
+      }, 10_000)
+      const nonceC = randomBytes(32)
+      const mac = computePairRequestMac(keys.inviteAuthKey, {
+        sessionId: invite.sessionId,
+        candidatePub: candidate.swarm.keyPair.publicKey,
+        inviterPub: conn.remotePublicKey,
+        nonceC,
+        deviceName: 'GenesisOverwrite'
+      })
+      const callPromise = ctrl.call('request', {
+        sessionId: invite.sessionId,
+        nonceC,
+        mac,
+        deviceName: 'GenesisOverwrite',
+        channelWriterKey: b4a.from(primaryKey, 'hex'),
+        accountWriterKey: b4a.alloc(32)
+      }, 10_000)
+      const pending = await waitFor(() => inviter.pairStatus().pendingRequest, { label: 'Inviter sees genesis writerKey probe' })
+      assert.equal(pending.channelWriterKey, primaryKey)
+      await inviter.pairApprove(pending.requestId)
+      const decision = await callPromise
+      assert.equal(decision.approved, true)
+
+      const idInfo = await inviter.identity()
+      const primaryWriter = idInfo.writers.find(w => w.key === primaryKey)
+      assert.ok(primaryWriter)
+      assert.notEqual(primaryWriter.alias, 'GenesisOverwrite')
+    } finally {
+      ctrl?.close()
+      await Promise.allSettled([inviter?.close(), candidate?.close()])
+      rmSync(dirInv, { recursive: true, force: true })
+      rmSync(dirCand, { recursive: true, force: true })
+    }
+  } finally {
+    await testnet.destroy()
   }
 })

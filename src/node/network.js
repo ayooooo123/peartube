@@ -140,6 +140,7 @@ export async function createNetwork (ctx) {
   })
   const discoveries = new Map()
   const lanTopics = new Map()
+  const lastOverlayRefresh = new Map()
   // lanPeers declared above so swarm firewall yields to direct LAN sockets
   let lan = null
 
@@ -163,6 +164,21 @@ export async function createNetwork (ctx) {
     lanTopics.set(id, discKey)
     lan?.join(discKey)
   }
+
+  // Trigger an immediate upstream Hyperswarm discovery refresh on a joined topic (rate-limited per topic) so
+  // playback on a cold or stale client discovers a restarted or NAT-rebound relay without waiting 10 minutes.
+  function refreshOverlayTopic (id, { minIntervalMs = 5_000 } = {}) {
+    if (ctx.life.closing || ctx.life.suspended) return false
+    const disc = discoveries.get(id)
+    if (!disc?.refresh) return false
+    const now = Date.now()
+    if (now - (lastOverlayRefresh.get(id) || 0) < minIntervalMs) return false
+    lastOverlayRefresh.set(id, now)
+    disc.refresh().catch(() => {})
+    if (!dht && lanTopics.get(id)) lan?.join(lanTopics.get(id))
+    return true
+  }
+  const refreshAllOverlayTopics = opts => [...discoveries.keys()].reduce((n, id) => n + (refreshOverlayTopic(id, opts) ? 1 : 0), 0)
 
   // A topic only this LAN hears: the peers on it connect to each other here, and it is never announced on the DHT.
   function joinLanTopic (id, topic) {
@@ -189,6 +205,7 @@ export async function createNetwork (ctx) {
     discoveries.delete(id)
     overlayDiscKeys.delete(id)
     lanTopics.delete(id)
+    lastOverlayRefresh.delete(id)
     if (id.startsWith('source-swarm:')) ephemeralSources.delete(id.slice(13))
     if (discKey) {
       const scope = scopeOfOverlayId(id)
@@ -265,13 +282,7 @@ export async function createNetwork (ctx) {
     const topic = contentBucketTopic(sha256Hex)
     ctx.replication.registerTopic(topic, `bucket:${prefix}`)
     lan?.join(topic)
-    const entry = {
-      prefix,
-      topic,
-      server: wantServer,
-      client: wantClient,
-      session: swarm.join(topic, { server: wantServer, client: wantClient })
-    }
+    const entry = { prefix, topic, server: wantServer, client: wantClient, session: swarm.join(topic, { server: wantServer, client: wantClient }) }
     contentBuckets.set(prefix, entry)
     return entry
   }
@@ -292,6 +303,7 @@ export async function createNetwork (ctx) {
   // swarm, the LAN) serves any video it stores over that connection with no topic at all.
   const announced = new Map() // blobsHex -> { topic, session }, least recently served first
   const lookups = new Map() // the same, least recently read first
+  const lastLookupRefresh = new Map()
   const usable = hex => !dht && !ctx.life.closing && str(hex, HEX64)
   const holdsAll = hex => {
     const meta = ctx.blobs.cachedBlobs.get(hex)
@@ -301,6 +313,7 @@ export async function createNetwork (ctx) {
     const held = map.get(hex)
     if (!held) return
     map.delete(hex)
+    if (map === lookups) lastLookupRefresh.delete(hex)
     if (!announced.has(hex) && !lookups.has(hex)) {
       ctx.replication.unregisterTopic(held.topic, `watch:${hex}`)
     }
@@ -337,8 +350,17 @@ export async function createNetwork (ctx) {
     announced.set(hex, looked || joinTopic(hex, { server: true, client: false }))
   }
   function lookupContent (hex) {
-    if (!usable(hex) || announced.has(hex) || touch(lookups, hex)) return
+    if (!usable(hex) || announced.has(hex)) return
+    if (touch(lookups, hex)) {
+      const now = Date.now()
+      if (now - (lastLookupRefresh.get(hex) || 0) >= 5_000) {
+        lastLookupRefresh.set(hex, now)
+        lookups.get(hex)?.session.refresh?.().catch(() => {})
+      }
+      return
+    }
     if (lookups.size >= MAX_LOOKUPS) dropTopic(lookups, lookups.keys().next().value)
+    lastLookupRefresh.set(hex, Date.now())
     lookups.set(hex, joinTopic(hex, { server: false, client: true }))
   }
   // A title about to be read: find its peers, unless this node holds all of it.
@@ -509,13 +531,8 @@ export async function createNetwork (ctx) {
     connListeners,
     sample,
     discoveries,
-    joinOverlayTopic,
-    leaveOverlayTopic,
-    joinEphemeralSource,
-    leaveEphemeralSource,
-    joinContentBucket,
-    leaveContentBucket,
-    contentBuckets,
+    joinOverlayTopic, refreshOverlayTopic, refreshAllOverlayTopics, leaveOverlayTopic,
+    joinEphemeralSource, leaveEphemeralSource, joinContentBucket, leaveContentBucket, contentBuckets,
     announceContent,
     lookupContent,
     wantContent,

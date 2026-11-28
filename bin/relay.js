@@ -12,7 +12,7 @@ import { createAcquirer, publicJob } from '../src/acquire.js'
 import { createApi } from '../src/http.js'
 import { createMirrorHost } from '../src/mirror.js'
 import { createCastController } from '../src/cast.js'
-import { createSettings } from '../src/settings.js'
+import { createSettings, relayKeyPair } from '../src/settings.js'
 import { createDiscover } from '../src/discover.js'
 import { createMetaMirror } from '../src/meta-mirror.js'
 import { send as fetchArt } from '../src/art.js'
@@ -116,9 +116,7 @@ const state = {
   onSourcesChanged: saveSources,
   onMetaSourcesChanged: list => {
     const savedLocal = readSavedMetaChannelKey()
-    if (savedLocal && !list.some(s => s.key === savedLocal)) {
-      try { unlinkSync(metaChannelFile) } catch (err) { void err }
-    }
+    if (savedLocal && !list.some(s => s.key === savedLocal)) try { unlinkSync(metaChannelFile) } catch (err) { void err }
     try { settings.update({ metaSources: list.map(s => s.key) }) } catch (err) { void err }
   },
   fallbackStatus: { ...idleStatus(), tracker: cfg('channel') },
@@ -243,10 +241,7 @@ async function runAutoMirrorMetadata (node) {
   let metaKey = readSavedMetaChannelKey()
   let writable = false
   if (metaKey) {
-    try {
-      const src = await node.meta.addSource(metaKey)
-      writable = Boolean(src?.writable)
-    } catch (err) { void err }
+    try { writable = Boolean((await node.meta.addSource(metaKey))?.writable) } catch (err) { void err }
   }
   if (!writable) {
     const ch = await node.meta.createChannel({ alias: 'Local Relay' })
@@ -276,6 +271,7 @@ async function start () {
   const using = settings.snapshot()
   const node = await createNode({
     storage,
+    keyPair: relayKeyPair(storage),
     tracker: cfg('channel') || null,
     sources: loadSavedSources(),
     allowedPeers: list(cfg('allowedPeers')),
@@ -521,9 +517,7 @@ state.applySettings = changed => serial(async () => {
     if (has('globalSearch')) node.serveSearch(searchServe())
     if (has('metaSources') && node.meta) {
       const want = new Set(cfg('metaSources'))
-      for (const s of node.meta.listSources()) {
-        if (!want.has(s.key) && !s.writable) await node.meta.removeSource(s.key)
-      }
+      for (const s of node.meta.listSources()) if (!want.has(s.key) && !s.writable) await node.meta.removeSource(s.key)
       for (const key of want) await node.meta.addSource(key)
     }
     if (has('p2pOnlyMetadata')) node.meta?.setP2pOnly?.(cfg('p2pOnlyMetadata'))

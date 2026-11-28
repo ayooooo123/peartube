@@ -59,6 +59,83 @@ final class Worker {
         }
     }
 
+    func vaultStatus() async throws -> [String: Any] {
+        try await request("vaultStatus") as? [String: Any] ?? [:]
+    }
+
+    func vaultSetup(_ params: [String: Any]) async throws -> [String: Any] {
+        try await request("vaultSetup", params) as? [String: Any] ?? [:]
+    }
+
+    func vaultUnlock(_ params: [String: Any]) async throws -> [String: Any] {
+        try await request("vaultUnlock", params) as? [String: Any] ?? [:]
+    }
+
+    func vaultLock() async throws -> [String: Any] {
+        try await request("vaultLock") as? [String: Any] ?? [:]
+    }
+
+    func vaultSealPending(_ record: [String: Any]) async throws -> [String: Any] {
+        try await request("vaultSealPending", ["record": record]) as? [String: Any] ?? [:]
+    }
+
+    func accountSyncStatus() async throws -> AccountSyncStatus {
+        let raw = try await request("accountSyncStatus") as? [String: Any] ?? [:]
+        return AccountSyncStatus(raw)
+    }
+
+    func accountState() async throws -> AccountState {
+        let raw = try await request("accountState") as? [String: Any] ?? [:]
+        return AccountState(raw)
+    }
+
+    func accountPut(key: String, value: Any) async throws -> [String: Any] {
+        try await request("accountPut", ["key": key, "value": value]) as? [String: Any] ?? [:]
+    }
+
+    func accountDelete(key: String) async throws -> [String: Any] {
+        try await request("accountDelete", ["key": key]) as? [String: Any] ?? [:]
+    }
+
+    func pairStart(deviceName: String, ttlMs: Int = 300_000) async throws -> PairStatus {
+        let raw = try await request("pairStart", ["deviceName": deviceName, "ttlMs": ttlMs]) as? [String: Any] ?? [:]
+        return PairStatus(raw)
+    }
+
+    func pairCancel() async throws -> PairStatus {
+        let raw = try await request("pairCancel") as? [String: Any] ?? [:]
+        return PairStatus(raw)
+    }
+
+    func pairStatus() async throws -> PairStatus {
+        let raw = try await request("pairStatus") as? [String: Any] ?? [:]
+        return PairStatus(raw)
+    }
+
+    func pairApprove(requestId: String) async throws -> [String: Any] {
+        try await request("pairApprove", ["requestId": requestId]) as? [String: Any] ?? [:]
+    }
+
+    func pairDeny(requestId: String) async throws -> [String: Any] {
+        try await request("pairDeny", ["requestId": requestId]) as? [String: Any] ?? [:]
+    }
+
+    func pairJoin(uriOrCode: String, deviceName: String, applyNow: Bool = true) async throws -> PairJoinResult {
+        let trimmed = uriOrCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        var params: [String: Any] = ["deviceName": deviceName, "applyNow": applyNow]
+        if trimmed.lowercased().hasPrefix("peartube:") {
+            params["uri"] = trimmed
+        } else {
+            params["code"] = trimmed
+        }
+        let raw = try await request("pairJoin", params) as? [String: Any] ?? [:]
+        return PairJoinResult(raw)
+    }
+
+    func claimDevice(mnemonic: String, alias: String) async throws -> [String: Any] {
+        try await request("claimDevice", ["mnemonic": mnemonic, "alias": alias]) as? [String: Any] ?? [:]
+    }
+
     private func send(_ message: [String: Any]) {
         guard !closed else { return }
         do {

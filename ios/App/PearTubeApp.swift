@@ -34,7 +34,8 @@ struct RootView: View {
     var body: some View {
         ZStack {
             PTColor.bg.ignoresSafeArea()
-            if player.entry != nil { PlayerScreen(model: model, player: player) }
+            if !model.onboardingCompleted { WelcomeGateView(model: model) }
+            else if player.entry != nil { PlayerScreen(model: model, player: player) }
             else { MainShellView(model: model, music: music) }
         }
         .fullScreenCover(isPresented: $model.showMusicPlayer) {
@@ -42,6 +43,11 @@ struct RootView: View {
         }
         .sheet(isPresented: $model.showAdd) { AddToLibrarySheet(model: model) }
         .sheet(isPresented: $model.showSettings) { SettingsScreen(model: model) }
+        .sheet(isPresented: $model.showAddDevice) { AddDeviceSheet(model: model) }
+        .sheet(isPresented: $model.showLinkDevice) { LinkDeviceSheet(model: model) }
+        .sheet(item: $model.pendingLocalMigration) { migration in
+            LocalMigrationSheet(model: model, migration: migration)
+        }
         .sheet(isPresented: $model.showDiagnostics) { DiagnosticsScreen(model: model) }
         .sheet(isPresented: $model.showCast, onDismiss: { model.pendingCast = nil }) { CastScreen(model: model) }
         .sheet(isPresented: $model.showRemote) { RemoteScreen(model: model) }
@@ -49,11 +55,12 @@ struct RootView: View {
             QRScanner { value in
                 model.showScanner = false
                 Task {
-                    let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if lower.hasPrefix("peartube:") || lower.hasPrefix("http://") || lower.hasPrefix("https://") || (value.count == 64 && value.allSatisfy(\.isHexDigit)) {
-                        await model.openURI(value)
+                    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let lower = trimmed.lowercased()
+                    if lower.hasPrefix("peartube:") || lower.hasPrefix("pt-") || lower.hasPrefix("http://") || lower.hasPrefix("https://") || (trimmed.count == 64 && trimmed.allSatisfy(\.isHexDigit)) {
+                        await model.openURI(trimmed)
                     } else {
-                        await model.pairURI(value)
+                        await model.pairURI(trimmed)
                     }
                 }
             }

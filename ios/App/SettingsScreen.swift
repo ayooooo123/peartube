@@ -18,6 +18,8 @@ struct SettingsScreen: View {
     @State private var slskShare: Bool
     @State private var importer = false
     @State private var scanner = false
+    @State private var showAddDeviceSheet = false
+    @State private var showLinkDeviceSheet = false
     @State private var link = ""
     @State private var share: String?
     init(model: AppModel) {
@@ -44,6 +46,81 @@ struct SettingsScreen: View {
                 if let error = model.error {
                     Section { Text(error).foregroundStyle(.red).accessibilityIdentifier("settings.error"); Button("Dismiss Error") { model.error = nil } }
                 }
+                Section {
+                    HStack {
+                        Label("Account Sync", systemImage: model.accountSyncStatus.open ? "arrow.triangle.2.circlepath.circle.fill" : "arrow.triangle.2.circlepath.circle")
+                        Spacer()
+                        if model.vault.configured && model.vault.locked {
+                            Text("Locked").foregroundStyle(PTColor.warn)
+                        } else if model.accountSyncStatus.open {
+                            Text("\(plural(model.accountSyncStatus.recordCount, "item", "items")) · \(plural(model.accountSyncStatus.peers, "peer", "peers"))")
+                                .font(.caption)
+                                .foregroundStyle(PTColor.ok)
+                        } else {
+                            Text("Idle").foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("settings.account.syncStatus")
+
+                    let linkedWriters = model.identity.objects("writers")
+                    let localWriter = model.status.string("writer")
+                    let primaryChannel = model.status.string("channel")
+                    if linkedWriters.isEmpty {
+                        Text("Only this device is linked so far.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(linkedWriters, id: \.selfKey) { w in
+                            let key = w.string("key")
+                            let alias = w.string("alias")
+                            let role = w.string("role").isEmpty ? "owner" : w.string("role")
+                            let isThisDevice = !localWriter.isEmpty && key == localWriter
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(alias.isEmpty ? "Device \(key.prefix(8))" : alias)
+                                            .font(.subheadline.weight(.medium))
+                                        if isThisDevice {
+                                            Text("This device")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(PTColor.brandRing)
+                                        }
+                                    }
+                                    Text("\(role.capitalized) · \(key.prefix(12))…")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if !isThisDevice && key != primaryChannel {
+                                    Button("Revoke", role: .destructive) {
+                                        Task { await model.revokeLinkedWriter(key) }
+                                    }
+                                    .font(.caption)
+                                    .accessibilityIdentifier("settings.device.revoke.\(key)")
+                                }
+                            }
+                        }
+                    }
+
+                    Button {
+                        model.pairError = nil
+                        showAddDeviceSheet = true
+                    } label: {
+                        Label("Add a Device", systemImage: "qrcode")
+                    }
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("settings.account.addDevice")
+
+                    Button {
+                        model.pairError = nil
+                        model.linkDeviceInitialCode = ""
+                        showLinkDeviceSheet = true
+                    } label: {
+                        Label("Link Existing Device", systemImage: "link.badge.plus")
+                    }
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("settings.account.linkDevice")
+                } header: { Text("Account & Devices") } footer: { Text("Pair another phone, Mac, or home relay with a 5-minute QR code and 4-digit verification check. Your channels, watch progress, music queue, and creators sync end-to-end.") }
                 Section("Open a Link or Key") {
                     TextField("peartube://… or 64-hex key", text: $link).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.uri")
                     HStack {
@@ -57,6 +134,69 @@ struct SettingsScreen: View {
                     TextField("Channels, one per line", text: $sources, axis: .vertical).lineLimit(3...8).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.sources")
                     TextField("12-word recovery phrase (link account)", text: $mnemonic, axis: .vertical).lineLimit(2...4).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.mnemonic")
                 } header: { Text("Channels & Account") } footer: { Text("Use 64-hex channel keys, peartube://channel/<key>?name=Alias links, or your 12-word recovery phrase.") }
+                Section {
+                    if !model.vault.configured {
+                        HStack {
+                            Label("Vault Protection", systemImage: "lock.open")
+                            Spacer()
+                            Text("Not enabled").foregroundStyle(.secondary)
+                        }
+                        Button {
+                            Task {
+                                await model.enableBiometricVault()
+                                syncFields()
+                            }
+                        } label: {
+                            HStack {
+                                if model.vaultBusy { ProgressView().controlSize(.small) }
+                                Text("Enable \(VaultKeychain.biometryLabel) / Passcode Lock")
+                            }
+                        }
+                        .disabled(model.vaultBusy || model.busy)
+                        .accessibilityIdentifier("settings.vault.enable")
+                    } else if model.vault.locked {
+                        HStack {
+                            Label("Vault Status", systemImage: "lock.fill")
+                            Spacer()
+                            Text("Locked").foregroundStyle(PTColor.warn)
+                        }
+                        if model.vault.pendingCount > 0 {
+                            LabeledContent("Pending Sealed Updates", value: String(model.vault.pendingCount))
+                        }
+                        Button {
+                            Task { await model.unlockVaultWithBiometrics() }
+                        } label: {
+                            HStack {
+                                if model.vaultBusy { ProgressView().controlSize(.small) }
+                                Text("Unlock with \(VaultKeychain.biometryLabel) / Passcode")
+                            }
+                        }
+                        .disabled(model.vaultBusy || model.busy)
+                        .accessibilityIdentifier("settings.vault.unlock")
+                    } else {
+                        HStack {
+                            Label("Vault Status", systemImage: "checkmark.shield.fill")
+                            Spacer()
+                            Text("Unlocked").foregroundStyle(PTColor.ok)
+                        }
+                        if !model.vault.slots.isEmpty {
+                            LabeledContent("Unlock Methods", value: model.vault.slots.map(\.label).joined(separator: ", "))
+                        }
+                        Button(role: .destructive) {
+                            Task { await model.lockVaultNow() }
+                        } label: {
+                            HStack {
+                                if model.vaultBusy { ProgressView().controlSize(.small) }
+                                Text("Lock Vault Now")
+                            }
+                        }
+                        .disabled(model.vaultBusy || model.busy)
+                        .accessibilityIdentifier("settings.vault.lock")
+                    }
+                    if let vaultError = model.vaultError {
+                        Text(vaultError).font(.caption).foregroundStyle(PTColor.bad).accessibilityIdentifier("settings.vault.error")
+                    }
+                } header: { Text("Vault & Biometric Lock") } footer: { Text("Encrypts your recovery phrase in vault.enc using the iOS Keychain. Secret keys are wiped from memory immediately when the app enters the background while music, casting, and downloads keep running.") }
                 if !model.sources.isEmpty || !model.discovered.isEmpty {
                     Section("Channels & Sources") {
                         ForEach(model.sources, id: \.selfKey) { source in
@@ -152,16 +292,26 @@ struct SettingsScreen: View {
             .task {
                 model.soulseekSettingsMessage = nil
                 model.soulseekSettingsError = nil
+                model.vaultError = nil
+                await model.refreshVaultStatus()
+                await model.refreshAccountSyncStatus()
+                await model.refreshPairStatus()
                 await model.loadSoulseekSettings()
                 slskUser = model.soulseekSettings.user
                 slskShare = model.soulseekSettings.share
+                syncFields()
             }
         }
         .fileImporter(isPresented: $importer, allowedContentTypes: [UTType(filenameExtension: "sf2") ?? .data], allowsMultipleSelection: false) { result in
             switch result { case .success(let urls): if let url = urls.first { Task { await model.importSoundfont(url) } }; case .failure(let error): model.error = error.localizedDescription }
         }
         .sheet(isPresented: $scanner) { QRScanner { uri in scanner = false; Task { await model.openURI(uri); syncFields() } } }
+        .sheet(isPresented: $showAddDeviceSheet) { AddDeviceSheet(model: model) }
+        .sheet(isPresented: $showLinkDeviceSheet) { LinkDeviceSheet(model: model) }
         .sheet(isPresented: Binding(get: { share != nil }, set: { if !$0 { share = nil } })) { if let share { ShareQR(uri: share) } }
+        .onChange(of: model.pendingLocalMigration?.id) { _, id in
+            if id != nil { dismiss() }
+        }
     }
     private func syncFields() { tracker = model.settings.tracker; mnemonic = model.settings.mnemonic; sources = model.settings.sources.map(\.key).joined(separator: "\n") }
 }

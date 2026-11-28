@@ -377,3 +377,41 @@ test('Bug 14: privateRouting syncs Account Autobee and short-code PT-... pairing
     rmSync(dirCand, { recursive: true, force: true })
   }
 })
+
+test('resume() with non-empty sealed-pending and unlocked vault flushes without deadlocking', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-acc-resume-pending-'))
+  let node = null
+  try {
+    node = await createNode({ storage: dir, mnemonic: PHRASE_A, bootstrap: [] })
+    node.setupVault({ passphrase: 'resume-pending-passphrase', iterations: 10_000 })
+    node.lockVault()
+
+    node.sealPending({ type: 'put', key: 'shelf:resumepeer', value: { peer: 'resumepeer', visitedAt: 4242 } })
+    assert.equal(node.vaultStatus().pendingCount, 1)
+
+    await node.suspend()
+    node.unlockVault({ passphrase: 'resume-pending-passphrase' })
+
+    let timer = null
+    try {
+      await Promise.race([
+        node.resume(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('node.resume() deadlocked')), 10_000) })
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+
+    assert.equal(node.vaultStatus().pendingCount, 0)
+    const st = await node.accountState()
+    assert.equal(st.visitedShelves.length, 1)
+    assert.equal(st.visitedShelves[0].peer, 'resumepeer')
+    assert.equal(st.visitedShelves[0].visitedAt, 4242)
+
+    await node.close()
+    node = null
+  } finally {
+    await node?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -19,6 +19,7 @@ import {
   matchBucketHit, mirrorMetaLanding, openSnapshotBee, pad5, parseMetaSpec, registerKnownMetaCores,
   seedMetaSource
 } from './meta-helpers.js'
+import { createMetaPeerMesh } from '../meta-peer.js'
 
 export { makeMetaApply } from './meta-helpers.js'
 
@@ -39,13 +40,9 @@ export async function createMeta (ctx) {
 
   function sourceView (src) {
     return {
-      key: src.key,
-      uri: formatMetaUri(src.key, src.alias),
-      alias: src.alias,
-      writable: Boolean(src.bee.writable),
-      writerKey: b4a.toString(src.bee.local.key, 'hex'),
-      seedFull: Boolean(src.seedFull || globalSeedFull),
-      active: true
+      key: src.key, uri: formatMetaUri(src.key, src.alias), alias: src.alias,
+      writable: Boolean(src.bee.writable), writerKey: b4a.toString(src.bee.local.key, 'hex'),
+      seedFull: Boolean(src.seedFull || globalSeedFull), active: true
     }
   }
 
@@ -148,11 +145,7 @@ export async function createMeta (ctx) {
       }
       return sourceView(existing)
     }
-    const src = await openMetaSource({
-      key: parsed.key,
-      alias: parsed.alias,
-      seedFull: Boolean(parsed.seedFull)
-    })
+    const src = await openMetaSource({ key: parsed.key, alias: parsed.alias, seedFull: Boolean(parsed.seedFull) })
     return sourceView(src)
   }
 
@@ -274,14 +267,8 @@ export async function createMeta (ctx) {
     const blobs = new Hyperblobs(shard.core, { blockSize: ART_BLOB_BLOCK_SIZE })
     const blob = await blobs.put(buf)
     const ptr = {
-      shardId: shard.shardId,
-      blockOffset: blob.blockOffset,
-      blockLength: blob.blockLength,
-      byteOffset: blob.byteOffset,
-      byteLength: blob.byteLength,
-      width,
-      height,
-      mime: mimeCode
+      shardId: shard.shardId, blockOffset: blob.blockOffset, blockLength: blob.blockLength,
+      byteOffset: blob.byteOffset, byteLength: blob.byteLength, width, height, mime: mimeCode
     }
     await appendMeta(src, { type: 'putArt', hash, ptr })
     return { hash, ptr, deduplicated: false }
@@ -335,13 +322,15 @@ export async function createMeta (ctx) {
     }
   }
 
-  async function getArt (hashHex) {
+  const orderedSources = () => [...sources.values()].sort((a, b) => Number(Boolean(b.bee.writable)) - Number(Boolean(a.bee.writable)))
+
+  async function localGetArt (hashHex) {
     const hash = String(hashHex || '').trim().toLowerCase()
     if (!str(hash, HEX64)) throw new Error('Artwork hash must be 64 hex characters')
     const diskHit = artCache.get(hash)
     if (diskHit) return diskHit
     let mismatchErr = null
-    for (const src of sources.values()) {
+    for (const src of orderedSources()) {
       await applied(src.bee)
       const artNode = await src.bee.view.get(b4a.from(`art/${hash}`), { timeout: READ_TIMEOUT_MS }).catch(() => null)
       if (!artNode) continue
@@ -389,10 +378,10 @@ export async function createMeta (ctx) {
     return { removed: true, key }
   }
 
-  async function getCard (id) {
+  async function localGetCard (id) {
     const cid = canonicalMetaId(id)
     if (!cid) return null
-    for (const src of sources.values()) {
+    for (const src of orderedSources()) {
       await applied(src.bee)
       const n = await src.bee.view.get(b4a.from(`card/${cid}`), { timeout: READ_TIMEOUT_MS }).catch(() => null)
       if (n) return { ...decodeCard(n.value), source: src.key }
@@ -400,16 +389,38 @@ export async function createMeta (ctx) {
     return null
   }
 
-  async function getDetail (id) {
+  async function localGetDetail (id) {
     const cid = canonicalMetaId(id)
     if (!cid) return null
-    for (const src of sources.values()) {
+    for (const src of orderedSources()) {
       await applied(src.bee)
       const n = await src.bee.view.get(b4a.from(`detail/${cid}`), { timeout: READ_TIMEOUT_MS }).catch(() => null)
       if (n) return { ...decodeDetail(n.value), source: src.key }
     }
     return null
   }
+
+  const peerMesh = createMetaPeerMesh({
+    peerConnections: () => ctx.net.peerConns,
+    connListeners: ctx.net.connListeners,
+    allowConn: conn => !ctx.replication.isSearchOnlyConn?.(conn),
+    localGetCard, localGetDetail, localGetArt, artCache
+  })
+
+  function isBootstrappingSource () {
+    const now = Date.now()
+    for (const src of sources.values()) {
+      if (src.bee.writable || (src.bee.view.head()?.length || 0) > 0) continue
+      if (ctx.net.peerConns.size === 0) return true
+      if (!src.syncStart) src.syncStart = now
+      if (now - src.syncStart < 10_000) return true
+    }
+    return false
+  }
+
+  const getCard = async id => (await localGetCard(id)) || (isBootstrappingSource() ? null : peerMesh.queryCard(id))
+  const getDetail = async id => (await localGetDetail(id)) || (isBootstrappingSource() ? null : peerMesh.queryDetail(id))
+  const getArt = async hashHex => (await localGetArt(hashHex)) || (isBootstrappingSource() ? null : peerMesh.queryArt(hashHex))
 
   async function listCards (metaKey) {
     const src = requireSource(metaKey)
@@ -486,6 +497,7 @@ export async function createMeta (ctx) {
   async function close () {
     if (closed) return
     closed = true
+    peerMesh.close()
     ctx.net.connListeners.delete(onConn)
     const shardList = [...openShards.values()]
     openShards.clear()
@@ -501,6 +513,7 @@ export async function createMeta (ctx) {
     createChannel, addSource, removeSource, listSources, grantWriter, revokeWriter,
     putArt, putCard, putDetail, removeKey, publishSearchSnapshot,
     getCard, getDetail, getArt, getList, listCards, searchIndex,
+    peerStats: () => peerMesh.stats(),
     isP2pOnly: () => p2pOnly,
     setP2pOnly: on => { p2pOnly = Boolean(on); return p2pOnly },
     isSeedFull: () => globalSeedFull,

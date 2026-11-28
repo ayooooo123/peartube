@@ -320,9 +320,8 @@ async function openNode ({
   }
 
   // Suspends swarm sockets before parking RocksDB + CORESTORE flock so iOS never slaughters backgrounded worklets.
-  // Secret vault keys are zeroized immediately on suspend even before sockets/storage park.
+  // Unlocked vault keys stay in RAM across brief suspend/resume cycles; close() and explicit lockVault() zeroize them.
   function suspend () {
-    ctx.identity.lockVault()
     return inOrder(async () => {
       if (ctx.life.closing || ctx.life.suspended) return
       ctx.life.suspended = true
@@ -486,6 +485,8 @@ async function openNode ({
     onVaultLock: ctx.identity.onVaultLock,
     onVaultUnlock: ctx.identity.onVaultUnlock,
     accountState: ctx.account.state,
+    accountGet: ctx.account.get,
+    accountMergePlan: ctx.account.mergePlan,
     accountPut: ctx.account.put,
     accountDelete: ctx.account.del,
     accountClaimDevice: ctx.account.claimDevice,

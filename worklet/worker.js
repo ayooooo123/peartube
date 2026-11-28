@@ -345,14 +345,20 @@ const methods = {
   vaultSealPending: async ({ record } = {}) => (await current()).sealPending(record),
   accountSyncStatus: async () => (await current()).accountSyncStatus(),
   accountState: async () => (await current()).accountState(),
+  accountGet: async ({ key } = {}) => (await current()).accountGet(key),
+  accountMergePlan: async ({ localSnapshot, local } = {}) => (await current()).accountMergePlan(localSnapshot ?? local ?? {}),
   accountPut: async ({ key, value } = {}) => {
-    const res = await (await current()).accountPut(key, value)
-    send({ event: 'account' })
+    const n = await current()
+    const res = await n.accountPut(key, value)
+    if (res?.queued) send({ event: 'vault', vault: n.vaultStatus() })
+    else send({ event: 'account' })
     return res
   },
   accountDelete: async ({ key } = {}) => {
-    const res = await (await current()).accountDelete(key)
-    send({ event: 'account' })
+    const n = await current()
+    const res = await n.accountDelete(key)
+    if (res?.queued) send({ event: 'vault', vault: n.vaultStatus() })
+    else send({ event: 'account' })
     return res
   },
   pairStart: async params => (await current()).pairStart(params),
@@ -441,11 +447,6 @@ Bare.on('uncaughtException', fatal).on('unhandledRejection', fatal)
 // on by then.
 let suspending = null
 Bare.on('suspend', linger => {
-  // Zeroize secret vault keys immediately on suspend, before the linger window, even if media stays active.
-  if (node?.vaultStatus?.().configured) {
-    const st = node.lockVault()
-    send({ event: 'vault', vault: st })
-  }
   // A second suspend before the resume must not leave the first timer behind.
   clearTimeout(suspending)
   suspending = setTimeout(() => {

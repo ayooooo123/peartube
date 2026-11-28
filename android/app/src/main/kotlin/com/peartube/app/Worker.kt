@@ -179,6 +179,9 @@ class Worker(context: Context) {
     suspend fun accountState(): AccountState =
         AccountState.from(call("accountState") as? JSONObject)
 
+    suspend fun accountMergePlan(localSnapshot: JSONObject): AccountMergePlan =
+        AccountMergePlan.from(call("accountMergePlan", JSONObject().put("localSnapshot", localSnapshot)) as? JSONObject)
+
     suspend fun accountPut(key: String, value: JSONObject): JSONObject =
         (call("accountPut", JSONObject().put("key", key).put("value", value)) as? JSONObject) ?: JSONObject()
 

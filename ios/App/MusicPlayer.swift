@@ -352,6 +352,8 @@ final class MusicController: ObservableObject {
     func loadPersisted(_ state: PersistedMusicState) {
         engine.shuffle = state.shuffle
         engine.repeatMode = state.repeatMode
+        engine.pausedForVideo = state.pausedForVideo
+        engine.finished = state.finished
         updatedAt = state.updatedAt
         persistedPending = state
         syncPublished()
@@ -371,13 +373,28 @@ final class MusicController: ObservableObject {
     }
 
     /// Applies a newer music queue snapshot received from Account Sync when local audio is idle.
+    func applySyncedState(_ state: AccountMusicState, catalog: LibraryCatalog) {
+        applySyncedState(state.toPersistedMusicState(), catalog: catalog)
+    }
+
     func applySyncedState(_ state: PersistedMusicState, catalog: LibraryCatalog) {
         guard !isPlaying, state.updatedAt > updatedAt else { return }
         persistedPending = state
-        engine.shuffle = state.shuffle
-        engine.repeatMode = state.repeatMode
         updatedAt = state.updatedAt
-        if !catalog.tracks.isEmpty && !state.queueKeys.isEmpty {
+        if audioPlayer.entry != nil {
+            audioPlayer.close(deactivateAudioSession: false)
+        }
+        if state.queueKeys.isEmpty {
+            engine.stop()
+            engine.shuffle = state.shuffle
+            engine.repeatMode = state.repeatMode
+            engine.pausedForVideo = state.pausedForVideo
+            engine.finished = state.finished
+            parkedPositionMs = 0
+            positionMs = 0
+            durationMs = 0
+            restored = true
+        } else if !catalog.tracks.isEmpty {
             restored = true
             engine.restore(from: state, catalog: catalog)
             if engine.hasQueue {
@@ -385,6 +402,10 @@ final class MusicController: ObservableObject {
                 positionMs = parkedPositionMs
             }
         } else {
+            engine.shuffle = state.shuffle
+            engine.repeatMode = state.repeatMode
+            engine.pausedForVideo = state.pausedForVideo
+            engine.finished = state.finished
             restored = false
         }
         syncPublished()

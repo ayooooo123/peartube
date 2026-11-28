@@ -370,6 +370,26 @@ final class MusicController: ObservableObject {
         syncPublished()
     }
 
+    /// Applies a newer music queue snapshot received from Account Sync when local audio is idle.
+    func applySyncedState(_ state: PersistedMusicState, catalog: LibraryCatalog) {
+        guard !isPlaying, state.updatedAt > updatedAt else { return }
+        persistedPending = state
+        engine.shuffle = state.shuffle
+        engine.repeatMode = state.repeatMode
+        updatedAt = state.updatedAt
+        if !catalog.tracks.isEmpty && !state.queueKeys.isEmpty {
+            restored = true
+            engine.restore(from: state, catalog: catalog)
+            if engine.hasQueue {
+                parkedPositionMs = max(0, state.positionMs)
+                positionMs = parkedPositionMs
+            }
+        } else {
+            restored = false
+        }
+        syncPublished()
+    }
+
     func playTrackList(_ tracks: [TrackRow], startIndex: Int? = nil, sourceLabel: String, shuffleOn: Bool? = nil) {
         guard let track = engine.playTrackList(tracks, startIndex: startIndex, sourceLabel: sourceLabel, shuffleOn: shuffleOn) else { return }
         openAndPlay(track, at: 0)

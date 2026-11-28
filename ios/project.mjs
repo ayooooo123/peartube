@@ -27,13 +27,14 @@ const config = {
         FRAMEWORK_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/build/$(PLATFORM_NAME)/Frameworks'],
         LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/build/$(PLATFORM_NAME)'],
         SWIFT_OBJC_BRIDGING_HEADER: 'Runtime/PearTube-Bridging-Header.h',
-        OTHER_LDFLAGS: ['$(inherited)', '-framework BareKit', '-lpeartube_ios', '-lc++', '-liconv', '-lz', '-framework AVFoundation', '-framework AudioToolbox', '-framework CoreAudio', '-framework CoreMedia', '-framework CoreVideo', '-framework QuartzCore', '-framework CoreGraphics', '-framework Foundation', '-framework UIKit', '-framework Security', '-framework VideoToolbox', '-framework SystemConfiguration'],
+        OTHER_LDFLAGS: ['$(inherited)', '-framework BareKit', '-lpeartube_ios', '-lc++', '-liconv', '-lz', '-framework AVFoundation', '-framework AudioToolbox', '-framework CoreAudio', '-framework CoreMedia', '-framework CoreVideo', '-framework QuartzCore', '-framework CoreGraphics', '-framework Foundation', '-framework UIKit', '-framework Security', '-framework LocalAuthentication', '-framework VideoToolbox', '-framework SystemConfiguration'],
         LD_RUNPATH_SEARCH_PATHS: ['$(inherited)', '@executable_path/Frameworks']
       } },
       info: { path: 'build/Info.plist', properties: {
         CFBundleDisplayName: 'PearTube', CFBundleVersion: '$(CURRENT_PROJECT_VERSION)', CFBundleShortVersionString: '$(MARKETING_VERSION)',
         UILaunchScreen: {}, NSLocalNetworkUsageDescription: 'PearTube discovers nearby peers and TV receivers on your Wi-Fi network.',
         NSCameraUsageDescription: 'Scan PearTube channel and TV pairing QR codes.',
+        NSFaceIDUsageDescription: 'Unlock your PearTube recovery vault with Face ID.',
         NSBonjourServices: ['_hyperdht-mdns._udp', '_peartube-cast._tcp'],
         NSAppTransportSecurity: { NSAllowsLocalNetworking: true },
         CFBundleURLTypes: [{ CFBundleURLName: 'PearTube', CFBundleURLSchemes: ['peartube'] }],

@@ -283,6 +283,211 @@ struct CastReceiver: Identifiable {
     var openAuth: Bool { json.string("auth") == "none" }
 }
 
+struct VaultSlotInfo: Identifiable, Hashable {
+    var id: String
+    var kind: String
+    var label: String
+    var createdAt: Double
+    var kdf: String
+
+    init(_ j: [String: Any]) {
+        id = j.string("id")
+        kind = j.string("kind")
+        label = j.string("label")
+        createdAt = j.number("createdAt")
+        kdf = j.string("kdf")
+    }
+}
+
+struct VaultStatus: Equatable {
+    var configured = false
+    var locked = false
+    var channelKey = ""
+    var ownerPublicKey = ""
+    var sealPublicKey = ""
+    var slots: [VaultSlotInfo] = []
+    var pendingCount = 0
+
+    init() {}
+    init(_ j: [String: Any]) {
+        configured = j.flag("configured")
+        locked = j.flag("locked")
+        channelKey = j.string("channelKey")
+        ownerPublicKey = j.string("ownerPublicKey")
+        sealPublicKey = j.string("sealPublicKey")
+        slots = j.objects("slots").map(VaultSlotInfo.init)
+        pendingCount = Int(j.number("pendingCount"))
+    }
+}
+
+struct AccountSyncStatus: Equatable {
+    var open = false
+    var writable = false
+    var blindMirror = false
+    var accountKey = ""
+    var peers = 0
+    var recordCount = 0
+    var lastSyncAt: Double = 0
+
+    init() {}
+    init(_ j: [String: Any]) {
+        open = j.flag("open")
+        writable = j.flag("writable")
+        blindMirror = j.flag("blindMirror")
+        accountKey = j.string("accountKey")
+        if j["authenticatedPeers"] != nil {
+            peers = Int(j.number("authenticatedPeers"))
+        } else {
+            peers = Int(j.number("peers"))
+        }
+        recordCount = Int(j.number("recordCount"))
+        lastSyncAt = j.number("lastSyncAt")
+    }
+}
+
+struct AccountState {
+    var sources: [SourceSpec] = []
+    var watchHistory: [String: WatchProgress] = [:]
+    var musicState: [String: Any]?
+    var discoverCreators: [[String: Any]] = []
+    var accessKeys: [String: [String: Any]] = [:]
+    var soulseek: [String: Any]?
+    var visitedShelves: [[String: Any]] = []
+    var networkPrefs: [String: Any]?
+    var raw: [String: Any] = [:]
+
+    init() {}
+    init(_ j: [String: Any]) {
+        sources = j.objects("sources").map(SourceSpec.init).filter { !$0.key.isEmpty }
+        var wh: [String: WatchProgress] = [:]
+        for (k, rawVal) in j.object("watchHistory") {
+            guard let dict = rawVal as? [String: Any] else { continue }
+            let entryKey = dict.string("key").isEmpty ? k : dict.string("key")
+            guard !entryKey.isEmpty else { continue }
+            wh[entryKey] = WatchProgress(
+                positionMs: dict.number("positionMs"),
+                durationMs: dict.number("durationMs"),
+                updatedAt: dict.number("updatedAt")
+            )
+        }
+        watchHistory = wh
+        let ms = j.object("musicState")
+        musicState = ms.isEmpty ? nil : ms
+        discoverCreators = j.objects("discoverCreators")
+        var ak: [String: [String: Any]] = [:]
+        for (k, rawVal) in j.object("accessKeys") {
+            if let dict = rawVal as? [String: Any] { ak[k] = dict }
+        }
+        accessKeys = ak
+        let slsk = j.object("soulseek")
+        soulseek = slsk.isEmpty ? nil : slsk
+        visitedShelves = j.objects("visitedShelves")
+        let np = j.object("networkPrefs")
+        networkPrefs = np.isEmpty ? nil : np
+        raw = j.object("raw")
+    }
+}
+
+struct PairPendingRequest: Equatable, Identifiable {
+    var requestId: String
+    var deviceName: String
+    var sasCode: String
+    var channelWriterKey: String
+    var id: String { requestId }
+
+    init(requestId: String = "", deviceName: String = "", sasCode: String = "", channelWriterKey: String = "") {
+        self.requestId = requestId
+        self.deviceName = deviceName
+        self.sasCode = sasCode
+        self.channelWriterKey = channelWriterKey
+    }
+
+    init?(_ j: [String: Any]?) {
+        guard let j, !j.isEmpty else { return nil }
+        let reqId = j.string("requestId")
+        guard !reqId.isEmpty else { return nil }
+        requestId = reqId
+        let name = j.string("deviceName")
+        deviceName = name.isEmpty ? "New Device" : name
+        sasCode = j.string("sasCode")
+        let cwk = j.string("channelWriterKey")
+        channelWriterKey = cwk.isEmpty ? j.string("writerKey") : cwk
+    }
+}
+
+struct PairJoining: Equatable {
+    var sasCode: String
+    var deviceName: String
+    var startedAt: Double
+
+    init(sasCode: String = "", deviceName: String = "", startedAt: Double = 0) {
+        self.sasCode = sasCode
+        self.deviceName = deviceName
+        self.startedAt = startedAt
+    }
+
+    init?(_ j: [String: Any]?) {
+        guard let j, !j.isEmpty else { return nil }
+        let sas = j.string("sasCode")
+        guard !sas.isEmpty else { return nil }
+        sasCode = sas
+        deviceName = j.string("deviceName")
+        startedAt = j.number("startedAt")
+    }
+}
+
+struct PairStatus: Equatable {
+    var active = false
+    var sessionId = ""
+    var uri = ""
+    var code = ""
+    var expiresAt: Double = 0
+    var pendingRequest: PairPendingRequest?
+    var joining: PairJoining?
+
+    init() {}
+    init(_ j: [String: Any]) {
+        active = j.flag("active")
+        sessionId = j.string("sessionId")
+        uri = j.string("uri")
+        code = j.string("code")
+        expiresAt = j.number("expiresAt")
+        pendingRequest = PairPendingRequest(j["pendingRequest"] as? [String: Any])
+        joining = PairJoining(j["joining"] as? [String: Any])
+    }
+}
+
+struct PairJoinResult: Equatable {
+    var paired = false
+    var sasCode = ""
+    var mnemonic = ""
+    var channelKey = ""
+    var accountKey = ""
+    var inviterName = ""
+    var reopenNeeded = false
+
+    init() {}
+    init(_ j: [String: Any]) {
+        paired = j.flag("paired")
+        sasCode = j.string("sasCode")
+        mnemonic = j.string("mnemonic")
+        channelKey = j.string("channelKey")
+        accountKey = j.string("accountKey")
+        inviterName = j.string("inviterName")
+        reopenNeeded = j.flag("reopenNeeded")
+    }
+}
+
+struct PendingLocalMigration: Identifiable, Equatable {
+    let id = UUID()
+    let mnemonic: String
+    let channelKey: String
+    let accountKey: String
+    let inviterName: String
+    let localItemCount: Int
+    let previousChannelKey: String
+}
+
 struct AppStorage {
     let root: URL
     let trackers: URL

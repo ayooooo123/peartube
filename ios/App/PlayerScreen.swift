@@ -42,7 +42,10 @@ struct PlayerScreen: View {
         }
         .onAppear { reveal() }
         .onDisappear { hideTask?.cancel() }
-        .onChange(of: player.state.playing) { _, _ in reveal() }
+        .onChange(of: player.state.playing) { _, playing in
+            if !playing { model.recordProgress(force: true) }
+            reveal()
+        }
         .onChange(of: info) { _, _ in reveal() }
     }
     private var playbackControls: some View {

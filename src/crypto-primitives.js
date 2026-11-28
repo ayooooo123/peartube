@@ -51,7 +51,7 @@ export function pbkdf2Sha256 (password, salt, iterations = DEFAULT_PBKDF2_ITERAT
 }
 
 export function bufEqual (a, b) {
-  if (!a || !b || !Number.isInteger(a.byteLength) || a.byteLength === 0 || a.byteLength !== b.byteLength) {
+  if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b) || a.byteLength === 0 || a.byteLength !== b.byteLength) {
     return false
   }
   const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength)

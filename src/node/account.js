@@ -484,11 +484,11 @@ export async function createAccountSync (ctx) {
   return {
     open: () => serial(() => openUnlocked()),
     suspend: () => serial(() => closeUnlocked()),
-    resume: () => serial(() => openUnlocked({ resuming: true }).then(() => {
+    resume: () => serial(() => openUnlocked({ resuming: true })).then(() => {
       if (!ctx.identity.isVaultLocked() && ctx.identity.idVault) {
         return flushPending(ctx.identity.readSealedPending(), ctx.identity.clearSealedPending)
       }
-    })),
+    }),
     close: () => {
       ctx.net.connListeners.delete(onPeerConnection)
       return serial(() => closeUnlocked())

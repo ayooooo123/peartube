@@ -258,6 +258,9 @@ test('crypto-primitives is pure with zero node:fs or vault.js leaks in pure leav
   assert.equal(bufEqual(a, b4a.from([1, 2, 3])), false)
   assert.equal(bufEqual(b4a.alloc(0), b4a.alloc(0)), false)
   assert.equal(bufEqual(null, a), false)
+  assert.equal(bufEqual(new Uint8Array([1, 2, 3, 4]).buffer, b4a.alloc(4)), false)
+  assert.equal(bufEqual(new Uint8Array([1, 2, 3, 4]).buffer, new Uint8Array([1, 2, 3, 4]).buffer), false)
+  assert.equal(bufEqual({ byteLength: 4 }, b4a.alloc(4)), false)
 
   for (const rel of ['src/crypto-primitives.js', 'src/account-apply.js', 'src/pairing.js']) {
     const src = readFileSync(join(process.cwd(), rel), 'utf8')

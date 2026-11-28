@@ -47,3 +47,18 @@ export const GUARD = {
     event('circuitDead', 'guard-circuit-dead')
   ]
 }
+
+export const ACCOUNT_AUTH = {
+  protocol: 'peartube/account-auth/v1',
+  ops: [
+    request('hello', 'account-auth-hello', 'account-auth-challenge'),
+    request('confirm', 'account-auth-confirm', 'account-auth-ack')
+  ]
+}
+
+export const PAIR = {
+  protocol: 'peartube/pair/v1',
+  ops: [
+    request('request', 'pair-request', 'pair-decision')
+  ]
+}

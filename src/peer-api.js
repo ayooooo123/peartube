@@ -69,7 +69,7 @@ export async function openPeerApi ({
     concurrency: 2,
     defaultChannel: true,
     ubitConfigDir,
-    allowPrivate: allowPrivateUrls,
+    allowPrivateUrls,
     onDone: emitUpdate
   })
 

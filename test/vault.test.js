@@ -3,8 +3,17 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import b4a from 'b4a'
-import { deriveIdentity, sealForPublicKey, unsealWithKeyPair } from '../src/mnemonic.js'
+import {
+  DEFAULT_PBKDF2_ITERATIONS,
+  HEX48,
+  bufEqual,
+  hmacSha256 as primHmacSha256,
+  pbkdf2Sha256 as primPbkdf2Sha256,
+  sha256
+} from '../src/crypto-primitives.js'
+import { deriveIdentity, generateMnemonic, sealForPublicKey, unsealWithKeyPair } from '../src/mnemonic.js'
 import {
   createVaultManager,
   decryptVaultPayload,
@@ -41,7 +50,8 @@ test('mnemonic derives deterministic account and sealed-box keys and zeroizes se
   assert.equal(unsealWithKeyPair('deadbeef', b.sealKeyPair), null)
 
   a.zeroize()
-  assert.ok(a.vaultKey.every(x => x === 0))
+  assert.equal(a.vaultKey, undefined)
+  assert.ok(a.epochRootKey.every(x => x === 0))
   assert.ok(a.accountEncryptionKey.every(x => x === 0))
   assert.ok(a.accountAuthKey.every(x => x === 0))
   assert.ok(a.sealKeyPair.secretKey.every(x => x === 0))
@@ -227,6 +237,114 @@ test('node vault lifecycle: scrubs identity.json, locks on suspend, boots locked
   } finally {
     if (srv) await new Promise(resolve => srv.close(() => resolve()))
     if (node) await node.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('crypto-primitives is pure with zero node:fs or vault.js leaks in pure leaves', () => {
+  assert.equal(DEFAULT_PBKDF2_ITERATIONS, 600_000)
+  assert.equal(HEX48.test('ab'.repeat(24)), true)
+  assert.equal(HEX48.test('ab'.repeat(23)), false)
+  assert.equal(sha256('abc').byteLength, 32)
+  assert.equal(b4a.equals(primHmacSha256('k', 'v'), hmacSha256('k', 'v')), true)
+  assert.equal(b4a.equals(primPbkdf2Sha256('p', '00'.repeat(16), 2, 32), pbkdf2Sha256('p', '00'.repeat(16), 2, 32)), true)
+
+  const a = b4a.from([1, 2, 3, 4])
+  const b = b4a.from([1, 2, 3, 4])
+  const c = b4a.from([1, 2, 3, 5])
+  assert.equal(bufEqual(a, b), true)
+  assert.equal(bufEqual(a.subarray(1, 3), b.subarray(1, 3)), true)
+  assert.equal(bufEqual(a, c), false)
+  assert.equal(bufEqual(a, b4a.from([1, 2, 3])), false)
+  assert.equal(bufEqual(b4a.alloc(0), b4a.alloc(0)), false)
+  assert.equal(bufEqual(null, a), false)
+
+  for (const rel of ['src/crypto-primitives.js', 'src/account-apply.js', 'src/pairing.js']) {
+    const src = readFileSync(join(process.cwd(), rel), 'utf8')
+    assert.equal(/node:fs|from\s+['"]fs['"]/.test(src), false, `${rel} must not import node:fs`)
+    assert.equal(/\.\/vault\.js/.test(src), false, `${rel} must not import ./vault.js`)
+  }
+})
+
+test('two-phase readSealedPending / clearSealedPending preserves unconsumed and concurrently sealed lines', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-vault-2phase-'))
+  try {
+    const id = deriveIdentity(PHRASE)
+    const vm = createVaultManager(dir)
+    vm.setup({
+      payload: { mnemonic: PHRASE, accessKeys: {} },
+      metadata: { channelKey: id.channelKey, ownerPublicKey: id.ownerPublicKey, founded: id.channelKey, sealPublicKey: id.sealPublicKey },
+      slot: { kind: 'passphrase', passphrase: 'two-phase-passphrase', iterations: 10_000 }
+    })
+    vm.lock()
+
+    vm.sealPending({ type: 'put', key: 'shelf:one', value: { peer: 'one' } })
+    vm.sealPending({ type: 'put', key: 'shelf:two', value: { peer: 'two' } })
+    assert.equal(vm.pendingCount(), 2)
+
+    const items = vm.readSealedPending(id.sealKeyPair)
+    assert.equal(items.length, 2)
+    assert.equal(vm.pendingCount(), 2, 'readSealedPending must not unlink pendingFile')
+
+    // Concurrently append a 3rd sealed delta before clearing only the 1st line.
+    vm.sealPending({ type: 'put', key: 'shelf:three', value: { peer: 'three' } })
+    const remainingCount = vm.clearSealedPending([items[0].line])
+    assert.equal(remainingCount, 2)
+    assert.equal(vm.pendingCount(), 2)
+
+    const rest = vm.readSealedPending(id.sealKeyPair)
+    assert.deepEqual(rest.map(x => x.record.key), ['shelf:two', 'shelf:three'])
+    assert.equal(vm.clearSealedPending(rest.map(x => x.line)), 0)
+    assert.equal(vm.pendingCount(), 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('lockVault zeroizes unlockedVideoKeys, aborts private blob streams, and ends active pairing; narrow DI claim/rotateEpoch work', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-vault-zero-'))
+  let node = null
+  try {
+    node = await createNode({ storage: dir, mnemonic: PHRASE, bootstrap: [] })
+    node.setupVault({ passphrase: 'zero-ram-passphrase', iterations: 10_000 })
+
+    const pub = await node.publish(
+      { id: 'imdb:tt1234567', title: 'Private Vault Film', private: true },
+      Readable.from([b4a.from('secret-private-media-bytes')])
+    )
+    const unlockedRes = await fetch(pub.streamUrl)
+    assert.equal(unlockedRes.status, 200)
+    assert.equal(await unlockedRes.text(), 'secret-private-media-bytes')
+
+    const started = node.pairStart({ deviceName: 'Vault Host' })
+    assert.equal(started.active, true)
+
+    node.lockVault()
+    assert.equal(node.pairStatus().active, false, 'lockVault cancels active pairing session')
+    const lockedRes = await fetch(pub.streamUrl)
+    assert.equal(lockedRes.status, 404, 'lockVault clears unlockedVideoKeys so private stream refuses with 404')
+
+    node.unlockVault({ passphrase: 'zero-ram-passphrase' })
+    const relockedRes = await fetch(pub.streamUrl)
+    assert.equal(relockedRes.status, 200, 'unlockVault restores private video playback')
+    assert.equal(await relockedRes.text(), 'secret-private-media-bytes')
+
+    const sameClaim = await node.claimWithMnemonic(PHRASE, { alias: 'Self' })
+    assert.equal(sameClaim.reopenNeeded, false)
+    assert.equal(sameClaim.claimed, true)
+
+    const otherPhrase = generateMnemonic(12)
+    const diffClaim = await node.claimWithMnemonic(otherPhrase, { alias: 'Other' })
+    assert.equal(diffClaim.reopenNeeded, true)
+    assert.equal(diffClaim.claimed, false)
+
+    // Restore original mnemonic and test rotateEpoch narrow DI orchestration.
+    await node.claimWithMnemonic(PHRASE, { alias: 'Self' })
+    const rot = await node.rotateEpoch()
+    assert.equal(rot.epoch, 2)
+    assert.ok(rot.accessUri.startsWith(`peartube://access/${node.status().channel}:2:`))
+  } finally {
+    await node?.close()
     rmSync(dir, { recursive: true, force: true })
   }
 })

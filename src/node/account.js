@@ -10,7 +10,8 @@ import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { ACCOUNT_AUTH } from '../../spec/protocols.js'
 import { openChannel, serveChannel } from '../control-channel.js'
-import { HEX64, cleanText, safeEqual } from '../protocol.js'
+import { bufEqual } from '../crypto-primitives.js'
+import { HEX64, cleanText } from '../protocol.js'
 import {
   accountTopic,
   computeAccountAuthMac,
@@ -21,11 +22,6 @@ import {
   makeAccountIsTrusted
 } from '../account-apply.js'
 import { applied } from './channel.js'
-
-function isEqualBuf (a, b) {
-  if (!a || !b || a.byteLength !== b.byteLength) return false
-  return safeEqual(b4a.toString(a, 'hex'), b4a.toString(b, 'hex'))
-}
 
 function groupAccountRecords (decrypted) {
   const sources = []
@@ -138,7 +134,7 @@ export async function createAccountSync (ctx) {
           const saved = pendingNonces.get(conn)
           pendingNonces.delete(conn)
           if (!authKey || !accountStore || !saved || !conn.remotePublicKey) return { ok: false }
-          if (!isEqualBuf(saved.nonceA, nonceA) || !isEqualBuf(saved.nonceB, nonceB)) return { ok: false }
+          if (!bufEqual(saved.nonceA, nonceA) || !bufEqual(saved.nonceB, nonceB)) return { ok: false }
           const expected = computeAccountAuthMac(authKey, {
             role: 'init',
             initiatorPub: conn.remotePublicKey,
@@ -146,7 +142,7 @@ export async function createAccountSync (ctx) {
             nonceA,
             nonceB
           })
-          if (!isEqualBuf(expected, mac)) return { ok: false }
+          if (!bufEqual(expected, mac)) return { ok: false }
           attachReplicatedConn(conn)
           return { ok: true }
         }
@@ -178,7 +174,7 @@ export async function createAccountSync (ctx) {
         nonceA,
         nonceB: res.nonce
       })
-      if (!isEqualBuf(expectedResp, res.mac)) { ctrl.close(); return }
+      if (!bufEqual(expectedResp, res.mac)) { ctrl.close(); return }
       const macA = computeAccountAuthMac(authKey, {
         role: 'init',
         initiatorPub: localPub,
@@ -255,8 +251,8 @@ export async function createAccountSync (ctx) {
     if (st) await st.close().catch(() => {})
   }
 
-  async function openUnlocked () {
-    if (ctx.life.closing) return
+  async function openUnlocked ({ resuming = false } = {}) {
+    if (ctx.life.closing || (ctx.life.suspended && !resuming)) return
     const idVault = ctx.identity.idVault
     const meta = ctx.identity.vaultMetadata()
     const explicitKey = String(ctx.opts.accountKey || '').trim().toLowerCase()
@@ -316,10 +312,8 @@ export async function createAccountSync (ctx) {
     }
 
     currentTopic = accountTopic(currentAccountKey)
-    if (!ctx.net.dht) {
-      topicSession = ctx.net.swarm.join(currentTopic, { server: true, client: true })
-      ctx.net.joinLanTopic('account:sync', currentTopic)
-    }
+    topicSession = ctx.net.swarm.join(currentTopic, { server: true, client: true })
+    ctx.net.joinLanTopic('account:sync', currentTopic)
     for (const conn of ctx.net.peerConns) {
       serveAuthOnConn(conn)
       initiateAuthOnConn(conn, true).catch(() => {})
@@ -357,6 +351,7 @@ export async function createAccountSync (ctx) {
   async function put (logicalKey, value) {
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
     await serial(() => openUnlocked())
+    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee) throw new Error('Account sync unavailable while locked or suspended')
     const idVault = ctx.identity.idVault
     const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, logicalKey)
     const rev = (await readCurrentRev(slotKey)) + 1
@@ -369,6 +364,7 @@ export async function createAccountSync (ctx) {
   async function del (logicalKey) {
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
     await serial(() => openUnlocked())
+    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee) throw new Error('Account sync unavailable while locked or suspended')
     const idVault = ctx.identity.idVault
     const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, logicalKey)
     const rev = (await readCurrentRev(slotKey)) + 1
@@ -381,6 +377,7 @@ export async function createAccountSync (ctx) {
   async function claimDevice (alias = '') {
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
     await serial(() => openUnlocked())
+    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee) throw new Error('Account sync unavailable while locked or suspended')
     if (accountBee.writable) return { claimed: true, writer: b4a.toString(accountBee.local.key, 'hex') }
     const writerHex = b4a.toString(accountBee.local.key, 'hex')
     const sig = ctx.identity.idVault.signClaim(currentAccountKey, writerHex)
@@ -391,6 +388,7 @@ export async function createAccountSync (ctx) {
   async function state () {
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
     await serial(() => openUnlocked())
+    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee) throw new Error('Account sync unavailable while locked or suspended')
     await applied(accountBee)
     const idVault = ctx.identity.idVault
     const decrypted = new Map()
@@ -432,11 +430,16 @@ export async function createAccountSync (ctx) {
     }
   }
 
-  async function flushPending (pending) {
+  async function flushPending (pending, clearSealedPending) {
     if (!Array.isArray(pending) || pending.length === 0) return
+    const consumed = []
     for (const item of pending) {
+      if (ctx.life.closing || ctx.identity.isVaultLocked() || !ctx.identity.idVault) break
       const rec = item?.record
-      if (!rec || typeof rec !== 'object') continue
+      if (!rec || typeof rec !== 'object') {
+        if (item?.line) consumed.push(item.line)
+        continue
+      }
       try {
         if (rec.type === 'put' && typeof rec.key === 'string') {
           await put(rec.key, rec.value)
@@ -452,25 +455,40 @@ export async function createAccountSync (ctx) {
             updatedAt: Number(rec.updatedAt || item.ts) || Date.now()
           })
         }
+        if (item?.line) consumed.push(item.line)
       } catch (err) {
+        if (ctx.life.closing || ctx.identity.isVaultLocked()) break
         if (err) continue
       }
+    }
+    if (consumed.length > 0 && typeof clearSealedPending === 'function') {
+      clearSealedPending(consumed)
+      ctx.update()
     }
   }
 
   ctx.identity.onVaultLock(() => {
     serial(() => closeUnlocked()).catch(() => {})
   })
-  ctx.identity.onVaultUnlock(({ pending }) => {
+  ctx.identity.onVaultUnlock(({ pending, clearSealedPending }) => {
     serial(() => openUnlocked())
-      .then(() => flushPending(pending))
+      .then(() => flushPending(pending, clearSealedPending))
       .catch(() => {})
   })
 
   await serial(() => openUnlocked())
+  if (!ctx.identity.isVaultLocked() && ctx.identity.idVault) {
+    await flushPending(ctx.identity.readSealedPending(), ctx.identity.clearSealedPending).catch(() => {})
+  }
 
   return {
     open: () => serial(() => openUnlocked()),
+    suspend: () => serial(() => closeUnlocked()),
+    resume: () => serial(() => openUnlocked({ resuming: true }).then(() => {
+      if (!ctx.identity.isVaultLocked() && ctx.identity.idVault) {
+        return flushPending(ctx.identity.readSealedPending(), ctx.identity.clearSealedPending)
+      }
+    })),
     close: () => {
       ctx.net.connListeners.delete(onPeerConnection)
       return serial(() => closeUnlocked())

@@ -4,7 +4,10 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import b4a from 'b4a'
+import Corestore from 'corestore'
+import CoreStorage from 'hypercore-storage'
 import createTestnet from 'hyperdht/testnet.js'
+import { createPrivateGuard } from '../src/private-overlay.js'
 import { deriveIdentity } from '../src/mnemonic.js'
 import {
   accountTopic,
@@ -268,5 +271,109 @@ test('worklet mode opens account-store with low-memory RocksDB options', async (
   } finally {
     await node?.close()
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Bug 4: immediate re-lock after unlockVault preserves sealed-pending records until flush succeeds', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-acc-b4-'))
+  let node = null
+  try {
+    node = await createNode({ storage: dir, mnemonic: PHRASE_A, bootstrap: [] })
+    node.setupVault({ passphrase: 'flush-race-passphrase', iterations: 10_000 })
+    node.lockVault()
+
+    node.sealPending({ type: 'watchProgress', key: 'imdb:tt1111111', id: 'imdb:tt1111111', positionMs: 11_000, durationMs: 100_000 })
+    node.sealPending({ type: 'watchProgress', key: 'imdb:tt2222222', id: 'imdb:tt2222222', positionMs: 22_000, durationMs: 200_000 })
+    assert.equal(node.vaultStatus().pendingCount, 2)
+
+    // Unlock and immediately lock synchronously before the async account flush can run.
+    node.unlockVault({ passphrase: 'flush-race-passphrase' })
+    node.lockVault()
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(node.vaultStatus().pendingCount, 2, 'sealed-pending records must survive an interrupted unlock')
+
+    // Unlock cleanly and let flushPending converge both records and clear sealed-pending.
+    node.unlockVault({ passphrase: 'flush-race-passphrase' })
+    const st = await waitFor(async () => {
+      if (node.vaultStatus().pendingCount !== 0) return null
+      const acc = await node.accountState()
+      return acc.watchHistory['imdb:tt1111111'] && acc.watchHistory['imdb:tt2222222'] ? acc : null
+    }, { label: 'second unlock flushes both sealed records and clears pendingCount' })
+    assert.equal(st.watchHistory['imdb:tt1111111'].positionMs, 11_000)
+    assert.equal(st.watchHistory['imdb:tt2222222'].positionMs, 22_000)
+  } finally {
+    await node?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Bug 5: suspend() releases account-store RocksDB lock even without vault, resume() restores it, and close() clears timers', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-acc-b5-'))
+  let node = null
+  let probeStore = null
+  try {
+    node = await createNode({ storage: dir, mnemonic: PHRASE_A, bootstrap: [] })
+    assert.equal(node.vaultStatus().configured, false)
+    await node.accountPut('shelf:preSuspend', { peer: 'preSuspend', visitedAt: 1000 })
+    node.setCacheMaxBytes(100_000_000)
+
+    await node.suspend()
+    // Opening a fresh Corestore on <dir>/account-store proves the RocksDB LOCK was released on suspend().
+    probeStore = new Corestore(new CoreStorage(join(dir, 'account-store')))
+    await probeStore.ready()
+    await probeStore.close()
+    probeStore = null
+
+    await node.resume()
+    await node.accountPut('shelf:postResume', { peer: 'postResume', visitedAt: 2000 })
+    const st = await node.accountState()
+    assert.equal(st.visitedShelves.length, 2)
+  } finally {
+    await probeStore?.close().catch(() => {})
+    await node?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Bug 14: privateRouting syncs Account Autobee and short-code PT-... pairing over 2-hop guards without connectPeer', { timeout: 120_000 }, async () => {
+  const testnet = await createTestnet(4)
+  const guards = []
+  let nodeA = null
+  let nodeB = null
+  let candidate = null
+  const dirA = mkdtempSync(join(tmpdir(), 'pt-priv-acc-a-'))
+  const dirB = mkdtempSync(join(tmpdir(), 'pt-priv-acc-b-'))
+  const dirCand = mkdtempSync(join(tmpdir(), 'pt-priv-pair-c-'))
+  try {
+    for (let i = 0; i < 2; i++) {
+      guards.push(await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap }))
+    }
+    nodeA = await createNode({ storage: dirA, mnemonic: PHRASE_A, bootstrap: testnet.bootstrap, privateRouting: true })
+    nodeB = await createNode({ storage: dirB, mnemonic: PHRASE_A, join: true, bootstrap: testnet.bootstrap, privateRouting: true })
+
+    await nodeA.accountPut('shelf:privatePeer', { peer: 'privatePeer', visitedAt: 7777 })
+    const synced = await waitFor(async () => {
+      const st = await nodeB.accountState()
+      return st.visitedShelves.some(s => s.peer === 'privatePeer') ? st : null
+    }, { timeoutMs: 45_000, label: 'Account Autobee syncs over 2-hop guards without connectPeer' })
+    assert.equal(synced.visitedShelves[0].visitedAt, 7777)
+    assert.equal(nodeB.status().routes.public.rxBytes, 0)
+    assert.equal(nodeB.swarm.dht.privateRouting.exposureReport().directDestinationSends, 0)
+
+    // Short-code PT-... pairing also discovers and completes over 2-hop guards without connectPeer.
+    candidate = await createNode({ storage: dirCand, bootstrap: testnet.bootstrap, privateRouting: true })
+    const started = nodeA.pairStart({ deviceName: 'Private Inviter' })
+    const joinPromise = candidate.pairJoin({ code: started.code, deviceName: 'Private Cand', timeoutMs: 45_000, applyNow: false })
+    const pending = await waitFor(() => nodeA.pairStatus().pendingRequest, { timeoutMs: 45_000, label: 'Private Inviter receives short-code request' })
+    await nodeA.pairApprove(pending.requestId)
+    const joined = await joinPromise
+    assert.equal(joined.paired, true)
+    assert.equal(joined.mnemonic, PHRASE_A)
+    assert.equal(candidate.status().routes.public.rxBytes, 0)
+  } finally {
+    await Promise.allSettled([nodeA?.close(), nodeB?.close(), candidate?.close(), ...guards.map(g => g.close()), testnet.destroy()])
+    rmSync(dirA, { recursive: true, force: true })
+    rmSync(dirB, { recursive: true, force: true })
+    rmSync(dirCand, { recursive: true, force: true })
   }
 })

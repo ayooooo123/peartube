@@ -2,11 +2,10 @@ import b4a from 'b4a'
 import { join } from 'node:path'
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { deriveIdentity, formatAccessUri, generateMnemonic, normalizeMnemonic, validateMnemonic } from '../mnemonic.js'
-import { HEX64, cleanText } from '../protocol.js'
+import { HEX64 } from '../protocol.js'
 import { createVaultManager } from '../vault.js'
 
-export function createIdentity (ctx) {
-  const { storage, mnemonic: mnemonicOpt = null, vaultKey = null } = ctx.opts
+export function createIdentity ({ storage, mnemonic: mnemonicOpt = null, vaultKey = null, onUpdate = null }) {
   // Private 0600 vault file beside settings.json/jobs.json: holds the 12-word recovery phrase and subscriber epoch passes, never in Corestore.
   const identityFile = join(storage, 'identity.json')
   const vault = createVaultManager(storage)
@@ -139,7 +138,7 @@ export function createIdentity (ctx) {
     })
     writePlaintextIdentity({ mnemonic: '', founded: foundedKey || '', accessKeys: {} })
     dirty = false
-    ctx.update()
+    onUpdate?.()
     return res
   }
 
@@ -149,12 +148,14 @@ export function createIdentity (ctx) {
     currentMnemonic = payload.mnemonic ? normalizeMnemonic(payload.mnemonic) : ''
     idVault = currentMnemonic && validateMnemonic(currentMnemonic) ? deriveIdentity(currentMnemonic) : null
     loadAccessMap(payload.accessKeys)
-    const pending = idVault ? vault.drainSealedPending(idVault.sealKeyPair) : []
+    const rawPending = idVault ? vault.readSealedPending(idVault.sealKeyPair) : []
+    const pending = rawPending.map(({ ts, record }) => ({ ts, record }))
+    const clearSealedPending = lines => vault.clearSealedPending(lines)
     for (const fn of unlockListeners) {
       // ast-grep-ignore: js-no-empty-catch -- listener errors must not block vault unlock
-      try { fn({ idVault, pending }) } catch {}
+      try { fn({ idVault, pending: rawPending, clearSealedPending }) } catch {}
     }
-    ctx.update()
+    onUpdate?.()
     return { status: vault.status(), pending }
   }
 
@@ -171,19 +172,19 @@ export function createIdentity (ctx) {
     currentMnemonic = ''
     accessKeys.clear()
     const st = vault.lock()
-    ctx.update()
+    onUpdate?.()
     return st
   }
 
   function addVaultSlot (slotOpts) {
     const added = vault.addSlot(slotOpts)
-    ctx.update()
+    onUpdate?.()
     return added
   }
 
   function removeVaultSlot (slotId, opts) {
     const res = vault.removeSlot(slotId, opts)
-    ctx.update()
+    onUpdate?.()
     return res
   }
 
@@ -191,7 +192,7 @@ export function createIdentity (ctx) {
     return vault.sealPending(record, idVault?.sealPublicKey || '')
   }
 
-  async function claimWithMnemonic (phrase, { alias = '' } = {}) {
+  function switchMnemonic (phrase) {
     if (vault.isLocked()) throw new Error('Vault is locked')
     const nextVault = deriveIdentity(phrase)
     const before = { currentMnemonic, idVault }
@@ -205,25 +206,7 @@ export function createIdentity (ctx) {
       throw err
     }
     if (before.idVault && before.idVault !== nextVault) before.idVault.zeroize()
-    if (nextVault.channelKey !== ctx.channel.primaryKey) {
-      return { claimed: false, reopenNeeded: true, channel: nextVault.channelKey }
-    }
-    if (!ctx.channel.channel.writable) {
-      const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')
-      await ctx.channel.append({ type: 'claim', sig: nextVault.signClaim(ctx.channel.primaryKey, writerHex), alias: cleanText(alias) })
-    }
-    ctx.update()
-    return { claimed: true, reopenNeeded: false, channel: ctx.channel.primaryKey, writer: b4a.toString(ctx.channel.channel.local.key, 'hex') }
-  }
-
-  async function rotateEpoch () {
-    if (vault.isLocked()) throw new Error('Vault is locked')
-    if (!idVault) throw new Error('12-word recovery vault required to rotate subscriber epochs')
-    const nextEpoch = (await ctx.channel.currentChannelEpoch()) + 1
-    await ctx.channel.append({ type: 'epoch', epoch: nextEpoch })
-    const epochKeyHex = b4a.toString(idVault.epochKey(ctx.channel.primaryKey, nextEpoch), 'hex')
-    ctx.update()
-    return { epoch: nextEpoch, epochKey: epochKeyHex, accessUri: formatAccessUri(ctx.channel.primaryKey, nextEpoch, epochKeyHex) }
+    return nextVault
   }
 
   async function addAccessKey ({ channel: chHex, epoch, key: keyHex }) {
@@ -244,34 +227,24 @@ export function createIdentity (ctx) {
       else accessKeys.set(id, before)
       throw err
     }
-    ctx.update()
+    onUpdate?.()
     return { channel: c, epoch: ep }
   }
 
-  function epochAccess (epoch) {
-    if (!idVault) return null
-    const canManageEpoch = ctx.channel.primaryKey === foundedKey || idVault.channelKey === ctx.channel.primaryKey
+  function epochAccess (epoch, primaryKey) {
+    if (!idVault || !primaryKey) return null
+    const canManageEpoch = primaryKey === foundedKey || idVault.channelKey === primaryKey
     if (!canManageEpoch) return null
-    const epochKeyHex = b4a.toString(idVault.epochKey(ctx.channel.primaryKey, epoch), 'hex')
-    return { epoch, epochKey: epochKeyHex, accessUri: formatAccessUri(ctx.channel.primaryKey, epoch, epochKeyHex) }
+    const epochKeyHex = b4a.toString(idVault.epochKey(primaryKey, epoch), 'hex')
+    return { epoch, epochKey: epochKeyHex, accessUri: formatAccessUri(primaryKey, epoch, epochKeyHex) }
   }
 
-  async function identity ({ revealMnemonic = false } = {}) {
-    const ep = await ctx.channel.currentChannelEpoch()
-    const role = await ctx.channel.localRole()
-    const access = epochAccess(ep)
+  function vaultIdentityFields ({ revealMnemonic = false } = {}) {
     return {
-      channel: ctx.channel.primaryKey,
-      writer: b4a.toString(ctx.channel.channel.local.key, 'hex'),
-      role,
-      writable: Boolean(ctx.channel.channel.writable || role === 'owner'),
       mnemonicSet: Boolean(currentMnemonic || vault.isConfigured()),
       vaultConfigured: vault.isConfigured(),
       vaultLocked: vault.isLocked(),
-      ...(revealMnemonic && !vault.isLocked() ? { mnemonic: currentMnemonic } : {}),
-      writers: await ctx.channel.listWriters(),
-      epoch: ep,
-      ...(access ? { epochKey: access.epochKey, accessUri: access.accessUri } : {})
+      ...(revealMnemonic && !vault.isLocked() ? { mnemonic: currentMnemonic } : {})
     }
   }
 
@@ -291,14 +264,15 @@ export function createIdentity (ctx) {
     addVaultSlot,
     removeVaultSlot,
     sealPending,
+    readSealedPending: () => (idVault ? vault.readSealedPending(idVault.sealKeyPair) : []),
+    clearSealedPending: lines => vault.clearSealedPending(lines),
     onVaultLock: fn => { lockListeners.add(fn); return () => lockListeners.delete(fn) },
     onVaultUnlock: fn => { unlockListeners.add(fn); return () => unlockListeners.delete(fn) },
     accessKeys,
     saveIdentity,
-    claimWithMnemonic,
-    rotateEpoch,
+    switchMnemonic,
     addAccessKey,
     epochAccess,
-    identity
+    vaultIdentityFields
   }
 }

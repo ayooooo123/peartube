@@ -7,8 +7,9 @@ import sodium from 'sodium-native'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { PAIR } from '../../spec/protocols.js'
 import { openChannel, serveChannel } from '../control-channel.js'
+import { bufEqual } from '../crypto-primitives.js'
 import { deriveIdentity, validateMnemonic } from '../mnemonic.js'
-import { cleanName, safeEqual } from '../protocol.js'
+import { cleanName } from '../protocol.js'
 import {
   PAIR_DEFAULT_TTL_MS,
   computePairRequestMac,
@@ -22,11 +23,6 @@ import {
 } from '../pairing.js'
 
 const ZERO_NONCE = b4a.alloc(24)
-
-function isEqualBuf (a, b) {
-  if (!a || !b || a.byteLength !== b.byteLength) return false
-  return safeEqual(b4a.toString(a, 'hex'), b4a.toString(b, 'hex'))
-}
 
 function zeroizeBuf (buf) {
   if (buf && buf.byteLength > 0) sodium.sodium_memzero(buf)
@@ -43,11 +39,11 @@ function isConnClosedErr (err, conn) {
   return /connection closed/i.test(err?.message || '')
 }
 
-export function createDevicePairing (ctx) {
+export function createDevicePairing (ctx, { claimWithMnemonic = null } = {}) {
   let active = null // { sessionId, inviteSecret, inviteAuthKey, inviteEncKey, pairTopic, topicSession, uri, code, expiresAt, deviceName, timer, pending }
   let joining = null // { sasCode, deviceName, startedAt }
   const changeListeners = new Set()
-  const servedConns = new WeakSet()
+  const unpairFns = new Map() // conn -> unpair
 
   function notify () {
     const snap = status()
@@ -84,6 +80,11 @@ export function createDevicePairing (ctx) {
     if (!cur) return
     active = null
     clearTimeout(cur.timer)
+    for (const unpair of unpairFns.values()) {
+      // ast-grep-ignore: js-no-empty-catch -- connection may already be closed when ending pairing
+      try { unpair() } catch {}
+    }
+    unpairFns.clear()
     if (cur.pending) {
       const resolve = cur.pending.resolve
       cur.pending = null
@@ -98,9 +99,8 @@ export function createDevicePairing (ctx) {
   }
 
   function servePairOnConn (conn) {
-    if (servedConns.has(conn) || conn.destroyed || conn.destroying) return
-    servedConns.add(conn)
-    serveChannel(conn, {
+    if (!active || unpairFns.has(conn) || conn.destroyed || conn.destroying) return
+    const unpair = serveChannel(conn, {
       spec: PAIR,
       label: 'DevicePair',
       onClose () {
@@ -111,15 +111,12 @@ export function createDevicePairing (ctx) {
         notify()
       },
       handlers: {
-        async request (req) {
+        async request (req, control) {
           const cur = active
           if (!cur || Date.now() > cur.expiresAt) {
             return { approved: false, nonce: ZERO_NONCE, ciphertext: b4a.alloc(0), error: 'Pairing session expired or inactive' }
           }
-          if (cur.pending) {
-            return { approved: false, nonce: ZERO_NONCE, ciphertext: b4a.alloc(0), error: 'Another device is already waiting for approval' }
-          }
-          if (!conn.remotePublicKey || !isEqualBuf(req.sessionId, cur.sessionId)) {
+          if (!conn.remotePublicKey || !bufEqual(req.sessionId, cur.sessionId)) {
             return { approved: false, nonce: ZERO_NONCE, ciphertext: b4a.alloc(0), error: 'Invalid pairing session' }
           }
           const deviceName = cleanName(req.deviceName, 'New Device')
@@ -130,8 +127,17 @@ export function createDevicePairing (ctx) {
             nonceC: req.nonceC,
             deviceName
           })
-          if (!isEqualBuf(expectedMac, req.mac)) {
+          if (!bufEqual(expectedMac, req.mac)) {
             return { approved: false, nonce: ZERO_NONCE, ciphertext: b4a.alloc(0), error: 'Pairing authentication failed' }
+          }
+          if (cur.pending) {
+            const p = cur.pending
+            const stale = p.control?.closed || p.conn.destroyed || p.conn.destroying || bufEqual(p.candidatePub, conn.remotePublicKey)
+            if (!stale) {
+              return { approved: false, nonce: ZERO_NONCE, ciphertext: b4a.alloc(0), error: 'Another device is already waiting for approval' }
+            }
+            cur.pending = null
+            p.resolve({ approved: false, nonce: ZERO_NONCE, ciphertext: b4a.alloc(0), error: 'Pairing connection replaced' })
           }
           const sasCode = computePairSasCode(cur.inviteAuthKey, {
             sessionId: cur.sessionId,
@@ -155,6 +161,7 @@ export function createDevicePairing (ctx) {
               deviceName,
               sasCode,
               conn,
+              control,
               candidatePub: b4a.from(conn.remotePublicKey),
               nonceC: b4a.from(req.nonceC),
               channelWriterKeyHex: b4a.toString(req.channelWriterKey, 'hex'),
@@ -166,9 +173,14 @@ export function createDevicePairing (ctx) {
         }
       }
     })
+    unpairFns.set(conn, unpair)
+    conn.once('close', () => {
+      if (unpairFns.get(conn) === unpair) unpairFns.delete(conn)
+    })
   }
 
   ctx.net.connListeners.add(servePairOnConn)
+  const unsubLock = ctx.identity.onVaultLock(() => endActive('Vault locked'))
 
   function start ({ ttlMs = PAIR_DEFAULT_TTL_MS, deviceName = '' } = {}) {
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) {
@@ -184,7 +196,7 @@ export function createDevicePairing (ctx) {
     })
     const keys = derivePairKeys(invite.inviteSecret)
     const expiresAt = Date.now() + boundedTtl
-    const topicSession = ctx.net.dht ? null : ctx.net.swarm.join(keys.pairTopic, { server: true, client: true })
+    const topicSession = ctx.net.swarm.join(keys.pairTopic, { server: true, client: true })
     ctx.net.joinLanTopic('pair:host', keys.pairTopic)
     const timer = setTimeout(() => endActive('Pairing session expired'), boundedTtl)
     timer.unref?.()
@@ -294,6 +306,7 @@ export function createDevicePairing (ctx) {
   }
 
   async function openPairChannel ({ invite, pairTopic, topicSess, deadline, skipConns }) {
+    const hasTarget = Boolean(invite.peerKey)
     while (true) {
       const remaining = deadline - Date.now()
       if (remaining <= 0) throw new Error('Timed out opening pairing channel')
@@ -309,7 +322,7 @@ export function createDevicePairing (ctx) {
         continue
       }
       try {
-        const openMs = Math.min(15_000, Math.max(1_000, deadline - Date.now()))
+        const openMs = Math.min(hasTarget ? 15_000 : 5_000, Math.max(1_000, deadline - Date.now()))
         const ch = await openChannel(conn, {
           spec: PAIR,
           label: 'DevicePair',
@@ -319,7 +332,12 @@ export function createDevicePairing (ctx) {
         }, openMs)
         return { conn, ch }
       } catch (err) {
-        if (ctx.life.closing || Date.now() >= deadline || !isConnClosedErr(err, conn)) throw err
+        const retryable = isConnClosedErr(err, conn) || (!hasTarget && (
+          err?.message === 'The other device is not currently accepting pairing requests' ||
+          err?.message === 'Timed out opening pairing channel' ||
+          err?.code === 'ETIMEDOUT'
+        ))
+        if (ctx.life.closing || Date.now() >= deadline || !retryable) throw err
         skipConns.add(conn)
       }
     }
@@ -329,7 +347,7 @@ export function createDevicePairing (ctx) {
     const invite = parsePairInvite(uri || code)
     const keys = derivePairKeys(invite.inviteSecret)
     const cleanDevName = cleanName(deviceName, 'New Device')
-    const topicSess = ctx.net.dht ? null : ctx.net.swarm.join(keys.pairTopic, { server: true, client: true })
+    const topicSess = ctx.net.swarm.join(keys.pairTopic, { server: true, client: true })
     ctx.net.joinLanTopic('pair:join', keys.pairTopic)
     const skipConns = new WeakSet()
     const deadline = Date.now() + timeoutMs
@@ -369,7 +387,6 @@ export function createDevicePairing (ctx) {
             channelWriterKey: b4a.alloc(32),
             accountWriterKey: b4a.alloc(32)
           }, Math.max(1_000, deadline - Date.now()))
-          break
         } catch (err) {
           ctrl?.close()
           ctrl = null
@@ -377,7 +394,21 @@ export function createDevicePairing (ctx) {
           notify()
           if (ctx.life.closing || Date.now() >= deadline || !isConnClosedErr(err, opened.conn)) throw err
           skipConns.add(opened.conn)
+          continue
         }
+        const retryErr = !decision?.approved && !invite.peerKey && (
+          decision?.error === 'Invalid pairing session' ||
+          decision?.error === 'Pairing session expired or inactive'
+        )
+        if (retryErr && Date.now() < deadline) {
+          ctrl?.close()
+          ctrl = null
+          joining = null
+          notify()
+          skipConns.add(opened.conn)
+          continue
+        }
+        break
       }
 
       if (!decision?.approved) {
@@ -402,8 +433,8 @@ export function createDevicePairing (ctx) {
       }
 
       let claimResult = { claimed: false, reopenNeeded: true }
-      if (applyNow && !ctx.identity.isVaultLocked()) {
-        claimResult = await ctx.identity.claimWithMnemonic(payload.mnemonic, { alias: cleanDevName })
+      if (applyNow && !ctx.identity.isVaultLocked() && claimWithMnemonic) {
+        claimResult = await claimWithMnemonic(payload.mnemonic, { alias: cleanDevName })
         if (!claimResult.reopenNeeded) {
           await ctx.account.open()
           await ctx.account.claimDevice(cleanDevName).catch(() => {})
@@ -440,6 +471,7 @@ export function createDevicePairing (ctx) {
     join,
     onChange: fn => { changeListeners.add(fn); return () => changeListeners.delete(fn) },
     close: () => {
+      unsubLock()
       ctx.net.connListeners.delete(servePairOnConn)
       endActive('Node closed')
     }

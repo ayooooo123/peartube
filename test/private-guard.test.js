@@ -604,6 +604,36 @@ test('keepDuplicateInnerStream converges on the lower key dial in every arrival 
   writeResult()
 })
 
+test('createPrivateSwarm polymorphic join, leave, flush, and supportsTopicDiscovery register and unregister guard rendezvous', { timeout: 60_000 }, async t => {
+  const testnet = await createTestnet(3)
+  const guards = []
+  let swarm = null
+  t.after(async () => {
+    await swarm?.destroy().catch(() => {})
+    for (const g of guards) await g.close().catch(() => {})
+    await testnet.destroy()
+  })
+  for (let i = 0; i < 2; i++) {
+    guards.push(await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap }))
+  }
+  swarm = await createPrivateSwarm({ host: '127.0.0.1', bootstrap: testnet.bootstrap })
+  await swarm.listening
+  assert.equal(swarm.supportsTopicDiscovery(), true)
+  assert.deepEqual(swarm.recommendedInflightRange('seeder'), [64, 192])
+
+  const topic = randomBytes(32)
+  const sess = swarm.join(topic, { server: true, client: true })
+  assert.ok(swarm.status(topic))
+  await until(() => guards.reduce((n, g) => n + g.stats().rendezvousTopics, 0) >= 1, 20_000, 'topic rvRegister on guard')
+  await swarm.flush()
+
+  await sess.destroy()
+  assert.equal(swarm.status(topic), null)
+  await until(() => guards.reduce((n, g) => n + g.stats().rendezvousTopics, 0) === 0, 10_000, 'rvUnregister clears topic on guard')
+  Object.assign(checks, { polymorphicTopicDiscovery: true })
+  writeResult()
+})
+
 function writeResult () {
   mkdirSync(join(root, 'desktop/target/e2e'), { recursive: true })
   writeFileSync(artifact, JSON.stringify({ at: new Date().toISOString(), passed: true, checks }, null, 2) + '\n')

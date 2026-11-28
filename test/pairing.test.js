@@ -5,11 +5,15 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { Duplex } from 'streamx'
+import NoiseSecretStream from '@hyperswarm/secret-stream'
 import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
 import { PAIR } from '../spec/protocols.js'
 import { openChannel } from '../src/control-channel.js'
 import { generateMnemonic } from '../src/mnemonic.js'
+import { createDevicePairing } from '../src/node/pairing.js'
+import { createIdentity } from '../src/node/identity.js'
 import {
   computePairRequestMac,
   computePairSasCode,
@@ -311,5 +315,273 @@ test('fresh-node pairJoin succeeds without pre-connecting and approve protects p
     }
   } finally {
     await testnet.destroy()
+  }
+})
+
+test('Bug 2: short-code PT-... pairJoin ignores pre-connected unrelated & active-pairing strangers', { timeout: 90_000 }, async () => {
+  const testnet = await createTestnet(3)
+  const dirInv = mkdtempSync(join(tmpdir(), 'pt-pair-b2-inv-'))
+  const dirCand = mkdtempSync(join(tmpdir(), 'pt-pair-b2-cand-'))
+  const dirStr1 = mkdtempSync(join(tmpdir(), 'pt-pair-b2-s1-'))
+  const dirStr2 = mkdtempSync(join(tmpdir(), 'pt-pair-b2-s2-'))
+  let inviter = null
+  let candidate = null
+  let strangerIdle = null
+  let strangerActive = null
+  try {
+    inviter = await createNode({ storage: dirInv, mnemonic: PHRASE_OWNER, bootstrap: testnet.bootstrap })
+    candidate = await createNode({ storage: dirCand, bootstrap: testnet.bootstrap })
+    strangerIdle = await createNode({ storage: dirStr1, mnemonic: generateMnemonic(12), bootstrap: testnet.bootstrap })
+    strangerActive = await createNode({ storage: dirStr2, mnemonic: generateMnemonic(12), bootstrap: testnet.bootstrap })
+
+    // Pre-connect candidate to an idle stranger and a stranger with its own active pairing session.
+    strangerActive.pairStart({ deviceName: 'Wrong Host' })
+    await Promise.all([
+      candidate.connectPeer(strangerIdle.peerKey),
+      candidate.connectPeer(strangerActive.peerKey)
+    ])
+
+    const started = inviter.pairStart({ deviceName: 'Real Inviter' })
+    const joinPromise = candidate.pairJoin({ code: started.code, deviceName: 'Candidate Phone', timeoutMs: 25_000, applyNow: false })
+    const pending = await waitFor(() => inviter.pairStatus().pendingRequest, { label: 'Real Inviter receives short-code request despite strangers' })
+    assert.equal(pending.deviceName, 'Candidate Phone')
+    await inviter.pairApprove(pending.requestId)
+    const joined = await joinPromise
+    assert.equal(joined.paired, true)
+    assert.equal(joined.mnemonic, PHRASE_OWNER)
+    assert.equal(strangerActive.pairStatus().pendingRequest, null)
+  } finally {
+    await Promise.allSettled([inviter?.close(), candidate?.close(), strangerIdle?.close(), strangerActive?.close(), testnet.destroy()])
+    rmSync(dirInv, { recursive: true, force: true })
+    rmSync(dirCand, { recursive: true, force: true })
+    rmSync(dirStr1, { recursive: true, force: true })
+    rmSync(dirStr2, { recursive: true, force: true })
+  }
+})
+
+test('M1 Caveat 2: stale or same-candidate reconnect replaces pending request after validating session/MAC', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-pair-c2-'))
+  const identity = createIdentity({ storage: dir, mnemonic: PHRASE_OWNER })
+  const invKeyPair = NoiseSecretStream.keyPair()
+  const candKeyPair = NoiseSecretStream.keyPair()
+  const inviterPub = invKeyPair.publicKey
+  const candPub = candKeyPair.publicKey
+  const peerConns = new Set()
+  const connListeners = new Set()
+  const net = {
+    swarm: {
+      keyPair: invKeyPair,
+      join: () => ({ refresh: () => Promise.resolve(), destroy: () => Promise.resolve() })
+    },
+    lan: null,
+    peerConns,
+    connListeners,
+    joinLanTopic: () => {},
+    leaveLanTopic: () => {}
+  }
+  const pairing = createDevicePairing({
+    identity,
+    net,
+    channel: { primaryKey: identity.idVault.channelKey, channel: { writable: false }, grantWriter: async () => {} },
+    account: { open: async () => {}, claimDevice: async () => {} },
+    life: { closing: false },
+    update: () => {}
+  })
+
+  async function noisePair () {
+    let aToB, bToA
+    const a = new Duplex({
+      write (data, cb) { bToA.push(data); cb(null) },
+      final (cb) { bToA.push(null); cb(null) }
+    })
+    const b = new Duplex({
+      write (data, cb) { aToB.push(data); cb(null) }
+    })
+    aToB = a
+    bToA = b
+    const sa = new NoiseSecretStream(false, a, { keyPair: invKeyPair })
+    const sb = new NoiseSecretStream(true, b, { keyPair: candKeyPair })
+    sa.on('error', () => {})
+    sb.on('error', () => {})
+    await Promise.all([sa.opened, sb.opened])
+    return [sa, sb]
+  }
+
+  let ctrl1 = null
+  let ctrl2 = null
+  let invConn1 = null
+  let candConn1 = null
+  let invConn2 = null
+  let candConn2 = null
+  try {
+    const started = pairing.start({ deviceName: 'Inviter' })
+    const invite = parsePairInvite(started.uri)
+    const keys = derivePairKeys(invite.inviteSecret)
+
+    ;[invConn1, candConn1] = await noisePair()
+    peerConns.add(invConn1)
+    for (const fn of connListeners) fn(invConn1)
+
+    ctrl1 = await openChannel(candConn1, { spec: PAIR, label: 'DevicePair', refused: 'r', duplicate: 'd', timedOut: 't' }, 5_000)
+    const nonce1 = randomBytes(32)
+    const mac1 = computePairRequestMac(keys.inviteAuthKey, { sessionId: invite.sessionId, candidatePub: candPub, inviterPub, nonceC: nonce1, deviceName: 'Phone-1' })
+    const req1Promise = ctrl1.call('request', {
+      sessionId: invite.sessionId,
+      nonceC: nonce1,
+      mac: mac1,
+      deviceName: 'Phone-1',
+      channelWriterKey: b4a.alloc(32),
+      accountWriterKey: b4a.alloc(32)
+    }, 5_000)
+    const pending1 = await waitFor(() => pairing.status().pendingRequest, { label: 'first pending request' })
+
+    // Second socket from same candidatePub arrives before invConn1 closes (dual-socket asymmetric-close race).
+    ;[invConn2, candConn2] = await noisePair()
+    peerConns.add(invConn2)
+    for (const fn of connListeners) fn(invConn2)
+
+    ctrl2 = await openChannel(candConn2, { spec: PAIR, label: 'DevicePair', refused: 'r', duplicate: 'd', timedOut: 't' }, 5_000)
+    // Bad MAC from an unauthenticated caller must be rejected BEFORE touching cur.pending.
+    const badRes = await ctrl2.call('request', {
+      sessionId: invite.sessionId,
+      nonceC: randomBytes(32),
+      mac: b4a.alloc(32, 0xff),
+      deviceName: 'Spoof',
+      channelWriterKey: b4a.alloc(32),
+      accountWriterKey: b4a.alloc(32)
+    }, 5_000)
+    assert.equal(badRes.approved, false)
+    assert.equal(badRes.error, 'Pairing authentication failed')
+    assert.equal(pairing.status().pendingRequest.requestId, pending1.requestId)
+
+    const nonce2 = randomBytes(32)
+    const mac2 = computePairRequestMac(keys.inviteAuthKey, { sessionId: invite.sessionId, candidatePub: candPub, inviterPub, nonceC: nonce2, deviceName: 'Phone-2' })
+    const req2Promise = ctrl2.call('request', {
+      sessionId: invite.sessionId,
+      nonceC: nonce2,
+      mac: mac2,
+      deviceName: 'Phone-2',
+      channelWriterKey: b4a.alloc(32),
+      accountWriterKey: b4a.alloc(32)
+    }, 5_000)
+
+    const res1 = await req1Promise
+    assert.equal(res1.approved, false)
+    assert.equal(res1.error, 'Pairing connection replaced')
+
+    const pending2 = await waitFor(
+      () => (pairing.status().pendingRequest?.requestId !== pending1.requestId ? pairing.status().pendingRequest : null),
+      { label: 'replaced pending request' }
+    )
+    assert.equal(pending2.deviceName, 'Phone-2')
+
+    // Delayed close on invConn1 must NOT clear the replacement pending2.
+    invConn1.destroy()
+    assert.equal(pairing.status().pendingRequest?.requestId, pending2.requestId)
+
+    await pairing.approve(pending2.requestId)
+    const res2 = await req2Promise
+    assert.equal(res2.approved, true)
+  } finally {
+    ctrl1?.close()
+    ctrl2?.close()
+    invConn1?.destroy()
+    candConn1?.destroy()
+    invConn2?.destroy()
+    candConn2?.destroy()
+    pairing.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Bug 3: lockVault ends active pairing session and rejects in-flight pairJoin', async () => {
+  const testnet = await createTestnet(3)
+  const dirInv = mkdtempSync(join(tmpdir(), 'pt-pair-b3-inv-'))
+  const dirCand = mkdtempSync(join(tmpdir(), 'pt-pair-b3-cand-'))
+  let inviter = null
+  let candidate = null
+  try {
+    inviter = await createNode({ storage: dirInv, mnemonic: PHRASE_OWNER, bootstrap: testnet.bootstrap })
+    candidate = await createNode({ storage: dirCand, bootstrap: testnet.bootstrap })
+    inviter.setupVault({ passphrase: 'pair-lock-passphrase', iterations: 10_000 })
+
+    const started = inviter.pairStart({ deviceName: 'Locked Host' })
+    const joinPromise = candidate.pairJoin({ uri: started.uri, deviceName: 'Cand', timeoutMs: 15_000, applyNow: false })
+    await waitFor(() => inviter.pairStatus().pendingRequest, { label: 'pending request before lockVault' })
+
+    inviter.lockVault()
+    assert.equal(inviter.pairStatus().active, false)
+    await assert.rejects(joinPromise, /locked/i)
+  } finally {
+    await Promise.allSettled([inviter?.close(), candidate?.close(), testnet.destroy()])
+    rmSync(dirInv, { recursive: true, force: true })
+    rmSync(dirCand, { recursive: true, force: true })
+  }
+})
+
+test('M1 Caveat 1: candidate joined to another channel reopens in same storage dir for new channel without STORAGE_CONFLICT', { timeout: 90_000 }, async () => {
+  const testnet = await createTestnet(3)
+  const dirInv = mkdtempSync(join(tmpdir(), 'pt-pair-m1c1-inv-'))
+  const dirOther = mkdtempSync(join(tmpdir(), 'pt-pair-m1c1-oth-'))
+  const dirCand = mkdtempSync(join(tmpdir(), 'pt-pair-m1c1-cand-'))
+  let inviter = null
+  let other = null
+  let candidate = null
+  try {
+    inviter = await createNode({ storage: dirInv, mnemonic: PHRASE_OWNER, bootstrap: testnet.bootstrap })
+    other = await createNode({ storage: dirOther, mnemonic: generateMnemonic(12), bootstrap: testnet.bootstrap })
+    await inviter.publish(
+      { id: 'imdb:tt0000333', title: 'New Channel Film', file: 'new.mp4' },
+      Readable.from([b4a.from('new-channel-bytes')])
+    )
+    await other.publish(
+      { id: 'imdb:tt0000444', title: 'Other Channel Film', file: 'old.mp4' },
+      Readable.from([b4a.from('other-channel-bytes')])
+    )
+
+    candidate = await createNode({ storage: dirCand, tracker: other.status().channel, join: true, bootstrap: testnet.bootstrap })
+    await candidate.connectPeer(other.peerKey)
+    await waitFor(async () => (await candidate.search('imdb:tt0000444')).length > 0, { label: 'candidate syncs other channel' })
+    await candidate.close()
+    candidate = null
+
+    // Reopen SAME dirCand with inviter's channel + mnemonic: must NOT throw STORAGE_CONFLICT.
+    candidate = await createNode({
+      storage: dirCand,
+      tracker: inviter.status().channel,
+      mnemonic: PHRASE_OWNER,
+      join: true,
+      bootstrap: testnet.bootstrap
+    })
+    assert.equal(candidate.status().channel, inviter.status().channel)
+    await candidate.connectPeer(inviter.peerKey)
+    const synced = await waitFor(async () => {
+      const list = await candidate.search('imdb:tt0000333')
+      return list.length > 0 ? list : null
+    }, { label: 'reopened candidate syncs inviter catalog in same dir' })
+    assert.equal(synced[0].title, 'New Channel Film')
+
+    const claimed = await candidate.claimWithMnemonic(PHRASE_OWNER, { alias: 'SameDirDevice' })
+    assert.equal(claimed.claimed, true)
+    assert.equal(claimed.reopenNeeded, false)
+    await candidate.close()
+    candidate = null
+
+    // Third reopen on dirCand persists cleanly.
+    candidate = await createNode({
+      storage: dirCand,
+      tracker: inviter.status().channel,
+      mnemonic: PHRASE_OWNER,
+      join: true,
+      bootstrap: testnet.bootstrap
+    })
+    assert.equal(candidate.status().channel, inviter.status().channel)
+    const persisted = await candidate.search('imdb:tt0000333')
+    assert.equal(persisted[0]?.title, 'New Channel Film')
+  } finally {
+    await Promise.allSettled([inviter?.close(), other?.close(), candidate?.close(), testnet.destroy()])
+    rmSync(dirInv, { recursive: true, force: true })
+    rmSync(dirOther, { recursive: true, force: true })
+    rmSync(dirCand, { recursive: true, force: true })
   }
 })

@@ -15,6 +15,7 @@ mod listen;
 mod music;
 mod music_player;
 mod network;
+mod pairing_screen;
 mod play;
 mod qr;
 mod settings_screen;
@@ -124,9 +125,16 @@ fn main() {
         theme::apply(cx);
         play::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| {
+            peartube::worker::lock_vault_if_running();
+            cx.quit();
+        });
         cx.set_menus([Menu { name: "PearTube".into(), items: vec![MenuItem::action("Quit PearTube", Quit)], disabled: false }]);
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        cx.on_window_closed(|cx, _| {
+            peartube::worker::lock_vault_if_running();
+            cx.quit();
+        })
+        .detach();
 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1000.), px(680.)), cx))),

@@ -32,6 +32,17 @@ function zeroizeBuf (buf) {
   if (buf && buf.byteLength > 0) sodium.sodium_memzero(buf)
 }
 
+function isUsableConn (conn, targetKey, skipConns) {
+  if (!conn || conn.destroyed || conn.destroying || skipConns?.has(conn)) return false
+  if (!conn.remotePublicKey) return false
+  return !targetKey || b4a.equals(conn.remotePublicKey, targetKey)
+}
+
+function isConnClosedErr (err, conn) {
+  if (conn && (conn.destroyed || conn.destroying)) return true
+  return /connection closed/i.test(err?.message || '')
+}
+
 export function createDevicePairing (ctx) {
   let active = null // { sessionId, inviteSecret, inviteAuthKey, inviteEncKey, pairTopic, topicSession, uri, code, expiresAt, deviceName, timer, pending }
   let joining = null // { sasCode, deviceName, startedAt }
@@ -87,11 +98,18 @@ export function createDevicePairing (ctx) {
   }
 
   function servePairOnConn (conn) {
-    if (servedConns.has(conn) || conn.destroyed) return
+    if (servedConns.has(conn) || conn.destroyed || conn.destroying) return
     servedConns.add(conn)
     serveChannel(conn, {
       spec: PAIR,
       label: 'DevicePair',
+      onClose () {
+        if (active?.pending?.conn !== conn) return
+        const p = active.pending
+        active.pending = null
+        p.resolve({ approved: false, nonce: ZERO_NONCE, ciphertext: b4a.alloc(0), error: 'Pairing connection closed' })
+        notify()
+      },
       handlers: {
         async request (req) {
           const cur = active
@@ -136,6 +154,7 @@ export function createDevicePairing (ctx) {
               requestId,
               deviceName,
               sasCode,
+              conn,
               candidatePub: b4a.from(conn.remotePublicKey),
               nonceC: b4a.from(req.nonceC),
               channelWriterKeyHex: b4a.toString(req.channelWriterKey, 'hex'),
@@ -204,7 +223,12 @@ export function createDevicePairing (ctx) {
       nonceC: req.nonceC
     })
     try {
-      if (ctx.channel.channel.writable && req.channelWriterKeyHex && !/^0+$/.test(req.channelWriterKeyHex)) {
+      if (
+        ctx.channel.channel.writable &&
+        req.channelWriterKeyHex &&
+        !/^0+$/.test(req.channelWriterKeyHex) &&
+        req.channelWriterKeyHex !== ctx.channel.primaryKey
+      ) {
         await ctx.channel.grantWriter(req.channelWriterKeyHex, { role: 'owner', alias: req.deviceName }).catch(() => {})
       }
       const { nonce, ciphertext } = encryptPairPayload(sessionKey, {
@@ -236,17 +260,14 @@ export function createDevicePairing (ctx) {
     return { denied: true, deviceName: req.deviceName }
   }
 
-  async function findInviterConn (invite, pairTopic, topicSess, timeoutMs) {
+  async function findInviterConn ({ invite, pairTopic, topicSess, timeoutMs, skipConns }) {
     const targetKey = invite.peerKey ? b4a.from(invite.peerKey, 'hex') : null
     for (const conn of ctx.net.peerConns) {
-      if (!conn.destroyed && conn.remotePublicKey && (!targetKey || b4a.equals(conn.remotePublicKey, targetKey))) {
-        return conn
-      }
+      if (isUsableConn(conn, targetKey, skipConns)) return conn
     }
     return new Promise((resolve, reject) => {
       const onConn = conn => {
-        if (!conn.remotePublicKey) return
-        if (targetKey && !b4a.equals(conn.remotePublicKey, targetKey)) return
+        if (!isUsableConn(conn, targetKey, skipConns)) return
         settle(null, conn)
       }
       const retryTimer = setInterval(() => {
@@ -272,55 +293,92 @@ export function createDevicePairing (ctx) {
     })
   }
 
+  async function openPairChannel ({ invite, pairTopic, topicSess, deadline, skipConns }) {
+    while (true) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw new Error('Timed out opening pairing channel')
+      const conn = await findInviterConn({
+        invite,
+        pairTopic,
+        topicSess,
+        timeoutMs: Math.min(30_000, remaining),
+        skipConns
+      })
+      if (conn.destroyed || conn.destroying) {
+        skipConns.add(conn)
+        continue
+      }
+      try {
+        const openMs = Math.min(15_000, Math.max(1_000, deadline - Date.now()))
+        const ch = await openChannel(conn, {
+          spec: PAIR,
+          label: 'DevicePair',
+          refused: 'The other device is not currently accepting pairing requests',
+          duplicate: 'Pairing already in progress with this device',
+          timedOut: 'Timed out opening pairing channel'
+        }, openMs)
+        return { conn, ch }
+      } catch (err) {
+        if (ctx.life.closing || Date.now() >= deadline || !isConnClosedErr(err, conn)) throw err
+        skipConns.add(conn)
+      }
+    }
+  }
+
   async function join ({ uri = '', code = '', deviceName = '', timeoutMs = 120_000, applyNow = true } = {}) {
     const invite = parsePairInvite(uri || code)
     const keys = derivePairKeys(invite.inviteSecret)
     const cleanDevName = cleanName(deviceName, 'New Device')
     const topicSess = ctx.net.dht ? null : ctx.net.swarm.join(keys.pairTopic, { server: true, client: true })
     ctx.net.joinLanTopic('pair:join', keys.pairTopic)
+    const skipConns = new WeakSet()
+    const deadline = Date.now() + timeoutMs
     let ctrl = null
     let sessionKey = null
     try {
-      const conn = await findInviterConn(invite, keys.pairTopic, topicSess, Math.min(30_000, timeoutMs))
-      const inviterPub = conn.remotePublicKey
       const localPub = ctx.net.swarm.keyPair.publicKey
-      ctrl = await openChannel(conn, {
-        spec: PAIR,
-        label: 'DevicePair',
-        refused: 'The other device is not currently accepting pairing requests',
-        duplicate: 'Pairing already in progress with this device',
-        timedOut: 'Timed out opening pairing channel'
-      }, 15_000)
-
-      const nonceC = randomBytes(32)
-      const mac = computePairRequestMac(keys.inviteAuthKey, {
-        sessionId: invite.sessionId,
-        candidatePub: localPub,
-        inviterPub,
-        nonceC,
-        deviceName: cleanDevName
-      })
-      const sasCode = computePairSasCode(keys.inviteAuthKey, {
-        sessionId: invite.sessionId,
-        candidatePub: localPub,
-        inviterPub,
-        nonceC
-      })
-      joining = { sasCode, deviceName: cleanDevName, startedAt: Date.now() }
-      notify()
-
-      const chWriter = b4a.equals(ctx.channel.channel.local.key, ctx.channel.channel.key)
-        ? b4a.alloc(32)
-        : ctx.channel.channel.local.key
-      const accWriter = b4a.alloc(32)
-      const decision = await ctrl.call('request', {
-        sessionId: invite.sessionId,
-        nonceC,
-        mac,
-        deviceName: cleanDevName,
-        channelWriterKey: chWriter,
-        accountWriterKey: accWriter
-      }, timeoutMs)
+      let nonceC = null
+      let sasCode = ''
+      let decision = null
+      while (true) {
+        const opened = await openPairChannel({ invite, pairTopic: keys.pairTopic, topicSess, deadline, skipConns })
+        ctrl = opened.ch
+        const inviterPub = opened.conn.remotePublicKey
+        nonceC = randomBytes(32)
+        const mac = computePairRequestMac(keys.inviteAuthKey, {
+          sessionId: invite.sessionId,
+          candidatePub: localPub,
+          inviterPub,
+          nonceC,
+          deviceName: cleanDevName
+        })
+        sasCode = computePairSasCode(keys.inviteAuthKey, {
+          sessionId: invite.sessionId,
+          candidatePub: localPub,
+          inviterPub,
+          nonceC
+        })
+        joining = { sasCode, deviceName: cleanDevName, startedAt: Date.now() }
+        notify()
+        try {
+          decision = await ctrl.call('request', {
+            sessionId: invite.sessionId,
+            nonceC,
+            mac,
+            deviceName: cleanDevName,
+            channelWriterKey: b4a.alloc(32),
+            accountWriterKey: b4a.alloc(32)
+          }, Math.max(1_000, deadline - Date.now()))
+          break
+        } catch (err) {
+          ctrl?.close()
+          ctrl = null
+          joining = null
+          notify()
+          if (ctx.life.closing || Date.now() >= deadline || !isConnClosedErr(err, opened.conn)) throw err
+          skipConns.add(opened.conn)
+        }
+      }
 
       if (!decision?.approved) {
         throw new Error(decision?.error || 'Pairing was not approved')

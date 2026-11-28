@@ -1,0 +1,485 @@
+// Isolated private Account Sync Autobee subsystem (<storage>/account-store/).
+// Never attached to public store.replicate(conn); replicates ONLY over peers that mutually
+// authenticate with accountAuthKey over peartube/account-auth/v1.
+import Autobee from 'autobee'
+import Corestore from 'corestore'
+import CoreStorage from 'hypercore-storage'
+import ProtomuxWakeup from 'protomux-wakeup'
+import b4a from 'b4a'
+import { randomBytes } from 'node:crypto'
+import { join } from 'node:path'
+import { ACCOUNT_AUTH } from '../../spec/protocols.js'
+import { openChannel, serveChannel } from '../control-channel.js'
+import { HEX64, cleanText, safeEqual } from '../protocol.js'
+import {
+  accountTopic,
+  computeAccountAuthMac,
+  decryptAccountValue,
+  deriveAccountSlotKey,
+  encryptAccountValue,
+  makeAccountApply,
+  makeAccountIsTrusted
+} from '../account-apply.js'
+import { applied } from './channel.js'
+
+function isEqualBuf (a, b) {
+  if (!a || !b || a.byteLength !== b.byteLength) return false
+  return safeEqual(b4a.toString(a, 'hex'), b4a.toString(b, 'hex'))
+}
+
+function groupAccountRecords (decrypted) {
+  const sources = []
+  const watchHistory = {}
+  let musicState = null
+  const discoverCreators = []
+  const accessKeys = {}
+  let soulseek = null
+  const visitedShelves = []
+  let networkPrefs = null
+  const raw = {}
+
+  for (const [k, item] of decrypted) {
+    raw[k] = item
+    const v = item.value
+    if (k.startsWith('source:')) sources.push(v)
+    else if (k.startsWith('watch:')) watchHistory[k.slice(6)] = v
+    else if (k === 'music:state') musicState = v
+    else if (k.startsWith('discover:')) discoverCreators.push(v)
+    else if (k.startsWith('access:')) accessKeys[k.slice(7)] = v
+    else if (k === 'soulseek:config') soulseek = v
+    else if (k.startsWith('shelf:')) visitedShelves.push(v)
+    else if (k === 'prefs:network') networkPrefs = v
+  }
+  return { sources, watchHistory, musicState, discoverCreators, accessKeys, soulseek, visitedShelves, networkPrefs, raw }
+}
+
+export async function createAccountSync (ctx) {
+  const { storage, join: joinOpt = false, worklet: isWorklet = false, blindMirrorAccount = false } = ctx.opts
+  const accDir = join(storage, 'account-store')
+
+  let accountStore = null
+  let accountBee = null
+  let accountWakeup = null
+  let currentAccountKey = ''
+  let blindMirror = false
+  let lastSyncAt = 0
+  let topicSession = null
+  let currentTopic = null
+  let lifecycle = Promise.resolve()
+
+  const writerCores = new Map()
+  const authPeers = new Set() // authenticated conn objects
+  const pendingNonces = new WeakMap() // conn -> { nonceA, nonceB }
+  const servedConns = new WeakSet()
+  const changeListeners = new Set()
+
+  function serial (fn) {
+    const next = lifecycle.then(fn)
+    lifecycle = next.catch(() => {})
+    return next
+  }
+
+  function notifyChange () {
+    lastSyncAt = Date.now()
+    for (const fn of changeListeners) {
+      // ast-grep-ignore: js-no-empty-catch -- listener errors must not disrupt account sync
+      try { fn() } catch {}
+    }
+    ctx.update()
+  }
+
+  function authKeyForSession () {
+    if (blindMirror && ctx.opts.accountAuthKey && ctx.opts.accountAuthKey.byteLength === 32) return ctx.opts.accountAuthKey
+    if (ctx.identity.idVault?.accountAuthKey) return ctx.identity.idVault.accountAuthKey
+    return null
+  }
+
+  function attachReplicatedConn (conn) {
+    if (!accountStore || !accountWakeup || conn.destroyed) return
+    if (!authPeers.has(conn)) {
+      authPeers.add(conn)
+      conn.once('close', () => { authPeers.delete(conn) })
+      const stream = accountStore.replicate(conn)
+      accountWakeup.addStream(stream)
+    }
+    if (accountBee) {
+      for (const session of accountWakeup.getSessions(accountBee.key, { discoveryKey: accountBee.discoveryKey })) {
+        // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
+        try { session.broadcastLookup() } catch {}
+      }
+      accountBee.update().catch(() => {})
+    }
+    notifyChange()
+  }
+
+  function serveAuthOnConn (conn) {
+    if (servedConns.has(conn) || conn.destroyed) return
+    servedConns.add(conn)
+    serveChannel(conn, {
+      spec: ACCOUNT_AUTH,
+      label: 'AccountAuth',
+      handlers: {
+        hello ({ nonce: nonceA }) {
+          const authKey = authKeyForSession()
+          if (!authKey || !accountStore || !conn.remotePublicKey) throw new Error('Account sync unavailable')
+          const nonceB = randomBytes(32)
+          pendingNonces.set(conn, { nonceA: b4a.from(nonceA), nonceB })
+          const mac = computeAccountAuthMac(authKey, {
+            role: 'resp',
+            initiatorPub: conn.remotePublicKey,
+            responderPub: ctx.net.swarm.keyPair.publicKey,
+            nonceA,
+            nonceB
+          })
+          return { nonce: nonceB, mac }
+        },
+        confirm ({ nonceA, nonceB, mac }) {
+          const authKey = authKeyForSession()
+          const saved = pendingNonces.get(conn)
+          pendingNonces.delete(conn)
+          if (!authKey || !accountStore || !saved || !conn.remotePublicKey) return { ok: false }
+          if (!isEqualBuf(saved.nonceA, nonceA) || !isEqualBuf(saved.nonceB, nonceB)) return { ok: false }
+          const expected = computeAccountAuthMac(authKey, {
+            role: 'init',
+            initiatorPub: conn.remotePublicKey,
+            responderPub: ctx.net.swarm.keyPair.publicKey,
+            nonceA,
+            nonceB
+          })
+          if (!isEqualBuf(expected, mac)) return { ok: false }
+          attachReplicatedConn(conn)
+          return { ok: true }
+        }
+      }
+    })
+  }
+
+  async function initiateAuthOnConn (conn, force = false) {
+    const authKey = authKeyForSession()
+    if (!authKey || !accountStore || conn.destroyed || authPeers.has(conn) || !conn.remotePublicKey) return
+    const localPub = ctx.net.swarm.keyPair.publicKey
+    const remotePub = conn.remotePublicKey
+    if (!force && b4a.compare(localPub, remotePub) <= 0) return
+    let ctrl = null
+    try {
+      ctrl = await openChannel(conn, {
+        spec: ACCOUNT_AUTH,
+        label: 'AccountAuth',
+        refused: 'AccountAuth refused',
+        duplicate: 'AccountAuth already open',
+        timedOut: 'AccountAuth open timed out'
+      }, 5_000)
+      const nonceA = randomBytes(32)
+      const res = await ctrl.call('hello', { nonce: nonceA }, 5_000)
+      const expectedResp = computeAccountAuthMac(authKey, {
+        role: 'resp',
+        initiatorPub: localPub,
+        responderPub: remotePub,
+        nonceA,
+        nonceB: res.nonce
+      })
+      if (!isEqualBuf(expectedResp, res.mac)) { ctrl.close(); return }
+      const macA = computeAccountAuthMac(authKey, {
+        role: 'init',
+        initiatorPub: localPub,
+        responderPub: remotePub,
+        nonceA,
+        nonceB: res.nonce
+      })
+      const ack = await ctrl.call('confirm', { nonceA, nonceB: res.nonce, mac: macA }, 5_000)
+      if (ack?.ok) attachReplicatedConn(conn)
+    // ast-grep-ignore: js-no-empty-catch -- non-owner peers refuse or time out account auth
+    } catch {} finally {
+      ctrl?.close()
+    }
+  }
+
+  function onPeerConnection (conn) {
+    if (!accountStore) return
+    serveAuthOnConn(conn)
+    initiateAuthOnConn(conn).catch(() => {})
+  }
+  ctx.net.connListeners.add(onPeerConnection)
+
+  async function syncWriterCores () {
+    if (!accountBee || !accountStore || ctx.life.closing) return
+    const wanted = new Set()
+    for await (const n of accountBee.view.createReadStream({ gte: b4a.from('writer/'), lt: b4a.from('writer/\xff') })) {
+      const wHex = b4a.toString(n.key).slice(7)
+      if (HEX64.test(wHex) && wHex !== currentAccountKey) wanted.add(wHex)
+    }
+    for (const [hex, c] of [...writerCores]) {
+      if (!wanted.has(hex)) {
+        writerCores.delete(hex)
+        await c.close().catch(() => {})
+      }
+    }
+    for (const hex of wanted) {
+      if (writerCores.has(hex)) continue
+      const c = accountStore.get({ key: b4a.from(hex, 'hex'), active: false })
+      writerCores.set(hex, c)
+      await c.ready().catch(() => {})
+    }
+  }
+
+  async function leaveTopic () {
+    const sess = topicSession
+    const topic = currentTopic
+    topicSession = null
+    currentTopic = null
+    if (topic) ctx.net.leaveLanTopic('account:sync')
+    if (sess && !ctx.life.closing) {
+      let timer
+      await Promise.race([
+        sess.destroy?.().catch(() => {}),
+        new Promise(resolve => { timer = setTimeout(resolve, 2_000) })
+      ]).finally(() => clearTimeout(timer))
+    }
+  }
+
+  async function closeUnlocked () {
+    await leaveTopic()
+    authPeers.clear()
+    for (const c of writerCores.values()) await c.close().catch(() => {})
+    writerCores.clear()
+    const bee = accountBee
+    const wk = accountWakeup
+    const st = accountStore
+    accountBee = null
+    accountWakeup = null
+    accountStore = null
+    currentAccountKey = ''
+    blindMirror = false
+    if (wk) wk.destroy()
+    if (bee) await bee.close().catch(() => {})
+    if (st) await st.close().catch(() => {})
+  }
+
+  async function openUnlocked () {
+    if (ctx.life.closing) return
+    const idVault = ctx.identity.idVault
+    const meta = ctx.identity.vaultMetadata()
+    const explicitKey = String(ctx.opts.accountKey || '').trim().toLowerCase()
+    const hasExplicitMirror = Boolean(blindMirrorAccount && HEX64.test(explicitKey) && ctx.opts.accountAuthKey?.byteLength === 32)
+    const canBlind = Boolean(hasExplicitMirror && (!idVault || idVault.accountKey !== explicitKey))
+    if (!idVault && !canBlind) return
+    const targetAccKey = canBlind ? explicitKey : idVault.accountKey
+    if (accountStore && currentAccountKey === targetAccKey && blindMirror === canBlind) return
+    await closeUnlocked()
+
+    const storageOpts = isWorklet
+      ? {
+          writeBufferSize: 4 * 1024 * 1024,
+          maxOpenFiles: 16,
+          maxBackgroundJobs: 2,
+          maxFileOpeningThreads: 2,
+          blockCache: false,
+          tableCacheIndexAndFilterBlocks: false,
+          topLevelIndexPinningTier: 0,
+          partitionPinningTier: 0,
+          unpartitionedPinningTier: 0,
+          optimizeFiltersForMemory: true,
+          treeCache: { maxSize: 128 }
+        }
+      : undefined
+    const coreStorage = new CoreStorage(accDir, storageOpts)
+    accountStore = new Corestore(coreStorage)
+    await accountStore.ready()
+    accountWakeup = new ProtomuxWakeup()
+    currentAccountKey = targetAccKey
+    blindMirror = canBlind
+
+    const ns = accountStore.namespace('account')
+    const probeLocal = ns.get({ name: 'local', active: false })
+    await probeLocal.ready()
+    const localHex = b4a.toString(probeLocal.key, 'hex')
+    const hasLocal = probeLocal.length > 0
+    await probeLocal.close()
+
+    const founded = ctx.identity.foundedKey() || meta?.founded || ''
+    const isExistingFounder = hasLocal && localHex === targetAccKey
+    const isNewFounder = !hasLocal && !joinOpt && !ctx.opts.tracker && (!founded || founded === idVault.channelKey)
+    const useFounder = Boolean(!canBlind && idVault && (isExistingFounder || isNewFounder))
+    accountBee = new Autobee(ns, useFounder ? null : b4a.from(targetAccKey, 'hex'), {
+      ...(useFounder ? { keyPair: idVault.accountKeyPair } : {}),
+      apply: makeAccountApply(() => currentAccountKey),
+      update: () => { syncWriterCores().catch(() => {}); notifyChange() },
+      optimistic: true,
+      isTrusted: makeAccountIsTrusted(() => currentAccountKey),
+      wakeup: accountWakeup
+    })
+    await accountBee.ready()
+
+    if (useFounder && accountBee.local.length === 0 && accountBee.bootstrap.writable && idVault) {
+      await accountBee.append(b4a.from(JSON.stringify({ type: 'init', owner: idVault.ownerPublicKey })))
+      await accountBee.updated()
+    }
+
+    currentTopic = accountTopic(currentAccountKey)
+    if (!ctx.net.dht) {
+      topicSession = ctx.net.swarm.join(currentTopic, { server: true, client: true })
+      ctx.net.joinLanTopic('account:sync', currentTopic)
+    }
+    for (const conn of ctx.net.peerConns) {
+      serveAuthOnConn(conn)
+      initiateAuthOnConn(conn, true).catch(() => {})
+    }
+    notifyChange()
+  }
+
+  async function appendOp (op) {
+    if (!accountBee || !ctx.identity.idVault) throw new Error('Account sync requires an unlocked vault')
+    const idVault = ctx.identity.idVault
+    const writerHex = b4a.toString(accountBee.local.key, 'hex')
+    const payload = (!accountBee.writable && op.type !== 'claim')
+      ? { ...op, claim: idVault.signClaim(currentAccountKey, writerHex) }
+      : op
+    const before = accountBee.local.length
+    await accountBee.append(b4a.from(JSON.stringify(payload)), { optimistic: !accountBee.writable })
+    await accountBee.updated()
+    while (accountBee.local.length <= before) {
+      if (ctx.life.closing || !accountBee) throw new Error('Account sync closed before write was durable')
+      await new Promise(resolve => setTimeout(resolve, 250))
+      await accountBee.update()
+    }
+    await syncWriterCores()
+    notifyChange()
+  }
+
+  async function readCurrentRev (slotKey) {
+    if (!accountBee) return 0
+    await applied(accountBee)
+    const n = await accountBee.view.get(b4a.from(`a/${slotKey}`))
+    if (!n) return 0
+    try { return Number(JSON.parse(b4a.toString(n.value))?.rev) || 0 } catch { return 0 }
+  }
+
+  async function put (logicalKey, value) {
+    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
+    await serial(() => openUnlocked())
+    const idVault = ctx.identity.idVault
+    const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, logicalKey)
+    const rev = (await readCurrentRev(slotKey)) + 1
+    const ts = Date.now()
+    const op = encryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, { logicalKey, deleted: false, value, rev, ts })
+    await appendOp(op)
+    return { key: logicalKey, slotKey, rev, ts }
+  }
+
+  async function del (logicalKey) {
+    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
+    await serial(() => openUnlocked())
+    const idVault = ctx.identity.idVault
+    const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, logicalKey)
+    const rev = (await readCurrentRev(slotKey)) + 1
+    const ts = Date.now()
+    const op = encryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, { logicalKey, deleted: true, rev, ts })
+    await appendOp(op)
+    return { key: logicalKey, slotKey, rev, ts, deleted: true }
+  }
+
+  async function claimDevice (alias = '') {
+    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
+    await serial(() => openUnlocked())
+    if (accountBee.writable) return { claimed: true, writer: b4a.toString(accountBee.local.key, 'hex') }
+    const writerHex = b4a.toString(accountBee.local.key, 'hex')
+    const sig = ctx.identity.idVault.signClaim(currentAccountKey, writerHex)
+    await appendOp({ type: 'claim', sig, alias: cleanText(alias) })
+    return { claimed: true, writer: writerHex }
+  }
+
+  async function state () {
+    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
+    await serial(() => openUnlocked())
+    await applied(accountBee)
+    const idVault = ctx.identity.idVault
+    const decrypted = new Map()
+    for await (const node of accountBee.view.createReadStream({ gte: b4a.from('a/'), lt: b4a.from('a/\xff') })) {
+      const slotKey = b4a.toString(node.key).slice(2)
+      let rec = null
+      try { rec = JSON.parse(b4a.toString(node.value)) } catch { continue }
+      const opened = decryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, { ...rec, slotKey })
+      if (!opened || opened.d) continue
+      decrypted.set(opened.k, { value: opened.v, rev: rec.rev, ts: rec.ts, writer: rec.writer })
+    }
+    return groupAccountRecords(decrypted)
+  }
+
+  async function status () {
+    await lifecycle
+    let recordCount = 0
+    const bee = accountBee
+    if (bee) {
+      await applied(bee).catch(() => {})
+      if (bee === accountBee) {
+        try {
+          for await (const _ of bee.view.createReadStream({ gte: b4a.from('a/'), lt: b4a.from('a/\xff') })) {
+            recordCount++
+          }
+        } catch {
+          recordCount = 0
+        }
+      }
+    }
+    return {
+      open: Boolean(accountBee),
+      writable: Boolean(accountBee && !blindMirror && (accountBee.writable || ctx.identity.idVault)),
+      blindMirror,
+      accountKey: currentAccountKey,
+      authenticatedPeers: authPeers.size,
+      recordCount,
+      lastSyncAt
+    }
+  }
+
+  async function flushPending (pending) {
+    if (!Array.isArray(pending) || pending.length === 0) return
+    for (const item of pending) {
+      const rec = item?.record
+      if (!rec || typeof rec !== 'object') continue
+      try {
+        if (rec.type === 'put' && typeof rec.key === 'string') {
+          await put(rec.key, rec.value)
+        } else if (rec.type === 'del' && typeof rec.key === 'string') {
+          await del(rec.key)
+        } else if ((rec.type === 'watchProgress' || rec.type === 'history') && typeof (rec.key || rec.id) === 'string') {
+          const entryKey = rec.key || rec.id
+          await put(`watch:${entryKey}`, {
+            key: entryKey,
+            id: rec.id || entryKey,
+            positionMs: Number(rec.positionMs ?? rec.posMs) || 0,
+            durationMs: Number(rec.durationMs) || 0,
+            updatedAt: Number(rec.updatedAt || item.ts) || Date.now()
+          })
+        }
+      } catch (err) {
+        if (err) continue
+      }
+    }
+  }
+
+  ctx.identity.onVaultLock(() => {
+    serial(() => closeUnlocked()).catch(() => {})
+  })
+  ctx.identity.onVaultUnlock(({ pending }) => {
+    serial(() => openUnlocked())
+      .then(() => flushPending(pending))
+      .catch(() => {})
+  })
+
+  await serial(() => openUnlocked())
+
+  return {
+    open: () => serial(() => openUnlocked()),
+    close: () => {
+      ctx.net.connListeners.delete(onPeerConnection)
+      return serial(() => closeUnlocked())
+    },
+    put,
+    del,
+    claimDevice,
+    state,
+    status,
+    onChange: fn => { changeListeners.add(fn); return () => changeListeners.delete(fn) }
+  }
+}

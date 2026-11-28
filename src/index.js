@@ -9,6 +9,8 @@ import { createNetwork } from './node/network.js'
 import { createSources } from './node/sources.js'
 import { createMeta } from './node/meta.js'
 import { createCatalog } from './node/catalog.js'
+import { createAccountSync } from './node/account.js'
+import { createDevicePairing } from './node/pairing.js'
 import { createGlobalSearch } from './search.js'
 
 // What status() reports before a node exists (an app can ask while a start is still queued). Same fields as status().
@@ -46,6 +48,10 @@ async function openNode ({
   storage,
   tracker: trackerOpt = null,
   mnemonic: mnemonicOpt = null,
+  vaultKey = null,
+  blindMirrorAccount = false,
+  accountKey = null,
+  accountAuthKey = null,
   join: joinOpt = false,
   sources: initialSources = [],
   allowedPeers = null,
@@ -75,6 +81,10 @@ async function openNode ({
     storage,
     tracker: trackerOpt,
     mnemonic: mnemonicOpt,
+    vaultKey,
+    blindMirrorAccount,
+    accountKey,
+    accountAuthKey,
     join: joinOpt,
     sources: initialSources,
     allowedPeers,
@@ -125,6 +135,10 @@ async function openNode ({
   ctx.net = await createNetwork(ctx)
   ctx.sources = await createSources(ctx)
   ctx.meta = await createMeta(ctx)
+  ctx.account = await createAccountSync(ctx)
+  undo.push(() => ctx.account.close())
+  ctx.pairing = createDevicePairing(ctx)
+  undo.push(() => ctx.pairing.close())
   await ctx.net.initLan(createLan)
   await ctx.blobs.startServer()
   ctx.catalog = createCatalog(ctx)
@@ -271,7 +285,9 @@ async function openNode ({
   }
 
   // Suspends swarm sockets before parking RocksDB + CORESTORE flock so iOS never slaughters backgrounded worklets.
+  // Secret vault keys are zeroized immediately on suspend even before sockets/storage park.
   function suspend () {
+    ctx.identity.lockVault()
     return inOrder(async () => {
       if (ctx.life.closing || ctx.life.suspended) return
       ctx.life.suspended = true
@@ -294,6 +310,7 @@ async function openNode ({
   function close () {
     if (closingPromise) return closingPromise
     ctx.life.closing = true
+    ctx.identity.lockVault()
     ctx.search.close()
     closingPromise = (async () => {
       clearInterval(ctx.net.refreshTimer)
@@ -319,8 +336,10 @@ async function openNode ({
       ctx.channel.landedCores.clear()
       await ctx.meta.close()
       ctx.replication.destroy()
+      ctx.pairing.close()
       await ctx.net.lan?.destroy()
       await ctx.net.destroySwarm()
+      await ctx.account.close()
       for (const s of ctx.sources.extraSources.values()) {
         if (s.opening) await s.opening.catch(() => {})
         if (s.closing) await s.closing.catch(() => {})
@@ -443,6 +462,28 @@ async function openNode ({
     heldBytes: async entry => ctx.blobs.isOwnedBlob(entry.blobs) ? entry.size : ctx.blobs.entryCachedBytes(ctx.blobs.blobCores.get(entry.blobs), entry),
     keepCopy: ctx.blobs.keepCopy,
     identity: ctx.identity.identity,
+    vaultStatus: ctx.identity.vaultStatus,
+    setupVault: ctx.identity.setupVault,
+    unlockVault: ctx.identity.unlockVault,
+    lockVault: ctx.identity.lockVault,
+    addVaultSlot: ctx.identity.addVaultSlot,
+    removeVaultSlot: ctx.identity.removeVaultSlot,
+    sealPending: ctx.identity.sealPending,
+    onVaultLock: ctx.identity.onVaultLock,
+    onVaultUnlock: ctx.identity.onVaultUnlock,
+    accountState: ctx.account.state,
+    accountPut: ctx.account.put,
+    accountDelete: ctx.account.del,
+    accountClaimDevice: ctx.account.claimDevice,
+    accountSyncStatus: ctx.account.status,
+    onAccountChange: ctx.account.onChange,
+    pairStart: ctx.pairing.start,
+    pairCancel: ctx.pairing.cancel,
+    pairStatus: ctx.pairing.status,
+    pairApprove: ctx.pairing.approve,
+    pairDeny: ctx.pairing.deny,
+    pairJoin: ctx.pairing.join,
+    onPairChange: ctx.pairing.onChange,
     grantWriter: ctx.channel.grantWriter,
     revokeWriter: ctx.channel.revokeWriter,
     claimWithMnemonic: ctx.identity.claimWithMnemonic,

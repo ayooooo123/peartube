@@ -1,7 +1,12 @@
 package com.peartube.app
 
 import android.app.Application
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Rect
 import android.net.ConnectivityManager
 import android.net.Network
@@ -32,6 +37,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -42,6 +48,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 
 enum class Room(val label: String) {
     Home("Home"),
@@ -415,6 +422,7 @@ class AppModel(private val app: Application) {
     private val lastWatchSyncAt = ConcurrentHashMap<String, Long>()
     private var lastMusicSyncAt = 0L
     private var lastMusicSyncTrackKey = ""
+    private val appliedAccessKeyIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     @Volatile private var applyingRemoteSync = false
 
     val loopbackApi = LoopbackApi { status.value?.apiUrl }
@@ -979,29 +987,14 @@ class AppModel(private val app: Application) {
         val lastSynced = lastWatchSyncAt[entry.key] ?: 0L
         if (!forceSync && now - lastSynced < 10_000L) return
         lastWatchSyncAt[entry.key] = now
-        if (vaultStatus.value.locked) {
-            val record = JSONObject()
-                .put("type", "watchProgress")
-                .put("key", entry.key)
-                .put("entryKey", entry.key)
-                .put("id", entry.id)
-                .put("positionMs", positionMs)
-                .put("durationMs", durationMs ?: 0L)
-                .put("updatedAt", progress.updatedAt)
-            scope.launch {
-                runCatching { worker.vaultSealPending(record) }.onSuccess { count ->
-                    vaultStatus.value = vaultStatus.value.copy(pendingCount = count)
-                }
-            }
-        } else {
-            val payload = JSONObject()
-                .put("key", entry.key)
-                .put("id", entry.id)
-                .put("positionMs", positionMs)
-                .put("durationMs", durationMs ?: 0L)
-                .put("updatedAt", progress.updatedAt)
-            pushAccountPut("watch:${entry.key}", payload)
-        }
+        val payload = JSONObject()
+            .put("key", entry.key)
+            .put("entryKey", entry.key)
+            .put("id", entry.id)
+            .put("positionMs", positionMs)
+            .put("durationMs", durationMs ?: 0L)
+            .put("updatedAt", progress.updatedAt)
+        pushAccountPut("watch:${entry.key}", payload)
     }
 
     private suspend fun resolveEntry(entry: Entry): Entry {
@@ -1840,9 +1833,14 @@ class AppModel(private val app: Application) {
                         handleCastStatusUpdate(event.status)
                     }
                     is Worker.Event.Vault -> {
-                        vaultStatus.value = event.status
-                        if (event.status.configured) markOnboardingCompleted()
-                        if (!event.status.locked) accountSyncTriggers.trySend(Unit)
+                        val effective = if (pendingVaultLock && !event.status.locked) {
+                            event.status.copy(locked = true)
+                        } else {
+                            event.status
+                        }
+                        vaultStatus.value = effective
+                        if (effective.configured) markOnboardingCompleted()
+                        if (!effective.locked && !pendingVaultLock) accountSyncTriggers.trySend(Unit)
                     }
                     Worker.Event.Account -> {
                         accountSyncTriggers.trySend(Unit)
@@ -1939,6 +1937,7 @@ class AppModel(private val app: Application) {
         }
         starts.trySend(settings.value)
         registerNetworkRecoveryCallback()
+        registerScreenOffReceiver()
     }
 
     private fun registerNetworkRecoveryCallback() {
@@ -1960,8 +1959,37 @@ class AppModel(private val app: Application) {
 
     fun onForeground() {
         inForeground = true
+        vaultGraceJob?.cancel()
+        vaultGraceJob = null
+        val now = System.currentTimeMillis()
+        val shouldLock = shouldLockVaultOnForeground(
+            vaultConfigured = vaultStatus.value.configured,
+            vaultCurrentlyLocked = vaultStatus.value.locked,
+            pendingVaultLock = pendingVaultLock,
+            deviceLocked = isDeviceLocked(),
+            backgroundedAtMs = backgroundedAtMs,
+            nowMs = now,
+            graceMs = vaultAutoLockGraceMs,
+        )
+        backgroundedAtMs = 0L
+        if (shouldLock) {
+            pendingVaultLock = true
+            vaultStatus.value = vaultStatus.value.copy(locked = true)
+        } else {
+            pendingVaultLock = false
+        }
         applyBackgroundPolicy(forceResume = true)
         scope.launch {
+            if (shouldLock) {
+                runCatching { worker.vaultLock() }.onSuccess {
+                    vaultStatus.value = it
+                    if (it.locked) pendingVaultLock = false
+                }
+            }
+            refresh()
+            if (!shouldLock && !vaultStatus.value.locked && !pendingVaultLock) {
+                syncFromAccount()
+            }
             if (!status.value?.apiUrl.isNullOrBlank()) {
                 loopbackApi.resumeJobs()
                 refreshAcquireJobs()
@@ -2007,20 +2035,110 @@ class AppModel(private val app: Application) {
     private var backgroundSyncUntil = 0L
     private val backgroundSyncWindowMs = 2 * 60_000L
 
+    // Vault auto-lock uses an independent extended grace window (10 min) and device-lock triggers
+    // so brief app switches keep the vault unlocked while parking storage/sockets cleanly.
+    private val vaultAutoLockGraceMs = DEFAULT_VAULT_AUTO_LOCK_GRACE_MS
+    private var backgroundedAtMs = 0L
+    @Volatile private var pendingVaultLock = false
+    private var vaultGraceJob: Job? = null
+    private var screenOffReceiverRegistered = false
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                onDeviceLockOrScreenOff()
+            }
+        }
+    }
+
+    private fun registerScreenOffReceiver() {
+        if (screenOffReceiverRegistered) return
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                app.registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                app.registerReceiver(screenOffReceiver, filter)
+            }
+            screenOffReceiverRegistered = true
+        }
+    }
+
+    fun onCleared() {
+        vaultGraceJob?.cancel()
+        vaultGraceJob = null
+        if (screenOffReceiverRegistered) {
+            runCatching { app.unregisterReceiver(screenOffReceiver) }
+            screenOffReceiverRegistered = false
+        }
+    }
+
+    private fun isDeviceLocked(): Boolean {
+        val km = app.getSystemService(KeyguardManager::class.java) ?: return false
+        return km.isDeviceLocked
+    }
+
+    private fun onDeviceLockOrScreenOff() {
+        val curVault = vaultStatus.value
+        if (!curVault.configured) return
+        pendingVaultLock = true
+        vaultStatus.value = curVault.copy(locked = true)
+        if (!workerSuspended) {
+            scope.launch {
+                runCatching { worker.vaultLock() }.onSuccess {
+                    vaultStatus.value = it
+                    if (it.locked) pendingVaultLock = false
+                }
+            }
+        }
+    }
+
+    private fun scheduleVaultGraceLock() {
+        vaultGraceJob?.cancel()
+        val curVault = vaultStatus.value
+        if (!curVault.configured || curVault.locked) {
+            vaultGraceJob = null
+            return
+        }
+        val bgAt = backgroundedAtMs
+        val elapsed = if (bgAt > 0L) (System.currentTimeMillis() - bgAt).coerceAtLeast(0L) else 0L
+        val remaining = (vaultAutoLockGraceMs - elapsed).coerceAtLeast(0L)
+        vaultGraceJob = scope.launch {
+            if (remaining > 0L) {
+                delay(remaining)
+            }
+            if (inForeground) return@launch
+            val latestVault = vaultStatus.value
+            if (!latestVault.configured) return@launch
+            pendingVaultLock = true
+            vaultStatus.value = latestVault.copy(locked = true)
+            if (!workerSuspended) {
+                runCatching { worker.vaultLock() }.onSuccess {
+                    vaultStatus.value = it
+                    if (it.locked) pendingVaultLock = false
+                }
+            }
+        }
+    }
+
     fun onBackground() {
-        // Immediately wipe secret vault keys from RAM on suspend, even while TransferService
-        // keeps music playback, TV casting, or active downloads running in the background.
-        scope.launch {
-            runCatching { worker.vaultLock() }.onSuccess { vaultStatus.value = it }
+        val now = System.currentTimeMillis()
+        if (backgroundedAtMs == 0L) {
+            backgroundedAtMs = now
         }
         if (settings.value.hasSources) {
-            backgroundSyncUntil = System.currentTimeMillis() + backgroundSyncWindowMs
+            backgroundSyncUntil = now + backgroundSyncWindowMs
             scope.launch {
                 kotlinx.coroutines.delay(backgroundSyncWindowMs + 1_000L)
                 applyBackgroundPolicy()
             }
         }
         applyBackgroundPolicy()
+        if (isDeviceLocked()) {
+            onDeviceLockOrScreenOff()
+        } else {
+            scheduleVaultGraceLock()
+        }
     }
 
     fun setPlayerActive(active: Boolean) {
@@ -2246,6 +2364,19 @@ class AppModel(private val app: Application) {
                         music.pauseForVideo()
                         pushScreen(Screen.Play(entry))
                     }
+                }
+                if (res.action == "access" && res.channel.isNotBlank() && res.epoch >= 1L && res.key.isNotBlank()) {
+                    val accessId = "${res.channel}:${res.epoch}"
+                    appliedAccessKeyIds.add(accessId)
+                    pushAccountPut(
+                        "access:$accessId",
+                        AccountAccessKey(
+                            channel = res.channel,
+                            epoch = res.epoch,
+                            key = res.key,
+                        ).toJson().put("updatedAt", System.currentTimeMillis()),
+                    )
+                    notice.value = "Saved subscriber access pass"
                 }
                 if (res.action == "receiver") {
                     cast.value = worker.castStatus()
@@ -2610,41 +2741,45 @@ class AppModel(private val app: Application) {
             "Biometrics / PIN",
         ).joinToString(" · ")
         scope.launch {
-            val setupRes = try {
-                worker.vaultSetup(
-                    JSONObject()
-                        .put("slotKind", "keychain")
-                        .put("slotLabel", deviceLabel),
-                )
-            } catch (e: Exception) {
+            try {
+                when (
+                    val outcome = enrollBiometricVaultFlow(
+                        deviceLabel = deviceLabel,
+                        canAuthenticate = vaultKeychain::canAuthenticate,
+                        enrollAndWrap = { vmkBytes ->
+                            suspendCancellableCoroutine { cont ->
+                                vaultKeychain.enrollAndWrap(
+                                    activity = activity,
+                                    vmkBytes = vmkBytes,
+                                    onSuccess = {
+                                        if (cont.isActive) cont.resume(Result.success(Unit))
+                                    },
+                                    onError = { msg ->
+                                        if (cont.isActive) cont.resume(Result.failure(IllegalStateException(msg)))
+                                    },
+                                )
+                            }
+                        },
+                        vaultSetup = { params -> worker.vaultSetup(params) },
+                        clearStoredKey = vaultKeychain::clearStoredKey,
+                    )
+                ) {
+                    is VaultEnrollmentResult.Success -> {
+                        vaultStatus.value = outcome.setupResult.status
+                        scrubMnemonicFromSettings()
+                        vaultBusy.value = false
+                        vaultError.value = null
+                        notice.value = "Vault protected with biometrics / PIN"
+                        refresh()
+                    }
+                    is VaultEnrollmentResult.Failure -> {
+                        vaultBusy.value = false
+                        vaultError.value = outcome.message
+                    }
+                }
+            } finally {
                 vaultBusy.value = false
-                vaultError.value = e.message ?: "Could not configure vault."
-                return@launch
             }
-            val vmkBytes = VaultKeychain.hexToBytes(setupRes.vmkHex)
-            if (vmkBytes == null || vmkBytes.size != VaultKeychain.VMK_BYTES) {
-                vmkBytes?.let(VaultKeychain::zeroize)
-                vaultBusy.value = false
-                vaultError.value = "Engine returned an invalid vault master key."
-                return@launch
-            }
-            vaultKeychain.enrollAndWrap(
-                activity = activity,
-                vmkBytes = vmkBytes,
-                onSuccess = {
-                    vaultStatus.value = setupRes.status
-                    scrubMnemonicFromSettings()
-                    vaultBusy.value = false
-                    vaultError.value = null
-                    notice.value = "Vault protected with biometrics / PIN"
-                    scope.launch { refresh() }
-                },
-                onError = { msg ->
-                    vaultBusy.value = false
-                    vaultError.value = msg
-                },
-            )
-            VaultKeychain.zeroize(vmkBytes)
         }
     }
 
@@ -2667,6 +2802,7 @@ class AppModel(private val app: Application) {
                 scope.launch {
                     try {
                         val unlocked = worker.vaultUnlock(JSONObject().put("vmkHex", vmkHex))
+                        pendingVaultLock = false
                         vaultStatus.value = unlocked.status
                         vaultError.value = null
                         val count = unlocked.pending.size
@@ -2695,6 +2831,9 @@ class AppModel(private val app: Application) {
         if (vaultBusy.value) return
         vaultBusy.value = true
         vaultError.value = null
+        vaultGraceJob?.cancel()
+        vaultGraceJob = null
+        pendingVaultLock = false
         scope.launch {
             try {
                 vaultStatus.value = worker.vaultLock()
@@ -4462,21 +4601,35 @@ class AppModel(private val app: Application) {
     }
 
     private fun pushAccountPut(key: String, value: JSONObject) {
-        if (applyingRemoteSync || vaultStatus.value.locked) return
+        if (applyingRemoteSync) return
         scope.launch {
-            runCatching { worker.accountPut(key, value) }
+            runCatching { worker.accountPut(key, value) }.onSuccess { res ->
+                if (res.optBoolean("queued", false)) {
+                    val pending = res.optInt("pendingCount", -1)
+                    if (pending >= 0) {
+                        vaultStatus.value = vaultStatus.value.copy(pendingCount = pending)
+                    }
+                }
+            }
         }
     }
 
     private fun pushAccountDelete(key: String) {
-        if (applyingRemoteSync || vaultStatus.value.locked) return
+        if (applyingRemoteSync) return
         scope.launch {
-            runCatching { worker.accountDelete(key) }
+            runCatching { worker.accountDelete(key) }.onSuccess { res ->
+                if (res.optBoolean("queued", false)) {
+                    val pending = res.optInt("pendingCount", -1)
+                    if (pending >= 0) {
+                        vaultStatus.value = vaultStatus.value.copy(pendingCount = pending)
+                    }
+                }
+            }
         }
     }
 
     private fun syncSettingsDiffToAccount(prev: Settings, next: Settings) {
-        if (applyingRemoteSync || vaultStatus.value.locked) return
+        if (applyingRemoteSync) return
         val prevByKey = prev.sources.associateBy { it.key.lowercase(Locale.ROOT) }
         val nextByKey = next.sources.associateBy { it.key.lowercase(Locale.ROOT) }
         val now = System.currentTimeMillis()
@@ -4505,66 +4658,155 @@ class AppModel(private val app: Application) {
                     privateRouting = next.privateRouting,
                     relayThrough = next.relayThrough,
                     bootstrap = next.bootstrap,
+                    updatedAt = now,
                 ).toJson(),
             )
         }
     }
 
     private fun syncMusicStateToAccount(snapshot: MusicState) {
-        if (applyingRemoteSync || vaultStatus.value.locked || !snapshot.hasQueue) return
+        if (applyingRemoteSync) return
+        if (!snapshot.hasQueue && !snapshot.finished) return
         val currentTrackKey = snapshot.currentTrack?.key.orEmpty()
-        if (currentTrackKey.isBlank()) return
+        if (currentTrackKey.isBlank() && !snapshot.finished) return
         val now = System.currentTimeMillis()
         val trackChanged = currentTrackKey != lastMusicSyncTrackKey
-        if (!trackChanged && snapshot.playing && now - lastMusicSyncAt < 10_000L) return
+        if (!trackChanged && !snapshot.finished && snapshot.playing && now - lastMusicSyncAt < 10_000L) return
         lastMusicSyncAt = now
         lastMusicSyncTrackKey = currentTrackKey
+        val queueKeys = snapshot.queue.map { it.key }.take(500)
+        val order = if (snapshot.queue.size <= 500) {
+            snapshot.order
+        } else {
+            emptyList()
+        }
         val payload = AccountMusicState(
             trackKey = currentTrackKey,
-            queueKeys = snapshot.orderedTracks.map { it.key }.take(200),
+            queueKeys = queueKeys,
+            order = order,
             index = snapshot.index.coerceAtLeast(0),
             positionMs = snapshot.positionMs.coerceAtLeast(0L),
+            sourceLabel = snapshot.sourceLabel,
+            shuffle = snapshot.shuffle,
+            repeatMode = snapshot.repeat.name.lowercase(Locale.ROOT),
+            pausedForVideo = snapshot.pausedForVideo,
+            finished = snapshot.finished,
             updatedAt = if (snapshot.updatedAt > 0L) snapshot.updatedAt else now,
         ).toJson()
         pushAccountPut("music:state", payload)
     }
 
+    private fun buildAccountLocalSnapshot(): JSONObject {
+        val curSettings = settings.value
+        val ownChannel = status.value?.channel?.takeIf { it.isNotBlank() } ?: curSettings.tracker
+        val sourcesArr = JSONArray().apply {
+            curSettings.sources.forEach { put(it.toJson()) }
+        }
+        val watchObj = JSONObject().apply {
+            for ((k, prog) in watchHistory.value) {
+                put(k, prog.json())
+            }
+        }
+        val ms = musicState.value
+        val musicObj = JSONObject().put("updatedAt", ms.updatedAt)
+        val creatorsArr = JSONArray().apply {
+            discoverCreators.value.forEach { c ->
+                put(
+                    JSONObject()
+                        .put("source", c.source)
+                        .put("id", c.id)
+                        .put("url", c.url)
+                        .put("name", c.name)
+                        .put("handle", c.handle),
+                )
+            }
+        }
+        val appliedAccessArr = JSONArray().apply {
+            appliedAccessKeyIds.forEach { put(it) }
+        }
+        val slsk = soulseekSettings.value
+        val slskObj = JSONObject()
+            .put("username", slsk.username)
+            .put("passwordSet", slsk.passwordSet)
+            .put("sharePublicMusic", slsk.sharePublicMusic)
+        val shelvesArr = JSONArray().apply {
+            visitedShelves.value.forEach { s ->
+                put(
+                    JSONObject()
+                        .put("peer", s.peer)
+                        .put("label", s.peer)
+                        .put("visitedAt", s.visitedAt)
+                        .put("folderCount", s.folderCount),
+                )
+            }
+        }
+        val netObj = JSONObject()
+            .put("privateRouting", curSettings.privateRouting)
+            .put("relayThrough", JSONArray(curSettings.relayThrough))
+            .put("bootstrap", JSONArray(curSettings.bootstrap))
+
+        return JSONObject()
+            .put("ownChannel", ownChannel.lowercase(Locale.ROOT))
+            .put("trackerKey", curSettings.tracker.lowercase(Locale.ROOT))
+            .put("sources", sourcesArr)
+            .put("watchHistory", watchObj)
+            .put("musicState", musicObj)
+            .put("musicUpdatedAt", ms.updatedAt)
+            .put("musicPlaying", ms.playing)
+            .put("discoverCreators", creatorsArr)
+            .put("appliedAccessKeyIds", appliedAccessArr)
+            .put("soulseek", slskObj)
+            .put("visitedShelves", shelvesArr)
+            .put("networkPrefs", netObj)
+    }
+
     suspend fun syncFromAccount() {
         runCatching { worker.accountSyncStatus() }.onSuccess { accountSyncStatus.value = it }
-        if (vaultStatus.value.locked) return
-        val remote = runCatching { worker.accountState() }.getOrNull() ?: return
+        if (vaultStatus.value.locked || pendingVaultLock) return
+        val localSnapshot = buildAccountLocalSnapshot()
+        val plan = runCatching { worker.accountMergePlan(localSnapshot) }.getOrNull() ?: return
         applyingRemoteSync = true
         try {
-            mergeRemoteSources(remote.sources)
-            mergeRemoteWatchHistory(remote.watchHistory)
-            remote.musicState?.let { music.applyRemoteState(it, entries.value) }
-            mergeRemoteDiscoverCreators(remote.discoverCreators)
-            remote.soulseek?.let { mergeRemoteSoulseek(it) }
-            mergeRemoteVisitedShelves(remote.visitedShelves)
-            remote.networkPrefs?.let { mergeRemoteNetworkPrefs(it) }
+            applyRemoteSourcesPlan(plan.sources)
+            applyRemoteWatchHistoryPlan(plan.watchHistory)
+            plan.musicState.apply?.let { music.applyRemoteState(it, entries.value) }
+            applyRemoteDiscoverCreatorsPlan(plan.discoverCreators)
+            applyRemoteAccessKeysPlan(plan.accessKeys)
+            plan.soulseek.apply?.let { mergeRemoteSoulseek(it) }
+            if (plan.visitedShelves.changed) {
+                visitedShelves.value = plan.visitedShelves.list
+                persistVisitedShelves(plan.visitedShelves.list)
+            }
+            plan.networkPrefs.apply?.let { mergeRemoteNetworkPrefs(it) }
         } finally {
             applyingRemoteSync = false
         }
     }
 
-    private suspend fun mergeRemoteSources(remoteSources: List<SourceSpec>) {
-        if (remoteSources.isEmpty()) return
+    private suspend fun applyRemoteSourcesPlan(plan: AccountSourcesMergePlan) {
+        if (plan.add.isEmpty() && plan.updateAlias.isEmpty() && plan.remove.isEmpty()) return
         val cur = settings.value
-        val ownKey = status.value?.channel?.takeIf { it.isNotBlank() } ?: cur.tracker
         val existingByKey = cur.sources.associateBy { it.key.lowercase(Locale.ROOT) }.toMutableMap()
-        val newlyAdded = mutableListOf<SourceSpec>()
         var changed = false
-        for (src in remoteSources) {
+        for (src in plan.add) {
             val k = src.key.lowercase(Locale.ROOT)
-            if (k.isBlank() || k == ownKey.lowercase(Locale.ROOT)) continue
-            val existing = existingByKey[k]
-            if (existing == null) {
-                val clean = src.copy(key = k, kind = "channel")
+            if (k.isBlank()) continue
+            val clean = src.copy(key = k, kind = src.kind.ifBlank { "channel" })
+            if (existingByKey[k] != clean) {
                 existingByKey[k] = clean
-                newlyAdded.add(clean)
                 changed = true
-            } else if (existing.alias.isBlank() && src.alias.isNotBlank()) {
-                existingByKey[k] = existing.copy(alias = src.alias)
+            }
+        }
+        for (upd in plan.updateAlias) {
+            val k = upd.key.lowercase(Locale.ROOT)
+            val existing = existingByKey[k] ?: continue
+            if (upd.alias.isNotBlank() && existing.alias != upd.alias) {
+                existingByKey[k] = existing.copy(alias = upd.alias)
+                changed = true
+            }
+        }
+        for (remKey in plan.remove) {
+            if (existingByKey.remove(remKey.lowercase(Locale.ROOT)) != null) {
                 changed = true
             }
         }
@@ -4573,26 +4815,36 @@ class AppModel(private val app: Application) {
             runCatching { next.save(dataDir) }
             settings.value = next
             markOnboardingCompleted()
-            for (added in newlyAdded) {
+            for (added in plan.add) {
+                val k = added.key.lowercase(Locale.ROOT)
+                if (k.isBlank()) continue
                 val querySuffix = if (added.alias.isNotBlank()) {
                     "?name=${URLEncoder.encode(added.alias, "UTF-8")}"
                 } else {
                     ""
                 }
-                runCatching { worker.openUri("peartube://channel/${added.key}$querySuffix") }
+                runCatching { worker.openUri("peartube://channel/$k$querySuffix") }
             }
-            refreshes.trySend(Unit)
+            if (plan.remove.isNotEmpty()) {
+                starts.trySend(next)
+            } else {
+                refreshes.trySend(Unit)
+            }
         }
     }
 
-    private fun mergeRemoteWatchHistory(remoteWatch: Map<String, WatchProgress>) {
-        if (remoteWatch.isEmpty()) return
+    private fun applyRemoteWatchHistoryPlan(plan: AccountWatchMergePlan) {
+        if (plan.put.isEmpty() && plan.remove.isEmpty()) return
         val current = watchHistory.value.toMutableMap()
         var changed = false
-        for ((key, remoteProg) in remoteWatch) {
-            val localProg = current[key]
-            if (localProg == null || remoteProg.updatedAt > localProg.updatedAt) {
-                current[key] = remoteProg
+        for (prog in plan.put) {
+            if (current[prog.entryKey] != prog) {
+                current[prog.entryKey] = prog
+                changed = true
+            }
+        }
+        for (remKey in plan.remove) {
+            if (current.remove(remKey) != null) {
                 changed = true
             }
         }
@@ -4602,15 +4854,10 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private suspend fun mergeRemoteDiscoverCreators(remoteCreators: List<DiscoverCreator>) {
-        if (remoteCreators.isEmpty() || status.value?.apiUrl.isNullOrBlank()) return
-        val current = discoverCreators.value
-        val existingIds = current.map { it.id }.toSet()
-        val existingUrls = current.map { it.url.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
-        var anyFollowed = false
-        for (creator in remoteCreators) {
-            val urlLower = creator.url.lowercase(Locale.ROOT)
-            if (creator.id in existingIds || (urlLower.isNotBlank() && urlLower in existingUrls)) continue
+    private suspend fun applyRemoteDiscoverCreatorsPlan(plan: AccountDiscoverMergePlan) {
+        if ((plan.follow.isEmpty() && plan.remove.isEmpty()) || status.value?.apiUrl.isNullOrBlank()) return
+        var anyChanged = false
+        for (creator in plan.follow) {
             val target = creator.url.ifBlank { creator.id }
             if (target.isBlank()) continue
             loopbackApi.followDiscoverCreator(
@@ -4621,11 +4868,35 @@ class AppModel(private val app: Application) {
                 handle = creator.handle.ifBlank { null },
             ).onSuccess { res ->
                 discoverCreators.value = res.creators
-                anyFollowed = true
+                anyChanged = true
             }
         }
-        if (anyFollowed && currentRoom.value == Room.Discover && discoverActiveTopic.value == null) {
+        for (rem in plan.remove) {
+            val matchedId = discoverCreators.value.firstOrNull {
+                (rem.id.isNotBlank() && it.id == rem.id) ||
+                    (rem.url.isNotBlank() && it.url.equals(rem.url, ignoreCase = true))
+            }?.id ?: rem.id
+            if (matchedId.isBlank()) continue
+            loopbackApi.unfollowDiscoverCreator(matchedId).onSuccess { res ->
+                discoverCreators.value = res.creators
+                anyChanged = true
+            }
+        }
+        if (anyChanged && currentRoom.value == Room.Discover && discoverActiveTopic.value == null) {
             loadDiscoverFeed(refresh = false)
+        }
+    }
+
+    private suspend fun applyRemoteAccessKeysPlan(plan: AccountAccessKeysMergePlan) {
+        for (item in plan.add) {
+            if (item.passUri.isBlank()) continue
+            runCatching { worker.openUri(item.passUri) }.onSuccess {
+                appliedAccessKeyIds.add(item.id)
+                refreshes.trySend(Unit)
+            }
+        }
+        for (removedId in plan.remove) {
+            appliedAccessKeyIds.remove(removedId.lowercase(Locale.ROOT))
         }
     }
 
@@ -4643,35 +4914,6 @@ class AppModel(private val app: Application) {
         ).onSuccess { updated ->
             soulseekSettings.value = updated
             refreshPlugins()
-        }
-    }
-
-    private fun mergeRemoteVisitedShelves(remoteShelves: List<VisitedShelf>) {
-        if (remoteShelves.isEmpty()) return
-        val merged = linkedMapOf<String, VisitedShelf>()
-        for (s in visitedShelves.value) {
-            merged[s.peer.lowercase(Locale.ROOT)] = s
-        }
-        var changed = false
-        for (rs in remoteShelves) {
-            val k = rs.peer.lowercase(Locale.ROOT)
-            if (k.isBlank()) continue
-            val existing = merged[k]
-            if (existing == null) {
-                merged[k] = rs
-                changed = true
-            } else if (rs.visitedAt > existing.visitedAt || rs.folderCount > existing.folderCount) {
-                merged[k] = existing.copy(
-                    folderCount = maxOf(existing.folderCount, rs.folderCount),
-                    visitedAt = maxOf(existing.visitedAt, rs.visitedAt),
-                )
-                changed = true
-            }
-        }
-        if (changed) {
-            val sorted = merged.values.sortedByDescending { it.visitedAt }.take(30)
-            visitedShelves.value = sorted
-            persistVisitedShelves(sorted)
         }
     }
 
@@ -4718,8 +4960,9 @@ class AppModel(private val app: Application) {
                     music.refreshEntries(loaded)
                     id.await()?.let { identity.value = it }
                     vt.await()?.let {
-                        vaultStatus.value = it
-                        if (it.configured) markOnboardingCompleted()
+                        val effective = if (pendingVaultLock && !it.locked) it.copy(locked = true) else it
+                        vaultStatus.value = effective
+                        if (effective.configured) markOnboardingCompleted()
                     }
                     ac.await()?.let { accountSyncStatus.value = it }
                     if (loaded.isNotEmpty() || settings.value.hasSources) {

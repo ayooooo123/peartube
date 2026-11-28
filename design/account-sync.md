@@ -21,7 +21,7 @@ This specification defines how PearTube synchronizes all personal account and li
 
 Standard `Autobee({ encryptionKey })` persists `autobee/encryption` into local RocksDB `userData` on disk, which breaks hardware-Keychain at-rest locking. Instead:
 
-- `accountEncryptionKey` (32 bytes, derived from the 12-word vault in Task 1) lives **in RAM only** and is zeroized immediately on `lockVault()` / suspend / close.
+- `accountEncryptionKey` (32 bytes, derived from the 12-word vault in Task 1) lives **in RAM only** and is zeroized immediately on `lockVault()` / `close()` (and on mobile device lock or extended 10-minute background timeout; brief `node.suspend()` parks `accountStore` without wiping RAM keys so quick app switches stay unlocked).
 - Every logical record key `logicalKey` (e.g., `source:<channelKey>`, `watch:<entryKey>`) maps deterministically to an opaque 64-hex slot key:
   ```
   slotKey = hex(HMAC-SHA256(accountEncryptionKey, "peartube:account-key:v1:" || logicalKey))

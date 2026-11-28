@@ -135,6 +135,20 @@ final class AppModel: ObservableObject {
     }
     private var running: Bool { if case .running = node { return true } else { return false } }
     private var background = false
+    private var workerSuspendedInModel = false
+    private static let vaultAutoLockGraceSeconds: TimeInterval = 600
+    private var backgroundedAt: Date?
+    private var pendingVaultLock = false
+    private var vaultGraceTask: Task<Void, Never>?
+    private final class ObserverBag {
+        var tokens: [NSObjectProtocol] = []
+        deinit {
+            for token in tokens {
+                NotificationCenter.default.removeObserver(token)
+            }
+        }
+    }
+    private let lifecycleObservers = ObserverBag()
     private var refreshInFlight = false
     private var refreshAgain = false
     private var pollTask: Task<Void, Never>?
@@ -197,6 +211,7 @@ final class AppModel: ObservableObject {
             let castStorage = self.castStorage
             workerInit = Task { _ = try? await worker.request("init", ["castStorage": castStorage]) }
             Task { await start() }
+            registerVaultLifecycleObservers()
             pollTask = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(250))
@@ -301,9 +316,15 @@ final class AppModel: ObservableObject {
         case "vault":
             let nextVault = VaultStatus(event.object("vault"))
             let unlockedNow = vault.locked && !nextVault.locked
-            vault = nextVault
+            if pendingVaultLock && !nextVault.locked {
+                var lockedCopy = nextVault
+                lockedCopy.locked = true
+                vault = lockedCopy
+            } else {
+                vault = nextVault
+            }
             if nextVault.configured { markOnboardingCompleted() }
-            if unlockedNow { Task { await pullAccountSync() } }
+            if unlockedNow && !pendingVaultLock { Task { await pullAccountSync() } }
         case "account":
             Task { await pullAccountSync() }
         case "pair":
@@ -331,7 +352,11 @@ final class AppModel: ObservableObject {
                 let rows = try await worker.request("search", ["id": NSNull()]) as? [[String: Any]] ?? []
                 if let ident = try? await worker.request("identity", ["revealMnemonic": false]) as? [String: Any] { identity = ident }
                 if let vs = try? await worker.vaultStatus() {
-                    vault = VaultStatus(vs)
+                    var nextVault = VaultStatus(vs)
+                    if pendingVaultLock && !nextVault.locked {
+                        nextVault.locked = true
+                    }
+                    vault = nextVault
                     if vault.configured { markOnboardingCompleted() }
                 }
                 if let acc = try? await worker.accountSyncStatus() {
@@ -618,30 +643,30 @@ final class AppModel: ObservableObject {
             guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
             if !running { await start() }
             guard running else { throw AppFailure("The P2P worker has not started.") }
-            let result = try await worker.request("openUri", ["uri": input]) as? [String: Any] ?? [:]
-            if !result.object("source").isEmpty {
-                let spec = SourceSpec(result.object("source")); settings.add(spec); settings.configured = true
+            let result = try await worker.openUri(input)
+            if let spec = result.source {
+                settings.add(spec); settings.configured = true
                 markOnboardingCompleted()
                 try storage?.save(settings, name: "settings.json"); showSettings = false; showAdd = false
                 await syncSourcePut(spec)
             }
-            if result.string("action") == "access" {
-                let channel = result.string("channel").lowercased()
-                let epoch = Int(result.number("epoch"))
-                let key = result.string("key").lowercased()
+            if result.action == "access" {
+                let channel = result.channel.lowercased()
+                let epoch = result.epoch
+                let key = result.key.lowercased()
                 if channel.count == 64 && epoch >= 1 && key.count == 64 {
                     appliedAccessKeyIDs.insert("\(channel):\(epoch)")
                     await syncAccountPut(key: "access:\(channel):\(epoch)", value: ["channel": channel, "epoch": epoch, "key": key])
                 }
             }
-            if !result.object("entry").isEmpty {
+            if let entry = result.entry {
                 showAdd = false
-                play(MediaEntry(result.object("entry")))
+                play(entry)
             }
-            if result.string("action") == "receiver" {
+            if result.action == "receiver" {
                 showAdd = false
                 await refreshCast()
-                let id = result.object("receiver").string("id")
+                let id = result.receiverId
                 guard let receiver = receivers.first(where: { $0.id == id }) else { throw AppFailure("The paired receiver is missing from the saved TV list.") }
                 await selectReceiver(receiver)
             }
@@ -1342,6 +1367,7 @@ final class AppModel: ObservableObject {
                 throw AppFailure("Stored vault key has an invalid length.")
             }
             let res = try await worker.vaultUnlock(["vmkHex": vmkHex])
+            pendingVaultLock = false
             vault = VaultStatus(res.object("status"))
             let pendingCount = res.objects("pending").count
             notice = pendingCount > 0 ? "Vault unlocked (\(pendingCount) sealed updates applied)" : "Vault unlocked"
@@ -1356,6 +1382,9 @@ final class AppModel: ObservableObject {
         guard !vaultBusy else { return }
         vaultBusy = true
         vaultError = nil
+        vaultGraceTask?.cancel()
+        vaultGraceTask = nil
+        pendingVaultLock = false
         defer { vaultBusy = false }
         do {
             guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
@@ -1411,20 +1440,16 @@ final class AppModel: ObservableObject {
 
     private func syncAccountPut(key: String, value: Any) async {
         guard running, let worker, !applyingRemoteAccountSync else { return }
-        if vault.configured && vault.locked {
-            await vaultSealPending(["type": "put", "key": key, "value": value])
-            return
+        if let res = try? await worker.accountPut(key: key, value: value), res.flag("queued") {
+            vault.pendingCount = Int(res.number("pendingCount"))
         }
-        _ = try? await worker.accountPut(key: key, value: value)
     }
 
     private func syncAccountDelete(key: String) async {
         guard running, let worker, !applyingRemoteAccountSync else { return }
-        if vault.configured && vault.locked {
-            await vaultSealPending(["type": "del", "key": key])
-            return
+        if let res = try? await worker.accountDelete(key: key), res.flag("queued") {
+            vault.pendingCount = Int(res.number("pendingCount"))
         }
-        _ = try? await worker.accountDelete(key: key)
     }
 
     private func scheduleWatchProgressSync(key: String, mediaID: String, progress: WatchProgress, immediate: Bool) {
@@ -1587,34 +1612,97 @@ final class AppModel: ObservableObject {
         await syncAccountPut(key: "prefs:network", value: payload)
     }
 
+    private func buildAccountLocalSnapshot() -> [String: Any] {
+        var watchDict: [String: [String: Any]] = [:]
+        for (entryKey, prog) in history {
+            watchDict[entryKey] = [
+                "entryKey": entryKey,
+                "key": entryKey,
+                "positionMs": prog.positionMs,
+                "durationMs": prog.durationMs,
+                "updatedAt": prog.updatedAt
+            ]
+        }
+        let creatorsArray: [[String: Any]] = discoverCreators.map { creator in
+            [
+                "source": creator.source,
+                "id": creator.id,
+                "url": creator.url,
+                "name": creator.name,
+                "handle": creator.handle
+            ]
+        }
+        let shelvesArray: [[String: Any]] = visitedShelves.map { shelf in
+            var dict: [String: Any] = [
+                "peer": shelf.peer,
+                "label": shelf.peer,
+                "visitedAt": shelf.visitedAt
+            ]
+            if let tracks = shelf.trackCount { dict["trackCount"] = tracks }
+            if let folders = shelf.folderCount { dict["folderCount"] = folders }
+            return dict
+        }
+        return [
+            "ownChannel": status.string("channel").lowercased(),
+            "trackerKey": settings.tracker.lowercased(),
+            "sources": settings.sources.map(\.json),
+            "watchHistory": watchDict,
+            "musicState": ["updatedAt": music.updatedAt],
+            "musicUpdatedAt": music.updatedAt,
+            "musicPlaying": music.isPlaying,
+            "discoverCreators": creatorsArray,
+            "appliedAccessKeyIds": Array(appliedAccessKeyIDs),
+            "soulseek": [
+                "username": soulseekSettings.user,
+                "passwordSet": soulseekSettings.passwordSet,
+                "sharePublicMusic": soulseekSettings.share
+            ],
+            "visitedShelves": shelvesArray,
+            "networkPrefs": [
+                "privateRouting": settings.privateRouting,
+                "relayThrough": settings.relayThrough,
+                "bootstrap": settings.bootstrap
+            ]
+        ]
+    }
+
     func pullAccountSync() async {
         guard running, let worker else { return }
         if let st = try? await worker.accountSyncStatus() {
             accountSyncStatus = st
         }
         guard !(vault.configured && vault.locked) else { return }
-        guard let state = try? await worker.accountState() else { return }
+        if discoverCreators.isEmpty, let api = loopback, let loaded = try? await api.listDiscoverCreators() {
+            discoverCreators = loaded
+        }
+        let snapshot = buildAccountLocalSnapshot()
+        guard let rawPlan = try? await worker.accountMergePlan(localSnapshot: snapshot) else { return }
+        let plan = AccountMergePlan(rawPlan)
 
         applyingRemoteAccountSync = true
         defer { applyingRemoteAccountSync = false }
 
-        // 1. Merge followed channels (sources)
-        let ownChannel = status.string("channel").lowercased()
-        let trackerKey = settings.tracker.lowercased()
+        // 1. Followed channels (sources)
         var settingsChanged = false
-        for spec in state.sources {
-            let key = spec.key.lowercased()
-            guard key.count == 64, key != ownChannel, key != trackerKey else { continue }
-            if let existingIdx = settings.sources.firstIndex(where: { $0.key.lowercased() == key }) {
-                if !spec.alias.isEmpty && settings.sources[existingIdx].alias != spec.alias {
-                    settings.sources[existingIdx].alias = spec.alias
-                    settingsChanged = true
-                }
-            } else {
-                settings.add(SourceSpec(key: key, kind: "channel", alias: spec.alias))
-                settings.configured = true
+        for spec in plan.sources.add {
+            settings.add(spec)
+            settings.configured = true
+            settingsChanged = true
+            _ = try? await worker.request("addSource", spec.json)
+        }
+        for upd in plan.sources.updateAlias {
+            if let idx = settings.sources.firstIndex(where: { $0.key.lowercased() == upd.key.lowercased() }),
+               settings.sources[idx].alias != upd.alias {
+                settings.sources[idx].alias = upd.alias
                 settingsChanged = true
-                _ = try? await worker.request("addSource", SourceSpec(key: key, kind: "channel", alias: spec.alias).json)
+            }
+        }
+        for key in plan.sources.remove {
+            let clean = key.lowercased()
+            if settings.sources.contains(where: { $0.key.lowercased() == clean }) {
+                settings.sources.removeAll { $0.key.lowercased() == clean }
+                settingsChanged = true
+                _ = try? await worker.request("removeSource", ["key": clean])
             }
         }
         if settingsChanged {
@@ -1622,12 +1710,14 @@ final class AppModel: ObservableObject {
             try? storage?.save(settings, name: "settings.json")
         }
 
-        // 2. Merge watch progress (keep newer updatedAt)
+        // 2. Watch history (keyed by entryKey, ms timestamps)
         var historyChanged = false
-        for (entryKey, remoteProgress) in state.watchHistory {
-            let local = history[entryKey]
-            if local == nil || remoteProgress.updatedAt > (local?.updatedAt ?? 0) {
-                history[entryKey] = remoteProgress
+        for item in plan.watchHistory.put {
+            history[item.entryKey] = item.progress
+            historyChanged = true
+        }
+        for entryKey in plan.watchHistory.remove {
+            if history.removeValue(forKey: entryKey) != nil {
                 historyChanged = true
             }
         }
@@ -1635,126 +1725,80 @@ final class AppModel: ObservableObject {
             try? storage?.save(history, name: "watch-history.json")
         }
 
-        // 3. Merge music state (apply if newer and local music is not actively playing)
-        if let ms = state.musicState {
-            let remoteUpdated = ms.number("updatedAt")
-            if remoteUpdated > music.updatedAt && !music.isPlaying {
-                let rawKeys = (ms["queueKeys"] as? [String]) ?? []
-                let trackKey = ms.string("trackKey")
-                let queueKeys = rawKeys.isEmpty && !trackKey.isEmpty ? [trackKey] : rawKeys
-                let rawOrder = (ms["order"] as? [NSNumber])?.map(\.intValue) ?? []
-                let repeatVal = RepeatMode(rawValue: ms.string("repeatMode")) ?? .off
-                let persisted = PersistedMusicState(
-                    queueKeys: queueKeys,
-                    order: rawOrder,
-                    index: Int(ms.number("index")),
-                    positionMs: ms.number("positionMs"),
-                    sourceLabel: ms.string("sourceLabel"),
-                    shuffle: ms.flag("shuffle"),
-                    repeatMode: repeatVal,
-                    pausedForVideo: ms.flag("pausedForVideo"),
-                    finished: ms.flag("finished"),
-                    updatedAt: remoteUpdated
-                )
-                try? storage?.save(persisted, name: "music-state.json")
-                music.applySyncedState(persisted, catalog: catalog)
-            }
+        // 3. Music state (all 11 canonical fields when non-null)
+        if let ms = plan.musicState.apply {
+            let persisted = ms.toPersistedMusicState()
+            try? storage?.save(persisted, name: "music-state.json")
+            music.applySyncedState(ms, catalog: catalog)
         }
 
-        // 4. Merge visited Soulseek shelves
-        if !state.visitedShelves.isEmpty {
-            var shelvesChanged = false
-            for rawShelf in state.visitedShelves {
-                let peer = rawShelf.string("peer").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !peer.isEmpty else { continue }
-                let remoteVisited = rawShelf.number("visitedAt")
-                let tracks = (rawShelf["trackCount"] as? NSNumber)?.intValue
-                let folders = (rawShelf["folderCount"] as? NSNumber)?.intValue
-                if let idx = visitedShelves.firstIndex(where: { $0.peer.caseInsensitiveCompare(peer) == .orderedSame }) {
-                    if remoteVisited > visitedShelves[idx].visitedAt {
-                        visitedShelves[idx].visitedAt = remoteVisited
-                        if let tracks { visitedShelves[idx].trackCount = tracks }
-                        if let folders { visitedShelves[idx].folderCount = folders }
-                        shelvesChanged = true
-                    }
-                } else {
-                    visitedShelves.append(VisitedShelf(peer: peer, visitedAt: remoteVisited, trackCount: tracks, folderCount: folders))
-                    shelvesChanged = true
-                }
-            }
-            if shelvesChanged {
-                visitedShelves.sort { $0.visitedAt > $1.visitedAt }
-                if visitedShelves.count > 30 {
-                    visitedShelves = Array(visitedShelves.prefix(30))
-                }
-                try? storage?.save(visitedShelves, name: "visited-shelves.json")
-            }
+        // 4. Visited Soulseek shelves
+        if plan.visitedShelves.changed {
+            visitedShelves = plan.visitedShelves.list
+            try? storage?.save(visitedShelves, name: "visited-shelves.json")
         }
 
-        // 5. Merge Discover creators via loopback API
-        if !state.discoverCreators.isEmpty, let api = loopback {
-            var followedAny = false
-            for rawCreator in state.discoverCreators {
-                let cid = rawCreator.string("id")
-                let url = rawCreator.string("url").trimmingCharacters(in: .whitespacesAndNewlines)
-                let name = rawCreator.string("name")
-                guard !url.isEmpty else { continue }
-                let already = discoverCreators.contains { existing in
-                    (!cid.isEmpty && existing.id == cid) || existing.url.caseInsensitiveCompare(url) == .orderedSame
-                }
-                if !already {
-                    if let res = try? await api.followDiscoverCreator(url: url, name: name.isEmpty ? nil : name) {
-                        discoverCreators = res.creators
-                        followedAny = true
-                    }
+        // 5. Discover creators via loopback API
+        if (!plan.discoverCreators.follow.isEmpty || !plan.discoverCreators.remove.isEmpty), let api = loopback {
+            var creatorsChanged = false
+            for item in plan.discoverCreators.follow {
+                guard !item.url.isEmpty else { continue }
+                if let res = try? await api.followDiscoverCreator(url: item.url, name: item.name.isEmpty ? nil : item.name) {
+                    discoverCreators = res.creators
+                    creatorsChanged = true
                 }
             }
-            if followedAny {
+            for item in plan.discoverCreators.remove {
+                guard !item.id.isEmpty else { continue }
+                if let res = try? await api.unfollowDiscoverCreator(id: item.id) {
+                    discoverCreators = res.creators
+                    if discoverCreatorFilter == item.id {
+                        discoverCreatorFilter = ""
+                    }
+                    creatorsChanged = true
+                }
+            }
+            if creatorsChanged {
                 await loadDiscoverCreators()
             }
         }
 
-        // 6. Merge Soulseek config
-        if let slsk = state.soulseek, let api = loopback {
-            let user = slsk.string("username").trimmingCharacters(in: .whitespacesAndNewlines)
-            let password = slsk.string("password")
-            let share = slsk.flag("sharePublicMusic")
-            let sig = "\(user)|\(password.isEmpty ? "0" : "1")|\(share)"
-            if !user.isEmpty && sig != lastAppliedSoulseekSignature &&
-                (user != soulseekSettings.user || share != soulseekSettings.share || (!password.isEmpty && !soulseekSettings.passwordSet)) {
-                lastAppliedSoulseekSignature = sig
-                if let updated = try? await api.updateSoulseekSettings(user: user, password: password.isEmpty ? nil : password, share: share) {
+        // 6. Soulseek config
+        if let slsk = plan.soulseek.apply, let api = loopback {
+            let user = slsk.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pass = slsk.password?.isEmpty == false ? slsk.password : nil
+            let sig = "\(user)|\(pass != nil ? "1" : "0")|\(slsk.sharePublicMusic)|\(Int64(slsk.updatedAt))"
+            if !user.isEmpty && sig != lastAppliedSoulseekSignature {
+                if let updated = try? await api.updateSoulseekSettings(user: user, password: pass, share: slsk.sharePublicMusic) {
+                    lastAppliedSoulseekSignature = sig
                     soulseekSettings = updated
                 }
             }
         }
 
-        // 7. Merge subscriber access passes
-        for (passId, dict) in state.accessKeys {
-            let channel = dict.string("channel").lowercased()
-            let epoch = Int(dict.number("epoch"))
-            let key = dict.string("key").lowercased()
-            guard channel.count == 64, epoch >= 1, key.count == 64 else { continue }
-            let id = passId.isEmpty ? "\(channel):\(epoch)" : passId
-            guard !appliedAccessKeyIDs.contains(id) else { continue }
-            appliedAccessKeyIDs.insert(id)
-            _ = try? await worker.request("openUri", ["uri": "peartube://access/\(channel)/\(epoch)/\(key)"])
+        // 7. Subscriber access passes (use canonical passUri from Core)
+        for item in plan.accessKeys.add {
+            guard !item.id.isEmpty, !item.passUri.isEmpty else { continue }
+            guard !appliedAccessKeyIDs.contains(item.id) else { continue }
+            do {
+                _ = try await worker.openUri(item.passUri)
+                appliedAccessKeyIDs.insert(item.id)
+            } catch {
+                // Retry on a later sync if opening the access pass failed.
+            }
+        }
+        for id in plan.accessKeys.remove {
+            appliedAccessKeyIDs.remove(id)
         }
 
-        // 8. Merge network preferences (keep lanDiscovery and cacheMaxGb strictly hardware-local)
-        if let np = state.networkPrefs {
-            let remotePrivate = np["privateRouting"] != nil ? np.flag("privateRouting") : settings.privateRouting
-            let remoteRelays = (np["relayThrough"] as? [String]) ?? settings.relayThrough
-            let remoteBootstrap = (np["bootstrap"] as? [String]) ?? settings.bootstrap
-            let sig = "\(remotePrivate)|\(remoteRelays.joined(separator: ","))|\(remoteBootstrap.joined(separator: ","))"
-            if sig != lastAppliedNetworkSignature &&
-                (remotePrivate != settings.privateRouting ||
-                 remoteRelays != settings.relayThrough ||
-                 remoteBootstrap != settings.bootstrap) {
+        // 8. Network preferences (keep lanDiscovery and cacheMaxGb strictly hardware-local)
+        if let np = plan.networkPrefs.apply {
+            let sig = "\(np.privateRouting)|\(np.relayThrough.joined(separator: ","))|\(np.bootstrap.joined(separator: ","))"
+            if sig != lastAppliedNetworkSignature {
                 lastAppliedNetworkSignature = sig
-                settings.privateRouting = remotePrivate
-                settings.relayThrough = remoteRelays
-                settings.bootstrap = remoteBootstrap
+                settings.privateRouting = np.privateRouting
+                settings.relayThrough = np.relayThrough
+                settings.bootstrap = np.bootstrap
                 try? storage?.save(settings, name: "settings.json")
             }
         }
@@ -2138,28 +2182,103 @@ final class AppModel: ObservableObject {
             player.open(entry, at: position, paused: paused, soundfont: soundfontPresent ? storage?.soundfont.path : nil)
         } catch { self.error = error.localizedDescription }
     }
+    private func registerVaultLifecycleObservers() {
+        let center = NotificationCenter.default
+        let lockToken = center.addObserver(
+            forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleDeviceLockOrTermination()
+            }
+        }
+        let terminateToken = center.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleDeviceLockOrTermination()
+            }
+        }
+        lifecycleObservers.tokens = [lockToken, terminateToken]
+    }
+    private func handleDeviceLockOrTermination() {
+        guard running, vault.configured else { return }
+        vault.locked = true
+        pendingVaultLock = true
+        guard !workerSuspendedInModel, let activeWorker = worker else { return }
+        Task { @MainActor [weak self] in
+            if let st = try? await activeWorker.vaultLock() {
+                self?.vault = VaultStatus(st)
+                if self?.vault.locked == true {
+                    self?.pendingVaultLock = false
+                }
+            }
+        }
+    }
+    private func scheduleVaultGraceLockIfNeeded() {
+        vaultGraceTask?.cancel()
+        vaultGraceTask = nil
+        guard background, running, vault.configured, !vault.locked else { return }
+        let elapsed = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+        let remaining = max(0, Self.vaultAutoLockGraceSeconds - elapsed)
+        vaultGraceTask = Task { @MainActor [weak self] in
+            if remaining > 0 {
+                try? await Task.sleep(for: .seconds(remaining))
+            }
+            guard !Task.isCancelled, let self, self.background, self.running, self.vault.configured else { return }
+            self.vault.locked = true
+            self.pendingVaultLock = true
+            if !self.workerSuspendedInModel, let activeWorker = self.worker {
+                if let st = try? await activeWorker.vaultLock() {
+                    self.vault = VaultStatus(st)
+                    if self.vault.locked {
+                        self.pendingVaultLock = false
+                    }
+                }
+            }
+        }
+    }
     func sceneChanged(_ phase: ScenePhase) {
         startPathMonitorIfNeeded()
         if phase == .background {
             background = true
-            if running {
-                if vault.configured { vault.locked = true }
-                let activeWorker = worker
-                Task { [weak self] in
-                    if let st = try? await activeWorker?.vaultLock() {
-                        self?.vault = VaultStatus(st)
-                    }
-                }
+            if backgroundedAt == nil {
+                backgroundedAt = Date()
             }
+            scheduleVaultGraceLockIfNeeded()
             recordProgress(force: true); player.suspend(); reconcileBackground(); writeEvidence(force: true)
         } else if phase == .active {
+            let bgAt = backgroundedAt
+            let shouldLockVault = pendingVaultLock || (bgAt.map { Date().timeIntervalSince($0) >= Self.vaultAutoLockGraceSeconds } ?? false)
+            vaultGraceTask?.cancel()
+            vaultGraceTask = nil
+            backgroundedAt = nil
             background = false
             endTransferBackgroundTask()
+            if shouldLockVault && running && vault.configured {
+                vault.locked = true
+                pendingVaultLock = true
+            } else {
+                pendingVaultLock = false
+            }
+            workerSuspendedInModel = false
             worker?.resume()
             worker?.refreshDiscovery()
             player.resume()
             Task {
+                if shouldLockVault && running && vault.configured, let activeWorker = worker {
+                    if let st = try? await activeWorker.vaultLock() {
+                        vault = VaultStatus(st)
+                        pendingVaultLock = false
+                    }
+                }
                 await refresh()
+                if !(vault.configured && vault.locked) {
+                    await pullAccountSync()
+                }
                 if let api = loopback {
                     _ = try? await api.resumeJobs()
                 }
@@ -2171,8 +2290,10 @@ final class AppModel: ObservableObject {
         let keepAwake = !session.isEmpty || !downloads.isEmpty || hasActiveJobs || music.isPlaying
         if background && !keepAwake {
             endTransferBackgroundTask()
+            workerSuspendedInModel = true
             worker?.suspend()
         } else {
+            workerSuspendedInModel = false
             worker?.resume()
             if background && (hasActiveJobs || !downloads.isEmpty) && transferBgTask == .invalid {
                 transferBgTask = UIApplication.shared.beginBackgroundTask(withName: "PearTubeTransfer") { [weak self] in

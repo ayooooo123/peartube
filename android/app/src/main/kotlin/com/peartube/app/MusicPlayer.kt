@@ -170,6 +170,7 @@ data class MusicState(
     val autoplay: Boolean = true,
     val autoplayLoading: Boolean = false,
     val pausedForVideo: Boolean = false,
+    val finished: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long? = null,
     val playing: Boolean = false,
@@ -235,6 +236,7 @@ object MusicQueue {
             sourceLabel = sourceLabel,
             shuffle = nextShuffle,
             pausedForVideo = false,
+            finished = false,
             positionMs = 0L,
             durationMs = null,
             playing = true,
@@ -263,7 +265,7 @@ object MusicQueue {
         val addedIndices = (base until base + items.size).toList()
         val insertAt = (state.index + 1).coerceAtMost(state.order.size)
         val nextOrder = state.order.subList(0, insertAt) + addedIndices + state.order.subList(insertAt, state.order.size)
-        return QueueStep(state.copy(queue = nextQueue, order = nextOrder, updatedAt = nowMs))
+        return QueueStep(state.copy(queue = nextQueue, order = nextOrder, finished = false, updatedAt = nowMs))
     }
 
     fun playLast(
@@ -281,7 +283,7 @@ object MusicQueue {
         val nextQueue = state.queue + items
         val addedIndices = (base until base + items.size).toList()
         val nextOrder = state.order + addedIndices
-        return QueueStep(state.copy(queue = nextQueue, order = nextOrder, updatedAt = nowMs))
+        return QueueStep(state.copy(queue = nextQueue, order = nextOrder, finished = false, updatedAt = nowMs))
     }
 
     fun toggleShuffle(
@@ -350,7 +352,7 @@ object MusicQueue {
         if (!state.hasQueue) return QueueStep(state)
         if (!userTriggered && state.repeat == RepeatMode.One) {
             return QueueStep(
-                state = state.copy(pausedForVideo = false, positionMs = 0L, playing = true, error = null, updatedAt = nowMs),
+                state = state.copy(pausedForVideo = false, finished = false, positionMs = 0L, playing = true, error = null, updatedAt = nowMs),
                 openTrack = state.currentTrack,
             )
         }
@@ -361,6 +363,7 @@ object MusicQueue {
                 state = state.copy(
                     index = nextIndex,
                     pausedForVideo = false,
+                    finished = false,
                     positionMs = 0L,
                     durationMs = null,
                     playing = true,
@@ -377,6 +380,7 @@ object MusicQueue {
                 state = state.copy(
                     index = 0,
                     pausedForVideo = false,
+                    finished = false,
                     positionMs = 0L,
                     durationMs = null,
                     playing = true,
@@ -388,7 +392,7 @@ object MusicQueue {
             )
         }
         return QueueStep(
-            state = state.copy(playing = false, buffering = false, updatedAt = nowMs),
+            state = state.copy(playing = false, buffering = false, finished = true, updatedAt = nowMs),
             reachedEnd = true,
         )
     }
@@ -400,7 +404,7 @@ object MusicQueue {
         if (!state.hasQueue) return QueueStep(state)
         if (state.positionMs > 3_000L) {
             return QueueStep(
-                state = state.copy(positionMs = 0L, pausedForVideo = false, updatedAt = nowMs),
+                state = state.copy(positionMs = 0L, pausedForVideo = false, finished = false, updatedAt = nowMs),
                 seekToMs = 0L,
             )
         }
@@ -408,7 +412,7 @@ object MusicQueue {
             state.index > 0 -> state.index - 1
             state.repeat == RepeatMode.All -> state.order.lastIndex
             else -> return QueueStep(
-                state = state.copy(positionMs = 0L, pausedForVideo = false, updatedAt = nowMs),
+                state = state.copy(positionMs = 0L, pausedForVideo = false, finished = false, updatedAt = nowMs),
                 seekToMs = 0L,
             )
         }
@@ -417,6 +421,7 @@ object MusicQueue {
             state = state.copy(
                 index = prevIndex,
                 pausedForVideo = false,
+                finished = false,
                 positionMs = 0L,
                 durationMs = null,
                 playing = true,
@@ -439,6 +444,7 @@ object MusicQueue {
             state = state.copy(
                 index = orderIndex,
                 pausedForVideo = false,
+                finished = false,
                 positionMs = 0L,
                 durationMs = null,
                 playing = true,
@@ -464,6 +470,7 @@ object MusicQueue {
                     index = -1,
                     sourceLabel = "",
                     pausedForVideo = false,
+                    finished = true,
                     positionMs = 0L,
                     durationMs = null,
                     playing = false,
@@ -477,10 +484,10 @@ object MusicQueue {
         val nextOrder = state.order.toMutableList().apply { removeAt(orderIndex) }
         return when {
             orderIndex < state.index -> QueueStep(
-                state = state.copy(order = nextOrder, index = state.index - 1, updatedAt = nowMs),
+                state = state.copy(order = nextOrder, index = state.index - 1, finished = false, updatedAt = nowMs),
             )
             orderIndex > state.index -> QueueStep(
-                state = state.copy(order = nextOrder, updatedAt = nowMs),
+                state = state.copy(order = nextOrder, finished = false, updatedAt = nowMs),
             )
             else -> {
                 val nextIdx = orderIndex.coerceAtMost(nextOrder.lastIndex)
@@ -489,6 +496,7 @@ object MusicQueue {
                     state = state.copy(
                         order = nextOrder,
                         index = nextIdx,
+                        finished = false,
                         positionMs = 0L,
                         durationMs = null,
                         buffering = state.playing,
@@ -523,6 +531,7 @@ object MusicQueue {
             index = -1,
             sourceLabel = "",
             pausedForVideo = false,
+            finished = true,
             positionMs = 0L,
             durationMs = null,
             playing = false,
@@ -533,6 +542,105 @@ object MusicQueue {
             updatedAt = nowMs,
         )
 
+    fun applyRemoteState(
+        cur: MusicState,
+        remote: AccountMusicState,
+        availableEntries: List<Entry>,
+    ): MusicState? {
+        if (cur.playing || remote.updatedAt <= cur.updatedAt) return null
+        val keys = if (remote.queueKeys.isNotEmpty()) {
+            remote.queueKeys
+        } else {
+            listOfNotNull(remote.trackKey.takeIf { it.isNotBlank() })
+        }
+        if (keys.isEmpty()) {
+            if (!remote.finished) return null
+            return stop(cur, nowMs = remote.updatedAt).copy(
+                repeat = RepeatMode.parse(remote.repeatMode),
+                shuffle = remote.shuffle,
+                autoplayLoading = false,
+                finished = true,
+            )
+        }
+        if (availableEntries.isEmpty()) return null
+        val byKey = availableEntries.associateBy { it.key }
+        val mapped = ArrayList<Pair<Int, TrackItem>>(keys.size)
+        for ((origIdx, key) in keys.withIndex()) {
+            val entry = byKey[key] ?: continue
+            val item = TrackItem(
+                entry = entry,
+                title = trackName(entry),
+                artist = entry.music?.artist.orEmpty(),
+                album = entry.title,
+                albumKey = "album:${entry.seriesKey.ifEmpty { entry.id }}",
+                hue = (sleeveHash(fold(entry.title)) % 360L).toInt(),
+                seed = sleeveHash(fold(entry.title)),
+                trackNo = trackNo(entry),
+                disc = entry.season,
+                track = entry.episode,
+            )
+            mapped.add(origIdx to item)
+        }
+        if (mapped.isEmpty()) return null
+
+        val items = mapped.map { it.second }
+        val origToNew = HashMap<Int, Int>(mapped.size)
+        for ((newIdx, pair) in mapped.withIndex()) {
+            origToNew[pair.first] = newIdx
+        }
+
+        val remappedOrder = ArrayList<Int>(items.size)
+        val seenNew = HashSet<Int>(items.size)
+        for (origIdx in remote.order) {
+            val newIdx = origToNew[origIdx]
+            if (newIdx != null && seenNew.add(newIdx)) {
+                remappedOrder.add(newIdx)
+            }
+        }
+        for (newIdx in items.indices) {
+            if (seenNew.add(newIdx)) {
+                remappedOrder.add(newIdx)
+            }
+        }
+
+        val trackKeyPos = if (remote.trackKey.isNotBlank()) {
+            remappedOrder.indexOfFirst { items[it].key == remote.trackKey }
+        } else {
+            -1
+        }
+        val targetIndex = if (trackKeyPos >= 0) {
+            trackKeyPos
+        } else {
+            val clampedOrigOrderPos = remote.index.coerceIn(0, (remote.order.size - 1).coerceAtLeast(0))
+            val targetOrigItemIdx = remote.order.getOrNull(clampedOrigOrderPos) ?: remote.index
+            val targetNewItemIdx = origToNew[targetOrigItemIdx]
+            val posInRemapped = if (targetNewItemIdx != null) remappedOrder.indexOf(targetNewItemIdx) else -1
+            if (posInRemapped >= 0) posInRemapped else remote.index.coerceIn(0, items.lastIndex)
+        }
+
+        val currentItem = items[remappedOrder[targetIndex]]
+        val resolvedLabel = remote.sourceLabel.ifBlank {
+            currentItem.album.ifBlank { currentItem.title }
+        }
+        return cur.copy(
+            queue = items,
+            order = remappedOrder,
+            index = targetIndex,
+            sourceLabel = resolvedLabel,
+            shuffle = remote.shuffle,
+            repeat = RepeatMode.parse(remote.repeatMode),
+            pausedForVideo = remote.pausedForVideo,
+            finished = remote.finished,
+            positionMs = remote.positionMs.coerceAtLeast(0L),
+            playing = false,
+            buffering = false,
+            error = null,
+            audioCodec = null,
+            audioOutput = null,
+            updatedAt = remote.updatedAt,
+        )
+    }
+
     fun toJson(state: MusicState): JSONObject = JSONObject()
         .put("shuffle", state.shuffle)
         .put("repeat", state.repeat.name.lowercase())
@@ -542,6 +650,7 @@ object MusicQueue {
         .put("positionMs", state.positionMs)
         .put("durationMs", state.durationMs ?: JSONObject.NULL)
         .put("pausedForVideo", state.pausedForVideo)
+        .put("finished", state.finished)
         .put("updatedAt", state.updatedAt)
         .put("order", JSONArray(state.order))
         .put("queue", JSONArray().apply { state.queue.forEach { put(it.toJson()) } })
@@ -568,6 +677,7 @@ object MusicQueue {
             repeat = RepeatMode.parse(json.optString("repeat")),
             autoplay = json.optBoolean("autoplay", true),
             pausedForVideo = json.optBoolean("pausedForVideo", false),
+            finished = json.optBoolean("finished", false),
             positionMs = json.optLong("positionMs", 0L).coerceAtLeast(0L),
             durationMs = if (json.isNull("durationMs")) null else json.optLong("durationMs").takeIf { it > 0L },
             playing = false,
@@ -603,6 +713,7 @@ class MusicPlayerController(
     private var autoplayJob: Job? = null
     private var lastAutoplaySeedKey: String? = null
     private var pendingSeekMs: Long? = null
+    private var pendingRemoteState: AccountMusicState? = null
     private var persistCounter = 0
 
     private fun loadPersisted(): MusicState = runCatching {
@@ -630,39 +741,14 @@ class MusicPlayerController(
         val cur = _state.value
         if (cur.playing) return
         if (remote.updatedAt <= cur.updatedAt) return
-        val byKey = availableEntries.associateBy { it.key }
-        val keys = if (remote.queueKeys.isNotEmpty()) remote.queueKeys else listOfNotNull(remote.trackKey.takeIf { it.isNotBlank() })
-        val items = keys.mapNotNull { key ->
-            val entry = byKey[key] ?: return@mapNotNull null
-            TrackItem(
-                entry = entry,
-                title = trackName(entry),
-                artist = entry.music?.artist.orEmpty(),
-                album = entry.title,
-                albumKey = "album:${entry.seriesKey.ifEmpty { entry.id }}",
-                hue = (sleeveHash(fold(entry.title)) % 360L).toInt(),
-                seed = sleeveHash(fold(entry.title)),
-                trackNo = trackNo(entry),
-                disc = entry.season,
-                track = entry.episode,
-            )
+        val restored = MusicQueue.applyRemoteState(cur, remote, availableEntries)
+        if (restored == null) {
+            if (remote.queueKeys.isNotEmpty() || remote.trackKey.isNotBlank()) {
+                pendingRemoteState = remote
+            }
+            return
         }
-        if (items.isEmpty()) return
-        val targetIndex = remote.index.coerceIn(0, items.lastIndex)
-        val restored = cur.copy(
-            queue = items,
-            order = items.indices.toList(),
-            index = targetIndex,
-            sourceLabel = items[targetIndex].album.ifBlank { items[targetIndex].title },
-            pausedForVideo = false,
-            positionMs = remote.positionMs.coerceAtLeast(0L),
-            playing = false,
-            buffering = false,
-            error = null,
-            audioCodec = null,
-            audioOutput = null,
-            updatedAt = remote.updatedAt,
-        )
+        pendingRemoteState = null
         _state.value = restored
         persist(restored, notifyRemote = false)
     }
@@ -697,6 +783,7 @@ class MusicPlayerController(
         shuffleOn: Boolean? = null,
     ) {
         if (items.isEmpty()) return
+        pendingRemoteState = null
         autoplayJob?.cancel()
         lastAutoplaySeedKey = null
         onStartingMusic()
@@ -748,7 +835,8 @@ class MusicPlayerController(
         val track = cur.currentTrack ?: return
         if (cur.playing && handle != 0L && openedKey == track.key) return
         onStartingMusic()
-        val resumed = cur.copy(pausedForVideo = false, playing = true, error = null, updatedAt = System.currentTimeMillis())
+        pendingRemoteState = null
+        val resumed = cur.copy(pausedForVideo = false, finished = false, playing = true, error = null, updatedAt = System.currentTimeMillis())
         _state.value = resumed
         persist(resumed)
         val h = handle
@@ -894,6 +982,7 @@ class MusicPlayerController(
     }
 
     fun stopMusic() {
+        pendingRemoteState = null
         openJob?.cancel()
         openJob = null
         autoplayJob?.cancel()
@@ -908,6 +997,14 @@ class MusicPlayerController(
 
     /** Updates entry metadata/streamUrls when fresh catalog entries arrive from the worker. */
     fun refreshEntries(entries: List<Entry>) {
+        val pending = pendingRemoteState
+        if (pending != null && entries.isNotEmpty()) {
+            if (_state.value.playing || pending.updatedAt <= _state.value.updatedAt) {
+                pendingRemoteState = null
+            } else {
+                applyRemoteState(pending, entries)
+            }
+        }
         val cur = _state.value
         if (cur.queue.isEmpty() || entries.isEmpty()) return
         val byKey = entries.associateBy { it.key }

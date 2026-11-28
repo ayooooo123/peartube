@@ -267,4 +267,261 @@ class PairingAndSyncModelTest {
         assertFalse(isPairInviteInput("peartube://channel/${"a".repeat(64)}"))
         assertFalse(isPairInviteInput("https://example.com"))
     }
+
+    @Test
+    fun accountMusicStateRoundTripsAllElevenFieldsAndFinishedEmptyQueue() {
+        val full = AccountMusicState(
+            trackKey = "album:abc/s01e02",
+            queueKeys = listOf("album:abc/s01e01", "album:abc/s01e02", "album:abc/s01e03"),
+            order = listOf(1, 2, 0),
+            index = 0,
+            positionMs = 91_250L,
+            sourceLabel = "Midnight Mix",
+            shuffle = true,
+            repeatMode = "all",
+            pausedForVideo = true,
+            finished = false,
+            updatedAt = 1764043333000L,
+        )
+        val json = full.toJson()
+        val parsed = AccountMusicState.from(json)
+        assertNotNull(parsed)
+        assertEquals(full.trackKey, parsed?.trackKey)
+        assertEquals(full.queueKeys, parsed?.queueKeys)
+        assertEquals(listOf(1, 2, 0), parsed?.order)
+        assertEquals(0, parsed?.index)
+        assertEquals(91_250L, parsed?.positionMs)
+        assertEquals("Midnight Mix", parsed?.sourceLabel)
+        assertTrue(parsed?.shuffle == true)
+        assertEquals("all", parsed?.repeatMode)
+        assertTrue(parsed?.pausedForVideo == true)
+        assertFalse(parsed?.finished == true)
+        assertEquals(1764043333000L, parsed?.updatedAt)
+
+        val finishedOnly = AccountMusicState.from(
+            JSONObject()
+                .put("trackKey", "")
+                .put("queueKeys", JSONArray())
+                .put("order", JSONArray())
+                .put("index", 0)
+                .put("positionMs", 0L)
+                .put("sourceLabel", "")
+                .put("shuffle", false)
+                .put("repeatMode", "one")
+                .put("pausedForVideo", false)
+                .put("finished", true)
+                .put("updatedAt", 1764044444000L),
+        )
+        assertNotNull(finishedOnly)
+        assertTrue(finishedOnly?.finished == true)
+        assertEquals("one", finishedOnly?.repeatMode)
+        assertEquals(1764044444000L, finishedOnly?.updatedAt)
+    }
+
+    @Test
+    fun parsesAccountMergePlanAndOpenUriAccessFields() {
+        val ch1 = "a".repeat(64)
+        val ch2 = "b".repeat(64)
+        val ch3 = "c".repeat(64)
+        val epochKey = "d".repeat(64)
+        val planJson = JSONObject()
+            .put(
+                "sources",
+                JSONObject()
+                    .put(
+                        "add",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("key", ch1.uppercase())
+                                .put("kind", "channel")
+                                .put("alias", "Studio"),
+                        ),
+                    )
+                    .put(
+                        "updateAlias",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("key", ch2)
+                                .put("alias", "Renamed Relay"),
+                        ),
+                    )
+                    .put("remove", JSONArray().put(ch3)),
+            )
+            .put(
+                "watchHistory",
+                JSONObject()
+                    .put(
+                        "put",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("entryKey", "imdb:tt0133093/main")
+                                .put("key", "imdb:tt0133093/main")
+                                .put("id", "imdb:tt0133093")
+                                .put("positionMs", 420_000L)
+                                .put("durationMs", 7_200_000L)
+                                .put("updatedAt", 1764045000000L),
+                        ),
+                    )
+                    .put("remove", JSONArray().put("clip:deleted")),
+            )
+            .put(
+                "musicState",
+                JSONObject()
+                    .put(
+                        "apply",
+                        JSONObject()
+                            .put("trackKey", "album:1/s01e01")
+                            .put("queueKeys", JSONArray().put("album:1/s01e01"))
+                            .put("order", JSONArray().put(0))
+                            .put("index", 0)
+                            .put("positionMs", 15_000L)
+                            .put("sourceLabel", "Album One")
+                            .put("shuffle", true)
+                            .put("repeatMode", "one")
+                            .put("pausedForVideo", false)
+                            .put("finished", false)
+                            .put("updatedAt", 1764045100000L),
+                    )
+                    .put("deferred", false),
+            )
+            .put(
+                "discoverCreators",
+                JSONObject()
+                    .put(
+                        "follow",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("source", "youtube")
+                                .put("id", "UC999")
+                                .put("name", "Analog Tape")
+                                .put("url", "https://youtube.com/@analogtape")
+                                .put("handle", "@analogtape")
+                                .put("addedAt", 1764045200000L),
+                        ),
+                    )
+                    .put(
+                        "remove",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("key", "discover:youtube:UC111")
+                                .put("source", "youtube")
+                                .put("id", "UC111")
+                                .put("url", "https://youtube.com/@old"),
+                        ),
+                    ),
+            )
+            .put(
+                "accessKeys",
+                JSONObject()
+                    .put(
+                        "add",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("id", "$ch2:4")
+                                .put("channel", ch2)
+                                .put("epoch", 4)
+                                .put("key", epochKey)
+                                .put("passUri", "peartube://access/$ch2:4:$epochKey")
+                                .put("updatedAt", 1764045300000L),
+                        ),
+                    )
+                    .put("remove", JSONArray().put("$ch3:1")),
+            )
+            .put(
+                "soulseek",
+                JSONObject().put(
+                    "apply",
+                    JSONObject()
+                        .put("username", "crate_user")
+                        .put("password", "pw")
+                        .put("server", "server.slsknet.org:2242")
+                        .put("sharePublicMusic", true)
+                        .put("updatedAt", 1764045400000L),
+                ),
+            )
+            .put(
+                "visitedShelves",
+                JSONObject()
+                    .put(
+                        "list",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("peer", "tape_room")
+                                .put("label", "tape_room")
+                                .put("visitedAt", 1764045500000L)
+                                .put("folderCount", 12),
+                        ),
+                    )
+                    .put("changed", true),
+            )
+            .put(
+                "networkPrefs",
+                JSONObject()
+                    .put(
+                        "apply",
+                        JSONObject()
+                            .put("privateRouting", true)
+                            .put("relayThrough", JSONArray().put("e".repeat(64)))
+                            .put("bootstrap", JSONArray().put("10.0.10.10:49737"))
+                            .put("updatedAt", 1764045600000L),
+                    )
+                    .put("restartNeeded", true),
+            )
+
+        val plan = AccountMergePlan.from(planJson)
+        assertEquals(1, plan.sources.add.size)
+        assertEquals(ch1, plan.sources.add[0].key)
+        assertEquals("Studio", plan.sources.add[0].alias)
+        assertEquals(1, plan.sources.updateAlias.size)
+        assertEquals(ch2, plan.sources.updateAlias[0].key)
+        assertEquals("Renamed Relay", plan.sources.updateAlias[0].alias)
+        assertEquals(listOf(ch3), plan.sources.remove)
+
+        assertEquals(1, plan.watchHistory.put.size)
+        assertEquals("imdb:tt0133093/main", plan.watchHistory.put[0].entryKey)
+        assertEquals(420_000L, plan.watchHistory.put[0].positionMs)
+        assertEquals(listOf("clip:deleted"), plan.watchHistory.remove)
+
+        assertNotNull(plan.musicState.apply)
+        assertFalse(plan.musicState.deferred)
+        assertEquals("Album One", plan.musicState.apply?.sourceLabel)
+        assertEquals("one", plan.musicState.apply?.repeatMode)
+        assertTrue(plan.musicState.apply?.shuffle == true)
+
+        assertEquals(1, plan.discoverCreators.follow.size)
+        assertEquals("UC999", plan.discoverCreators.follow[0].id)
+        assertEquals(1764045200000L, plan.discoverCreators.follow[0].followedAt)
+        assertEquals(1, plan.discoverCreators.remove.size)
+        assertEquals("UC111", plan.discoverCreators.remove[0].id)
+
+        assertEquals(1, plan.accessKeys.add.size)
+        assertEquals("$ch2:4", plan.accessKeys.add[0].id)
+        assertEquals("peartube://access/$ch2:4:$epochKey", plan.accessKeys.add[0].passUri)
+        assertEquals(listOf("$ch3:1"), plan.accessKeys.remove)
+
+        assertEquals("crate_user", plan.soulseek.apply?.username)
+        assertTrue(plan.soulseek.apply?.sharePublicMusic == true)
+
+        assertTrue(plan.visitedShelves.changed)
+        assertEquals(1, plan.visitedShelves.list.size)
+        assertEquals("tape_room", plan.visitedShelves.list[0].peer)
+
+        assertTrue(plan.networkPrefs.restartNeeded)
+        assertTrue(plan.networkPrefs.apply?.privateRouting == true)
+        assertEquals(listOf("e".repeat(64)), plan.networkPrefs.apply?.relayThrough)
+
+        val openRes = OpenUriResult.from(
+            JSONObject()
+                .put("action", "access")
+                .put("channel", ch2.uppercase())
+                .put("epoch", 4)
+                .put("key", epochKey.uppercase())
+                .put("source", JSONObject().put("key", ch2).put("kind", "channel")),
+        )
+        assertEquals("access", openRes.action)
+        assertEquals(ch2, openRes.channel)
+        assertEquals(4L, openRes.epoch)
+        assertEquals(epochKey, openRes.key)
+        assertEquals(ch2, openRes.source?.key)
+    }
 }

@@ -11,7 +11,7 @@ use std::ffi::c_void;
 #[cfg(not(feature = "engine-rust"))]
 use std::ffi::{c_char, c_int};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use futures_channel::{mpsc, oneshot};
@@ -202,6 +202,10 @@ pub struct IdentityInfo {
     #[serde(default)]
     pub mnemonic_set: bool,
     #[serde(default)]
+    pub vault_configured: bool,
+    #[serde(default)]
+    pub vault_locked: bool,
+    #[serde(default)]
     pub mnemonic: String,
     #[serde(default)]
     pub writers: Vec<WriterInfo>,
@@ -209,6 +213,122 @@ pub struct IdentityInfo {
     pub epoch: u64,
     #[serde(default)]
     pub access_uri: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultSlotInfo {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub created_at: u64,
+    pub kdf: String,
+    pub salt: Option<String>,
+    pub iterations: Option<u64>,
+    pub credential_id: Option<String>,
+    pub rp_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultStatus {
+    pub configured: bool,
+    pub locked: bool,
+    pub channel_key: String,
+    pub owner_public_key: String,
+    pub seal_public_key: String,
+    pub slots: Vec<VaultSlotInfo>,
+    pub pending_count: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultSetupResult {
+    pub vmk_hex: String,
+    pub status: VaultStatus,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultUnlockResult {
+    pub status: VaultStatus,
+    pub pending: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultSealResult {
+    pub queued: bool,
+    pub pending_count: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountSyncStatus {
+    pub open: bool,
+    pub writable: bool,
+    pub blind_mirror: bool,
+    pub account_key: String,
+    #[serde(alias = "peers")]
+    pub authenticated_peers: u64,
+    pub record_count: u64,
+    pub last_sync_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountState {
+    pub sources: Vec<Value>,
+    pub watch_history: HashMap<String, Value>,
+    pub music_state: Option<Value>,
+    pub discover_creators: Vec<Value>,
+    pub access_keys: HashMap<String, Value>,
+    pub soulseek: Option<Value>,
+    pub visited_shelves: Vec<Value>,
+    pub network_prefs: Option<Value>,
+    pub raw: HashMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairPendingRequest {
+    pub request_id: String,
+    pub device_name: String,
+    pub sas_code: String,
+    #[serde(alias = "writerKey")]
+    pub channel_writer_key: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairJoining {
+    pub sas_code: String,
+    pub device_name: String,
+    pub started_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairStatus {
+    pub active: bool,
+    pub session_id: String,
+    pub uri: String,
+    pub code: String,
+    pub expires_at: u64,
+    pub pending_request: Option<PairPendingRequest>,
+    pub joining: Option<PairJoining>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairJoinResult {
+    pub paired: bool,
+    pub sas_code: String,
+    pub mnemonic: String,
+    pub channel_key: String,
+    pub account_key: String,
+    pub inviter_name: String,
+    pub reopen_needed: bool,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -392,6 +512,12 @@ pub enum Event {
     Sources(Vec<SourceSpec>),
     /// Cast receivers, remote session, or local TV receiver metadata changed.
     Cast(CastStatus),
+    /// Encrypted vault lock/unlock or slot configuration changed.
+    Vault(VaultStatus),
+    /// Remote or local Account Sync Autobee state updated.
+    Account,
+    /// Ephemeral device pairing session or pending approval status changed.
+    Pair(PairStatus),
     /// A remote sender pushed a playback command into our local TV Receiver mode.
     ReceiverCommand(ReceiverCommand),
     /// The worker hit an uncaught error.
@@ -743,10 +869,27 @@ pub struct Worker {
     shared: Arc<Shared>,
 }
 
-static WORKER: LazyLock<Result<Worker, String>> = LazyLock::new(Worker::spawn);
+static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+static WORKER: LazyLock<Result<Worker, String>> = LazyLock::new(|| {
+    let res = Worker::spawn();
+    if res.is_ok() {
+        WORKER_STARTED.store(true, Ordering::SeqCst);
+    }
+    res
+});
 
 pub fn worker() -> Result<&'static Worker, String> {
     WORKER.as_ref().map_err(Clone::clone)
+}
+
+/// Immediately sends `vaultLock` to the running worker (without spawning a new worker if none was started).
+pub fn lock_vault_if_running() {
+    if !WORKER_STARTED.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Ok(w) = worker() {
+        w.lock_vault_now();
+    }
 }
 
 /// Drains empty xzone magazines across Rust, RocksDB, the engine, and VideoToolbox back to macOS as clean pages.
@@ -810,6 +953,10 @@ impl Worker {
         parse(self.call("search", json!({ "id": id })).await?)
     }
 
+    pub async fn add_source(&self, key: &str, alias: &str) -> Result<Value, String> {
+        self.call("addSource", json!({ "key": key, "kind": "channel", "alias": alias })).await
+    }
+
     pub async fn remove_source(&self, key: &str) -> Result<(), String> {
         self.call("removeSource", json!({ "key": key })).await.map(drop)
     }
@@ -843,6 +990,62 @@ impl Worker {
     }
     pub async fn identity(&self, reveal_mnemonic: bool) -> Result<IdentityInfo, String> {
         parse(self.call("identity", json!({ "revealMnemonic": reveal_mnemonic })).await?)
+    }
+    pub async fn vault_status(&self) -> Result<VaultStatus, String> {
+        parse(self.call("vaultStatus", json!({})).await?)
+    }
+    pub async fn vault_setup(&self, params: Value) -> Result<VaultSetupResult, String> {
+        parse(self.call("vaultSetup", params).await?)
+    }
+    pub async fn vault_unlock(&self, params: Value) -> Result<VaultUnlockResult, String> {
+        parse(self.call("vaultUnlock", params).await?)
+    }
+    pub async fn vault_lock(&self) -> Result<VaultStatus, String> {
+        parse(self.call("vaultLock", json!({})).await?)
+    }
+    pub async fn vault_seal_pending(&self, record: Value) -> Result<VaultSealResult, String> {
+        parse(self.call("vaultSealPending", json!({ "record": record })).await?)
+    }
+    pub async fn account_sync_status(&self) -> Result<AccountSyncStatus, String> {
+        parse(self.call("accountSyncStatus", json!({})).await?)
+    }
+    pub async fn account_state(&self) -> Result<AccountState, String> {
+        parse(self.call("accountState", json!({})).await?)
+    }
+    pub async fn account_put(&self, key: &str, value: Value) -> Result<Value, String> {
+        self.call("accountPut", json!({ "key": key, "value": value })).await
+    }
+    pub async fn account_delete(&self, key: &str) -> Result<Value, String> {
+        self.call("accountDelete", json!({ "key": key })).await
+    }
+    pub async fn pair_start(&self, params: Value) -> Result<PairStatus, String> {
+        parse(self.call("pairStart", params).await?)
+    }
+    pub async fn pair_cancel(&self) -> Result<PairStatus, String> {
+        parse(self.call("pairCancel", json!({})).await?)
+    }
+    pub async fn pair_status(&self) -> Result<PairStatus, String> {
+        parse(self.call("pairStatus", json!({})).await?)
+    }
+    pub async fn pair_approve(&self, request_id: &str) -> Result<Value, String> {
+        self.call("pairApprove", json!({ "requestId": request_id })).await
+    }
+    pub async fn pair_deny(&self, request_id: &str) -> Result<Value, String> {
+        self.call("pairDeny", json!({ "requestId": request_id })).await
+    }
+    pub async fn pair_join(&self, params: Value) -> Result<PairJoinResult, String> {
+        parse(self.call("pairJoin", params).await?)
+    }
+    pub async fn claim_device(&self, mnemonic: &str, alias: &str) -> Result<Value, String> {
+        self.call("claimDevice", json!({ "mnemonic": mnemonic, "alias": alias })).await
+    }
+    /// Fire-and-forget synchronous `vaultLock` dispatch for app shutdown paths.
+    pub fn lock_vault_now(&self) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut line) = serde_json::to_vec(&json!({ "id": id, "method": "vaultLock", "params": {} })) {
+            line.push(b'\n');
+            let _ = self.send_line(&line);
+        }
     }
     pub async fn revoke_writer(&self, writer: &str, purge_entries: bool) -> Result<(), String> {
         self.call("revokeWriter", json!({ "writer": writer, "purgeEntries": purge_entries })).await.map(drop)
@@ -961,6 +1164,19 @@ impl Shared {
                 Some("cast") => {
                     if let Ok(st) = serde_json::from_value::<CastStatus>(msg.get("cast").cloned().unwrap_or(Value::Null)) {
                         self.broadcast(Event::Cast(st));
+                    }
+                }
+                Some("vault") => {
+                    if let Ok(st) = serde_json::from_value::<VaultStatus>(msg.get("vault").cloned().unwrap_or(Value::Null)) {
+                        self.broadcast(Event::Vault(st));
+                    }
+                }
+                Some("account") => {
+                    self.broadcast(Event::Account);
+                }
+                Some("pair") => {
+                    if let Ok(st) = serde_json::from_value::<PairStatus>(msg.get("pair").cloned().unwrap_or(Value::Null)) {
+                        self.broadcast(Event::Pair(st));
                     }
                 }
                 Some("receiverCommand") => {

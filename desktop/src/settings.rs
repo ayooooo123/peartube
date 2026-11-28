@@ -44,6 +44,9 @@ pub struct Settings {
     /// Opt-in to seeding full metadata and artwork shards for subscribed metadata channels.
     #[serde(default)]
     pub seed_full_metadata: bool,
+    /// True once the user finished first-run onboarding (either started a new channel or linked a device).
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl Default for Settings {
@@ -60,6 +63,7 @@ impl Default for Settings {
             meta_sources: Vec::new(),
             p2p_only_metadata: false,
             seed_full_metadata: false,
+            onboarding_completed: false,
         }
     }
 }
@@ -67,6 +71,11 @@ impl Default for Settings {
 impl Settings {
     pub fn has_sources(&self) -> bool {
         !self.tracker.is_empty() || !self.mnemonic.is_empty() || !self.sources.is_empty()
+    }
+
+    /// Existing installs with any configured tracker, mnemonic, or followed channel are treated as onboarded.
+    pub fn is_onboarded(&self) -> bool {
+        self.onboarding_completed || self.has_sources()
     }
 
     pub fn load() -> Settings {

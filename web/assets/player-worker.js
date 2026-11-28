@@ -90,12 +90,16 @@ function workerMediaTime () {
 }
 
 function storeBlockInRust (idx, u8) {
-  if (!wasm || !wasm.pt_cache_put_block || !u8 || u8.byteLength === 0) return
+  if (!wasm || !wasm.pt_cache_put_block || !u8 || u8.byteLength === 0) return -1
   const ptr = wasm.pt_alloc(u8.byteLength) >>> 0
-  if (!ptr) return
+  if (!ptr) return -1
   new Uint8Array(wasm.memory.buffer, ptr, u8.byteLength).set(u8)
-  wasm.pt_cache_put_block(idx >>> 0, ptr, u8.byteLength)
+  const evicted = wasm.pt_cache_put_block(idx >>> 0, ptr, u8.byteLength) | 0
   wasm.pt_free(ptr, u8.byteLength)
+  if (evicted >= 0 && !closed) {
+    self.postMessage({ type: 'cacheEvict', seq: activeSeq, block: evicted })
+  }
+  return evicted
 }
 
 function storeHeadInRust (u8) {
@@ -186,28 +190,51 @@ function readAtSync (offset, dstPtr, len) {
     ? (blockEnd - fetchStart)
     : Math.min(Math.max(probeSpan, maxLen), streamLen - offset)
   const fetchEnd = Math.min(streamLen - 1, fetchStart + span - 1)
+  const deadline = performance.now() + 25000
+  let storedFullBlock = false
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0 && performance.now() >= deadline) break
     try {
       const xhr = new XMLHttpRequest()
       xhr.open('GET', streamUrl, false)
-      // shortcut: sync wasm reads cannot be timed out by XHR; move this last-resort read to an async host bridge when available.
+      try {
+        xhr.timeout = streamingMode ? 10000 : 15000
+      } catch (err) {
+        void err
+      }
       xhr.responseType = 'arraybuffer'
       xhr.setRequestHeader('Range', 'bytes=' + fetchStart + '-' + fetchEnd)
       xhr.send()
-      if (xhr.status !== 200 && xhr.status !== 206) continue
+      if (xhr.status >= 400 && xhr.status < 500) break
+      const statusOk = xhr.status === 206 || (xhr.status === 200 && fetchStart === 0)
+      if (!statusOk) continue
       const src = new Uint8Array(xhr.response || new ArrayBuffer(0))
       if (src.byteLength === 0) continue
       if (fetchStart === blockStart && src.byteLength >= Math.min(STREAM_BLOCK, streamLen - blockStart)) {
         storeBlockInRust(bIdx, src)
+        storedFullBlock = true
       } else {
         storePartialInRust(fetchStart, src)
       }
       const offInSrc = offset - fetchStart
-      if (offInSrc >= src.byteLength) return -1
+      if (offInSrc >= src.byteLength) {
+        if (streamingMode && !closed && !storedFullBlock) {
+          self.postMessage({ type: 'cacheEvict', seq: activeSeq, block: bIdx })
+        }
+        return -1
+      }
       const take = Math.min(maxLen, src.byteLength - offInSrc)
       new Uint8Array(wasm.memory.buffer, dstPtr, take).set(src.subarray(offInSrc, offInSrc + take))
+      if (streamingMode && !closed && !storedFullBlock) {
+        self.postMessage({ type: 'cacheEvict', seq: activeSeq, block: bIdx })
+      }
       return take
-    } catch {}
+    } catch (err) {
+      void err
+    }
+  }
+  if (streamingMode && !closed && !storedFullBlock) {
+    self.postMessage({ type: 'cacheEvict', seq: activeSeq, block: bIdx })
   }
   return -1
 }
@@ -641,6 +668,7 @@ async function handleCmd (msg) {
       manifest: payload,
       byteLength: streamLen,
       streamBlock: STREAM_BLOCK,
+      limits: ABI?.limits,
       webCodecsSupported: wcSupported
     })
   } else if (msg.cmd === 'start') {

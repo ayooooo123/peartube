@@ -308,6 +308,7 @@ async function start () {
   }
   state.fallbackStatus.tracker = node.status().tracker
   state.node = node
+  node.setCacheMaxBytes(cfg('cacheMaxGb') * 1e9)
   const savedLocalMeta = readSavedMetaChannelKey()
   if (savedLocalMeta) await node.meta?.addSource?.(savedLocalMeta).catch(err => { void err })
   node.serveSearch(searchServe())

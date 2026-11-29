@@ -9,6 +9,52 @@ const META_DETAIL_PATH = /^\/v1\/meta\/detail\/(.+)$/
 const META_LIST_PATH = /^\/v1\/meta\/list\/([^/]+)\/(.+)$/
 const META_SOURCE_DEL_PATH = /^\/v1\/meta\/sources\/([0-9a-f]{64})$/i
 const ART_CACHE_CONTROL = 'public, max-age=31536000, immutable'
+const SAFE_DATA_ART_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'image/bmp',
+  'image/x-icon',
+  'image/vnd.microsoft.icon'
+])
+
+function hasValidBase64Shape (b64) {
+  let dataLen = 0
+  let padLen = 0
+  for (let i = 0; i < b64.length; i++) {
+    const ch = b64[i]
+    if (ch === '\r' || ch === '\n') continue
+    if (ch === '=') {
+      padLen++
+      continue
+    }
+    if (padLen > 0) return false
+    dataLen++
+  }
+  return dataLen >= 2 && dataLen % 4 !== 1 && (padLen === 0 || (padLen <= 2 && (dataLen + padLen) % 4 === 0))
+}
+
+function parseSafeDataImage (art) {
+  if (typeof art !== 'string' || art.slice(0, 5).toLowerCase() !== 'data:') return null
+  const comma = art.indexOf(',', 5)
+  if (comma < 0) return null
+  const meta = art.slice(5, comma)
+  const b64 = art.slice(comma + 1)
+  if (!b64 || !/^[A-Za-z0-9+/=\r\n]+$/.test(b64) || !hasValidBase64Shape(b64)) return null
+  const parts = meta.split(';')
+  const mime = parts[0].toLowerCase()
+  if (!SAFE_DATA_ART_MIMES.has(mime)) return null
+  if (parts.length < 2 || parts[parts.length - 1].toLowerCase() !== 'base64') return null
+  for (let i = 1; i < parts.length - 1; i++) {
+    if (!/^[A-Za-z0-9.=+-]+$/.test(parts[i])) return null
+  }
+  const body = b4a.from(b64.replace(/[\r\n]/g, ''), 'base64')
+  if (!body.byteLength) return null
+  return { mime, body }
+}
 
 function decodePart (raw, label) {
   try {
@@ -73,6 +119,7 @@ export async function handleArtRequest (req, res, url, state, cors) {
     'content-type': art.mime || 'image/webp',
     'content-length': String(art.bytes.byteLength),
     'cache-control': ART_CACHE_CONTROL,
+    'x-content-type-options': 'nosniff',
     etag
   })
   res.end(req.method === 'HEAD' ? undefined : art.bytes)
@@ -121,8 +168,21 @@ export async function handleLegacyArtRequest (req, res, url, state, cors) {
       art = null
     }
   }
-  const headers = art ? { ...cors, location: art, 'cache-control': 'max-age=86400' } : cors
-  res.writeHead(art ? 302 : 404, headers)
+  const parsedData = parseSafeDataImage(art)
+  if (parsedData) {
+    res.writeHead(200, {
+      ...cors,
+      'content-type': parsedData.mime,
+      'content-length': String(parsedData.body.byteLength),
+      'cache-control': 'max-age=86400',
+      'x-content-type-options': 'nosniff'
+    })
+    res.end(parsedData.body)
+    return true
+  }
+  const canRedirect = typeof art === 'string' && /^https?:\/\//i.test(art) && !/[\x00-\x1f\x7f-\uffff]/.test(art)
+  const headers = canRedirect ? { ...cors, location: art, 'cache-control': 'max-age=86400' } : cors
+  res.writeHead(canRedirect ? 302 : 404, headers)
   res.end()
   return true
 }

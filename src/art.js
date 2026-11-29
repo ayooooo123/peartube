@@ -10,23 +10,52 @@ export const CINEMETA_URL = 'https://v3-cinemeta.strem.io'
 // A small buffered http(s) request that follows redirects. `maxBytes` bounds what a remote server can make us hold.
 // Every hop's host is checked (src/ssrf.js); `allowPrivate` defaults to PEARTUBE_ALLOW_PRIVATE_URLS. `body` is text,
 // or the raw bytes with `binary`.
-export function send (url, { method = 'GET', headers = {}, timeoutMs = 10_000, maxBytes = Infinity, redirects = 0, allowPrivate = privateUrlsAllowed(), binary = false } = {}) {
+export function send (url, { method = 'GET', headers = {}, body = null, timeoutMs = 10_000, maxBytes = Infinity, redirects = 0, allowPrivate = privateUrlsAllowed(), binary = false } = {}) {
   return new Promise((resolve, reject) => {
     let u
     try { u = new URL(url) } catch { return reject(new Error('Not a valid link')) }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return reject(new Error('Only http(s) links can be added'))
     try { checkUrlHost(u, allowPrivate) } catch (err) { return reject(err) }
+    let settled = false
+    let req = null
+    const finish = (err, val) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve(val)
+    }
+    const timer = setTimeout(() => {
+      const err = new Error('Timed out')
+      // ast-grep-ignore: js-no-empty-catch -- best-effort abort on timeout
+      try { req?.destroy(err) } catch {}
+      finish(err)
+    }, Math.max(1000, Number(timeoutMs) || 10_000))
+    timer.unref?.()
+    const payload = body == null ? null : (typeof body === 'string' ? b4a.from(body, 'utf8') : body)
+    const reqHeaders = {
+      'user-agent': 'PearTube',
+      ...headers,
+      ...(payload ? { 'content-length': String(payload.byteLength) } : {})
+    }
     // A fresh agent: a pooled socket is reused without a lookup, so one an unguarded request left would skip the guard.
-    const req = (u.protocol === 'https:' ? httpsRequest : httpRequest)(u, { method, headers: { 'user-agent': 'PearTube', ...headers }, agent: false, lookup: guardedLookup(allowPrivate) }, res => {
+    req = (u.protocol === 'https:' ? httpsRequest : httpRequest)(u, { method, headers: reqHeaders, agent: false, lookup: guardedLookup(allowPrivate) }, res => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects < 5) {
         res.resume()
-        resolve(send(new URL(res.headers.location, u).href, { method, headers, timeoutMs, maxBytes, redirects: redirects + 1, allowPrivate, binary }))
+        clearTimeout(timer)
+        const nextMethod = res.statusCode === 307 || res.statusCode === 308 ? method : 'GET'
+        const nextBody = nextMethod === method ? body : null
+        send(new URL(res.headers.location, u).href, { method: nextMethod, headers, body: nextBody, timeoutMs, maxBytes, redirects: redirects + 1, allowPrivate, binary }).then(v => finish(null, v), e => finish(e))
+        return
+      }
+      if (method === 'HEAD') {
+        res.resume()
+        finish(null, { status: res.statusCode, headers: res.headers, url: u.href, body: binary ? b4a.alloc(0) : '' })
         return
       }
       const chunks = []
       let total = 0
       res.on('data', c => {
-        if (method === 'HEAD') return
         const buf = typeof c === 'string' ? b4a.from(c) : c
         total += buf.length
         if (total > maxBytes) { req.destroy(new Error(`Reply exceeded ${maxBytes} bytes`)); return }
@@ -34,13 +63,14 @@ export function send (url, { method = 'GET', headers = {}, timeoutMs = 10_000, m
       })
       res.on('end', () => {
         const all = b4a.concat(chunks)
-        resolve({ status: res.statusCode, headers: res.headers, url: u.href, body: binary ? all : b4a.toString(all, 'utf8') })
+        finish(null, { status: res.statusCode, headers: res.headers, url: u.href, body: binary ? all : b4a.toString(all, 'utf8') })
       })
-      res.on('error', reject)
+      res.on('error', err => finish(err))
     })
     req.setTimeout?.(timeoutMs, () => req.destroy(new Error('Timed out')))
-    req.on('error', reject)
-    req.end()
+    req.on('error', err => finish(err))
+    if (payload) req.end(payload)
+    else req.end()
   })
 }
 

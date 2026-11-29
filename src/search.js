@@ -26,6 +26,9 @@ const ASK_TIMEOUT_MS = 3000
 const IDLE_MS = 60_000 // after the last search the lookup ends and search-only connections close
 const KEEP_RUNS = 8
 const FRESH_MS = 10_000 // the same search asked again after this asks every relay again, so newer files show up
+const REFRESH_COOLDOWN_MS = 2500
+const REFUSED_TTL_MS = 10_000
+const MAX_REFUSED = 256
 const LIST_MS = 15_000 // a relay rebuilds its list of offered files at most this often
 const SERVE_CHANNELS = 64
 const WINDOW_MS = 10_000
@@ -70,20 +73,52 @@ function checkHit (hit) {
   return entry
 }
 
-export function createGlobalSearch ({ swarm, peerConnections, connListeners, isPrivate, isLan, isSourcePeer, joinLanTopic = null, leaveLanTopic = null, publicEntries, onSearchConn = null, allowCoreOnConn = null, onUpdate = null }) {
+export function createGlobalSearch ({
+  swarm, peerConnections, connListeners, isPrivate, isLan, isSourcePeer,
+  joinLanTopic = null, leaveLanTopic = null, publicEntries,
+  onSearchConn = null, allowCoreOnConn = null, onUpdate = null,
+  idleMs = IDLE_MS, refreshCooldownMs = REFRESH_COOLDOWN_MS, refusedTtlMs = REFUSED_TTL_MS
+}) {
   let closed = false
   let serving = null // { isMedia } while this node answers
   let session = null // the searcher's client lookup on the topic
   let announce = null // the relay's server announce on the topic
   let idleTimer = null
   let current = null // the newest search, asked of connections that open while it lasts
+  let lastRefresh = 0
   const runs = new Map() // query key -> run, newest last
   const controls = new Map() // conn -> Promise<control>
   const topicConns = new Map() // conn -> peerInfo, for connections the search lookup dialed
+  const refusedConns = new Map() // conn -> timestamp until refused peer is skipped
   const served = new Set() // open search channels, oldest first
   const peerHits = new Map() // peerHex -> stamp[]
   const unpairs = new Map() // conn -> stop answering
   const nodeHits = []
+
+  function pruneRefused (now = Date.now()) {
+    for (const [conn, until] of refusedConns) {
+      if (until <= now || conn.destroyed) refusedConns.delete(conn)
+    }
+  }
+
+  function isRefused (conn, now = Date.now()) {
+    const until = refusedConns.get(conn)
+    return until !== undefined && until > now
+  }
+
+  function markRefused (conn, now = Date.now()) {
+    if (!conn || conn.destroyed) return
+    pruneRefused(now)
+    if (refusedConns.size >= MAX_REFUSED && !refusedConns.has(conn)) {
+      let oldestConn = null
+      let oldestUntil = Infinity
+      for (const [c, until] of refusedConns) {
+        if (until < oldestUntil) { oldestUntil = until; oldestConn = c }
+      }
+      if (oldestConn) refusedConns.delete(oldestConn)
+    }
+    refusedConns.set(conn, now + refusedTtlMs)
+  }
 
   // ---- answering (relay) ----
 
@@ -156,13 +191,14 @@ export function createGlobalSearch ({ swarm, peerConnections, connListeners, isP
         onSearchConn?.(conn)
         track(control)
         controls.set(conn, Promise.resolve(control))
+        refusedConns.delete(conn)
       },
       onClose: control => {
         served.delete(control)
         controls.delete(conn)
       }
     }))
-    conn.once('close', () => unpairs.delete(conn))
+    conn.once('close', () => { unpairs.delete(conn); refusedConns.delete(conn) })
   }
 
   // Answering on or off. `opts.isMedia(key)` says whether the file at `<blobs>:<blockOffset>` is media.
@@ -223,40 +259,71 @@ export function createGlobalSearch ({ swarm, peerConnections, connListeners, isP
     return p
   }
 
-  async function ask (run, conn, fromTopic) {
-    const hex = hexOf(conn)
-    if (!hex || conn.destroyed || run.asked.has(hex)) return
+  function rollbackAsk (run, fromTopic, bucket) {
     if (fromTopic) {
-      if (run.topicAsked >= ASK_TOPIC) return
+      if (run.topicAsked > 0) run.topicAsked--
+      if (bucket) {
+        const count = run.buckets.get(bucket) || 0
+        if (count <= 1) run.buckets.delete(bucket)
+        else run.buckets.set(bucket, count - 1)
+      }
+      return
+    }
+    if (run.nonTopicAsked > 0) run.nonTopicAsked--
+  }
+
+  function claimAsk (run, conn, hex, fromTopic) {
+    if (!hex || conn.destroyed || run.asked.has(hex) || isRefused(conn)) return null
+    let bucket = ''
+    if (fromTopic) {
+      if (run.topicAsked >= run.topicBudget) return null
       const raw = conn.rawStream
-      const bucket = diversityBucketForAddress(raw?.remoteHost, raw?.remotePort, true) || hex
-      if ((run.buckets.get(bucket) || 0) >= PER_BUCKET) return
+      bucket = diversityBucketForAddress(raw?.remoteHost, raw?.remotePort, true) || hex
+      if ((run.buckets.get(bucket) || 0) >= PER_BUCKET) return null
       run.buckets.set(bucket, (run.buckets.get(bucket) || 0) + 1)
       run.topicAsked++
-    } else if (run.asked.size - run.topicAsked >= ASK_CONNECTED) return
+    } else {
+      if (run.nonTopicAsked >= ASK_CONNECTED) return null
+      run.nonTopicAsked++
+    }
     run.asked.add(hex)
+    return bucket
+  }
+
+  function applySearchHits (run, conn, hex, res) {
+    const hits = Array.isArray(res?.hits) ? res.hits.slice(0, MAX_HITS) : []
+    let added = false
+    for (const hit of hits) {
+      const entry = checkHit(hit)
+      if (!entry) continue
+      allowCoreOnConn?.(conn, entry.blobs)
+      const b = entry.blob
+      const key = `search/${entry.blobs}:${b.blockOffset}:${b.blockLength}:${b.byteOffset}:${b.byteLength}`
+      let row = run.rows.get(key)
+      if (!row) {
+        row = { key, entry, relays: new Set(), exact: run.mid && entry.id === run.mid ? 1 : 0 }
+        run.rows.set(key, row)
+      }
+      if (!row.relays.has(hex)) { row.relays.add(hex); added = true }
+    }
+    if (added && run.delivered) onUpdate?.()
+  }
+
+  async function ask (run, conn, fromTopic) {
+    const hex = hexOf(conn)
+    const bucket = claimAsk(run, conn, hex, fromTopic)
+    if (bucket === null) return
     run.pending++
     try {
       const c = await control(conn)
       const res = await c.call('query', { q: run.q, mid: run.mid || '', limit: MAX_HITS }, ASK_TIMEOUT_MS)
       run.answered++
-      const hits = res.hits.slice(0, MAX_HITS)
-      let added = false
-      for (const hit of hits) {
-        const entry = checkHit(hit)
-        if (!entry) continue
-        allowCoreOnConn?.(conn, entry.blobs)
-        const b = entry.blob
-        const key = `search/${entry.blobs}:${b.blockOffset}:${b.blockLength}:${b.byteOffset}:${b.byteLength}`
-        let row = run.rows.get(key)
-        if (!row) {
-          row = { key, entry, relays: new Set(), exact: run.mid && entry.id === run.mid ? 1 : 0 }
-          run.rows.set(key, row)
-        }
-        if (!row.relays.has(hex)) { row.relays.add(hex); added = true }
-      }
-      if (added && run.delivered) onUpdate?.()
-    } catch {} finally {
+      applySearchHits(run, conn, hex, res)
+    } catch (err) {
+      void err
+      rollbackAsk(run, fromTopic, bucket)
+      if (!closed) markRefused(conn)
+    } finally {
       run.pending--
       wake(run)
     }
@@ -265,23 +332,54 @@ export function createGlobalSearch ({ swarm, peerConnections, connListeners, isP
   function onSwarmConnection (conn, peerInfo) {
     if (!session || !peerInfo?.topics?.some(t => b4a.equals(t, SEARCH_TOPIC))) return
     topicConns.set(conn, peerInfo)
-    conn.once('close', () => topicConns.delete(conn))
-    if (current) ask(current, conn, true)
+    conn.once('close', () => { topicConns.delete(conn); refusedConns.delete(conn) })
+    pruneRefused()
+    if (current && !isRefused(conn)) ask(current, conn, true)
   }
   function onConnection (conn) {
     pair(conn)
-    if (session && current && isLan(conn)) ask(current, conn, false)
+    pruneRefused()
+    if (session && current && isLan(conn) && !isRefused(conn)) ask(current, conn, false)
   }
   swarm.on('connection', onSwarmConnection)
   connListeners.add(onConnection)
+
+  function eligibleTopicConns (now = Date.now()) {
+    pruneRefused(now)
+    const out = []
+    for (const conn of topicConns.keys()) {
+      if (!conn.destroyed && !isRefused(conn, now)) out.push(conn)
+    }
+    return out
+  }
+
+  function refreshSession () {
+    if (!session || closed) return
+    const limit = Math.max(ASK_TOPIC, topicConns.size + ASK_TOPIC)
+    const p = typeof session.refresh === 'function' ? session.refresh({ limit }) : null
+    p?.catch?.(err => { void err })
+  }
+
+  function askCurrentPeers (run, topics) {
+    const now = Date.now()
+    pruneRefused(now)
+    for (const conn of topics) {
+      if (!conn.destroyed && !isRefused(conn, now)) ask(run, conn, true)
+    }
+    for (const conn of peerConnections()) {
+      if (!topicConns.has(conn) && !conn.destroyed && !isRefused(conn, now)) ask(run, conn, false)
+    }
+  }
 
   // Ends the lookup and closes the connections only it made: not LAN links, not peers in a shared topic, and not a
   // peer that has served this node a block (a hit being played).
   function endSearch () {
     clearTimeout(idleTimer)
     idleTimer = null
+    const prev = current
     current = null
-    session?.destroy().catch(() => {})
+    lastRefresh = 0
+    session?.destroy().catch(err => { void err })
     session = null
     leaveLanTopic?.('search:ask')
     for (const [conn, peerInfo] of topicConns) {
@@ -290,13 +388,14 @@ export function createGlobalSearch ({ swarm, peerConnections, connListeners, isP
       conn.destroy()
     }
     topicConns.clear()
+    if (prev) wake(prev)
   }
 
   // Waits until every in-flight ask finishes and at least one relay answered, capped at COLLECT_MS.
   // The timer stays ref'd while searchGlobal() is awaited so Node does not exit mid-wait; close() wakes all runs.
-  async function waitForAsks (run) {
+  async function waitForAsks (run, waitForHits = false) {
     const deadline = Date.now() + COLLECT_MS
-    while (!closed && !(run.pending === 0 && run.answered > 0)) {
+    while (!closed && session && !(run.pending === 0 && run.answered > 0 && (!waitForHits || run.rows.size > 0))) {
       const left = deadline - Date.now()
       if (left <= 0) return
       await new Promise(resolve => {
@@ -313,6 +412,19 @@ export function createGlobalSearch ({ swarm, peerConnections, connListeners, isP
     }
   }
 
+  async function fallbackRefresh (run) {
+    const now = Date.now()
+    const canRefresh = !closed && Boolean(session) && (!lastRefresh || now - lastRefresh >= refreshCooldownMs)
+    if (!canRefresh) return !closed && Boolean(session)
+    lastRefresh = now
+    run.topicBudget += ASK_TOPIC
+    refreshSession()
+    askCurrentPeers(run, eligibleTopicConns(now))
+    if (run.rows.size === 0) await waitForAsks(run, true)
+    if (closed) throw new Error('Node is closing')
+    return Boolean(session)
+  }
+
   // Rows for `query` (words in any order) and/or `id`, after asks answer or COLLECT_MS. Asked again within FRESH_MS
   // it returns the answers that arrived since; after that it is a new search, so a file published or removed since is seen.
   async function searchGlobal ({ query = '', id = null, limit = MAX_HITS } = {}) {
@@ -325,22 +437,32 @@ export function createGlobalSearch ({ swarm, peerConnections, connListeners, isP
     const runKey = `${q}\n${mid || ''}`
     let run = runs.get(runKey)
     runs.delete(runKey)
-    if (!run || Date.now() - run.at > FRESH_MS) {
-      run = { q, mid, at: Date.now(), rows: new Map(), asked: new Set(), buckets: new Map(), topicAsked: 0, pending: 0, answered: 0, delivered: false, waiters: [] }
+    if (!run || Date.now() - run.at > FRESH_MS || !run.rows.size) {
+      run = { q, mid, at: Date.now(), rows: new Map(), asked: new Set(), buckets: new Map(), topicAsked: 0, topicBudget: ASK_TOPIC, nonTopicAsked: 0, pending: 0, answered: 0, delivered: false, waiters: [] }
     }
     runs.set(runKey, run)
     for (const k of runs.keys()) { if (runs.size <= KEEP_RUNS) break; runs.delete(k) }
     current = run
+    const now = Date.now()
+    const topics = eligibleTopicConns(now)
+    const join = !session
+    const refresh = !join && topics.length < ASK_TOPIC && (!lastRefresh || now - lastRefresh >= refreshCooldownMs)
+    if (join || refresh) lastRefresh = now
     if (!session) {
       session = swarm.join(SEARCH_TOPIC, { server: false, client: true, limit: ASK_TOPIC })
       joinLanTopic?.('search:ask', SEARCH_TOPIC)
+    } else if (refresh) {
+      refreshSession()
     }
     clearTimeout(idleTimer)
-    idleTimer = setTimeout(endSearch, IDLE_MS)
+    idleTimer = setTimeout(endSearch, idleMs)
     idleTimer.unref?.()
-    for (const conn of topicConns.keys()) ask(run, conn, true)
-    for (const conn of peerConnections()) if (!topicConns.has(conn)) ask(run, conn, false)
-    if (run.answered === 0) await waitForAsks(run)
+    askCurrentPeers(run, topics)
+    const waitForHits = join || refresh
+    if (run.answered === 0 || (waitForHits && run.rows.size === 0)) await waitForAsks(run, waitForHits)
+    if (closed) throw new Error('Node is closing')
+    if (!session) return []
+    if (!waitForHits && run.rows.size === 0 && !(await fallbackRefresh(run))) return []
     run.delivered = true
     return rows(run, Math.min(MAX_HITS * ASK_TOPIC, Math.max(1, Number(limit) || MAX_HITS)))
   }
@@ -353,6 +475,7 @@ export function createGlobalSearch ({ swarm, peerConnections, connListeners, isP
       closed = true
       endSearch()
       serve(null)
+      refusedConns.clear()
       for (const run of runs.values()) wake(run)
       swarm.off('connection', onSwarmConnection)
       connListeners.delete(onConnection)

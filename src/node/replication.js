@@ -4,7 +4,7 @@ import hypercoreCrypto from 'hypercore-crypto'
 import b4a from 'b4a'
 import { HEX64, str } from '../protocol.js'
 
-const STRICT_SCOPES = new Set(['search'])
+const STRICT_SCOPES = new Set(['search', 'magnet-index'])
 const isMetaScope = scopeId => scopeId.startsWith('meta:')
 const isStrictScope = scopeId => STRICT_SCOPES.has(scopeId) || isMetaScope(scopeId)
 const hasNonStrictScope = state => [...state.scopes].some(s => !isStrictScope(s))
@@ -268,7 +268,15 @@ export function createReplication (ctx) {
   function onIncomingWakeup (state, id) {
     if (state.closed || state.conn.destroyed || !id) return
     const scopes = topicScopes.get(toHex(id))
-    if (!scopes || scopes.size === 0) return
+    if (!scopes || scopes.size === 0) {
+      for (const secWake of state.secondaryWakeups) {
+        if (secWake.topics?.has(toHex(id))) {
+          secWake.addStream(state.stream)
+          installWakeupRouter(state)
+        }
+      }
+      return
+    }
     for (const rawScopeId of scopes) {
       const scopeId = resolveScope(rawScopeId)
       const isMeta = isMetaScope(scopeId)
@@ -328,32 +336,38 @@ export function createReplication (ctx) {
     return !state.strict && state.scopes.size === 0
   }
 
-  async function onDiscoveryKey (state, discoveryKey) {
-    if (ctx.life.closing || state.closed || state.conn.destroyed) return
-    const discHex = toHex(discoveryKey)
-    if (!isDiscAuthorized(state, discHex)) return
-
-    const live = findLiveCore(discHex)
-    if (live) {
-      attachCoreToConn(state, live)
-      return
-    }
-
-    // Core is closed at rest (e.g. owned 1-per-video Hypercore): open a weak inactive session only if stored locally.
-    const core = ctx.storage.store.get({ discoveryKey, active: false, weak: true })
+  async function openWeakCore (store, state, discoveryKey) {
+    const core = store.get({ discoveryKey, active: false, weak: true })
     try {
       await core.ready()
     } catch {
       await core.close().catch(() => {})
       return
     }
-    if (ctx.life.closing || state.closed || state.conn.destroyed) {
+    if (ctx.life.closing || state.closed || state.conn.destroyed || store.closing || store.closed) {
       await core.close().catch(() => {})
       return
     }
     attachCoreToConn(state, core)
     state.weakCores.add(core)
     core.once('close', () => state.weakCores.delete(core))
+  }
+
+  async function onDiscoveryKey (state, discoveryKey) {
+    if (ctx.life.closing || state.closed || state.conn.destroyed) return
+    const discHex = toHex(discoveryKey)
+    if (isDiscAuthorized(state, discHex)) {
+      const live = findLiveCore(discHex)
+      if (live) attachCoreToConn(state, live)
+      else await openWeakCore(ctx.storage.store, state, discoveryKey)
+    }
+    for (const secStore of state.secondaryStores) {
+      if (ctx.life.closing || state.closed || state.conn.destroyed) return
+      if (secStore.closing || secStore.closed) continue
+      if (await secStore.storage?.hasCore?.(discoveryKey).catch(() => false)) {
+        await openWeakCore(secStore, state, discoveryKey)
+      }
+    }
   }
 
   function scopesFromTopics (topics) {
@@ -384,6 +398,8 @@ export function createReplication (ctx) {
       allowedDisc: new Set(),
       wakeupScopes: new Set(),
       weakCores: new Set(),
+      secondaryStores: new Set(),
+      secondaryWakeups: new Set(),
       strict: false,
       closed: false
     }
@@ -405,10 +421,40 @@ export function createReplication (ctx) {
     conn.once('close', () => {
       state.closed = true
       conns.delete(conn)
+      state.secondaryStores.clear()
+      state.secondaryWakeups.clear()
       for (const c of state.weakCores) c.close().catch(() => {})
       state.weakCores.clear()
     })
     return state.stream
+  }
+
+  // Attaches an isolated secondary Corestore (e.g. authenticated Account Sync) onto an existing
+  // peer connection without letting `secondaryStore.replicate(conn)` or `secondaryWakeup.addStream`
+  // clobber the main Corestore's `hypercore/alpha` discoveryKey or `wakeup` Protomux routers.
+  function attachSecondaryStore (conn, secondaryStore, secondaryWakeup = null) {
+    const state = conns.get(conn)
+    if (!state || state.closed || conn.destroyed || !secondaryStore) return null
+    state.secondaryStores.add(secondaryStore)
+    const stream = secondaryStore.replicate(conn)
+    Hypercore.createProtocolStream(conn, {
+      ondiscoverykey: dk => {
+        onDiscoveryKey(state, dk).catch(() => {})
+      }
+    })
+    if (secondaryWakeup) {
+      state.secondaryWakeups.add(secondaryWakeup)
+      secondaryWakeup.addStream(stream)
+      installWakeupRouter(state)
+    }
+    return stream
+  }
+
+  function detachSecondaryStore (secondaryStore, secondaryWakeup = null) {
+    for (const state of conns.values()) {
+      if (secondaryStore) state.secondaryStores.delete(secondaryStore)
+      if (secondaryWakeup) state.secondaryWakeups.delete(secondaryWakeup)
+    }
   }
 
   function grantTopicsOnConn (conn, topics) {
@@ -499,13 +545,15 @@ export function createReplication (ctx) {
     getWakeupSessions,
     destroyWakeup,
     attach,
+    attachSecondaryStore,
+    detachSecondaryStore,
     grantScope: (conn, scopeId) => grantScope(conns.get(conn), scopeId),
     grantTopicsOnConn,
     grantScopeOnPeerTopics,
     allowCoreOnConn,
     isSearchOnlyConn: conn => {
       const s = conns.get(conn)
-      return Boolean(s && s.strict && s.scopes.size === 1 && s.scopes.has('search'))
+      return Boolean(s && s.strict && s.scopes.size > 0 && [...s.scopes].every(id => STRICT_SCOPES.has(id)))
     },
     destroy
   }

@@ -8,7 +8,7 @@ import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import createTestnet from 'hyperdht/testnet.js'
 import { createPrivateGuard } from '../src/private-overlay.js'
-import { deriveIdentity } from '../src/mnemonic.js'
+import { deriveIdentity, mnemonicToMasterSeed } from '../src/mnemonic.js'
 import {
   accountTopic,
   computeAccountAuthMac,
@@ -134,11 +134,12 @@ test('two owner devices sync all state types, deletes, and stay isolated from pu
     await nodeA.accountPut('soulseek:config', { username: 'owner-slsk', password: 'super-secret-slsk-pw', server: '', sharePublicMusic: true })
     await nodeA.accountPut('shelf:vinylpeer', { peer: 'vinylpeer', label: 'Vinyl Peer', visitedAt: 1004 })
     await nodeA.accountPut('prefs:network', { privateRouting: false, relayThrough: [], bootstrap: [] })
+    await nodeA.accountPut('art:serj tankian::x games after party', { artist: 'Serj Tankian', album: 'X Games: After Party', url: 'https://is1-ssl.mzstatic.com/image/thumb/xgames/600x600bb.jpg', updatedAt: 1005 })
 
-    // Device B authenticates over peartube/account-auth/v1 and receives all 8 synced categories.
+    // Device B authenticates over peartube/account-auth/v1 and receives all synced categories.
     const stateB = await waitFor(async () => {
       const st = await nodeB.accountState()
-      return st.sources.length === 1 && st.soulseek?.username === 'owner-slsk' && st.visitedShelves.length === 1 ? st : null
+      return st.sources.length === 1 && st.soulseek?.username === 'owner-slsk' && st.visitedShelves.length === 1 && st.albumArt?.['serj tankian::x games after party'] ? st : null
     }, { label: 'Device B receives synced account state' })
 
     assert.equal(stateB.sources[0].alias, 'Movies Relay')
@@ -148,6 +149,7 @@ test('two owner devices sync all state types, deletes, and stay isolated from pu
     assert.equal(stateB.accessKeys[`${chKey}:1`].key, 'cc'.repeat(32))
     assert.equal(stateB.soulseek.password, 'super-secret-slsk-pw')
     assert.equal(stateB.visitedShelves[0].peer, 'vinylpeer')
+    assert.equal(stateB.albumArt['serj tankian::x games after party'].url, 'https://is1-ssl.mzstatic.com/image/thumb/xgames/600x600bb.jpg')
 
     // Device B deletes the followed channel; Device A must converge to deleted (tombstone, no resurrection).
     await nodeB.accountDelete(`source:${chKey}`)
@@ -368,7 +370,8 @@ test('Bug 14: privateRouting syncs Account Autobee and short-code PT-... pairing
     await nodeA.pairApprove(pending.requestId)
     const joined = await joinPromise
     assert.equal(joined.paired, true)
-    assert.equal(joined.mnemonic, PHRASE_A)
+    assert.equal(joined.mnemonic, undefined)
+    assert.equal(joined.masterSeed, b4a.toString(mnemonicToMasterSeed(PHRASE_A), 'hex'))
     assert.equal(candidate.status().routes.public.rxBytes, 0)
   } finally {
     await Promise.allSettled([nodeA?.close(), nodeB?.close(), candidate?.close(), ...guards.map(g => g.close()), testnet.destroy()])

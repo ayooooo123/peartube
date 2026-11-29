@@ -11,7 +11,7 @@ import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
 import { PAIR } from '../spec/protocols.js'
 import { openChannel } from '../src/control-channel.js'
-import { generateMnemonic } from '../src/mnemonic.js'
+import { generateMnemonic, mnemonicToMasterSeed } from '../src/mnemonic.js'
 import { createDevicePairing } from '../src/node/pairing.js'
 import { createIdentity } from '../src/node/identity.js'
 import {
@@ -138,13 +138,14 @@ test('Keet blind-pairing E2E: approve matches 4-digit SAS, transfers vault, deni
 
     const joined = await joinPromise
     assert.equal(joined.paired, true)
-    assert.equal(joined.mnemonic, PHRASE_OWNER)
+    assert.equal(joined.mnemonic, undefined)
+    assert.equal(joined.masterSeed, b4a.toString(mnemonicToMasterSeed(PHRASE_OWNER), 'hex'))
     assert.equal(joined.channelKey, inviter.status().channel)
     assert.equal(joined.sasCode, pending.sasCode)
 
-    // Reopen Candidate on linked storage using received mnemonic -> immediately syncs Account Autobee!
+    // Reopen Candidate on linked storage using received masterSeed -> immediately syncs Account Autobee!
     await candidate.close()
-    candidate = await createNode({ storage: dirCand, mnemonic: joined.mnemonic, join: true, bootstrap: testnet.bootstrap })
+    candidate = await createNode({ storage: dirCand, masterSeed: joined.masterSeed, join: true, bootstrap: testnet.bootstrap })
     await candidate.connectPeer(inviter.peerKey)
     const synced = await waitFor(async () => {
       const st = await candidate.accountState()
@@ -196,7 +197,8 @@ test('pairing candidate previously joined to another channel omits foreign write
 
     const joined = await joinPromise
     assert.equal(joined.paired, true)
-    assert.equal(joined.mnemonic, PHRASE_OWNER)
+    assert.equal(joined.mnemonic, undefined)
+    assert.equal(joined.masterSeed, b4a.toString(mnemonicToMasterSeed(PHRASE_OWNER), 'hex'))
     assert.equal(joined.channelKey, inviter.status().channel)
 
     const invIdentity = await inviter.identity()
@@ -204,7 +206,7 @@ test('pairing candidate previously joined to another channel omits foreign write
 
     await candidate.close()
     candidate = null
-    linked = await createNode({ storage: dirLinked, mnemonic: joined.mnemonic, join: true, bootstrap: testnet.bootstrap })
+    linked = await createNode({ storage: dirLinked, masterSeed: joined.masterSeed, join: true, bootstrap: testnet.bootstrap })
     assert.equal(linked.status().channel, inviter.status().channel)
 
     await linked.connectPeer(inviter.peerKey)
@@ -214,7 +216,7 @@ test('pairing candidate previously joined to another channel omits foreign write
     }, { label: 'Linked node syncs inviter catalog' })
     assert.equal(syncedEntries[0].title, 'Inviter Movie')
 
-    const claimed = await linked.claimWithMnemonic(joined.mnemonic, { alias: 'Previously Joined' })
+    const claimed = await linked.claimWithSeed(joined.masterSeed, { alias: 'Previously Joined' })
     assert.equal(claimed.claimed, true)
     assert.equal(claimed.reopenNeeded, false)
     await linked.publish(
@@ -252,7 +254,8 @@ test('fresh-node pairJoin succeeds without pre-connecting and approve protects p
         await inviter.pairApprove(pending.requestId)
         const joined = await joinPromise
         assert.equal(joined.paired, true)
-        assert.equal(joined.mnemonic, PHRASE_OWNER)
+        assert.equal(joined.mnemonic, undefined)
+        assert.equal(joined.masterSeed, b4a.toString(mnemonicToMasterSeed(PHRASE_OWNER), 'hex'))
         assert.equal(joined.channelKey, inviter.status().channel)
       } finally {
         await Promise.allSettled([inviter?.close(), candidate?.close()])
@@ -348,7 +351,8 @@ test('Bug 2: short-code PT-... pairJoin ignores pre-connected unrelated & active
     await inviter.pairApprove(pending.requestId)
     const joined = await joinPromise
     assert.equal(joined.paired, true)
-    assert.equal(joined.mnemonic, PHRASE_OWNER)
+    assert.equal(joined.mnemonic, undefined)
+    assert.equal(joined.masterSeed, b4a.toString(mnemonicToMasterSeed(PHRASE_OWNER), 'hex'))
     assert.equal(strangerActive.pairStatus().pendingRequest, null)
   } finally {
     await Promise.allSettled([inviter?.close(), candidate?.close(), strangerIdle?.close(), strangerActive?.close(), testnet.destroy()])

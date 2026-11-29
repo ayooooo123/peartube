@@ -8,8 +8,8 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { PAIR } from '../../spec/protocols.js'
 import { openChannel, serveChannel } from '../control-channel.js'
 import { bufEqual } from '../crypto-primitives.js'
-import { deriveIdentity, validateMnemonic } from '../mnemonic.js'
-import { cleanName } from '../protocol.js'
+import { deriveIdentityFromSeed, mnemonicToMasterSeed, validateMnemonic } from '../mnemonic.js'
+import { HEX64, cleanName } from '../protocol.js'
 import {
   PAIR_DEFAULT_TTL_MS,
   computePairRequestMac,
@@ -39,7 +39,7 @@ function isConnClosedErr (err, conn) {
   return /connection closed/i.test(err?.message || '')
 }
 
-export function createDevicePairing (ctx, { claimWithMnemonic = null } = {}) {
+export function createDevicePairing (ctx, { claimWithSeed = null, claimWithMnemonic = null } = {}) {
   let active = null // { sessionId, inviteSecret, inviteAuthKey, inviteEncKey, pairTopic, topicSession, uri, code, expiresAt, deviceName, timer, pending }
   let joining = null // { sasCode, deviceName, startedAt }
   const changeListeners = new Set()
@@ -244,7 +244,7 @@ export function createDevicePairing (ctx, { claimWithMnemonic = null } = {}) {
         await ctx.channel.grantWriter(req.channelWriterKeyHex, { role: 'owner', alias: req.deviceName }).catch(() => {})
       }
       const { nonce, ciphertext } = encryptPairPayload(sessionKey, {
-        mnemonic: idVault.mnemonic,
+        masterSeed: idVault.masterSeedHex(),
         channelKey: ctx.channel.primaryKey,
         accountKey: idVault.accountKey,
         inviterName: cur.deviceName
@@ -420,10 +420,18 @@ export function createDevicePairing (ctx, { claimWithMnemonic = null } = {}) {
         nonceC
       })
       const payload = decryptPairPayload(sessionKey, decision.nonce, decision.ciphertext)
-      if (!payload || !validateMnemonic(payload.mnemonic)) {
+      let masterSeedHex = ''
+      if (payload && typeof payload.masterSeed === 'string' && HEX64.test(payload.masterSeed.trim().toLowerCase())) {
+        masterSeedHex = payload.masterSeed.trim().toLowerCase()
+      } else if (payload && validateMnemonic(payload.mnemonic)) {
+        const seedBuf = mnemonicToMasterSeed(payload.mnemonic)
+        masterSeedHex = b4a.toString(seedBuf, 'hex')
+        zeroizeBuf(seedBuf)
+      }
+      if (!masterSeedHex) {
         throw new Error('Received invalid pairing payload')
       }
-      const derived = deriveIdentity(payload.mnemonic)
+      const derived = deriveIdentityFromSeed(masterSeedHex)
       try {
         if (payload.channelKey && derived.channelKey !== payload.channelKey) {
           throw new Error('Pairing channel key mismatch')
@@ -433,8 +441,12 @@ export function createDevicePairing (ctx, { claimWithMnemonic = null } = {}) {
       }
 
       let claimResult = { claimed: false, reopenNeeded: true }
-      if (applyNow && !ctx.identity.isVaultLocked() && claimWithMnemonic) {
-        claimResult = await claimWithMnemonic(payload.mnemonic, { alias: cleanDevName })
+      if (applyNow && !ctx.identity.isVaultLocked()) {
+        if (claimWithSeed) {
+          claimResult = await claimWithSeed(masterSeedHex, { alias: cleanDevName })
+        } else if (claimWithMnemonic && payload.mnemonic) {
+          claimResult = await claimWithMnemonic(payload.mnemonic, { alias: cleanDevName })
+        }
         if (!claimResult.reopenNeeded) {
           await ctx.account.open()
           await ctx.account.claimDevice(cleanDevName).catch(() => {})
@@ -443,7 +455,7 @@ export function createDevicePairing (ctx, { claimWithMnemonic = null } = {}) {
       return {
         paired: true,
         sasCode,
-        mnemonic: payload.mnemonic,
+        masterSeed: masterSeedHex,
         channelKey: payload.channelKey || '',
         accountKey: payload.accountKey || '',
         inviterName: payload.inviterName || '',

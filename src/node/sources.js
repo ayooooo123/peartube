@@ -1,6 +1,6 @@
 import Autobee from 'autobee'
 import b4a from 'b4a'
-import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { cleanText, parseUri } from '../protocol.js'
 import { makeApply, makeIsTrusted } from '../apply.js'
@@ -19,13 +19,27 @@ export async function createSources (ctx) {
   let touchClock = 0
 
   const catalogCacheFile = join(storage, 'catalog-cache.json')
+  function removePlaintextCatalogCache () {
+    // ast-grep-ignore: js-no-empty-catch -- file may not exist or already be removed
+    try { unlinkSync(catalogCacheFile) } catch {}
+  }
   let savedCatalog = {}
-  try { savedCatalog = JSON.parse(readFileSync(catalogCacheFile, 'utf8'))?.channels || {} } catch {}
+  if (ctx.identity.isVaultConfigured()) {
+    removePlaintextCatalogCache()
+  } else {
+    // ast-grep-ignore: js-no-empty-catch -- missing or corrupt cache falls back to empty catalog
+    try { savedCatalog = JSON.parse(readFileSync(catalogCacheFile, 'utf8'))?.channels || {} } catch {}
+  }
   let catalogSaveTimer = null
   let catalogCacheDirty = false
 
   function flushCatalogCache () {
     if (catalogSaveTimer) { clearTimeout(catalogSaveTimer); catalogSaveTimer = null }
+    if (ctx.identity.isVaultConfigured()) {
+      catalogCacheDirty = false
+      removePlaintextCatalogCache()
+      return
+    }
     if (!catalogCacheDirty) return
     catalogCacheDirty = false
     try {
@@ -46,6 +60,11 @@ export async function createSources (ctx) {
       renameSync(tmp, catalogCacheFile)
     } catch {}
   }
+  ctx.identity.onVaultLock(() => {
+    if (catalogSaveTimer) { clearTimeout(catalogSaveTimer); catalogSaveTimer = null }
+    catalogCacheDirty = false
+    removePlaintextCatalogCache()
+  })
 
   function scheduleCatalogSave () {
     catalogCacheDirty = true

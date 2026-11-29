@@ -140,7 +140,10 @@ export function createBlobRangeServer (store, opts = {}) {
       const protocol = linkOpts.protocol || 'http'
       const blob = linkOpts.blob
       const mime = linkOpts.type || linkOpts.mimeType || linkOpts.mimetype || 'application/octet-stream'
-      if (!blob) throw new Error('Must specify a blob')
+      if (!blob || !Number.isSafeInteger(blob.blockOffset) || !Number.isSafeInteger(blob.blockLength) ||
+          !Number.isSafeInteger(blob.byteOffset) || !Number.isSafeInteger(blob.byteLength)) {
+        throw new Error('Must specify a valid blob')
+      }
       const portPart = (protocol === 'http' && linkPort === 80) || (protocol === 'https' && linkPort === 443) ? '' : `:${linkPort}`
       const k = typeof key === 'string' ? key : HypercoreId.encode(key)
       const b = z32.encode(c.encode(blobId, blob))

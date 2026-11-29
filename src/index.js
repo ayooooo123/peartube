@@ -1,6 +1,6 @@
 import b4a from 'b4a'
 import { BLOB_BLOCK_SIZE, HEX64, cleanText, str } from './protocol.js'
-import { formatAccessUri } from './mnemonic.js'
+import { formatAccessUri, generateRecoveryPhrase } from './mnemonic.js'
 import { createStorage } from './node/storage.js'
 import { createIdentity } from './node/identity.js'
 import { createReplication } from './node/replication.js'
@@ -12,7 +12,9 @@ import { createMeta } from './node/meta.js'
 import { createCatalog } from './node/catalog.js'
 import { createAccountSync } from './node/account.js'
 import { createDevicePairing } from './node/pairing.js'
+import { createMigrator } from './node/migrate.js'
 import { createGlobalSearch } from './search.js'
+import { createMagnetIndex } from './magnet-index.js'
 
 // What status() reports before a node exists (an app can ask while a start is still queued). Same fields as status().
 export function idleStatus () {
@@ -49,7 +51,9 @@ async function openNode ({
   storage,
   tracker: trackerOpt = null,
   mnemonic: mnemonicOpt = null,
+  masterSeed: masterSeedOpt = null,
   vaultKey = null,
+  bestEffortVaultKey = false,
   blindMirrorAccount = false,
   accountKey = null,
   accountAuthKey = null,
@@ -75,6 +79,8 @@ async function openNode ({
   p2pOnlyMetadata = false,
   seedFullMetadata = false,
   artCacheMaxBytes = null,
+  shareMagnetIndex = true,
+  magnetIndexIdleMs = undefined,
   onchange = null
 }, undo) {
   const life = { closing: false, suspended: false }
@@ -82,6 +88,7 @@ async function openNode ({
     storage,
     tracker: trackerOpt,
     mnemonic: mnemonicOpt,
+    masterSeed: masterSeedOpt,
     vaultKey,
     blindMirrorAccount,
     accountKey,
@@ -129,7 +136,7 @@ async function openNode ({
   }
 
   ctx.storage = await createStorage(ctx)
-  ctx.identity = createIdentity({ storage, mnemonic: mnemonicOpt, vaultKey, onUpdate: () => ctx.update() })
+  ctx.identity = createIdentity({ storage, mnemonic: mnemonicOpt, masterSeed: masterSeedOpt, vaultKey, bestEffortVaultKey, onUpdate: () => ctx.update() })
   ctx.replication = createReplication(ctx)
   ctx.channel = await createChannel(ctx)
   ctx.blobs = await createBlobs(ctx)
@@ -139,8 +146,7 @@ async function openNode ({
   ctx.sources = await createSources(ctx)
   ctx.meta = await createMeta(ctx)
 
-  async function claimWithMnemonic (phrase, { alias = '' } = {}) {
-    const nextVault = ctx.identity.switchMnemonic(phrase)
+  async function finalizeClaim (nextVault, alias) {
     if (nextVault.channelKey !== ctx.channel.primaryKey) {
       return { claimed: false, reopenNeeded: true, channel: nextVault.channelKey }
     }
@@ -152,9 +158,17 @@ async function openNode ({
     return { claimed: true, reopenNeeded: false, channel: ctx.channel.primaryKey, writer: writerHex }
   }
 
+  async function claimWithSeed (seedHex, { alias = '' } = {}) {
+    return finalizeClaim(ctx.identity.switchMasterSeed(seedHex), alias)
+  }
+
+  async function claimWithMnemonic (phrase, { alias = '' } = {}) {
+    return finalizeClaim(ctx.identity.switchMnemonic(phrase), alias)
+  }
+
   async function rotateEpoch () {
     if (ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
-    if (!ctx.identity.idVault) throw new Error('12-word recovery vault required to rotate subscriber epochs')
+    if (!ctx.identity.idVault) throw new Error('Account vault required to rotate subscriber epochs')
     const nextEpoch = (await ctx.channel.currentChannelEpoch()) + 1
     await ctx.channel.append({ type: 'epoch', epoch: nextEpoch })
     const epochKeyHex = b4a.toString(ctx.identity.idVault.epochKey(ctx.channel.primaryKey, nextEpoch), 'hex')
@@ -162,7 +176,7 @@ async function openNode ({
     return { epoch: nextEpoch, epochKey: epochKeyHex, accessUri: formatAccessUri(ctx.channel.primaryKey, nextEpoch, epochKeyHex) }
   }
 
-  async function identity ({ revealMnemonic = false } = {}) {
+  async function identity () {
     const ep = await ctx.channel.currentChannelEpoch()
     const role = await ctx.channel.localRole()
     const access = ctx.identity.epochAccess(ep, ctx.channel.primaryKey)
@@ -171,19 +185,20 @@ async function openNode ({
       writer: b4a.toString(ctx.channel.channel.local.key, 'hex'),
       role,
       writable: Boolean(ctx.channel.channel.writable || role === 'owner'),
-      ...ctx.identity.vaultIdentityFields({ revealMnemonic }),
+      ...ctx.identity.vaultIdentityFields(),
       writers: await ctx.channel.listWriters(),
       epoch: ep,
       ...(access ? { epochKey: access.epochKey, accessUri: access.accessUri } : {})
     }
   }
 
-  ctx.pairing = createDevicePairing(ctx, { claimWithMnemonic })
+  ctx.pairing = createDevicePairing(ctx, { claimWithSeed, claimWithMnemonic })
   undo.push(() => ctx.pairing.close())
+  ctx.migrator = createMigrator(ctx)
   await ctx.net.initLan(createLan)
   await ctx.blobs.startServer()
   ctx.catalog = createCatalog(ctx)
-  ctx.search = createGlobalSearch({
+  const searchHost = {
     swarm: ctx.net.swarm,
     peerConnections: () => ctx.net.peerConns,
     connListeners: ctx.net.connListeners,
@@ -192,12 +207,11 @@ async function openNode ({
     isSourcePeer: hex => ctx.blobs.sourcePeers.has(hex),
     joinLanTopic: ctx.net.joinLanTopic,
     leaveLanTopic: ctx.net.leaveLanTopic,
-    publicEntries: ctx.catalog.publicEntries,
-    onSearchConn: conn => ctx.replication.markStrictIfUnscoped(conn, 'search'),
-    allowCoreOnConn: (conn, blobsHex) => ctx.replication.allowCoreOnConn(conn, blobsHex),
     onUpdate: ctx.update
-  })
-  undo.push(() => ctx.search.close())
+  }
+  ctx.search = createGlobalSearch({ ...searchHost, publicEntries: ctx.catalog.publicEntries, onSearchConn: conn => ctx.replication.markStrictIfUnscoped(conn, 'search'), allowCoreOnConn: (conn, blobsHex) => ctx.replication.allowCoreOnConn(conn, blobsHex) })
+  ctx.magnetIndex = createMagnetIndex({ ...searchHost, storage, onIndexConn: conn => ctx.replication.markStrictIfUnscoped(conn, 'magnet-index'), initialServe: shareMagnetIndex, ...(magnetIndexIdleMs !== undefined ? { idleMs: magnetIndexIdleMs } : {}) })
+  undo.push(() => { ctx.search.close(); ctx.magnetIndex.close() })
 
   // Tit-for-tat reciprocity: seeders holding cached/published blocks earn wider inflight windows than empty leechers.
   function applyReciprocity (seededBytes, txBytes, rxBytes, contributingPeers) {
@@ -327,6 +341,7 @@ async function openNode ({
       if (ctx.life.closing || ctx.life.suspended) return
       ctx.life.suspended = true
       ctx.search.suspend()
+      ctx.magnetIndex.suspend()
       await ctx.account.suspend()
       await ctx.net.swarm.suspend()
       await ctx.storage.store.suspend()
@@ -349,6 +364,7 @@ async function openNode ({
     ctx.life.closing = true
     ctx.identity.lockVault()
     ctx.search.close()
+    ctx.magnetIndex.close()
     closingPromise = (async () => {
       if (ctx.life.suspended) {
         await ctx.storage.store.resume().catch(() => {})
@@ -438,6 +454,9 @@ async function openNode ({
     // Global search (src/search.js): ask relays this node does not follow, and, on a relay, answer them.
     searchGlobal: ctx.search.searchGlobal,
     serveSearch: ctx.search.serve,
+    publishMagnets: ctx.magnetIndex.publishMagnets,
+    searchMagnets: ctx.magnetIndex.searchMagnets,
+    serveMagnetIndex: ctx.magnetIndex.serve,
     publicEntries: ctx.catalog.publicEntries,
     put: ctx.blobs.put,
     dropStore: ctx.blobs.dropStore,
@@ -448,6 +467,7 @@ async function openNode ({
     publishSource: ctx.channel.publishSource,
     syncLocalChannel: ctx.blobs.syncLocalChannel,
     rechunkLegacyBlobs: ctx.blobs.rechunkLegacyBlobs,
+    migrateLocalLibrary: ctx.migrator.migrateLocalLibrary,
     unpublishSource: ctx.channel.unpublishSource,
     publishedSources: ctx.channel.publishedSources,
     addSource: ctx.sources.addSource,
@@ -474,8 +494,10 @@ async function openNode ({
     entryHealth: ctx.blobs.entryHealth,
     // Bytes of a file this node holds now, without asking any peer.
     heldBytes: async entry => ctx.blobs.isOwnedBlob(entry.blobs) ? entry.size : ctx.blobs.entryCachedBytes(ctx.blobs.blobCores.get(entry.blobs), entry),
+    adoptOwned: ctx.blobs.adoptOwned,
     keepCopy: ctx.blobs.keepCopy,
     identity,
+    reopenVaultKey: ctx.identity.reopenVaultKey,
     vaultStatus: ctx.identity.vaultStatus,
     setupVault: ctx.identity.setupVault,
     unlockVault: ctx.identity.unlockVault,
@@ -500,7 +522,9 @@ async function openNode ({
     onPairChange: ctx.pairing.onChange,
     grantWriter: ctx.channel.grantWriter,
     revokeWriter: ctx.channel.revokeWriter,
+    claimWithSeed,
     claimWithMnemonic,
+    generateRecoveryPhrase,
     rotateEpoch,
     setAllowedPeers: ctx.net.setAllowedPeers,
     clearCache: ctx.blobs.clearCache,

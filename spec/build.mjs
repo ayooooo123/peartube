@@ -122,4 +122,33 @@ struct('pair-decision', [
   req('error', 'string')
 ], { flagsPosition: 0 })
 
+// ---- peartube/magnet-index/v1 ----
+
+// imdbId, mediaType: '' = none. season, episode, limit: 0 = unset/default.
+struct('magnet-query', [
+  req('q', 'string'),
+  req('imdbId', 'string'),
+  req('mediaType', 'string'),
+  req('season', 'uint'),
+  req('episode', 'uint'),
+  req('limit', 'uint')
+])
+// fileIdx: -1 = unset (0..4095 when set). imdbId, mediaType, quality: '' = none.
+struct('magnet-record', [
+  req('infoHash', 'string'),
+  req('fileIdx', 'int'),
+  req('imdbId', 'string'),
+  req('mediaType', 'string'),
+  req('season', 'uint'),
+  req('episode', 'uint'),
+  req('title', 'string'),
+  req('releaseName', 'string'),
+  req('sizeBytes', 'uint'),
+  req('seeders', 'uint'),
+  req('quality', 'string'),
+  list('trackers', 'string'),
+  req('updatedAt', 'uint')
+])
+struct('magnet-hits', [list('records', '@peartube/magnet-record')])
+
 Hyperschema.toDisk(schema)

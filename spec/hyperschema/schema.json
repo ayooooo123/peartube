@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "schema": [
     {
       "name": "frame",
@@ -872,6 +872,152 @@
           "required": true,
           "type": "string",
           "version": 3
+        }
+      ]
+    },
+    {
+      "name": "magnet-query",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "q",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "imdbId",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "mediaType",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "season",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        },
+        {
+          "name": "episode",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        },
+        {
+          "name": "limit",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        }
+      ]
+    },
+    {
+      "name": "magnet-record",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "infoHash",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "fileIdx",
+          "required": true,
+          "type": "int",
+          "version": 4
+        },
+        {
+          "name": "imdbId",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "mediaType",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "season",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        },
+        {
+          "name": "episode",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        },
+        {
+          "name": "title",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "releaseName",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "sizeBytes",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        },
+        {
+          "name": "seeders",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        },
+        {
+          "name": "quality",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "trackers",
+          "required": true,
+          "array": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "updatedAt",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        }
+      ]
+    },
+    {
+      "name": "magnet-hits",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "records",
+          "required": true,
+          "array": true,
+          "type": "@peartube/magnet-record",
+          "version": 4
         }
       ]
     }

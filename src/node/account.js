@@ -24,29 +24,26 @@ import {
 import { applied } from './channel.js'
 
 function groupAccountRecords (decrypted) {
-  const sources = []
-  const watchHistory = {}
-  let musicState = null
-  const discoverCreators = []
-  const accessKeys = {}
-  let soulseek = null
-  const visitedShelves = []
-  let networkPrefs = null
-  const raw = {}
-
-  for (const [k, item] of decrypted) {
-    raw[k] = item
-    const v = item.value
-    if (k.startsWith('source:')) sources.push(v)
-    else if (k.startsWith('watch:')) watchHistory[k.slice(6)] = v
-    else if (k === 'music:state') musicState = v
-    else if (k.startsWith('discover:')) discoverCreators.push(v)
-    else if (k.startsWith('access:')) accessKeys[k.slice(7)] = v
-    else if (k === 'soulseek:config') soulseek = v
-    else if (k.startsWith('shelf:')) visitedShelves.push(v)
-    else if (k === 'prefs:network') networkPrefs = v
+  const out = {
+    sources: [], metaSources: [], watchHistory: {}, musicState: null, discoverCreators: [],
+    accessKeys: {}, soulseek: null, visitedShelves: [], networkPrefs: null, externalConfig: null, albumArt: {}, raw: {}
   }
-  return { sources, watchHistory, musicState, discoverCreators, accessKeys, soulseek, visitedShelves, networkPrefs, raw }
+  for (const [k, item] of decrypted) {
+    out.raw[k] = item
+    const v = item.value
+    if (k.startsWith('source:')) out.sources.push(v)
+    else if (k.startsWith('meta:')) out.metaSources.push(v)
+    else if (k.startsWith('watch:')) out.watchHistory[k.slice(6)] = v
+    else if (k === 'music:state') out.musicState = v
+    else if (k.startsWith('discover:')) out.discoverCreators.push(v)
+    else if (k.startsWith('access:')) out.accessKeys[k.slice(7)] = v
+    else if (k === 'soulseek:config') out.soulseek = v
+    else if (k.startsWith('shelf:')) out.visitedShelves.push(v)
+    else if (k === 'prefs:network') out.networkPrefs = v
+    else if (k === 'external:config') out.externalConfig = v
+    else if (k.startsWith('art:')) out.albumArt[k.slice(4)] = v
+  }
+  return out
 }
 
 export async function createAccountSync (ctx) {
@@ -95,8 +92,7 @@ export async function createAccountSync (ctx) {
     if (!authPeers.has(conn)) {
       authPeers.add(conn)
       conn.once('close', () => { authPeers.delete(conn) })
-      const stream = accountStore.replicate(conn)
-      accountWakeup.addStream(stream)
+      ctx.replication.attachSecondaryStore(conn, accountStore, accountWakeup)
     }
     if (accountBee) {
       for (const session of accountWakeup.getSessions(accountBee.key, { discoveryKey: accountBee.discoveryKey })) {
@@ -151,11 +147,12 @@ export async function createAccountSync (ctx) {
   }
 
   async function initiateAuthOnConn (conn, force = false) {
-    const authKey = authKeyForSession()
-    if (!authKey || !accountStore || conn.destroyed || authPeers.has(conn) || !conn.remotePublicKey) return
+    const rawAuthKey = authKeyForSession()
+    if (!rawAuthKey || !accountStore || conn.destroyed || authPeers.has(conn) || !conn.remotePublicKey) return
+    const authKey = b4a.from(rawAuthKey)
     const localPub = ctx.net.swarm.keyPair.publicKey
     const remotePub = conn.remotePublicKey
-    if (!force && b4a.compare(localPub, remotePub) <= 0) return
+    if (!force && b4a.compare(localPub, remotePub) <= 0) { b4a.fill(authKey, 0); return }
     let ctrl = null
     try {
       ctrl = await openChannel(conn, {
@@ -186,6 +183,7 @@ export async function createAccountSync (ctx) {
       if (ack?.ok) attachReplicatedConn(conn)
     // ast-grep-ignore: js-no-empty-catch -- non-owner peers refuse or time out account auth
     } catch {} finally {
+      b4a.fill(authKey, 0)
       ctrl?.close()
     }
   }
@@ -246,6 +244,7 @@ export async function createAccountSync (ctx) {
     accountStore = null
     currentAccountKey = ''
     blindMirror = false
+    ctx.replication.detachSecondaryStore(st, wk)
     if (wk) wk.destroy()
     if (bee) await bee.close().catch(() => {})
     if (st) await st.close().catch(() => {})
@@ -285,14 +284,35 @@ export async function createAccountSync (ctx) {
     currentAccountKey = targetAccKey
     blindMirror = canBlind
 
-    const ns = accountStore.namespace('account')
-    const probeLocal = ns.get({ name: 'local', active: false })
+    const legacyNs = accountStore.namespace('account')
+    const probeLocal = legacyNs.get({ name: 'local', active: false })
     await probeLocal.ready()
-    const localHex = b4a.toString(probeLocal.key, 'hex')
-    const hasLocal = probeLocal.length > 0
+    let localHex = b4a.toString(probeLocal.key, 'hex')
+    let hasLocal = probeLocal.length > 0
+    const legacyRef = await probeLocal.getUserData('referrer')
     await probeLocal.close()
+    const refHex = legacyRef ? b4a.toString(legacyRef, 'hex') : ''
 
     const founded = ctx.identity.foundedKey() || meta?.founded || ''
+    let ns = legacyNs
+    const legacyHasOtherFounder = Boolean(founded && idVault && founded !== idVault.channelKey)
+    let matchesLegacy = (!hasLocal && !refHex && !legacyHasOtherFounder) || refHex === targetAccKey || localHex === targetAccKey
+    if (!matchesLegacy && hasLocal && !refHex) {
+      const tb = legacyNs.get({ key: b4a.from(targetAccKey, 'hex'), active: false })
+      await tb.ready()
+      matchesLegacy = Boolean((await tb.getUserData('autobee/local')) || (await tb.getUserData('autobase/local')))
+      await tb.close()
+    }
+    if (!matchesLegacy) {
+      await legacyNs.close()
+      ns = accountStore.namespace(`account:${targetAccKey}`)
+      const probeNs = ns.get({ name: 'local', active: false })
+      await probeNs.ready()
+      localHex = b4a.toString(probeNs.key, 'hex')
+      hasLocal = probeNs.length > 0
+      await probeNs.close()
+    }
+
     const isExistingFounder = hasLocal && localHex === targetAccKey
     const isNewFounder = !hasLocal && !joinOpt && !ctx.opts.tracker && (!founded || founded === idVault.channelKey)
     const useFounder = Boolean(!canBlind && idVault && (isExistingFounder || isNewFounder))
@@ -337,6 +357,17 @@ export async function createAccountSync (ctx) {
       await accountBee.update()
     }
     await syncWriterCores()
+    if (accountWakeup && accountBee) {
+      const hint = [{ key: accountBee.local.key, length: accountBee.local.length }]
+      for (const session of accountWakeup.getSessions(accountBee.key, { discoveryKey: accountBee.discoveryKey })) {
+        for (const peer of session.peers) {
+          // ast-grep-ignore: js-no-empty-catch -- wakeup announce is best-effort
+          try { session.announce(peer, hint) } catch {}
+        }
+        // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
+        try { session.broadcastLookup() } catch {}
+      }
+    }
     notifyChange()
   }
 

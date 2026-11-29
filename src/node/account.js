@@ -42,6 +42,8 @@ export async function createAccountSync (ctx) {
   let topicSession = null
   let currentTopic = null
   let lifecycle = Promise.resolve()
+  let flushing = null
+  let flushAgain = false
 
   const writerCores = new Map()
   const authPeers = new Set() // authenticated conn objects
@@ -279,7 +281,7 @@ export async function createAccountSync (ctx) {
     accountBee = new Autobee(ns, useFounder ? null : b4a.from(targetAccKey, 'hex'), {
       ...(useFounder ? { keyPair: idVault.accountKeyPair } : {}),
       apply: makeAccountApply(() => currentAccountKey),
-      update: () => { syncWriterCores().catch(() => {}); notifyChange() },
+      update: () => { syncWriterCores().catch(() => {}); notifyChange(); if (accountBee?.writable) scheduleFlush() },
       optimistic: true,
       isTrusted: makeAccountIsTrusted(() => currentAccountKey),
       wakeup: accountWakeup
@@ -302,19 +304,24 @@ export async function createAccountSync (ctx) {
   }
 
   async function appendOp (op) {
-    if (!accountBee || !ctx.identity.idVault) throw new Error('Account sync requires an unlocked vault')
+    const bee = accountBee
+    if (!bee || !ctx.identity.idVault || ctx.life.closing || ctx.life.suspended) throw new Error('Account sync requires an unlocked vault')
+    if (!bee.writable && authPeers.size === 0 && ctx.net.peerConns.size === 0) throw new Error('Account sync requires a connected peer to index first write')
     const idVault = ctx.identity.idVault
-    const writerHex = b4a.toString(accountBee.local.key, 'hex')
-    const payload = (!accountBee.writable && op.type !== 'claim')
+    const writerHex = b4a.toString(bee.local.key, 'hex')
+    const payload = (!bee.writable && op.type !== 'claim')
       ? { ...op, claim: idVault.signClaim(currentAccountKey, writerHex) }
       : op
-    const before = accountBee.local.length
-    await accountBee.append(b4a.from(JSON.stringify(payload)), { optimistic: !accountBee.writable })
-    await accountBee.updated()
-    while (accountBee.local.length <= before) {
-      if (ctx.life.closing || !accountBee) throw new Error('Account sync closed before write was durable')
+    const before = bee.local.length
+    await bee.append(b4a.from(JSON.stringify(payload)), { optimistic: !bee.writable })
+    await bee.updated()
+    const deadline = Date.now() + 15_000
+    while (bee.local.length <= before) {
+      if (ctx.life.closing || ctx.life.suspended || accountBee !== bee) throw new Error('Account sync closed before write was durable')
+      if (!bee.writable && authPeers.size === 0 && ctx.net.peerConns.size === 0) throw new Error('Account sync requires a connected peer to index write')
+      if (Date.now() >= deadline) throw new Error('Timed out waiting for account write to index')
       await new Promise(resolve => setTimeout(resolve, 250))
-      await accountBee.update()
+      await bee.update()
     }
     await syncWriterCores()
     notifyChange()
@@ -455,22 +462,22 @@ export async function createAccountSync (ctx) {
     }
   }
 
+  const canFlush = () => Boolean(accountBee?.writable && !ctx.life.closing && !ctx.life.suspended && !ctx.identity.isVaultLocked() && ctx.identity.idVault)
+
   async function flushPending (pending, clearSealedPending) {
-    if (!Array.isArray(pending) || pending.length === 0) return
+    if (!Array.isArray(pending) || pending.length === 0 || !canFlush()) return
     const consumed = []
     for (const item of pending) {
-      if (ctx.life.closing || ctx.identity.isVaultLocked() || !ctx.identity.idVault) break
+      if (!canFlush()) break
       const rec = item?.record
       if (!rec || typeof rec !== 'object') {
         if (item?.line) consumed.push(item.line)
         continue
       }
       try {
-        if (rec.type === 'put' && typeof rec.key === 'string') {
-          await put(rec.key, rec.value)
-        } else if (rec.type === 'del' && typeof rec.key === 'string') {
-          await del(rec.key)
-        } else if ((rec.type === 'watchProgress' || rec.type === 'history') && typeof (rec.entryKey || rec.key || rec.id) === 'string') {
+        if (rec.type === 'put' && typeof rec.key === 'string') await put(rec.key, rec.value)
+        else if (rec.type === 'del' && typeof rec.key === 'string') await del(rec.key)
+        else if ((rec.type === 'watchProgress' || rec.type === 'history') && typeof (rec.entryKey || rec.key || rec.id) === 'string') {
           const entryKey = rec.entryKey || rec.key || rec.id
           await put(`watch:${entryKey}`, {
             key: entryKey,
@@ -482,7 +489,7 @@ export async function createAccountSync (ctx) {
         }
         if (item?.line) consumed.push(item.line)
       } catch (err) {
-        if (ctx.life.closing || ctx.identity.isVaultLocked()) break
+        if (!canFlush()) break
         if (err) continue
       }
     }
@@ -492,28 +499,29 @@ export async function createAccountSync (ctx) {
     }
   }
 
-  ctx.identity.onVaultLock(() => {
-    serial(() => closeUnlocked()).catch(() => {})
-  })
-  ctx.identity.onVaultUnlock(({ pending, clearSealedPending }) => {
-    serial(() => openUnlocked())
-      .then(() => flushPending(pending, clearSealedPending))
-      .catch(() => {})
-  })
+  function scheduleFlush () {
+    if (!canFlush()) return Promise.resolve()
+    if (flushing) { flushAgain = true; return flushing }
+    flushing = (async () => {
+      do {
+        flushAgain = false
+        if (!canFlush()) break
+        await flushPending(ctx.identity.readSealedPending(), ctx.identity.clearSealedPending)
+      } while (flushAgain && canFlush())
+    })().catch(() => {}).finally(() => { flushing = null })
+    return flushing
+  }
+
+  ctx.identity.onVaultLock(() => { serial(() => closeUnlocked()).catch(() => {}) })
+  ctx.identity.onVaultUnlock(() => { serial(() => openUnlocked()).then(() => scheduleFlush()).catch(() => {}) })
 
   await serial(() => openUnlocked())
-  if (!ctx.identity.isVaultLocked() && ctx.identity.idVault) {
-    await flushPending(ctx.identity.readSealedPending(), ctx.identity.clearSealedPending).catch(() => {})
-  }
+  void scheduleFlush()
 
   return {
     open: () => serial(() => openUnlocked()),
     suspend: () => serial(() => closeUnlocked()),
-    resume: () => serial(() => openUnlocked({ resuming: true })).then(() => {
-      if (!ctx.identity.isVaultLocked() && ctx.identity.idVault) {
-        return flushPending(ctx.identity.readSealedPending(), ctx.identity.clearSealedPending)
-      }
-    }),
+    resume: () => serial(() => openUnlocked({ resuming: true })).then(() => (canFlush() ? scheduleFlush() : undefined)),
     close: () => {
       ctx.net.connListeners.delete(onPeerConnection)
       return serial(() => closeUnlocked())

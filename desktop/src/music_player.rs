@@ -20,7 +20,7 @@ use crate::app::{DetailView, PearTube};
 use crate::catalog::fold;
 use crate::list::column;
 use crate::music::RepeatMode;
-use crate::sleeves::album_sleeve;
+use crate::sleeves::album_sleeve_with_cover;
 use crate::theme::{BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DIM, GLASS_BORDER, INK, LINE, PEARL};
 
 impl PearTube {
@@ -116,7 +116,13 @@ impl PearTube {
                                         this.open_detail(DetailView::Playing, cx);
                                     }
                                 }))
-                                .child(album_sleeve(cur.hue, cur.seed, &cur.monogram, 44.))
+                                .child(album_sleeve_with_cover(
+                                    cur.hue,
+                                    cur.seed,
+                                    &cur.monogram,
+                                    self.album_cover(&cur.artist, &cur.album),
+                                    44.,
+                                ))
                                 .child(
                                     v_flex()
                                         .flex_1()
@@ -302,7 +308,13 @@ impl PearTube {
                             .w(px(340.))
                             .flex_none()
                             .gap_4()
-                            .child(album_sleeve(cur.hue, cur.seed, &cur.monogram, 320.))
+                            .child(album_sleeve_with_cover(
+                                cur.hue,
+                                cur.seed,
+                                &cur.monogram,
+                                self.album_cover(&cur.artist, &cur.album),
+                                320.,
+                            ))
                             .child(
                                 v_flex()
                                     .gap_1()

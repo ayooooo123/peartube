@@ -134,38 +134,81 @@ pub fn album_sleeve(hue: u32, seed: u32, mono: &str, size_px: f32) -> Div {
     )
 }
 
-/// Rule 6: an artist's picture is a stack of up to 3 of that artist's sleeves.
-pub fn artist_sleeve_stack(sleeves: &[(u32, u32, String)], size_px: f32) -> Div {
+/// Real album cover image when loaded, falling back smoothly to the deterministic
+/// drawn `album_sleeve` while loading, on decode failure, or when no cover is found.
+pub fn album_sleeve_with_cover(
+    hue: u32,
+    seed: u32,
+    mono: &str,
+    cover: Option<Arc<Image>>,
+    size_px: f32,
+) -> Div {
+    let Some(image) = cover else {
+        return album_sleeve(hue, seed, mono, size_px);
+    };
+    let radius = if size_px >= 140. {
+        12.
+    } else if size_px >= 64. {
+        10.
+    } else {
+        6.
+    };
+    let mono_loading = mono.to_string();
+    let mono_fallback = mono_loading.clone();
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size_px))
+        .rounded(px(radius))
+        .overflow_hidden()
+        .bg(rgb(CARD_ELEVATED))
+        .border_1()
+        .border_color(hsla(0., 0., 1., 0.10))
+        .child(
+            img(image)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .with_loading(move || album_sleeve(hue, seed, &mono_loading, size_px).into_any_element())
+                .with_fallback(move || album_sleeve(hue, seed, &mono_fallback, size_px).into_any_element()),
+        )
+}
+
+/// Rule 6: an artist's picture is a stack of up to 3 of that artist's sleeves
+/// displaying real album covers when loaded.
+pub fn artist_sleeve_stack_with_covers(
+    sleeves: &[(u32, u32, String, Option<Arc<Image>>)],
+    size_px: f32,
+) -> Div {
     let front_size = (size_px - 12.).max(40.);
     let mut stack = div().relative().flex_none().size(px(size_px));
 
-    if let Some((hue, seed, mono)) = sleeves.get(2) {
+    if let Some((hue, seed, mono, cover)) = sleeves.get(2) {
         stack = stack.child(
             div()
                 .absolute()
                 .top_0()
                 .right_0()
                 .opacity(0.55)
-                .child(album_sleeve(*hue, *seed, mono, front_size)),
+                .child(album_sleeve_with_cover(*hue, *seed, mono, cover.clone(), front_size)),
         );
     }
-    if let Some((hue, seed, mono)) = sleeves.get(1) {
+    if let Some((hue, seed, mono, cover)) = sleeves.get(1) {
         stack = stack.child(
             div()
                 .absolute()
                 .top(px(6.))
                 .right(px(6.))
                 .opacity(0.78)
-                .child(album_sleeve(*hue, *seed, mono, front_size)),
+                .child(album_sleeve_with_cover(*hue, *seed, mono, cover.clone(), front_size)),
         );
     }
-    if let Some((hue, seed, mono)) = sleeves.first() {
+    if let Some((hue, seed, mono, cover)) = sleeves.first() {
         stack = stack.child(
             div()
                 .absolute()
                 .bottom_0()
                 .left_0()
-                .child(album_sleeve(*hue, *seed, mono, front_size)),
+                .child(album_sleeve_with_cover(*hue, *seed, mono, cover.clone(), front_size)),
         );
     } else {
         stack = stack.child(
@@ -269,7 +312,7 @@ pub fn video_art(title: &str, badge: Option<&str>, width_px: f32, height_px: f32
 }
 
 /// Real Metahub/Cinemeta poster image when loaded, falling back smoothly to the
-/// deterministic geometric `video_art` card while loading or for non-IMDb clips.
+/// deterministic geometric `video_art` card while loading, on decode failure, or for non-IMDb clips.
 pub fn video_art_with_poster(
     title: &str,
     badge: Option<&str>,
@@ -280,6 +323,10 @@ pub fn video_art_with_poster(
     let Some(image) = poster else {
         return video_art(title, badge, width_px, height_px);
     };
+    let title_loading = title.to_string();
+    let badge_loading = badge.map(str::to_string);
+    let title_fallback = title_loading.clone();
+    let badge_fallback = badge_loading.clone();
     div()
         .relative()
         .flex_none()
@@ -290,7 +337,19 @@ pub fn video_art_with_poster(
         .bg(rgb(CARD_ELEVATED))
         .border_1()
         .border_color(hsla(0., 0., 1., 0.10))
-        .child(img(image).size_full().object_fit(ObjectFit::Cover))
+        .child(
+            img(image)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .with_loading(move || {
+                    video_art(&title_loading, badge_loading.as_deref(), width_px, height_px)
+                        .into_any_element()
+                })
+                .with_fallback(move || {
+                    video_art(&title_fallback, badge_fallback.as_deref(), width_px, height_px)
+                        .into_any_element()
+                }),
+        )
 }
 
 /// Shared rich `.hero` backdrop surface: 120° deep hue gradient, optional glowing

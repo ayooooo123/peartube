@@ -1,5 +1,7 @@
 //! Fullscreen-first cinema player with an unobtrusive translucent Info, Formats & Episodes HUD overlay.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +16,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 pub(crate) use peartube::playback::clock;
@@ -23,9 +25,11 @@ use peartube::soundfont;
 use peartube::worker::Entry;
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 
+use crate::external_api::ExternalPlayContext;
 use crate::list::{format_bytes, label, origin};
-use crate::theme::{ACCENT, BG, BRAND, CARD, CARD_ELEVATED, DANGER, DIM, INK, LINE};
+use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, LINE};
 use crate::video::VideoView;
+use crate::video_queue::{VideoQueueRow, VideoQueueSnapshot};
 
 const CONTEXT: &str = "Player";
 const SHOW_FOR: Duration = Duration::from_secs(3);
@@ -50,12 +54,24 @@ pub enum PlayEvent {
     DismissCast,
     SwitchEntry(Entry, u64),
     Progress(String, String, u64, u64),
+    SaveExternal,
+    NextInQueue,
+    JumpQueue(usize),
+    RemoveQueue(usize),
+    ShuffleUpcoming,
+    ClearQueue,
+    Ended,
 }
 
 pub struct PlayScreen {
     entry: Entry,
     episodes: Vec<Entry>,
     formats: Vec<Entry>,
+    external_ctx: Option<ExternalPlayContext>,
+    queue: VideoQueueSnapshot,
+    queue_open: bool,
+    advancing_label: Option<String>,
+    ended_emitted: bool,
     selected_season: u32,
     info_open: bool,
     cast_open: bool,
@@ -125,6 +141,56 @@ impl PlayScreen {
         &self.entry
     }
 
+    pub fn formats(&self) -> &[Entry] {
+        &self.formats
+    }
+
+    pub fn external_ctx(&self) -> Option<&ExternalPlayContext> {
+        self.external_ctx.as_ref()
+    }
+
+    pub fn set_external_ctx(&mut self, ctx: Option<ExternalPlayContext>, cx: &mut Context<Self>) {
+        self.external_ctx = ctx;
+        cx.notify();
+    }
+
+    pub fn set_queue_snapshot(&mut self, snapshot: VideoQueueSnapshot, cx: &mut Context<Self>) {
+        if self.queue != snapshot {
+            self.queue = snapshot;
+            if !self.queue.has_next() && self.queue.current.is_none() {
+                self.queue_open = false;
+            }
+            self.sync_overlay();
+            cx.notify();
+        }
+    }
+
+    pub fn set_advancing(&mut self, label: Option<String>, cx: &mut Context<Self>) {
+        self.advancing_label = label;
+        if self.advancing_label.is_some() {
+            self.controls_until = Instant::now() + SHOW_FOR;
+        }
+        self.sync_overlay();
+        cx.notify();
+    }
+
+    pub fn set_external_save_state(
+        &mut self,
+        saving: bool,
+        notice: Option<String>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ext) = &mut self.external_ctx {
+            ext.saving = saving;
+            ext.saved_notice = notice;
+            ext.save_error = error;
+            self.controls_until = Instant::now() + SHOW_FOR;
+            self.sync_overlay();
+            cx.notify();
+        }
+    }
+
     pub fn is_playing(&self) -> bool {
         self.state.playing
     }
@@ -146,6 +212,7 @@ impl PlayScreen {
             self.minimized = minimized;
             if minimized {
                 self.info_open = false;
+                self.queue_open = false;
                 self.cast_open = false;
                 self.frame = None;
             } else {
@@ -264,7 +331,7 @@ impl PlayScreen {
                 });
                 (Some(Arc::new(player)), Some(video), None)
             }
-            Err(err) => (None, None, Some(err.into())),
+            Err(err) => (None, None, Some(err)),
         };
         let fast_tick = Arc::new(AtomicBool::new(true));
         let fast_tick_loop = Arc::clone(&fast_tick);
@@ -293,6 +360,11 @@ impl PlayScreen {
             entry,
             episodes,
             formats,
+            external_ctx: None,
+            queue: VideoQueueSnapshot::default(),
+            queue_open: false,
+            advancing_label: None,
+            ended_emitted: false,
             selected_season,
             info_open: false,
             cast_open: false,
@@ -337,11 +409,12 @@ impl PlayScreen {
             self.state.tracks.len(),
         );
         self.state = player.state();
-        if ended {
+        if ended && !self.ended_emitted {
+            self.ended_emitted = true;
             if let Some(dur) = self.state.duration {
                 cx.emit(PlayEvent::Progress(self.entry.id.clone(), self.entry.key.clone(), dur.as_millis() as u64, dur.as_millis() as u64));
             }
-            return cx.emit(PlayEvent::Back);
+            return cx.emit(PlayEvent::Ended);
         }
         if let (Some(ms), Some(_dur)) = (self.pending_seek_ms, self.state.duration) {
             self.pending_seek_ms = None;
@@ -406,6 +479,7 @@ impl PlayScreen {
         });
         self.player = Some(Arc::new(player));
         self.pending_seek_ms = (pos_ms > 0).then_some(pos_ms);
+        self.ended_emitted = false;
         let fast_tick_loop = Arc::clone(&self.fast_tick);
         self._tick = cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -470,7 +544,14 @@ impl PlayScreen {
     }
 
     fn controls_shown(&self) -> bool {
-        self.info_open || self.cast_open || self.menu_open || self.dragging.is_some() || !self.state.playing || Instant::now() < self.controls_until
+        self.info_open
+            || self.queue_open
+            || self.cast_open
+            || self.menu_open
+            || self.advancing_label.is_some()
+            || self.dragging.is_some()
+            || !self.state.playing
+            || Instant::now() < self.controls_until
     }
 
     fn toggle_fullscreen_smooth(&mut self, window: &mut Window) {
@@ -491,6 +572,13 @@ impl PlayScreen {
         if self.info_open {
             self.pending_click = None;
             self.info_open = false;
+            cx.notify();
+            return;
+        }
+        if self.queue_open {
+            self.pending_click = None;
+            self.queue_open = false;
+            self.sync_overlay();
             cx.notify();
             return;
         }
@@ -545,6 +633,12 @@ impl PlayScreen {
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.queue_open && !self.cast_open {
+            self.queue_open = false;
+            self.sync_overlay();
+            cx.notify();
+            return;
+        }
         match escape_action(self.cast_open, self.info_open, window.is_fullscreen()) {
             BackAction::DismissCast => cx.emit(PlayEvent::DismissCast),
             BackAction::CloseInfo => {
@@ -686,7 +780,9 @@ impl PlayScreen {
             let codecs: Vec<String> = sub_tracks.iter().map(|s| pretty_codec(&s.codec)).collect::<BTreeSet<_>>().into_iter().collect();
             format!("Off · {} available ({})", sub_tracks.len(), codecs.join(", "))
         };
-        let storage_spec = if self.entry.local || (self.entry.size > 0 && self.entry.cached_bytes >= self.entry.size) {
+        let storage_spec = if let Some(ext) = &self.external_ctx {
+            format!("External stream · {}", ext.provider)
+        } else if self.entry.local || (self.entry.size > 0 && self.entry.cached_bytes >= self.entry.size) {
             format!("Saved on device · {}", format_bytes(self.entry.size))
         } else if self.entry.cached_bytes > 0 && self.entry.size > 0 {
             let pct = ((self.entry.cached_bytes as f64 / self.entry.size as f64) * 100.0).round() as u64;
@@ -699,10 +795,10 @@ impl PlayScreen {
         if let Some(r) = res_badge {
             badges.push((r.into(), BRAND));
         }
-        if let Some(dr) = &self.state.video_dynamic_range {
-            if dr != "SDR" {
-                badges.push((dr.clone(), ACCENT));
-            }
+        if let Some(dr) = &self.state.video_dynamic_range
+            && dr != "SDR"
+        {
+            badges.push((dr.clone(), ACCENT));
         }
         if let Some(vc) = v_codec_badge {
             badges.push((vc, INK));
@@ -911,13 +1007,20 @@ impl PlayScreen {
                 )
             })
             .when(self.formats.len() > 1, |this| {
+                let is_quality_list = self.formats.iter().any(|f| f.source_kind == "discover-video");
+                let heading = if is_quality_list { "QUALITY" } else { "VERSIONS" };
                 this.child(
                     v_flex()
                         .gap_1p5()
-                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child("VERSIONS"))
-                        .children(self.formats.iter().cloned().map(|fmt| {
+                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child(heading))
+                        .children(self.formats.iter().map(|fmt| {
                             let selected = fmt.key == current_key;
                             let switch_fmt = fmt.clone();
+                            let row_label = if fmt.source_kind == "discover-video" && !fmt.source.is_empty() {
+                                fmt.source.clone()
+                            } else {
+                                format!("{} · {}", format_bytes(fmt.size), origin(fmt))
+                            };
                             h_flex()
                                 .id(SharedString::from(format!("hud-fmt-{}", fmt.key)))
                                 .justify_between()
@@ -933,7 +1036,7 @@ impl PlayScreen {
                                         cx.emit(PlayEvent::SwitchEntry(switch_fmt.clone(), cur_pos_ms));
                                     }
                                 }))
-                                .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(format!("{} · {}", format_bytes(fmt.size), origin(&fmt))))
+                                .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(row_label))
                                 .when(selected, |r| r.child(Icon::new(Lucide::Check).text_color(rgb(BRAND))))
                         })),
                 )
@@ -1002,6 +1105,52 @@ impl PlayScreen {
             })
     }
 
+    fn render_external_save_control(&self, ext: &ExternalPlayContext, cx: &mut Context<Self>) -> Div {
+        let saved = ext.saved_notice.is_some();
+        let save_to_relay = ext.home_relay_configured && !ext.provider.eq_ignore_ascii_case("bittorrent");
+        let label = if ext.saving {
+            "Saving…"
+        } else if saved {
+            if save_to_relay {
+                "Sent to Home Relay"
+            } else {
+                "Saved to PearTube"
+            }
+        } else if save_to_relay {
+            "Save to Home Relay"
+        } else {
+            "Save to PearTube"
+        };
+        let btn = Button::new("hud-save-external")
+            .small()
+            .icon(Icon::new(if saved { Lucide::Check } else { Lucide::Download }))
+            .label(label)
+            .disabled(ext.saving || saved);
+        let btn = if saved { btn.ghost() } else { btn.primary() };
+        let btn = btn.on_click(cx.listener(|this, _, _, cx| {
+            this.controls_until = Instant::now() + SHOW_FOR;
+            cx.emit(PlayEvent::SaveExternal);
+        }));
+        h_flex()
+            .items_center()
+            .gap_2()
+            .when_some(ext.save_error.clone(), |row, err| {
+                row.child(
+                    div()
+                        .max_w(px(220.))
+                        .truncate()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(8.))
+                        .bg(hsla(0., 0.65, 0.25, 0.85))
+                        .text_xs()
+                        .text_color(rgb(DANGER))
+                        .child(err),
+                )
+            })
+            .child(btn)
+    }
+
     fn render_controls(&self, fullscreen: bool, clock: String, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.state.buffering && self.state.error.is_none();
         let shade = |angle: f32, alpha: f32| linear_gradient(angle, linear_color_stop(hsla(0., 0., 0., alpha), 0.), linear_color_stop(hsla(0., 0., 0., 0.), 1.));
@@ -1026,6 +1175,10 @@ impl PlayScreen {
                     .bg(shade(180., 0.68))
                     .child(overlay_button("back", IconName::ArrowLeft.into(), "Back").on_click(cx.listener(|this, _, _, cx| this.leave(cx))))
                     .child(div().flex_1().ml_2().truncate().font_weight(FontWeight::SEMIBOLD).child(format!("{}{ep_tag}", self.entry.title)))
+                    .when_some(
+                        self.external_ctx.as_ref().filter(|e| e.can_save_to_peartube),
+                        |row, ext| row.child(self.render_external_save_control(ext, cx)),
+                    )
                     .children(audio)
                     .children(subtitles)
                     .child(
@@ -1048,7 +1201,11 @@ impl PlayScreen {
                         let btn = if self.info_open { btn.primary().small() } else { btn.ghost() };
                         btn.on_click(cx.listener(|this, _, _, cx| {
                             this.info_open = !this.info_open;
+                            if this.info_open {
+                                this.queue_open = false;
+                            }
                             this.controls_until = Instant::now() + SHOW_FOR;
+                            this.sync_overlay();
                             cx.notify();
                         }))
                     }),
@@ -1091,7 +1248,9 @@ impl PlayScreen {
                     .child(
                         h_flex()
                             .items_center()
+                            .gap_2()
                             .child(div().flex_1().ml_1().text_sm().child(clock))
+                            .child(self.render_queue_bar_controls(cx))
                             .child(
                                 overlay_button("fullscreen", if fullscreen { IconName::Minimize } else { IconName::Maximize }.into(), if fullscreen { "Windowed" } else { "Fullscreen" })
                                     .on_click(cx.listener(|this, _, window, _| this.toggle_fullscreen_smooth(window))),
@@ -1100,6 +1259,326 @@ impl PlayScreen {
                     .child(div().h(px(20.)).flex().items_center().children(self.seek.as_ref().map(|(seek, _)| {
                         Slider::new(seek).bg(rgb(BRAND)).text_color(white())
                     }))),
+            )
+    }
+
+    fn render_queue_bar_controls(&self, cx: &mut Context<Self>) -> Div {
+        let has_next = self.queue.has_next();
+        let upcoming_count = self.queue.upcoming_count();
+        let next_tip: SharedString = self
+            .queue
+            .next_item()
+            .map(|n| {
+                if n.subtitle.is_empty() {
+                    format!("Next: {}", n.title).into()
+                } else {
+                    format!("Next: {} · {}", n.title, n.subtitle).into()
+                }
+            })
+            .unwrap_or_else(|| "Play next in queue".into());
+        let up_next_lbl = if upcoming_count > 0 {
+            format!("Up Next ({upcoming_count})")
+        } else {
+            "Up Next".to_string()
+        };
+        let queue_icon = if self.queue.shuffle {
+            Lucide::Shuffle
+        } else {
+            Lucide::ListMusic
+        };
+
+        h_flex()
+            .items_center()
+            .gap_1p5()
+            .when_some(self.advancing_label.clone(), |row, lbl| {
+                row.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(8.))
+                        .bg(hsla(0., 0., 0., 0.45))
+                        .child(Spinner::new().small().color(white()))
+                        .child(div().text_xs().text_color(white()).child(lbl)),
+                )
+            })
+            .when(has_next, |row| {
+                row.child(
+                    Button::new("hud-queue-next")
+                        .ghost()
+                        .small()
+                        .disabled(self.advancing_label.is_some())
+                        .icon(Icon::new(Lucide::SkipForward))
+                        .label("Next")
+                        .tooltip(next_tip)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.controls_until = Instant::now() + SHOW_FOR;
+                            cx.emit(PlayEvent::NextInQueue);
+                        })),
+                )
+            })
+            .when(has_next || self.queue_open, |row| {
+                let btn = Button::new("hud-queue-toggle")
+                    .small()
+                    .icon(Icon::new(queue_icon))
+                    .label(up_next_lbl)
+                    .tooltip("Up Next queue");
+                let btn = if self.queue_open { btn.primary() } else { btn.ghost() };
+                row.child(btn.on_click(cx.listener(|this, _, _, cx| {
+                    this.queue_open = !this.queue_open;
+                    if this.queue_open {
+                        this.info_open = false;
+                    }
+                    this.controls_until = Instant::now() + SHOW_FOR;
+                    this.sync_overlay();
+                    cx.notify();
+                })))
+            })
+    }
+
+    fn render_queue_header(&self, heading: String, cx: &mut Context<Self>) -> Div {
+        let shuffle_on = self.queue.shuffle;
+        h_flex()
+            .justify_between()
+            .items_start()
+            .gap_2()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_lg().font_weight(FontWeight::BOLD).truncate().child("Up Next"))
+                            .when(shuffle_on, |row| {
+                                row.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(6.))
+                                        .bg(hsla(264. / 360., 0.8, 0.6, 0.24))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(BRAND_HOVER))
+                                        .child(Icon::new(Lucide::Shuffle).text_color(rgb(BRAND_HOVER)))
+                                        .child("Shuffle"),
+                                )
+                            }),
+                    )
+                    .child(div().text_xs().text_color(rgb(DIM)).truncate().child(heading)),
+            )
+            .child(
+                Button::new("hud-queue-close")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.queue_open = false;
+                        this.sync_overlay();
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn render_queue_now_playing(cur: VideoQueueRow) -> Div {
+        v_flex()
+            .gap_1p5()
+            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child("NOW PLAYING"))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(10.))
+                    .bg(hsla(264. / 360., 0.8, 0.6, 0.22))
+                    .border_1()
+                    .border_color(rgb(BRAND))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_xs().font_weight(FontWeight::BOLD).truncate().child(cur.title))
+                            .when(!cur.subtitle.is_empty(), |c| {
+                                c.child(div().text_xs().text_color(rgb(DIM)).truncate().child(cur.subtitle))
+                            }),
+                    )
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(BRAND_HOVER)).child("Playing")),
+            )
+    }
+
+    fn render_queue_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let heading = if self.queue.label.is_empty() {
+            "Up Next".to_string()
+        } else {
+            self.queue.label.clone()
+        };
+        let upcoming_len = self.queue.upcoming.len();
+
+        fenced(v_flex())
+            .id("hud-queue-drawer")
+            .absolute()
+            .top(px(58.))
+            .right(px(20.))
+            .w(px(400.))
+            .max_h(px(540.))
+            .rounded(px(20.))
+            .bg(hsla(224. / 360., 0.34, 0.08, 0.95))
+            .border_1()
+            .border_color(hsla(0., 0., 1., 0.14))
+            .shadow_xl()
+            .p_5()
+            .gap_3()
+            .text_color(rgb(INK))
+            .child(self.render_queue_header(heading, cx))
+            .when_some(self.queue.current.clone(), |col, cur| {
+                col.child(Self::render_queue_now_playing(cur))
+            })
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(DIM))
+                            .child(format!("UPCOMING ({upcoming_len})")),
+                    )
+                    .when(upcoming_len > 0, |row| {
+                        row.child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("hud-queue-shuffle")
+                                        .ghost()
+                                        .small()
+                                        .disabled(upcoming_len < 2)
+                                        .icon(Icon::new(Lucide::Shuffle))
+                                        .label("Shuffle")
+                                        .tooltip("Shuffle upcoming items")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controls_until = Instant::now() + SHOW_FOR;
+                                            cx.emit(PlayEvent::ShuffleUpcoming);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("hud-queue-clear")
+                                        .ghost()
+                                        .small()
+                                        .label("Clear")
+                                        .tooltip("Clear upcoming queue")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controls_until = Instant::now() + SHOW_FOR;
+                                            cx.emit(PlayEvent::ClearQueue);
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            .child(if upcoming_len == 0 {
+                div()
+                    .py_4()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child("Nothing queued next.")
+                    .into_any_element()
+            } else {
+                div()
+                    .id("hud-queue-scroll")
+                    .max_h(px(280.))
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .children(self.queue.upcoming.iter().enumerate().map(|(pos, row)| {
+                                self.render_queue_row(row, pos == 0, cx)
+                            })),
+                    )
+                    .into_any_element()
+            })
+    }
+
+    fn render_queue_row(&self, row: &VideoQueueRow, is_next: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let jump_idx = row.index;
+        let rm_idx = row.index;
+        let busy = self.advancing_label.is_some();
+
+        h_flex()
+            .id(SharedString::from(format!("hud-q-row-{jump_idx}")))
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .py_1p5()
+            .rounded(px(10.))
+            .bg(if is_next {
+                hsla(264. / 360., 0.5, 0.45, 0.14)
+            } else {
+                hsla(0., 0., 1., 0.04)
+            })
+            .hover(|s| s.bg(rgb(CARD_ELEVATED)))
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("hud-q-jump-{jump_idx}")))
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !busy {
+                            this.controls_until = Instant::now() + SHOW_FOR;
+                            cx.emit(PlayEvent::JumpQueue(jump_idx));
+                        }
+                    }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(is_next, |r| {
+                                        r.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(5.))
+                                                .bg(hsla(150. / 360., 0.65, 0.35, 0.25))
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(ACCENT))
+                                                .child("Next"),
+                                        )
+                                    })
+                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(row.title.clone())),
+                            )
+                            .when(!row.subtitle.is_empty(), |col| {
+                                col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(row.subtitle.clone()))
+                            }),
+                    ),
+            )
+            .child(
+                Button::new(SharedString::from(format!("hud-q-rm-{rm_idx}")))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Close)
+                    .tooltip("Remove from queue")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.controls_until = Instant::now() + SHOW_FOR;
+                        cx.emit(PlayEvent::RemoveQueue(rm_idx));
+                    })),
             )
     }
 }
@@ -1115,7 +1594,7 @@ impl Render for PlayScreen {
             None => clock(st.position),
         };
         let busy = st.buffering && st.error.is_none();
-        let error = self.open_error.clone().or_else(|| st.error.clone().map(Into::into));
+        let error = self.open_error.clone().or_else(|| st.error.clone());
         let (placer, mover) = (cx.entity().downgrade(), cx.entity().downgrade());
 
         let has_pic = self.has_picture();
@@ -1150,7 +1629,8 @@ impl Render for PlayScreen {
                 this.child(div().absolute().inset_0().bg(rgb(BG)).flex().items_center().justify_center().child(div().p_4().rounded(px(14.)).bg(rgb(CARD)).text_color(rgb(DANGER)).child(error)))
             })
             .when(self.controls_shown(), |this| this.child(self.render_controls(fullscreen, clock, cx)))
-            .when(self.info_open, |this| this.child(self.render_info_drawer(cx)));
+            .when(self.info_open, |this| this.child(self.render_info_drawer(cx)))
+            .when(self.queue_open, |this| this.child(self.render_queue_drawer(cx)));
 
         v_flex()
             .size_full()

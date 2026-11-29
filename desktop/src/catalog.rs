@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use peartube::worker::Entry;
+use crate::worker::Entry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoKind {
@@ -309,17 +309,18 @@ fn strip_se_suffix(title: &str) -> String {
     };
     let tail = &trimmed[space_idx + 1..];
     let bytes = tail.as_bytes();
-    if bytes.len() >= 4 && matches!(bytes[0], b's' | b'S') {
-        if let Some(e_pos) = bytes[1..].iter().position(|&b| matches!(b, b'e' | b'E')) {
-            let s_digits = &bytes[1..1 + e_pos];
-            let e_digits = &bytes[2 + e_pos..];
-            if !s_digits.is_empty()
-                && !e_digits.is_empty()
-                && s_digits.iter().all(u8::is_ascii_digit)
-                && e_digits.iter().all(u8::is_ascii_digit)
-            {
-                return trimmed[..space_idx].trim_end().to_string();
-            }
+    if bytes.len() >= 4
+        && matches!(bytes[0], b's' | b'S')
+        && let Some(e_pos) = bytes[1..].iter().position(|&b| matches!(b, b'e' | b'E'))
+    {
+        let s_digits = &bytes[1..1 + e_pos];
+        let e_digits = &bytes[2 + e_pos..];
+        if !s_digits.is_empty()
+            && !e_digits.is_empty()
+            && s_digits.iter().all(u8::is_ascii_digit)
+            && e_digits.iter().all(u8::is_ascii_digit)
+        {
+            return trimmed[..space_idx].trim_end().to_string();
         }
     }
     trimmed.to_string()
@@ -392,10 +393,10 @@ pub fn fold(s: &str) -> String {
     for raw in lower.chars() {
         // Combining diacritical mark block U+0300..=U+036F
         if ('\u{0300}'..='\u{036F}').contains(&raw) {
-            if let Some(base) = last_base {
-                if !is_accent_base(base) {
-                    out.push(raw);
-                }
+            if let Some(base) = last_base
+                && !is_accent_base(base)
+            {
+                out.push(raw);
             }
             continue;
         }
@@ -862,8 +863,9 @@ fn merge_albums(buckets: Vec<RawAlbumBucket>) -> Vec<AlbumTile> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peartube::worker::MusicMeta;
+    use crate::worker::MusicMeta;
 
+    #[allow(clippy::too_many_arguments)]
     fn mk_entry(
         key: &str,
         id: &str,
@@ -890,6 +892,7 @@ mod tests {
             music: music.map(|(t, a)| MusicMeta {
                 title: Some(t.to_string()),
                 artist: Some(a.to_string()),
+                ..Default::default()
             }),
             ..Entry::default()
         }

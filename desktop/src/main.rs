@@ -4,11 +4,12 @@
 
 #![forbid(unsafe_code)]
 
-mod api;
 mod app;
 mod cast_screen;
-mod catalog;
 mod discover_search;
+mod discover_video;
+mod external_settings;
+mod external_ui;
 mod home;
 mod list;
 mod listen;
@@ -23,6 +24,8 @@ mod sleeves;
 mod theme;
 mod video;
 mod watch;
+
+pub(crate) use peartube::{api, catalog, external_api, video_queue};
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -64,10 +67,10 @@ impl AssetSource for AppAssets {
 /// fails here, raises the running app through LaunchServices, and exits without touching the
 /// store (otherwise rocksdb reports "file descriptor could not be locked").
 fn app_data_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("PEARTUBE_STORAGE") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir));
-        }
+    if let Some(dir) = std::env::var_os("PEARTUBE_STORAGE")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
     }
     let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join("Library/Application Support/PearTube"))
@@ -91,10 +94,10 @@ fn hold_single_instance() -> Option<std::fs::File> {
         Ok(()) => Some(file),
         Err(_) => {
             // Another PearTube owns the store: raise it, do not start a second worklet.
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(bundle) = bundle_of(&exe) {
-                    let _ = std::process::Command::new("open").arg("-a").arg(bundle).status();
-                }
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(bundle) = bundle_of(&exe)
+            {
+                let _ = std::process::Command::new("open").arg("-a").arg(bundle).status();
             }
             None
         }

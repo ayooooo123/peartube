@@ -1,0 +1,2373 @@
+//! Cinema Catalog browsing, Catalog Title Detail, Sources Picker overlay,
+//! unified Play Cascade orchestration, and external stream Save-to-PearTube actions.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::api::{AcquireRequest, fetch_art_bytes, imdb_poster_url, run_blocking};
+use crate::app::{DetailView, DownloadNotice, PearTube, Screen, detect_image_format};
+use crate::catalog::plural;
+use crate::external_api::{
+    CatalogBrowseItem, CatalogEpisode, CatalogTitleDetail, ExternalCandidate,
+    ExternalGlobalMatch, ExternalLibraryEntry, ExternalPearTubeHit, ExternalSaveRequest,
+    ExternalSearchCounts, ExternalSearchRequest, ExternalSearchResult, PlayTargetMeta,
+    parse_unified_search_query,
+};
+use crate::list::{column, format_bytes};
+use crate::sleeves::video_art_with_poster;
+use crate::theme::{
+    ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BORDER, INK, LINE,
+    PEARL, WARN,
+};
+use crate::video_queue::{VideoQueueItem, build_catalog_series_queue};
+
+#[derive(Clone, Debug)]
+pub struct ExternalCatalogState {
+    pub media_type: String,
+    pub query: String,
+    pub items: Vec<CatalogBrowseItem>,
+    pub loading: bool,
+    pub loaded: bool,
+    pub error: Option<SharedString>,
+    pub note: Option<SharedString>,
+    pub search_query: String,
+    pub search_movies: Vec<CatalogBrowseItem>,
+    pub search_series: Vec<CatalogBrowseItem>,
+    pub search_loading: bool,
+    pub detail_imdb: String,
+    pub detail: Option<CatalogTitleDetail>,
+    pub detail_loading: bool,
+    pub detail_error: Option<SharedString>,
+    pub detail_season: u32,
+}
+
+impl Default for ExternalCatalogState {
+    fn default() -> Self {
+        Self {
+            media_type: "movie".into(),
+            query: String::new(),
+            items: Vec::new(),
+            loading: false,
+            loaded: false,
+            error: None,
+            note: None,
+            search_query: String::new(),
+            search_movies: Vec::new(),
+            search_series: Vec::new(),
+            search_loading: false,
+            detail_imdb: String::new(),
+            detail: None,
+            detail_loading: false,
+            detail_error: None,
+            detail_season: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SourcesPickerState {
+    pub meta: PlayTargetMeta,
+    pub loading: bool,
+    pub resolving_id: Option<String>,
+    pub saving_id: Option<String>,
+    pub allow_local_fallback_id: Option<String>,
+    pub result: Option<ExternalSearchResult>,
+    pub error: Option<SharedString>,
+    pub notice: Option<SharedString>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PearTubeSourceItem {
+    Library(Box<ExternalLibraryEntry>),
+    Global(ExternalGlobalMatch),
+}
+
+pub(crate) struct CandidateRowState<'a> {
+    pub idx: usize,
+    pub id_prefix: &'a str,
+    pub home_relay_configured: bool,
+    pub resolving_id: Option<&'a str>,
+    pub saving_id: Option<&'a str>,
+    pub allow_local_fallback: bool,
+}
+
+pub(crate) fn is_canonical_media_id(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mut parts = lower.split(':');
+    let (Some(ns), Some(item)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let ep = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let valid_part = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !valid_part(ns) || !valid_part(item) {
+        return false;
+    }
+    match ep {
+        None => true,
+        Some(tag) => {
+            let b = tag.as_bytes();
+            if b.len() < 4 || b[0] != b's' {
+                return false;
+            }
+            let Some(e_pos) = b[1..].iter().position(|&c| c == b'e') else {
+                return false;
+            };
+            let s_digits = &b[1..1 + e_pos];
+            let e_digits = &b[2 + e_pos..];
+            s_digits.len() == 2
+                && (2..=3).contains(&e_digits.len())
+                && s_digits.iter().all(u8::is_ascii_digit)
+                && e_digits.iter().all(u8::is_ascii_digit)
+        }
+    }
+}
+
+pub(crate) fn build_external_save_request(
+    token: Option<String>,
+    candidate_id: Option<String>,
+    meta: &PlayTargetMeta,
+    target: &str,
+) -> ExternalSaveRequest {
+    let clean_token = token.filter(|t| !t.trim().is_empty());
+    let clean_id = is_canonical_media_id(&meta.id).then(|| meta.id.trim().to_string());
+    ExternalSaveRequest {
+        token: clean_token.clone(),
+        stream_token: clean_token,
+        candidate_id: candidate_id.filter(|c| !c.trim().is_empty()),
+        id: clean_id,
+        title: (!meta.title.trim().is_empty()).then(|| meta.title.trim().to_string()),
+        year: meta.year,
+        season: meta.season,
+        episode: meta.episode,
+        target: Some(target.to_string()),
+    }
+}
+
+pub(crate) fn is_local_torrent_relay_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("save locally instead") || lower.contains("remote home relay")
+}
+
+pub(crate) fn is_p2p_magnet_candidate(cand: &ExternalCandidate) -> bool {
+    cand.is_p2p_magnet()
+        || cand
+            .indexers
+            .iter()
+            .any(|ix| ix.eq_ignore_ascii_case("PearTube P2P"))
+}
+
+pub(crate) fn format_candidate_detail_line(cand: &ExternalCandidate) -> String {
+    let mut parts = Vec::new();
+    if cand.size_bytes > 0 {
+        parts.push(format_bytes(cand.size_bytes));
+    }
+    if cand.relays > 0 {
+        parts.push(plural(cand.relays as usize, "relay", "relays"));
+    }
+    if cand.seeders > 0 {
+        parts.push(format!("{} seeders", cand.seeders));
+    }
+    if let Some(idx) = cand.file_idx {
+        parts.push(format!("file #{idx}"));
+    }
+    if !cand.indexers.is_empty() {
+        parts.push(cand.indexers.join(", "));
+    }
+    if !cand.cached_providers.is_empty() {
+        parts.push(cand.cached_providers.join(", "));
+    }
+    parts.join(" · ")
+}
+
+pub(crate) fn render_candidate_badges(cand: &ExternalCandidate) -> Div {
+    let is_usenet = cand.kind == "nzb" || cand.provider_type == "usenet";
+    let is_direct = cand.kind == "direct" || cand.provider_type == "direct";
+    let show_res = !cand.resolution.is_empty()
+        && !cand
+            .badges
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(&cand.resolution));
+    h_flex()
+        .gap_1()
+        .flex_wrap()
+        .when(cand.is_p2p_magnet(), |row| {
+            row.child(badge_pill(
+                "PearTube P2P",
+                ACCENT,
+                hsla(150. / 360., 0.65, 0.35, 0.25),
+            ))
+            .child(badge_pill(
+                "P2P Magnet",
+                BRAND_HOVER,
+                hsla(256. / 360., 0.8, 0.65, 0.22),
+            ))
+        })
+        .when(!cand.is_p2p_magnet() && is_p2p_magnet_candidate(cand), |row| {
+            row.child(badge_pill(
+                "PearTube P2P",
+                ACCENT,
+                hsla(150. / 360., 0.65, 0.35, 0.25),
+            ))
+        })
+        .when(cand.cached, |row| {
+            row.child(badge_pill(
+                "Cached",
+                ACCENT,
+                hsla(150. / 360., 0.65, 0.35, 0.25),
+            ))
+        })
+        .when(is_usenet, |row| {
+            row.child(badge_pill(
+                "Usenet",
+                BRAND_HOVER,
+                hsla(256. / 360., 0.8, 0.65, 0.22),
+            ))
+        })
+        .when(is_direct, |row| {
+            row.child(badge_pill(
+                "Direct",
+                ACCENT,
+                hsla(150. / 360., 0.65, 0.35, 0.20),
+            ))
+        })
+        .when(show_res, |row| {
+            row.child(badge_pill(
+                cand.resolution.clone(),
+                PEARL,
+                hsla(0., 0., 1., 0.08),
+            ))
+        })
+        .children(
+            cand.badges
+                .iter()
+                .take(6)
+                .map(|b| badge_pill(b.clone(), PEARL, hsla(0., 0., 1., 0.08))),
+        )
+        .when(cand.rejected && !cand.rejected_reason.is_empty(), |row| {
+            row.child(badge_pill(
+                cand.rejected_reason.clone(),
+                WARN,
+                hsla(38. / 360., 0.75, 0.45, 0.20),
+            ))
+        })
+        .when(!cand.is_playable() && cand.rejected_reason.is_empty(), |row| {
+            row.child(badge_pill(
+                "Unavailable",
+                WARN,
+                hsla(38. / 360., 0.75, 0.45, 0.20),
+            ))
+        })
+}
+
+fn hit_to_global_match(hit: &ExternalPearTubeHit) -> ExternalGlobalMatch {
+    ExternalGlobalMatch {
+        key: hit.key.clone(),
+        id: hit.id.clone(),
+        title: hit.title.clone(),
+        size: hit.size,
+        relays: hit.relays,
+        magnet_url: hit.magnet_url.clone(),
+    }
+}
+
+fn hit_to_library_entry(hit: &ExternalPearTubeHit) -> ExternalLibraryEntry {
+    ExternalLibraryEntry {
+        key: hit.key.clone(),
+        id: hit.id.clone(),
+        title: hit.title.clone(),
+        size: hit.size,
+        sha256: hit.sha256.clone(),
+        local: hit.local,
+        cached_bytes: hit.cached_bytes,
+        is_private: hit.is_private,
+        epoch: hit.epoch,
+        locked: hit.locked,
+        stream_url: hit.stream_url.clone(),
+        magnet_url: hit.magnet_url.clone(),
+        source: hit.source.clone(),
+        source_kind: hit.source_kind.clone(),
+        relays: hit.relays,
+        season: hit.season,
+        episode: hit.episode,
+        series_key: hit.series_key.clone(),
+        base_title: hit.base_title.clone(),
+        year: hit.year.clone(),
+        download_url: hit.download_url.clone(),
+    }
+}
+
+fn peartube_dedup_key(is_global: bool, key: &str, magnet_url: &str, id: &str, title: &str) -> String {
+    let primary = if !key.trim().is_empty() {
+        key.trim()
+    } else if !magnet_url.trim().is_empty() {
+        magnet_url.trim()
+    } else if !id.trim().is_empty() {
+        id.trim()
+    } else {
+        title.trim()
+    };
+    format!("{}:{primary}", if is_global { "g" } else { "l" })
+}
+
+pub(crate) fn collect_peartube_source_rows(res: &ExternalSearchResult) -> Vec<PearTubeSourceItem> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if !res.peartube_hits.is_empty() {
+        for hit in &res.peartube_hits {
+            let is_global = hit.is_global();
+            let dk = peartube_dedup_key(is_global, &hit.key, &hit.magnet_url, &hit.id, &hit.title);
+            if seen.insert(dk) {
+                if is_global {
+                    out.push(PearTubeSourceItem::Global(hit_to_global_match(hit)));
+                } else {
+                    out.push(PearTubeSourceItem::Library(Box::new(hit_to_library_entry(hit))));
+                }
+            }
+        }
+    } else {
+        for item in &res.peartube.library {
+            let dk = peartube_dedup_key(false, &item.key, &item.magnet_url, &item.id, &item.title);
+            if seen.insert(dk) {
+                out.push(PearTubeSourceItem::Library(Box::new(item.clone())));
+            }
+        }
+        for hit in &res.peartube.global {
+            let dk = peartube_dedup_key(true, &hit.key, &hit.magnet_url, &hit.id, &hit.title);
+            if seen.insert(dk) {
+                out.push(PearTubeSourceItem::Global(hit.clone()));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn format_search_warnings(res: &ExternalSearchResult) -> Option<String> {
+    if !res.warnings.is_empty() {
+        return Some(res.warnings.join(" · "));
+    }
+    if !res.errors.is_empty() {
+        return Some(
+            res.errors
+                .iter()
+                .map(|e| format!("{}: {}", e.indexer, e.error))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        );
+    }
+    None
+}
+
+pub(crate) fn format_counts_summary(counts: &ExternalSearchCounts) -> Option<String> {
+    if counts.peartube == 0 && counts.p2p_magnets == 0 && counts.external_indexers == 0 {
+        return None;
+    }
+    Some(format!(
+        "PearTube: {} · PearTube P2P Magnets: {} · Indexers: {}",
+        counts.peartube, counts.p2p_magnets, counts.external_indexers
+    ))
+}
+
+fn strip_episode_tag_from_query(raw: &str) -> String {
+    raw.split_whitespace()
+        .filter(|tok| !looks_like_episode_token(tok))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn looks_like_episode_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    if b.len() < 4 || !matches!(b[0], b's' | b'S') {
+        return false;
+    }
+    let Some(e_pos) = b[1..].iter().position(|&c| matches!(c, b'e' | b'E')) else {
+        return false;
+    };
+    let s_digits = &b[1..1 + e_pos];
+    let e_digits = &b[2 + e_pos..];
+    (1..=2).contains(&s_digits.len())
+        && (1..=3).contains(&e_digits.len())
+        && s_digits.iter().all(u8::is_ascii_digit)
+        && e_digits.iter().all(u8::is_ascii_digit)
+}
+
+fn format_episode_tag(season: u32, episode: u32) -> String {
+    format!("S{season:02}E{episode:02}")
+}
+
+fn build_target_request(
+    imdb_id: &str,
+    title: &str,
+    year: Option<u32>,
+    episode: Option<(u32, u32)>,
+) -> (ExternalSearchRequest, PlayTargetMeta) {
+    match episode {
+        Some((s, e)) => (
+            ExternalSearchRequest::for_episode(imdb_id, title, year, s, e),
+            PlayTargetMeta {
+                id: format!("imdb:{imdb_id}:s{s:02}e{e:02}"),
+                title: title.to_string(),
+                year,
+                season: Some(s),
+                episode: Some(e),
+            },
+        ),
+        None => (
+            ExternalSearchRequest::for_movie(imdb_id, title, year),
+            PlayTargetMeta {
+                id: format!("imdb:{imdb_id}"),
+                title: title.to_string(),
+                year,
+                season: None,
+                episode: None,
+            },
+        ),
+    }
+}
+
+fn badge_pill(text: impl Into<SharedString>, color: u32, bg: Hsla) -> Div {
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded(px(6.))
+        .bg(bg)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(color))
+        .child(text.into())
+}
+
+impl PearTube {
+    pub fn catalog_poster_image(&self, imdb_id: &str, poster_path: &str) -> Option<Arc<Image>> {
+        if !poster_path.is_empty()
+            && let Some(img) = self.discover_thumbs.get(poster_path)
+        {
+            return Some(img.clone());
+        }
+        let key = format!("poster:{imdb_id}");
+        if let Some(img) = self.discover_thumbs.get(&key) {
+            return Some(img.clone());
+        }
+        let url = imdb_poster_url(imdb_id)?;
+        self.discover_thumbs.get(&url).cloned()
+    }
+
+    fn prefetch_catalog_item_posters(&mut self, items: &[(String, String)], cx: &mut Context<Self>) {
+        let client = self.api_client();
+        let p2p_only = self.is_p2p_only_metadata();
+        let mut seen = HashSet::new();
+        let mut targets: Vec<(String, String, String)> = Vec::new();
+
+        for (imdb, poster) in items {
+            if imdb.is_empty() || !seen.insert(imdb.clone()) {
+                continue;
+            }
+            let key = format!("poster:{imdb}");
+            if self.discover_thumbs.contains_key(&key)
+                || self.discover_thumbs_pending.contains(&key)
+                || self.is_thumb_recently_failed(&key)
+            {
+                continue;
+            }
+            let url = if !poster.trim().is_empty() {
+                poster.trim().to_string()
+            } else if let Some(u) = imdb_poster_url(imdb) {
+                u
+            } else {
+                continue;
+            };
+            self.discover_thumbs_pending.insert(key.clone());
+            targets.push((imdb.clone(), key, url));
+            if targets.len() >= 60 {
+                break;
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            for chunk in targets.chunks(6) {
+                let batch = chunk.to_vec();
+                let client_chunk = client.clone();
+                let fetched = run_blocking(move || {
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = batch
+                            .iter()
+                            .map(|(imdb, key, url)| {
+                                let imdb = imdb.clone();
+                                let key = key.clone();
+                                let url = url.clone();
+                                let c = client_chunk.clone();
+                                s.spawn(move || {
+                                    let decode_url = |u: &str| {
+                                        fetch_art_bytes(u, c.as_ref(), p2p_only).ok().and_then(|bytes| {
+                                            let fmt = detect_image_format(&bytes)?;
+                                            Some(Arc::new(Image::from_bytes(fmt, bytes)))
+                                        })
+                                    };
+                                    let mut img = decode_url(&url);
+                                    if img.is_none()
+                                        && !p2p_only
+                                        && let Some(fallback) = imdb_poster_url(&imdb)
+                                        && fallback != url
+                                    {
+                                        img = decode_url(&fallback);
+                                    }
+                                    (key, img)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .await;
+                let Ok(results) = fetched else { break };
+                let ok = this
+                    .update(cx, |this, cx| {
+                        let mut changed = false;
+                        for (key, maybe_img) in results {
+                            this.discover_thumbs_pending.remove(&key);
+                            if let Some(img) = maybe_img {
+                                this.store_thumb(key, img);
+                                changed = true;
+                            } else {
+                                this.mark_thumb_failed(key);
+                            }
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn load_external_catalog(&mut self, media_type: String, query: String, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        let mt = if media_type == "series" { "series" } else { "movie" }.to_string();
+        let q = query.trim().to_string();
+        self.external_catalog.media_type = mt.clone();
+        self.external_catalog.query = q.clone();
+        self.external_catalog.loading = true;
+        self.external_catalog.error = None;
+        self.external_catalog.note = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let mt_req = mt.clone();
+            let q_req = q.clone();
+            let res = run_blocking(move || {
+                let q_opt = (!q_req.is_empty()).then_some(q_req.as_str());
+                client.catalog_browse(&mt_req, "top", q_opt, 0)
+            })
+            .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.external_catalog.media_type != mt || this.external_catalog.query != q {
+                    return;
+                }
+                this.external_catalog.loading = false;
+                this.external_catalog.loaded = true;
+                match outcome {
+                    Ok(reply) => {
+                        let poster_pairs: Vec<(String, String)> = reply
+                            .items
+                            .iter()
+                            .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+                            .collect();
+                        this.external_catalog.items = reply.items;
+                        this.external_catalog.note = reply.note.map(Into::into);
+                        this.external_catalog.error = reply.error.map(Into::into);
+                        this.prefetch_catalog_item_posters(&poster_pairs, cx);
+                    }
+                    Err(err) => {
+                        this.external_catalog.error = Some(err.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_cinema_search(&mut self, cx: &mut Context<Self>) {
+        let q = self.cinema_search_input.read(cx).value().trim().to_string();
+        let mt = self.external_catalog.media_type.clone();
+        self.load_external_catalog(mt, q, cx);
+    }
+
+    pub fn search_external_catalog(&mut self, query: String, cx: &mut Context<Self>) {
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        self.external_catalog.search_query = q.clone();
+        self.external_catalog.search_loading = true;
+        cx.notify();
+
+        let (parsed_req, _) = parse_unified_search_query(&q);
+        let stripped = strip_episode_tag_from_query(&q);
+        let browse_q = if stripped.is_empty() { q.clone() } else { stripped };
+        let imdb_lookup = parsed_req.imdb_id;
+
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking(move || {
+                let exact = imdb_lookup
+                    .as_deref()
+                    .and_then(|tt| client.catalog_title(tt, None).ok())
+                    .map(|det| CatalogBrowseItem {
+                        imdb_id: det.imdb_id,
+                        id: det.id,
+                        media_type: det.media_type,
+                        title: det.title,
+                        year: det.year,
+                        rating: det.rating,
+                        runtime: det.runtime,
+                        genres: det.genres,
+                        description: det.description,
+                        poster: det.poster,
+                        backdrop: det.backdrop,
+                        in_library: det.in_library,
+                        saved_locally: det.saved_locally,
+                        library_copies: det.library_copies,
+                    });
+                let movies = client.catalog_browse("movie", "top", Some(&browse_q), 0).ok();
+                let series = client.catalog_browse("series", "top", Some(&browse_q), 0).ok();
+                (exact, movies, series)
+            })
+            .await;
+            let Ok((exact, movies, series)) = res else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.external_catalog.search_query != q {
+                    return;
+                }
+                this.external_catalog.search_loading = false;
+                let mut pairs = Vec::new();
+                let mut movie_items: Vec<CatalogBrowseItem> = movies
+                    .map(|m| m.items.into_iter().take(8).collect())
+                    .unwrap_or_default();
+                let mut series_items: Vec<CatalogBrowseItem> = series
+                    .map(|s| s.items.into_iter().take(8).collect())
+                    .unwrap_or_default();
+                if let Some(ex) = exact {
+                    if ex.media_type == "series" {
+                        if !series_items.iter().any(|i| i.imdb_id == ex.imdb_id) {
+                            series_items.insert(0, ex);
+                        }
+                    } else if !movie_items.iter().any(|i| i.imdb_id == ex.imdb_id) {
+                        movie_items.insert(0, ex);
+                    }
+                }
+                this.external_catalog.search_movies = movie_items;
+                this.external_catalog.search_series = series_items;
+                for it in this
+                    .external_catalog
+                    .search_movies
+                    .iter()
+                    .chain(this.external_catalog.search_series.iter())
+                {
+                    pairs.push((it.imdb_id.clone(), it.poster.clone()));
+                }
+                this.prefetch_catalog_item_posters(&pairs, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_catalog_title(&mut self, imdb_id: String, media_type: String, cx: &mut Context<Self>) {
+        let clean = imdb_id.trim().trim_start_matches("imdb:").to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let mt = if media_type == "series" { "series" } else { "movie" }.to_string();
+        self.detail = Some(DetailView::CatalogTitle(clean.clone(), mt.clone()));
+        self.screen = Screen::List;
+        self.external_catalog.detail_imdb = clean.clone();
+        self.external_catalog.detail = None;
+        self.external_catalog.detail_loading = true;
+        self.external_catalog.detail_error = None;
+        self.external_catalog.detail_season = 1;
+        cx.notify();
+
+        let Some(client) = self.api_client() else {
+            self.external_catalog.detail_loading = false;
+            self.external_catalog.detail_error = Some("Local engine is still starting.".into());
+            cx.notify();
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            let id_req = clean.clone();
+            let mt_req = mt.clone();
+            let res = run_blocking(move || client.catalog_title(&id_req, Some(&mt_req))).await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.external_catalog.detail_imdb != clean {
+                    return;
+                }
+                this.external_catalog.detail_loading = false;
+                match outcome {
+                    Ok(detail) => {
+                        let first_season = detail
+                            .episodes
+                            .iter()
+                            .map(|e| e.season)
+                            .filter(|&s| s > 0)
+                            .min()
+                            .unwrap_or(1);
+                        let pair = vec![(detail.imdb_id.clone(), detail.poster.clone())];
+                        this.external_catalog.detail_season = first_season;
+                        this.external_catalog.detail = Some(detail);
+                        this.prefetch_catalog_item_posters(&pair, cx);
+                    }
+                    Err(err) => {
+                        this.external_catalog.detail_error = Some(err.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn play_external_cascade(
+        &mut self,
+        req: ExternalSearchRequest,
+        meta: PlayTargetMeta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prepare_standalone_video_queue(VideoQueueItem::from_external(req.clone(), meta.clone(), None));
+        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        let seq = self.video_queue_play_seq;
+        self.resolve_and_play_external(req, meta, seq, window, cx);
+    }
+
+    pub fn resolve_and_play_external(
+        &mut self,
+        req: ExternalSearchRequest,
+        meta: PlayTargetMeta,
+        seq: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.api_client() else {
+            self.error = Some("Local engine is still starting — wait a moment and try again.".into());
+            cx.notify();
+            return;
+        };
+        let loading_label = match (meta.season, meta.episode) {
+            (Some(s), Some(e)) => format!("Loading {}…", format_episode_tag(s, e)),
+            _ => format!("Loading {}…", meta.title),
+        };
+        self.external_play_busy = true;
+        self.error = None;
+        self.set_player_advancing(Some(loading_label), cx);
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let meta_for_resolve = meta.clone();
+            let res = run_blocking(move || {
+                let reply = client.external_play(&req)?;
+                reply.into_playable(&meta_for_resolve, &client)
+            })
+            .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.video_queue_play_seq != seq {
+                    return;
+                }
+                this.external_play_busy = false;
+                this.set_player_advancing(None, cx);
+                match outcome {
+                    Ok((entry, ext_ctx)) => {
+                        this.sources_picker = None;
+                        this.play_with_external(entry, 0, ext_ctx, window, cx);
+                    }
+                    Err(err) => {
+                        this.error = Some(err.into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_sources_picker(
+        &mut self,
+        req: ExternalSearchRequest,
+        meta: PlayTargetMeta,
+        cx: &mut Context<Self>,
+    ) {
+        self.hood_open = false;
+        self.cast_modal = None;
+        self.add_modal = None;
+        self.sources_picker = Some(SourcesPickerState {
+            meta: meta.clone(),
+            loading: true,
+            resolving_id: None,
+            saving_id: None,
+            allow_local_fallback_id: None,
+            result: None,
+            error: None,
+            notice: None,
+        });
+        cx.notify();
+
+        let Some(client) = self.api_client() else {
+            if let Some(p) = &mut self.sources_picker {
+                p.loading = false;
+                p.error = Some("Local engine is still starting.".into());
+            }
+            cx.notify();
+            return;
+        };
+
+        let target_id = meta.id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking(move || client.external_search(&req)).await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(p) = &mut this.sources_picker
+                    && p.meta.id == target_id
+                {
+                    p.loading = false;
+                    match outcome {
+                        Ok(search_res) => p.result = Some(search_res),
+                        Err(err) => p.error = Some(err.into()),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn close_sources_picker(&mut self, cx: &mut Context<Self>) {
+        self.sources_picker = None;
+        cx.notify();
+    }
+
+    pub fn play_sources_candidate(
+        &mut self,
+        candidate_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        let Some(meta) = self.sources_picker.as_ref().map(|p| p.meta.clone()) else {
+            return;
+        };
+        if let Some(p) = &mut self.sources_picker {
+            p.resolving_id = Some(candidate_id.clone());
+            p.error = None;
+            p.notice = None;
+        }
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let cid = candidate_id.clone();
+            let res = run_blocking(move || {
+                let reply = client.external_resolve(&cid)?;
+                reply.into_playable(&meta, &client)
+            })
+            .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match outcome {
+                    Ok((entry, ext_ctx)) => {
+                        this.sources_picker = None;
+                        this.prepare_standalone_video_queue(VideoQueueItem::from_entry(entry.clone()));
+                        this.play_with_external(entry, 0, ext_ctx, window, cx);
+                    }
+                    Err(err) => {
+                        if let Some(p) = &mut this.sources_picker {
+                            p.resolving_id = None;
+                            p.error = Some(err.into());
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_sources_candidate(&mut self, candidate_id: String, home_relay: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        let Some(meta) = self.sources_picker.as_ref().map(|p| p.meta.clone()) else {
+            return;
+        };
+        if let Some(p) = &mut self.sources_picker {
+            p.saving_id = Some(candidate_id.clone());
+            p.allow_local_fallback_id = None;
+            p.error = None;
+            p.notice = None;
+        }
+        cx.notify();
+
+        let target = if home_relay { "relay" } else { "local" };
+        let cid_err = candidate_id.clone();
+        let save_req = build_external_save_request(None, Some(candidate_id), &meta, target);
+
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking(move || client.external_save(&save_req)).await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(saved) => {
+                        let msg = if saved.target == "relay" {
+                            format!("Sent \"{}\" to Home Relay.", saved.title)
+                        } else {
+                            format!("Queued \"{}\" to save in PearTube.", saved.title)
+                        };
+                        if let Some(p) = &mut this.sources_picker {
+                            p.saving_id = None;
+                            p.allow_local_fallback_id = None;
+                            p.notice = Some(msg.clone().into());
+                        }
+                        this.notice = Some(DownloadNotice {
+                            message: msg.into(),
+                            saved_path: None,
+                        });
+                        this.refresh_jobs(cx);
+                    }
+                    Err(err) => {
+                        if let Some(p) = &mut this.sources_picker {
+                            p.saving_id = None;
+                            if home_relay && is_local_torrent_relay_error(&err) {
+                                p.allow_local_fallback_id = Some(cid_err);
+                                p.error = Some(
+                                    "Embedded BitTorrent streams save to this device — click \"Save locally\" on the release.".into(),
+                                );
+                            } else {
+                                p.error = Some(err.into());
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_active_external_stream(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        let play_entity = match &self.screen {
+            Screen::Play(entity) => entity.clone(),
+            _ => match &self.minimized_video {
+                Some(entity) => entity.clone(),
+                None => return,
+            },
+        };
+        let Some(ext) = play_entity.read(cx).external_ctx().cloned() else {
+            return;
+        };
+        if !ext.can_save_to_peartube || ext.saving || ext.token.is_empty() {
+            return;
+        }
+        play_entity.update(cx, |p, cx| p.set_external_save_state(true, None, None, cx));
+
+        if ext.provider == "discover-video" {
+            let title = ext.title.clone();
+            let req = AcquireRequest {
+                id: ext.media_id.clone(),
+                title: title.clone(),
+                url: ext.token.clone(),
+                page: true,
+                audio: false,
+                music: None,
+            };
+            cx.spawn(async move |this, cx| {
+                let res = run_blocking(move || client.acquire(&req)).await;
+                let outcome = match res {
+                    Ok(inner) => inner,
+                    Err(err) => Err(err),
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match outcome {
+                        Ok(job) => {
+                            let msg = format!("Saving \"{title}\" to your PearTube library.");
+                            this.jobs.retain(|j| j.job_id != job.job_id);
+                            this.jobs.insert(0, job);
+                            this.had_active_jobs = true;
+                            this.ensure_jobs_poller(cx);
+                            play_entity.update(cx, |p, cx| {
+                                p.set_external_save_state(false, Some(msg.clone()), None, cx);
+                            });
+                            this.notice = Some(DownloadNotice {
+                                message: msg.into(),
+                                saved_path: None,
+                            });
+                        }
+                        Err(err) => {
+                            play_entity.update(cx, |p, cx| {
+                                p.set_external_save_state(false, None, Some(err.clone()), cx);
+                            });
+                            this.error = Some(err.into());
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let target = if ext.home_relay_configured && !ext.provider.eq_ignore_ascii_case("bittorrent") {
+            "relay"
+        } else {
+            "local"
+        };
+        let meta = PlayTargetMeta {
+            id: ext.media_id.clone(),
+            title: ext.title.clone(),
+            year: ext.year,
+            season: ext.season,
+            episode: ext.episode,
+        };
+        let save_req = build_external_save_request(Some(ext.token.clone()), None, &meta, target);
+
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking(move || client.external_save(&save_req)).await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(saved) => {
+                        let msg = if saved.target == "relay" {
+                            format!("Sent \"{}\" to Home Relay.", saved.title)
+                        } else {
+                            format!("Saving \"{}\" to your PearTube library.", saved.title)
+                        };
+                        play_entity.update(cx, |p, cx| {
+                            p.set_external_save_state(false, Some(msg.clone()), None, cx);
+                        });
+                        this.notice = Some(DownloadNotice {
+                            message: msg.into(),
+                            saved_path: None,
+                        });
+                        this.refresh_jobs(cx);
+                    }
+                    Err(err) => {
+                        play_entity.update(cx, |p, cx| {
+                            p.set_external_save_state(false, None, Some(err.clone()), cx);
+                        });
+                        this.error = Some(err.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- Cinema Catalog Browser (DiscoverTab::Cinema) ----
+
+    pub fn render_cinema_catalog(&self, cx: &mut Context<Self>) -> Div {
+        let cat = &self.external_catalog;
+        let is_series = cat.media_type == "series";
+        let busy = self.external_play_busy;
+
+        v_flex()
+            .gap_5()
+            .child(self.render_cinema_toolbar(is_series, cat.loading, busy, cx))
+            .when_some(cat.error.clone(), |d, err| {
+                d.child(div().text_sm().text_color(rgb(DANGER)).child(err))
+            })
+            .when_some(cat.note.clone(), |d, note| {
+                d.child(div().text_sm().text_color(rgb(DIM)).child(note))
+            })
+            .child(if cat.loading && cat.items.is_empty() {
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .py_8()
+                    .child(Spinner::new().small().color(rgb(BRAND).into()))
+                    .child(div().text_sm().text_color(rgb(DIM)).child("Loading catalog…"))
+                    .into_any_element()
+            } else if cat.items.is_empty() {
+                v_flex()
+                    .p_6()
+                    .gap_2()
+                    .rounded(px(16.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("No titles found"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child("Try a different search, or configure Streaming Providers & Indexers in Settings."),
+                    )
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .gap_4()
+                    .flex_wrap()
+                    .children(
+                        cat.items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, item)| self.render_catalog_card(i, item, "cinema", cx)),
+                    )
+                    .into_any_element()
+            })
+    }
+
+    fn render_cinema_toolbar(
+        &self,
+        is_series: bool,
+        loading: bool,
+        play_busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        v_flex()
+            .p_4()
+            .gap_3()
+            .rounded(px(16.))
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(GLASS_BORDER)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child({
+                                let b = Button::new("cinema-type-movie").small().label("Movies");
+                                let b = if !is_series { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    let q = this.cinema_search_input.read(cx).value().trim().to_string();
+                                    this.load_external_catalog("movie".into(), q, cx);
+                                }))
+                            })
+                            .child({
+                                let b = Button::new("cinema-type-series").small().label("Series");
+                                let b = if is_series { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    let q = this.cinema_search_input.read(cx).value().trim().to_string();
+                                    this.load_external_catalog("series".into(), q, cx);
+                                }))
+                            })
+                            .when(play_busy, |row| {
+                                row.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .ml_2()
+                                        .child(Spinner::new().small().color(rgb(BRAND).into()))
+                                        .child(div().text_xs().text_color(rgb(BRAND_HOVER)).child("Finding stream…")),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("cinema-refresh")
+                                    .ghost()
+                                    .small()
+                                    .disabled(loading)
+                                    .label(if loading { "Loading…" } else { "Refresh" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_cinema_search(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("cinema-open-providers")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(Lucide::SlidersHorizontal))
+                                    .label("Providers")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.cinema_search_input).cleanable(true)))
+                    .child(
+                        Button::new("cinema-search-go")
+                            .primary()
+                            .small()
+                            .icon(Icon::new(Lucide::Search))
+                            .label("Search")
+                            .disabled(loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.submit_cinema_search(cx))),
+                    ),
+            )
+    }
+
+    fn render_catalog_card(
+        &self,
+        idx: usize,
+        item: &CatalogBrowseItem,
+        id_prefix: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let is_series = item.media_type == "series";
+        let imdb_open = item.imdb_id.clone();
+        let mt_open = item.media_type.clone();
+        let (req_play, meta_play) =
+            build_target_request(&item.imdb_id, &item.title, item.year, is_series.then_some((1, 1)));
+        let (req_src, meta_src) = (req_play.clone(), meta_play.clone());
+        let busy = self.external_play_busy;
+
+        let mut meta_parts = Vec::new();
+        if let Some(y) = item.year {
+            meta_parts.push(y.to_string());
+        }
+        if !item.rating.is_empty() {
+            meta_parts.push(format!("★ {}", item.rating));
+        }
+        let meta_line = meta_parts.join(" · ");
+        let badge_txt = if item.saved_locally {
+            Some("Saved")
+        } else if item.in_library {
+            Some("In Library")
+        } else if is_series {
+            Some("Series")
+        } else {
+            Some("Film")
+        };
+
+        v_flex()
+            .id(SharedString::from(format!("{id_prefix}-cat-{idx}-{}", item.imdb_id)))
+            .w(px(154.))
+            .gap_2()
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-cat-art-{idx}")))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_catalog_title(imdb_open.clone(), mt_open.clone(), cx);
+                    }))
+                    .child(video_art_with_poster(
+                        &item.title,
+                        badge_txt,
+                        self.catalog_poster_image(&item.imdb_id, &item.poster),
+                        154.,
+                        224.,
+                    )),
+            )
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(INK))
+                            .truncate()
+                            .child(item.title.clone()),
+                    )
+                    .when(!meta_line.is_empty(), |col| {
+                        col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta_line))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .child(
+                        Button::new(SharedString::from(format!("{id_prefix}-cat-play-{idx}")))
+                            .primary()
+                            .small()
+                            .disabled(busy)
+                            .icon(Icon::new(Lucide::Play))
+                            .label(if is_series { "S01E01" } else { "Play" })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.play_external_cascade(req_play.clone(), meta_play.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("{id_prefix}-cat-src-{idx}")))
+                            .ghost()
+                            .small()
+                            .label("Sources")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_sources_picker(req_src.clone(), meta_src.clone(), cx);
+                            })),
+                    ),
+            )
+    }
+
+    // ---- Movies & TV Catalog Results inside Room::Search ----
+
+    pub fn render_catalog_search_section(&self, typed: &str, cx: &mut Context<Self>) -> Div {
+        let cat = &self.external_catalog;
+        let asked = cat.search_query.eq_ignore_ascii_case(typed);
+        let q_click = typed.to_string();
+        let combined: Vec<&CatalogBrowseItem> = if asked {
+            cat.search_movies
+                .iter()
+                .take(6)
+                .chain(cat.search_series.iter().take(6))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let combined_empty = combined.is_empty();
+
+        v_flex()
+            .gap_3()
+            .pt_4()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(div().text_base().font_weight(FontWeight::BOLD).child("Movies & TV Catalog"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .child("Play via PearTube P2P, P2P magnet index, or configured indexers and providers."),
+                            ),
+                    )
+                    .child(
+                        Button::new("search-catalog-ask")
+                            .small()
+                            .ghost()
+                            .disabled(cat.search_loading)
+                            .label(if cat.search_loading { "Searching…" } else { "Search catalog" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.search_external_catalog(q_click.clone(), cx);
+                            })),
+                    ),
+            )
+            .when(asked && !combined_empty, |col| {
+                col.child(
+                    h_flex()
+                        .gap_4()
+                        .flex_wrap()
+                        .children(
+                            combined
+                                .iter()
+                                .copied()
+                                .enumerate()
+                                .map(|(i, item)| self.render_catalog_card(i, item, "srch-cat", cx)),
+                        ),
+                )
+            })
+            .when(asked && combined_empty && !cat.search_loading, |col| {
+                col.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child("No matching catalog titles found."),
+                )
+            })
+    }
+
+    // ---- Catalog Title Detail (`DetailView::CatalogTitle`) ----
+
+    pub fn render_catalog_title_detail(
+        &self,
+        _imdb_id: &str,
+        _media_type: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cat = &self.external_catalog;
+        let back_btn = h_flex().child(
+            Button::new("cat-detail-back")
+                .ghost()
+                .small()
+                .icon(Icon::new(Lucide::ChevronLeft))
+                .label("Back")
+                .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
+        );
+
+        if cat.detail_loading {
+            return column()
+                .py_6()
+                .gap_5()
+                .child(back_btn)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Spinner::new().small().color(rgb(BRAND).into()))
+                        .child(div().text_sm().text_color(rgb(DIM)).child("Loading title details…")),
+                )
+                .into_any_element();
+        }
+        let Some(detail) = cat.detail.as_ref() else {
+            let msg = cat
+                .detail_error
+                .clone()
+                .unwrap_or_else(|| "Title details unavailable.".into());
+            return column()
+                .py_6()
+                .gap_4()
+                .child(back_btn)
+                .child(div().text_sm().text_color(rgb(DANGER)).child(msg))
+                .into_any_element();
+        };
+
+        let is_series = detail.media_type == "series" || !detail.episodes.is_empty();
+        let seasons: Vec<u32> = detail
+            .episodes
+            .iter()
+            .map(|e| e.season)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let active_season = if seasons.contains(&cat.detail_season) {
+            cat.detail_season
+        } else {
+            seasons.first().copied().unwrap_or(1)
+        };
+        let visible_eps: Vec<&CatalogEpisode> = detail
+            .episodes
+            .iter()
+            .filter(|e| seasons.len() <= 1 || e.season == active_season)
+            .collect();
+
+        column()
+            .py_6()
+            .gap_6()
+            .child(back_btn)
+            .child(self.render_catalog_detail_hero(detail, is_series, active_season, cx))
+            .when(is_series && !seasons.is_empty(), |col| {
+                col.child(self.render_catalog_episodes_section(detail, &seasons, active_season, &visible_eps, cx))
+            })
+            .into_any_element()
+    }
+
+    fn render_catalog_detail_hero(
+        &self,
+        detail: &CatalogTitleDetail,
+        is_series: bool,
+        active_season: u32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut facts: Vec<String> = Vec::new();
+        if let Some(y) = detail.year {
+            facts.push(y.to_string());
+        }
+        if !detail.rating.is_empty() {
+            facts.push(format!("★ {}", detail.rating));
+        }
+        if !detail.runtime.is_empty() {
+            facts.push(detail.runtime.clone());
+        }
+        if !detail.genres.is_empty() {
+            facts.push(detail.genres.join(", "));
+        }
+
+        h_flex()
+            .items_start()
+            .gap_6()
+            .child(video_art_with_poster(
+                &detail.title,
+                Some(if is_series { "Series" } else { "Film" }),
+                self.catalog_poster_image(&detail.imdb_id, &detail.poster),
+                160.,
+                236.,
+            ))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2p5()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child(detail.title.clone()))
+                            .when(detail.saved_locally, |row| {
+                                row.child(badge_pill("Saved Locally", ACCENT, hsla(150. / 360., 0.65, 0.35, 0.25)))
+                            })
+                            .when(!detail.saved_locally && detail.in_library, |row| {
+                                row.child(badge_pill("In PearTube", BRAND_HOVER, hsla(256. / 360., 0.8, 0.65, 0.22)))
+                            }),
+                    )
+                    .when(!facts.is_empty(), |col| {
+                        col.child(div().text_sm().text_color(rgb(DIM)).child(facts.join(" · ")))
+                    })
+                    .when(!detail.description.is_empty(), |col| {
+                        col.child(div().text_sm().text_color(rgb(INK)).child(detail.description.clone()))
+                    })
+                    .when(!detail.cast.is_empty(), |col| {
+                        let cast_line = format!("Cast: {}", detail.cast.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
+                        col.child(div().text_xs().text_color(rgb(DIM)).child(cast_line))
+                    })
+                    .child(self.render_catalog_detail_actions(detail, is_series, active_season, cx)),
+            )
+    }
+
+    fn render_catalog_detail_actions(
+        &self,
+        detail: &CatalogTitleDetail,
+        is_series: bool,
+        active_season: u32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let first_ep = detail
+            .episodes
+            .iter()
+            .find(|e| e.season == active_season)
+            .or_else(|| detail.episodes.first());
+        let play_s = first_ep.map(|e| e.season).unwrap_or(1);
+        let play_e = first_ep.map(|e| e.episode).unwrap_or(1);
+        let (req_play, meta_play) = build_target_request(
+            &detail.imdb_id,
+            &detail.title,
+            detail.year,
+            is_series.then_some((play_s, play_e)),
+        );
+        let (req_src, meta_src) = (req_play.clone(), meta_play.clone());
+        let (req_q, meta_q) = (req_play.clone(), meta_play.clone());
+        let (series_items, start_idx) = if is_series && !detail.episodes.is_empty() {
+            build_catalog_series_queue(detail, None, Some((play_s, play_e)))
+        } else {
+            (Vec::new(), 0)
+        };
+        let can_shuffle = is_series && series_items.len() > 1;
+        let play_items = series_items.clone();
+        let shuf_items = series_items;
+        let play_title = detail.title.clone();
+        let shuf_label = format!("{} (Shuffled)", detail.title);
+        let busy = self.external_play_busy;
+
+        h_flex()
+            .pt_2()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                Button::new("cat-detail-play")
+                    .primary()
+                    .disabled(busy)
+                    .icon(Icon::new(Lucide::Play))
+                    .label(if busy {
+                        "Finding stream…".to_string()
+                    } else if is_series {
+                        format!("Play {}", format_episode_tag(play_s, play_e))
+                    } else {
+                        "Play".to_string()
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !play_items.is_empty() {
+                            this.start_video_queue(play_items.clone(), start_idx, false, play_title.clone(), window, cx);
+                        } else {
+                            this.play_external_cascade(req_play.clone(), meta_play.clone(), window, cx);
+                        }
+                    })),
+            )
+            .when(can_shuffle, |row| {
+                row.child(
+                    Button::new("cat-detail-shuffle")
+                        .disabled(busy)
+                        .icon(Icon::new(Lucide::Shuffle))
+                        .label("Shuffle")
+                        .tooltip("Shuffle all episodes")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_video_queue(shuf_items.clone(), 0, true, shuf_label.clone(), window, cx);
+                        })),
+                )
+            })
+            .when(!is_series, |row| {
+                row.child(
+                    Button::new("cat-detail-queue")
+                        .ghost()
+                        .icon(Icon::new(Lucide::Plus))
+                        .label("Queue")
+                        .tooltip("Add to Up Next")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.enqueue_video(
+                                VideoQueueItem::from_external(req_q.clone(), meta_q.clone(), None),
+                                false,
+                                cx,
+                            );
+                        })),
+                )
+            })
+            .child(
+                Button::new("cat-detail-sources")
+                    .ghost()
+                    .icon(Icon::new(Lucide::SlidersHorizontal))
+                    .label("Sources")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_sources_picker(req_src.clone(), meta_src.clone(), cx);
+                    })),
+            )
+    }
+
+    fn render_catalog_episodes_section(
+        &self,
+        detail: &CatalogTitleDetail,
+        seasons: &[u32],
+        active_season: u32,
+        episodes: &[&CatalogEpisode],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let busy = self.external_play_busy;
+        let can_shuffle_season = seasons.len() > 1 && episodes.len() > 1;
+        let detail_season_shuf = can_shuffle_season.then(|| detail.clone());
+
+        v_flex()
+            .gap_3()
+            .when(seasons.len() > 1, |col| {
+                col.child(
+                    h_flex()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .children(seasons.iter().copied().map(|s| {
+                            let selected = s == active_season;
+                            let btn = Button::new(SharedString::from(format!("cat-season-{s}")))
+                                .small()
+                                .label(format!("Season {s}"));
+                            let btn = if selected { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.external_catalog.detail_season = s;
+                                cx.notify();
+                            }))
+                        })),
+                )
+            })
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(DIM))
+                            .child(plural(episodes.len(), "episode", "episodes")),
+                    )
+                    .when_some(detail_season_shuf, |row, det| {
+                        let shuf_lbl = format!("{} · Season {active_season} (Shuffled)", det.title);
+                        row.child(
+                            Button::new(SharedString::from(format!("cat-season-shuffle-{active_season}")))
+                                .ghost()
+                                .small()
+                                .disabled(busy)
+                                .icon(Icon::new(Lucide::Shuffle))
+                                .label(format!("Shuffle Season {active_season}"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let (items, _) = build_catalog_series_queue(&det, Some(active_season), None);
+                                    this.start_video_queue(items, 0, true, shuf_lbl.clone(), window, cx);
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .children(episodes.iter().enumerate().map(|(idx, ep)| {
+                        self.render_catalog_episode_row(idx, detail, ep, cx)
+                    })),
+            )
+    }
+
+    fn render_catalog_episode_row(
+        &self,
+        idx: usize,
+        detail: &CatalogTitleDetail,
+        ep: &CatalogEpisode,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let busy = self.external_play_busy;
+        let s = ep.season;
+        let e = ep.episode;
+        let tag = format_episode_tag(s, e);
+        let detail_p = detail.clone();
+        let imdb_q = detail.imdb_id.clone();
+        let title_q = detail.title.clone();
+        let year_q = detail.year;
+        let ep_title_q = ep.title.clone();
+        let imdb_s = detail.imdb_id.clone();
+        let title_s = detail.title.clone();
+        let year_s = detail.year;
+
+        h_flex()
+            .id(SharedString::from(format!("cat-ep-{idx}-{s}-{e}")))
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_2p5()
+            .border_b_1()
+            .border_color(hsla(0., 0., 1., 0.05))
+            .hover(|st| st.bg(hsla(0., 0., 1., 0.03)))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(BRAND_HOVER)).child(tag))
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(ep.title.clone()))
+                            .when(ep.in_library, |row| {
+                                row.child(badge_pill("In Library", ACCENT, hsla(150. / 360., 0.65, 0.35, 0.25)))
+                            }),
+                    )
+                    .when(!ep.overview.is_empty(), |col| {
+                        col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(ep.overview.clone()))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Button::new(SharedString::from(format!("cat-ep-play-{s}-{e}")))
+                            .primary()
+                            .small()
+                            .disabled(busy)
+                            .icon(Icon::new(Lucide::Play))
+                            .label("Play")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let (items, start_idx) = build_catalog_series_queue(&detail_p, None, Some((s, e)));
+                                if !items.is_empty() {
+                                    this.start_video_queue(items, start_idx, false, detail_p.title.clone(), window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("cat-ep-queue-{s}-{e}")))
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(Lucide::Plus))
+                            .label("Queue")
+                            .tooltip("Add to Up Next")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let req = ExternalSearchRequest::for_episode(&imdb_q, &title_q, year_q, s, e);
+                                let meta = PlayTargetMeta {
+                                    id: format!("imdb:{imdb_q}:s{s:02}e{e:02}"),
+                                    title: title_q.clone(),
+                                    year: year_q,
+                                    season: Some(s),
+                                    episode: Some(e),
+                                };
+                                this.enqueue_video(
+                                    VideoQueueItem::from_external(req, meta, Some(&ep_title_q)),
+                                    false,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("cat-ep-src-{s}-{e}")))
+                            .ghost()
+                            .small()
+                            .label("Sources")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let req = ExternalSearchRequest::for_episode(&imdb_s, &title_s, year_s, s, e);
+                                let meta = PlayTargetMeta {
+                                    id: format!("imdb:{imdb_s}:s{s:02}e{e:02}"),
+                                    title: title_s.clone(),
+                                    year: year_s,
+                                    season: Some(s),
+                                    episode: Some(e),
+                                };
+                                this.open_sources_picker(req, meta, cx);
+                            })),
+                    ),
+            )
+    }
+
+    // ---- Sources Picker Modal Overlay ----
+
+    pub fn render_sources_picker_modal(
+        &self,
+        picker: &SourcesPickerState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let subtitle = match (picker.meta.season, picker.meta.episode) {
+            (Some(s), Some(e)) => format!("{} · {}", format_episode_tag(s, e), picker.meta.id),
+            _ => picker.meta.id.clone(),
+        };
+
+        div()
+            .id("sources-picker-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.68))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| this.close_sources_picker(cx)))
+            .child(
+                v_flex()
+                    .id("sources-picker-card")
+                    .w(px(700.))
+                    .max_w_full()
+                    .max_h(px(660.))
+                    .rounded(px(18.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .px_5()
+                            .py_4()
+                            .border_b_1()
+                            .border_color(rgb(LINE))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(div().text_base().font_weight(FontWeight::BOLD).truncate().child(format!("Sources — {}", picker.meta.title)))
+                                    .child(div().text_xs().text_color(rgb(DIM)).truncate().child(subtitle)),
+                            )
+                            .child(
+                                Button::new("close-sources-picker")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Close)
+                                    .tooltip("Close")
+                                    .on_click(cx.listener(|this, _, _, cx| this.close_sources_picker(cx))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sources-picker-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .child(self.render_sources_picker_body(picker, cx)),
+                    ),
+            )
+    }
+
+    fn render_sources_picker_body(&self, picker: &SourcesPickerState, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .p_5()
+            .gap_4()
+            .when_some(picker.error.clone(), |d, err| {
+                d.child(div().text_sm().text_color(rgb(DANGER)).child(err))
+            })
+            .when_some(picker.notice.clone(), |d, msg| {
+                d.child(div().text_sm().text_color(rgb(ACCENT)).child(msg))
+            })
+            .when(picker.loading, |d| {
+                d.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .py_6()
+                        .child(Spinner::new().small().color(rgb(BRAND).into()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(DIM))
+                                .child("Searching PearTube, P2P magnet index, and configured indexers…"),
+                        ),
+                )
+            })
+            .when_some(picker.result.as_ref(), |d, res| {
+                let pt_rows = collect_peartube_source_rows(res);
+                let any_pt = !pt_rows.is_empty();
+                let any_ext = !res.candidates.is_empty();
+                let warn_msg = format_search_warnings(res);
+                d.when(any_pt, |col| {
+                    col.child(self.render_picker_peartube_section(&pt_rows, cx))
+                })
+                .when_some(warn_msg, |col, msg| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(WARN))
+                            .child(format!("Warnings: {msg}")),
+                    )
+                })
+                .when(any_ext, |col| {
+                    col.child(self.render_picker_external_section(res, picker, cx))
+                })
+                .when(!any_pt && !any_ext, |col| {
+                    col.child(
+                        v_flex()
+                            .p_5()
+                            .gap_2()
+                            .rounded(px(12.))
+                            .bg(rgb(BG))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("No streams or magnets found yet"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .child("PearTube's P2P magnet index and embedded BitTorrent engine are built in — add a Stremio, Torznab, or Zilean indexer (or a Debrid / Usenet provider) in Settings for more releases."),
+                            )
+                            .child(
+                                h_flex().pt_1().child(
+                                    Button::new("picker-open-settings")
+                                        .primary()
+                                        .small()
+                                        .label("Open Provider Settings")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.sources_picker = None;
+                                            this.open_settings(window, cx);
+                                        })),
+                                ),
+                            ),
+                    )
+                })
+            })
+    }
+
+    fn render_picker_peartube_section(
+        &self,
+        rows: &[PearTubeSourceItem],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        v_flex()
+            .gap_2()
+            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(ACCENT)).child("PEARTUBE NETWORK"))
+            .children(rows.iter().enumerate().map(|(i, row)| match row {
+                PearTubeSourceItem::Library(item) => {
+                    let item_clone = (**item).clone();
+                    let meta = format!(
+                        "{} · {}",
+                        format_bytes(item.size),
+                        if item.local { "Saved locally" } else { "Followed channel" }
+                    );
+                    h_flex()
+                        .id(SharedString::from(format!("pick-pt-lib-{i}")))
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .p_3()
+                        .rounded(px(12.))
+                        .bg(rgb(BG))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(item.title.clone()))
+                                .child(div().text_xs().text_color(rgb(DIM)).child(meta)),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("pick-pt-lib-play-{i}")))
+                                .primary()
+                                .small()
+                                .icon(Icon::new(Lucide::Play))
+                                .label("Play")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(client) = this.api_client() {
+                                        let entry = item_clone.clone().into_entry(&client);
+                                        this.sources_picker = None;
+                                        this.play(entry, 0, window, cx);
+                                    }
+                                })),
+                        )
+                        .into_any_element()
+                }
+                PearTubeSourceItem::Global(hit) => {
+                    let uri = hit.magnet_url.clone();
+                    let meta = format!("{} · {}", format_bytes(hit.size), plural(hit.relays as usize, "relay", "relays"));
+                    h_flex()
+                        .id(SharedString::from(format!("pick-pt-glob-{i}")))
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .p_3()
+                        .rounded(px(12.))
+                        .bg(rgb(BG))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(hit.title.clone()))
+                                .child(div().text_xs().text_color(rgb(DIM)).child(meta)),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("pick-pt-glob-play-{i}")))
+                                .primary()
+                                .small()
+                                .label("Open P2P")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sources_picker = None;
+                                    this.open_uri_or_key(uri.clone(), cx);
+                                })),
+                        )
+                        .into_any_element()
+                }
+            }))
+    }
+
+    fn render_picker_external_section(
+        &self,
+        res: &ExternalSearchResult,
+        picker: &SourcesPickerState,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let counts_line = format_counts_summary(&res.counts);
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child("STREAMS & MAGNETS"))
+                    .when_some(counts_line, |row, line| {
+                        row.child(div().text_xs().text_color(rgb(DIM)).child(line))
+                    }),
+            )
+            .children(res.candidates.iter().take(40).enumerate().map(|(i, cand)| {
+                let row_state = CandidateRowState {
+                    idx: i,
+                    id_prefix: "pick-ext",
+                    home_relay_configured: res.home_relay_configured,
+                    resolving_id: picker.resolving_id.as_deref(),
+                    saving_id: picker.saving_id.as_deref(),
+                    allow_local_fallback: picker.allow_local_fallback_id.as_deref() == Some(cand.id.as_str()),
+                };
+                self.render_candidate_row(cand, row_state, cx)
+            }))
+    }
+
+    fn render_candidate_row(
+        &self,
+        cand: &ExternalCandidate,
+        row: CandidateRowState<'_>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let detail_line = format_candidate_detail_line(cand);
+        let unplayable = !cand.is_playable();
+        let border_col = if cand.cached && !unplayable {
+            hsla(150. / 360., 0.65, 0.45, 0.35)
+        } else if is_p2p_magnet_candidate(cand) && !unplayable {
+            hsla(256. / 360., 0.8, 0.65, 0.30)
+        } else {
+            rgb(LINE).into()
+        };
+
+        v_flex()
+            .id(SharedString::from(format!("{}-{}", row.id_prefix, row.idx)))
+            .gap_2()
+            .p_3()
+            .rounded(px(12.))
+            .bg(if unplayable { rgb(BG) } else { rgb(CARD_ELEVATED) })
+            .border_1()
+            .border_color(border_col)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if unplayable { rgb(DIM) } else { rgb(INK) })
+                                    .truncate()
+                                    .child(cand.title.clone()),
+                            )
+                            .child(render_candidate_badges(cand))
+                            .when(!detail_line.is_empty(), |col| {
+                                col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(detail_line))
+                            }),
+                    )
+                    .child(self.render_candidate_row_actions(cand, row, cx)),
+            )
+    }
+
+    fn render_candidate_row_actions(
+        &self,
+        cand: &ExternalCandidate,
+        row: CandidateRowState<'_>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_resolving = row.resolving_id == Some(cand.id.as_str());
+        let is_saving = row.saving_id == Some(cand.id.as_str());
+        let any_resolving = row.resolving_id.is_some();
+        let any_saving = row.saving_id.is_some();
+        let unplayable = !cand.is_playable();
+        let cid_play = cand.id.clone();
+        let cid_save = cand.id.clone();
+        let cid_local = cand.id.clone();
+        let home_relay = row.home_relay_configured;
+        let idx = row.idx;
+        let prefix = row.id_prefix;
+
+        h_flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                Button::new(SharedString::from(format!("{prefix}-play-{idx}")))
+                    .primary()
+                    .small()
+                    .disabled(any_resolving || unplayable)
+                    .icon(Icon::new(Lucide::Play))
+                    .label(if is_resolving { "Opening…" } else { "Play" })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.play_sources_candidate(cid_play.clone(), window, cx);
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("{prefix}-save-{idx}")))
+                    .ghost()
+                    .small()
+                    .disabled(is_saving || any_saving || unplayable)
+                    .icon(Icon::new(Lucide::Download))
+                    .label(if is_saving {
+                        "Saving…"
+                    } else if home_relay {
+                        "Save to Home Relay"
+                    } else {
+                        "Save to PearTube"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.save_sources_candidate(cid_save.clone(), home_relay, cx);
+                    })),
+            )
+            .when(row.allow_local_fallback, |btns| {
+                btns.child(
+                    Button::new(SharedString::from(format!("{prefix}-save-local-{idx}")))
+                        .primary()
+                        .small()
+                        .disabled(is_saving || any_saving)
+                        .label("Save locally")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_sources_candidate(cid_local.clone(), false, cx);
+                        })),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::external_api::{
+        ExternalCandidate, ExternalGlobalMatch, ExternalLibraryEntry, ExternalPearTubeHit,
+        ExternalPearTubeMatches, ExternalSearchResult, PlayTargetMeta,
+    };
+
+    use super::{
+        PearTubeSourceItem, build_external_save_request, collect_peartube_source_rows,
+        format_candidate_detail_line, is_p2p_magnet_candidate,
+    };
+
+    #[test]
+    fn p2p_magnet_attribution_detects_source_kind_and_merged_indexer() {
+        let p2p = ExternalCandidate {
+            id: "c1".into(),
+            source_kind: "p2p-magnet".into(),
+            ..Default::default()
+        };
+        assert!(is_p2p_magnet_candidate(&p2p));
+
+        let merged = ExternalCandidate {
+            id: "c2".into(),
+            source_kind: "external-indexer".into(),
+            indexers: vec!["Torrentio".into(), "PearTube P2P".into()],
+            ..Default::default()
+        };
+        assert!(is_p2p_magnet_candidate(&merged));
+
+        let plain = ExternalCandidate {
+            id: "c3".into(),
+            source_kind: "external-indexer".into(),
+            indexers: vec!["Torrentio".into()],
+            ..Default::default()
+        };
+        assert!(!is_p2p_magnet_candidate(&plain));
+    }
+
+    #[test]
+    fn format_candidate_detail_line_includes_relays_file_idx_seeders_and_indexers() {
+        let cand = ExternalCandidate {
+            id: "c1".into(),
+            size_bytes: 4 * 1024 * 1024 * 1024,
+            relays: 3,
+            seeders: 12,
+            file_idx: Some(2),
+            indexers: vec!["PearTube P2P".into()],
+            cached_providers: vec!["realdebrid".into()],
+            ..Default::default()
+        };
+        let line = format_candidate_detail_line(&cand);
+        assert_eq!(line, "4.0 GB · 3 relays · 12 seeders · file #2 · PearTube P2P · realdebrid");
+    }
+
+    #[test]
+    fn collect_peartube_source_rows_prefers_peartube_hits_and_dedups() {
+        let with_hits = ExternalSearchResult {
+            peartube_hits: vec![
+                ExternalPearTubeHit {
+                    key: "lib-1".into(),
+                    title: "Movie Local".into(),
+                    source_kind: "peartube-library".into(),
+                    stream_url: "/v1/blob?key=lib-1".into(),
+                    ..Default::default()
+                },
+                ExternalPearTubeHit {
+                    key: "lib-1".into(),
+                    title: "Movie Local Dup".into(),
+                    source_kind: "peartube-library".into(),
+                    stream_url: "/v1/blob?key=lib-1".into(),
+                    ..Default::default()
+                },
+                ExternalPearTubeHit {
+                    key: "glob-1".into(),
+                    title: "Movie P2P".into(),
+                    source_kind: "peartube-global".into(),
+                    magnet_url: "peartube://watch/glob-1".into(),
+                    relays: 2,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let rows = collect_peartube_source_rows(&with_hits);
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[0], PearTubeSourceItem::Library(_)));
+        assert!(matches!(rows[1], PearTubeSourceItem::Global(_)));
+
+        let fallback = ExternalSearchResult {
+            peartube: ExternalPearTubeMatches {
+                library: vec![ExternalLibraryEntry {
+                    key: "lib-2".into(),
+                    title: "Lib 2".into(),
+                    ..Default::default()
+                }],
+                global: vec![ExternalGlobalMatch {
+                    key: "glob-2".into(),
+                    title: "Glob 2".into(),
+                    ..Default::default()
+                }],
+            },
+            ..Default::default()
+        };
+        let fb_rows = collect_peartube_source_rows(&fallback);
+        assert_eq!(fb_rows.len(), 2);
+        assert!(matches!(fb_rows[0], PearTubeSourceItem::Library(_)));
+        assert!(matches!(fb_rows[1], PearTubeSourceItem::Global(_)));
+    }
+
+    #[test]
+    fn build_external_save_request_strips_non_canonical_id_and_preserves_episode_meta() {
+        let non_canonical = PlayTargetMeta {
+            id: "deadbeef12345678".into(),
+            title: "Breaking Bad".into(),
+            year: Some(2008),
+            season: Some(1),
+            episode: Some(2),
+        };
+        let req1 = build_external_save_request(Some("tok".into()), Some("cand-1".into()), &non_canonical, "local");
+        assert_eq!(req1.id, None);
+        assert_eq!(req1.token.as_deref(), Some("tok"));
+        assert_eq!(req1.stream_token.as_deref(), Some("tok"));
+        assert_eq!(req1.season, Some(1));
+        assert_eq!(req1.episode, Some(2));
+        assert_eq!(req1.target.as_deref(), Some("local"));
+
+        let canonical = PlayTargetMeta {
+            id: "imdb:tt0903747:s01e02".into(),
+            title: "Breaking Bad".into(),
+            year: Some(2008),
+            season: Some(1),
+            episode: Some(2),
+        };
+        let req2 = build_external_save_request(None, Some("cand-2".into()), &canonical, "relay");
+        assert_eq!(req2.id.as_deref(), Some("imdb:tt0903747:s01e02"));
+        assert_eq!(req2.season, Some(1));
+        assert_eq!(req2.episode, Some(2));
+        assert_eq!(req2.target.as_deref(), Some("relay"));
+    }
+}

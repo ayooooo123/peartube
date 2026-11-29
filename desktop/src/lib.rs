@@ -3,6 +3,9 @@
 //! The GPUI window (src/main.rs) and test/desktop.e2e.js's smoke example both
 //! drive it. Android has its own app in android/.
 
+pub mod api;
+pub mod catalog;
+pub mod external_api;
 pub mod keychain;
 pub mod playback;
 pub mod settings;
@@ -10,4 +13,5 @@ pub mod settings;
 pub mod soundfont;
 #[forbid(unsafe_code)]
 pub mod thumbhash;
+pub mod video_queue;
 pub mod worker;

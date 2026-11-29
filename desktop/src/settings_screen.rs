@@ -1,6 +1,8 @@
 //! Progressive-disclosure Settings: human-first Channels & Playback up front,
 //! Advanced Network & Engine tucked quietly behind an expandable section.
 
+#![forbid(unsafe_code)]
+
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -16,12 +18,12 @@ use serde_json::json;
 
 use crate::api::{MetaSourceInfo, run_blocking};
 use crate::app::{PearTube, Screen};
+use crate::external_settings::ExternalSettingsState;
 use crate::list::{column, format_bytes};
 use crate::theme::{ACCENT, CARD, DANGER, DIM, LINE, WARN};
 
 pub struct SettingsForm {
     tracker: Entity<InputState>,
-    mnemonic: Entity<InputState>,
     sources: Entity<TextareaState>,
     relays: Entity<TextareaState>,
     bootstrap: Entity<TextareaState>,
@@ -40,8 +42,9 @@ pub struct SettingsForm {
     meta_busy: bool,
     meta_notice: Option<SharedString>,
     meta_error: Option<SharedString>,
+    pub external: ExternalSettingsState,
     lan: bool,
-    private_routing: bool,
+    pub private_routing: bool,
     cache_max_gb: u32,
     advanced_open: bool,
     error: Option<SharedString>,
@@ -93,16 +96,11 @@ impl SettingsForm {
         self.cache_max_gb = gb;
     }
 
-    pub fn clear_mnemonic(&mut self, window: &mut Window, cx: &mut Context<PearTube>) {
-        self.mnemonic.update(cx, |inp, cx| inp.set_value("", window, cx));
-    }
-
     pub fn new(settings: &Settings, window: &mut Window, cx: &mut Context<PearTube>) -> Self {
         let advanced_open = !settings.relay_through.is_empty() || !settings.bootstrap.is_empty() || settings.private_routing;
         let meta_sources = settings.meta_sources.iter().map(|s| meta_info_from_saved(s)).collect();
         SettingsForm {
             tracker: cx.new(|cx| InputState::new(window, cx).placeholder("Paste a 64-character channel key or peartube://channel/…").default_value(settings.tracker.clone())),
-            mnemonic: cx.new(|cx| InputState::new(window, cx).placeholder("12-word recovery phrase to link your channel on this Mac…").default_value(settings.mnemonic.clone())),
             sources: cx.new(|cx| TextareaState::new(window, cx).rows(4).placeholder("One peartube://channel/… link per line").default_value(settings.format_sources())),
             relays: cx.new(|cx| TextareaState::new(window, cx).rows(2).default_value(settings.relay_through.join(", "))),
             bootstrap: cx.new(|cx| TextareaState::new(window, cx).rows(2).default_value(settings.bootstrap.join(", "))),
@@ -121,6 +119,7 @@ impl SettingsForm {
             meta_busy: false,
             meta_notice: None,
             meta_error: None,
+            external: ExternalSettingsState::new(window, cx),
             lan: settings.lan_discovery,
             private_routing: settings.private_routing,
             cache_max_gb: settings.cache_max_gb,
@@ -130,7 +129,7 @@ impl SettingsForm {
     }
 }
 
-fn card_section(title: &'static str, subtitle: &'static str, body: impl IntoElement) -> Div {
+pub(crate) fn card_section(title: &'static str, subtitle: &'static str, body: impl IntoElement) -> Div {
     v_flex()
         .p_5()
         .gap_3()
@@ -147,7 +146,7 @@ fn card_section(title: &'static str, subtitle: &'static str, body: impl IntoElem
         .child(body)
 }
 
-fn inline_error(error: SharedString) -> Div {
+pub(crate) fn inline_error(error: SharedString) -> Div {
     div().text_sm().text_color(rgb(DANGER)).child(error)
 }
 
@@ -191,7 +190,7 @@ impl PearTube {
                         .when(!first_run, |this| this.child(self.render_account_devices_card(cx)))
                         .child(card_section(
                             "Channels & Account",
-                            "Follow creator channels, connect a primary channel key, or link your 12-word recovery phrase.",
+                            "Follow creator channels or connect a primary channel key. To pair devices, use Account & Devices above.",
                             v_flex()
                                 .gap_3()
                                 .child(
@@ -199,12 +198,6 @@ impl PearTube {
                                         .gap_1()
                                         .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child("Primary Channel Key (optional)"))
                                         .child(Input::new(&form.tracker).cleanable(true)),
-                                )
-                                .child(
-                                    v_flex()
-                                        .gap_1()
-                                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child("12-Word Recovery Phrase (link your account)"))
-                                        .child(Input::new(&form.mnemonic).cleanable(true)),
                                 )
                                 .child(
                                     v_flex()
@@ -217,7 +210,7 @@ impl PearTube {
                             let vault = &self.vault;
                             let busy = self.vault_busy;
                             let status_text = if !vault.configured {
-                                "Not enabled — recovery phrase is stored unencrypted on this Mac.".to_string()
+                                "Not enabled — account keys are stored unencrypted on this Mac.".to_string()
                             } else if vault.locked {
                                 if vault.pending_count > 0 {
                                     format!(
@@ -236,7 +229,7 @@ impl PearTube {
                                     .collect::<Vec<_>>()
                                     .join(", ");
                                 if labels.is_empty() {
-                                    "Unlocked — protected in macOS Keychain.".to_string()
+                                    "Unlocked — protected with Touch ID / macOS Keychain.".to_string()
                                 } else {
                                     format!("Unlocked · {labels}")
                                 }
@@ -250,7 +243,7 @@ impl PearTube {
                             };
                             this.child(card_section(
                                 "Vault & Keychain Lock",
-                                "Encrypts your 12-word recovery phrase in vault.enc using Touch ID / macOS Keychain and clears keys from RAM on lock or quit.",
+                                "Encrypts your derived master account key in vault.enc with Touch ID / macOS Keychain, moves personal state into encrypted Account Sync, and clears keys from RAM on lock or quit. Recovery phrases are shown once at setup and never stored.",
                                 v_flex()
                                     .gap_3()
                                     .when_some(self.vault_error.clone(), |t, err| t.child(inline_error(err)))
@@ -394,6 +387,7 @@ impl PearTube {
                             ))
                         })
                         .when(!first_run, |this| this.child(self.render_meta_card(form, cx)))
+                        .when(!first_run, |this| this.child(self.render_external_settings_card(form, cx)))
                         .child(card_section(
                             "Storage Contribution",
                             "How much playback cache this Mac keeps to help the network. Applies immediately; the film you are watching always keeps a window around the playhead.",
@@ -508,9 +502,9 @@ impl PearTube {
     fn save_settings(&mut self, cx: &mut Context<Self>) {
         let require_channel = !self.settings.is_onboarded();
         let prev_sources = self.settings.sources.clone();
+        let prev_meta = self.settings.meta_sources.clone();
         let Screen::Settings(form) = &mut self.screen else { return };
         let tracker = form.tracker.read(cx).value();
-        let mnemonic = form.mnemonic.read(cx).value();
         let sources = form.sources.read(cx).value();
         let relay_through = form.relays.read(cx).value();
         let bootstrap = form.bootstrap.read(cx).value();
@@ -523,7 +517,6 @@ impl PearTube {
 
         let raw = json!({
             "tracker": tracker,
-            "mnemonic": mnemonic,
             "sources": sources,
             "relayThrough": relay_through,
             "bootstrap": bootstrap,
@@ -541,9 +534,10 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
+                let vaulted = this.vault.configured;
                 let saved = normalized.and_then(|mut new| {
                     new.onboarding_completed = true;
-                    new.save().map(|()| new)
+                    new.save_for_vault(vaulted).map(|()| new)
                 });
                 match saved {
                     Err(err) => {
@@ -553,7 +547,7 @@ impl PearTube {
                         }
                     }
                     Ok(new) => {
-                        this.push_settings_to_account(&prev_sources, &new, cx);
+                        this.push_settings_to_account(&prev_sources, &prev_meta, &new, cx);
                         this.settings = new.clone();
                         this.status = None;
                         this.entries.clear();
@@ -891,11 +885,13 @@ impl PearTube {
                                 .update(cx, |inp, cx| inp.set_value("", window, cx));
                             form.meta_error = None;
                             form.meta_notice = Some("Metadata source added.".into());
+                            let prev_meta = this.settings.meta_sources.clone();
                             this.settings.meta_sources = saved_meta_uris(&state.sources);
                             this.settings.seed_full_metadata = state.seed_full_metadata;
-                            if let Err(err) = this.settings.save() {
+                            if let Err(err) = this.settings.save_for_vault(this.vault.configured) {
                                 form.meta_error = Some(err.into());
                             }
+                            this.push_meta_sources_to_account(&prev_meta, &this.settings.meta_sources, cx);
                             this.clear_failed_thumbs_and_prefetch(cx);
                         }
                         Err(err) => {
@@ -939,10 +935,12 @@ impl PearTube {
                             form.meta_sources = state.sources.clone();
                             form.meta_error = None;
                             form.meta_notice = Some("Metadata source removed.".into());
+                            let prev_meta = this.settings.meta_sources.clone();
                             this.settings.meta_sources = saved_meta_uris(&state.sources);
-                            if let Err(err) = this.settings.save() {
+                            if let Err(err) = this.settings.save_for_vault(this.vault.configured) {
                                 form.meta_error = Some(err.into());
                             }
+                            this.push_meta_sources_to_account(&prev_meta, &this.settings.meta_sources, cx);
                         }
                         Err(err) => {
                             form.meta_error = Some(err.into());
@@ -974,7 +972,7 @@ impl PearTube {
             }
             form.meta_error = None;
             form.meta_notice = None;
-            if let Err(err) = self.settings.save() {
+            if let Err(err) = self.settings.save_for_vault(self.vault.configured) {
                 form.meta_error = Some(err.into());
             }
         }
@@ -1010,7 +1008,7 @@ impl PearTube {
                             if !this.settings.private_routing {
                                 this.settings.p2p_only_metadata = state.p2p_only_metadata;
                             }
-                            if let Err(err) = this.settings.save() {
+                            if let Err(err) = this.settings.save_for_vault(this.vault.configured) {
                                 form.meta_error = Some(err.into());
                             } else {
                                 form.meta_notice = Some("Metadata settings saved.".into());

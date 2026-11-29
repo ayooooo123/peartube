@@ -20,7 +20,7 @@ use crate::app::{DetailView, ListenTab, PearTube, Room, TrackSortCol};
 use crate::catalog::{AlbumTile, ArtistGroup, TrackRow, fold, is_saved, plural};
 use crate::list::{column, format_bytes, grid_columns};
 use crate::music::TrackItem;
-use crate::sleeves::{album_sleeve, artist_sleeve_stack};
+use crate::sleeves::{album_sleeve_with_cover, artist_sleeve_stack_with_covers};
 use crate::theme::{BRAND, CARD, CARD_ELEVATED, DIM, INK, LINE};
 
 fn track_quality_info(row: &TrackRow) -> Option<(u32, &'static str)> {
@@ -365,7 +365,13 @@ impl PearTube {
                     .relative()
                     .rounded(px(12.))
                     .when(is_playing_album, |d| d.border_2().border_color(rgb(BRAND)))
-                    .child(album_sleeve(album.hue, album.seed, &album.monogram, 164.))
+                    .child(album_sleeve_with_cover(
+                        album.hue,
+                        album.seed,
+                        &album.monogram,
+                        self.album_cover(&album.artist, &album.album),
+                        164.,
+                    ))
                     .child(
                         div()
                             .absolute()
@@ -448,7 +454,7 @@ impl PearTube {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_detail(DetailView::Artist(k.clone()), cx);
             }))
-            .child(artist_sleeve_stack(&artist.sleeves, 164.))
+            .child(artist_sleeve_stack_with_covers(&self.artist_sleeves_with_covers(artist), 164.))
             .child(
                 v_flex()
                     .gap_0p5()
@@ -817,7 +823,13 @@ impl PearTube {
                 h_flex()
                     .items_start()
                     .gap_6()
-                    .child(album_sleeve(album.hue, album.seed, &album.monogram, 196.))
+                    .child(album_sleeve_with_cover(
+                        album.hue,
+                        album.seed,
+                        &album.monogram,
+                        self.album_cover(&album.artist, &album.album),
+                        196.,
+                    ))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1015,7 +1027,13 @@ impl PearTube {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_detail(DetailView::Album(ok.clone()), cx);
                                         }))
-                                        .child(album_sleeve(other.hue, other.seed, &other.monogram, 136.))
+                                        .child(album_sleeve_with_cover(
+                                            other.hue,
+                                            other.seed,
+                                            &other.monogram,
+                                            self.album_cover(&other.artist, &other.album),
+                                            136.,
+                                        ))
                                         .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(other.album))
                                 })),
                         ),
@@ -1076,7 +1094,7 @@ impl PearTube {
                 h_flex()
                     .items_center()
                     .gap_6()
-                    .child(artist_sleeve_stack(&artist.sleeves, 148.))
+                    .child(artist_sleeve_stack_with_covers(&self.artist_sleeves_with_covers(&artist), 148.))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1143,7 +1161,13 @@ impl PearTube {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_detail(DetailView::Album(ak.clone()), cx);
                                     }))
-                                    .child(album_sleeve(alb.hue, alb.seed, &alb.monogram, 148.))
+                                    .child(album_sleeve_with_cover(
+                                        alb.hue,
+                                        alb.seed,
+                                        &alb.monogram,
+                                        self.album_cover(&alb.artist, &alb.album),
+                                        148.,
+                                    ))
                                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(alb.album))
                                     .child(div().text_xs().text_color(rgb(DIM)).child(plural(alb.items.len(), "track", "tracks")))
                             })),

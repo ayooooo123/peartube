@@ -44,8 +44,8 @@ fn gf_tables() -> ([u8; 512], [u8; 256]) {
     let mut exp = [0u8; 512];
     let mut log = [0u8; 256];
     let mut x: u16 = 1;
-    for i in 0..255 {
-        exp[i] = x as u8;
+    for (i, slot) in exp.iter_mut().enumerate().take(255) {
+        *slot = x as u8;
         log[x as usize] = i as u8;
         x <<= 1;
         if (x & 0x100) != 0 {
@@ -63,9 +63,8 @@ fn rs_remainder(data: &[u8], degree: usize, exp: &[u8; 512], log: &[u8; 256]) ->
         if a == 0 || b == 0 { 0 } else { exp[log[a as usize] as usize + log[b as usize] as usize] }
     };
     let mut poly = vec![1u8];
-    for i in 0..degree {
+    for &root in exp.iter().take(degree) {
         let mut next = vec![0u8; poly.len() + 1];
-        let root = exp[i];
         for (j, &p) in poly.iter().enumerate() {
             next[j] ^= p;
             next[j + 1] ^= gf_mul(p, root);
@@ -247,7 +246,7 @@ pub fn encode_qr(text: &str) -> Option<(usize, Vec<u8>)> {
     let pos = align_coords(ver);
     for (i, &cx) in pos.iter().enumerate() {
         for (j, &cy) in pos.iter().enumerate() {
-            if (i == 0 && j == 0) || (i == 0 && j + 1 == pos.len()) || (i + 1 == pos.len() && j == 0) {
+            if (j + 1 == pos.len() || j == 0) && i == 0 || (i + 1 == pos.len() && j == 0) {
                 continue;
             }
             for dy in -2..=2 {

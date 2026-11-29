@@ -55,8 +55,12 @@ val workletTask = tasks.register<TvWorkletTask>("worklet") {
     repo.set(checkout)
     sources.from(
         File(checkout, "android/worklet.mjs"),
-        File(worklet, "worker.js"), File(worklet, "build.mjs"), File(worklet, "pack.cjs"), File(worklet, "imports.json"), fileTree(File(worklet, "crypto")),
+        File(worklet, "worker.js"), File(worklet, "addons.js"), File(worklet, "build.mjs"), File(worklet, "pack.cjs"), File(worklet, "imports.json"), fileTree(File(worklet, "crypto")),
         fileTree(File(worklet, "vendor/bare-kit/android-v8/arm64-v8a")),
+        File(checkout, "packages/peartube-torrent-bare/package.json"),
+        File(checkout, "packages/peartube-torrent-bare/binding.js"),
+        fileTree(File(checkout, "packages/peartube-torrent-bare/js")),
+        fileTree(File(checkout, "packages/peartube-torrent-bare/prebuilds/android-arm64")),
         fileTree(File(checkout, "src")), File(checkout, "package.json"), File(checkout, "package-lock.json"),
     )
     assetsDir.set(layout.buildDirectory.dir("worklet/assets"))
@@ -137,7 +141,13 @@ android {
 
     sourceSets {
         getByName("main") {
-            java.srcDirs("src/main/kotlin", "../app/src/main/java", "../app/src/main/kotlin/com/peartube/app/player", "../app/src/main/kotlin/com/peartube/shared")
+            java.srcDirs(
+                "src/main/kotlin",
+                "../app/src/main/java",
+                "../app/src/main/kotlin/com/peartube/app/player",
+                "../app/src/main/kotlin/com/peartube/shared",
+                layout.buildDirectory.dir("generated/shared-app/kotlin"),
+            )
             res.srcDirs("src/main/res", "../app/src/main/res")
         }
     }
@@ -192,6 +202,46 @@ kotlin {
     }
 }
 
+abstract class TvSharedAppTask : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sharedFiles: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outDir: DirectoryProperty
+
+    @TaskAction
+    fun run() {
+        val pkgDir = outDir.get().asFile.resolve("com/peartube/app")
+        pkgDir.deleteRecursively()
+        pkgDir.mkdirs()
+        sharedFiles.files.forEach { src ->
+            src.copyTo(pkgDir.resolve(src.name), overwrite = true)
+        }
+    }
+}
+
+val sharedAppDir = File(checkout, "android/app/src/main/kotlin/com/peartube/app")
+val sharedAppTask = tasks.register<TvSharedAppTask>("syncSharedAppModels") {
+    sharedFiles.from(
+        sharedAppDir.resolve("Model.kt"),
+        sharedAppDir.resolve("LibraryCatalog.kt"),
+        sharedAppDir.resolve("LoopbackApi.kt"),
+        sharedAppDir.resolve("ExternalStreamingApi.kt"),
+        sharedAppDir.resolve("ExternalDiscoveryApi.kt"),
+        sharedAppDir.resolve("ThumbHash.kt"),
+        sharedAppDir.resolve("MusicPlayer.kt"),
+        sharedAppDir.resolve("LocalStreamProxy.kt"),
+        sharedAppDir.resolve("SoundFont.kt"),
+        sharedAppDir.resolve("SmartAcquire.kt"),
+    )
+    outDir.set(layout.buildDirectory.dir("generated/shared-app/kotlin"))
+}
+
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    dependsOn(sharedAppTask)
+}
+
 androidComponents {
     onVariants { variant ->
         if (engine == "js") {
@@ -231,4 +281,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-process:2.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.3")
     implementation("com.google.zxing:core:3.5.3")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

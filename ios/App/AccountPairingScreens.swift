@@ -58,6 +58,13 @@ private func countdownLabel(expiresAtMs: Double, now: Date) -> String? {
 @MainActor
 struct WelcomeGateView: View {
     @ObservedObject var model: AppModel
+    @State private var confirmedBackup = false
+    @State private var copiedPhrase = false
+
+    private let wordColumns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10)
+    ]
 
     var body: some View {
         ZStack {
@@ -70,90 +77,219 @@ struct WelcomeGateView: View {
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                Spacer(minLength: 24)
+            if let draft = model.onboardingPhrase {
+                recoveryPhraseStep(draft)
+            } else {
+                welcomeLandingStep
+            }
+        }
+        .onChange(of: model.onboardingPhrase) { _, next in
+            if next == nil {
+                confirmedBackup = false
+                copiedPhrase = false
+            }
+        }
+    }
 
-                VStack(spacing: 18) {
+    private var welcomeLandingStep: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 24)
+
+            VStack(spacing: 18) {
+                ZStack {
+                    Circle()
+                        .fill(PTColor.brand.opacity(0.18))
+                        .frame(width: 86, height: 86)
+                    Circle()
+                        .strokeBorder(PTColor.brand.opacity(0.45), lineWidth: 1.5)
+                        .frame(width: 86, height: 86)
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 42))
+                        .foregroundStyle(PTColor.ink)
+                }
+
+                VStack(spacing: 8) {
+                    Text("Welcome to PearTube")
+                        .font(.largeTitle.weight(.bold))
+                        .foregroundStyle(PTColor.ink)
+                        .multilineTextAlignment(.center)
+                        .accessibilityIdentifier("welcome.title")
+
+                    Text("Your private peer-to-peer media library, synced directly across your devices.")
+                        .font(.callout)
+                        .foregroundStyle(PTColor.dim)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                }
+            }
+
+            Spacer(minLength: 28)
+
+            VStack(alignment: .leading, spacing: 14) {
+                featureRow(
+                    icon: "person.badge.key.fill",
+                    title: "Own your channel",
+                    detail: "Publish, follow, and stream directly over Holepunch with no central account."
+                )
+                featureRow(
+                    icon: "lock.shield.fill",
+                    title: "Private encrypted sync",
+                    detail: "Followed channels, watch progress, music queues, and creators sync end-to-end."
+                )
+                featureRow(
+                    icon: "qrcode",
+                    title: "Direct device pairing",
+                    detail: "Link phones, Macs, and home relays with a 5-minute blind QR code and 4-digit check."
+                )
+            }
+            .padding(18)
+            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.panel))
+            .overlay(RoundedRectangle(cornerRadius: PTRadius.panel).strokeBorder(PTColor.line, lineWidth: 1))
+
+            Spacer(minLength: 28)
+
+            VStack(spacing: 12) {
+                Button {
+                    Task { await model.beginNewChannelOnboarding() }
+                } label: {
+                    HStack(spacing: 8) {
+                        if model.onboardingBusy || model.busy { ProgressView().tint(PTColor.bg) }
+                        Text("Start a new channel")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(PTPrimaryButtonStyle())
+                .disabled(model.onboardingBusy || model.busy)
+                .accessibilityIdentifier("welcome.startNew")
+
+                Button {
+                    model.pairError = nil
+                    model.linkDeviceInitialCode = ""
+                    model.showLinkDevice = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "link.badge.plus")
+                        Text("Link to an existing device")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(PTQuietButtonStyle())
+                .disabled(model.onboardingBusy || model.busy)
+                .accessibilityIdentifier("welcome.linkExisting")
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 28)
+    }
+
+    private func recoveryPhraseStep(_ draft: RecoveryPhraseDraft) -> some View {
+        ScrollView {
+            VStack(spacing: 20) {
+                VStack(spacing: 12) {
                     ZStack {
                         Circle()
                             .fill(PTColor.brand.opacity(0.18))
-                            .frame(width: 86, height: 86)
+                            .frame(width: 64, height: 64)
                         Circle()
                             .strokeBorder(PTColor.brand.opacity(0.45), lineWidth: 1.5)
-                            .frame(width: 86, height: 86)
-                        Image(systemName: "play.circle.fill")
-                            .font(.system(size: 42))
+                            .frame(width: 64, height: 64)
+                        Image(systemName: "key.fill")
+                            .font(.system(size: 26))
                             .foregroundStyle(PTColor.ink)
                     }
 
-                    VStack(spacing: 8) {
-                        Text("Welcome to PearTube")
-                            .font(.largeTitle.weight(.bold))
-                            .foregroundStyle(PTColor.ink)
-                            .multilineTextAlignment(.center)
-                            .accessibilityIdentifier("welcome.title")
+                    Text("Save Your Recovery Phrase")
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(PTColor.ink)
+                        .multilineTextAlignment(.center)
+                        .accessibilityIdentifier("welcome.phrase.title")
 
-                        Text("Your private peer-to-peer media library, synced directly across your devices.")
-                            .font(.callout)
-                            .foregroundStyle(PTColor.dim)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 12)
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(PTColor.warn)
+                            .padding(.top, 2)
+                        Text("Shown once only — write it down now; PearTube never stores these words.")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(PTColor.ink)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PTColor.warn.opacity(0.12), in: RoundedRectangle(cornerRadius: PTRadius.card))
+                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.warn.opacity(0.45), lineWidth: 1))
+                    .accessibilityIdentifier("welcome.phrase.warning")
+                }
+
+                LazyVGrid(columns: wordColumns, spacing: 10) {
+                    ForEach(Array(draft.words.enumerated()), id: \.offset) { idx, word in
+                        HStack(spacing: 8) {
+                            Text("\(idx + 1).")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(PTColor.dim)
+                                .frame(width: 22, alignment: .trailing)
+                            Text(word)
+                                .font(.callout.monospaced().weight(.semibold))
+                                .foregroundStyle(PTColor.ink)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
+                        .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                        .accessibilityIdentifier("welcome.phrase.word.\(idx + 1)")
                     }
                 }
+                .accessibilityIdentifier("welcome.phrase.grid")
 
-                Spacer(minLength: 28)
-
-                VStack(alignment: .leading, spacing: 14) {
-                    featureRow(
-                        icon: "person.badge.key.fill",
-                        title: "Own your channel",
-                        detail: "Publish, follow, and stream directly over Holepunch with no central account."
-                    )
-                    featureRow(
-                        icon: "lock.shield.fill",
-                        title: "Private encrypted sync",
-                        detail: "Followed channels, watch progress, music queues, and creators sync end-to-end."
-                    )
-                    featureRow(
-                        icon: "qrcode",
-                        title: "Direct device pairing",
-                        detail: "Link phones, Macs, and home relays with a 5-minute blind QR code and 4-digit check."
-                    )
+                Button {
+                    UIPasteboard.general.string = draft.mnemonic
+                    copiedPhrase = true
+                    model.notice = "Copied 12-word recovery phrase"
+                } label: {
+                    Label(copiedPhrase ? "Copied Recovery Phrase" : "Copy 12-Word Phrase", systemImage: copiedPhrase ? "checkmark" : "doc.on.doc")
+                        .frame(maxWidth: .infinity)
                 }
-                .padding(18)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.panel))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.panel).strokeBorder(PTColor.line, lineWidth: 1))
+                .buttonStyle(PTQuietButtonStyle(compact: true))
+                .accessibilityIdentifier("welcome.phrase.copy")
 
-                Spacer(minLength: 28)
+                Toggle(isOn: $confirmedBackup) {
+                    Text("I wrote down these 12 words and understand they will not be shown again.")
+                        .font(.footnote)
+                        .foregroundStyle(PTColor.ink)
+                }
+                .tint(PTColor.brand)
+                .padding(14)
+                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                .accessibilityIdentifier("welcome.phrase.confirm")
 
-                VStack(spacing: 12) {
+                VStack(spacing: 10) {
                     Button {
-                        Task { await model.startNewChannelFromWelcome() }
+                        Task { await model.confirmNewChannelPhraseAndStart() }
                     } label: {
                         HStack(spacing: 8) {
-                            if model.busy { ProgressView().tint(PTColor.bg) }
-                            Text("Start a new channel")
+                            if model.onboardingBusy || model.busy { ProgressView().tint(PTColor.bg) }
+                            Text("Create channel")
                         }
                         .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(PTPrimaryButtonStyle())
-                    .disabled(model.busy)
-                    .accessibilityIdentifier("welcome.startNew")
+                    .disabled(!confirmedBackup || model.onboardingBusy || model.busy)
+                    .accessibilityIdentifier("welcome.phrase.create")
 
                     Button {
-                        model.pairError = nil
-                        model.linkDeviceInitialCode = ""
-                        model.showLinkDevice = true
+                        confirmedBackup = false
+                        copiedPhrase = false
+                        model.cancelNewChannelPhrase()
                     } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "link.badge.plus")
-                            Text("Link to an existing device")
-                        }
-                        .frame(maxWidth: .infinity)
+                        Text("Back")
+                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(PTQuietButtonStyle())
-                    .disabled(model.busy)
-                    .accessibilityIdentifier("welcome.linkExisting")
+                    .buttonStyle(PTQuietButtonStyle(compact: true))
+                    .disabled(model.onboardingBusy || model.busy)
+                    .accessibilityIdentifier("welcome.phrase.back")
                 }
             }
             .padding(.horizontal, 24)
@@ -176,6 +312,140 @@ struct WelcomeGateView: View {
                     .foregroundStyle(PTColor.dim)
             }
         }
+    }
+}
+
+// MARK: - Full-Screen Vault Lock Gate
+
+@MainActor
+struct VaultLockGateView: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var player: NativePlayer
+    @ObservedObject var music: MusicController
+
+    private var activePlaybackNote: String? {
+        let casting = !model.session.isEmpty
+        if music.isPlaying && casting {
+            return "Audio playback and casting continue in the background."
+        }
+        if music.isPlaying {
+            return "Audio playback continues in the background."
+        }
+        if casting {
+            return "Cast session continues in the background."
+        }
+        if player.state.playing {
+            return "Playback continues in the background."
+        }
+        return nil
+    }
+
+    var body: some View {
+        ZStack {
+            PTColor.bg.ignoresSafeArea()
+            RadialGradient(
+                colors: [PTColor.brand.opacity(0.22), PTColor.bg.opacity(0)],
+                center: .top,
+                startRadius: 20,
+                endRadius: 420
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 24) {
+                Spacer()
+
+                ZStack {
+                    Circle()
+                        .fill(PTColor.brand.opacity(0.18))
+                        .frame(width: 88, height: 88)
+                    Circle()
+                        .strokeBorder(PTColor.brand.opacity(0.45), lineWidth: 1.5)
+                        .frame(width: 88, height: 88)
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 40))
+                        .foregroundStyle(PTColor.ink)
+                }
+
+                VStack(spacing: 8) {
+                    Text("PearTube is Locked")
+                        .font(.title.weight(.bold))
+                        .foregroundStyle(PTColor.ink)
+                        .multilineTextAlignment(.center)
+                        .accessibilityIdentifier("vault.gate.title")
+
+                    Text("Unlock with \(VaultKeychain.biometryLabel) or your device passcode to access your private library and synced account.")
+                        .font(.callout)
+                        .foregroundStyle(PTColor.dim)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                }
+
+                if model.vaultStatus.pendingCount > 0 {
+                    HStack(spacing: 10) {
+                        Image(systemName: "tray.full.fill")
+                            .foregroundStyle(PTColor.brandRing)
+                        Text("\(plural(model.vaultStatus.pendingCount, "pending sealed update", "pending sealed updates")) ready to apply on unlock")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(PTColor.ink)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                    .accessibilityIdentifier("vault.gate.pending")
+                }
+
+                if let note = activePlaybackNote {
+                    HStack(spacing: 10) {
+                        Image(systemName: "waveform")
+                            .foregroundStyle(PTColor.ok)
+                        Text(note)
+                            .font(.footnote)
+                            .foregroundStyle(PTColor.dim)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                    .accessibilityIdentifier("vault.gate.playbackNote")
+                }
+
+                if let vaultError = model.vaultError {
+                    Text(vaultError)
+                        .font(.callout)
+                        .foregroundStyle(PTColor.bad)
+                        .multilineTextAlignment(.center)
+                        .padding(14)
+                        .frame(maxWidth: .infinity)
+                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.bad.opacity(0.4), lineWidth: 1))
+                        .accessibilityIdentifier("vault.gate.error")
+                }
+
+                Spacer()
+
+                Button {
+                    Task { await model.unlockVaultWithBiometrics() }
+                } label: {
+                    HStack(spacing: 8) {
+                        if model.vaultBusy {
+                            ProgressView().tint(PTColor.bg)
+                        } else {
+                            Image(systemName: "faceid")
+                        }
+                        Text("Unlock with \(VaultKeychain.biometryLabel) / Passcode")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(PTPrimaryButtonStyle())
+                .disabled(model.vaultBusy || model.busy)
+                .accessibilityIdentifier("vault.gate.unlock")
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 32)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("vault.gate")
     }
 }
 

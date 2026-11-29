@@ -44,6 +44,7 @@ struct WatchScreen: View {
     @State private var kind: WatchKindFilter = .all
     @State private var savedOnly = false
     @State private var coverTile: LibraryTile?
+    @State private var showPendingQueue = false
 
     private func matchesSource(_ tile: LibraryTile) -> Bool {
         guard !model.sourceFilter.isEmpty else { return true }
@@ -90,6 +91,22 @@ struct WatchScreen: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 8)
+                    if model.videoQueueIndex == nil && !model.videoQueue.isEmpty {
+                        Button {
+                            showPendingQueue = true
+                        } label: {
+                            Label("Queue (\(model.videoQueue.count))", systemImage: "list.bullet")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(PTColor.brandRing)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(PTColor.brand.opacity(0.18), in: Capsule())
+                                .overlay(Capsule().strokeBorder(PTColor.brand.opacity(0.6), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Up Next Queue")
+                        .accessibilityIdentifier("watch.queue")
+                    }
                     if !allFilteredVideos.isEmpty {
                         Button {
                             model.playRandomVideo(from: allFilteredVideos)
@@ -203,13 +220,26 @@ struct WatchScreen: View {
                 model: model,
                 onPlay: { entry in
                     coverTile = nil
-                    model.play(entry)
+                    if tile.kind == .show {
+                        model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
+                    } else {
+                        model.play(entry)
+                    }
+                },
+                onShuffle: {
+                    coverTile = nil
+                    model.startShowQueue(for: tile, shuffle: true)
                 },
                 onDetails: { selected in
                     coverTile = nil
                     onNavigate(.title(selected.key))
                 }
             )
+        }
+        .sheet(isPresented: $showPendingQueue) {
+            VideoQueueSheet(model: model)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
     }
 
@@ -297,7 +327,13 @@ struct WatchScreen: View {
                 }
 
                 PTWrapLayout(spacing: 8, rowSpacing: 8) {
-                    Button { model.play(entry) } label: {
+                    Button {
+                        if tile.kind == .show {
+                            model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
+                        } else {
+                            model.play(entry)
+                        }
+                    } label: {
                         Label(isContinue ? "Continue" : "Play", systemImage: "play.fill")
                     }
                     .buttonStyle(PTHeroPrimaryButtonStyle(compact: true))
@@ -350,7 +386,13 @@ struct WatchScreen: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(alignment: .top, spacing: 12) {
                                 ForEach(continueVideos.prefix(10), id: \.entry.key) { item in
-                                    Button { model.play(item.entry) } label: {
+                                    Button {
+                                        if item.tile.kind == .show {
+                                            model.startShowQueue(for: item.tile, startingAt: item.entry, shuffle: false)
+                                        } else {
+                                            model.play(item.entry)
+                                        }
+                                    } label: {
                                         VStack(alignment: .leading, spacing: 6) {
                                             WideArtView(
                                                 title: item.tile.title,
@@ -852,11 +894,13 @@ private struct VideoCoverSheet: View {
     let tile: LibraryTile
     @ObservedObject var model: AppModel
     let onPlay: (MediaEntry) -> Void
+    let onShuffle: () -> Void
     let onDetails: (LibraryTile) -> Void
     @Environment(\.dismiss) private var dismiss
 
     private var primaryEntry: MediaEntry? { model.primaryEntry(for: tile) }
     private var progress: WatchProgress? { primaryEntry.flatMap { model.history[$0.key] } }
+    private var showEpisodeCount: Int { tile.kind == .show ? model.showQueueItems(for: tile).count : 0 }
 
     var body: some View {
         NavigationStack {
@@ -930,12 +974,38 @@ private struct VideoCoverSheet: View {
                         }
                     }
 
-                    HStack(spacing: 10) {
+                    PTWrapLayout(spacing: 10, rowSpacing: 8) {
                         if let entry = primaryEntry, !entry.locked {
                             Button { onPlay(entry) } label: {
                                 Label(progress?.partial == true ? "Continue" : "Play", systemImage: "play.fill")
                             }
                             .buttonStyle(PTPrimaryButtonStyle())
+
+                            if showEpisodeCount > 1 {
+                                Button { onShuffle() } label: {
+                                    Label("Shuffle", systemImage: "shuffle")
+                                }
+                                .buttonStyle(PTQuietButtonStyle())
+                            } else {
+                                Button {
+                                    let poster = model.posterURL(imdb: tile.imdb)?.absoluteString
+                                    model.enqueueVideo(VideoQueueItem.fromEntry(entry, title: tile.title, posterUrl: poster), playNext: false)
+                                    dismiss()
+                                } label: {
+                                    Label("Add to Queue", systemImage: "text.append")
+                                }
+                                .buttonStyle(PTQuietButtonStyle())
+                            }
+
+                            if tile.kind == .movie || tile.kind == .show {
+                                Button {
+                                    dismiss()
+                                    model.openSourcesForEntry(entry, tile: tile)
+                                } label: {
+                                    Label("Sources", systemImage: "globe")
+                                }
+                                .buttonStyle(PTQuietButtonStyle())
+                            }
                         }
 
                         Button("Details") { onDetails(tile) }
@@ -1292,7 +1362,13 @@ struct VideoPosterCard: View {
                 .accessibilityIdentifier("library.title.\(tile.key)")
 
                 if let entry = primaryEntry, !entry.locked {
-                    Button { model.play(entry) } label: {
+                    Button {
+                        if tile.kind == .show {
+                            model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
+                        } else {
+                            model.play(entry)
+                        }
+                    } label: {
                         Image(systemName: "play.fill")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(PTColor.bg)
@@ -1325,6 +1401,38 @@ struct VideoPosterCard: View {
             .buttonStyle(.plain)
         }
         .frame(width: width, alignment: .leading)
+        .contextMenu {
+            if let entry = primaryEntry, !entry.locked {
+                Button("Play", systemImage: "play.fill") {
+                    if tile.kind == .show {
+                        model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
+                    } else {
+                        model.play(entry)
+                    }
+                }
+                if tile.kind == .show && model.showQueueItems(for: tile).count > 1 {
+                    Button("Shuffle", systemImage: "shuffle") {
+                        model.startShowQueue(for: tile, shuffle: true)
+                    }
+                }
+                Button("Play Next", systemImage: "text.insert") {
+                    let poster = model.posterURL(imdb: tile.imdb)?.absoluteString
+                    model.enqueueVideo(VideoQueueItem.fromEntry(entry, title: tile.kind == .show ? nil : tile.title, posterUrl: poster), playNext: true)
+                }
+                Button("Add to Queue", systemImage: "text.append") {
+                    let poster = model.posterURL(imdb: tile.imdb)?.absoluteString
+                    model.enqueueVideo(VideoQueueItem.fromEntry(entry, title: tile.kind == .show ? nil : tile.title, posterUrl: poster), playNext: false)
+                }
+                if tile.kind == .movie || tile.kind == .show {
+                    Button("Sources", systemImage: "list.bullet") {
+                        model.openSourcesForEntry(entry, tile: tile)
+                    }
+                }
+            }
+            Button("Details", systemImage: "info.circle") {
+                onNavigate(.title(tile.key))
+            }
+        }
     }
 }
 
@@ -1381,6 +1489,20 @@ struct ClipWideCard: View {
             .buttonStyle(.plain)
         }
         .frame(width: width, alignment: .leading)
+        .contextMenu {
+            if let entry = tile.firstEntry, !entry.locked {
+                Button("Play", systemImage: "play.fill") { model.play(entry) }
+                Button("Play Next", systemImage: "text.insert") {
+                    model.enqueueVideo(VideoQueueItem.fromEntry(entry, title: tile.title), playNext: true)
+                }
+                Button("Add to Queue", systemImage: "text.append") {
+                    model.enqueueVideo(VideoQueueItem.fromEntry(entry, title: tile.title), playNext: false)
+                }
+            }
+            Button("Details", systemImage: "info.circle") {
+                onNavigate(.title(tile.key))
+            }
+        }
     }
 }
 
@@ -1456,10 +1578,17 @@ struct TitleScreen: View {
 
             // Primary actions
             let primaryEntry = tile.kind == .show ? model.seriesNext(tile.items.map(\.entry)) : tile.firstEntry
+            let showQueue = tile.kind == .show ? model.showQueueItems(for: tile) : []
             if let entry = primaryEntry {
                 let dl = model.downloads[entry.key]
-                HStack(spacing: 10) {
-                    Button { model.play(entry) } label: {
+                PTWrapLayout(spacing: 10, rowSpacing: 8) {
+                    Button {
+                        if tile.kind == .show {
+                            model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
+                        } else {
+                            model.play(entry)
+                        }
+                    } label: {
                         let label: String = {
                             if tile.kind == .show {
                                 let ep = entry.episode ?? ""
@@ -1473,6 +1602,26 @@ struct TitleScreen: View {
                     .disabled(entry.locked)
                     .accessibilityIdentifier("title.play.\(entry.key)")
 
+                    if tile.kind == .show && showQueue.count > 1 {
+                        Button {
+                            model.startShowQueue(for: tile, shuffle: true)
+                        } label: {
+                            Label("Shuffle", systemImage: "shuffle")
+                        }
+                        .buttonStyle(PTQuietButtonStyle())
+                        .accessibilityIdentifier("title.shuffle.\(tile.key)")
+                    }
+
+                    if tile.kind == .movie || tile.kind == .show {
+                        Button {
+                            model.openSourcesForEntry(entry, tile: tile)
+                        } label: {
+                            Label("Sources", systemImage: "globe")
+                        }
+                        .buttonStyle(PTQuietButtonStyle())
+                        .accessibilityIdentifier("title.sources.\(tile.key)")
+                    }
+
                     if !entry.locked {
                         Button { model.chooseCast(entry) } label: {
                             Label("Play on a TV", systemImage: "tv")
@@ -1483,6 +1632,12 @@ struct TitleScreen: View {
 
                     Menu {
                         if !entry.locked {
+                            Button("Play Next", systemImage: "text.insert") {
+                                model.enqueueVideo(queueItem(for: entry, in: tile), playNext: true)
+                            }
+                            Button("Add to Queue", systemImage: "text.append") {
+                                model.enqueueVideo(queueItem(for: entry, in: tile), playNext: false)
+                            }
                             if dl != nil {
                                 Button("Cancel download", systemImage: "xmark.circle", role: .destructive) { model.cancelDownload(entry.key) }
                             } else {
@@ -1521,6 +1676,18 @@ struct TitleScreen: View {
         }
     }
 
+    private func queueItem(for entry: MediaEntry, in tile: LibraryTile) -> VideoQueueItem {
+        let poster = model.posterURL(imdb: tile.imdb)?.absoluteString
+        if tile.kind == .show, let ep = entry.episode {
+            let displayTitle = "\(tile.title) · \(ep)"
+            let sub = [entry.title != displayTitle ? entry.title : nil, whereLabel(for: entry)]
+                .compactMap { $0 }
+                .joined(separator: " · ")
+            return VideoQueueItem.fromEntry(entry, title: displayTitle, subtitle: sub, posterUrl: poster)
+        }
+        return VideoQueueItem.fromEntry(entry, title: tile.title, posterUrl: poster)
+    }
+
     @ViewBuilder
     private func seriesBody(_ tile: LibraryTile) -> some View {
         let grouped = Dictionary(grouping: tile.items, by: { $0.season ?? 1 })
@@ -1553,7 +1720,7 @@ struct TitleScreen: View {
             ForEach(episodes) { item in
                 let entry = item.entry
                 let versions = seasonItems.filter { $0.entry.mediaID == entry.mediaID }.map(\.entry)
-                fileRow(entry: entry, label: entry.episode.map { "\($0) · \(entry.title)" } ?? entry.title, versions: versions)
+                fileRow(entry: entry, label: entry.episode.map { "\($0) · \(entry.title)" } ?? entry.title, versions: versions, tile: tile)
                 PTDivider()
             }
         }
@@ -1567,20 +1734,27 @@ struct TitleScreen: View {
                 .foregroundStyle(PTColor.ink)
             LazyVStack(spacing: 0) {
                 ForEach(tile.items) { item in
-                    fileRow(entry: item.entry, label: item.entry.title, versions: [])
+                    fileRow(entry: item.entry, label: item.entry.title, versions: [], tile: tile)
                     PTDivider()
                 }
             }
         }
     }
 
-    private func fileRow(entry: MediaEntry, label: String, versions: [MediaEntry]) -> some View {
+    private func fileRow(entry: MediaEntry, label: String, versions: [MediaEntry], tile: LibraryTile) -> some View {
         let dl = model.downloads[entry.key]
         let progress = model.history[entry.key]
+        let playAction = {
+            if tile.kind == .show {
+                model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
+            } else {
+                model.play(entry)
+            }
+        }
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
-                Button { model.play(entry) } label: {
+                Button(action: playAction) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(label)
                             .font(.subheadline.weight(.medium))
@@ -1609,6 +1783,13 @@ struct TitleScreen: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("library.entry.\(entry.key)")
 
+                if tile.kind == .movie || tile.kind == .show {
+                    IconButton(title: "Sources", icon: "globe", identifier: "library.sources.\(entry.key)") {
+                        model.openSourcesForEntry(entry, tile: tile)
+                    }
+                    .foregroundStyle(PTColor.dim)
+                }
+
                 if !entry.locked {
                     IconButton(title: "Play on a TV", icon: "tv", identifier: "library.cast.\(entry.key)") {
                         model.chooseCast(entry)
@@ -1617,13 +1798,30 @@ struct TitleScreen: View {
                 }
 
                 Menu {
+                    if tile.kind == .movie || tile.kind == .show {
+                        Button("Choose source", systemImage: "globe") {
+                            model.openSourcesForEntry(entry, tile: tile)
+                        }
+                    }
                     if !entry.locked {
-                        Button("Play", systemImage: "play.fill") { model.play(entry) }
+                        Button("Play", systemImage: "play.fill", action: playAction)
+                        Button("Play Next", systemImage: "text.insert") {
+                            model.enqueueVideo(queueItem(for: entry, in: tile), playNext: true)
+                        }
+                        Button("Add to Queue", systemImage: "text.append") {
+                            model.enqueueVideo(queueItem(for: entry, in: tile), playNext: false)
+                        }
                         Button("Play on a TV", systemImage: "tv") { model.chooseCast(entry) }
                         if versions.count > 1 {
                             Menu("Versions") {
                                 ForEach(versions) { v in
-                                    Button("\(v.title) · \(bytes(v.size))") { model.play(v) }
+                                    Button("\(v.title) · \(bytes(v.size))") {
+                                        if tile.kind == .show {
+                                            model.startShowQueue(for: tile, startingAt: v, shuffle: false)
+                                        } else {
+                                            model.play(v)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1657,6 +1855,18 @@ struct TitleScreen: View {
                 ProgressView(value: min(1, max(0.02, dl / entry.size))).tint(PTColor.brand)
             } else if let progress, progress.partial, progress.durationMs > 0 {
                 ProgressView(value: progress.fraction).tint(PTColor.brand)
+            }
+        }
+        .contextMenu {
+            if !entry.locked {
+                Button("Play", systemImage: "play.fill", action: playAction)
+                Button("Play Next", systemImage: "text.insert") {
+                    model.enqueueVideo(queueItem(for: entry, in: tile), playNext: true)
+                }
+                Button("Add to Queue", systemImage: "text.append") {
+                    model.enqueueVideo(queueItem(for: entry, in: tile), playNext: false)
+                }
+                Button("Play on a TV", systemImage: "tv") { model.chooseCast(entry) }
             }
         }
     }

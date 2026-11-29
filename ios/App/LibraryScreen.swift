@@ -5,6 +5,7 @@ enum AppRoute: Hashable {
     case artist(String)
     case title(String)
     case shelf(String)
+    case catalogTitle(String, String)
 }
 
 extension Dictionary where Key == String, Value == Any {
@@ -37,6 +38,8 @@ struct MainShellView: View {
                     TitleScreen(tileKey: key, model: model)
                 case .shelf(let peer):
                     ShelfScreen(peer: peer, model: model)
+                case .catalogTitle(let imdbId, let type):
+                    CatalogTitleDetailScreen(imdbId: imdbId, mediaType: type, model: model)
                 }
             }
         }

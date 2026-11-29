@@ -132,8 +132,41 @@ final class Worker {
         return PairJoinResult(raw)
     }
 
-    func claimDevice(mnemonic: String, alias: String) async throws -> [String: Any] {
-        try await request("claimDevice", ["mnemonic": mnemonic, "alias": alias]) as? [String: Any] ?? [:]
+    func start(
+        trackersDir: String,
+        defaultFolder: String = "default",
+        settings: [String: Any],
+        vaultKey: String? = nil,
+        masterSeed: String? = nil
+    ) async throws -> [String: Any] {
+        var params: [String: Any] = [
+            "trackersDir": trackersDir,
+            "defaultFolder": defaultFolder,
+            "settings": settings
+        ]
+        if let vaultKey, !vaultKey.isEmpty { params["vaultKey"] = vaultKey }
+        if let masterSeed, !masterSeed.isEmpty { params["masterSeed"] = masterSeed }
+        return try await request("start", params) as? [String: Any] ?? [:]
+    }
+
+    func generateRecoveryPhrase(wordCount: Int = 12) async throws -> RecoveryPhraseDraft {
+        let raw = try await request("generateRecoveryPhrase", ["wordCount": wordCount]) as? [String: Any] ?? [:]
+        let draft = RecoveryPhraseDraft(raw)
+        guard !draft.mnemonic.isEmpty else {
+            throw WorkerError(message: "Could not generate a recovery phrase.")
+        }
+        return draft
+    }
+
+    func claimDevice(masterSeed: String = "", mnemonic: String = "", alias: String = "") async throws -> [String: Any] {
+        var params: [String: Any] = ["alias": alias]
+        if !masterSeed.isEmpty { params["masterSeed"] = masterSeed }
+        if !mnemonic.isEmpty { params["mnemonic"] = mnemonic }
+        return try await request("claimDevice", params) as? [String: Any] ?? [:]
+    }
+
+    func migrateLocalLibrary() async throws -> [String: Any] {
+        try await request("migrateLocalLibrary", [:]) as? [String: Any] ?? [:]
     }
 
     private func send(_ message: [String: Any]) {

@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import LocalAuthentication
 import Network
 import SwiftUI
 import UIKit
@@ -29,6 +31,126 @@ struct NetworkSnapshot: Equatable {
     var totalPeers: Int { lan.peers + internet.peers + privateRoute.peers }
 }
 
+struct VideoQueueItem: Identifiable, Hashable {
+    var queueUID: UUID = UUID()
+    var entry: MediaEntry?
+    var id: String
+    var imdbId: String?
+    var mediaType: String
+    var title: String
+    var subtitle: String
+    var year: Int?
+    var season: Int?
+    var episode: Int?
+    var posterUrl: String?
+    /// Clean show/movie title sent to external search/prewarm endpoints (without episode suffix).
+    var searchTitle: String?
+
+    var isExternal: Bool { entry == nil }
+
+    var episodeCode: String? {
+        guard let season, let episode else { return nil }
+        return String(format: "S%02dE%02d", season, episode)
+    }
+
+    var requestTitle: String {
+        if let searchTitle, !searchTitle.isEmpty { return searchTitle }
+        return title
+    }
+
+    static func fromEntry(
+        _ entry: MediaEntry,
+        title: String? = nil,
+        subtitle: String? = nil,
+        posterUrl: String? = nil
+    ) -> VideoQueueItem {
+        let canonical = entry.mediaID.isEmpty ? entry.key : entry.mediaID
+        let matched = CatalogText.matchIMDb(entry.mediaID)
+        let displayTitle: String = {
+            if let title, !title.isEmpty { return title }
+            if let ep = entry.episode, !entry.baseTitle.isEmpty {
+                return entry.baseTitle.localizedCaseInsensitiveContains(ep) ? entry.baseTitle : "\(entry.baseTitle) · \(ep)"
+            }
+            return entry.title.isEmpty ? canonical : entry.title
+        }()
+        let displaySubtitle: String = {
+            if let subtitle, !subtitle.isEmpty { return subtitle }
+            var parts: [String] = []
+            if let ep = entry.episode, !displayTitle.localizedCaseInsensitiveContains(ep) {
+                parts.append(ep)
+            } else if let year = entry.year, !year.isEmpty {
+                parts.append(year)
+            }
+            parts.append(whereLabel(for: entry))
+            return parts.joined(separator: " · ")
+        }()
+        return VideoQueueItem(
+            entry: entry,
+            id: canonical,
+            imdbId: matched?.imdb,
+            mediaType: (entry.seasonNumber != nil || matched?.season != nil) ? "series" : "movie",
+            title: displayTitle,
+            subtitle: displaySubtitle,
+            year: entry.year.flatMap(Int.init),
+            season: entry.seasonNumber ?? matched?.season,
+            episode: entry.episodeNumber ?? matched?.episode,
+            posterUrl: posterUrl,
+            searchTitle: entry.baseTitle.isEmpty ? entry.title : entry.baseTitle
+        )
+    }
+
+    static func fromCatalogEpisode(detail: CatalogTitleDetail, episode ep: CatalogEpisode) -> VideoQueueItem {
+        let displayTitle = ep.title.isEmpty
+            ? "\(detail.title) · \(ep.code)"
+            : "\(detail.title) · \(ep.code) — \(ep.title)"
+        return VideoQueueItem(
+            entry: nil,
+            id: ep.id,
+            imdbId: detail.imdbId,
+            mediaType: "series",
+            title: displayTitle,
+            subtitle: ep.code,
+            year: detail.year,
+            season: ep.season,
+            episode: ep.episode,
+            posterUrl: detail.poster.isEmpty ? nil : detail.poster,
+            searchTitle: detail.title
+        )
+    }
+
+    static func fromCatalogMovie(detail: CatalogTitleDetail) -> VideoQueueItem {
+        VideoQueueItem(
+            entry: nil,
+            id: detail.id,
+            imdbId: detail.imdbId,
+            mediaType: "movie",
+            title: detail.title,
+            subtitle: detail.year.map(String.init) ?? "Movie",
+            year: detail.year,
+            season: nil,
+            episode: nil,
+            posterUrl: detail.poster.isEmpty ? nil : detail.poster,
+            searchTitle: detail.title
+        )
+    }
+
+    static func fromCatalogItem(_ item: CatalogItem) -> VideoQueueItem {
+        VideoQueueItem(
+            entry: nil,
+            id: item.id,
+            imdbId: item.imdbId,
+            mediaType: item.type,
+            title: item.title,
+            subtitle: item.year.map(String.init) ?? (item.isSeries ? "Series" : "Movie"),
+            year: item.year,
+            season: nil,
+            episode: nil,
+            posterUrl: item.poster.isEmpty ? nil : item.poster,
+            searchTitle: item.title
+        )
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var settings = Settings()
@@ -37,9 +159,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var upBpsHistory: [Double] = []
     @Published var identity: [String: Any] = [:]
     @Published var vault = VaultStatus()
+    var vaultStatus: VaultStatus { vault }
     @Published var vaultBusy = false
     @Published var vaultError: String?
     @Published var onboardingCompleted = false
+    @Published var onboardingPhrase: RecoveryPhraseDraft?
+    @Published var onboardingBusy = false
     @Published var accountSyncStatus = AccountSyncStatus()
     @Published var pairStatus = PairStatus()
     @Published var pairBusy = false
@@ -94,6 +219,7 @@ final class AppModel: ObservableObject {
     @Published var sourceSearchError: String?
     @Published var saveStates: [String: InlineSaveState] = [:]
     @Published var visitedShelves: [VisitedShelf] = []
+    @Published var syncedAlbumArt: [String: String] = [:]
     @Published var discoverCreators: [DiscoverCreator] = []
     @Published var discoverFeed: DiscoverFeed?
     @Published var discoverBrowse: DiscoverBrowseResult?
@@ -107,6 +233,36 @@ final class AppModel: ObservableObject {
     @Published var soulseekSettingsBusy = false
     @Published var soulseekSettingsMessage: String?
     @Published var soulseekSettingsError: String?
+    // MARK: External Streaming & Catalog State
+    @Published var externalConfig = ExternalStreamingConfig()
+    @Published var externalConfigBusy = false
+    @Published var externalConfigMessage: String?
+    @Published var externalConfigError: String?
+    @Published var externalSourcesTarget: ExternalSourcesRequest?
+    @Published var externalSourcesResult: ExternalSearchResult?
+    @Published var externalSourcesBusy = false
+    @Published var externalSourcesError: String?
+    @Published var externalPlayBusy = false
+    @Published var activeExternalPlayback: ActiveExternalPlayback?
+    @Published var activeExternalSaveBusy = false
+    @Published var activeExternalSaved = false
+    @Published var unifiedSearchQuery = ""
+    @Published var unifiedSearchResult: ExternalSearchResult?
+    @Published var unifiedSearchBusy = false
+    @Published var unifiedSearchError: String?
+    @Published var catalogMovies: [CatalogItem] = []
+    @Published var catalogSeries: [CatalogItem] = []
+    @Published var catalogSearchQuery = ""
+    @Published var catalogSearchItems: [CatalogItem] = []
+    @Published var catalogBusy = false
+    @Published var catalogError: String?
+    // MARK: Unified Video Playback Queue State
+    @Published var videoQueue: [VideoQueueItem] = []
+    @Published var videoQueueIndex: Int?
+    @Published var videoQueueShuffle = false
+    @Published var videoQueueLabel = ""
+    @Published var pendingAutoAdvanceItem: VideoQueueItem?
+    @Published var pendingAutoAdvanceSeconds = 0
     @Published var showMusicPlayer = false
     @Published var showSettings = false
     @Published var showDiagnostics = false
@@ -150,6 +306,66 @@ final class AppModel: ObservableObject {
     private var lastAppliedSoulseekSignature = ""
     private var lastAppliedNetworkSignature = ""
     private var appliedAccessKeyIDs: Set<String> = []
+    private var vaultMigrationCompleted = false
+    private var videoQueuePlayToken = UUID()
+    private var videoQueueLoadTask: Task<Void, Never>?
+    private var autoAdvanceTask: Task<Void, Never>?
+    private var lastEndedEntryKey: String?
+    private var lastPrewarmedSignature: String?
+
+    private static var canUseDeviceAuthentication: Bool {
+        let context = LAContext()
+        var authError: NSError?
+        return context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError)
+    }
+
+    private static func deriveMasterSeedHex(from phrase: String) -> String {
+        let normalized = phrase
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        let input = Data("peartube:mnemonic:v1:\(normalized)".utf8)
+        let digest = SHA256.hash(data: input)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func saveSettingsToDisk(_ target: Settings? = nil) throws {
+        let value = (target ?? settings).forDisk(vaultConfigured: vault.configured)
+        try storage?.save(value, name: "settings.json")
+    }
+
+    private func clearInMemoryPersonalState() {
+        history = [:]
+        visitedShelves = []
+        discoverCreators = []
+        discoverFeed = nil
+        discoverBrowse = nil
+        sourceSearchResponse = nil
+        unifiedSearchQuery = ""
+        unifiedSearchResult = nil
+        unifiedSearchError = nil
+        clearVideoQueueState()
+    }
+
+    private func dismissSheetsForVaultLock() {
+        showMusicPlayer = false
+        showAdd = false
+        showSettings = false
+        showAddDevice = false
+        showLinkDevice = false
+        showDiagnostics = false
+        showCast = false
+        showRemote = false
+        showScanner = false
+        shareURI = nil
+        externalSourcesTarget = nil
+    }
+
+    private func applyVaultLockLocally() {
+        clearInMemoryPersonalState()
+        dismissSheetsForVaultLock()
+    }
 
     init() {
         do {
@@ -160,7 +376,8 @@ final class AppModel: ObservableObject {
             settings = storage.load("settings.json", fallback: Settings())
             let savedOnboarding = UserDefaults.standard.bool(forKey: Self.onboardingDefaultsKey)
             let isAutomatedLaunch = args.contains("-peartube-e2e")
-            if savedOnboarding || settings.configured || settings.hasSources || isAutomatedLaunch {
+            let hasLaunchNodeArgs = ["-peartube-tracker", "-peartube-bootstrap", "-peartube-lan", "-peartube-relays", "-peartube-private"].contains(where: { args.contains($0) })
+            if savedOnboarding || settings.configured || settings.hasSources || isAutomatedLaunch || hasLaunchNodeArgs {
                 onboardingCompleted = true
                 if !savedOnboarding && (settings.configured || settings.hasSources) {
                     UserDefaults.standard.set(true, forKey: Self.onboardingDefaultsKey)
@@ -183,8 +400,11 @@ final class AppModel: ObservableObject {
                 return self.storage?.soundfont.path
             }
             music.onSaveState = { [weak self] state in
-                try? self?.storage?.save(state, name: "music-state.json")
-                self?.scheduleMusicStateSync(state)
+                guard let self else { return }
+                if !self.vault.configured {
+                    try? self.storage?.save(state, name: "music-state.json")
+                }
+                self.scheduleMusicStateSync(state)
             }
             music.onNotice = { [weak self] message in
                 self?.notice = message
@@ -196,7 +416,9 @@ final class AppModel: ObservableObject {
             // phone send it the moment their worker exists). `runStart` waits for this before `start`.
             let castStorage = self.castStorage
             workerInit = Task { _ = try? await worker.request("init", ["castStorage": castStorage]) }
-            Task { await start() }
+            if onboardingCompleted {
+                Task { await start() }
+            }
             pollTask = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(250))
@@ -242,51 +464,68 @@ final class AppModel: ObservableObject {
         next.configured = true
         settings = next
         markOnboardingCompleted()
-        try storage?.save(settings, name: "settings.json")
+        try saveSettingsToDisk(settings)
         launchArgumentsApplied = true
     }
-    func start() async {
-        if case .starting(let current) = node { await current.value; return }
-        let task = Task { await runStart() }
+    func start(masterSeed: String? = nil, transientMnemonic: String? = nil) async {
+        if case .starting(let current) = node {
+            await current.value
+            if masterSeed == nil && transientMnemonic == nil { return }
+        }
+        let task = Task { await runStart(masterSeed: masterSeed, transientMnemonic: transientMnemonic) }
         node = .starting(task)
         await task.value
     }
-    private func runStart() async {
+    private func runStart(masterSeed: String? = nil, transientMnemonic: String? = nil) async {
         defer { writeEvidence(force: true) }
         guard let worker, let storage else { node = .idle; return }
         do {
             _ = await workerInit?.value
             try await applyLaunchArguments()
-            let params: [String: Any] = [
-                "trackersDir": storage.trackers.path,
-                "defaultFolder": "default",
-                "settings": settings.json
-            ]
-            status = try await worker.request("start", params) as? [String: Any] ?? [:]
+            var startSettings = settings.json
+            if let transientMnemonic, !transientMnemonic.isEmpty {
+                startSettings["mnemonic"] = transientMnemonic
+            }
+            status = try await worker.start(
+                trackersDir: storage.trackers.path,
+                defaultFolder: "default",
+                settings: startSettings,
+                masterSeed: masterSeed
+            )
             recordNetworkSample()
             node = .running
             await refreshCast()
             await refresh()
             await refreshJobs(silent: true)
             await loadSoulseekSettings()
+            await loadExternalConfig()
             await refreshPairStatus()
-            await pullAccountSync()
+            if vault.configured && vault.locked {
+                clearInMemoryPersonalState()
+            } else {
+                if vault.configured {
+                    await migrateLocalStateToAccountStoreIfNeeded()
+                }
+                await pullAccountSync()
+            }
         } catch { node = .idle; self.error = error.localizedDescription }
     }
     func save(_ next: Settings) async {
         guard !busy else { return }
         let previous = settings
         do {
-            try storage?.save(next, name: "settings.json")
-            recordProgress(force: true); player.close(); music.stop()
-            settings = next; entries = []; status = [:]; downBpsHistory = []; upBpsHistory = []; sourceFilter = ""; showSettings = false
-            if next.configured || next.hasSources { markOnboardingCompleted() }
+            var sanitized = next
+            sanitized.mnemonic = ""
+            try saveSettingsToDisk(sanitized)
+            recordProgress(force: true); clearVideoQueueState(); clearActiveExternalPlayback(); player.close(); music.stop()
+            settings = sanitized; entries = []; status = [:]; downBpsHistory = []; upBpsHistory = []; sourceFilter = ""; showSettings = false
+            if sanitized.configured || sanitized.hasSources { markOnboardingCompleted() }
             await start()
             if !applyingRemoteAccountSync,
-               next.privateRouting != previous.privateRouting ||
-                next.relayThrough != previous.relayThrough ||
-                next.bootstrap != previous.bootstrap {
-                await syncNetworkPrefs(next)
+               sanitized.privateRouting != previous.privateRouting ||
+                sanitized.relayThrough != previous.relayThrough ||
+                sanitized.bootstrap != previous.bootstrap {
+                await syncNetworkPrefs(sanitized)
             }
         } catch { self.error = error.localizedDescription }
     }
@@ -300,17 +539,26 @@ final class AppModel: ObservableObject {
         case "cast": cast = event.object("cast"); recordProgress(); reconcileBackground()
         case "vault":
             let nextVault = VaultStatus(event.object("vault"))
+            let lockedNow = nextVault.configured && nextVault.locked
             let unlockedNow = vault.locked && !nextVault.locked
             vault = nextVault
             if nextVault.configured { markOnboardingCompleted() }
-            if unlockedNow { Task { await pullAccountSync() } }
+            if lockedNow {
+                applyVaultLockLocally()
+            } else if unlockedNow {
+                Task {
+                    await migrateLocalStateToAccountStoreIfNeeded()
+                    await pullAccountSync()
+                    await refresh()
+                }
+            }
         case "account":
             Task { await pullAccountSync() }
         case "pair":
             pairStatus = PairStatus(event.object("pair"))
         case "sources":
             settings.sources = event.objects("sources").map(SourceSpec.init)
-            do { try storage?.save(settings, name: "settings.json") } catch { self.error = error.localizedDescription }
+            do { try saveSettingsToDisk(settings) } catch { self.error = error.localizedDescription }
             Task { await refresh() }
         case "fatal": error = event.string("error").isEmpty ? "The embedded P2P worker stopped." : event.string("error")
         default: break
@@ -331,8 +579,12 @@ final class AppModel: ObservableObject {
                 let rows = try await worker.request("search", ["id": NSNull()]) as? [[String: Any]] ?? []
                 if let ident = try? await worker.request("identity", ["revealMnemonic": false]) as? [String: Any] { identity = ident }
                 if let vs = try? await worker.vaultStatus() {
-                    vault = VaultStatus(vs)
-                    if vault.configured { markOnboardingCompleted() }
+                    let nextVault = VaultStatus(vs)
+                    vault = nextVault
+                    if nextVault.configured { markOnboardingCompleted() }
+                    if nextVault.configured && nextVault.locked {
+                        clearInMemoryPersonalState()
+                    }
                 }
                 if let acc = try? await worker.accountSyncStatus() {
                     accountSyncStatus = acc
@@ -510,6 +762,15 @@ final class AppModel: ObservableObject {
     }
 
     func play(_ entry: MediaEntry, at position: Double? = nil, localOnly: Bool = false) {
+        playEntryInternal(entry, at: position, localOnly: localOnly, preserveQueue: false)
+    }
+
+    private func playEntryInternal(
+        _ entry: MediaEntry,
+        at position: Double? = nil,
+        localOnly: Bool = false,
+        preserveQueue: Bool
+    ) {
         if entry.locked {
             error = "Subscriber pass needed: paste this channel's peartube://access/… pass to unlock."
             return
@@ -526,25 +787,63 @@ final class AppModel: ObservableObject {
                 return
             }
         }
+        cancelVideoAutoAdvance(resetEndedKey: true)
+        if !preserveQueue {
+            if videoQueueIndex == nil && !videoQueue.isEmpty {
+                videoQueue.insert(VideoQueueItem.fromEntry(entry), at: 0)
+                videoQueueIndex = 0
+                videoQueueShuffle = false
+            } else {
+                clearVideoQueueState()
+            }
+        }
         let start = position ?? resumePosition(entry)
         if !localOnly, let receiver = session["receiverId"] as? String ?? selectedReceiver {
             Task { await castPlay(receiver: receiver, entry: entry, position: start) }; return
         }
+        let heldLocally = entry.local || (entry.size > 0 && entry.cachedBytes >= entry.size)
+        if !localOnly && !heldLocally {
+            let parts = entry.mediaID.split(separator: ":")
+            let imdb = parts.count >= 2 && parts[0].lowercased() == "imdb" && parts[1].lowercased().hasPrefix("tt")
+                ? String(parts[1]).lowercased()
+                : nil
+            let isSeries = entry.seasonNumber != nil && entry.episodeNumber != nil
+            if imdb != nil || isSeries {
+                let title = entry.baseTitle.isEmpty ? entry.title : entry.baseTitle
+                let yearInt = entry.year.flatMap { Int($0.prefix(4)) }
+                let type = isSeries ? "series" : "movie"
+                Task {
+                    await self.playAnyTitle(
+                        id: entry.mediaID,
+                        imdbId: imdb,
+                        type: type,
+                        title: title,
+                        year: yearInt,
+                        season: entry.seasonNumber,
+                        episode: entry.episodeNumber
+                    )
+                }
+                return
+            }
+        }
         // Rule 3: Music waits for a video. Pause music, keep its track/position/queue, and mark `Paused for a video`.
         music.pauseForVideo()
         showMusicPlayer = false
+        clearActiveExternalPlayback()
         recordProgress(force: true)
         let warmKey = entry.key
         Task { _ = try? await self.worker?.request("warm", ["key": warmKey]) }
         let sf2 = soundfontPresent ? storage?.soundfont.path : nil
         player.open(entry, at: start, soundfont: sf2)
         showSettings = false
+        prewarmNextQueuedVideo()
         writeEvidence(force: true)
     }
 
     func switchFormat(_ entry: MediaEntry) {
         let position = player.state.positionMs
         let paused = !player.state.playing
+        clearActiveExternalPlayback()
         recordProgress(force: true)
         let warmKey = entry.key
         Task { _ = try? await self.worker?.request("warm", ["key": warmKey]) }
@@ -552,7 +851,12 @@ final class AppModel: ObservableObject {
     }
 
     func closePlayback() {
+        cancelVideoAutoAdvance(resetEndedKey: true)
+        if videoQueueIndex != nil {
+            clearVideoQueueState()
+        }
         recordProgress(force: true)
+        clearActiveExternalPlayback()
         player.close(deactivateAudioSession: !music.isPlaying)
         writeEvidence(force: true)
     }
@@ -560,16 +864,462 @@ final class AppModel: ObservableObject {
     /// Rule 4: Starting music closes an open video while preserving its watch position for Keep playing.
     private func closePlaybackForMusic() {
         guard player.entry != nil else { return }
+        cancelVideoAutoAdvance(resetEndedKey: true)
+        if videoQueueIndex != nil {
+            clearVideoQueueState()
+        }
         recordProgress(force: true)
+        clearActiveExternalPlayback()
         player.close(deactivateAudioSession: false)
         writeEvidence(force: true)
+    }
+
+    private func clearActiveExternalPlayback() {
+        activeExternalPlayback = nil
+        activeExternalSaveBusy = false
+        activeExternalSaved = false
+    }
+
+    // MARK: - Unified Video Playback Queue
+
+    var currentQueuedVideo: VideoQueueItem? {
+        guard let idx = videoQueueIndex, videoQueue.indices.contains(idx) else { return nil }
+        return videoQueue[idx]
+    }
+
+    var nextQueuedVideo: VideoQueueItem? {
+        guard let idx = videoQueueIndex, videoQueue.indices.contains(idx + 1) else { return nil }
+        return videoQueue[idx + 1]
+    }
+
+    var hasNextQueuedVideo: Bool {
+        nextQueuedVideo != nil
+    }
+
+    var upcomingQueuedVideos: [(index: Int, item: VideoQueueItem)] {
+        if let idx = videoQueueIndex, videoQueue.indices.contains(idx) {
+            guard idx + 1 < videoQueue.count else { return [] }
+            return ((idx + 1)..<videoQueue.count).map { ($0, videoQueue[$0]) }
+        }
+        return videoQueue.enumerated().map { ($0.offset, $0.element) }
+    }
+
+    var upcomingQueuedVideoCount: Int {
+        upcomingQueuedVideos.count
+    }
+
+    func clearVideoQueueState() {
+        cancelVideoAutoAdvance(resetEndedKey: true)
+        videoQueueLoadTask?.cancel()
+        videoQueueLoadTask = nil
+        videoQueuePlayToken = UUID()
+        lastPrewarmedSignature = nil
+        videoQueue = []
+        videoQueueIndex = nil
+        videoQueueShuffle = false
+        videoQueueLabel = ""
+    }
+
+    func showQueueItems(for tile: LibraryTile, preferring selected: MediaEntry? = nil) -> [VideoQueueItem] {
+        let playable = tile.items.filter { $0.entry.playable }
+        var byEpisode: [String: TileItem] = [:]
+        for item in playable {
+            let epKey = item.entry.mediaID.isEmpty ? item.entry.key : item.entry.mediaID
+            if let sel = selected, item.entry.key == sel.key {
+                byEpisode[epKey] = item
+            } else if byEpisode[epKey] == nil {
+                byEpisode[epKey] = item
+            }
+        }
+        let ordered = byEpisode.values.sorted { a, b in
+            let sa = a.season ?? a.entry.seasonNumber ?? 0
+            let sb = b.season ?? b.entry.seasonNumber ?? 0
+            if sa != sb { return sa < sb }
+            let ea = a.episode ?? a.entry.episodeNumber ?? 0
+            let eb = b.episode ?? b.entry.episodeNumber ?? 0
+            if ea != eb { return ea < eb }
+            return a.entry.size > b.entry.size
+        }
+        let poster = posterURL(imdb: tile.imdb)?.absoluteString
+        return ordered.map { item in
+            let code: String? = item.entry.episode ?? {
+                guard let s = item.season, let e = item.episode else { return nil }
+                return String(format: "S%02dE%02d", s, e)
+            }()
+            let displayTitle = code.map { "\(tile.title) · \($0)" } ?? item.entry.title
+            let subParts = [
+                item.entry.title != displayTitle ? item.entry.title : nil,
+                whereLabel(for: item.entry)
+            ].compactMap { $0 }
+            return VideoQueueItem.fromEntry(
+                item.entry,
+                title: displayTitle,
+                subtitle: subParts.joined(separator: " · "),
+                posterUrl: poster
+            )
+        }
+    }
+
+    func startShowQueue(for tile: LibraryTile, startingAt entry: MediaEntry? = nil, shuffle: Bool = false) {
+        let items = showQueueItems(for: tile, preferring: entry)
+        guard !items.isEmpty else {
+            if let entry { play(entry) }
+            return
+        }
+        if shuffle {
+            startVideoQueue(items, startIndex: 0, shuffle: true, label: tile.title)
+            return
+        }
+        let target = entry ?? seriesNext(items.compactMap(\.entry))
+        let startIdx: Int
+        if let target {
+            startIdx = items.firstIndex {
+                $0.entry?.key == target.key || (!target.mediaID.isEmpty && $0.entry?.mediaID == target.mediaID)
+            } ?? 0
+        } else {
+            startIdx = 0
+        }
+        startVideoQueue(items, startIndex: startIdx, shuffle: false, label: tile.title)
+    }
+
+    func startCatalogSeriesQueue(imdbId: String, title: String, year: Int? = nil, shuffle: Bool = false) async {
+        guard !externalPlayBusy else { return }
+        externalPlayBusy = true
+        do {
+            let detail = try await loadCatalogTitleDetail(imdbId: imdbId, type: "series")
+            externalPlayBusy = false
+            let ordered = detail.episodes.sorted { a, b in
+                if a.season != b.season {
+                    if a.season == 0 { return false }
+                    if b.season == 0 { return true }
+                    return a.season < b.season
+                }
+                return a.episode < b.episode
+            }
+            if ordered.isEmpty {
+                await playAnyTitle(
+                    id: "imdb:\(imdbId):s01e01",
+                    imdbId: imdbId,
+                    type: "series",
+                    title: title,
+                    year: year,
+                    season: 1,
+                    episode: 1
+                )
+                return
+            }
+            let items = ordered.map { VideoQueueItem.fromCatalogEpisode(detail: detail, episode: $0) }
+            startVideoQueue(items, startIndex: 0, shuffle: shuffle, label: detail.title)
+        } catch {
+            externalPlayBusy = false
+            self.error = error.localizedDescription
+        }
+    }
+
+    func startVideoQueue(
+        _ items: [VideoQueueItem],
+        startIndex: Int = 0,
+        shuffle: Bool = false,
+        label: String = ""
+    ) {
+        guard !items.isEmpty else { return }
+        cancelVideoAutoAdvance(resetEndedKey: true)
+        videoQueueLoadTask?.cancel()
+        videoQueueLoadTask = nil
+        lastPrewarmedSignature = nil
+        if shuffle {
+            let shuffledItems = items.shuffled()
+            videoQueue = shuffledItems
+            videoQueueIndex = 0
+            videoQueueShuffle = true
+            videoQueueLabel = label
+            playVideoQueueAt(index: 0, startPosition: 0)
+        } else {
+            let clamped = max(0, min(startIndex, items.count - 1))
+            videoQueue = items
+            videoQueueIndex = clamped
+            videoQueueShuffle = false
+            videoQueueLabel = label
+            playVideoQueueAt(index: clamped, startPosition: nil)
+        }
+    }
+
+    func enqueueVideo(_ item: VideoQueueItem, playNext: Bool = false) {
+        if let currentEntry = player.entry {
+            if let idx = videoQueueIndex, videoQueue.indices.contains(idx) {
+                if playNext {
+                    videoQueue.insert(item, at: idx + 1)
+                } else {
+                    videoQueue.append(item)
+                }
+            } else {
+                let currentItem: VideoQueueItem
+                if let ext = activeExternalPlayback {
+                    currentItem = VideoQueueItem(
+                        entry: nil,
+                        id: ext.id.isEmpty ? currentEntry.mediaID : ext.id,
+                        imdbId: CatalogText.matchIMDb(ext.id)?.imdb,
+                        mediaType: currentEntry.seasonNumber != nil ? "series" : "movie",
+                        title: ext.title.isEmpty ? currentEntry.title : ext.title,
+                        subtitle: "Now playing",
+                        year: ext.year,
+                        season: currentEntry.seasonNumber,
+                        episode: currentEntry.episodeNumber,
+                        posterUrl: nil,
+                        searchTitle: currentEntry.baseTitle
+                    )
+                } else {
+                    currentItem = VideoQueueItem.fromEntry(currentEntry)
+                }
+                videoQueue = [currentItem, item]
+                videoQueueIndex = 0
+                videoQueueShuffle = false
+            }
+            prewarmNextQueuedVideo()
+            notice = playNext ? "Playing next: \(item.title)" : "Added to queue: \(item.title)"
+        } else {
+            videoQueueIndex = nil
+            if playNext {
+                videoQueue.insert(item, at: 0)
+            } else {
+                videoQueue.append(item)
+            }
+            prewarmVideoQueueItem(videoQueue.first)
+            notice = playNext
+                ? "Playing next: \(item.title)"
+                : "Added to queue: \(item.title) (\(videoQueue.count) queued)"
+        }
+    }
+
+    func playNextInVideoQueue() {
+        cancelVideoAutoAdvance(resetEndedKey: true)
+        if let idx = videoQueueIndex {
+            guard videoQueue.indices.contains(idx + 1) else { return }
+            playVideoQueueAt(index: idx + 1, startPosition: 0)
+        } else if !videoQueue.isEmpty {
+            playVideoQueueAt(index: 0, startPosition: nil)
+        }
+    }
+
+    func jumpToVideoQueue(index: Int) {
+        guard videoQueue.indices.contains(index) else { return }
+        cancelVideoAutoAdvance(resetEndedKey: true)
+        playVideoQueueAt(index: index, startPosition: 0)
+    }
+
+    func removeFromVideoQueue(index: Int) {
+        guard videoQueue.indices.contains(index) else { return }
+        if videoQueueIndex == index { return }
+        let wasNext = videoQueueIndex.map { $0 + 1 == index } ?? (videoQueueIndex == nil && index == 0)
+        videoQueue.remove(at: index)
+        if let current = videoQueueIndex, index < current {
+            videoQueueIndex = current - 1
+        }
+        if videoQueue.isEmpty {
+            clearVideoQueueState()
+            return
+        }
+        if wasNext {
+            cancelVideoAutoAdvance()
+            if videoQueueIndex != nil {
+                prewarmNextQueuedVideo()
+            } else {
+                prewarmVideoQueueItem(videoQueue.first)
+            }
+        }
+    }
+
+    func shuffleUpcomingVideoQueue() {
+        if let idx = videoQueueIndex, videoQueue.indices.contains(idx) {
+            guard videoQueue.count - (idx + 1) >= 2 else { return }
+            let head = Array(videoQueue[...idx])
+            let tail = Array(videoQueue[(idx + 1)...]).shuffled()
+            videoQueue = head + tail
+            videoQueueShuffle = true
+            prewarmNextQueuedVideo()
+            notice = "Shuffled upcoming queue"
+        } else if videoQueueIndex == nil && videoQueue.count >= 2 {
+            videoQueue.shuffle()
+            videoQueueShuffle = true
+            prewarmVideoQueueItem(videoQueue.first)
+            notice = "Shuffled queue"
+        }
+    }
+
+    func clearUpcomingVideoQueue() {
+        cancelVideoAutoAdvance()
+        if let idx = videoQueueIndex, videoQueue.indices.contains(idx) {
+            videoQueue = [videoQueue[idx]]
+            videoQueueIndex = 0
+        } else {
+            videoQueue = []
+            videoQueueIndex = nil
+            videoQueueLabel = ""
+        }
+        videoQueueShuffle = false
+        lastPrewarmedSignature = nil
+    }
+
+    func prewarmNextQueuedVideo() {
+        guard let next = nextQueuedVideo else { return }
+        prewarmVideoQueueItem(next)
+    }
+
+    private func prewarmVideoQueueItem(_ item: VideoQueueItem?) {
+        guard let item else { return }
+        let signature: String
+        if let entry = item.entry {
+            signature = "entry:\(entry.key)"
+        } else {
+            signature = "ext:\(item.id)|\(item.imdbId ?? "")|\(item.season ?? -1)|\(item.episode ?? -1)"
+        }
+        guard signature != lastPrewarmedSignature else { return }
+        lastPrewarmedSignature = signature
+
+        if let entry = item.entry {
+            let warmKey = entry.key
+            Task { [weak self] in
+                _ = try? await self?.worker?.request("warm", ["key": warmKey])
+            }
+            return
+        }
+        let itemId = item.id.isEmpty ? nil : item.id
+        let imdbId = item.imdbId
+        let mediaType = item.mediaType
+        let reqTitle = item.requestTitle
+        let year = item.year
+        let season = item.season
+        let episode = item.episode
+        Task { [weak self] in
+            guard let self, let api = try? await self.ensureLoopback() else { return }
+            await api.prewarmExternal(
+                id: itemId,
+                imdbId: imdbId,
+                type: mediaType,
+                title: reqTitle,
+                year: year,
+                season: season,
+                episode: episode
+            )
+        }
+    }
+
+    func handleVideoPlaybackEnded() {
+        guard let currentKey = player.entry?.key, !currentKey.isEmpty else { return }
+        guard hasNextQueuedVideo, let next = nextQueuedVideo else { return }
+        if lastEndedEntryKey == currentKey || autoAdvanceTask != nil { return }
+        lastEndedEntryKey = currentKey
+        recordProgress(force: true)
+        prewarmNextQueuedVideo()
+        pendingAutoAdvanceItem = next
+        pendingAutoAdvanceSeconds = 5
+        let expectedKey = currentKey
+        let expectedNextUID = next.queueUID
+        autoAdvanceTask = Task { [weak self] in
+            for remaining in stride(from: 5, through: 1, by: -1) {
+                guard let self, !Task.isCancelled else { return }
+                self.pendingAutoAdvanceSeconds = remaining
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            guard self.player.entry?.key == expectedKey,
+                  self.player.state.ended,
+                  self.nextQueuedVideo?.queueUID == expectedNextUID else {
+                self.pendingAutoAdvanceItem = nil
+                self.pendingAutoAdvanceSeconds = 0
+                self.autoAdvanceTask = nil
+                return
+            }
+            self.pendingAutoAdvanceItem = nil
+            self.pendingAutoAdvanceSeconds = 0
+            self.autoAdvanceTask = nil
+            self.playNextInVideoQueue()
+        }
+    }
+
+    func cancelVideoAutoAdvance(resetEndedKey: Bool = false) {
+        autoAdvanceTask?.cancel()
+        autoAdvanceTask = nil
+        pendingAutoAdvanceItem = nil
+        pendingAutoAdvanceSeconds = 0
+        if resetEndedKey {
+            lastEndedEntryKey = nil
+        }
+    }
+
+    private func playVideoQueueAt(index: Int, startPosition: Double?) {
+        guard videoQueue.indices.contains(index) else { return }
+        cancelVideoAutoAdvance(resetEndedKey: true)
+        videoQueueLoadTask?.cancel()
+        videoQueueLoadTask = nil
+        let token = UUID()
+        videoQueuePlayToken = token
+        videoQueueIndex = index
+        let item = videoQueue[index]
+
+        if let entry = item.entry {
+            externalPlayBusy = false
+            playEntryInternal(entry, at: startPosition, localOnly: false, preserveQueue: true)
+            return
+        }
+
+        if player.entry != nil && player.state.playing {
+            player.pause()
+        }
+        externalPlayBusy = true
+        videoQueueLoadTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.videoQueuePlayToken == token {
+                    self.externalPlayBusy = false
+                    self.videoQueueLoadTask = nil
+                }
+            }
+            do {
+                let api = try await self.ensureLoopback()
+                guard !Task.isCancelled, self.videoQueuePlayToken == token else { return }
+                let res = try await api.playExternal(
+                    id: item.id.isEmpty ? nil : item.id,
+                    imdbId: item.imdbId,
+                    type: item.mediaType,
+                    title: item.requestTitle,
+                    year: item.year,
+                    season: item.season,
+                    episode: item.episode
+                )
+                guard !Task.isCancelled, self.videoQueuePlayToken == token else { return }
+                self.openExternalPlayResult(
+                    res,
+                    canonicalId: self.canonicalMediaId(
+                        id: item.id,
+                        imdbId: item.imdbId,
+                        season: item.season,
+                        episode: item.episode
+                    ),
+                    title: item.requestTitle,
+                    year: item.year,
+                    season: item.season,
+                    episode: item.episode,
+                    preserveQueue: true,
+                    startPosition: startPosition
+                )
+            } catch {
+                if !Task.isCancelled && self.videoQueuePlayToken == token {
+                    self.error = error.localizedDescription
+                }
+            }
+        }
     }
 
     func recordProgress(force: Bool = false) {
         let key = player.entry?.key ?? session.object("state").object("entry").string("key")
         let mediaID = player.entry?.mediaID ?? session.object("state").object("entry").string("id")
         let playback = player.entry == nil ? remoteState : player.state
-        guard !key.isEmpty, playback.positionMs > 0 else { return }
+        guard !key.isEmpty, !key.hasPrefix("ext:"), playback.positionMs > 0 else { return }
         let previous = history[key]
         let changed = force || previous?.positionMs != playback.positionMs || previous?.durationMs != playback.durationMs
         if changed {
@@ -577,11 +1327,24 @@ final class AppModel: ObservableObject {
             history[key] = progress
             scheduleWatchProgressSync(key: key, mediaID: mediaID.isEmpty ? key : mediaID, progress: progress, immediate: force)
         }
-        if force || Date().timeIntervalSince(historySaved) > 5 {
+        if !vault.configured && (force || Date().timeIntervalSince(historySaved) > 5) {
             do { try storage?.save(history, name: "watch-history.json"); historySaved = Date() } catch { self.error = error.localizedDescription }
         }
     }
-    func clearHistory() { history = [:]; do { try storage?.save(history, name: "watch-history.json") } catch { self.error = error.localizedDescription } }
+    func clearHistory() {
+        let keys = Array(history.keys)
+        history = [:]
+        if vault.configured {
+            storage?.remove("watch-history.json")
+            Task {
+                for key in keys {
+                    await syncAccountDelete(key: "watch:\(key)")
+                }
+            }
+        } else {
+            do { try storage?.save(history, name: "watch-history.json") } catch { self.error = error.localizedDescription }
+        }
+    }
     func openURI(_ raw: String) async {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -622,7 +1385,7 @@ final class AppModel: ObservableObject {
             if !result.object("source").isEmpty {
                 let spec = SourceSpec(result.object("source")); settings.add(spec); settings.configured = true
                 markOnboardingCompleted()
-                try storage?.save(settings, name: "settings.json"); showSettings = false; showAdd = false
+                try saveSettingsToDisk(settings); showSettings = false; showAdd = false
                 await syncSourcePut(spec)
             }
             if result.string("action") == "access" {
@@ -827,7 +1590,34 @@ final class AppModel: ObservableObject {
         guard q.count >= 2 else { return }
         async let globalTask: Void = searchGlobal(q)
         async let sourceTask: Void = searchSources(q)
-        _ = await (globalTask, sourceTask)
+        async let catalogTask: Void = searchCatalog(q)
+        async let unifiedTask: Void = searchUnifiedStreams(q)
+        _ = await (globalTask, sourceTask, catalogTask, unifiedTask)
+    }
+
+    func searchUnifiedStreams(_ raw: String) async {
+        let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.count >= 2 else {
+            unifiedSearchQuery = ""
+            unifiedSearchResult = nil
+            unifiedSearchError = nil
+            return
+        }
+        unifiedSearchQuery = q
+        unifiedSearchError = nil
+        unifiedSearchBusy = true
+        defer { if unifiedSearchQuery == q { unifiedSearchBusy = false } }
+        do {
+            let api = try await ensureLoopback()
+            let res = try await api.searchExternalStreams(id: nil, imdbId: nil, type: nil, title: q, query: q)
+            if unifiedSearchQuery == q {
+                unifiedSearchResult = res
+            }
+        } catch {
+            if unifiedSearchQuery == q {
+                unifiedSearchError = error.localizedDescription
+            }
+        }
     }
 
     func searchSources(_ raw: String) async {
@@ -971,7 +1761,9 @@ final class AppModel: ObservableObject {
         if visitedShelves.count > 30 {
             visitedShelves = Array(visitedShelves.prefix(30))
         }
-        try? storage?.save(visitedShelves, name: "visited-shelves.json")
+        if !vault.configured {
+            try? storage?.save(visitedShelves, name: "visited-shelves.json")
+        }
         if !applyingRemoteAccountSync {
             Task { await syncVisitedShelfPut(entry) }
         }
@@ -979,7 +1771,9 @@ final class AppModel: ObservableObject {
 
     func removeVisitedShelf(peer: String) {
         visitedShelves.removeAll { $0.peer.caseInsensitiveCompare(peer) == .orderedSame }
-        try? storage?.save(visitedShelves, name: "visited-shelves.json")
+        if !vault.configured {
+            try? storage?.save(visitedShelves, name: "visited-shelves.json")
+        }
         if !applyingRemoteAccountSync {
             Task { await syncVisitedShelfDelete(peer) }
         }
@@ -1199,6 +1993,403 @@ final class AppModel: ObservableObject {
             soulseekSettingsError = error.localizedDescription
         }
     }
+
+    // MARK: - External Streaming & Catalog
+
+    func loadExternalConfig() async {
+        guard let api = loopback else { return }
+        do {
+            externalConfig = try await api.getExternalConfig()
+            externalConfigError = nil
+        } catch {
+            externalConfigError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    func updateExternalConfig(_ patch: [String: Any], successMessage: String? = nil) async -> Bool {
+        externalConfigBusy = true
+        externalConfigMessage = nil
+        externalConfigError = nil
+        defer { externalConfigBusy = false }
+        do {
+            let api = try await ensureLoopback()
+            let updated = try await api.updateExternalConfig(patch)
+            externalConfig = updated
+            if let successMessage, !successMessage.isEmpty {
+                externalConfigMessage = successMessage
+            }
+            return true
+        } catch {
+            externalConfigError = error.localizedDescription
+            return false
+        }
+    }
+
+    func testExternalTarget(kind: String, id: String? = nil, config: [String: Any]? = nil) async -> ExternalTestResult {
+        do {
+            let api = try await ensureLoopback()
+            return try await api.testExternal(kind: kind, id: id, config: config)
+        } catch {
+            return ExternalTestResult(ok: false, detail: error.localizedDescription)
+        }
+    }
+
+    func loadCatalogShelves(force: Bool = false) async {
+        if !force && (!catalogMovies.isEmpty || !catalogSeries.isEmpty) { return }
+        catalogBusy = true
+        catalogError = nil
+        defer { catalogBusy = false }
+        do {
+            let api = try await ensureLoopback()
+            async let moviesRes = api.browseCatalog(type: "movie", list: "top")
+            async let seriesRes = api.browseCatalog(type: "series", list: "top")
+            let (m, s) = try await (moviesRes, seriesRes)
+            catalogMovies = m.items
+            catalogSeries = s.items
+            if let err = m.error ?? s.error, !err.isEmpty {
+                catalogError = err
+            } else if let note = m.note ?? s.note, m.items.isEmpty && s.items.isEmpty {
+                catalogError = note
+            }
+        } catch {
+            catalogError = error.localizedDescription
+        }
+    }
+
+    func searchCatalog(_ raw: String) async {
+        let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.count >= 2 else {
+            catalogSearchQuery = ""
+            catalogSearchItems = []
+            return
+        }
+        catalogSearchQuery = q
+        do {
+            let api = try await ensureLoopback()
+            async let moviesRes = api.browseCatalog(type: "movie", list: "top", query: q)
+            async let seriesRes = api.browseCatalog(type: "series", list: "top", query: q)
+            let (m, s) = try await (moviesRes, seriesRes)
+            guard catalogSearchQuery == q else { return }
+            var seen = Set<String>()
+            var combined: [CatalogItem] = []
+            for item in m.items + s.items {
+                if seen.insert(item.imdbId).inserted {
+                    combined.append(item)
+                }
+            }
+            catalogSearchItems = Array(combined.prefix(24))
+        } catch {
+            if catalogSearchQuery == q {
+                catalogSearchItems = []
+            }
+        }
+    }
+
+    func loadCatalogTitleDetail(imdbId: String, type: String) async throws -> CatalogTitleDetail {
+        let api = try await ensureLoopback()
+        return try await api.catalogTitleDetail(imdbId: imdbId, type: type.isEmpty ? nil : type)
+    }
+
+    func playAnyTitle(
+        id: String? = nil,
+        imdbId: String? = nil,
+        type: String = "movie",
+        title: String,
+        year: Int? = nil,
+        season: Int? = nil,
+        episode: Int? = nil,
+        query: String? = nil,
+        preferExternal: Bool = false
+    ) async {
+        guard !externalPlayBusy else { return }
+        externalPlayBusy = true
+        defer { externalPlayBusy = false }
+        do {
+            let api = try await ensureLoopback()
+            let res = try await api.playExternal(
+                id: id,
+                imdbId: imdbId,
+                type: type,
+                title: title,
+                year: year,
+                season: season,
+                episode: episode,
+                query: query,
+                preferExternal: preferExternal
+            )
+            openExternalPlayResult(
+                res,
+                canonicalId: canonicalMediaId(id: id, imdbId: imdbId, season: season, episode: episode),
+                title: title,
+                year: year,
+                season: season,
+                episode: episode
+            )
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func openSourcesForEntry(_ entry: MediaEntry, tile: LibraryTile? = nil) {
+        let parts = entry.mediaID.split(separator: ":")
+        let entryImdb = parts.count >= 2 && parts[0].lowercased() == "imdb" && parts[1].lowercased().hasPrefix("tt")
+            ? String(parts[1]).lowercased()
+            : nil
+        let imdb = (tile?.imdb?.isEmpty == false ? tile?.imdb : nil) ?? entryImdb
+        let isSeries = tile?.kind == .show || (entry.seasonNumber != nil && entry.episodeNumber != nil)
+        let title = (tile?.title.isEmpty == false ? tile?.title : nil) ?? (entry.baseTitle.isEmpty ? entry.title : entry.baseTitle)
+        let yearInt = (tile?.year ?? entry.year).flatMap { Int($0.prefix(4)) }
+        let s = entry.seasonNumber ?? (isSeries ? 1 : nil)
+        let e = entry.episodeNumber ?? (isSeries ? 1 : nil)
+        let canonicalId: String? = {
+            if let imdb {
+                if let s, let e { return String(format: "imdb:%@:s%02de%02d", imdb, s, e) }
+                return "imdb:\(imdb)"
+            }
+            return entry.mediaID.isEmpty ? nil : entry.mediaID
+        }()
+        openExternalSources(
+            id: canonicalId,
+            imdbId: imdb,
+            type: isSeries ? "series" : "movie",
+            title: title,
+            year: yearInt,
+            season: s,
+            episode: e
+        )
+    }
+
+    func openExternalSources(
+        id: String? = nil,
+        imdbId: String? = nil,
+        type: String = "movie",
+        title: String,
+        year: Int? = nil,
+        season: Int? = nil,
+        episode: Int? = nil,
+        query: String? = nil
+    ) {
+        let request = ExternalSourcesRequest(
+            mediaId: id,
+            imdbId: imdbId,
+            type: type,
+            title: title,
+            year: year,
+            season: season,
+            episode: episode,
+            query: query
+        )
+        externalSourcesTarget = request
+        externalSourcesResult = nil
+        externalSourcesError = nil
+        Task { await refreshExternalSources() }
+    }
+
+    func refreshExternalSources() async {
+        guard let target = externalSourcesTarget else { return }
+        let targetId = target.id
+        externalSourcesBusy = true
+        externalSourcesError = nil
+        defer {
+            if externalSourcesTarget?.id == targetId {
+                externalSourcesBusy = false
+            }
+        }
+        do {
+            let api = try await ensureLoopback()
+            let res = try await api.searchExternalStreams(
+                id: target.mediaId,
+                imdbId: target.imdbId,
+                type: target.type,
+                title: target.title,
+                year: target.year,
+                season: target.season,
+                episode: target.episode,
+                query: target.query
+            )
+            if externalSourcesTarget?.id == targetId {
+                externalSourcesResult = res
+            }
+        } catch {
+            if externalSourcesTarget?.id == targetId {
+                externalSourcesError = error.localizedDescription
+            }
+        }
+    }
+
+    func playExternalCandidate(_ candidate: ExternalStreamCandidate, meta: ExternalSourcesRequest) async {
+        guard !externalPlayBusy else { return }
+        externalPlayBusy = true
+        defer { externalPlayBusy = false }
+        do {
+            let api = try await ensureLoopback()
+            let res = try await api.resolveExternalCandidate(candidateId: candidate.id)
+            openExternalPlayResult(
+                res,
+                canonicalId: canonicalMediaId(id: meta.mediaId, imdbId: meta.imdbId, season: meta.season, episode: meta.episode),
+                title: meta.title,
+                year: meta.year,
+                season: meta.season,
+                episode: meta.episode
+            )
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func saveActiveExternalStream(target: String? = nil) async {
+        guard let active = activeExternalPlayback, active.canSaveToPearTube, !activeExternalSaveBusy else { return }
+        activeExternalSaveBusy = true
+        defer { activeExternalSaveBusy = false }
+        let effectiveTarget = (target == nil && active.isLocalTorrent) ? "local" : target
+        do {
+            let api = try await ensureLoopback()
+            let res = try await api.saveExternalStream(
+                token: active.token,
+                id: active.id.isEmpty ? nil : active.id,
+                title: active.title,
+                year: active.year,
+                target: effectiveTarget
+            )
+            activeExternalSaved = true
+            if res.target == "relay" {
+                notice = "Queued on home relay: \(res.title.isEmpty ? active.title : res.title)"
+            } else {
+                if let job = res.job { upsertJob(job) }
+                await refreshJobs(silent: true)
+                notice = "Saving to PearTube: \(res.title.isEmpty ? active.title : res.title)"
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func saveExternalCandidate(_ candidate: ExternalStreamCandidate, meta: ExternalSourcesRequest, target: String? = nil) async {
+        let stateKey = "ext:\(candidate.id)"
+        saveStates[stateKey] = .saving
+        let canonical = canonicalMediaId(id: meta.mediaId, imdbId: meta.imdbId, season: meta.season, episode: meta.episode)
+        do {
+            let api = try await ensureLoopback()
+            let res = try await api.saveExternalStream(
+                candidateId: candidate.id,
+                id: canonical.isEmpty ? nil : canonical,
+                title: meta.title,
+                year: meta.year,
+                target: target
+            )
+            if res.target == "relay" {
+                saveStates[stateKey] = .saved("On relay")
+                notice = "Queued on home relay: \(res.title.isEmpty ? meta.title : res.title)"
+            } else {
+                if let job = res.job { upsertJob(job) }
+                await refreshJobs(silent: true)
+                saveStates[stateKey] = .saved("Saving")
+                notice = "Saving to PearTube: \(res.title.isEmpty ? meta.title : res.title)"
+            }
+        } catch {
+            saveStates[stateKey] = .failed(error.localizedDescription)
+        }
+    }
+
+    private func canonicalMediaId(id: String?, imdbId: String?, season: Int?, episode: Int?) -> String {
+        if let id, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return id.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let tt = imdbId?.trimmingCharacters(in: .whitespacesAndNewlines), !tt.isEmpty else { return "" }
+        let cleanTT = tt.hasPrefix("imdb:") ? String(tt.dropFirst(5)) : tt
+        if let season, let episode {
+            return String(format: "imdb:%@:s%02de%02d", cleanTT, season, episode)
+        }
+        return "imdb:\(cleanTT)"
+    }
+
+    private func openExternalPlayResult(
+        _ result: ExternalPlayResult,
+        canonicalId: String,
+        title: String,
+        year: Int?,
+        season: Int?,
+        episode: Int?,
+        preserveQueue: Bool = false,
+        startPosition: Double? = nil
+    ) {
+        externalSourcesTarget = nil
+        if result.isPearTube, var entry = result.entry {
+            if entry.streamURL.isEmpty { entry.streamURL = result.streamUrl }
+            playEntryInternal(entry, at: startPosition, localOnly: false, preserveQueue: preserveQueue)
+            return
+        }
+        guard !result.streamUrl.isEmpty else {
+            self.error = "No playable stream URL was returned."
+            return
+        }
+        let effectiveToken = result.effectiveToken
+        let isLocalTorrent = result.provider.lowercased() == "bittorrent"
+            || (result.candidate?.providerType.lowercased() == "torrent" && !result.cached)
+        let displayTitle: String = {
+            if let season, let episode {
+                let tag = String(format: "S%02dE%02d", season, episode)
+                return title.localizedCaseInsensitiveContains(tag) ? title : "\(title) \(tag)"
+            }
+            return title.isEmpty ? (result.filename.isEmpty ? "Stream" : result.filename) : title
+        }()
+        let entry = MediaEntry(
+            key: "ext:\(effectiveToken.isEmpty ? UUID().uuidString : effectiveToken)",
+            mediaID: canonicalId,
+            title: displayTitle,
+            size: result.sizeBytes,
+            streamURL: result.streamUrl,
+            source: result.provider.isEmpty ? "External" : result.provider,
+            seasonNumber: season,
+            episodeNumber: episode,
+            baseTitle: title,
+            year: year.map(String.init)
+        )
+        cancelVideoAutoAdvance(resetEndedKey: true)
+        if !preserveQueue {
+            if videoQueueIndex == nil && !videoQueue.isEmpty {
+                let currentItem = VideoQueueItem(
+                    entry: nil,
+                    id: canonicalId,
+                    imdbId: CatalogText.matchIMDb(canonicalId)?.imdb,
+                    mediaType: (season != nil && episode != nil) ? "series" : "movie",
+                    title: displayTitle,
+                    subtitle: year.map(String.init) ?? (result.provider.isEmpty ? "External" : result.provider),
+                    year: year,
+                    season: season,
+                    episode: episode,
+                    posterUrl: nil,
+                    searchTitle: title
+                )
+                videoQueue.insert(currentItem, at: 0)
+                videoQueueIndex = 0
+                videoQueueShuffle = false
+            } else {
+                clearVideoQueueState()
+            }
+        }
+        music.pauseForVideo()
+        showMusicPlayer = false
+        recordProgress(force: true)
+        activeExternalSaved = false
+        activeExternalSaveBusy = false
+        activeExternalPlayback = ActiveExternalPlayback(
+            token: effectiveToken,
+            id: canonicalId,
+            title: displayTitle,
+            year: year,
+            provider: result.provider,
+            canSaveToPearTube: result.effectiveCanSave,
+            homeRelayConfigured: result.homeRelayConfigured,
+            isLocalTorrent: isLocalTorrent
+        )
+        let sf2 = soundfontPresent ? storage?.soundfont.path : nil
+        player.open(entry, at: 0, soundfont: sf2)
+        showSettings = false
+        prewarmNextQueuedVideo()
+        writeEvidence(force: true)
+    }
     /// Asks relays the app does not follow for `raw`. Later answers come back with the next minute's updates.
     func searchGlobal(_ raw: String) async {
         let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1224,7 +2415,7 @@ final class AppModel: ObservableObject {
             _ = try await worker.request("addSource", spec.json)
             settings.add(spec); settings.configured = true
             markOnboardingCompleted()
-            try storage?.save(settings, name: "settings.json"); await refresh()
+            try saveSettingsToDisk(settings); await refresh()
             if !applyingRemoteAccountSync {
                 await syncSourcePut(spec)
             }
@@ -1236,7 +2427,7 @@ final class AppModel: ObservableObject {
         }
         do {
             _ = try await worker?.request("removeSource", ["key": key])
-            settings.sources.removeAll { $0.key == key }; try storage?.save(settings, name: "settings.json"); await refresh()
+            settings.sources.removeAll { $0.key == key }; try saveSettingsToDisk(settings); await refresh()
             if !applyingRemoteAccountSync {
                 await syncSourceDelete(key)
             }
@@ -1269,20 +2460,15 @@ final class AppModel: ObservableObject {
             await refresh()
         } catch { self.error = error.localizedDescription }
     }
-    func copyRecoveryPhrase() async {
-        do {
-            let res = try await worker?.request("identity", ["revealMnemonic": true]) as? [String: Any] ?? [:]
-            let phrase = res.string("mnemonic")
-            guard !phrase.isEmpty else { throw AppFailure("No recovery phrase saved on this iPhone.") }
-            UIPasteboard.general.string = phrase
-            notice = "Copied 12-word recovery phrase"
-        } catch { self.error = error.localizedDescription }
-    }
 
     func refreshVaultStatus() async {
         guard running, let worker else { return }
         if let res = try? await worker.vaultStatus() {
-            vault = VaultStatus(res)
+            let nextVault = VaultStatus(res)
+            vault = nextVault
+            if nextVault.configured && nextVault.locked {
+                clearInMemoryPersonalState()
+            }
         }
     }
 
@@ -1312,10 +2498,9 @@ final class AppModel: ObservableObject {
                 VaultKeychain.deleteKey()
                 throw error
             }
-            if !settings.mnemonic.isEmpty {
-                settings.mnemonic = ""
-                try? storage?.save(settings, name: "settings.json")
-            }
+            settings.mnemonic = ""
+            vaultMigrationCompleted = false
+            await migrateLocalStateToAccountStoreIfNeeded()
             notice = "Vault encrypted and protected with \(VaultKeychain.biometryLabel)"
             await refresh()
         } catch {
@@ -1344,9 +2529,13 @@ final class AppModel: ObservableObject {
             let res = try await worker.vaultUnlock(["vmkHex": vmkHex])
             vault = VaultStatus(res.object("status"))
             let pendingCount = res.objects("pending").count
-            notice = pendingCount > 0 ? "Vault unlocked (\(pendingCount) sealed updates applied)" : "Vault unlocked"
-            await refresh()
+            await migrateLocalStateToAccountStoreIfNeeded()
             await pullAccountSync()
+            if discoverCreators.isEmpty {
+                await loadDiscoverCreators()
+            }
+            await refresh()
+            notice = pendingCount > 0 ? "Vault unlocked (\(pendingCount) sealed updates applied)" : "Vault unlocked"
         } catch {
             vaultError = error.localizedDescription
         }
@@ -1360,13 +2549,87 @@ final class AppModel: ObservableObject {
         do {
             guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
             guard running else { return }
+            recordProgress(force: true)
             let st = try await worker.vaultLock()
             vault = VaultStatus(st)
+            if vault.configured && vault.locked {
+                applyVaultLockLocally()
+            }
             notice = "Vault locked — keys cleared from memory"
             await refresh()
         } catch {
             vaultError = error.localizedDescription
         }
+    }
+
+    /// Migrates local plaintext personal state into encrypted `account-store/`, deletes legacy
+    /// plaintext JSON files (`watch-history.json`, `visited-shelves.json`, `music-state.json`),
+    /// and rewrites stripped `settings.json` once the vault is configured and unlocked.
+    private func migrateLocalStateToAccountStoreIfNeeded() async {
+        guard running, vault.configured, !vault.locked, !vaultMigrationCompleted else { return }
+        guard let storage else { return }
+
+        let ownChannel = status.string("channel").lowercased()
+        let trackerKey = settings.tracker.lowercased()
+
+        for spec in settings.sources {
+            let key = spec.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard key.count == 64, key != ownChannel, key != trackerKey else { continue }
+            await syncSourcePut(spec)
+        }
+
+        var mergedHistory = history
+        let diskHistory = storage.load("watch-history.json", fallback: [String: WatchProgress]())
+        for (k, v) in diskHistory {
+            if let existing = mergedHistory[k] {
+                if v.updatedAt > existing.updatedAt { mergedHistory[k] = v }
+            } else {
+                mergedHistory[k] = v
+            }
+        }
+        history = mergedHistory
+        for (entryKey, progress) in mergedHistory where progress.positionMs > 0 {
+            let payload: [String: Any] = [
+                "key": entryKey,
+                "id": entryKey,
+                "positionMs": progress.positionMs,
+                "durationMs": progress.durationMs,
+                "updatedAt": progress.updatedAt
+            ]
+            await syncAccountPut(key: "watch:\(entryKey)", value: payload)
+        }
+
+        var mergedShelves = visitedShelves
+        let diskShelves = storage.load("visited-shelves.json", fallback: [VisitedShelf]())
+        for shelf in diskShelves {
+            if !mergedShelves.contains(where: { $0.peer.caseInsensitiveCompare(shelf.peer) == .orderedSame }) {
+                mergedShelves.append(shelf)
+            }
+        }
+        visitedShelves = mergedShelves
+        for shelf in mergedShelves {
+            await syncVisitedShelfPut(shelf)
+        }
+
+        let diskMusic = storage.load("music-state.json", fallback: PersistedMusicState())
+        if !diskMusic.queueKeys.isEmpty {
+            scheduleMusicStateSync(diskMusic)
+        }
+
+        for creator in discoverCreators {
+            await syncDiscoverCreatorPut(creator)
+        }
+
+        if settings.privateRouting || !settings.relayThrough.isEmpty || !settings.bootstrap.isEmpty {
+            await syncNetworkPrefs(settings)
+        }
+
+        storage.remove("watch-history.json")
+        storage.remove("visited-shelves.json")
+        storage.remove("music-state.json")
+        settings.mnemonic = ""
+        try? saveSettingsToDisk(settings)
+        vaultMigrationCompleted = true
     }
 
     func vaultSealPending(_ record: [String: Any]) async {
@@ -1385,12 +2648,50 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(true, forKey: Self.onboardingDefaultsKey)
     }
 
-    func startNewChannelFromWelcome() async {
-        markOnboardingCompleted()
-        settings.configured = true
-        try? storage?.save(settings, name: "settings.json")
-        if !running {
-            await start()
+    func beginNewChannelOnboarding() async {
+        guard !onboardingBusy, !busy else { return }
+        onboardingBusy = true
+        error = nil
+        defer { onboardingBusy = false }
+        do {
+            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
+            _ = await workerInit?.value
+            onboardingPhrase = try await worker.generateRecoveryPhrase(wordCount: 12)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func cancelNewChannelPhrase() {
+        onboardingPhrase = nil
+    }
+
+    func confirmNewChannelPhraseAndStart() async {
+        guard let draft = onboardingPhrase, !onboardingBusy, !busy else { return }
+        onboardingBusy = true
+        error = nil
+        let masterSeed = Self.deriveMasterSeedHex(from: draft.mnemonic)
+        // Show-once guarantee: discard the 12 English words immediately and never persist them.
+        onboardingPhrase = nil
+        defer { onboardingBusy = false }
+        do {
+            settings.tracker = ""
+            settings.mnemonic = ""
+            settings.configured = true
+            try saveSettingsToDisk(settings)
+            markOnboardingCompleted()
+            await start(masterSeed: masterSeed)
+            if let worker, running {
+                let currentChannel = status.string("channel").lowercased()
+                if !draft.channelKey.isEmpty && currentChannel != draft.channelKey.lowercased() {
+                    _ = try? await worker.claimDevice(masterSeed: masterSeed, alias: UIDevice.current.name)
+                }
+            }
+            if running && !vault.configured && Self.canUseDeviceAuthentication && !ProcessInfo.processInfo.arguments.contains("-peartube-e2e") {
+                await enableBiometricVault()
+            }
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 
@@ -1619,7 +2920,7 @@ final class AppModel: ObservableObject {
         }
         if settingsChanged {
             markOnboardingCompleted()
-            try? storage?.save(settings, name: "settings.json")
+            try? saveSettingsToDisk(settings)
         }
 
         // 2. Merge watch progress (keep newer updatedAt)
@@ -1631,7 +2932,7 @@ final class AppModel: ObservableObject {
                 historyChanged = true
             }
         }
-        if historyChanged {
+        if historyChanged && !vault.configured {
             try? storage?.save(history, name: "watch-history.json")
         }
 
@@ -1656,7 +2957,9 @@ final class AppModel: ObservableObject {
                     finished: ms.flag("finished"),
                     updatedAt: remoteUpdated
                 )
-                try? storage?.save(persisted, name: "music-state.json")
+                if !vault.configured {
+                    try? storage?.save(persisted, name: "music-state.json")
+                }
                 music.applySyncedState(persisted, catalog: catalog)
             }
         }
@@ -1687,7 +2990,18 @@ final class AppModel: ObservableObject {
                 if visitedShelves.count > 30 {
                     visitedShelves = Array(visitedShelves.prefix(30))
                 }
-                try? storage?.save(visitedShelves, name: "visited-shelves.json")
+                if !vault.configured {
+                    try? storage?.save(visitedShelves, name: "visited-shelves.json")
+                }
+            }
+        }
+
+        // 4b. Merge synced album cover URLs
+        if !state.albumArt.isEmpty {
+            for (rawKey, rawArt) in state.albumArt {
+                let url = rawArt.string("url").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard url.lowercased().hasPrefix("https://") else { continue }
+                syncedAlbumArt[rawKey] = url
             }
         }
 
@@ -1709,7 +3023,7 @@ final class AppModel: ObservableObject {
                     }
                 }
             }
-            if followedAny {
+            if followedAny || discoverCreators.isEmpty {
                 await loadDiscoverCreators()
             }
         }
@@ -1755,7 +3069,7 @@ final class AppModel: ObservableObject {
                 settings.privateRouting = remotePrivate
                 settings.relayThrough = remoteRelays
                 settings.bootstrap = remoteBootstrap
-                try? storage?.save(settings, name: "settings.json")
+                try? saveSettingsToDisk(settings)
             }
         }
     }
@@ -1863,11 +3177,12 @@ final class AppModel: ObservableObject {
                 deviceName: UIDevice.current.name,
                 applyNow: localPublished.isEmpty
             )
-            guard result.paired, !result.mnemonic.isEmpty else {
+            guard result.paired, result.hasCredential else {
                 throw AppFailure("Pairing did not return an account recovery payload.")
             }
             if !localPublished.isEmpty && !result.channelKey.isEmpty && result.channelKey != currentChannel {
                 pendingLocalMigration = PendingLocalMigration(
+                    masterSeed: result.masterSeed,
                     mnemonic: result.mnemonic,
                     channelKey: result.channelKey,
                     accountKey: result.accountKey,
@@ -1878,6 +3193,7 @@ final class AppModel: ObservableObject {
                 return true
             }
             try await applyLinkedAccount(
+                masterSeed: result.masterSeed,
                 mnemonic: result.mnemonic,
                 channelKey: result.channelKey,
                 accountKey: result.accountKey,
@@ -1905,17 +3221,18 @@ final class AppModel: ObservableObject {
         pairError = nil
         defer { pairBusy = false }
         do {
-            if !running { await start() }
-            guard running else { throw AppFailure("The P2P worker has not started.") }
+            _ = await workerInit?.value
             var raw = settings.json
             raw["mnemonic"] = phrase
             let normalized = try await normalizeSettings(raw, requireChannel: false)
-            let localPublished = localPublishedEntries()
+            let derivedSeed = Self.deriveMasterSeedHex(from: normalized.mnemonic)
+            let localPublished = running ? localPublishedEntries() : []
             let currentChannel = status.string("channel")
-            if !localPublished.isEmpty && !normalized.tracker.isEmpty && normalized.tracker != currentChannel {
+            if !localPublished.isEmpty && !currentChannel.isEmpty {
                 pendingLocalMigration = PendingLocalMigration(
-                    mnemonic: phrase,
-                    channelKey: normalized.tracker,
+                    masterSeed: derivedSeed,
+                    mnemonic: normalized.mnemonic,
+                    channelKey: "",
                     accountKey: "",
                     inviterName: "Recovery Phrase",
                     localItemCount: localPublished.count,
@@ -1924,10 +3241,11 @@ final class AppModel: ObservableObject {
                 return true
             }
             try await applyLinkedAccount(
-                mnemonic: phrase,
-                channelKey: normalized.tracker,
+                masterSeed: derivedSeed,
+                mnemonic: normalized.mnemonic,
+                channelKey: "",
                 accountKey: "",
-                inviterName: "",
+                inviterName: "Recovery Phrase",
                 importLocal: true,
                 previousChannelKey: ""
             )
@@ -1946,6 +3264,7 @@ final class AppModel: ObservableObject {
         defer { pairBusy = false }
         do {
             try await applyLinkedAccount(
+                masterSeed: migration.masterSeed,
                 mnemonic: migration.mnemonic,
                 channelKey: migration.channelKey,
                 accountKey: migration.accountKey,
@@ -1959,13 +3278,20 @@ final class AppModel: ObservableObject {
     }
 
     private func applyLinkedAccount(
-        mnemonic: String,
+        masterSeed: String,
+        mnemonic: String = "",
         channelKey: String,
         accountKey: String,
         inviterName: String,
         importLocal: Bool,
         previousChannelKey: String
     ) async throws {
+        let cleanSeed = masterSeed.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedSeed = !cleanSeed.isEmpty ? cleanSeed : (mnemonic.isEmpty ? "" : Self.deriveMasterSeedHex(from: mnemonic))
+        guard resolvedSeed.count == 64 else {
+            throw AppFailure("Account linking requires a valid recovery seed.")
+        }
+
         // Snapshot local state before switching channels so we can migrate it into Account Sync if requested.
         let savedSources = settings.sources
         let savedHistory = history
@@ -1976,15 +3302,19 @@ final class AppModel: ObservableObject {
 
         var next = settings
         next.tracker = channelKey
-        next.mnemonic = mnemonic
+        next.mnemonic = ""
         next.configured = true
         if !importLocal {
             next.sources = []
             history = [:]
-            try? storage?.save(history, name: "watch-history.json")
+            if !vault.configured {
+                try? storage?.save(history, name: "watch-history.json")
+            }
         }
-        try storage?.save(next, name: "settings.json")
+        try saveSettingsToDisk(next)
         recordProgress(force: true)
+        clearVideoQueueState()
+        clearActiveExternalPlayback()
         player.close()
         music.stop()
         settings = next
@@ -1994,14 +3324,46 @@ final class AppModel: ObservableObject {
         upBpsHistory = []
         sourceFilter = ""
         markOnboardingCompleted()
-        await start()
 
-        if let worker, running {
-            _ = try? await worker.claimDevice(mnemonic: mnemonic, alias: UIDevice.current.name)
+        var resolvedChannelKey = channelKey
+        if !resolvedChannelKey.isEmpty {
+            await start(masterSeed: resolvedSeed)
+        } else if !mnemonic.isEmpty {
+            // Disaster recovery from 12/24-word phrase: open transiently with join semantics
+            // (never persisting `mnemonic` to `settings.json`) to resolve the deterministic channel key,
+            // then reopen cleanly in `<trackersDir>/<channelKey>` with `masterSeed` only.
+            await start(masterSeed: resolvedSeed, transientMnemonic: mnemonic)
+            resolvedChannelKey = status.string("channel")
+            if !resolvedChannelKey.isEmpty {
+                settings.tracker = resolvedChannelKey
+                settings.mnemonic = ""
+                try saveSettingsToDisk(settings)
+                await start(masterSeed: resolvedSeed)
+                if let linkedDir = storage?.trackers.appendingPathComponent("linked", isDirectory: true),
+                   FileManager.default.fileExists(atPath: linkedDir.path) {
+                    try? FileManager.default.removeItem(at: linkedDir)
+                }
+            }
+        } else {
+            await start(masterSeed: resolvedSeed)
+            resolvedChannelKey = status.string("channel")
         }
 
-        // If hardware Keychain protection was already active on this device, re-seal the vault so plaintext mnemonic is cleared.
-        if vault.configured {
+        if let worker, running {
+            _ = try? await worker.claimDevice(masterSeed: resolvedSeed, alias: UIDevice.current.name)
+            if importLocal {
+                _ = try? await worker.migrateLocalLibrary()
+            }
+        }
+
+        // If hardware Keychain protection was already active on this device and the reopened
+        // storage directory does not already hold an unlocked vault, seal the linked seed now.
+        if let worker, running, let liveVault = try? await worker.vaultStatus() {
+            vault = VaultStatus(liveVault)
+        }
+        if vault.configured && vault.locked {
+            // Leave locked so the user unlocks with biometrics before changing vault.enc.
+        } else if !vault.configured && Self.canUseDeviceAuthentication && !ProcessInfo.processInfo.arguments.contains("-peartube-e2e") {
             await enableBiometricVault()
         }
 
@@ -2016,8 +3378,13 @@ final class AppModel: ObservableObject {
                 shelves: savedShelves,
                 soulseek: savedSoulseek,
                 previousChannelKey: previousChannelKey,
-                linkedChannelKey: channelKey
+                linkedChannelKey: resolvedChannelKey
             )
+        }
+
+        if vault.configured && !vault.locked {
+            vaultMigrationCompleted = false
+            await migrateLocalStateToAccountStoreIfNeeded()
         }
 
         await refresh()
@@ -2036,12 +3403,9 @@ final class AppModel: ObservableObject {
         previousChannelKey: String,
         linkedChannelKey: String
     ) async {
-        for spec in sources where spec.key.lowercased() != linkedChannelKey.lowercased() {
+        for spec in sources where spec.key.lowercased() != linkedChannelKey.lowercased()
+            && spec.key.lowercased() != previousChannelKey.lowercased() {
             await syncSourcePut(spec)
-        }
-        if !previousChannelKey.isEmpty && previousChannelKey.lowercased() != linkedChannelKey.lowercased() {
-            let migrated = SourceSpec(key: previousChannelKey, kind: "channel", alias: "\(UIDevice.current.name) (Previous)")
-            await addSource(migrated)
         }
         for (entryKey, progress) in localHistory where progress.positionMs > 0 {
             let payload: [String: Any] = [
@@ -2142,8 +3506,12 @@ final class AppModel: ObservableObject {
         startPathMonitorIfNeeded()
         if phase == .background {
             background = true
+            recordProgress(force: true)
             if running {
-                if vault.configured { vault.locked = true }
+                if vault.configured {
+                    vault.locked = true
+                    applyVaultLockLocally()
+                }
                 let activeWorker = worker
                 Task { [weak self] in
                     if let st = try? await activeWorker?.vaultLock() {
@@ -2151,7 +3519,7 @@ final class AppModel: ObservableObject {
                     }
                 }
             }
-            recordProgress(force: true); player.suspend(); reconcileBackground(); writeEvidence(force: true)
+            player.suspend(); reconcileBackground(); writeEvidence(force: true)
         } else if phase == .active {
             background = false
             endTransferBackgroundTask()
@@ -2332,7 +3700,7 @@ final class AppModel: ObservableObject {
     private func redact(_ value: Any) -> Any {
         if let dict = value as? [String: Any] {
             return dict.reduce(into: [String: Any]()) { output, pair in
-                if !["token", "apitoken", "paircode", "pairinguri", "seed", "secretkey", "privatekey", "vmkhex", "mnemonic", "streamurl", "httpstreamurl", "magneturl", "webreceiverurl"].contains(pair.key.lowercased()) { output[pair.key] = redact(pair.value) }
+                if !["token", "apitoken", "paircode", "pairinguri", "seed", "masterseed", "secretkey", "privatekey", "vmkhex", "mnemonic", "streamurl", "httpstreamurl", "magneturl", "webreceiverurl"].contains(pair.key.lowercased()) { output[pair.key] = redact(pair.value) }
             }
         }
         if let array = value as? [Any] { return array.map(redact) }

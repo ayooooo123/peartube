@@ -8,6 +8,7 @@ struct DiscoverScreen: View {
     let onNavigate: (AppRoute) -> Void
 
     @State private var followInput = ""
+    @State private var catalogTab = "movie"
 
     private let topics = ["Music", "Tech", "Science", "Podcasts", "Gaming", "Documentary"]
     private let sourceOptions: [(id: String, label: String)] = [
@@ -42,7 +43,7 @@ struct DiscoverScreen: View {
                     Text("Discover")
                         .font(.title2.weight(.bold))
                         .foregroundStyle(PTColor.ink)
-                    Text("Follow YouTube, SoundCloud, and Rumble creators, browse topics, or search sources and relays.")
+                    Text("Browse movies and TV shows, follow YouTube, SoundCloud, and Rumble creators, or search sources and relays.")
                         .font(.subheadline)
                         .foregroundStyle(PTColor.dim)
                     Button {
@@ -53,6 +54,9 @@ struct DiscoverScreen: View {
                     .buttonStyle(PTPrimaryButtonStyle())
                     .accessibilityIdentifier("discover.searchRelays")
                 }
+
+                // Movies & TV Cinema Catalog
+                cinemaCatalogSection
 
                 // Follow a creator
                 followCreatorSection
@@ -191,16 +195,75 @@ struct DiscoverScreen: View {
         .background(PTColor.bg)
         .task(id: model.apiBaseURL) {
             guard model.apiBaseURL != nil else { return }
+            await model.loadCatalogShelves(force: false)
             if model.discoverFeed == nil && !model.discoverLoading {
                 await model.loadDiscoverFeed(refresh: false)
             }
         }
         .refreshable {
             await model.refresh()
+            await model.loadCatalogShelves(force: true)
             if isBrowsingTopic {
                 await model.browseDiscoverTopic(model.discoverActiveTopic)
             } else {
                 await model.loadDiscoverFeed(refresh: true)
+            }
+        }
+    }
+
+    private var cinemaCatalogSection: some View {
+        let items = catalogTab == "series" ? model.catalogSeries : model.catalogMovies
+        return VStack(alignment: .leading, spacing: 12) {
+            PTSectionHeader(
+                title: "Movies & TV",
+                actionTitle: model.catalogBusy ? nil : "Refresh",
+                actionIdentifier: "discover.catalog.refresh",
+                action: model.catalogBusy ? nil : {
+                    Task { await model.loadCatalogShelves(force: true) }
+                }
+            )
+
+            HStack(spacing: 8) {
+                PTChipButton(
+                    title: "Movies",
+                    count: model.catalogMovies.isEmpty ? nil : model.catalogMovies.count,
+                    selected: catalogTab == "movie",
+                    identifier: "discover.catalog.movies"
+                ) {
+                    catalogTab = "movie"
+                }
+                PTChipButton(
+                    title: "TV Shows",
+                    count: model.catalogSeries.isEmpty ? nil : model.catalogSeries.count,
+                    selected: catalogTab == "series",
+                    identifier: "discover.catalog.series"
+                ) {
+                    catalogTab = "series"
+                }
+                Spacer(minLength: 0)
+            }
+
+            if model.catalogBusy && items.isEmpty {
+                HStack(spacing: 10) {
+                    ProgressView().tint(PTColor.brand)
+                    Text("Loading catalog…")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                }
+                .padding(.vertical, 12)
+            } else if items.isEmpty {
+                Text(model.catalogError ?? "No catalog titles available right now.")
+                    .font(.subheadline)
+                    .foregroundStyle(PTColor.dim)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 12) {
+                        ForEach(items.prefix(24)) { item in
+                            CatalogPosterCard(item: item, model: model, width: 128, onNavigate: onNavigate)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
             }
         }
     }
@@ -739,6 +802,8 @@ struct SearchScreen: View {
                     } else {
                         let local = model.catalog.search(model.query)
                         inYourLibrarySection(local)
+                        catalogSearchSection
+                        unifiedSearchSection
                         fromYourSourcesSection
                         onOtherRelaysSection
                     }
@@ -940,11 +1005,346 @@ struct SearchScreen: View {
             .buttonStyle(.plain)
 
             if let entry, !entry.locked {
+                if tile.kind == .movie || tile.kind == .show {
+                    Button("Sources") {
+                        model.openSourcesForEntry(entry, tile: tile)
+                    }
+                    .buttonStyle(PTQuietButtonStyle(compact: true))
+                    .accessibilityIdentifier("library.sources.\(entry.key)")
+                }
                 Button("Play") { model.play(entry) }
                     .buttonStyle(PTPrimaryButtonStyle(compact: true))
                     .accessibilityIdentifier("library.entry.\(entry.key)")
             }
         }
+    }
+
+    // MARK: - Movies & TV Catalog Search
+
+    private var catalogSearchSection: some View {
+        let typed = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let asked = model.catalogSearchQuery == typed
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Movies & TV")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(PTColor.ink)
+                Spacer()
+                if typed.count >= 2 && !asked {
+                    Button("Search catalog") {
+                        Task { await model.searchCatalog(typed) }
+                    }
+                    .buttonStyle(PTQuietButtonStyle(compact: true))
+                    .accessibilityIdentifier("search.askCatalog")
+                }
+            }
+
+            if asked && !model.catalogSearchItems.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(model.catalogSearchItems) { item in
+                        catalogSearchRow(item)
+                        PTDivider()
+                    }
+                }
+            } else if asked {
+                Text("No matching movies or shows found in the catalog.")
+                    .font(.subheadline)
+                    .foregroundStyle(PTColor.dim)
+            } else {
+                Text("Press Search to find movies and series to play from PearTube or configured streaming providers.")
+                    .font(.subheadline)
+                    .foregroundStyle(PTColor.dim)
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func catalogSearchRow(_ item: CatalogItem) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                onNavigate(.catalogTitle(item.imdbId, item.type))
+            } label: {
+                HStack(spacing: 12) {
+                    PosterView(
+                        title: item.title,
+                        year: item.year.map(String.init),
+                        kind: item.isSeries ? .show : .movie,
+                        url: model.discoverImageURL(item.poster),
+                        cornerRadius: 6
+                    )
+                    .frame(width: 40)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(item.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PTColor.ink)
+                                .lineLimit(1)
+                            if item.inLibrary {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(PTColor.ok)
+                            }
+                        }
+                        let kindText = item.isSeries ? "Series" : "Movie"
+                        let line = item.subtitleText.isEmpty ? kindText : "\(kindText) · \(item.subtitleText)"
+                        Text(line)
+                            .font(.caption)
+                            .foregroundStyle(PTColor.dim)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 8)
+            }
+            .buttonStyle(.plain)
+
+            if item.isSeries {
+                Button("Episodes") {
+                    onNavigate(.catalogTitle(item.imdbId, item.type))
+                }
+                .buttonStyle(PTQuietButtonStyle(compact: true))
+                .accessibilityIdentifier("search.catalog.episodes.\(item.imdbId)")
+            } else {
+                Button("Sources") {
+                    model.openExternalSources(
+                        id: item.id,
+                        imdbId: item.imdbId,
+                        type: item.type,
+                        title: item.title,
+                        year: item.year
+                    )
+                }
+                .buttonStyle(PTQuietButtonStyle(compact: true))
+                .accessibilityIdentifier("search.catalog.sources.\(item.imdbId)")
+
+                Button("Play") {
+                    Task {
+                        await model.playAnyTitle(
+                            id: item.id,
+                            imdbId: item.imdbId,
+                            type: item.type,
+                            title: item.title,
+                            year: item.year
+                        )
+                    }
+                }
+                .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                .disabled(model.externalPlayBusy)
+                .accessibilityIdentifier("search.catalog.play.\(item.imdbId)")
+            }
+        }
+        .contextMenu {
+            if item.isSeries {
+                Button("Play", systemImage: "play.fill") {
+                    Task {
+                        await model.startCatalogSeriesQueue(
+                            imdbId: item.imdbId,
+                            title: item.title,
+                            year: item.year,
+                            shuffle: false
+                        )
+                    }
+                }
+                Button("Sources", systemImage: "list.bullet") {
+                    model.openExternalSources(
+                        id: item.id,
+                        imdbId: item.imdbId,
+                        type: item.type,
+                        title: item.title,
+                        year: item.year
+                    )
+                }
+                Button("Browse episodes", systemImage: "tv") {
+                    onNavigate(.catalogTitle(item.imdbId, item.type))
+                }
+            } else {
+                Button("Play", systemImage: "play.fill") {
+                    Task {
+                        await model.playAnyTitle(
+                            id: item.id,
+                            imdbId: item.imdbId,
+                            type: item.type,
+                            title: item.title,
+                            year: item.year
+                        )
+                    }
+                }
+                Button("Sources", systemImage: "list.bullet") {
+                    model.openExternalSources(
+                        id: item.id,
+                        imdbId: item.imdbId,
+                        type: item.type,
+                        title: item.title,
+                        year: item.year
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Unified Streams & Magnets
+
+    private var unifiedSearchSection: some View {
+        let typed = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let asked = model.unifiedSearchQuery == typed
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Streams & Magnets")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(PTColor.ink)
+                Spacer()
+                if typed.count >= 2 && (!asked || !model.unifiedSearchBusy) {
+                    Button(asked ? "Search again" : "Search") {
+                        Task { await model.searchUnifiedStreams(typed) }
+                    }
+                    .buttonStyle(PTQuietButtonStyle(compact: true))
+                    .accessibilityIdentifier("search.askUnified")
+                }
+            }
+
+            if !asked {
+                Text("Press Search to find PearTube P2P streams, magnet links, and external releases for movies, shows, or episodes.")
+                    .font(.subheadline)
+                    .foregroundStyle(PTColor.dim)
+            } else if model.unifiedSearchBusy && model.unifiedSearchResult == nil {
+                HStack(spacing: 8) {
+                    ProgressView().tint(PTColor.brand)
+                    Text("Searching streams & magnets…")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                }
+                .padding(.vertical, 6)
+            } else if let err = model.unifiedSearchError, !err.isEmpty {
+                Text(err)
+                    .font(.subheadline)
+                    .foregroundStyle(PTColor.bad)
+            } else if let res = model.unifiedSearchResult {
+                if res.counts.peartube > 0 || res.counts.p2pMagnets > 0 || res.counts.externalIndexers > 0 {
+                    Text("\(plural(res.counts.peartube, "PearTube hit", "PearTube hits")) · \(plural(res.counts.p2pMagnets, "P2P magnet", "P2P magnets")) · \(plural(res.counts.externalIndexers, "indexer release", "indexer releases"))")
+                        .font(.caption)
+                        .foregroundStyle(PTColor.dim)
+                        .accessibilityIdentifier("search.unified.counts")
+                }
+
+                let extraWarnings = res.warnings.filter { w in
+                    !w.isEmpty && !res.errors.contains { !$0.message.isEmpty && w.contains($0.message) }
+                }
+                if !res.errors.isEmpty || !extraWarnings.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(res.errors) { ixErr in
+                            Text("\(ixErr.indexer): \(ixErr.message)")
+                                .font(.caption)
+                                .foregroundStyle(PTColor.warn)
+                        }
+                        ForEach(extraWarnings, id: \.self) { warning in
+                            Text(warning)
+                                .font(.caption)
+                                .foregroundStyle(PTColor.warn)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
+                    .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.warn.opacity(0.4), lineWidth: 1))
+                }
+
+                if res.peartubeHits.isEmpty && res.candidates.isEmpty {
+                    Text("No PearTube streams or magnet links matched \"\(typed)\".")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                } else {
+                    ForEach(res.peartubeHits.prefix(8)) { hit in
+                        if let entry = hit.entry {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text("PearTube")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(PTColor.bg)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(PTColor.ok, in: Capsule())
+                                        Text(whereLabel(for: entry))
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(PTColor.dim)
+                                    }
+                                    Text(entry.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(PTColor.ink)
+                                        .lineLimit(2)
+                                    if entry.size > 0 {
+                                        Text(bytes(entry.size))
+                                            .font(.caption)
+                                            .foregroundStyle(PTColor.dim)
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                Button("Play") {
+                                    model.play(entry)
+                                }
+                                .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                                .accessibilityIdentifier("search.unified.peartube.play.\(entry.key)")
+                            }
+                            .padding(12)
+                            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                            .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.ok.opacity(0.45), lineWidth: 1))
+                        } else if let gHit = hit.globalHit {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("PearTube P2P")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(PTColor.brandRing)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(PTColor.brand.opacity(0.22), in: Capsule())
+                                    Text(gHit.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(PTColor.ink)
+                                        .lineLimit(2)
+                                    Text("\(bytes(gHit.size)) · \(plural(max(1, gHit.relays), "relay", "relays"))")
+                                        .font(.caption)
+                                        .foregroundStyle(PTColor.dim)
+                                }
+                                Spacer(minLength: 8)
+                                Button("Play") {
+                                    Task { await model.openURI(gHit.magnetUrl) }
+                                }
+                                .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                                .disabled(gHit.magnetUrl.isEmpty)
+                                .accessibilityIdentifier("search.unified.global.play.\(gHit.id)")
+                            }
+                            .padding(12)
+                            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                            .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                        }
+                    }
+
+                    ForEach(res.candidates.prefix(15)) { candidate in
+                        let meta = ExternalSourcesRequest(
+                            mediaId: res.id.isEmpty ? nil : res.id,
+                            imdbId: res.imdbId.isEmpty ? nil : res.imdbId,
+                            type: res.type.isEmpty ? "movie" : res.type,
+                            title: candidate.title,
+                            year: nil,
+                            season: res.season,
+                            episode: res.episode,
+                            query: typed
+                        )
+                        ExternalCandidateCardView(
+                            candidate: candidate,
+                            homeRelayConfigured: res.homeRelayConfigured,
+                            meta: meta,
+                            model: model,
+                            identifierPrefix: "search.unified.candidate"
+                        )
+                    }
+                }
+            }
+        }
+        .padding(.top, 4)
     }
 
     // MARK: - From your sources

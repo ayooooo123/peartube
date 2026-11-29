@@ -32,11 +32,18 @@ struct RootView: View {
         self.music = model.music
     }
     var body: some View {
+        let vaultLocked = model.vaultStatus.configured && model.vaultStatus.locked
         ZStack {
             PTColor.bg.ignoresSafeArea()
             if !model.onboardingCompleted { WelcomeGateView(model: model) }
             else if player.entry != nil { PlayerScreen(model: model, player: player) }
             else { MainShellView(model: model, music: music) }
+
+            if vaultLocked {
+                VaultLockGateView(model: model, player: player, music: music)
+                    .transition(.opacity)
+                    .zIndex(1000)
+            }
         }
         .fullScreenCover(isPresented: $model.showMusicPlayer) {
             MusicPlayerScreen(model: model, music: music)
@@ -49,6 +56,9 @@ struct RootView: View {
             LocalMigrationSheet(model: model, migration: migration)
         }
         .sheet(isPresented: $model.showDiagnostics) { DiagnosticsScreen(model: model) }
+        .sheet(item: $model.externalSourcesTarget) { target in
+            ExternalSourcesSheet(model: model, target: target)
+        }
         .sheet(isPresented: $model.showCast, onDismiss: { model.pendingCast = nil }) { CastScreen(model: model) }
         .sheet(isPresented: $model.showRemote) { RemoteScreen(model: model) }
         .sheet(isPresented: $model.showScanner) {
@@ -72,7 +82,21 @@ struct RootView: View {
             Button("OK") { model.error = nil }
         } message: { Text(model.error ?? "") }
         .overlay(alignment: .top) {
-            if let notice = model.notice {
+            if model.vaultStatus.configured && model.vaultStatus.locked {
+                EmptyView()
+            } else if model.externalPlayBusy {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small).tint(PTColor.brandRing)
+                    Text("Finding best stream…")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(PTColor.ink)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.brand.opacity(0.6), lineWidth: 1))
+                .padding()
+            } else if let notice = model.notice {
                 Text(notice)
                     .font(.callout)
                     .foregroundStyle(PTColor.ink)

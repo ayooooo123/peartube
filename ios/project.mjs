@@ -1,11 +1,16 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ios = dirname(fileURLToPath(import.meta.url))
 const root = dirname(ios)
+const fixturePath = process.env.PEARTUBE_E2E_FIXTURE || 'build/private-e2e/fixture.json'
+const uiTestSources = ['UITests']
+if (existsSync(resolve(ios, fixturePath))) {
+  uiTestSources.push({ path: fixturePath, type: 'file', buildPhase: 'resources', optional: true, createIntermediateGroups: false })
+}
 const { version } = JSON.parse(readFileSync(join(root, 'package.json')))
 const config = {
   name: 'PearTube',
@@ -66,13 +71,22 @@ const config = {
         }
       } }
     },
+    PearTubeTests: {
+      type: 'bundle.unit-test', platform: 'iOS', sources: ['Tests'],
+      dependencies: [{ target: 'PearTube' }],
+      settings: { base: {
+        PRODUCT_BUNDLE_IDENTIFIER: 'com.peartube.app.dev.tests',
+        GENERATE_INFOPLIST_FILE: 'YES',
+        FRAMEWORK_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/build/$(PLATFORM_NAME)/Frameworks']
+      } }
+    },
     PearTubeUITests: {
-      type: 'bundle.ui-testing', platform: 'iOS', sources: ['UITests', { path: process.env.PEARTUBE_E2E_FIXTURE || 'build/private-e2e/fixture.json', type: 'file', buildPhase: 'resources', optional: true, createIntermediateGroups: false }],
+      type: 'bundle.ui-testing', platform: 'iOS', sources: uiTestSources,
       dependencies: [{ target: 'PearTube' }],
       settings: { base: { PRODUCT_BUNDLE_IDENTIFIER: 'com.peartube.app.dev.uitests', GENERATE_INFOPLIST_FILE: 'YES' } }
     }
   },
-  schemes: { PearTube: { build: { targets: { PearTube: 'all', PearTubeUITests: ['test'] } }, test: { targets: ['PearTubeUITests'], gatherCoverageData: false } } }
+  schemes: { PearTube: { build: { targets: { PearTube: 'all', PearTubeTests: ['test'], PearTubeUITests: ['test'] } }, test: { targets: ['PearTubeTests', 'PearTubeUITests'], gatherCoverageData: false } } }
 }
 mkdirSync(join(ios, 'build'), { recursive: true })
 writeFileSync(join(ios, 'project.generated.json'), JSON.stringify(config, null, 2))

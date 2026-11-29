@@ -153,6 +153,19 @@ struct Settings: Codable {
             "configured": configured
         ]
     }
+    /// Returns a copy safe to persist to `settings.json`: never writes `mnemonic`, and strips
+    /// personal `sources`, `relayThrough`, and `bootstrap` once the encrypted vault is configured
+    /// (since `account-store/` is the single source of truth).
+    func forDisk(vaultConfigured: Bool) -> Settings {
+        var copy = self
+        copy.mnemonic = ""
+        if vaultConfigured {
+            copy.sources = []
+            copy.relayThrough = []
+            copy.bootstrap = []
+        }
+        return copy
+    }
     init() {}
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -354,6 +367,7 @@ struct AccountState {
     var soulseek: [String: Any]?
     var visitedShelves: [[String: Any]] = []
     var networkPrefs: [String: Any]?
+    var albumArt: [String: [String: Any]] = [:]
     var raw: [String: Any] = [:]
 
     init() {}
@@ -384,6 +398,11 @@ struct AccountState {
         visitedShelves = j.objects("visitedShelves")
         let np = j.object("networkPrefs")
         networkPrefs = np.isEmpty ? nil : np
+        var aa: [String: [String: Any]] = [:]
+        for (k, rawVal) in j.object("albumArt") {
+            if let dict = rawVal as? [String: Any] { aa[k] = dict }
+        }
+        albumArt = aa
         raw = j.object("raw")
     }
 }
@@ -457,20 +476,48 @@ struct PairStatus: Equatable {
     }
 }
 
+struct RecoveryPhraseDraft: Equatable {
+    let mnemonic: String
+    let channelKey: String
+    let accountKey: String
+
+    var words: [String] {
+        mnemonic.split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+
+    init(mnemonic: String, channelKey: String = "", accountKey: String = "") {
+        self.mnemonic = mnemonic
+        self.channelKey = channelKey
+        self.accountKey = accountKey
+    }
+
+    init(_ j: [String: Any]) {
+        mnemonic = j.string("mnemonic")
+        channelKey = j.string("channelKey")
+        accountKey = j.string("accountKey")
+    }
+}
+
 struct PairJoinResult: Equatable {
     var paired = false
     var sasCode = ""
+    var masterSeed = ""
     var mnemonic = ""
     var channelKey = ""
     var accountKey = ""
     var inviterName = ""
     var reopenNeeded = false
 
+    var hasCredential: Bool { !masterSeed.isEmpty || !mnemonic.isEmpty }
+
     init() {}
     init(_ j: [String: Any]) {
         paired = j.flag("paired")
         sasCode = j.string("sasCode")
-        mnemonic = j.string("mnemonic")
+        let seed = j.string("masterSeed").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let legacyMnemonic = j.string("mnemonic").trimmingCharacters(in: .whitespacesAndNewlines)
+        masterSeed = seed
+        mnemonic = seed.isEmpty ? legacyMnemonic : ""
         channelKey = j.string("channelKey")
         accountKey = j.string("accountKey")
         inviterName = j.string("inviterName")
@@ -480,12 +527,31 @@ struct PairJoinResult: Equatable {
 
 struct PendingLocalMigration: Identifiable, Equatable {
     let id = UUID()
+    let masterSeed: String
     let mnemonic: String
     let channelKey: String
     let accountKey: String
     let inviterName: String
     let localItemCount: Int
     let previousChannelKey: String
+
+    init(
+        masterSeed: String = "",
+        mnemonic: String = "",
+        channelKey: String,
+        accountKey: String,
+        inviterName: String,
+        localItemCount: Int,
+        previousChannelKey: String
+    ) {
+        self.masterSeed = masterSeed
+        self.mnemonic = mnemonic
+        self.channelKey = channelKey
+        self.accountKey = accountKey
+        self.inviterName = inviterName
+        self.localItemCount = localItemCount
+        self.previousChannelKey = previousChannelKey
+    }
 }
 
 struct AppStorage {
@@ -515,5 +581,11 @@ struct AppStorage {
     func save<T: Encodable>(_ value: T, name: String) throws {
         let data = try JSONEncoder().encode(value)
         try data.write(to: privateFiles.appendingPathComponent(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+    func remove(_ name: String) {
+        let url = privateFiles.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 }

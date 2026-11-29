@@ -35,14 +35,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -109,17 +106,47 @@ fun App(model: AppModel, player: PlayerHost) {
     val downloads by model.downloads.collectAsState()
     val vaultStatus by model.vaultStatus.collectAsState()
     val vaultBusy by model.vaultBusy.collectAsState()
+    val vaultError by model.vaultError.collectAsState()
+    val autoUnlockRequested by model.autoUnlockRequested.collectAsState()
     val onboardingCompleted by model.onboardingCompleted.collectAsState()
     val pairStatus by model.pairStatus.collectAsState()
     val pairBusy by model.pairBusy.collectAsState()
     val showAddDevice by model.showAddDeviceSheet.collectAsState()
     val showLinkDevice by model.showLinkDeviceSheet.collectAsState()
     val pendingMigration by model.pendingLocalMigration.collectAsState()
+    val externalSearchState by model.externalSearchState.collectAsState()
     val error by model.error.collectAsState()
     val notice by model.notice.collectAsState()
     val context = LocalContext.current
     val activeTransferCount = remember(acquireJobs, downloads) {
         acquireJobs.count { it.isActive } + downloads.size
+    }
+    val vaultLockedGate = vaultStatus.configured && vaultStatus.locked
+
+    LaunchedEffect(vaultLockedGate, autoUnlockRequested) {
+        if (vaultLockedGate && autoUnlockRequested && !vaultBusy) {
+            model.consumeAutoUnlockRequest()
+            val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
+            if (activity != null) {
+                model.unlockVaultWithBiometrics(activity)
+            }
+        }
+    }
+
+    if (vaultLockedGate) {
+        VaultLockScreen(
+            busy = vaultBusy,
+            pendingCount = vaultStatus.pendingCount,
+            playbackActive = musicState.playing || hasCastRemote || activeTransferCount > 0,
+            vaultError = vaultError,
+            onUnlock = {
+                val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
+                if (activity != null) {
+                    model.unlockVaultWithBiometrics(activity)
+                }
+            },
+        )
+        return
     }
 
     var showHood by remember { mutableStateOf(false) }
@@ -143,11 +170,12 @@ fun App(model: AppModel, player: PlayerHost) {
 
     BackHandler(
         enabled = !videoFullscreen && !videoPip && !showMusicPlayer &&
-            (showAddDevice || showLinkDevice || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
+            (showAddDevice || showLinkDevice || externalSearchState.target != null || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
     ) {
         when {
             showAddDevice -> model.closeAddDeviceSheet()
             showLinkDevice -> model.closeLinkDeviceSheet()
+            externalSearchState.target != null -> model.closeSourcesPicker()
             peekTarget != null -> model.closePeek()
             showTonightsPick -> model.showTonightsPick.value = false
             showTvs -> model.cancelCast()
@@ -208,8 +236,7 @@ fun App(model: AppModel, player: PlayerHost) {
                 AmbientRoomWash(room = room)
 
                 Column(Modifier.fillMaxSize()) {
-                    val vaultLockedBanner = vaultStatus.configured && vaultStatus.locked
-                    val hasTopBanner = error != null || vaultLockedBanner
+                    val hasTopBanner = error != null
                     error?.let { message ->
                         Row(
                             Modifier
@@ -233,22 +260,6 @@ fun App(model: AppModel, player: PlayerHost) {
                             WelcomeScreen(model)
                         }
                     } else {
-                        if (vaultLockedBanner) {
-                            VaultLockedBanner(
-                                busy = vaultBusy,
-                                pendingCount = vaultStatus.pendingCount,
-                                applyStatusBarPadding = error == null,
-                                onUnlock = {
-                                    val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
-                                    if (activity != null) {
-                                        model.unlockVaultWithBiometrics(activity)
-                                    } else {
-                                        model.pushScreen(Screen.Settings)
-                                    }
-                                },
-                            )
-                            HorizontalDivider(color = Line.copy(alpha = 0.7f))
-                        }
                         AnimatedContent(
                             targetState = screen,
                             transitionSpec = {
@@ -310,6 +321,8 @@ fun App(model: AppModel, player: PlayerHost) {
                                             status = status,
                                             activeTransferCount = activeTransferCount,
                                             applyStatusBarPadding = !hasTopBanner,
+                                            showLockButton = vaultStatus.configured && !vaultStatus.locked,
+                                            onLockVault = model::lockVaultNow,
                                             onOpenAdd = { model.openAddSheet() },
                                             onToggleSearch = { model.toggleSearchRoom() },
                                             onOpenHood = { showHood = true },
@@ -448,6 +461,39 @@ fun App(model: AppModel, player: PlayerHost) {
                                     MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
                                 }
                             }
+                            is Screen.ExternalVideo -> {
+                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+                                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                                        ExternalVideoWatchScreen(
+                                            model = model,
+                                            url = current.url,
+                                            source = current.source,
+                                            initialTitle = current.title,
+                                            onBack = { model.popScreen() },
+                                        )
+                                    }
+                                    AutoAcquireToastBar(model)
+                                    CastRemoteBar(model)
+                                    MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                }
+                            }
+                            is Screen.CreatorChannel -> {
+                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+                                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                                        CreatorChannelScreen(
+                                            model = model,
+                                            url = current.url,
+                                            source = current.source,
+                                            initialName = current.name,
+                                            creatorId = current.creatorId,
+                                            onBack = { model.popScreen() },
+                                        )
+                                    }
+                                    AutoAcquireToastBar(model)
+                                    CastRemoteBar(model)
+                                    MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                }
+                            }
                             Screen.MusicPlayerFull -> Box(Modifier.fillMaxSize().background(Bg))
                             Screen.Network -> {
                                 Column(Modifier.fillMaxSize().navigationBarsPadding()) {
@@ -504,7 +550,7 @@ fun App(model: AppModel, player: PlayerHost) {
         // Layer 2: Hoisted Video Player Session (persists NativePlayer & Surface across Fullscreen <-> Mini <-> OS PiP)
         val currentVideo = activeVideo
         if (currentVideo != null && videoMode != VideoDisplayMode.Closed) {
-            key(currentVideo.entry.key) {
+            key(currentVideo.playbackId, currentVideo.entry.key) {
                 val extraBottomDp = remember(screen, musicState.hasQueue, hasCastRemote) {
                     var total = 18
                     if (screen == Screen.Main) total += 76
@@ -517,6 +563,7 @@ fun App(model: AppModel, player: PlayerHost) {
                     host = player,
                     entry = currentVideo.entry,
                     startPositionMs = currentVideo.startPositionMs,
+                    playbackId = currentVideo.playbackId,
                     mode = videoMode,
                     miniBottomClearance = extraBottomDp,
                     onMiniCutoutChanged = { rect -> miniCutoutRect = rect },
@@ -554,6 +601,9 @@ fun App(model: AppModel, player: PlayerHost) {
                 onClose = { model.closeAddSheet() },
                 onOpenSettings = { model.pushScreen(Screen.Settings) },
             )
+        }
+        if (externalSearchState.target != null) {
+            ExternalSourcesSheet(model = model)
         }
         if (showTvs) {
             TvsDialog(model)
@@ -608,55 +658,6 @@ fun App(model: AppModel, player: PlayerHost) {
                 onImport = { model.resolveLocalMigration(importLocalItems = true, activity = activity) },
                 onReplace = { model.resolveLocalMigration(importLocalItems = false, activity = activity) },
                 onCancel = model::dismissLocalMigration,
-            )
-        }
-    }
-}
-
-@Composable
-private fun VaultLockedBanner(
-    busy: Boolean,
-    pendingCount: Int,
-    applyStatusBarPadding: Boolean,
-    onUnlock: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(CardElevated)
-            .then(if (applyStatusBarPadding) Modifier.statusBarsPadding() else Modifier)
-            .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = LockIcon,
-            contentDescription = null,
-            tint = Warn,
-            modifier = Modifier.size(16.dp),
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(
-            text = if (pendingCount > 0) {
-                "Vault locked · $pendingCount queued"
-            } else {
-                "Vault locked · Public playback active"
-            },
-            color = Ink,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        TextButton(
-            onClick = onUnlock,
-            enabled = !busy,
-        ) {
-            Text(
-                text = if (busy) "Unlocking…" else "Unlock",
-                color = if (busy) Dim else BrandRing,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
             )
         }
     }
@@ -729,6 +730,8 @@ private fun RoomTopBar(
     status: Status?,
     activeTransferCount: Int,
     applyStatusBarPadding: Boolean,
+    showLockButton: Boolean,
+    onLockVault: () -> Unit,
     onOpenAdd: () -> Unit,
     onToggleSearch: () -> Unit,
     onOpenHood: () -> Unit,
@@ -813,6 +816,13 @@ private fun RoomTopBar(
                         }
                     }
                     Spacer(Modifier.weight(1f))
+                    if (showLockButton) {
+                        TopCircleButton(
+                            icon = LockIcon,
+                            description = "Lock vault",
+                            onClick = onLockVault,
+                        )
+                    }
                     TopCircleButton(
                         icon = SearchIcon,
                         description = "Search",
@@ -836,6 +846,13 @@ private fun RoomTopBar(
                         maxLines = 1,
                         modifier = Modifier.weight(1f),
                     )
+                    if (showLockButton) {
+                        TopCircleButton(
+                            icon = LockIcon,
+                            description = "Lock vault",
+                            onClick = onLockVault,
+                        )
+                    }
                     TopCircleButton(
                         icon = SearchIcon,
                         description = "Search",
@@ -859,6 +876,13 @@ private fun RoomTopBar(
                         maxLines = 1,
                         modifier = Modifier.weight(1f),
                     )
+                    if (showLockButton) {
+                        TopCircleButton(
+                            icon = LockIcon,
+                            description = "Lock vault",
+                            onClick = onLockVault,
+                        )
+                    }
                     TopCircleButton(
                         icon = AddIcon,
                         description = "Add to library",

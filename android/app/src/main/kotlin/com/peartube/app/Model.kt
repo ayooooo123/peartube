@@ -50,6 +50,22 @@ data class Settings(
 
     fun withoutMnemonic(): Settings = if (mnemonic.isEmpty()) this else copy(mnemonic = "")
 
+    /**
+     * Strips personal/secret fields (`mnemonic`, `sources`, `relayThrough`, `bootstrap`) before
+     * persisting `settings.json` on disk once the vault is configured, keeping only hardware-local
+     * knobs (`tracker`, `lanDiscovery`, `privateRouting`, `cacheMaxGb`).
+     */
+    fun forDisk(vaultConfigured: Boolean): Settings = if (vaultConfigured) {
+        copy(
+            mnemonic = "",
+            sources = emptyList(),
+            relayThrough = emptyList(),
+            bootstrap = emptyList(),
+        )
+    } else {
+        this
+    }
+
     fun toJson(): JSONObject = JSONObject()
         .put("tracker", tracker)
         .apply { if (mnemonic.isNotEmpty()) put("mnemonic", mnemonic) }
@@ -279,13 +295,21 @@ data class Status(
 data class MusicMeta(
     val title: String? = null,
     val artist: String? = null,
+    val mbid: String? = null,
+    val dzAlbum: String? = null,
 ) {
     companion object {
         fun from(json: JSONObject?): MusicMeta? {
             if (json == null) return null
             val title = json.optString("title").takeUnless { json.isNull("title") || it.isEmpty() }
             val artist = json.optString("artist").takeUnless { json.isNull("artist") || it.isEmpty() }
-            return if (title == null && artist == null) null else MusicMeta(title = title, artist = artist)
+            val mbid = json.optString("mbid").takeUnless { json.isNull("mbid") || it.isEmpty() }
+            val dzAlbum = json.optString("dzAlbum").takeUnless { json.isNull("dzAlbum") || it.isEmpty() }
+            return if (title == null && artist == null && mbid == null && dzAlbum == null) {
+                null
+            } else {
+                MusicMeta(title = title, artist = artist, mbid = mbid, dzAlbum = dzAlbum)
+            }
         }
     }
 }
@@ -617,6 +641,7 @@ data class AccountNetworkPrefs(
 
 data class AccountState(
     val sources: List<SourceSpec> = emptyList(),
+    val metaSources: List<String> = emptyList(),
     val watchHistory: Map<String, WatchProgress> = emptyMap(),
     val musicState: AccountMusicState? = null,
     val discoverCreators: List<DiscoverCreator> = emptyList(),
@@ -624,6 +649,7 @@ data class AccountState(
     val soulseek: AccountSoulseekConfig? = null,
     val visitedShelves: List<VisitedShelf> = emptyList(),
     val networkPrefs: AccountNetworkPrefs? = null,
+    val albumArt: Map<String, JSONObject> = emptyMap(),
 ) {
     companion object {
         fun from(json: JSONObject?): AccountState {
@@ -635,6 +661,19 @@ data class AccountState(
             } else {
                 (0 until srcArr.length()).mapNotNull { idx ->
                     srcArr.optJSONObject(idx)?.let(SourceSpec::from)?.takeIf { it.key.isNotBlank() }
+                }
+            }
+
+            val metaArr = json.optJSONArray("metaSources")
+            val parsedMetaSources = if (metaArr == null) {
+                emptyList()
+            } else {
+                (0 until metaArr.length()).mapNotNull { idx ->
+                    when (val item = metaArr.opt(idx)) {
+                        is JSONObject -> item.optString("uri").ifBlank { item.optString("key") }
+                        is String -> item
+                        else -> ""
+                    }.trim().takeIf { it.isNotEmpty() }
                 }
             }
 
@@ -702,8 +741,21 @@ data class AccountState(
                 }
             }
 
+            val albumArtObj = json.optJSONObject("albumArt")
+            val parsedAlbumArt = buildMap<String, JSONObject> {
+                if (albumArtObj != null) {
+                    val keys = albumArtObj.keys()
+                    while (keys.hasNext()) {
+                        val mapKey = keys.next()
+                        val item = albumArtObj.optJSONObject(mapKey) ?: continue
+                        put(mapKey, item)
+                    }
+                }
+            }
+
             return AccountState(
                 sources = parsedSources,
+                metaSources = parsedMetaSources,
                 watchHistory = parsedWatch,
                 musicState = AccountMusicState.from(json.optJSONObject("musicState")),
                 discoverCreators = parsedCreators,
@@ -711,6 +763,7 @@ data class AccountState(
                 soulseek = AccountSoulseekConfig.from(json.optJSONObject("soulseek")),
                 visitedShelves = parsedShelves,
                 networkPrefs = AccountNetworkPrefs.from(json.optJSONObject("networkPrefs")),
+                albumArt = parsedAlbumArt,
             )
         }
     }
@@ -783,22 +836,48 @@ data class PairStatus(
     }
 }
 
+data class RecoveryPhraseDraft(
+    val mnemonic: String,
+    val channelKey: String,
+    val accountKey: String,
+) {
+    val words: List<String>
+        get() = mnemonic.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+
+    companion object {
+        fun from(json: JSONObject?): RecoveryPhraseDraft {
+            if (json == null) return RecoveryPhraseDraft("", "", "")
+            return RecoveryPhraseDraft(
+                mnemonic = json.optString("mnemonic"),
+                channelKey = json.optString("channelKey"),
+                accountKey = json.optString("accountKey"),
+            )
+        }
+    }
+}
+
 data class PairJoinResult(
     val paired: Boolean = false,
     val sasCode: String = "",
+    val masterSeed: String = "",
     val mnemonic: String = "",
     val channelKey: String = "",
     val accountKey: String = "",
     val inviterName: String = "",
     val reopenNeeded: Boolean = false,
 ) {
+    val hasSecret: Boolean get() = masterSeed.isNotBlank() || mnemonic.isNotBlank()
+
     companion object {
         fun from(json: JSONObject?): PairJoinResult {
             if (json == null) return PairJoinResult()
+            val seed = json.optString("masterSeed").trim()
+            val legacyMnemonic = if (seed.isEmpty()) json.optString("mnemonic").trim() else ""
             return PairJoinResult(
                 paired = json.optBoolean("paired", false),
                 sasCode = json.optString("sasCode"),
-                mnemonic = json.optString("mnemonic"),
+                masterSeed = seed,
+                mnemonic = legacyMnemonic,
                 channelKey = json.optString("channelKey"),
                 accountKey = json.optString("accountKey"),
                 inviterName = json.optString("inviterName"),
@@ -828,8 +907,9 @@ data class ClaimDeviceResult(
 }
 
 data class PendingLocalMigration(
-    val mnemonic: String,
-    val channelKey: String,
+    val masterSeed: String = "",
+    val mnemonic: String = "",
+    val channelKey: String = "",
     val accountKey: String = "",
     val inviterName: String = "",
     val deviceName: String = "",
@@ -1021,6 +1101,261 @@ data class CastStatus(
         }
     }
 }
+
+data class VideoQualityOption(
+    val id: String,
+    val label: String = "",
+    val height: Int = 0,
+    val codec: String = "",
+    val streamUrl: String = "",
+) {
+    val displayLabel: String get() = label.ifBlank { id.ifBlank { if (height > 0) "${height}p" else "Audio" } }
+
+    companion object {
+        fun from(json: JSONObject): VideoQualityOption {
+            val id = json.cleanString("id")
+            val height = json.optNonNegativeLong("height")?.toInt() ?: 0
+            val label = json.cleanString("label").ifBlank {
+                if (height > 0) "${height}p" else id.ifBlank { "Audio only" }
+            }
+            return VideoQualityOption(
+                id = id.ifBlank { if (height > 0) "${height}p" else "audio" },
+                label = label,
+                height = height,
+                codec = json.cleanString("codec"),
+                streamUrl = json.cleanString("streamUrl"),
+            )
+        }
+    }
+}
+
+data class VideoChapter(
+    val title: String,
+    val startSec: Long,
+    val endSec: Long? = null,
+) {
+    companion object {
+        fun from(json: JSONObject): VideoChapter = VideoChapter(
+            title = json.cleanString("title"),
+            startSec = json.optNonNegativeLong("startSec") ?: 0L,
+            endSec = json.optPositiveLong("endSec"),
+        )
+    }
+}
+
+data class VideoSubtitleTrack(
+    val lang: String,
+    val name: String = "",
+    val auto: Boolean = false,
+    val url: String = "",
+) {
+    val displayName: String get() = name.ifBlank { lang.ifBlank { "Captions" } }
+
+    companion object {
+        fun from(json: JSONObject): VideoSubtitleTrack {
+            val lang = json.cleanString("lang").ifBlank { "und" }
+            return VideoSubtitleTrack(
+                lang = lang,
+                name = json.cleanString("name").ifBlank { lang },
+                auto = json.optBoolean("auto", false),
+                url = json.cleanString("url"),
+            )
+        }
+    }
+}
+
+data class DiscoverWatchCreator(
+    val id: String = "",
+    val source: String = "",
+    val name: String = "",
+    val handle: String = "",
+    val url: String = "",
+    val channelId: String = "",
+    val avatar: String = "",
+    val subscriberText: String = "",
+    val followed: Boolean = false,
+) {
+    val displayName: String get() = name.ifBlank { handle }.ifBlank { id }
+
+    companion object {
+        fun from(json: JSONObject?): DiscoverWatchCreator {
+            if (json == null) return DiscoverWatchCreator()
+            val id = json.cleanString("id")
+            val handle = json.cleanString("handle")
+            val name = json.cleanString("name").ifBlank { handle }.ifBlank { id }
+            return DiscoverWatchCreator(
+                id = id,
+                source = json.cleanString("source").lowercase(Locale.ROOT),
+                name = name,
+                handle = handle,
+                url = json.cleanString("url"),
+                channelId = json.cleanString("channelId"),
+                avatar = json.cleanString("avatar").ifBlank { json.cleanString("avatarUrl") },
+                subscriberText = json.cleanString("subscriberText"),
+                followed = json.optBoolean("followed", false),
+            )
+        }
+    }
+}
+
+data class DiscoverWatchResult(
+    val id: String,
+    val source: String = "",
+    val title: String = "",
+    val description: String = "",
+    val duration: Long? = null,
+    val uploadDate: String = "",
+    val viewCount: Long? = null,
+    val isLive: Boolean = false,
+    val thumbnail: String = "",
+    val webpageUrl: String = "",
+    val acquireId: String = "",
+    val inLibrary: Boolean = false,
+    val creator: DiscoverWatchCreator = DiscoverWatchCreator(),
+    val selectedQuality: String = "",
+    val streamUrl: String = "",
+    val qualities: List<VideoQualityOption> = emptyList(),
+    val chapters: List<VideoChapter> = emptyList(),
+    val subtitles: List<VideoSubtitleTrack> = emptyList(),
+    val related: List<DiscoverItem> = emptyList(),
+) {
+    companion object {
+        fun from(json: JSONObject): DiscoverWatchResult {
+            val qualitiesArr = json.optJSONArray("qualities")
+            val qualities = if (qualitiesArr == null) {
+                emptyList()
+            } else {
+                (0 until qualitiesArr.length()).mapNotNull { idx ->
+                    qualitiesArr.optJSONObject(idx)?.let(VideoQualityOption::from)
+                }
+            }
+            val chaptersArr = json.optJSONArray("chapters")
+            val chapters = if (chaptersArr == null) {
+                emptyList()
+            } else {
+                (0 until chaptersArr.length()).mapNotNull { idx ->
+                    chaptersArr.optJSONObject(idx)?.let(VideoChapter::from)
+                }
+            }
+            val subsArr = json.optJSONArray("subtitles")
+            val subtitles = if (subsArr == null) {
+                emptyList()
+            } else {
+                (0 until subsArr.length()).mapNotNull { idx ->
+                    subsArr.optJSONObject(idx)?.let(VideoSubtitleTrack::from)?.takeIf { it.url.isNotBlank() }
+                }
+            }
+            val relatedArr = json.optJSONArray("related")
+            val related = if (relatedArr == null) {
+                emptyList()
+            } else {
+                (0 until relatedArr.length()).mapNotNull { idx ->
+                    relatedArr.optJSONObject(idx)?.let(DiscoverItem::from)
+                }
+            }
+            return DiscoverWatchResult(
+                id = json.cleanString("id"),
+                source = json.cleanString("source").lowercase(Locale.ROOT),
+                title = json.cleanString("title"),
+                description = json.cleanString("description"),
+                duration = json.optPositiveLong("duration"),
+                uploadDate = json.cleanString("uploadDate"),
+                viewCount = json.optNonNegativeLong("viewCount"),
+                isLive = json.optBoolean("isLive", false),
+                thumbnail = json.cleanString("thumbnail"),
+                webpageUrl = json.cleanString("webpageUrl"),
+                acquireId = json.cleanString("acquireId"),
+                inLibrary = json.optBoolean("inLibrary", false),
+                creator = DiscoverWatchCreator.from(json.optJSONObject("creator")),
+                selectedQuality = json.cleanString("selectedQuality"),
+                streamUrl = json.cleanString("streamUrl"),
+                qualities = qualities,
+                chapters = chapters,
+                subtitles = subtitles,
+                related = related,
+            )
+        }
+    }
+}
+
+data class DiscoverChannelProfile(
+    val id: String = "",
+    val source: String = "",
+    val handle: String = "",
+    val name: String = "",
+    val url: String = "",
+    val channelId: String = "",
+    val avatar: String = "",
+    val banner: String = "",
+    val description: String = "",
+    val subscriberText: String = "",
+    val followed: Boolean = false,
+) {
+    val displayName: String get() = name.ifBlank { handle }.ifBlank { id }
+
+    companion object {
+        fun from(json: JSONObject?): DiscoverChannelProfile {
+            if (json == null) return DiscoverChannelProfile()
+            val id = json.cleanString("id")
+            val handle = json.cleanString("handle")
+            val name = json.cleanString("name").ifBlank { handle }.ifBlank { id }
+            return DiscoverChannelProfile(
+                id = id,
+                source = json.cleanString("source").lowercase(Locale.ROOT),
+                handle = handle,
+                name = name,
+                url = json.cleanString("url"),
+                channelId = json.cleanString("channelId"),
+                avatar = json.cleanString("avatar").ifBlank { json.cleanString("avatarUrl") },
+                banner = json.cleanString("banner").ifBlank { json.cleanString("bannerUrl") },
+                description = json.cleanString("description"),
+                subscriberText = json.cleanString("subscriberText"),
+                followed = json.optBoolean("followed", false),
+            )
+        }
+    }
+}
+
+data class DiscoverChannelResult(
+    val creator: DiscoverChannelProfile = DiscoverChannelProfile(),
+    val items: List<DiscoverItem> = emptyList(),
+    val errors: List<DiscoverFeedError> = emptyList(),
+) {
+    companion object {
+        fun from(json: JSONObject): DiscoverChannelResult {
+            val itemsArr = json.optJSONArray("items")
+            val items = if (itemsArr == null) {
+                emptyList()
+            } else {
+                (0 until itemsArr.length()).mapNotNull { idx ->
+                    itemsArr.optJSONObject(idx)?.let(DiscoverItem::from)
+                }
+            }
+            return DiscoverChannelResult(
+                creator = DiscoverChannelProfile.from(json.optJSONObject("creator")),
+                items = items,
+                errors = DiscoverFeedError.listFrom(json),
+            )
+        }
+    }
+}
+
+private fun JSONObject.cleanString(key: String): String =
+    if (!has(key) || isNull(key)) "" else optString(key).trim()
+
+private fun JSONObject.optNonNegativeLong(key: String): Long? {
+    if (!has(key) || isNull(key)) return null
+    val raw = opt(key)
+    val value = when (raw) {
+        is Number -> raw.toLong()
+        is String -> raw.toDoubleOrNull()?.toLong() ?: -1L
+        else -> -1L
+    }
+    return value.takeIf { it >= 0L }
+}
+
+private fun JSONObject.optPositiveLong(key: String): Long? =
+    optNonNegativeLong(key)?.takeIf { it > 0L }
 
 private fun JSONArray?.strings(): List<String> =
     if (this == null) emptyList() else List(length()) { getString(it) }

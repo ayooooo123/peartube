@@ -113,6 +113,9 @@ import com.peartube.app.Entry
 import com.peartube.app.Screen
 import com.peartube.app.VideoControlBridge
 import com.peartube.app.VideoDisplayMode
+import com.peartube.app.VideoQueueItem
+import com.peartube.app.VideoQueueState
+import com.peartube.app.plural
 import com.peartube.shared.formatBytes
 import com.peartube.app.p2pSummary
 import com.peartube.app.player.NativePlayer
@@ -131,10 +134,18 @@ import java.io.File
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.key
 
 data class MiniCutoutRect(
@@ -162,6 +173,7 @@ fun VideoSessionHost(
     host: PlayerHost,
     entry: Entry,
     startPositionMs: Long? = null,
+    playbackId: Long = 0L,
     mode: VideoDisplayMode = VideoDisplayMode.Fullscreen,
     miniBottomClearance: Dp = 92.dp,
     onMiniCutoutChanged: (MiniCutoutRect?) -> Unit = {},
@@ -171,12 +183,19 @@ fun VideoSessionHost(
     val view = LocalView.current
     val status by model.status.collectAsState()
     val entries by model.entries.collectAsState()
+    val activeExternal by model.activeExternalPlayback.collectAsState()
+    val externalSaveBusy by model.externalSaveBusy.collectAsState()
+    val externalPlayBusy by model.externalPlayBusy.collectAsState()
+    val videoRecovery by model.videoRecovery.collectAsState()
+    val videoQueue by model.videoQueue.collectAsState()
     val liveEntry = remember(entries, entry) {
-        entries.firstOrNull { it.key == entry.key } ?: entries.firstOrNull { it.id == entry.id } ?: entry
+        if (entry.sourceKind == "external") entry
+        else entries.firstOrNull { it.key == entry.key } ?: entries.firstOrNull { it.id == entry.id } ?: entry
     }
     var handle by remember { mutableLongStateOf(0L) }
     var openError by remember { mutableStateOf<String?>(null) }
     var state by remember { mutableStateOf(PlayerState()) }
+    var lastGoodPositionMs by remember(playbackId, entry.key) { mutableLongStateOf(startPositionMs ?: 0L) }
     // Where the seek bar is dragged to, or a seek the player has not reached yet.
     var target by remember { mutableStateOf<Long?>(null) }
     var seekedAt by remember { mutableLongStateOf(0L) }
@@ -185,24 +204,30 @@ fun VideoSessionHost(
     var touches by remember { mutableIntStateOf(0) }
     var menuOpen by remember { mutableStateOf(false) }
     var infoOpen by remember { mutableStateOf(false) }
+    var queueSheetOpen by remember { mutableStateOf(false) }
+    var upNextPrompt by remember(liveEntry.key) { mutableStateOf<VideoQueueItem?>(null) }
+    var upNextSecondsLeft by remember(liveEntry.key) { mutableIntStateOf(5) }
     val isTv = remember(context) {
         (context.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION ||
             context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
     }
     var landscapeMode by remember(isTv) { mutableStateOf(isTv) }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val resumePosition = remember(entry.key) {
+    val resumePosition = remember(playbackId, entry.key) {
         startPositionMs ?: model.watchHistory.value[entry.key]?.takeIf { it.partial }?.positionMs ?: 0L
     }
-    var resumePending by remember(entry.key) { mutableStateOf(resumePosition > 0) }
+    var resumePending by remember(playbackId, entry.key) { mutableStateOf(resumePosition > 0) }
     val latestState by rememberUpdatedState(state)
+    val latestMode by rememberUpdatedState(mode)
     val openingScope = rememberCoroutineScope()
 
-    LaunchedEffect(liveEntry.key) {
-        runCatching { model.worker.warm(liveEntry.key) }
+    LaunchedEffect(liveEntry.key, liveEntry.sourceKind) {
+        if (liveEntry.sourceKind != "external") {
+            runCatching { model.worker.warm(liveEntry.key) }
+        }
     }
 
-    DisposableEffect(liveEntry.streamUrl) {
+    DisposableEffect(playbackId, liveEntry.streamUrl) {
         model.playStarted = false
         openError = null
         model.setPlayerActive(true)
@@ -355,7 +380,16 @@ fun VideoSessionHost(
         val h = handle
         if (h == 0L) return@LaunchedEffect
         var ticks = 0
+        var handledEnded = false
         var waitingSince = SystemClock.uptimeMillis()
+        var healthySince = 0L
+        var markedHealthy = false
+        val startTimeoutMs = if (liveEntry.sourceKind == "external") 30_000L else 90_000L
+        val startTimeoutMsg = if (liveEntry.sourceKind == "external") {
+            "Upstream stream timed out waiting to start."
+        } else {
+            "Still waiting for peers to send this video."
+        }
         while (true) {
             val st = PlayerState.parse(NativePlayer.state(h))
             st.displayAspect?.let { host.fit(it) }
@@ -369,14 +403,27 @@ fun VideoSessionHost(
                 durationMs = st.durationMs,
                 buffering = st.buffering && st.error == null,
             )
-            if (st.positionMs > 0 || st.durationMs != null) waitingSince = SystemClock.uptimeMillis()
-            val waiting = SystemClock.uptimeMillis() - waitingSince
+            val nowMs = SystemClock.uptimeMillis()
+            if (st.positionMs > 0 && st.error == null) {
+                lastGoodPositionMs = st.positionMs
+            }
+            if (st.positionMs > 0 || st.durationMs != null) waitingSince = nowMs
+            val waiting = nowMs - waitingSince
             if (st.positionMs == 0L && st.durationMs == null && st.error == null) {
-                if (waiting > 90_000L && openError != "Still waiting for peers to send this video.") {
-                    openError = "Still waiting for peers to send this video."
+                if (waiting > startTimeoutMs && openError != startTimeoutMsg) {
+                    openError = startTimeoutMsg
                 }
-            } else if (openError == "Still waiting for peers to send this video.") {
+            } else if (openError == startTimeoutMsg) {
                 openError = null
+            }
+            if (st.positionMs > 0 && !st.buffering && st.error == null) {
+                if (healthySince == 0L) healthySince = nowMs
+                if (!markedHealthy && nowMs - healthySince >= 10_000L) {
+                    markedHealthy = true
+                    model.markVideoPlaybackHealthy(playbackId)
+                }
+            } else {
+                healthySince = 0L
             }
             if (st.positionMs > 0) model.playStarted = true
             if (resumePending && st.durationMs != null) {
@@ -389,15 +436,47 @@ fun VideoSessionHost(
                 if (!scrubbing && ((!st.buffering && abs(st.positionMs - it) < 1_500) || SystemClock.uptimeMillis() - seekedAt > timeoutMs)) target = null
             }
             if (st.ended) {
-                model.closeVideo()
-                break
+                if (!handledEnded) {
+                    handledEnded = true
+                    val nextQueued = model.videoQueue.value.nextItem
+                    if (nextQueued == null) {
+                        model.onVideoPlaybackEnded()
+                        break
+                    }
+                    if (latestMode == VideoDisplayMode.Fullscreen) {
+                        upNextSecondsLeft = 5
+                        upNextPrompt = nextQueued
+                        controls = true
+                    } else {
+                        model.onVideoPlaybackEnded()
+                        break
+                    }
+                }
+            } else {
+                handledEnded = false
             }
             delay(250)
         }
     }
 
-    LaunchedEffect(controls, state.playing, touches, scrubbing, menuOpen, infoOpen, mode) {
-        if (mode == VideoDisplayMode.Fullscreen && controls && state.playing && !scrubbing && !menuOpen && !infoOpen) {
+    LaunchedEffect(upNextPrompt) {
+        val prompt = upNextPrompt ?: return@LaunchedEffect
+        var sec = 5
+        upNextSecondsLeft = sec
+        while (sec > 0) {
+            delay(1_000L)
+            sec -= 1
+            upNextSecondsLeft = sec
+        }
+        if (upNextPrompt == prompt) {
+            upNextPrompt = null
+            model.recordWatchProgress(liveEntry, latestState.positionMs, latestState.durationMs, forceSync = true)
+            model.playNextInVideoQueue()
+        }
+    }
+
+    LaunchedEffect(controls, state.playing, touches, scrubbing, menuOpen, infoOpen, queueSheetOpen, upNextPrompt, mode) {
+        if (mode == VideoDisplayMode.Fullscreen && controls && state.playing && !scrubbing && !menuOpen && !infoOpen && !queueSheetOpen && upNextPrompt == null) {
             delay(3_000)
             controls = false
         }
@@ -436,8 +515,24 @@ fun VideoSessionHost(
     val length = state.durationMs ?: 0L
     val shown = target ?: state.positionMs
     val error = openError ?: state.error
-    val busy = handle != 0L && state.buffering && error == null
+    val recovering = videoRecovery.active
+    val visibleError = if (recovering) null else error
+    val busy = handle != 0L && state.buffering && error == null && !recovering
     val hasFirstFrame = state.videoWidth != null && (!state.buffering || state.positionMs > 0L)
+
+    LaunchedEffect(playbackId, error) {
+        val errText = error ?: return@LaunchedEffect
+        if (playbackId <= 0L) return@LaunchedEffect
+        val curRecovery = model.videoRecovery.value
+        if (curRecovery.active || curRecovery.exhausted) return@LaunchedEffect
+        val resumeAt = maxOf(lastGoodPositionMs, state.positionMs, resumePosition)
+        model.recoverActiveVideo(
+            entry = liveEntry,
+            playbackId = playbackId,
+            errorText = errText,
+            resumePositionMs = resumeAt,
+        )
+    }
 
     fun show() {
         controls = true
@@ -456,8 +551,17 @@ fun VideoSessionHost(
     fun minimize() {
         infoOpen = false
         menuOpen = false
+        queueSheetOpen = false
+        upNextPrompt = null
         landscapeMode = false
         model.minimizeVideo()
+    }
+    fun advanceToNext() {
+        show()
+        upNextPrompt = null
+        queueSheetOpen = false
+        model.recordWatchProgress(liveEntry, state.positionMs, state.durationMs, forceSync = true)
+        model.playNextInVideoQueue()
     }
     fun playPause() {
         show()
@@ -495,7 +599,7 @@ fun VideoSessionHost(
             playing = state.playing,
             busy = busy,
             hasFirstFrame = hasFirstFrame,
-            error = error,
+            error = visibleError,
             progress = if (length > 0L) (shown.toFloat() / length).coerceIn(0f, 1f) else 0f,
             bottomClearance = miniBottomClearance,
             onExpand = { model.expandVideo() },
@@ -511,7 +615,9 @@ fun VideoSessionHost(
 
     // Mode 3: Fullscreen cinema
     BackHandler {
-        if (infoOpen) infoOpen = false
+        if (queueSheetOpen) queueSheetOpen = false
+        else if (upNextPrompt != null) upNextPrompt = null
+        else if (infoOpen) infoOpen = false
         else if (!isTv && landscapeMode) landscapeMode = false
         else leave()
     }
@@ -676,6 +782,102 @@ fun VideoSessionHost(
                             entry.title, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                             maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 8.dp),
                         )
+                        val externalSession = activeExternal
+                        if (externalSession != null && externalSession.qualityVariants.size > 1) {
+                            val qualityOptions = externalSession.qualityVariants.mapIndexed { idx, (q, _) ->
+                                Option(
+                                    label = q.displayLabel,
+                                    stream = idx,
+                                    selected = q.id.equals(externalSession.selectedQualityId, ignoreCase = true),
+                                )
+                            }
+                            val activeQualityLabel = externalSession.qualityVariants
+                                .firstOrNull { (q, _) -> q.id.equals(externalSession.selectedQualityId, ignoreCase = true) }
+                                ?.first?.id?.ifBlank { "HD" }
+                                ?: "Quality"
+                            TrackPicker(
+                                options = qualityOptions,
+                                onSelect = { idx ->
+                                    val chosen = externalSession.qualityVariants.getOrNull(idx) ?: return@TrackPicker
+                                    if (!chosen.first.id.equals(externalSession.selectedQualityId, ignoreCase = true)) {
+                                        model.switchExternalVideoQuality(
+                                            variantEntry = chosen.second,
+                                            qualityId = chosen.first.id,
+                                            preservePositionMs = state.positionMs,
+                                        )
+                                    }
+                                },
+                                onOpen = { menuOpen = it },
+                            ) { open ->
+                                Box(
+                                    modifier = Modifier
+                                        .padding(horizontal = 4.dp)
+                                        .clip(PillShape)
+                                        .background(FloatingDockBg)
+                                        .border(0.75.dp, FloatingDockBorder, PillShape)
+                                        .clickable { show(); open() }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = activeQualityLabel,
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                        if (externalSession != null && externalSession.canSaveToPearTube) {
+                            val isLocalTorrent = externalSession.provider.equals("bittorrent", ignoreCase = true)
+                            val isDiscoverVideo = externalSession.discoverUrl.isNotBlank()
+                            val saveLabel = when {
+                                externalSession.saved -> "Saved"
+                                externalSaveBusy -> "Saving…"
+                                !isDiscoverVideo && externalSession.homeRelayConfigured && !isLocalTorrent -> if (landscape) "Save to Home Relay" else "Save to Relay"
+                                else -> "Save to PearTube"
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .padding(horizontal = 6.dp)
+                                    .clip(PillShape)
+                                    .background(if (externalSession.saved) Accent.copy(alpha = 0.24f) else FloatingDockBg)
+                                    .border(
+                                        width = 0.75.dp,
+                                        color = if (externalSession.saved) Accent.copy(alpha = 0.65f) else FloatingDockBorder,
+                                        shape = PillShape,
+                                    )
+                                    .clickable(enabled = !externalSaveBusy && !externalSession.saved) {
+                                        show()
+                                        model.saveActiveExternalStream()
+                                    }
+                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                if (externalSaveBusy) {
+                                    CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 1.75.dp,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (externalSession.saved) CheckIcon else DownloadIcon,
+                                        contentDescription = null,
+                                        tint = if (externalSession.saved) Accent else Color.White,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                }
+                                Text(
+                                    text = saveLabel,
+                                    color = if (externalSession.saved) Accent else Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                         if (subtitleOptions.isNotEmpty()) {
                             TrackPicker(subtitleOptions, selectSubtitle, { menuOpen = it }) { open -> OverlayButton(SubtitlesIcon, "Subtitles", open) }
                         }
@@ -710,8 +912,66 @@ fun VideoSessionHost(
                             .windowInsetsPadding(WindowInsets.displayCutout)
                             .padding(horizontal = 24.dp, vertical = 12.dp),
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             Text(clockText, color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f).padding(start = 4.dp))
+                            if (videoQueue.hasNext) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(PillShape)
+                                        .background(FloatingDockBg)
+                                        .border(0.75.dp, FloatingDockBorder, PillShape)
+                                        .semantics { contentDescription = "Next" }
+                                        .clickable(enabled = !externalPlayBusy) { advanceToNext() }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(SkipNextIcon, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Text("Next", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                }
+                            }
+                            if (videoQueue.items.size > 1) {
+                                val upNextLabel = if (videoQueue.upNextCount > 0) {
+                                    "Up Next · ${videoQueue.upNextCount}"
+                                } else {
+                                    "Up Next"
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .clip(PillShape)
+                                        .background(if (videoQueue.shuffleMode) Brand.copy(alpha = 0.24f) else FloatingDockBg)
+                                        .border(
+                                            width = 0.75.dp,
+                                            color = if (videoQueue.shuffleMode) Brand.copy(alpha = 0.65f) else FloatingDockBorder,
+                                            shape = PillShape,
+                                        )
+                                        .semantics { contentDescription = "Up Next" }
+                                        .clickable {
+                                            show()
+                                            queueSheetOpen = true
+                                        }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (videoQueue.shuffleMode) ShuffleIcon else QueueMusicIcon,
+                                        contentDescription = null,
+                                        tint = if (videoQueue.shuffleMode) BrandRing else Color.White,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text(
+                                        text = upNextLabel,
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
                             if (!isTv) {
                                 OverlayButton(
                                     if (landscape) FullscreenExitIcon else FullscreenIcon,
@@ -749,7 +1009,123 @@ fun VideoSessionHost(
             Box(Modifier.fillMaxSize().background(Color.Black))
         }
         overlay()
-        if (error != null) Text(error, color = Danger, modifier = Modifier.align(Alignment.Center).padding(24.dp).background(CardBg, RoundedCornerShape(16.dp)).padding(16.dp))
+        if (externalPlayBusy) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(PillShape)
+                    .background(OverlayPanelBg)
+                    .border(1.dp, FloatingDockBorder, PillShape)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(
+                    color = Pearl,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text("Loading next video…", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        val pendingNext = upNextPrompt
+        if (pendingNext != null) {
+            UpNextBanner(
+                item = pendingNext,
+                secondsLeft = upNextSecondsLeft,
+                shuffleMode = videoQueue.shuffleMode,
+                onPlayNow = ::advanceToNext,
+                onCancel = { upNextPrompt = null },
+                modifier = Modifier
+                    .align(if (landscape) Alignment.BottomEnd else Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .windowInsetsPadding(WindowInsets.displayCutout)
+                    .padding(start = 20.dp, end = 20.dp, bottom = 96.dp),
+            )
+        }
+        if (recovering && videoRecovery.statusText.isNotBlank()) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(PillShape)
+                    .background(OverlayPanelBg)
+                    .border(1.dp, FloatingDockBorder, PillShape)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(
+                    color = Pearl,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(videoRecovery.statusText, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        val finalError = visibleError
+        if (finalError != null && !externalPlayBusy) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .widthIn(max = 380.dp)
+                    .padding(24.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(CardBg)
+                    .border(1.dp, Line, RoundedCornerShape(16.dp))
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Playback interrupted",
+                    color = Ink,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = finalError,
+                    color = Danger,
+                    fontSize = 12.5.sp,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    HeroPrimaryButton(
+                        text = "Retry",
+                        icon = PlayIcon,
+                        shape = PillShape,
+                        onClick = {
+                            val resumeAt = maxOf(lastGoodPositionMs, state.positionMs, resumePosition)
+                            model.recoverActiveVideo(
+                                entry = liveEntry,
+                                playbackId = playbackId,
+                                errorText = finalError,
+                                resumePositionMs = resumeAt,
+                                manualRetry = true,
+                            )
+                        },
+                        modifier = Modifier.weight(1f).height(38.dp),
+                    )
+                    if (activeExternal != null && activeExternal?.discoverUrl.isNullOrBlank()) {
+                        HeroGlassButton(
+                            text = "Sources",
+                            shape = PillShape,
+                            onClick = { model.openSourcesForActiveExternal() },
+                            modifier = Modifier.height(38.dp),
+                        )
+                    }
+                    HeroGlassButton(
+                        text = "Close",
+                        shape = PillShape,
+                        onClick = ::leave,
+                        modifier = Modifier.height(38.dp),
+                    )
+                }
+            }
+        }
         if (infoOpen) {
             PlayerInfoPanel(
                 model = model,
@@ -761,10 +1137,320 @@ fun VideoSessionHost(
                 onClose = { infoOpen = false },
                 onSwitch = { next, preserveTime ->
                     model.recordWatchProgress(liveEntry, state.positionMs, state.durationMs)
-                    model.openVideo(next, if (preserveTime) state.positionMs else null)
+                    val ext = activeExternal
+                    val matchedQuality = ext?.qualityVariants?.firstOrNull { (_, v) -> v.key == next.key }
+                    if (matchedQuality != null) {
+                        model.switchExternalVideoQuality(
+                            variantEntry = matchedQuality.second,
+                            qualityId = matchedQuality.first.id,
+                            preservePositionMs = if (preserveTime) state.positionMs else null,
+                        )
+                    } else {
+                        val queuedIdx = if (!preserveTime) {
+                            videoQueue.items.indexOfFirst { it.entry?.key == next.key }
+                        } else {
+                            -1
+                        }
+                        if (queuedIdx >= 0) {
+                            model.jumpVideoQueue(queuedIdx)
+                        } else {
+                            model.openVideo(next, if (preserveTime) state.positionMs else null)
+                        }
+                    }
                 },
                 modifier = Modifier.align(if (landscape) Alignment.CenterEnd else Alignment.BottomCenter),
             )
+        }
+        if (queueSheetOpen) {
+            VideoQueueSheet(
+                queue = videoQueue,
+                onDismiss = { queueSheetOpen = false },
+                onJump = { idx ->
+                    queueSheetOpen = false
+                    upNextPrompt = null
+                    model.recordWatchProgress(liveEntry, state.positionMs, state.durationMs, forceSync = true)
+                    model.jumpVideoQueue(idx)
+                },
+                onRemove = { idx -> model.removeVideoQueueItem(idx) },
+                onShuffleUpcoming = { model.shuffleUpcomingVideoQueue() },
+                onClearUpcoming = { model.clearUpcomingVideoQueue() },
+            )
+        }
+    }
+}
+
+@Composable
+private fun UpNextBanner(
+    item: VideoQueueItem,
+    secondsLeft: Int,
+    shuffleMode: Boolean,
+    onPlayNow: () -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val eyebrow = if (shuffleMode) {
+        "UP NEXT · SHUFFLE · ${secondsLeft}s"
+    } else {
+        "UP NEXT IN ${secondsLeft}s"
+    }
+    Column(
+        modifier = modifier
+            .widthIn(max = 380.dp)
+            .fillMaxWidth()
+            .shadow(20.dp, PanelShape)
+            .clip(PanelShape)
+            .background(OverlayPanelBg)
+            .border(1.dp, FloatingDockBorder, PanelShape)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = eyebrow,
+            color = BrandRing,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.sp,
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = "Up next: ${item.title}",
+                color = Ink,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (item.subtitle.isNotBlank() && !item.title.contains(item.subtitle, ignoreCase = true)) {
+                Text(
+                    text = item.subtitle,
+                    color = Dim,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            HeroPrimaryButton(
+                text = "Play Now",
+                icon = PlayIcon,
+                shape = PillShape,
+                onClick = onPlayNow,
+                modifier = Modifier.weight(1f).height(40.dp),
+            )
+            HeroGlassButton(
+                text = "Cancel",
+                shape = PillShape,
+                onClick = onCancel,
+                modifier = Modifier.height(40.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun VideoQueueSheet(
+    queue: VideoQueueState,
+    onDismiss: () -> Unit,
+    onJump: (Int) -> Unit,
+    onRemove: (Int) -> Unit,
+    onShuffleUpcoming: () -> Unit,
+    onClearUpcoming: () -> Unit,
+) {
+    val current = queue.currentItem
+    val upcoming = queue.upcomingItems
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = CardBg,
+        scrimColor = Bg.copy(alpha = 0.72f),
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = if (queue.shuffleMode) "Shuffle Queue" else "Up Next",
+                        color = Ink,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    val summary = listOfNotNull(
+                        queue.sourceLabel.takeIf { it.isNotBlank() },
+                        if (queue.upNextCount > 0) "${plural(queue.upNextCount, "video", "videos")} remaining" else "End of queue",
+                    ).joinToString(" · ")
+                    Text(
+                        text = summary,
+                        color = Dim,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                CinemaIcon(CloseIcon, "Close queue", Ink, onClick = onDismiss)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                QuietActionButton(
+                    text = "Shuffle upcoming",
+                    icon = ShuffleIcon,
+                    active = queue.shuffleMode,
+                    enabled = upcoming.size > 1,
+                    onClick = onShuffleUpcoming,
+                    modifier = Modifier.weight(1f),
+                )
+                QuietActionButton(
+                    text = "Clear",
+                    icon = DeleteSweepIcon,
+                    enabled = upcoming.isNotEmpty(),
+                    onClick = onClearUpcoming,
+                )
+            }
+
+            if (current != null) {
+                Text(
+                    text = "NOW PLAYING",
+                    color = Dim,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(CardShape)
+                        .background(Brand.copy(alpha = 0.14f))
+                        .border(1.dp, Brand.copy(alpha = 0.50f), CardShape)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(Brand),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(PlayIcon, null, tint = Color.White, modifier = Modifier.size(17.dp))
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = current.title,
+                            color = Ink,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (current.subtitle.isNotBlank()) {
+                            Text(
+                                text = current.subtitle,
+                                color = BrandRing,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = Line.copy(alpha = 0.55f))
+
+            Text(
+                text = "UPCOMING",
+                color = Dim,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
+            )
+
+            if (upcoming.isEmpty()) {
+                Text(
+                    text = "No upcoming videos queued.",
+                    color = Dim,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(vertical = 12.dp),
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp),
+                    contentPadding = PaddingValues(vertical = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    itemsIndexed(
+                        items = upcoming,
+                        key = { offset, item -> "${queue.currentIndex + 1 + offset}:${item.queueKey}" },
+                    ) { offset, item ->
+                        val actualIdx = queue.currentIndex + 1 + offset
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(ControlShape)
+                                .background(CardElevated)
+                                .border(0.5.dp, GlassBorder, ControlShape)
+                                .clickable { onJump(actualIdx) }
+                                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = item.episodeCode ?: "${offset + 1}",
+                                color = BrandRing,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = item.title,
+                                    color = Ink,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val sub = item.subtitle.ifBlank { if (item.isExternal) "External / PearTube" else "Library" }
+                                Text(
+                                    text = sub,
+                                    color = Dim,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            CinemaIcon(
+                                icon = CloseIcon,
+                                description = "Remove ${item.title}",
+                                tint = Dim,
+                                onClick = { onRemove(actualIdx) },
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1171,6 +1857,9 @@ private fun PlayerInfoPanel(
 ) {
     val entries by model.entries.collectAsState()
     val status by model.status.collectAsState()
+    val activeExternal by model.activeExternalPlayback.collectAsState()
+    val qualityVariants = activeExternal?.qualityVariants.orEmpty()
+    val discoverChapters = activeExternal?.discoverChapters.orEmpty()
     val episodes = remember(entries, entry.id, entry.seriesKey) {
         if (entry.season == null) emptyList()
         else entries.filter { it.season != null && it.seriesKey == entry.seriesKey }
@@ -1290,17 +1979,58 @@ private fun PlayerInfoPanel(
             SpecRow("Subtitles", subSpec)
             SpecRow("Source", sourceSpec)
         }
-        if (state.chapters.isNotEmpty()) {
+        if (state.chapters.isNotEmpty() || discoverChapters.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("CHAPTERS", color = Dim, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    state.chapters.forEach { chap ->
-                        val active = state.positionMs >= chap.startMs && (chap.endMs == null || state.positionMs < chap.endMs)
-                        FilterChip(
-                            selected = active,
-                            onClick = { onSeek(chap.startMs) },
-                            label = { Text("${clock(chap.startMs)} · ${chap.title}", fontSize = 12.sp) },
+                    if (state.chapters.isNotEmpty()) {
+                        state.chapters.forEach { chap ->
+                            val active = state.positionMs >= chap.startMs && (chap.endMs == null || state.positionMs < chap.endMs)
+                            FilterChip(
+                                selected = active,
+                                onClick = { onSeek(chap.startMs) },
+                                label = { Text("${clock(chap.startMs)} · ${chap.title}", fontSize = 12.sp) },
+                            )
+                        }
+                    } else {
+                        discoverChapters.forEach { chap ->
+                            val startMs = chap.startSec * 1000L
+                            val endMs = chap.endSec?.let { it * 1000L }
+                            val active = state.positionMs >= startMs && (endMs == null || state.positionMs < endMs)
+                            FilterChip(
+                                selected = active,
+                                onClick = { onSeek(startMs) },
+                                label = { Text("${clock(startMs)} · ${chap.title}", fontSize = 12.sp) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (qualityVariants.size > 1) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("QUALITY", color = Dim, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                qualityVariants.forEach { (opt, variantEntry) ->
+                    val selected = variantEntry.key == entry.key ||
+                        opt.id.equals(activeExternal?.selectedQualityId, ignoreCase = true)
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) Brand.copy(alpha = .20f) else Color.White.copy(alpha = 0.04f))
+                            .clickable { if (!selected) onSwitch(variantEntry, true) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val subtitle = opt.codec.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                        Text(
+                            "${opt.displayLabel}$subtitle",
+                            color = if (selected) Brand else Ink,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
                         )
+                        if (selected) Icon(CheckIcon, "Selected quality", tint = Brand, modifier = Modifier.size(16.dp))
                     }
                 }
             }

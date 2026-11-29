@@ -289,7 +289,12 @@ private fun LibraryTitlePeekContent(
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     onDismiss()
                     if (primaryEntry != null) {
-                        model.playEntry(primaryEntry)
+                        model.playEntryOrCascade(
+                            entry = primaryEntry,
+                            tile = tile,
+                            fallbackImdb = meta?.imdbId,
+                            startPositionMs = resumePos,
+                        )
                     } else {
                         onOpenTitle(tile.key)
                     }
@@ -303,6 +308,21 @@ private fun LibraryTitlePeekContent(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (tile.kind == LibraryKind.Movie || tile.kind == LibraryKind.Series) {
+                    PeekGlassPillButton(
+                        text = "Sources",
+                        icon = GlobeIcon,
+                        onClick = {
+                            onDismiss()
+                            model.openSourcesForTitle(
+                                tile = tile,
+                                primaryEntry = primaryEntry,
+                                fallbackImdb = meta?.imdbId,
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 PeekGlassPillButton(
                     text = "Cast",
                     icon = CastIcon,
@@ -610,17 +630,32 @@ private fun DiscoverCinemaPeekContent(
 
             Spacer(Modifier.height(2.dp))
 
+            val yearInt = remember(year) { year.take(4).toIntOrNull() }
             HeroPrimaryButton(
-                text = if (inLibraryTile != null) "Open in Library" else "Find on PearTube",
-                icon = if (inLibraryTile != null) PlayIcon else SearchIcon,
+                text = if (isSeries) "Play S01E01" else "Play",
+                icon = PlayIcon,
                 shape = PillShape,
                 onClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     onDismiss()
-                    if (inLibraryTile != null) {
-                        onOpenTitle(inLibraryTile.key)
+                    if (isSeries) {
+                        model.startCatalogSeriesQueue(
+                            imdbId = item.imdbId,
+                            title = item.title,
+                            year = yearInt,
+                            posterUrl = posterUrl.orEmpty(),
+                            startSeason = 1,
+                            startEpisode = 1,
+                            shuffle = false,
+                        )
                     } else {
-                        model.openSearchFor(item.title, askRelays = true)
+                        model.playAnyTitle(
+                            id = "imdb:${item.imdbId}",
+                            imdbId = item.imdbId,
+                            type = "movie",
+                            title = item.title,
+                            year = yearInt,
+                        )
                     }
                 },
                 modifier = Modifier
@@ -632,7 +667,40 @@ private fun DiscoverCinemaPeekContent(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (firstGenre != null) {
+                PeekGlassPillButton(
+                    text = "Sources",
+                    icon = GlobeIcon,
+                    onClick = {
+                        onDismiss()
+                        model.openSourcesPicker(
+                            id = if (isSeries) "imdb:${item.imdbId}:s01e01" else "imdb:${item.imdbId}",
+                            imdbId = item.imdbId,
+                            type = if (isSeries) "series" else "movie",
+                            title = item.title,
+                            year = yearInt,
+                            season = if (isSeries) 1 else null,
+                            episode = if (isSeries) 1 else null,
+                        )
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                if (isSeries) {
+                    PeekGlassPillButton(
+                        text = "Shuffle",
+                        icon = ShuffleIcon,
+                        onClick = {
+                            onDismiss()
+                            model.startCatalogSeriesQueue(
+                                imdbId = item.imdbId,
+                                title = item.title,
+                                year = yearInt,
+                                posterUrl = posterUrl.orEmpty(),
+                                shuffle = true,
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                } else if (firstGenre != null) {
                     val targetGenre = mapToDiscoverGenre(firstGenre)
                     PeekGlassPillButton(
                         text = "More $targetGenre",
@@ -647,7 +715,7 @@ private fun DiscoverCinemaPeekContent(
                     )
                 }
                 PeekGlassPillButton(
-                    text = "Full Info",
+                    text = if (inLibraryTile != null) "Details" else "Search",
                     icon = InfoIcon,
                     onClick = {
                         onDismiss()

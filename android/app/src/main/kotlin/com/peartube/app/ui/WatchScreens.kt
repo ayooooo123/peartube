@@ -75,6 +75,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.peartube.app.AppModel
+import com.peartube.app.CatalogEpisode
+import com.peartube.app.CatalogTitleDetail
 import com.peartube.app.CinemaEpisodeMeta
 import com.peartube.app.CinemaTitleMeta
 import com.peartube.app.DownloadProgress
@@ -85,11 +87,13 @@ import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
 import com.peartube.app.Screen
+import com.peartube.app.VideoQueueItem
 import com.peartube.app.VideoResumeInfo
 import com.peartube.app.WatchProgress
 import com.peartube.app.findStartedVideos
 import com.peartube.app.formatDurationWords
 import com.peartube.app.formatTimeLeft
+import com.peartube.app.getCatalogTitle
 import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbPosterUrl
 import com.peartube.app.indexLetter
@@ -567,6 +571,17 @@ fun WatchScreen(
                                 ClipCard(
                                     tile = tile,
                                     onOpen = { onOpenTitle(tile.key) },
+                                    onQueue = tile.items.firstOrNull()?.entry?.takeUnless { it.locked }?.let { clipEntry ->
+                                        {
+                                            model.enqueueVideo(
+                                                VideoQueueItem.fromEntry(
+                                                    entry = clipEntry,
+                                                    showTitle = tile.title,
+                                                    imdbId = tile.imdb.orEmpty(),
+                                                ),
+                                            )
+                                        }
+                                    },
                                     modifier = Modifier.padding(horizontal = 16.dp),
                                 )
                             }
@@ -1656,7 +1671,12 @@ private fun WatchVideoCard(
     val first = tile.items.firstOrNull()?.entry ?: return
     val (stateText, isOk) = tileStateLabel(tile)
     if (tile.kind == LibraryKind.Series) {
-        val episodes = tile.items.map { it.entry }
+        val episodes = remember(tile) {
+            tile.items.map { it.entry }
+                .distinctBy { it.id }
+                .sortedWith(compareBy({ it.season ?: Int.MAX_VALUE }, { it.episode ?: Int.MAX_VALUE }, { it.title }))
+        }
+        val playableEpisodes = remember(episodes) { episodes.filterNot { it.locked } }
         val seasons = episodes.mapNotNull { it.seasonLabel }.distinct()
         val latest = episodes.mapNotNull { e -> history[e.key]?.let { e to it } }.maxByOrNull { it.second.updatedAt }
         val resume = latest?.takeIf { it.second.partial }?.first
@@ -1692,18 +1712,59 @@ private fun WatchVideoCard(
                         fontSize = 12.sp,
                     )
                     Text(stateText, color = if (isOk) Accent else Dim, fontSize = 11.sp)
-                    TextButton(
-                        onClick = { model.playEntry(next) },
-                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Icon(PlayIcon, null, tint = Brand, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            "${if (latest != null && resume != null) "Resume" else "Play"} ${next.episodeLabel}",
-                            color = Brand,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
+                        TextButton(
+                            onClick = {
+                                val queueItems = buildSeriesQueueItems(tile, episodes, null, tile.imdb, null)
+                                val startIdx = queueItems.indexOfFirst { it.entry?.key == next.key }.coerceAtLeast(0)
+                                if (queueItems.isNotEmpty()) {
+                                    model.startVideoQueue(
+                                        items = queueItems,
+                                        startIndex = startIdx,
+                                        shuffle = false,
+                                        label = tile.title,
+                                    )
+                                } else {
+                                    model.playEntry(next)
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp),
+                        ) {
+                            Icon(PlayIcon, null, tint = Brand, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "${if (latest != null && resume != null) "Resume" else "Play"} ${next.episodeLabel}",
+                                color = Brand,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        if (playableEpisodes.size > 1) {
+                            TextButton(
+                                onClick = {
+                                    val queueItems = buildSeriesQueueItems(tile, episodes, null, tile.imdb, null)
+                                    model.startVideoQueue(
+                                        items = queueItems,
+                                        startIndex = 0,
+                                        shuffle = true,
+                                        label = tile.title,
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp),
+                            ) {
+                                Icon(ShuffleIcon, null, tint = Dim, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    "Shuffle",
+                                    color = Dim,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
                     }
                 }
                 Icon(ChevronRightIcon, null, tint = Dim, modifier = Modifier.size(20.dp))
@@ -1745,6 +1806,17 @@ private fun WatchVideoCard(
                     }
                     Text(stateText, color = if (isOk) Accent else Dim, fontSize = 11.sp)
                 }
+                if (!first.locked) {
+                    CinemaIcon(QueueMusicIcon, "Add ${tile.title} to queue", Dim) {
+                        model.enqueueVideo(
+                            VideoQueueItem.fromEntry(
+                                entry = first,
+                                showTitle = tile.title,
+                                imdbId = tile.imdb.orEmpty(),
+                            ),
+                        )
+                    }
+                }
                 CinemaIcon(PlayIcon, "Play ${tile.title}", Ink) { model.playEntry(first) }
             }
             EntryProgressBar(first, progress, dl)
@@ -1753,7 +1825,12 @@ private fun WatchVideoCard(
 }
 
 @Composable
-private fun ClipCard(tile: LibraryTile, onOpen: () -> Unit, modifier: Modifier = Modifier) {
+private fun ClipCard(
+    tile: LibraryTile,
+    onOpen: () -> Unit,
+    onQueue: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
     val (stateText, isOk) = tileStateLabel(tile)
     Row(
         modifier
@@ -1777,6 +1854,9 @@ private fun ClipCard(tile: LibraryTile, onOpen: () -> Unit, modifier: Modifier =
             Text(tile.title, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(tileFactsLine(tile), color = Dim, fontSize = 12.sp)
             Text(stateText, color = if (isOk) Accent else Dim, fontSize = 11.sp)
+        }
+        if (onQueue != null) {
+            CinemaIcon(QueueMusicIcon, "Add ${tile.title} to queue", Dim, onClick = onQueue)
         }
     }
 }
@@ -1808,6 +1888,30 @@ private fun cleanEpisodeFallbackTitle(entry: Entry, showTitle: String, epCode: S
     }
 }
 
+private fun buildSeriesQueueItems(
+    tile: LibraryTile,
+    episodes: List<Entry>,
+    titleMeta: CinemaTitleMeta?,
+    imdbId: String?,
+    posterFallbackUrl: String?,
+): List<VideoQueueItem> = episodes.filterNot { it.locked }.map { ep ->
+    val epCode = ep.episodeLabel
+    val epMeta = if (ep.season != null && ep.episode != null) {
+        titleMeta?.episodes?.get(ep.season to ep.episode)
+    } else {
+        null
+    }
+    val epTitle = epMeta?.name?.takeIf { it.isNotBlank() }
+        ?: cleanEpisodeFallbackTitle(ep, tile.title, epCode)
+    VideoQueueItem.fromEntry(
+        entry = ep,
+        showTitle = tile.title,
+        subtitle = epTitle,
+        imdbId = imdbId.orEmpty(),
+        posterUrl = epMeta?.thumbnailUrl?.takeIf { it.isNotBlank() } ?: posterFallbackUrl.orEmpty(),
+    )
+}
+
 @Composable
 fun TitleDetailScreen(
     model: AppModel,
@@ -1827,6 +1931,7 @@ fun TitleDetailScreen(
     val history by model.watchHistory.collectAsState()
     val downloads by model.downloads.collectAsState()
     val status by model.status.collectAsState()
+    val activeVideo by model.activeVideo.collectAsState()
     val copyText = rememberCopyText()
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val isSeries = tile.kind == LibraryKind.Series
@@ -1848,7 +1953,13 @@ fun TitleDetailScreen(
     }
 
     val episodes = remember(tile) {
-        if (tile.kind == LibraryKind.Series) tile.items.map { it.entry }.distinctBy { it.id } else emptyList()
+        if (tile.kind == LibraryKind.Series) {
+            tile.items.map { it.entry }
+                .distinctBy { it.id }
+                .sortedWith(compareBy({ it.season ?: Int.MAX_VALUE }, { it.episode ?: Int.MAX_VALUE }, { it.title }))
+        } else {
+            emptyList()
+        }
     }
     val seasons = remember(episodes) { episodes.mapNotNull { it.seasonLabel }.distinct() }
     var selectedSeason by remember(tile.key, seasons) { mutableStateOf(seasons.firstOrNull() ?: "") }
@@ -1871,11 +1982,105 @@ fun TitleDetailScreen(
         status?.let { it.writable && it.channel.isNotEmpty() && it.channel == primaryEntry.source } == true
 
     val effectiveImdb = tile.imdb ?: titleMeta?.imdbId
-    val backdropUrl = remember(effectiveImdb, titleMeta?.backdropUrl) {
-        titleMeta?.backdropUrl?.takeIf { it.isNotBlank() } ?: imdbBackdropUrl(effectiveImdb)
+    val catalogDetail by produceState<CatalogTitleDetail?>(
+        initialValue = null,
+        key1 = effectiveImdb,
+        key2 = isSeries,
+    ) {
+        val imdb = effectiveImdb?.takeIf { it.isNotBlank() }
+        value = if (imdb != null && (tile.kind == LibraryKind.Movie || tile.kind == LibraryKind.Series)) {
+            model.loopbackApi.getCatalogTitle(imdb, type = if (isSeries) "series" else "movie").getOrNull()
+        } else {
+            null
+        }
     }
-    val posterFallbackUrl = remember(effectiveImdb, titleMeta?.posterUrl) {
-        titleMeta?.posterUrl?.takeIf { it.isNotBlank() } ?: imdbPosterUrl(effectiveImdb)
+    val backdropUrl = remember(effectiveImdb, titleMeta?.backdropUrl, catalogDetail?.backdrop) {
+        catalogDetail?.backdrop?.takeIf { it.isNotBlank() }
+            ?: titleMeta?.backdropUrl?.takeIf { it.isNotBlank() }
+            ?: imdbBackdropUrl(effectiveImdb)
+    }
+    val posterFallbackUrl = remember(effectiveImdb, titleMeta?.posterUrl, catalogDetail?.poster) {
+        catalogDetail?.poster?.takeIf { it.isNotBlank() }
+            ?: titleMeta?.posterUrl?.takeIf { it.isNotBlank() }
+            ?: imdbPosterUrl(effectiveImdb)
+    }
+    val displayYear = titleMeta?.year?.takeIf { it.isNotBlank() }
+        ?: catalogDetail?.year?.toString()?.takeIf { it.isNotBlank() }
+        ?: tile.year
+    val displayYearInt = remember(displayYear) { displayYear?.take(4)?.toIntOrNull() }
+    val libBySeasonEp = remember(episodes) {
+        episodes.mapNotNull { ep ->
+            val s = ep.season ?: return@mapNotNull null
+            val e = ep.episode ?: return@mapNotNull null
+            (s to e) to ep
+        }.toMap()
+    }
+    val extraCatalogEpisodes = remember(isSeries, catalogDetail, titleMeta, libBySeasonEp, effectiveImdb) {
+        if (!isSeries || effectiveImdb.isNullOrBlank()) {
+            emptyList()
+        } else {
+            val fromCatalog = catalogDetail?.episodes.orEmpty()
+            val allCatalog = if (fromCatalog.isNotEmpty()) {
+                fromCatalog
+            } else {
+                titleMeta?.episodes?.values.orEmpty()
+                    .sortedWith(compareBy({ it.season }, { it.episode }))
+                    .map { ep ->
+                        CatalogEpisode(
+                            id = "imdb:$effectiveImdb:s%02de%02d".format(Locale.ROOT, ep.season, ep.episode),
+                            season = ep.season,
+                            episode = ep.episode,
+                            title = ep.name.ifBlank { "Episode ${ep.episode}" },
+                            overview = ep.overview,
+                            thumbnail = ep.thumbnailUrl,
+                            inLibrary = false,
+                        )
+                    }
+            }
+            allCatalog.filter { (it.season to it.episode) !in libBySeasonEp }
+        }
+    }
+    val allSeasons = remember(seasons, extraCatalogEpisodes) {
+        val merged = LinkedHashSet<String>()
+        merged.addAll(seasons)
+        extraCatalogEpisodes.forEach { ep ->
+            if (ep.season > 0) merged.add("S%02d".format(Locale.ROOT, ep.season))
+        }
+        merged.sortedWith(compareBy<String> { it.removePrefix("S").toIntOrNull() ?: Int.MAX_VALUE })
+    }
+    var selectedCatalogSeason by remember(tile.key, allSeasons) {
+        mutableStateOf(allSeasons.firstOrNull() ?: selectedSeason)
+    }
+    val seriesQueueItems = remember(
+        tile,
+        episodes,
+        extraCatalogEpisodes,
+        titleMeta,
+        effectiveImdb,
+        displayYearInt,
+        posterFallbackUrl,
+    ) {
+        if (tile.kind != LibraryKind.Series) {
+            emptyList()
+        } else {
+            val libItems = buildSeriesQueueItems(tile, episodes, titleMeta, effectiveImdb, posterFallbackUrl)
+            val catItems = if (!effectiveImdb.isNullOrBlank()) {
+                extraCatalogEpisodes.filter { it.season > 0 }.map { ep ->
+                    VideoQueueItem.fromCatalogEpisode(
+                        imdbId = effectiveImdb,
+                        showTitle = tile.title,
+                        year = displayYearInt,
+                        ep = ep,
+                        posterUrl = ep.thumbnail.ifBlank { posterFallbackUrl.orEmpty() },
+                    )
+                }
+            } else {
+                emptyList()
+            }
+            (libItems + catItems).sortedWith(
+                compareBy({ it.season ?: Int.MAX_VALUE }, { it.episode ?: Int.MAX_VALUE }, { it.title }),
+            )
+        }
     }
     val heroArt by produceState<ImageBitmap?>(
         initialValue = backdropUrl?.let { ExternalImageCache.get(it) }
@@ -1891,9 +2096,10 @@ fun TitleDetailScreen(
         }
     }
 
-    val displayYear = titleMeta?.year?.takeIf { it.isNotBlank() } ?: tile.year
     val displayRuntime = titleMeta?.runtime?.takeIf { it.isNotBlank() }
+        ?: catalogDetail?.runtime?.takeIf { it.isNotBlank() }
     val displayRating = titleMeta?.rating?.takeIf { it.isNotBlank() }
+        ?: catalogDetail?.rating?.takeIf { it.isNotBlank() }
 
     val metadataParts = remember(tile, displayYear, displayRuntime, seasons.size, episodes.size) {
         when (tile.kind) {
@@ -2039,6 +2245,14 @@ fun TitleDetailScreen(
                             primaryResume != null -> "Resume"
                             else -> "Play"
                         }
+                        val primaryQueueItem = remember(primaryEntry, tile, effectiveImdb, posterFallbackUrl) {
+                            VideoQueueItem.fromEntry(
+                                entry = primaryEntry,
+                                showTitle = tile.title,
+                                imdbId = effectiveImdb.orEmpty(),
+                                posterUrl = posterFallbackUrl.orEmpty(),
+                            )
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2051,7 +2265,26 @@ fun TitleDetailScreen(
                                 text = playLabel,
                                 icon = PlayIcon,
                                 shape = PillShape,
-                                onClick = { model.playEntry(primaryEntry) },
+                                onClick = {
+                                    if (tile.kind == LibraryKind.Series && seriesQueueItems.isNotEmpty()) {
+                                        val startIdx = seriesQueueItems
+                                            .indexOfFirst { it.entry?.key == primaryEntry.key }
+                                            .coerceAtLeast(0)
+                                        model.startVideoQueue(
+                                            items = seriesQueueItems,
+                                            startIndex = startIdx,
+                                            shuffle = false,
+                                            label = tile.title,
+                                        )
+                                    } else {
+                                        model.playEntryOrCascade(
+                                            entry = primaryEntry,
+                                            tile = tile,
+                                            fallbackImdb = effectiveImdb,
+                                            startPositionMs = primaryResume?.positionMs,
+                                        )
+                                    }
+                                },
                                 modifier = Modifier.weight(1f).height(46.dp),
                             )
                             if (!primaryEntry.locked) {
@@ -2091,6 +2324,22 @@ fun TitleDetailScreen(
                                     onDismissRequest = { primaryMenuOpen = false },
                                 ) {
                                     if (!primaryEntry.locked) {
+                                        DropdownMenuItem(
+                                            text = { Text("Add to queue") },
+                                            onClick = {
+                                                primaryMenuOpen = false
+                                                model.enqueueVideo(primaryQueueItem)
+                                            },
+                                        )
+                                        if (activeVideo != null) {
+                                            DropdownMenuItem(
+                                                text = { Text("Play next") },
+                                                onClick = {
+                                                    primaryMenuOpen = false
+                                                    model.enqueueVideo(primaryQueueItem, playNext = true)
+                                                },
+                                            )
+                                        }
                                         if (primaryDownload != null) {
                                             DropdownMenuItem(
                                                 text = { Text("Cancel download") },
@@ -2138,6 +2387,56 @@ fun TitleDetailScreen(
                                         )
                                     }
                                 }
+                            }
+                        }
+
+                        val supportsExternalSources = tile.kind == LibraryKind.Movie || tile.kind == LibraryKind.Series
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp)
+                                .padding(top = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (tile.kind == LibraryKind.Series && seriesQueueItems.size > 1) {
+                                HeroGlassButton(
+                                    text = "Shuffle",
+                                    icon = ShuffleIcon,
+                                    shape = PillShape,
+                                    onClick = {
+                                        model.startVideoQueue(
+                                            items = seriesQueueItems,
+                                            startIndex = 0,
+                                            shuffle = true,
+                                            label = tile.title,
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f).height(42.dp),
+                                )
+                            } else if (!primaryEntry.locked) {
+                                HeroGlassButton(
+                                    text = "Queue",
+                                    icon = QueueMusicIcon,
+                                    shape = PillShape,
+                                    onClick = { model.enqueueVideo(primaryQueueItem) },
+                                    modifier = Modifier.weight(1f).height(42.dp),
+                                )
+                            }
+                            if (supportsExternalSources) {
+                                HeroGlassButton(
+                                    text = "Sources",
+                                    icon = GlobeIcon,
+                                    shape = PillShape,
+                                    onClick = {
+                                        model.openSourcesForTitle(
+                                            tile = tile,
+                                            primaryEntry = primaryEntry,
+                                            fallbackImdb = effectiveImdb,
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f).height(42.dp),
+                                )
                             }
                         }
 
@@ -2208,15 +2507,21 @@ fun TitleDetailScreen(
             }
 
             if (tile.kind == LibraryKind.Series) {
-                if (seasons.size > 1) {
+                val activeSeasons = if (allSeasons.isNotEmpty()) allSeasons else seasons
+                val activeSeason = if (selectedCatalogSeason in activeSeasons) {
+                    selectedCatalogSeason
+                } else {
+                    activeSeasons.firstOrNull().orEmpty()
+                }
+                if (activeSeasons.size > 1) {
                     item(key = "season-pills") {
                         LazyRow(
                             modifier = Modifier.fillMaxWidth(),
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            items(seasons, key = { "season-$it" }) { s ->
-                                val selected = selectedSeason == s
+                            items(activeSeasons, key = { "season-$it" }) { s ->
+                                val selected = activeSeason == s
                                 Box(
                                     modifier = Modifier
                                         .clip(PillShape)
@@ -2224,7 +2529,10 @@ fun TitleDetailScreen(
                                         .then(
                                             if (selected) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
                                         )
-                                        .clickable { selectedSeason = s }
+                                        .clickable {
+                                            selectedSeason = s
+                                            selectedCatalogSeason = s
+                                        }
                                         .padding(horizontal = 14.dp, vertical = 7.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -2240,11 +2548,16 @@ fun TitleDetailScreen(
                         }
                     }
                 }
-                val seasonEpisodes = episodes.filter { seasons.size <= 1 || it.seasonLabel == selectedSeason }
+                val seasonEpisodes = episodes.filter { activeSeasons.size <= 1 || it.seasonLabel == activeSeason }
+                val seasonNum = activeSeason.removePrefix("S").toIntOrNull()
+                val seasonCatalogEpisodes = extraCatalogEpisodes.filter { ep ->
+                    activeSeasons.size <= 1 || (seasonNum != null && ep.season == seasonNum)
+                }
+                val totalSeasonCount = seasonEpisodes.size + seasonCatalogEpisodes.size
                 item(key = "episodes-head") {
                     SectionHeader(
-                        title = if (seasons.size > 1 && selectedSeason.isNotBlank()) {
-                            "${formatSeasonLabel(selectedSeason)} · ${plural(seasonEpisodes.size, "Episode", "Episodes")}"
+                        title = if (activeSeasons.size > 1 && activeSeason.isNotBlank()) {
+                            "${formatSeasonLabel(activeSeason)} · ${plural(totalSeasonCount, "Episode", "Episodes")}"
                         } else {
                             "Episodes"
                         },
@@ -2260,6 +2573,13 @@ fun TitleDetailScreen(
                     val resolvedTitle = epMeta?.name?.takeIf { it.isNotBlank() }
                         ?: cleanEpisodeFallbackTitle(episode, tile.title, epCode)
                     val dlName = if (episode.title.contains(epCode, ignoreCase = true)) episode.title else "${episode.title} $epCode"
+                    val queueItem = VideoQueueItem.fromEntry(
+                        entry = episode,
+                        showTitle = tile.title,
+                        subtitle = resolvedTitle,
+                        imdbId = effectiveImdb.orEmpty(),
+                        posterUrl = epMeta?.thumbnailUrl?.takeIf { it.isNotBlank() } ?: posterFallbackUrl.orEmpty(),
+                    )
                     CleanEpisodeRow(
                         model = model,
                         entry = episode,
@@ -2270,12 +2590,97 @@ fun TitleDetailScreen(
                         download = downloads[episode.key],
                         downloadName = dlName,
                         canDelete = status?.let { it.writable && it.channel.isNotEmpty() && it.channel == episode.source } == true,
+                        onPlay = {
+                            val idx = seriesQueueItems.indexOfFirst { it.entry?.key == episode.key }
+                            if (idx >= 0 && seriesQueueItems.isNotEmpty()) {
+                                model.startVideoQueue(
+                                    items = seriesQueueItems,
+                                    startIndex = idx,
+                                    shuffle = false,
+                                    label = tile.title,
+                                )
+                            } else {
+                                model.playEntryOrCascade(
+                                    entry = episode,
+                                    tile = tile,
+                                    fallbackImdb = effectiveImdb,
+                                )
+                            }
+                        },
+                        onSources = {
+                            model.openSourcesForEntry(
+                                entry = episode,
+                                tile = tile,
+                                fallbackImdb = effectiveImdb,
+                            )
+                        },
+                        onAddToQueue = { model.enqueueVideo(queueItem) },
+                        onPlayNext = if (activeVideo != null) {
+                            { model.enqueueVideo(queueItem, playNext = true) }
+                        } else {
+                            null
+                        },
                     )
+                }
+                if (seasonCatalogEpisodes.isNotEmpty() && !effectiveImdb.isNullOrBlank()) {
+                    items(seasonCatalogEpisodes, key = { "cat-ep-${it.season}-${it.episode}" }) { catEp ->
+                        val catQueueItem = VideoQueueItem.fromCatalogEpisode(
+                            imdbId = effectiveImdb,
+                            showTitle = tile.title,
+                            year = displayYearInt,
+                            ep = catEp,
+                            posterUrl = catEp.thumbnail.ifBlank { posterFallbackUrl.orEmpty() },
+                        )
+                        CatalogEpisodeRow(
+                            ep = catEp,
+                            onPlay = {
+                                val idx = seriesQueueItems.indexOfFirst {
+                                    it.season == catEp.season && it.episode == catEp.episode
+                                }
+                                if (idx >= 0 && seriesQueueItems.isNotEmpty()) {
+                                    model.startVideoQueue(
+                                        items = seriesQueueItems,
+                                        startIndex = idx,
+                                        shuffle = false,
+                                        label = tile.title,
+                                    )
+                                } else {
+                                    model.playAnyTitle(
+                                        id = catEp.id,
+                                        imdbId = effectiveImdb,
+                                        type = "series",
+                                        title = tile.title,
+                                        year = displayYearInt,
+                                        season = catEp.season,
+                                        episode = catEp.episode,
+                                    )
+                                }
+                            },
+                            onQueue = { model.enqueueVideo(catQueueItem) },
+                            onSources = {
+                                model.openSourcesPicker(
+                                    id = catEp.id,
+                                    imdbId = effectiveImdb,
+                                    type = "series",
+                                    title = tile.title,
+                                    year = displayYearInt,
+                                    season = catEp.season,
+                                    episode = catEp.episode,
+                                )
+                            },
+                        )
+                    }
                 }
             } else if (tile.items.size > 1) {
                 item(key = "versions-head") { SectionHeader("Versions") }
                 items(tile.items, key = { it.entry.key }) { item ->
                     val entry = item.entry
+                    val versionQueueItem = VideoQueueItem.fromEntry(
+                        entry = entry,
+                        showTitle = tile.title,
+                        imdbId = effectiveImdb.orEmpty(),
+                        posterUrl = posterFallbackUrl.orEmpty(),
+                    )
                     FileVersionRow(
                         model = model,
                         entry = entry,
@@ -2285,6 +2690,12 @@ fun TitleDetailScreen(
                         download = downloads[entry.key],
                         downloadName = entry.title,
                         canDelete = status?.let { it.writable && it.channel.isNotEmpty() && it.channel == entry.source } == true,
+                        onAddToQueue = { model.enqueueVideo(versionQueueItem) },
+                        onPlayNext = if (activeVideo != null) {
+                            { model.enqueueVideo(versionQueueItem, playNext = true) }
+                        } else {
+                            null
+                        },
                     )
                 }
             } else if (primaryEntry != null) {
@@ -2347,6 +2758,10 @@ private fun CleanEpisodeRow(
     download: DownloadProgress?,
     downloadName: String,
     canDelete: Boolean,
+    onPlay: () -> Unit = { model.playEntry(entry) },
+    onSources: (() -> Unit)? = null,
+    onAddToQueue: (() -> Unit)? = null,
+    onPlayNext: (() -> Unit)? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
     val copyText = rememberCopyText()
@@ -2373,7 +2788,7 @@ private fun CleanEpisodeRow(
             .clip(CardShape)
             .background(CardBg)
             .border(0.75.dp, Line.copy(alpha = 0.7f), CardShape)
-            .clickable { model.playEntry(entry) },
+            .clickable { onPlay() },
     ) {
         Row(
             modifier = Modifier
@@ -2488,10 +2903,40 @@ private fun CleanEpisodeRow(
                 }
             }
 
+            if (onSources != null) {
+                CinemaIcon(GlobeIcon, "Sources", Dim) { onSources() }
+            }
             Box {
                 CinemaIcon(MoreVertIcon, "Episode options", Dim) { menu = true }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    if (onSources != null) {
+                        DropdownMenuItem(
+                            text = { Text("Choose source") },
+                            onClick = {
+                                menu = false
+                                onSources()
+                            },
+                        )
+                    }
                     if (!entry.locked) {
+                        if (onAddToQueue != null) {
+                            DropdownMenuItem(
+                                text = { Text("Add to queue") },
+                                onClick = {
+                                    menu = false
+                                    onAddToQueue()
+                                },
+                            )
+                        }
+                        if (onPlayNext != null) {
+                            DropdownMenuItem(
+                                text = { Text("Play next") },
+                                onClick = {
+                                    menu = false
+                                    onPlayNext()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Cast to TV") },
                             onClick = {
@@ -2548,6 +2993,8 @@ private fun FileVersionRow(
     download: DownloadProgress?,
     downloadName: String,
     canDelete: Boolean,
+    onAddToQueue: (() -> Unit)? = null,
+    onPlayNext: (() -> Unit)? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
     val copyText = rememberCopyText()
@@ -2598,6 +3045,24 @@ private fun FileVersionRow(
                 CinemaIcon(MoreVertIcon, "Version options", Dim) { menu = true }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     if (!entry.locked) {
+                        if (onAddToQueue != null) {
+                            DropdownMenuItem(
+                                text = { Text("Add to queue") },
+                                onClick = {
+                                    menu = false
+                                    onAddToQueue()
+                                },
+                            )
+                        }
+                        if (onPlayNext != null) {
+                            DropdownMenuItem(
+                                text = { Text("Play next") },
+                                onClick = {
+                                    menu = false
+                                    onPlayNext()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Cast to TV") },
                             onClick = {
@@ -2657,5 +3122,91 @@ private fun EntryProgressBar(entry: Entry, progress: WatchProgress?, dl: Downloa
             color = if (dl != null) Accent else if (progress?.partial == true) Brand else Accent,
             trackColor = Line,
         )
+    }
+}
+
+@Composable
+private fun CatalogEpisodeRow(
+    ep: CatalogEpisode,
+    onPlay: () -> Unit,
+    onQueue: () -> Unit,
+    onSources: () -> Unit,
+) {
+    val thumbUrl = ep.thumbnail.takeIf { it.isNotBlank() }
+    val thumbBitmap by produceState<ImageBitmap?>(
+        initialValue = thumbUrl?.let { ExternalImageCache.get(it) },
+        key1 = thumbUrl,
+    ) {
+        value = if (thumbUrl != null) ExternalImageCache.load(thumbUrl) else null
+    }
+    val thumbShape = RoundedCornerShape(8.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .clip(CardShape)
+            .background(CardBg)
+            .border(0.75.dp, Line.copy(alpha = 0.7f), CardShape)
+            .clickable(onClick = onPlay)
+            .padding(start = 10.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(112.dp)
+                .height(63.dp)
+                .clip(thumbShape)
+                .background(CardElevated)
+                .border(0.5.dp, GlassBorder.copy(alpha = 0.65f), thumbShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            val loadedStill = thumbBitmap
+            if (loadedStill != null) {
+                Image(
+                    bitmap = loadedStill,
+                    contentDescription = ep.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text(
+                    text = "E${ep.episode}",
+                    color = Dim,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                text = ep.codeLabel,
+                color = Dim,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+            )
+            Text(
+                text = ep.title.ifBlank { "Episode ${ep.episode}" },
+                color = Ink,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (ep.overview.isNotBlank()) {
+                Text(
+                    text = ep.overview,
+                    color = Dim,
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        CinemaIcon(QueueMusicIcon, "Add to queue", Dim, onQueue)
+        CinemaIcon(GlobeIcon, "Sources", Dim, onSources)
     }
 }

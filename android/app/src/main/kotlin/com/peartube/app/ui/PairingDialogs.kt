@@ -475,6 +475,12 @@ fun LinkDeviceSheet(
 
                     AnimatedVisibility(showPhraseFallback) {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = "Disaster recovery only — converts immediately to a device seed and is never stored on this device.",
+                                color = Dim,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                            )
                             OutlinedTextField(
                                 value = phraseInput,
                                 onValueChange = { phraseInput = it },

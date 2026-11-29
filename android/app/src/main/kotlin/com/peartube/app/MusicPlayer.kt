@@ -1090,10 +1090,9 @@ class MusicPlayerController(
                 onPlaybackActiveChanged(false)
                 return@launch
             }
-            // Bridge direct HTTPS audio streams (YouTube audio/mp4, SoundCloud, direct HTTPS audio)
-            // through our loopback HTTP Range proxy so PearTube's native Rust player (`peartube-media`
-            // / AAudio) decodes fragmented MP4/Opus/AAC/FLAC with instant startup and seeking.
-            val url = if (rawUrl.startsWith("https://", ignoreCase = true)) {
+            // Only bridge HTTPS audio streams that need a custom User-Agent (e.g. YouTube audio/mp4).
+            // Plain HTTPS audio opens directly in NativePlayer via oxideav-http/tls.
+            val url = if (rawUrl.startsWith("https://", ignoreCase = true) && activeTrack.streamUserAgent.isNotBlank()) {
                 withContext(Dispatchers.IO) {
                     LocalStreamProxy.register(rawUrl, activeTrack.streamUserAgent)
                 }

@@ -77,7 +77,6 @@ fun SettingsScreen(model: AppModel) {
     val podcastImportFormat by model.podcastImportFormat.collectAsState()
     var tracker by rememberSaveable { mutableStateOf(settings.tracker) }
     var sources by rememberSaveable { mutableStateOf(settings.sources.joinToString("\n") { it.key }) }
-    var mnemonic by rememberSaveable { mutableStateOf(settings.mnemonic) }
     var relays by rememberSaveable { mutableStateOf(settings.relayThrough.joinToString(", ")) }
     var bootstrap by rememberSaveable { mutableStateOf(settings.bootstrap.joinToString(", ")) }
     var lan by rememberSaveable { mutableStateOf(settings.lanDiscovery) }
@@ -117,11 +116,7 @@ fun SettingsScreen(model: AppModel) {
     LaunchedEffect(Unit) {
         model.refreshSoulseekSettings()
         model.refreshMetaSources()
-    }
-    LaunchedEffect(settings.mnemonic, vault.configured) {
-        if (vault.configured && settings.mnemonic.isEmpty()) {
-            mnemonic = ""
-        }
+        model.loadExternalConfig()
     }
     LaunchedEffect(soulseek) {
         if (!slskInitialized || (slskUser.isEmpty() && soulseek.username.isNotEmpty())) {
@@ -149,7 +144,6 @@ fun SettingsScreen(model: AppModel) {
                 val raw = JSONObject()
                     .put("tracker", tracker)
                     .put("sources", sources)
-                    .put("mnemonic", mnemonic)
                     .put("relayThrough", relays)
                     .put("bootstrap", bootstrap)
                     .put("lanDiscovery", lan)
@@ -329,8 +323,8 @@ fun SettingsScreen(model: AppModel) {
             SettingsGroupCard {
                 Text("Vault & Biometric Lock", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 val vaultStateLine = when {
-                    !vault.configured -> "Not configured — recovery phrase is not yet protected by hardware lock."
-                    vault.locked -> "Locked — secret keys wiped from memory. Public playback continues normally."
+                    !vault.configured -> "Not configured — account keys are not yet protected by hardware lock."
+                    vault.locked -> "Locked — secret keys wiped from memory. Background audio and cast continue normally."
                     else -> "Unlocked — protected by Android Keystore biometrics / PIN."
                 }
                 val vaultStateColor = when {
@@ -429,7 +423,7 @@ fun SettingsScreen(model: AppModel) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Edit channel keys & recovery phrase",
+                        text = "Edit channel keys",
                         color = Ink,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
@@ -450,7 +444,7 @@ fun SettingsScreen(model: AppModel) {
                     ) {
                         Field(
                             "Primary channel key (optional)",
-                            "64-character channel key to connect directly. Leave empty if following channels below or linking with your 12-word phrase.",
+                            "64-character channel key to connect directly. Leave empty if following channels below.",
                         ) {
                             KeyField(tracker, singleLine = true) { tracker = it }
                         }
@@ -460,14 +454,10 @@ fun SettingsScreen(model: AppModel) {
                         ) {
                             KeyField(sources, singleLine = false) { sources = it }
                         }
-                        Field(
-                            "12-word recovery phrase (link account)",
-                            "Optional: paste your 12-word recovery phrase to link this phone as an owner device on your channel.",
-                        ) {
-                            KeyField(mnemonic, singleLine = false) { mnemonic = it }
-                        }
                     }
                 }
+
+                Hint("Your 12-word recovery phrase is shown only once during setup and is never stored on this device.")
             }
 
             // Card 2 — Soulseek Music Network
@@ -785,6 +775,9 @@ fun SettingsScreen(model: AppModel) {
                 metaError?.let { Text(it, color = Danger, fontSize = 13.sp) }
                 metaMessage?.let { Text(it, color = Accent, fontSize = 13.sp) }
             }
+
+            // Card 3.5 — Streaming Providers & Indexers (Embedded MediaStorm)
+            ExternalStreamingSettingsSection(model = model)
 
             // Card 3 — Smart Sharing & Imports
             SettingsGroupCard {

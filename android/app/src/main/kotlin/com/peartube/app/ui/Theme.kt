@@ -73,6 +73,8 @@ val OverlayPanelBg = Color(0xF20B0D14)
 val SourceYoutube = Color(0xFFE05252)
 val SourceSoundCloud = Color(0xFFFF7A33)
 val SourceRumble = Color(0xFF7FD14B)
+val SourceOdysee = Color(0xFFEF1970)
+val SourcePeerTube = Color(0xFFF1680D)
 
 val ControlShape = RoundedCornerShape(10.dp)
 val HeroButtonShape = RoundedCornerShape(12.dp)

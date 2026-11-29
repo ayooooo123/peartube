@@ -179,6 +179,8 @@ data class ResolvedTrackAlbumMeta(
     val year: String = "",
     val artUrl: String = "",
     val trackNumber: Int? = null,
+    val mbid: String = "",
+    val dzAlbum: String = "",
 )
 
 data class YtmArtistSummary(
@@ -464,6 +466,7 @@ object ExternalImageCache {
         "tmdb.org",
         "image.tmdb.org",
         "media-amazon.com",
+        "dzcdn.net",
     )
 
     fun init(context: Context) {
@@ -1657,25 +1660,84 @@ object ExternalDiscoveryApi {
             }
         }
 
-        if (resolved == null || resolved.album.isBlank()) {
-            val term = listOf(extractPrimaryArtist(cleanArtist), cleanTitle)
-                .filter { it.isNotBlank() }
-                .joinToString(" ")
+        // Enrich with canonical studio-album IDs (Deezer album ID and/or MusicBrainz release UUID)
+        // and replace compilation/soundtrack guesses with the real studio album.
+        val needsCanonical = resolved == null ||
+            resolved.album.isBlank() ||
+            isLikelyCompilationAlbum(resolved.album) ||
+            (resolved.mbid.isBlank() && resolved.dzAlbum.isBlank())
+        if (needsCanonical) {
+            val primaryArt = extractPrimaryArtist(cleanArtist)
+            val term = listOf(primaryArt, cleanTitle).filter { it.isNotBlank() }.joinToString(" ")
             if (term.length >= 2) {
-                val encoded = URLEncoder.encode(term, "UTF-8")
-                val body = httpGetText(
-                    url = "https://itunes.apple.com/search?term=$encoded&media=music&entity=song&limit=6",
+                // 1. Structured Deezer artist + track query: fast, high studio-album accuracy, canonical album ID.
+                val dzQuery = if (primaryArt.isNotBlank() && cleanTitle.isNotBlank()) {
+                    "artist:\"$primaryArt\" track:\"$cleanTitle\""
+                } else {
+                    term
+                }
+                val dzEncoded = URLEncoder.encode(dzQuery, "UTF-8")
+                val dzBody = httpGetText(
+                    url = "https://api.deezer.com/search/track?q=$dzEncoded&limit=8",
                     headers = mapOf("Accept" to "application/json"),
                 )
-                val fromItunes = body?.let { parseItunesTrackAlbumMeta(it, cleanArtist, cleanTitle) }
-                if (fromItunes != null && fromItunes.album.isNotBlank()) {
+                val fromDz = dzBody?.let { parseDeezerTrackAlbumMeta(it, cleanArtist, cleanTitle) }
+
+                // 2. MusicBrainz official studio-album lookup (canonical mbid -> Cover Art Archive).
+                var fromMb: ResolvedTrackAlbumMeta? = null
+                if (primaryArt.isNotBlank() && cleanTitle.isNotBlank()) {
+                    val mbQ = URLEncoder.encode("recording:\"$cleanTitle\" AND artist:\"$primaryArt\"", "UTF-8")
+                    val mbBody = httpGetText(
+                        url = "https://musicbrainz.org/ws/2/recording?query=$mbQ&fmt=json&limit=8",
+                        headers = mapOf(
+                            "Accept" to "application/json",
+                            "User-Agent" to "PearTube/0.5.0 (https://github.com/ayooooo123/peartube)",
+                        ),
+                    )
+                    fromMb = mbBody?.let { parseMusicBrainzTrackAlbumMeta(it, cleanArtist, cleanTitle) }
+                }
+
+                // 3. iTunes fallback only if both Deezer and MusicBrainz missed a studio album.
+                var fromItunes: ResolvedTrackAlbumMeta? = null
+                val haveStudio = (fromMb != null && !isLikelyCompilationAlbum(fromMb.album)) ||
+                    (fromDz != null && !isLikelyCompilationAlbum(fromDz.album))
+                if (!haveStudio && (resolved == null || resolved.album.isBlank())) {
+                    val encoded = URLEncoder.encode(term, "UTF-8")
+                    val body = httpGetText(
+                        url = "https://itunes.apple.com/search?term=$encoded&media=music&entity=song&limit=15",
+                        headers = mapOf("Accept" to "application/json"),
+                    )
+                    fromItunes = body?.let { parseItunesTrackAlbumMeta(it, cleanArtist, cleanTitle) }
+                }
+
+                val bestStudio = listOfNotNull(fromMb, fromDz, fromItunes)
+                    .firstOrNull { it.album.isNotBlank() && !isLikelyCompilationAlbum(it.album) }
+                    ?: listOfNotNull(fromDz, fromMb, fromItunes).firstOrNull { it.album.isNotBlank() }
+
+                if (bestStudio != null) {
+                    val replaceExistingAlbum = resolved == null ||
+                        resolved.album.isBlank() ||
+                        isLikelyCompilationAlbum(resolved.album)
                     resolved = ResolvedTrackAlbumMeta(
-                        album = resolved?.album?.takeIf { it.isNotBlank() } ?: fromItunes.album,
+                        album = if (replaceExistingAlbum) bestStudio.album else resolved!!.album,
                         albumBrowseId = resolved?.albumBrowseId.orEmpty(),
-                        artist = resolved?.artist?.takeIf { it.isNotBlank() } ?: fromItunes.artist,
-                        year = resolved?.year?.takeIf { it.isNotBlank() } ?: fromItunes.year,
-                        artUrl = resolved?.artUrl?.takeIf { it.isNotBlank() } ?: fromItunes.artUrl,
-                        trackNumber = resolved?.trackNumber ?: fromItunes.trackNumber,
+                        artist = resolved?.artist?.takeIf { it.isNotBlank() } ?: bestStudio.artist,
+                        year = resolved?.year?.takeIf { it.isNotBlank() }
+                            ?: fromMb?.year?.takeIf { it.isNotBlank() }
+                            ?: fromItunes?.year?.takeIf { it.isNotBlank() }
+                            ?: bestStudio.year,
+                        artUrl = if (replaceExistingAlbum) {
+                            fromDz?.artUrl?.takeIf { it.isNotBlank() }
+                                ?: fromMb?.artUrl?.takeIf { it.isNotBlank() }
+                                ?: bestStudio.artUrl
+                        } else {
+                            resolved?.artUrl?.takeIf { it.isNotBlank() }
+                                ?: fromDz?.artUrl?.takeIf { it.isNotBlank() }
+                                ?: bestStudio.artUrl
+                        },
+                        trackNumber = resolved?.trackNumber ?: bestStudio.trackNumber,
+                        mbid = fromMb?.mbid?.takeIf { it.isNotBlank() } ?: resolved?.mbid.orEmpty(),
+                        dzAlbum = fromDz?.dzAlbum?.takeIf { it.isNotBlank() } ?: resolved?.dzAlbum.orEmpty(),
                     )
                 }
             }
@@ -1772,6 +1834,23 @@ object ExternalDiscoveryApi {
         }
     }
 
+    internal fun isLikelyCompilationAlbum(albumName: String): Boolean {
+        val f = fold(albumName)
+        if (f.isEmpty()) return false
+        return f.contains("greatest hits") ||
+            f.contains("best of") ||
+            f.contains("anthology") ||
+            f.contains("compilation") ||
+            f.contains("soundtrack") ||
+            f.contains("motion picture") ||
+            f.contains("original score") ||
+            f.contains("essential") ||
+            f.contains("now that s what i call") ||
+            f.contains("x games") ||
+            f.contains("hits of") ||
+            f.contains("various artists")
+    }
+
     internal fun parseItunesTrackAlbumMeta(
         body: String,
         artist: String,
@@ -1782,13 +1861,93 @@ object ExternalDiscoveryApi {
             val arr = root.optJSONArray("results") ?: return null
             val targetTitle = fold(title)
             val targetArtist = fold(extractPrimaryArtist(artist))
+            val wantsLive = targetTitle.contains("live") || targetTitle.contains("unplugged") || targetTitle.contains("acoustic")
             var bestScore = Int.MIN_VALUE
+            var bestYear = Int.MAX_VALUE
             var best: ResolvedTrackAlbumMeta? = null
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val col = obj.optString("collectionName").trim()
                 val trk = obj.optString("trackName").trim()
                 val art = obj.optString("artistName").trim()
+                val colArt = obj.optString("collectionArtistName").trim()
+                if (col.isEmpty() || trk.isEmpty()) continue
+                val fCol = fold(col)
+                val fTrk = fold(trk)
+                val fArt = fold(art)
+                val fColArt = fold(colArt)
+                var score = 0
+                when {
+                    targetTitle.isNotEmpty() && fTrk == targetTitle -> score += 60
+                    targetTitle.isNotEmpty() && (fTrk.contains(targetTitle) || targetTitle.contains(fTrk)) -> score += 30
+                    targetTitle.isNotEmpty() -> score -= 40
+                }
+                when {
+                    targetArtist.isNotEmpty() && fArt == targetArtist -> score += 50
+                    targetArtist.isNotEmpty() && (fArt.contains(targetArtist) || targetArtist.contains(fArt)) -> score += 25
+                    targetArtist.isNotEmpty() -> score -= 50
+                }
+                // Strongly prefer the artist's own studio album over Various Artists compilations, soundtracks, or singles.
+                if (fColArt == "various artists" || fColArt.contains("various")) score -= 55
+                if (isLikelyCompilationAlbum(col)) score -= 45
+                if (!wantsLive && (fCol.contains("live at") || fCol.contains("live in") || fCol.contains("unplugged") || fTrk.contains("live"))) {
+                    score -= 30
+                }
+                if (col.endsWith(" - Single", ignoreCase = true) || fCol == fTrk) score -= 20
+                if (fCol.contains("karaoke") || fCol.contains("tribute") || fCol.contains("instrumental")) score -= 70
+                val trackCount = obj.optInt("trackCount", 0)
+                if (trackCount >= 5) score += 15 else if (trackCount in 1..2) score -= 15
+                if (fCol.contains("deluxe") || fCol.contains("expanded") || fCol.contains("remaster")) score -= 5
+
+                val release = obj.optString("releaseDate").trim()
+                val yr = if (release.length >= 4 && release.substring(0, 4).all { it.isDigit() }) {
+                    release.substring(0, 4)
+                } else {
+                    ""
+                }
+                val yrNum = yr.toIntOrNull() ?: Int.MAX_VALUE
+                val betterScore = score > bestScore
+                val tieEarlier = kotlin.math.abs(score - bestScore) <= 5 && yrNum < bestYear
+                if ((betterScore || tieEarlier) && score >= 40) {
+                    bestScore = score
+                    bestYear = yrNum
+                    val rawArt = obj.optString("artworkUrl100").ifBlank { obj.optString("artworkUrl60") }
+                    val artUrl = upsizeArtworkUrl(rawArt).takeIf { ExternalImageCache.isAllowedUrl(it) }.orEmpty()
+                    val trackNo = obj.optInt("trackNumber", 0).takeIf { it > 0 }
+                    best = ResolvedTrackAlbumMeta(
+                        album = col.removeSuffix(" - Single").removeSuffix(" - EP").trim(),
+                        artist = art.ifBlank { artist },
+                        year = yr,
+                        artUrl = artUrl,
+                        trackNumber = trackNo,
+                    )
+                }
+            }
+            best
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            null
+        }
+    }
+
+    internal fun parseDeezerTrackAlbumMeta(
+        body: String,
+        artist: String,
+        title: String,
+    ): ResolvedTrackAlbumMeta? {
+        return try {
+            val root = JSONObject(body)
+            val arr = root.optJSONArray("data") ?: return null
+            val targetTitle = fold(title)
+            val targetArtist = fold(extractPrimaryArtist(artist))
+            var bestScore = Int.MIN_VALUE
+            var best: ResolvedTrackAlbumMeta? = null
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val trk = obj.optString("title").trim()
+                val art = obj.optJSONObject("artist")?.optString("name").orEmpty().trim()
+                val albObj = obj.optJSONObject("album")
+                val col = albObj?.optString("title").orEmpty().trim()
                 if (col.isEmpty() || trk.isEmpty()) continue
                 val fCol = fold(col)
                 val fTrk = fold(trk)
@@ -1804,26 +1963,111 @@ object ExternalDiscoveryApi {
                     targetArtist.isNotEmpty() && (fArt.contains(targetArtist) || targetArtist.contains(fArt)) -> score += 25
                     targetArtist.isNotEmpty() -> score -= 50
                 }
-                if (col.endsWith(" - Single", ignoreCase = true) || fCol == fTrk) score -= 10
-                if (fCol.contains("karaoke") || fCol.contains("tribute") || fCol.contains("instrumental")) score -= 45
-                if (score > bestScore && score >= 40) {
+                if (isLikelyCompilationAlbum(col)) score -= 45
+                if (fCol == fTrk) score -= 15
+                if (fCol.contains("karaoke") || fCol.contains("tribute") || fCol.contains("lullaby") || fArt.contains("karaoke")) {
+                    score -= 75
+                }
+                if (score > bestScore && score >= 45) {
                     bestScore = score
-                    val release = obj.optString("releaseDate").trim()
-                    val yr = if (release.length >= 4 && release.substring(0, 4).all { it.isDigit() }) {
-                        release.substring(0, 4)
-                    } else {
-                        ""
-                    }
-                    val rawArt = obj.optString("artworkUrl100").ifBlank { obj.optString("artworkUrl60") }
-                    val artUrl = upsizeArtworkUrl(rawArt).takeIf { ExternalImageCache.isAllowedUrl(it) }.orEmpty()
-                    val trackNo = obj.optInt("trackNumber", 0).takeIf { it > 0 }
+                    val cover = albObj?.optString("cover_big").orEmpty()
+                        .ifBlank { albObj?.optString("cover_xl").orEmpty() }
+                        .ifBlank { albObj?.optString("cover_medium").orEmpty() }
+                        .trim()
+                        .takeIf { ExternalImageCache.isAllowedUrl(it) }
+                        .orEmpty()
+                    val dzId = albObj?.optLong("id", 0L)?.takeIf { it > 0L }?.toString().orEmpty()
                     best = ResolvedTrackAlbumMeta(
-                        album = col.removeSuffix(" - Single").removeSuffix(" - EP").trim(),
+                        album = col,
                         artist = art.ifBlank { artist },
-                        year = yr,
-                        artUrl = artUrl,
-                        trackNumber = trackNo,
+                        year = "",
+                        artUrl = cover,
+                        trackNumber = null,
+                        dzAlbum = dzId,
                     )
+                }
+            }
+            best
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            null
+        }
+    }
+
+    internal fun parseMusicBrainzTrackAlbumMeta(
+        body: String,
+        artist: String,
+        title: String,
+    ): ResolvedTrackAlbumMeta? {
+        return try {
+            val root = JSONObject(body)
+            val recs = root.optJSONArray("recordings") ?: return null
+            val targetTitle = fold(title)
+            val targetArtist = fold(extractPrimaryArtist(artist))
+            var bestRank = Int.MIN_VALUE
+            var bestYear = Int.MAX_VALUE
+            var best: ResolvedTrackAlbumMeta? = null
+            for (i in 0 until recs.length()) {
+                val rec = recs.optJSONObject(i) ?: continue
+                val mbScore = rec.optInt("score", 0)
+                if (mbScore < 70) continue
+                val recTitle = rec.optString("title").trim()
+                val fRecTitle = fold(recTitle)
+                if (targetTitle.isNotEmpty() && fRecTitle != targetTitle && !fRecTitle.contains(targetTitle) && !targetTitle.contains(fRecTitle)) {
+                    continue
+                }
+                val credits = rec.optJSONArray("artist-credit")
+                val recArtist = credits?.optJSONObject(0)?.optString("name").orEmpty().trim()
+                val fRecArt = fold(recArtist)
+                if (targetArtist.isNotEmpty() && fRecArt.isNotEmpty() && fRecArt != targetArtist && !fRecArt.contains(targetArtist) && !targetArtist.contains(fRecArt)) {
+                    continue
+                }
+                val releases = rec.optJSONArray("releases") ?: continue
+                for (j in 0 until releases.length()) {
+                    val rel = releases.optJSONObject(j) ?: continue
+                    val status = rel.optString("status").trim()
+                    if (status.isNotEmpty() && !status.equals("Official", ignoreCase = true)) continue
+                    val rg = rel.optJSONObject("release-group") ?: continue
+                    val primaryType = rg.optString("primary-type").trim()
+                    if (!primaryType.equals("Album", ignoreCase = true)) continue
+                    val secTypes = rg.optJSONArray("secondary-types")
+                    var excluded = false
+                    if (secTypes != null) {
+                        for (k in 0 until secTypes.length()) {
+                            val st = secTypes.optString(k).lowercase(Locale.ROOT)
+                            if (st in setOf("compilation", "soundtrack", "live", "remix", "dj-mix", "mixtape/street")) {
+                                excluded = true
+                                break
+                            }
+                        }
+                    }
+                    if (excluded) continue
+                    val relTitle = rel.optString("title").trim()
+                    if (relTitle.isEmpty() || isLikelyCompilationAlbum(relTitle)) continue
+                    val relId = rel.optString("id").trim()
+                    val rgId = rg.optString("id").trim()
+                    val hexMbid = relId.lowercase(Locale.ROOT).replace("-", "")
+                    if (hexMbid.length != 32 || !hexMbid.all { it in '0'..'9' || it in 'a'..'f' }) continue
+                    val date = rel.optString("date").ifBlank { rec.optString("first-release-date") }.trim()
+                    val yr = if (date.length >= 4 && date.substring(0, 4).all { it.isDigit() }) date.substring(0, 4) else ""
+                    val yrNum = yr.toIntOrNull() ?: Int.MAX_VALUE
+                    val rank = mbScore + (if (fRecTitle == targetTitle) 20 else 0) + (if (fRecArt == targetArtist) 20 else 0)
+                    if (yrNum < bestYear || (yrNum == bestYear && rank > bestRank)) {
+                        bestYear = yrNum
+                        bestRank = rank
+                        val artUrl = if (rgId.length == 36) {
+                            "https://coverartarchive.org/release-group/$rgId/front-500"
+                        } else {
+                            "https://coverartarchive.org/release/$relId/front-500"
+                        }
+                        best = ResolvedTrackAlbumMeta(
+                            album = relTitle,
+                            artist = recArtist.ifBlank { artist },
+                            year = yr,
+                            artUrl = artUrl,
+                            mbid = hexMbid,
+                        )
+                    }
                 }
             }
             best
@@ -2765,7 +3009,17 @@ object ExternalDiscoveryApi {
         return list
     }
 
-    fun rememberAlbumArtUrl(artist: String, album: String, artUrl: String) {
+    @Volatile
+    var onAlbumArtRemembered: ((artist: String, album: String, url: String) -> Unit)? = null
+
+    fun albumArtSyncKey(artist: String, album: String): String? {
+        val b = fold(album)
+        if (b.isEmpty()) return null
+        val a = fold(artist)
+        return "art:$a::$b"
+    }
+
+    fun rememberAlbumArtUrl(artist: String, album: String, artUrl: String, notifySync: Boolean = true) {
         val cleanUrl = artUrl.trim()
         if (cleanUrl.isEmpty() || !ExternalImageCache.isAllowedUrl(cleanUrl)) return
         val keys = LinkedHashSet<String>(2)
@@ -2787,6 +3041,9 @@ object ExternalDiscoveryApi {
                     if (!tmp.renameTo(metaFile)) tmp.delete()
                 }
             }
+        }
+        if (notifySync && cleanUrl.startsWith("https://", ignoreCase = true)) {
+            onAlbumArtRemembered?.invoke(artist, album, cleanUrl)
         }
     }
 
@@ -2874,7 +3131,16 @@ object ExternalDiscoveryApi {
         )
         var resolved = body?.let { pickBestItunesAlbumArt(it, cleanArtist, cleanAlbum) }.orEmpty()
 
-        // Fall back to YouTube Music album/song search when iTunes misses or returns unrelated singles.
+        // Fall back to Deezer public catalog when iTunes misses studio albums (e.g. Mezmerize, Toxicity).
+        if (resolved.isEmpty()) {
+            val dzBody = httpGetText(
+                url = "https://api.deezer.com/search/album?q=$encoded&limit=6",
+                headers = mapOf("Accept" to "application/json"),
+            )
+            resolved = dzBody?.let { pickBestDeezerAlbumArt(it, cleanArtist, cleanAlbum) }.orEmpty()
+        }
+
+        // Fall back to YouTube Music album/song search when iTunes & Deezer miss.
         if (resolved.isEmpty()) {
             val ytm = searchYouTubeMusic(term)
             val targetAlbum = fold(cleanAlbum)
@@ -2911,6 +3177,54 @@ object ExternalDiscoveryApi {
         }
         albumArtNegativeCache[key] = System.currentTimeMillis()
         null
+    }
+
+    internal fun pickBestDeezerAlbumArt(body: String, artist: String, album: String): String? {
+        return try {
+            val root = JSONObject(body)
+            val arr = root.optJSONArray("data") ?: return null
+            val targetAlbum = fold(album)
+            val targetArtist = fold(artist)
+            val wantsInstrumental = targetAlbum.contains("instrumental") || targetAlbum.contains("karaoke")
+            val wantsComp = isLikelyCompilationAlbum(album)
+            var bestScore = Int.MIN_VALUE
+            var bestUrl: String? = null
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val title = item.optString("title").trim()
+                val art = item.optJSONObject("artist")?.optString("name").orEmpty().trim()
+                val cover = item.optString("cover_big")
+                    .ifBlank { item.optString("cover_xl") }
+                    .ifBlank { item.optString("cover_medium") }
+                    .trim()
+                    .takeIf { ExternalImageCache.isAllowedUrl(it) } ?: continue
+                val fTitle = fold(title)
+                val fArt = fold(art)
+                var score = 0
+                when {
+                    targetAlbum.isNotEmpty() && fTitle == targetAlbum -> score += 80
+                    targetAlbum.isNotEmpty() && (fTitle.contains(targetAlbum) || targetAlbum.contains(fTitle)) -> score += 45
+                    targetAlbum.isNotEmpty() -> score -= 60
+                }
+                when {
+                    targetArtist.isNotEmpty() && fArt == targetArtist -> score += 60
+                    targetArtist.isNotEmpty() && (fArt.contains(targetArtist) || targetArtist.contains(fArt)) -> score += 35
+                    targetArtist.isNotEmpty() -> score -= 60
+                }
+                if (!wantsComp && isLikelyCompilationAlbum(title)) score -= 35
+                if (!wantsInstrumental && (fTitle.contains("karaoke") || fTitle.contains("instrumental") || fTitle.contains("tribute") || fArt.contains("karaoke"))) {
+                    score -= 80
+                }
+                if (score > bestScore && score >= 50) {
+                    bestScore = score
+                    bestUrl = cover
+                }
+            }
+            bestUrl
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            null
+        }
     }
 
     internal fun pickBestItunesAlbumArt(body: String, artist: String, album: String): String? {

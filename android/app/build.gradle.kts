@@ -50,8 +50,12 @@ val workletTask = tasks.register<WorkletTask>("worklet") {
     repo.set(checkout)
     sources.from(
         File(checkout, "android/worklet.mjs"),
-        File(worklet, "worker.js"), File(worklet, "build.mjs"), File(worklet, "pack.cjs"), File(worklet, "imports.json"), fileTree(File(worklet, "crypto")),
+        File(worklet, "worker.js"), File(worklet, "addons.js"), File(worklet, "build.mjs"), File(worklet, "pack.cjs"), File(worklet, "imports.json"), fileTree(File(worklet, "crypto")),
         fileTree(File(worklet, "vendor/bare-kit/android/arm64-v8a")),
+        File(checkout, "packages/peartube-torrent-bare/package.json"),
+        File(checkout, "packages/peartube-torrent-bare/binding.js"),
+        fileTree(File(checkout, "packages/peartube-torrent-bare/js")),
+        fileTree(File(checkout, "packages/peartube-torrent-bare/prebuilds/android-arm64")),
         fileTree(File(checkout, "src")), File(checkout, "package.json"), File(checkout, "package-lock.json"),
     )
     assetsDir.set(layout.buildDirectory.dir("worklet/assets"))

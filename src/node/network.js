@@ -293,8 +293,6 @@ export async function createNetwork (ctx) {
     return dropBucket(norm.slice(0, 2))
   }
 
-  if (ctx.channel.usePrimary()) joinOverlayTopic(`channel:${ctx.channel.primaryKey}`, ctx.channel.channel.key, ctx.channel.channel.discoveryKey)
-
   // A video's DHT topic is its Hypercore discoveryKey, the one HiveRelays and every PearTube since v0.4.32 use.
   // Announcing it tells the DHT and the LAN that this address holds the video. So a node announces only what it
   // published, plus its complete cached copies when it is a relay (`announceCache`), and never looks peers up for
@@ -375,12 +373,9 @@ export async function createNetwork (ctx) {
   const releaseContent = hex => dropTopic(lookups, hex)
   // A complete cached copy seen while the catalog is listed: a relay announces it when a slot is free.
   const offerCopy = hex => { if (announceCache) announceContent(hex, false) }
+  const bootSlots = []
   for (const s of ctx.blobs.blobSlots) {
-    if (s.core.length > 0 && await s.core.count(0, s.core.length) > 0) announceContent(s.key)
-  }
-  for (const hex of ctx.blobs.ownedBlobs.keys()) {
-    if (announced.size >= MAX_ANNOUNCED) break
-    announceContent(hex)
+    if (s.core.length > 0 && await s.core.count(0, s.core.length) > 0) bootSlots.push(s.key)
   }
   // Content past the cap gets its turn slowly, one complete copy at a time. The status poll used to
   // join every cached core it walked, which churned the DHT and evicted whatever it happened to see.
@@ -409,9 +404,20 @@ export async function createNetwork (ctx) {
     t.unref?.()
     swarm.flush().then(done, done).finally(() => clearTimeout(t))
   }
-  if (ctx.channel.usePrimary()) {
-    syncDiscovery(() => ctx.channel.findingPeers())
-    ctx.channel.channel.update().then(() => ctx.life.closing ? null : ctx.blobs.hydrateOwned()).catch(() => {})
+  let started = false
+  function start () {
+    if (started || ctx.life.closing) return
+    started = true
+    for (const key of bootSlots) announceContent(key)
+    for (const hex of ctx.blobs.ownedBlobs.keys()) {
+      if (announced.size >= MAX_ANNOUNCED) break
+      announceContent(hex)
+    }
+    if (ctx.channel.usePrimary()) {
+      joinOverlayTopic(`channel:${ctx.channel.primaryKey}`, ctx.channel.channel.key, ctx.channel.channel.discoveryKey)
+      syncDiscovery(() => ctx.channel.findingPeers())
+      ctx.channel.channel.update().then(() => ctx.life.closing ? null : ctx.blobs.hydrateOwned()).catch(() => {})
+    }
   }
 
   let refreshTimer = null
@@ -540,7 +546,7 @@ export async function createNetwork (ctx) {
     isPrivate: () => isPrivate,
     prefersLanWait: () => !isPrivate && Boolean(lan),
     supportsTopicDiscovery: () => Boolean(swarm.supportsTopicDiscovery?.() ?? true),
-    recommendedInflightRange, syncDiscovery,
+    recommendedInflightRange, syncDiscovery, start, isStarted: () => started,
     get lan () { return lan },
     hasLanPeer, lanPeers, peerConns, connListeners, sample, discoveries,
     joinOverlayTopic, refreshOverlayTopic, refreshAllOverlayTopics, leaveOverlayTopic,

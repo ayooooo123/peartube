@@ -412,6 +412,7 @@ async function openNode ({
       cancelLanFirst = joinPeer(keyHex, { lanFirst: dialed })
     })
   }
+  ctx.net.start()
   return {
     store: ctx.storage.store,
     findEntry: ctx.catalog.findEntry,

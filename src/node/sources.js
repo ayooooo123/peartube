@@ -318,7 +318,9 @@ export async function createSources (ctx) {
     if (key === ctx.channel.primaryKey) {
       if (alias) primaryAlias = alias
       ctx.channel.markUsePrimary()
-      ctx.net.joinOverlayTopic(`channel:${ctx.channel.primaryKey}`, ctx.channel.channel.key, ctx.channel.channel.discoveryKey)
+      if (ctx.net.isStarted?.() ?? true) {
+        ctx.net.joinOverlayTopic(`channel:${ctx.channel.primaryKey}`, ctx.channel.channel.key, ctx.channel.channel.discoveryKey)
+      }
       ctx.update()
       return { key, kind: 'channel', alias: primaryAlias, primary: true, writable: Boolean(ctx.channel.channel.writable || (ctx.identity.idVault && ctx.identity.idVault.channelKey === ctx.channel.primaryKey)) }
     }

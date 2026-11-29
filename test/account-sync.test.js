@@ -770,3 +770,92 @@ test('locked vault auto-seals accountPut/accountDelete, drains on unlock, expose
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('offline join:true suspend -> lockVault/accountPut -> unlockVault -> resume does not deadlock, preserves sealed-pending until writable, and drains once paired', async () => {
+  const dht = await startLocalDht()
+  const dirA = mkdtempSync(join(tmpdir(), 'pt-acc-join-a-'))
+  const dirB = mkdtempSync(join(tmpdir(), 'pt-acc-join-b-'))
+  let nodeA = null
+  let nodeB = null
+  try {
+    nodeB = await createNode({ storage: dirB, mnemonic: PHRASE_A, join: true, bootstrap: dht.bootstrap })
+    nodeB.setupVault({ passphrase: 'join-offline-passphrase', iterations: 10_000 })
+
+    await nodeB.suspend()
+    nodeB.lockVault()
+
+    const queued = await nodeB.accountPut('watch:ch/ttjoin', {
+      id: 'imdb:ttjoin',
+      positionMs: 33_000,
+      durationMs: 90_000,
+      updatedAt: 9000
+    })
+    assert.equal(queued.queued, true)
+    assert.equal(queued.pendingCount, 1)
+
+    nodeB.unlockVault({ passphrase: 'join-offline-passphrase' })
+
+    let timer = null
+    try {
+      await Promise.race([
+        nodeB.resume(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('join:true node.resume() deadlocked')), 5_000) })
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+
+    assert.equal(nodeB.vaultStatus().locked, false)
+    assert.equal(nodeB.vaultStatus().pendingCount, 1)
+    await assert.rejects(
+      nodeB.accountPut('shelf:offline-unlocked', { peer: 'offline-unlocked', visitedAt: 100 }),
+      /connected peer/i
+    )
+
+    // Come online with the owner founder peer, claim writer access, and verify sealed-pending drains automatically.
+    nodeA = await createNode({ storage: dirA, mnemonic: PHRASE_A, bootstrap: dht.bootstrap })
+    await nodeB.connectPeer(nodeA.peerKey)
+    await nodeB.accountClaimDevice('Linked Phone')
+
+    const synced = await waitFor(async () => {
+      if (nodeB.vaultStatus().pendingCount !== 0) return null
+      const st = await nodeA.accountState()
+      return st.watchHistory['ch/ttjoin']?.positionMs === 33_000 ? st : null
+    }, { label: 'offline join:true sealed-pending drains once paired and writable' })
+    assert.equal(synced.watchHistory['ch/ttjoin'].positionMs, 33_000)
+  } finally {
+    await Promise.allSettled([nodeA?.close(), nodeB?.close(), dht.close()])
+    rmSync(dirA, { recursive: true, force: true })
+    rmSync(dirB, { recursive: true, force: true })
+  }
+})
+
+test('cold-start createNode({ mnemonic, join: true, vaultKey }) offline with non-empty sealed-pending returns promptly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-acc-cold-join-'))
+  let node = null
+  try {
+    node = await createNode({ storage: dir, mnemonic: PHRASE_A, join: true, bootstrap: [] })
+    const setup = node.setupVault({ passphrase: 'cold-join-passphrase', iterations: 10_000 })
+    node.lockVault()
+    const sealed = node.sealPending({ type: 'put', key: 'shelf:coldjoin', value: { peer: 'coldjoin', visitedAt: 5150 } })
+    assert.equal(sealed.pendingCount, 1)
+    await node.close()
+    node = null
+
+    let timer = null
+    try {
+      node = await Promise.race([
+        createNode({ storage: dir, mnemonic: PHRASE_A, join: true, vaultKey: setup.vmkHex, bootstrap: [] }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('cold-start createNode(join:true, vaultKey) hung')), 5_000) })
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+
+    assert.equal(node.vaultStatus().locked, false)
+    assert.equal(node.vaultStatus().pendingCount, 1)
+  } finally {
+    await node?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

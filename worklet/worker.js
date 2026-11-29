@@ -13,17 +13,23 @@
 import 'bare-process/global'
 import b4a from 'b4a'
 import os from 'bare-os'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { createNode, followedSources, idleStatus } from '../src/index.js'
+import { generateRecoveryPhrase } from '../src/mnemonic.js'
 import { API_PORT, parseUri } from '../src/protocol.js'
 import { nodeOptions, normalizeAppSettings } from '../src/app-settings.js'
 import { openPeerApi } from '../src/peer-api.js'
 import { createLan, interfaceAdapter, lanAddress } from '../src/lan.js'
 import { createCastController, receiverKeyPair, reclaimLowDiskReceiverStorage, resolvePeerStorage } from '../src/cast.js'
+import './addons.js'
 
 const ipc = Bare.IPC
 let node = null
 // The settings the last start was given: a form saved while no node runs still keeps channel names.
 let lastSettings = null
+let lastTrackersDir = null
+let lastDefaultFolder = null
 let peerApi = null
 let apiUrl = null
 let cast = null
@@ -144,19 +150,77 @@ function attachNode (next, owner) {
   if (suspended) node.suspend().catch(fatal)
 }
 
+async function openNodePeerApi (storage) {
+  if (peerApi) return peerApi
+  peerApi = await openPeerApi({
+    node,
+    storage,
+    preferredPort: API_PORT,
+    getCast: () => cast,
+    extraStatus: url => ({ lan: lanNote, apiUrl: url, lanStats: node?.lanStats?.() ?? null }),
+    onSourcesChanged: list => send({ event: 'sources', sources: followedSources(list) }),
+    allowPrivateUrls: true,
+    onchange: update
+  })
+  apiUrl = peerApi.url
+  return peerApi
+}
+
 // A receiver's own node, when no start opened one. Runs inside serial, so it never races a start.
-async function openReceiverNode () {
-  if (node) return node
+async function openReceiverNode (receiverOpts = null) {
+  if (node) {
+    try {
+      await openNodePeerApi(await resolvePeerStorage(castPeerStorage, castStorage))
+      return node
+    } catch (err) {
+      await close().catch(() => {})
+      throw err
+    }
+  }
   const peerDir = await resolvePeerStorage(castPeerStorage, castStorage)
   reclaimLowDiskReceiverStorage(peerDir)
+  const { settings = null, normalizedSettings = null, vaultKey = null, masterSeed = null } = receiverOpts || {}
+  let opts = null
+  const cleanSettings = normalizedSettings || (settings ? normalizeAppSettings(settings) : null)
+  if (cleanSettings) {
+    lastSettings = cleanSettings
+    opts = nodeOptions({ ...lastSettings, masterSeed: masterSeed || settings?.masterSeed }, { trackersDir: peerDir, defaultFolder: '.' })
+  }
+  const seed = opts ? opts.masterSeed : (masterSeed || null)
+  const extra = opts ? {
+    tracker: opts.tracker,
+    mnemonic: opts.mnemonic,
+    join: opts.join,
+    sources: opts.sources,
+    relayThrough: opts.relayThrough,
+    bootstrap: opts.bootstrap,
+    privateRouting: opts.privateRouting,
+    metaSources: opts.metaSources,
+    p2pOnlyMetadata: opts.p2pOnlyMetadata,
+    seedFullMetadata: opts.seedFullMetadata
+  } : { join: Boolean(seed) }
   // Under the receiver's saved key, so the senders that paired with this TV find it again after a restart.
-  attachNode(await createNode({ storage: peerDir, onchange: update, worklet: true, keyPair: receiverKeyPair(castStorage) }), 'receiver')
-  // A TV box has little storage to spare: keep a small rolling window of
-  // whatever it is playing instead of the whole film.
-  node.setCacheMaxBytes(2 * 1e9)
-  lanWanted = true
-  await moveLan()
-  return node
+  attachNode(await createNode({
+    storage: peerDir,
+    masterSeed: seed,
+    vaultKey: vaultKey || null,
+    onchange: update,
+    worklet: true,
+    keyPair: receiverKeyPair(castStorage),
+    ...extra
+  }), 'receiver')
+  try {
+    // A TV box has little storage to spare: keep a small rolling window of
+    // whatever it is playing instead of the whole film.
+    node.setCacheMaxBytes(opts ? opts.cacheMaxGb * 1e9 : 2 * 1e9)
+    lanWanted = opts ? opts.lan : true
+    await moveLan()
+    await openNodePeerApi(peerDir)
+    return node
+  } catch (err) {
+    await close().catch(() => {})
+    throw err
+  }
 }
 
 async function ensureCast () {
@@ -212,21 +276,47 @@ async function current () {
   return node
 }
 
+function resolveSingleStore (opts, trackersDir, defaultFolder) {
+  if (!trackersDir || !defaultFolder || defaultFolder === '.') return opts.storage
+  if (existsSync(join(opts.storage, 'corestore'))) return opts.storage
+  const primaryDir = join(trackersDir, defaultFolder)
+  if (existsSync(join(primaryDir, 'corestore'))) return primaryDir
+  return opts.storage
+}
+
+function defaultLegacyDirs (extra = []) {
+  const dirs = [...extra]
+  if (lastTrackersDir) {
+    if (lastDefaultFolder && lastDefaultFolder !== '.') dirs.push(join(lastTrackersDir, lastDefaultFolder))
+    dirs.push(join(lastTrackersDir, 'default'), join(lastTrackersDir, 'channels-v2'), join(lastTrackersDir, 'linked'))
+  }
+  return dirs
+}
+
 const methods = {
   // Sent once, right after the host spawns the worklet: where this device keeps its TV pairings, so casting works
   // before (and between) node starts.
   init: async ({ castStorage: castDir }) => { castStorage = castDir; return { ok: true } },
   // `settings` is the app's settings.json as saved; `trackersDir` and `defaultFolder` say where this platform keeps
   // its node folders.
-  start: ({ trackersDir, defaultFolder, settings, vaultKey = null }) => serial(async () => {
+  start: ({ trackersDir, defaultFolder, settings, vaultKey = null, masterSeed = null, useReceiverKey = false }) => serial(async () => {
+    const nextSettings = normalizeAppSettings(settings)
+    const opts = nodeOptions({ ...nextSettings, masterSeed: masterSeed || settings?.masterSeed }, { trackersDir, defaultFolder })
+    const storageDir = resolveSingleStore(opts, trackersDir, defaultFolder)
+    const carryVaultKey = (!vaultKey && node && !node.vaultStatus().locked)
+      ? (node.reopenVaultKey?.() || null)
+      : null
+    lastTrackersDir = trackersDir || null
+    lastDefaultFolder = defaultFolder || null
     await close()
-    lastSettings = normalizeAppSettings(settings)
-    const opts = nodeOptions(lastSettings, { trackersDir, defaultFolder })
+    lastSettings = nextSettings
     attachNode(await createNode({
-      storage: opts.storage,
+      storage: storageDir,
       tracker: opts.tracker,
       mnemonic: opts.mnemonic,
-      vaultKey: vaultKey || null,
+      masterSeed: masterSeed || opts.masterSeed || null,
+      vaultKey: vaultKey || carryVaultKey || null,
+      bestEffortVaultKey: Boolean(!vaultKey && carryVaultKey),
       join: opts.join,
       sources: opts.sources,
       relayThrough: opts.relayThrough,
@@ -235,25 +325,33 @@ const methods = {
       metaSources: opts.metaSources,
       p2pOnlyMetadata: opts.p2pOnlyMetadata,
       seedFullMetadata: opts.seedFullMetadata,
+      keyPair: useReceiverKey && castStorage ? receiverKeyPair(castStorage) : null,
       worklet: true,
       onchange: update
     }), 'app')
-    // Bound playback caching: one watched 4K remux used to fill the disk.
-    node.setCacheMaxBytes(opts.cacheMaxGb * 1e9)
-    lanWanted = opts.lan
-    await moveLan()
-    peerApi = await openPeerApi({
-      node,
-      storage: opts.storage,
-      preferredPort: API_PORT,
-      getCast: () => cast,
-      extraStatus: url => ({ lan: lanNote, apiUrl: url, lanStats: node?.lanStats?.() ?? null }),
-      onSourcesChanged: list => send({ event: 'sources', sources: followedSources(list) }),
-      onchange: update
-    })
-    apiUrl = peerApi.url
-    const discovered = await node.discoveredSources()
-    return { ...report(), discoveredSources: discovered }
+    send({ event: 'vault', vault: node.vaultStatus() })
+    try {
+      // Bound playback caching: one watched 4K remux used to fill the disk.
+      node.setCacheMaxBytes(opts.cacheMaxGb * 1e9)
+      lanWanted = opts.lan
+      await moveLan()
+      await openNodePeerApi(storageDir)
+      if (opts.tracker && !node.vaultStatus().locked && trackersDir && defaultFolder && defaultFolder !== '.') {
+        const primaryDir = join(trackersDir, defaultFolder)
+        if (storageDir !== primaryDir && existsSync(join(primaryDir, 'corestore'))) {
+          const runningNode = node
+          setTimeout(() => {
+            if (node !== runningNode || runningNode.closing) return
+            runningNode.migrateLocalLibrary({ legacyDirs: [primaryDir], cleanupGhosts: true }).catch(() => {})
+          }, 1500).unref?.()
+        }
+      }
+      const discovered = await node.discoveredSources()
+      return { ...report(), discoveredSources: discovered }
+    } catch (err) {
+      await close().catch(() => {})
+      throw err
+    }
   }),
   // A settings form's fields (or a saved settings.json) as complete settings, or the first field error. A channel the
   // running node follows (or, with no node, the last start named) keeps its name when the form lists it without one.
@@ -361,17 +459,26 @@ const methods = {
   pairApprove: async ({ requestId = '' } = {}) => (await current()).pairApprove(requestId),
   pairDeny: async ({ requestId = '' } = {}) => (await current()).pairDeny(requestId),
   pairJoin: async params => (await current()).pairJoin(params),
-  claimDevice: async ({ mnemonic, alias = '' } = {}) => {
+  generateRecoveryPhrase: async ({ wordCount = 12 } = {}) => generateRecoveryPhrase(wordCount),
+  claimDevice: async ({ masterSeed = '', mnemonic = '', alias = '' } = {}) => {
     const n = await current()
-    const res = await n.claimWithMnemonic(mnemonic, { alias })
+    const res = masterSeed
+      ? await n.claimWithSeed(masterSeed, { alias })
+      : await n.claimWithMnemonic(mnemonic, { alias })
     if (!res.reopenNeeded) await n.accountClaimDevice(alias).catch(() => {})
     update()
+    return res
+  },
+  migrateLocalLibrary: async ({ legacyDirs = [], cleanupGhosts = true, force = false } = {}) => {
+    const n = await current()
+    const res = await n.migrateLocalLibrary({ legacyDirs: defaultLegacyDirs(legacyDirs), cleanupGhosts, force })
+    if (res.migrated > 0 || res.cleanedSources.length > 0) update()
     return res
   },
   revokeWriter: async ({ writer, purgeEntries = false }) => { const res = await (await current()).revokeWriter(writer, { purgeEntries }); update(); return res },
   rotateEpoch: async () => { const res = await (await current()).rotateEpoch(); update(); return res },
   clearCache: async ({ key = null } = {}) => { const res = await (await current()).clearCache(key); update(); return res },
-  setCacheMax: async ({ maxBytes = 0 } = {}) => { const cacheMaxBytes = (await current()).setCacheMaxBytes(maxBytes); update(); return { cacheMaxBytes } },
+  setCacheMax: async ({ maxBytes = 0 } = {}) => { const cacheMaxBytes = (await current()).setCacheMaxBytes(maxBytes); peerApi?.external?.applyNodeState?.().catch(() => {}); update(); return { cacheMaxBytes } },
   castStatus: async () => (await ensureCast()).status(),
   // The cast status plus `pairedId`, the saved receiver the pairing produced.
   castPair: async params => { const c = await castOnLan(); const rec = await c.pairReceiver(params); return { ...c.status(), pairedId: rec?.id || '' } },
@@ -381,7 +488,9 @@ const methods = {
   castControl: async params => (await ensureCast()).castControl(params),
   castStop: async params => (await ensureCast()).castStop(params),
   // The TV receiver's start: `peerStorage` (or a folder beside the cast storage) holds the films it plays.
-  receiverStart: ({ peerStorage = null, name = 'PearTube TV', openAuth = false }) => serial(async () => {
+  receiverStart: ({ peerStorage = null, name = 'PearTube TV', openAuth = false, settings = null, vaultKey = null, masterSeed = null } = {}) => serial(async () => {
+    if (!castStorage) throw new Error('The app must send init with its cast storage first')
+    const normalizedSettings = settings ? normalizeAppSettings(settings) : null
     const nextPeer = peerStorage || castPeerStorage
     if (cast && nextPeer && nextPeer !== castPeerStorage && nodeOwner === 'receiver' && cast.status().receiverMode?.state?.status === 'idle') {
       await close()
@@ -389,13 +498,14 @@ const methods = {
     if (nextPeer) castPeerStorage = nextPeer
     const c = await ensureCast()
     // Already inside serial: open the node here, so the controller's ensureNode (which queues) is never needed.
-    await openReceiverNode()
-    return c.startLocalReceiver({
+    await openReceiverNode({ settings, normalizedSettings, vaultKey, masterSeed })
+    const info = await c.startLocalReceiver({
       name,
       openAuth,
       peerStorage: castPeerStorage,
       onCommand: async command => { send({ event: 'receiverCommand', command }) }
     })
+    return { ...info, apiUrl }
   }),
   receiverReportState: async params => (await ensureCast()).reportLocalReceiverState(params.state || params)
 }
@@ -441,15 +551,16 @@ Bare.on('uncaughtException', fatal).on('unhandledRejection', fatal)
 // on by then.
 let suspending = null
 Bare.on('suspend', linger => {
-  // Zeroize secret vault keys immediately on suspend, before the linger window, even if media stays active.
-  if (node?.vaultStatus?.().configured) {
-    const st = node.lockVault()
-    send({ event: 'vault', vault: st })
-  }
   // A second suspend before the resume must not leave the first timer behind.
+  // Keep vault keys intact during brief system sheets / biometric prompts / app-switcher trips;
+  // once the linger window expires and the app truly suspends, lock and zeroize before parking.
   clearTimeout(suspending)
   suspending = setTimeout(() => {
     suspended = true
+    if (node?.vaultStatus?.().configured) {
+      const st = node.lockVault()
+      send({ event: 'vault', vault: st })
+    }
     serial(async () => {
       await moveLan()
       await node?.suspend()

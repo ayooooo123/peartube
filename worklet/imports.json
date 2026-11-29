@@ -7,6 +7,7 @@
   "https": "bare-https",
   "net": "bare-net",
   "os": "bare-os",
+  "tls": "bare-tls",
   "node:buffer": "bare-buffer",
   "node:crypto": "peartube-crypto",
   "node:dgram": "bare-dgram",
@@ -14,5 +15,6 @@
   "node:events": "bare-events",
   "node:https": "bare-https",
   "node:net": "bare-net",
-  "node:os": "bare-os"
+  "node:os": "bare-os",
+  "node:tls": "bare-tls"
 }

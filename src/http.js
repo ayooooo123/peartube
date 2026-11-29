@@ -26,7 +26,7 @@ const CORS = {
   'access-control-allow-headers': 'content-type, authorization, range',
   'access-control-expose-headers': 'content-length, content-range, accept-ranges, content-disposition'
 }
-const ownerPath = path => path === '/v1/settings' || path === '/v1/restart' || path.startsWith('/v1/identity') || path.startsWith('/v1/vault') || path.startsWith('/v1/account') || path.startsWith('/v1/pair') || path.startsWith('/v1/discover')
+const ownerPath = path => path === '/v1/settings' || path === '/v1/restart' || path.startsWith('/v1/identity') || path.startsWith('/v1/vault') || path.startsWith('/v1/account') || path.startsWith('/v1/pair') || (path.startsWith('/v1/discover') && !path.startsWith('/v1/discover/stream/') && !path.startsWith('/v1/discover/sub/')) || (path.startsWith('/v1/external') && !path.startsWith('/v1/external/stream/'))
 const isWrite = req => req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE'
 // On an open LAN relay (no token), a DNS-rebound page can send matching `Host` and `Origin` (`evil.example:8174`)
 // to `127.0.0.1` or `10.x`. Only an IP literal, `localhost` or `.local` counts as the relay's own host without a token.
@@ -151,6 +151,17 @@ export function createApi (state) {
   const viaApi = (req, e) => req.headers.host && state.node?.blobServer && e.streamUrl
     ? { ...e, streamUrl: `${reqProto(req)}://${req.headers.host}/v1/blob${new URL(e.streamUrl).search}` }
     : e
+  function reqOrigin (req) {
+    if (!req.headers.host) return ''
+    try {
+      const u = new URL(`${reqProto(req)}://${req.headers.host}`)
+      return !u.username && !u.password && u.pathname === '/' && !u.search && !u.hash
+        ? `${u.protocol}//${u.host}`
+        : ''
+    } catch {
+      return ''
+    }
+  }
   function mediaOf (streamUrl) {
     const port = state.node?.blobServer?.port
     if (!port) return Promise.resolve(null)
@@ -236,7 +247,11 @@ export function createApi (state) {
     if (path === '/v1/identity' || path.startsWith('/v1/identity/')) {
       const n = requireNode(node)
       if (req.method === 'GET' && path === '/v1/identity') {
-        return n.identity({ revealMnemonic: url.searchParams.get('reveal') === '1' })
+        return n.identity()
+      }
+      if (req.method === 'POST' && path === '/v1/identity/generate-phrase') {
+        const { wordCount = 12 } = await body(req)
+        return n.generateRecoveryPhrase(wordCount)
       }
       if (req.method === 'POST' && path === '/v1/identity/writers') {
         const { writer, role = 'writer', alias = '' } = await body(req)
@@ -256,9 +271,11 @@ export function createApi (state) {
         return { ...res, ...(await n.identity()) }
       }
       if (req.method === 'POST' && path === '/v1/identity/recover') {
-        const { mnemonic, alias = '' } = await body(req)
-        if (state.recoverMnemonic) return state.recoverMnemonic(mnemonic, alias)
-        const res = await n.claimWithMnemonic(mnemonic, { alias })
+        const { masterSeed = '', mnemonic = '', alias = '' } = await body(req)
+        if (state.recoverMnemonic) return state.recoverMnemonic(masterSeed || mnemonic, alias)
+        const res = masterSeed
+          ? await n.claimWithSeed(masterSeed, { alias })
+          : await n.claimWithMnemonic(mnemonic, { alias })
         srv.notify('update')
         return { ...res, ...(await n.identity()) }
       }
@@ -347,8 +364,9 @@ export function createApi (state) {
       if (req.method === 'POST' && path === '/v1/pair/join') {
         const payload = await body(req)
         const res = await n.pairJoin({ ...payload, applyNow: !state.recoverMnemonic })
-        if (state.recoverMnemonic && res.mnemonic) {
-          await state.recoverMnemonic(res.mnemonic, payload.deviceName || 'Relay')
+        const pairSecret = res.masterSeed || res.mnemonic
+        if (state.recoverMnemonic && pairSecret) {
+          await state.recoverMnemonic(pairSecret, payload.deviceName || 'Relay')
         }
         srv.notify('update')
         return { paired: true, sasCode: res.sasCode, channelKey: res.channelKey, accountKey: res.accountKey, inviterName: res.inviterName, reopenNeeded: res.reopenNeeded }
@@ -378,6 +396,72 @@ export function createApi (state) {
       }
       if (req.method === 'POST' && path === '/v1/discover/browse') {
         return state.discover.browse(await body(req))
+      }
+      if (req.method === 'POST' && path === '/v1/discover/watch') {
+        return state.discover.watch(await body(req))
+      }
+      if (req.method === 'POST' && path === '/v1/discover/channel') {
+        return state.discover.channel(await body(req))
+      }
+    }
+    if (path.startsWith('/v1/external/') && !path.startsWith('/v1/external/stream/')) {
+      if (!state.external) throw Object.assign(new Error('External streaming unavailable on this peer'), { status: 404 })
+      if (req.method === 'GET' && path === '/v1/external/config') return state.external.getConfig()
+      if (req.method === 'PUT' && path === '/v1/external/config') {
+        const res = await state.external.updateConfig(await body(req))
+        srv.notify('update')
+        return res
+      }
+      if (req.method === 'POST' && path === '/v1/external/test') return state.external.testTarget(await body(req))
+      if (req.method === 'POST' && path === '/v1/external/search') {
+        const res = await state.external.searchStreams(await body(req))
+        if (res?.peartube?.library?.length) {
+          const library = res.peartube.library.map(e => viaApi(req, e))
+          const libByKey = new Map(library.map(e => [e.key || e.id, e]))
+          const peartubeHits = (res.peartubeHits || []).map(h => {
+            if (h.sourceKind !== 'peartube-library') return h
+            const mapped = libByKey.get(h.key || h.id)
+            return mapped ? { ...mapped, sourceKind: 'peartube-library' } : viaApi(req, h)
+          })
+          return { ...res, peartube: { ...res.peartube, library }, peartubeHits }
+        }
+        return res
+      }
+      if (req.method === 'POST' && path === '/v1/external/resolve') return state.external.resolveCandidate((await body(req)).candidateId)
+      if (req.method === 'POST' && path === '/v1/external/refresh') return state.external.refreshStream((await body(req)).token)
+      if (req.method === 'POST' && path === '/v1/external/play') {
+        const res = await state.external.resolvePlay(await body(req))
+        if ((res?.mode === 'peartube' || res?.kind === 'peartube') && res.entry) {
+          const entry = viaApi(req, res.entry)
+          return { ...res, entry, streamUrl: entry.streamUrl }
+        }
+        return res
+      }
+      if (req.method === 'POST' && path === '/v1/external/prewarm') {
+        return state.external.prewarmPlay(await body(req))
+      }
+      if (req.method === 'POST' && path === '/v1/external/save') {
+        const res = await state.external.saveToPearTube(await body(req), { requestOrigin: reqOrigin(req) })
+        srv.notify('update')
+        return res
+      }
+    }
+    if (path.startsWith('/v1/catalog/')) {
+      if (!state.external) throw Object.assign(new Error('Catalog unavailable on this peer'), { status: 404 })
+      if (req.method === 'GET' && path === '/v1/catalog/browse') {
+        return state.external.browseCatalog({
+          type: url.searchParams.get('type') || 'movie',
+          list: url.searchParams.get('list') || 'top',
+          genre: url.searchParams.get('genre') || '',
+          query: url.searchParams.get('q') || '',
+          skip: Number(url.searchParams.get('skip')) || 0
+        })
+      }
+      const titleMatch = path.match(/^\/v1\/catalog\/title\/([^/]+)$/)
+      if (titleMatch && req.method === 'GET') {
+        return state.external.titleDetail(decodeURIComponent(titleMatch[1]), {
+          type: url.searchParams.get('type') || ''
+        })
       }
     }
     if (req.method === 'POST' && path === '/v1/identify' && state.identify) {
@@ -527,6 +611,7 @@ export function createApi (state) {
       return (acquirer ? acquirer.cancel(match[1]) : null) || state.mirror?.cancelProviderJob?.(match[1]) || null
     }
     if (req.method === 'POST' && path === '/v1/jobs/resume') {
+      acquirer?.kick?.()
       const resumed = state.mirror?.wakeProviderJobs?.() || 0
       return { resumed }
     }
@@ -699,6 +784,11 @@ export function createApi (state) {
       up.end()
       return
     }
+    const extStreamMatch = (req.method === 'GET' || req.method === 'HEAD') && url.pathname.match(/^\/v1\/external\/stream\/([0-9a-f]{48})$/)
+    if (extStreamMatch && state.external) {
+      await state.external.proxyStream(extStreamMatch[1], req, res, CORS)
+      return
+    }
     if (req.method === 'GET' && url.pathname === '/v1/events') {
       res.writeHead(200, { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
       res.write(': connected\n\n')
@@ -717,6 +807,26 @@ export function createApi (state) {
       }
       res.writeHead(200, { ...CORS, 'content-type': 'audio/x-mpegurl; charset=utf-8' })
       res.end(lines.join('\n') + '\n')
+      return
+    }
+    const discoverStreamMatch = (req.method === 'GET' || req.method === 'HEAD') && url.pathname.match(/^\/v1\/discover\/stream\/([0-9a-f]{48})$/)
+    if (discoverStreamMatch) {
+      if (!state.discover?.serveStream) {
+        res.writeHead(404, { ...CORS, 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Discover streaming unavailable' }))
+        return
+      }
+      await state.discover.serveStream(discoverStreamMatch[1], req, res, CORS)
+      return
+    }
+    const discoverSubMatch = (req.method === 'GET' || req.method === 'HEAD') && url.pathname.match(/^\/v1\/discover\/sub\/([0-9a-f]{48})$/)
+    if (discoverSubMatch) {
+      if (!state.discover?.serveSubtitle) {
+        res.writeHead(404, CORS)
+        res.end()
+        return
+      }
+      await state.discover.serveSubtitle(discoverSubMatch[1], req, res, CORS)
       return
     }
     const discoverThumbMatch = req.method === 'GET' && url.pathname.match(/^\/v1\/discover\/thumb\/([0-9a-f]{20})$/)

@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto'
 import b4a from 'b4a'
 
-export const DISCOVER_SOURCES = ['youtube', 'soundcloud', 'rumble']
+export const DISCOVER_SOURCES = ['youtube', 'soundcloud', 'rumble', 'odysee', 'peertube']
 export const DISCOVER_SOURCE_SET = new Set(DISCOVER_SOURCES)
 export const YT_CHANNEL_ID = /^UC[A-Za-z0-9_-]{22}$/
 export const YT_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
@@ -155,6 +155,10 @@ export function detectSourceFromInput (rawInput) {
   if (host === 'youtube.com' || host === 'youtu.be' || host === 'music.youtube.com') return { source: 'youtube', url: u.href, parsed: u }
   if (host === 'soundcloud.com' || host === 'on.soundcloud.com') return { source: 'soundcloud', url: u.href, parsed: u }
   if (host === 'rumble.com') return { source: 'rumble', url: u.href, parsed: u }
+  if (host === 'odysee.com' || host === 'lbry.tv') return { source: 'odysee', url: u.href, parsed: u }
+  if (/^\/(?:c|video-channels|a|accounts|w|videos\/watch|videos\/embed)\/[^/?#]+/i.test(u.pathname)) {
+    return { source: 'peertube', url: u.href, parsed: u }
+  }
   return null
 }
 
@@ -221,6 +225,8 @@ export function buildLibraryMatcher (entries) {
 function sourceFallbackName (source) {
   if (source === 'youtube') return 'YouTube'
   if (source === 'soundcloud') return 'SoundCloud'
+  if (source === 'odysee') return 'Odysee'
+  if (source === 'peertube') return 'PeerTube'
   return 'Rumble'
 }
 

@@ -14,10 +14,11 @@ import { createMirrorHost } from '../src/mirror.js'
 import { createCastController } from '../src/cast.js'
 import { createSettings, relayKeyPair } from '../src/settings.js'
 import { createDiscover } from '../src/discover.js'
+import { createExternalStreaming } from '../src/external/manager.js'
 import { createMetaMirror } from '../src/meta-mirror.js'
 import { send as fetchArt } from '../src/art.js'
 import { identify, posterUrl, backdropUrl, ubitInfo, downloadPage } from '../src/identify.js'
-import { API_PORT } from '../src/protocol.js'
+import { API_PORT, HEX64 } from '../src/protocol.js'
 import { readRelayEnvVmk } from '../src/vault.js'
 
 const env = process.env
@@ -110,6 +111,7 @@ const state = {
   apiToken: env.PEARTUBE_API_TOKEN || null,
   settings,
   discover: null,
+  external: null,
   identify: link => identify(link, { cinemetaUrl: cfg('cinemetaUrl'), configDir: ubitConfigDir }),
   posterUrl: imdb => posterUrl(cfg('cinemetaUrl'), imdb),
   backdropUrl: imdb => backdropUrl(cfg('cinemetaUrl'), imdb),
@@ -127,16 +129,13 @@ const state = {
 }
 const api = createApi(state)
 state.discover = createDiscover({
-  storage,
-  fetchBytes: (url, opts = {}) => fetchArt(url, {
-    binary: true,
-    timeoutMs: opts.timeoutMs || 12_000,
-    maxBytes: opts.maxBytes || 4 * 1024 * 1024,
-    headers: opts.headers || {}
-  }),
-  getMirror: () => state.mirror,
-  getEntries: () => state.node?.search(null) ?? [],
-  onchange: () => api.notify('update')
+  storage, getMirror: () => state.mirror, getEntries: () => state.node?.search(null) ?? [], onchange: () => api.notify('update'),
+  ubitInfo: (u, opts) => ubitInfo(u, { configDir: ubitConfigDir, ...opts }),
+  fetchBytes: (url, opts = {}) => fetchArt(url, { method: opts.method || 'GET', body: opts.body ?? null, binary: true, timeoutMs: opts.timeoutMs || 12_000, maxBytes: opts.maxBytes || 4 * 1024 * 1024, headers: opts.headers || {} })
+})
+state.external = createExternalStreaming({
+  storage, getNode: () => state.node, getAcquirer: () => state.acquirer, embeddedTorrent: true,
+  getCinemetaUrl: () => cfg('cinemetaUrl'), isClearnetMetaBlocked: () => Boolean(state.node?.privateRouting || cfg('p2pOnlyMetadata')), onchange: () => api.notify('update')
 })
 // The HTTPS listener lives here, not in http.js: the apps' worklet imports http.js and must not bundle TLS.
 const apiHttps = state.tls?.cert && state.tls?.key ? createHttpsServer({ cert: state.tls.cert, key: state.tls.key }, (req, res) => api.emit('request', req, res)) : null
@@ -172,6 +171,7 @@ async function shutdown () {
   // still hold the store open. Say why and exit 1.
   let failure = null
   try { await stop() } catch (err) { failure = reasonOf(err) }
+  try { await state.external?.close() } catch (err) { failure = failure || reasonOf(err) }
   await guardStopped
   if (failure) console.error(JSON.stringify({ msg: 'relay did not stop cleanly', error: failure }))
   process.exit(failure ? 1 : 0)
@@ -287,10 +287,8 @@ async function start () {
     seedFullMetadata: cfg('seedFullMetadata'),
     lan: lanFactory(),
     announceCache: true,
-    onchange: () => {
-      api.notify('update')
-      scheduleReplicate()
-    }
+    shareMagnetIndex: state.external?.capabilities().p2pMagnetIndex ?? true,
+    onchange: () => { api.notify('update'); scheduleReplicate() }
   })
   settings.markApplied(using)
   // A relay started without a channel founds its own, keyed by its writer. Saved sources would otherwise replace it as
@@ -303,25 +301,19 @@ async function start () {
   }
   state.fallbackStatus.tracker = node.status().tracker
   state.node = node
+  node.onAccountChange?.(() => { state.external?.syncFromAccount().catch(() => {}) })
+  await state.external?.applyNodeState?.().catch(() => {})
+  state.external?.syncFromAccount().catch(() => {})
   const savedLocalMeta = readSavedMetaChannelKey()
   if (savedLocalMeta) await node.meta?.addSource?.(savedLocalMeta).catch(err => { void err })
   node.serveSearch(searchServe())
   await syncDirectory(node.listSources()).catch(err => console.error(JSON.stringify({ msg: 'directory sync failed', error: err.message })))
   state.acquirer = createAcquirer(node, jobsFile, {
-    concurrency: cfg('acquireConcurrency'),
-    defaultChannel: cfg('publishChannel'),
-    ubitConfigDir,
-    onDone: () => {
-      api.notify('update')
-      scheduleReplicate()
-    }
+    concurrency: cfg('acquireConcurrency'), defaultChannel: cfg('publishChannel'), ubitConfigDir,
+    openInternalStream: (u, h, c) => state.external?.openAcquireStream(u, h, c),
+    onDone: () => { api.notify('update'); scheduleReplicate() }
   })
-  state.cast = createCastController({
-    storage,
-    getNode: () => state.node,
-    getLanHost: lanHost,
-    onchange: () => api.notify('cast')
-  })
+  state.cast = createCastController({ storage, getNode: () => state.node, getLanHost: lanHost, onchange: () => api.notify('cast') })
   await state.cast.setLanHost(lanHost()).catch(() => {})
   const hiverelay = hiverelayOpt()
   hiverelayEnabled = Boolean(hiverelay.relays || hiverelay.discover)
@@ -500,7 +492,7 @@ state.applySettings = changed => serial(async () => {
     const { node } = state
     if (has('allowedPeers')) node.setAllowedPeers(list(cfg('allowedPeers')))
     if (has('acquireConcurrency')) state.acquirer.setConcurrency(cfg('acquireConcurrency'))
-    if (has('cacheMaxGb')) state.node.setCacheMaxBytes(cfg('cacheMaxGb') * 1e9)
+    if (has('cacheMaxGb')) { state.node.setCacheMaxBytes(cfg('cacheMaxGb') * 1e9); state.external?.applyNodeState?.().catch(() => {}) }
     if (has('directory')) {
       await syncDirectory(node.listSources())
       assertRunning()
@@ -535,13 +527,15 @@ state.applySettings = changed => serial(async () => {
   await applyGuard()
   api.notify('update')
 })
-state.recoverMnemonic = (mnemonic, alias = '') => serial(async () => {
+state.recoverMnemonic = (secret, alias = '') => serial(async () => {
   if (!state.node) throw new Error('Node still starting')
-  const res = await state.node.claimWithMnemonic(mnemonic, { alias })
+  const trimmed = typeof secret === 'string' ? secret.trim() : ''
+  const claim = () => (HEX64.test(trimmed.toLowerCase()) ? state.node.claimWithSeed(trimmed.toLowerCase(), { alias }) : state.node.claimWithMnemonic(trimmed, { alias }))
+  const res = await claim()
   if (res.reopenNeeded) {
     settings.update({ channel: res.channel })
     await reopen()
-    if (state.node) await state.node.claimWithMnemonic(mnemonic, { alias })
+    if (state.node) await claim()
   }
   api.notify('update')
   return state.node ? state.node.identity() : res

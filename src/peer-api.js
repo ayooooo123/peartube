@@ -8,11 +8,13 @@ import { join } from 'node:path'
 import { createAcquirer } from './acquire.js'
 import { CINEMETA_URL, send as fetchArt } from './art.js'
 import { createDiscover } from './discover.js'
+import { createExternalStreaming } from './external/manager.js'
 import { createApi } from './http.js'
 import { downloadPage, identify, ubitInfo } from './identify.js'
 import { createMirrorHost } from './mirror.js'
 import { API_PORT } from './protocol.js'
 import { createSettings } from './settings.js'
+import { privateUrlsAllowed } from './ssrf.js'
 
 const metahub = (kind, size) => async imdb => `https://images.metahub.space/${kind}/${size}/${imdb}/img`
 
@@ -47,7 +49,7 @@ export async function openPeerApi ({
   extraStatus = null,
   onSourcesChanged = null,
   onchange = null,
-  allowPrivateUrls = false
+  allowPrivateUrls = privateUrlsAllowed()
 }) {
   const ubitConfigDir = join(storage, 'ubit')
   const jobsFile = join(storage, 'jobs.json')
@@ -69,7 +71,8 @@ export async function openPeerApi ({
     concurrency: 2,
     defaultChannel: true,
     ubitConfigDir,
-    allowPrivate: allowPrivateUrls,
+    allowPrivateUrls,
+    openInternalStream: (u, h, c) => state.external?.openAcquireStream(u, h, c),
     onDone: emitUpdate
   })
 
@@ -79,6 +82,7 @@ export async function openPeerApi ({
     mirror: null,
     settings,
     discover: null,
+    external: null,
     identify: link => identify(link, { cinemetaUrl: cfg('cinemetaUrl') || CINEMETA_URL, configDir: ubitConfigDir }),
     posterUrl: metahub('poster', 'small'),
     backdropUrl: metahub('background', 'medium'),
@@ -114,6 +118,8 @@ export async function openPeerApi ({
   }
 
   const fetchBytes = (targetUrl, opts = {}) => fetchArt(targetUrl, {
+    method: opts.method || 'GET',
+    body: opts.body ?? null,
     binary: true,
     timeoutMs: opts.timeoutMs || 12_000,
     maxBytes: opts.maxBytes || 4 * 1024 * 1024,
@@ -124,10 +130,28 @@ export async function openPeerApi ({
   state.discover = createDiscover({
     storage,
     fetchBytes,
+    ubitInfo: (u, opts) => ubitInfo(u, { configDir: ubitConfigDir, ...opts }),
     getMirror: () => state.mirror,
     getEntries: () => state.node?.search(null) ?? [],
+    allowPrivateUrls,
+    isVaultConfigured: () => Boolean(node.vaultStatus?.().configured),
     onchange: emitUpdate
   })
+
+  state.external = createExternalStreaming({
+    storage,
+    getNode: () => state.node,
+    getAcquirer: () => state.acquirer,
+    getCinemetaUrl: () => cfg('cinemetaUrl') || CINEMETA_URL,
+    isClearnetMetaBlocked: () => Boolean(state.node?.privateRouting || state.p2pOnlyMetadata?.()),
+    embeddedTorrent: true,
+    allowPrivateUrls,
+    onchange: emitUpdate
+  })
+  const unsubAcqUnlock = node.onVaultUnlock?.(() => { acquirer.kick?.() })
+  node.onAccountChange?.(() => { state.external?.syncFromAccount().catch(() => {}) })
+  await state.external.applyNodeState().catch(() => {})
+  state.external.syncFromAccount().catch(() => {})
 
   server = createApi(state)
 
@@ -188,8 +212,14 @@ export async function openPeerApi ({
     await mirrorStarting
     state.mirror = null
     mirrorHost = null
+    unsubAcqUnlock?.()
     acquirer.close()
     state.acquirer = null
+    try {
+      await state.external?.close()
+    } catch (err) {
+      console.error('peer-api external close failed:', err?.message || String(err))
+    }
     state.node = null
   }
 
@@ -199,6 +229,7 @@ export async function openPeerApi ({
     settings,
     acquirer,
     discover: state.discover,
+    external: state.external,
     ready: mirrorStarting,
     notify,
     close

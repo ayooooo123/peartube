@@ -48,7 +48,9 @@ export function createAcquirer (node, file, {
   // A copy of another channel's core that gains no block for this long gives way to the job's own URL.
   copyStall = 120_000,
   // Loopback and private source hosts (src/ssrf.js); link-local is refused either way.
-  allowPrivateUrls = privateUrlsAllowed()
+  allowPrivateUrls = privateUrlsAllowed(),
+  // Optional in-process handler for `http://peartube.internal/external/stream/<token>`.
+  openInternalStream = null
 } = {}) {
   const workRoot = dirname(file)
   try {
@@ -75,6 +77,9 @@ export function createAcquirer (node, file, {
 
   // Every hop, the first URL and each redirect, must name a host src/ssrf.js allows; names are checked as they resolve.
   function openSource (url, headers, controller, redirects = 0, timeout = stallTimeout) {
+    if (openInternalStream && typeof url === 'string' && url.startsWith('http://peartube.internal/external/stream/')) {
+      return openInternalStream(url, headers, controller)
+    }
     return new Promise((resolve, reject) => {
       if (controller.aborted) return reject(new Error('Cancelled'))
       const parsed = new URL(url)
@@ -196,6 +201,7 @@ export function createAcquirer (node, file, {
   // arrived for `copyStall` or the bytes are not the feed's file; the job then downloads from its URL.
   async function copyExisting (job, controller) {
     const src = job.existing
+    if (!src?.blobs || !src?.blob) return null
     const { blockOffset: start, blockLength } = src.blob
     const op = { type: 'announce', id: job.id, title: job.title, size: src.size, sha256: src.sha256, blobs: src.blobs, blob: src.blob, ...(job.music ? { music: job.music } : {}) }
     Object.assign(job, { status: 'copying', total: src.size, bytes: 0 })
@@ -352,11 +358,16 @@ export function createAcquirer (node, file, {
         save()
       }
       await node.append(job.announce)
-      Object.assign(job, { status: 'done', size: job.announce.size, sha256: job.announce.sha256, hashState: null, hashBytes: 0 })
+      Object.assign(job, { status: 'done', announcedVerified: true, retryAt: 0, size: job.announce.size, sha256: job.announce.sha256, hashState: null, hashBytes: 0 })
       onDone?.(publicJob(job), job.announce)
     } catch (err) {
       if (job.status !== 'cancelled') job.status = job.announce ? 'announcing' : 'failed'
       job.error = err.message
+      if (job.status === 'announcing' && !closed) {
+        const waitMs = /vault is locked/i.test(String(err?.message)) ? 15_000 : 3_000
+        job.retryAt = Date.now() + waitMs
+        setTimeout(() => { if (!node.closing && !closed) next() }, waitMs).unref?.()
+      }
       if (!closed && job.status === 'failed') {
         job.attempts = (job.attempts || 0) + 1
         // Dead-letter 401/403/404/410 sources once instead of choking concurrency slots forever.
@@ -384,11 +395,53 @@ export function createAcquirer (node, file, {
   }
 
   function next () {
+    const now = Date.now()
     while (!closed && running.size < concurrency) {
-      const job = jobs.find(j => !running.has(j) && j.status === 'announcing') || jobs.find(j => !running.has(j) && j.status === 'queued')
+      const job = jobs.find(j => !running.has(j) && j.status === 'announcing' && !(j.retryAt > now)) ||
+        jobs.find(j => !running.has(j) && j.status === 'queued')
       if (!job) break
       run(job)
     }
+  }
+
+  let repairing = false
+  async function repairUnannounced () {
+    if (repairing || closed || node.closing || typeof node.search !== 'function') return
+    repairing = true
+    try {
+      for (const job of jobs) {
+        if (closed || node.closing) break
+        if (job.status !== 'done' || job.announcedVerified || job.channel === false || !job.announce?.id || !job.announce?.blobs) continue
+        const found = await node.search(job.announce.id).catch(() => [])
+        if (found.some(e => e.sha256 === job.announce.sha256)) {
+          job.announcedVerified = true
+          save()
+          continue
+        }
+        const adopted = await node.adoptOwned?.(job.announce).catch(() => false)
+        const held = adopted ? (job.announce.size || 0) : (await node.heldBytes?.(job.announce).catch(() => 0))
+        if (!(held >= (job.announce.size || 0))) continue
+        try {
+          await node.append(job.announce)
+          job.announcedVerified = true
+          save()
+          onDone?.(publicJob(job), job.announce)
+        } catch {
+          // Retry on next unlock/kick if vault is locked or channel not yet writable.
+        }
+      }
+    } finally {
+      repairing = false
+    }
+  }
+
+  function kick () {
+    if (closed || node.closing) return
+    for (const j of jobs) {
+      if (j.status === 'announcing') j.retryAt = 0
+    }
+    next()
+    repairUnannounced().catch(() => {})
   }
   // A 32-hex name per job: the Corestore key for that video is derived from it, so a restart reopens the same core.
   const newStore = () => `video:${randomUUID().replace(/-/g, '')}`
@@ -457,10 +510,12 @@ export function createAcquirer (node, file, {
   }
 
   next()
+  repairUnannounced().catch(() => {})
   return {
     add,
     cancel,
     repointBlob,
+    kick,
     get: jobId => { const job = jobs.find(j => j.jobId === jobId); return job ? publicJob(job) : null },
     list: () => jobs.map(publicJob),
     setConcurrency (n) {

@@ -9,6 +9,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
 import { openPeerApi } from '../src/peer-api.js'
+import { pickPlayableLibraryEntry } from '../src/external/ids.js'
+import { registerUbitAddon } from '../src/identify.js'
+import { registerSoulseekAddon } from '../src/providers/soulseek.js'
+import { registerTorrentAddon } from '../src/external/embedded-torrent.js'
+import { cleanMusic } from '../src/protocol.js'
 
 async function reqJson (base, path, { method = 'GET', body } = {}) {
   const res = await fetch(`${base}${path}`, {
@@ -172,4 +177,65 @@ test('openPeerApi exposes full-peer LoopbackApi routes matching peartube-native'
     await new Promise(resolve => fixture.close(resolve))
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('pickPlayableLibraryEntry resolves raw entry before entryHealth/warm (no blockOffset throw)', async () => {
+  const entryView = { key: 'imdb:tt0364725/w/blobs:0', id: 'imdb:tt0364725', title: 'Dodgeball', size: 1000, local: false, cachedBytes: 0 }
+  const rawEntry = { blobs: 'a'.repeat(64), blob: { blockOffset: 0, blockLength: 2, byteOffset: 0, byteLength: 1000 } }
+  let healthArg = null
+  const mockNode = {
+    findEntry: async key => (key === entryView.key ? rawEntry : null),
+    entryHealth: entry => {
+      healthArg = entry
+      // Mirrors src/node/blobs.js reading entry.blob.blockOffset
+      return { peers: entry.blob.blockOffset === 0 ? 1 : 0 }
+    },
+    status: () => ({ peers: 1 }),
+    warm: async () => {}
+  }
+  const picked = await pickPlayableLibraryEntry(mockNode, [entryView], true)
+  assert.equal(picked, entryView)
+  assert.equal(healthArg, rawEntry)
+
+  // Missing blob returns null cleanly instead of throwing
+  const noBlobNode = {
+    findEntry: async () => ({ key: entryView.key }),
+    entryHealth: () => { throw new Error('should not be called without blob') },
+    status: () => ({ peers: 1 })
+  }
+  assert.equal(await pickPlayableLibraryEntry(noBlobNode, [entryView], true), null)
+})
+
+test('worklet/addons.js statically registers BareKit native addons', () => {
+  const addonsSrc = readFileSync(new URL('../worklet/addons.js', import.meta.url), 'utf8')
+  const workerSrc = readFileSync(new URL('../worklet/worker.js', import.meta.url), 'utf8')
+  assert.match(workerSrc, /import '\.\/addons\.js'/)
+  assert.match(addonsSrc, /peartube-ubit-bare/)
+  assert.match(addonsSrc, /peartube-soulseek-bare/)
+  assert.match(addonsSrc, /peartube-torrent-bare/)
+  assert.equal(typeof registerUbitAddon, 'function')
+  assert.equal(typeof registerSoulseekAddon, 'function')
+  assert.equal(typeof registerTorrentAddon, 'function')
+})
+
+test('cleanMusic preserves canonical mbid and dzAlbum IDs and drops invalid shapes', () => {
+  const valid = cleanMusic({
+    title: 'Empty Walls',
+    artist: 'Serj Tankian',
+    mbid: '5A2B3C4D-1111-2222-3333-444455556666',
+    dzAlbum: '344309437'
+  })
+  assert.deepEqual(valid, {
+    title: 'Empty Walls',
+    artist: 'Serj Tankian',
+    mbid: '5a2b3c4d111122223333444455556666',
+    dzAlbum: '344309437'
+  })
+
+  const invalid = cleanMusic({
+    title: 'Empty Walls',
+    mbid: 'not-a-uuid',
+    dzAlbum: 'abc123'
+  })
+  assert.deepEqual(invalid, { title: 'Empty Walls' })
 })

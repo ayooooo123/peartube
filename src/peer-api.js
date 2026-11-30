@@ -124,6 +124,7 @@ export async function openPeerApi ({
   state.discover = createDiscover({
     storage,
     fetchBytes,
+    ubitInfo: (u, opts) => ubitInfo(u, { configDir: ubitConfigDir, ...opts }),
     getMirror: () => state.mirror,
     getEntries: () => state.node?.search(null) ?? [],
     onchange: emitUpdate
@@ -152,6 +153,9 @@ export async function openPeerApi ({
     youtube: {
       info: (query, opts) => ubitInfo(query, { configDir: ubitConfigDir, ...opts }),
       download: (pageUrl, dir, opts) => downloadPage(pageUrl, dir, { configDir: ubitConfigDir, ...opts })
+    },
+    rumble: {
+      info: (query, opts) => ubitInfo(query, { configDir: ubitConfigDir, ...opts })
     },
     pluginsDir: null,
     pollIntervalMs: 0,

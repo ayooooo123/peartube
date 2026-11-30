@@ -72,6 +72,7 @@ export function createDiscover ({
   fetchBytes = null,
   getMirror = null,
   getEntries = null,
+  ubitInfo = null,
   youtubeSiteBase = 'https://www.youtube.com',
   youtubeFeedBase = 'https://www.youtube.com/feeds/videos.xml',
   soundcloudSiteBase = 'https://soundcloud.com',
@@ -357,6 +358,30 @@ export function createDiscover ({
       return parseYoutubeFeedXml(asText(res.body), creator, registerThumb).items
     }
     if (creator.source === 'soundcloud') return fetchSoundcloudItems(creator)
+    if (creator.source === 'rumble' && typeof ubitInfo === 'function') {
+      const m = await ubitInfo(creator.url, { timeoutMs: FETCH_TIMEOUT_MS })
+      const entries = Array.isArray(m?.entries) ? m.entries : []
+      if (entries.length) {
+        return entries.slice(0, 30).map(e => ({
+          id: `rumble:${e.id}`,
+          source: 'rumble',
+          kind: 'video',
+          itemId: String(e.id),
+          title: e.title,
+          creatorId: creator.id,
+          creatorName: e.author || creator.name,
+          creatorUrl: creator.url,
+          url: e.url,
+          thumbnail: e.thumbnail ? registerThumb(e.thumbnail) : '',
+          duration: e.duration ?? null,
+          publishedAt: e.uploadDate ? (Date.parse(e.uploadDate) || 0) : 0,
+          acquireId: acquireIdFor('rumble', e.url),
+          audioOnly: false,
+          music: null,
+          inLibrary: false
+        }))
+      }
+    }
     const res = await fetch(creator.url, { timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 2 * 1024 * 1024, headers: BROWSER_HEADERS })
     if (res.status < 200 || res.status >= 300) throw new Error(`Rumble answered ${res.status}`)
     const body = asText(res.body)

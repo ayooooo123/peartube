@@ -238,13 +238,20 @@ export function createDiscover ({
     const canonical = `${rumbleSiteOrigin.replace(/\/+$/, '')}/${kind}/${slug}`
     let name = fallbackName || slug
     let avatarUrl = ''
+    let named = false
+    if (typeof ubitInfo === 'function') {
+      try {
+        const m = await ubitInfo(canonical, { timeoutMs: 8000 })
+        if (m?.title) { name = String(m.title).trim().slice(0, 120) || name; named = true }
+      } catch {}
+    }
     if (typeof fetchBytes === 'function') {
       try {
         const res = await fetchBytes(canonical, { timeoutMs: 8000, maxBytes: 2 * 1024 * 1024, headers: BROWSER_HEADERS })
         if (res.status >= 200 && res.status < 300) {
           const html = asText(res.body)
           const og = metaContent(html, 'og:title')
-          if (og) name = og.replace(/\s*-\s*Rumble$/i, '').trim() || name
+          if (og && !named) name = og.replace(/\s*-\s*Rumble$/i, '').trim() || name
           avatarUrl = metaContent(html, 'og:image') || ''
         }
       } catch {

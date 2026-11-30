@@ -134,6 +134,7 @@ export function createRumblePlugin ({
   placeAndScan = null,
   download: downloadPage = null,
   fetchBytes = null,
+  ubitInfo = null,
   searchBase = 'https://rumble.com/search/video',
   siteOrigin = 'https://rumble.com',
   searchTimeoutMs = 20_000,
@@ -166,11 +167,32 @@ export function createRumblePlugin ({
     try {
       const sep = searchBase.includes('?') ? '&' : '?'
       const url = `${searchBase}${sep}q=${encodeURIComponent(q)}`
-      const res = await fetchBytes(url, { timeoutMs: ms, maxBytes: 4 * 1024 * 1024, headers: { accept: 'text/html' } })
-      if (res.status < 200 || res.status >= 300) {
-        throw Object.assign(new Error(`Rumble answered ${res.status}`), { status: res.status === 429 ? 429 : 502 })
+      // The relay's own TLS client is refused by Rumble's Cloudflare gate; ubit's is not.
+      candidates = []
+      if (typeof ubitInfo === 'function') {
+        const m = await ubitInfo(url, { timeoutMs: ms }).catch(() => null)
+        candidates = (Array.isArray(m?.entries) ? m.entries : []).slice(0, cap + 1).map(e => {
+          const rumbleId = String(e.id || '').toLowerCase()
+          if (thumbUrls && e.thumbnail) thumbUrls.set(rumbleId, e.thumbnail)
+          return {
+            title: e.title || rumbleId,
+            channel: e.author || null,
+            length: e.duration ? Math.round(e.duration) : null,
+            uploadDate: e.uploadDate || null,
+            rumbleId,
+            url: e.url,
+            thumbnail: `/v1/providers/rumble/thumb/${rumbleId}`,
+            video: true
+          }
+        }).filter(c => RUMBLE_ID.test(c.rumbleId))
       }
-      candidates = parseRumbleSearchHtml(asText(res.body), { limit: cap + 1, siteOrigin, thumbUrls })
+      if (!candidates.length) {
+        const res = await fetchBytes(url, { timeoutMs: ms, maxBytes: 4 * 1024 * 1024, headers: { accept: 'text/html' } })
+        if (res.status < 200 || res.status >= 300) {
+          throw Object.assign(new Error(`Rumble answered ${res.status}`), { status: res.status === 429 ? 429 : 502 })
+        }
+        candidates = parseRumbleSearchHtml(asText(res.body), { limit: cap + 1, siteOrigin, thumbUrls })
+      }
       lastError = null
     } catch (err) {
       lastError = String(err?.message || err).slice(0, 200)

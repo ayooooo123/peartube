@@ -1278,7 +1278,15 @@ data class GlobalSearch(
     val askedAt: Long = 0L,
 )
 
-data class PendingCast(val entryKey: String, val title: String, val startPositionMs: Long)
+data class PendingCast(
+    val entryKey: String,
+    val title: String,
+    val startPositionMs: Long,
+    val streamUrl: String = "",
+    val id: String = "",
+    val size: Long = 0L,
+    val entry: Entry? = null,
+)
 
 data class WatchProgress(
     val entryKey: String,

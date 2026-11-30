@@ -25,7 +25,7 @@ mod theme;
 mod video;
 mod watch;
 
-pub(crate) use peartube::{api, catalog, external_api, video_queue};
+pub(crate) use peartube::{api, catalog, external_api, search_rank, video_queue};
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};

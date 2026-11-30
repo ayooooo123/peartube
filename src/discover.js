@@ -4,8 +4,7 @@
 //   - Supports on-demand browsing (`browse`) over YouTube, SoundCloud, and Rumble via the peer's mirror host
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { parseRumbleSearchHtml } from './providers/rumble.js'
-import { RUMBLE_CHALLENGE_ERROR, isCloudflareChallenge, searchYoutubeInnerTube } from './discover-channels.js'
+import { RUMBLE_CHALLENGE_ERROR, searchYoutubeInnerTube } from './discover-channels.js'
 import {
   fetchOdyseeChannelItems,
   fetchPeertubeChannelItems,
@@ -15,10 +14,11 @@ import {
   searchPeertube
 } from './discover-platforms.js'
 import { createDiscoverVideo } from './discover-video.js'
+import { fetchRumbleCreatorItems, resolveRumbleCreatorRecord, searchRumbleViaUbit } from './discover-rumble.js'
 import {
   BROWSER_HEADERS, DISCOVER_SOURCES, DISCOVER_SOURCE_SET, acquireIdFor, asText,
   browseRowToItem, buildLibraryMatcher, detectSourceFromInput, extractClientId,
-  extractScScripts, extractYoutubeChannelId, metaContent, normText, parseRssItems,
+  extractScScripts, extractYoutubeChannelId, metaContent, normText,
   parseYoutubeFeedXml, scArtwork, sha256Hex
 } from './discover-feeds.js'
 
@@ -242,31 +242,8 @@ export function createDiscover ({
     }
   }
 
-  async function resolveRumbleCreator (info, fallbackName) {
-    const m = /^\/(c|user)\/([^/?#]+)/i.exec(info.parsed?.pathname || '')
-    if (!m) throw Object.assign(new Error('Use a Rumble channel link like https://rumble.com/c/<channel>'), { status: 400 })
-    const kind = m[1].toLowerCase()
-    const slug = m[2]
-    const canonical = `${rumbleSiteOrigin.replace(/\/+$/, '')}/${kind}/${slug}`
-    let name = fallbackName || slug
-    let avatarUrl = ''
-    if (typeof fetchBytes === 'function') {
-      try {
-        const res = await fetchBytes(canonical, { timeoutMs: 8000, maxBytes: 2 * 1024 * 1024, headers: BROWSER_HEADERS })
-        if (res.status >= 200 && res.status < 300) {
-          const html = asText(res.body)
-          const og = metaContent(html, 'og:title')
-          if (og) name = og.replace(/\s*-\s*Rumble$/i, '').trim() || name
-          avatarUrl = metaContent(html, 'og:image') || ''
-        }
-      } catch {
-        avatarUrl = ''
-      }
-    }
-    return {
-      id: `rumble:${kind}/${slug.toLowerCase()}`, source: 'rumble', handle: slug,
-      name: name.slice(0, 120), url: canonical, channelId: `${kind}/${slug}`, avatarUrl, followedAt: now()
-    }
+  function resolveRumbleCreator (info, fallbackName) {
+    return resolveRumbleCreatorRecord({ info, fallbackName, siteOrigin: rumbleSiteOrigin, ubitInfo, fetchBytes, headers: BROWSER_HEADERS, now })
   }
 
   function listCreators () {
@@ -368,20 +345,7 @@ export function createDiscover ({
     if (creator.source === 'soundcloud') return fetchSoundcloudItems(creator)
     if (creator.source === 'odysee') return fetchOdyseeChannelItems(creator, fetch, registerThumb, { apiBase: odyseeApiBase })
     if (creator.source === 'peertube') return fetchPeertubeChannelItems(creator, fetch, registerThumb)
-    const res = await fetch(creator.url, { timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 2 * 1024 * 1024, headers: BROWSER_HEADERS })
-    if (isCloudflareChallenge(res)) throw new Error(RUMBLE_CHALLENGE_ERROR)
-    if (res.status < 200 || res.status >= 300) throw new Error(`Rumble answered ${res.status}`)
-    const body = asText(res.body)
-    if (/^\s*<\?xml|^\s*<rss\b/i.test(body)) return parseRssItems(body, creator, registerThumb)
-    const thumbs = new Map()
-    const rows = parseRumbleSearchHtml(body, { limit: 15, siteOrigin: rumbleSiteOrigin, thumbUrls: thumbs })
-    return rows.map(row => ({
-      id: `rumble:${row.rumbleId}`, source: 'rumble', kind: 'video', itemId: row.rumbleId, title: row.title,
-      creatorId: creator.id, creatorName: row.channel || creator.name, creatorUrl: creator.url, url: row.url,
-      thumbnail: thumbs.has(row.rumbleId) ? registerThumb(thumbs.get(row.rumbleId)) : '',
-      duration: row.length ?? null, publishedAt: 0, acquireId: acquireIdFor('rumble', row.url),
-      audioOnly: false, music: null, inLibrary: false
-    }))
+    return fetchRumbleCreatorItems({ creator, ubitInfo, fetchBytes: fetch, registerThumb, timeoutMs: FETCH_TIMEOUT_MS, headers: BROWSER_HEADERS, siteOrigin: rumbleSiteOrigin })
   }
 
   async function feed ({ source = '', creator: creatorFilter = '', refresh = false, limit = 40 } = {}) {
@@ -428,7 +392,8 @@ export function createDiscover ({
     const cap = Math.max(1, Math.min(20, Math.trunc(Number(limit)) || 12))
     const mirror = typeof getMirror === 'function' ? getMirror() : null
     const useYtDirect = activeSources.includes('youtube') && typeof fetchBytes === 'function'
-    const mirrorSources = activeSources.filter(s => s === 'soundcloud' || s === 'rumble' || (s === 'youtube' && !useYtDirect))
+    const useRumbleDirect = activeSources.includes('rumble') && typeof ubitInfo === 'function'
+    const mirrorSources = activeSources.filter(s => s === 'soundcloud' || (s === 'rumble' && !useRumbleDirect) || (s === 'youtube' && !useYtDirect))
     if (mirrorSources.length && activeSources.length === mirrorSources.length && (!mirror || typeof mirror.searchSources !== 'function')) {
       throw Object.assign(new Error('Source search is not available on this device'), { status: 503 })
     }
@@ -445,6 +410,16 @@ export function createDiscover ({
           if (Array.isArray(fb?.results) && fb.results.length) return fb.results
         }
         errors.push({ source: 'youtube', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) })
+        return []
+      }))
+    }
+    if (useRumbleDirect) {
+      tasks.push(searchRumbleViaUbit({ query: q, siteOrigin: rumbleSiteOrigin, ubitInfo, registerThumb, limit: cap }).catch(async err => {
+        if (mirror && typeof mirror.searchSources === 'function') {
+          const fb = await mirror.searchSources({ query: q, sources: ['rumble'], limit: cap }).catch(() => null)
+          if (Array.isArray(fb?.results) && fb.results.length) return fb.results
+        }
+        errors.push({ source: 'rumble', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) })
         return []
       }))
     }

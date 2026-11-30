@@ -176,7 +176,7 @@ private fun SaveRecoveryPhraseView(
     val copyText = rememberCopyText()
     val context = LocalContext.current
 
-    BackHandler(enabled = !busy) { onBack() }
+    BackHandler(enabled = true) { onBack() }
 
     Column(
         modifier = Modifier
@@ -200,7 +200,7 @@ private fun SaveRecoveryPhraseView(
                     .background(GlassBg)
                     .border(0.75.dp, GlassBorder, CircleShape)
                     .semantics { contentDescription = "Back" }
-                    .clickable(enabled = !busy, onClick = onBack),
+                    .clickable(onClick = onBack),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(BackIcon, null, tint = Ink, modifier = Modifier.size(19.dp))

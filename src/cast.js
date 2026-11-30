@@ -13,7 +13,8 @@ import HyperDHT from 'hyperdht'
 import ByteStream from 'hypercore-byte-stream'
 import b4a from 'b4a'
 import { HEX64, RECEIVER_PORT, cleanName, formatReceiverUri, formatWatchUri, parseUri, safeEqual } from './protocol.js'
-import { adNonce, interfaceAdapter, selfAddressAdapter } from './lan.js'
+import { adNonce, interfaceAdapter, lanAddress, selfAddressAdapter } from './lan.js'
+import { createCastStreamRelay, isHttpStreamUrl, isLoopbackHost, urlIsLoopback } from './cast-relay.js'
 import { qrSvg } from './qr.js'
 import { CAST } from '../spec/protocols.js'
 import { boundedEntry, commandFromWire, commandToWire, openControl, pairToWire, pairedFromWire, pairedToWire, serveControl, stateFromWire, stateToWire, subscribeToWire } from './cast-control.js'
@@ -587,9 +588,22 @@ export async function createReceiver ({
       sha256: String(cmd.entry.sha256 || '')
     } : { key: '', id: 'stream', title: 'PearTube Stream', size: 0, sha256: '' })
 
+    const magnet = typeof cmd.magnetUrl === 'string' ? cmd.magnetUrl.trim() : ''
+    if (isHttpStreamUrl(magnet)) {
+      let parsed
+      try {
+        parsed = new URL(magnet)
+      } catch {
+        throw Object.assign(new Error('Invalid HTTP stream URL for cast'), { status: 400 })
+      }
+      if (!parsed.hostname || isLoopbackHost(parsed.hostname)) {
+        throw Object.assign(new Error('Cast HTTP stream URL must use a reachable network host'), { status: 400 })
+      }
+      return { entry, mode: 'http', streamUrl: magnet }
+    }
     // The film comes over the swarm this node is on, public or private as the node is set: a cast never switches it.
-    const watch = typeof cmd.magnetUrl === 'string' && cmd.magnetUrl.startsWith('peartube://watch/') ? parseUri(cmd.magnetUrl) : null
-    if (watch?.action !== 'watch') throw new Error('A cast load needs a peartube://watch link')
+    const watch = magnet.startsWith('peartube://watch/') ? parseUri(magnet) : null
+    if (watch?.action !== 'watch') throw new Error('A cast load needs a peartube://watch link or HTTP stream URL')
     const { blobs, blob } = watch.entry
     const freeNow = freeDiskBytes(peerRoot)
     if (freeNow < LOW_DISK_BOOT_BYTES || (lastLoadedBlobs && lastLoadedBlobs !== blobs && freeNow < Math.max(3 * 1024 * 1024 * 1024, (entry.size || 0) + LOW_DISK_STREAM_BYTES))) {
@@ -904,6 +918,7 @@ export function createCastController ({
   } catch {}
 
   const discovered = new Map()
+  const streamRelay = createCastStreamRelay()
   let browseHandle = null
   let browseHost = undefined
   let localReceiver = null
@@ -1153,19 +1168,49 @@ export function createCastController ({
     return { item, raw }
   }
 
-  async function castPlay ({ receiverId, key = null, uri = null, startPositionMs = 0 }) {
+  async function castPlay ({ receiverId, key = null, uri = null, streamUrl = null, title = null, id = null, size = 0, startPositionMs = 0 }) {
     const node = getNode() || (ensureNode ? await ensureNode() : null)
     if (!node) throw new Error('P2P node is not started')
+    const startPos = Math.max(0, Number(startPositionMs) || 0)
+    const cleanStream = String(streamUrl || '').trim()
+    if (cleanStream) {
+      if (!isHttpStreamUrl(cleanStream)) throw new Error('Stream URL must start with http:// or https://')
+      let magnetUrl = cleanStream
+      if (urlIsLoopback(cleanStream)) {
+        const lanHost = String(getLanHost?.() || lanAddress(os.networkInterfaces()) || '').trim()
+        magnetUrl = await streamRelay.expose(cleanStream, lanHost)
+      } else {
+        streamRelay.clear()
+      }
+      try {
+        return await startSession(receiverId, {
+          action: 'load',
+          entry: {
+            key: String(key || 'ext:stream'),
+            id: String(id || 'ext'),
+            title: String(title || 'PearTube Stream'),
+            size: Math.max(0, Number(size) || 0),
+            sha256: ''
+          },
+          magnetUrl,
+          startPositionMs: startPos
+        }, 20_000)
+      } catch (err) {
+        streamRelay.clear()
+        throw err
+      }
+    }
     const { item, raw } = await resolveEntryToCast(node, { key, uri })
     // A sender that holds the film opens it, so the TV fetches it from this device over their connection. One that
     // does not leaves the download to the TV: no second 4K stream onto a phone's Wi-Fi.
     if (item.local || (item.cachedBytes || 0) > 0) await node.warm(raw)
+    streamRelay.clear()
     return startSession(receiverId, {
       action: 'load',
       entry: { key: item.key, id: item.id, title: item.title, size: item.size, sha256: item.sha256 },
       // With its channel, so the TV joins that channel's swarm.
       magnetUrl: formatWatchUri(raw, item.source || '', 'channel'),
-      startPositionMs: Math.max(0, Number(startPositionMs) || 0)
+      startPositionMs: startPos
     }, 20_000)
   }
 
@@ -1178,7 +1223,10 @@ export function createCastController ({
     const session = active
     if (!session) throw new Error('No active cast session')
     session.state = stateFromWire(await session.control.call('command', commandToWire(cmd, session.token)))
-    if (cmd.action === 'stop' && active === session) closeActiveTransport()
+    if (cmd.action === 'stop' && active === session) {
+      streamRelay.clear()
+      closeActiveTransport()
+    }
     emitChange()
     return status()
   }
@@ -1186,6 +1234,7 @@ export function createCastController ({
   async function castStop ({ stopPlayback = true } = {}) {
     // Also retires a cast still negotiating, so it can't take over after this stop.
     if (active && stopPlayback) await castControl({ action: 'stop' }).catch(() => {})
+    streamRelay.clear()
     closeActiveTransport()
     emitChange()
     return status()
@@ -1242,6 +1291,7 @@ export function createCastController ({
     status,
     async close () {
       closing = true
+      await streamRelay.close().catch(() => {})
       closeActiveTransport()
       const prevBrowse = browseHandle
       browseHandle = null

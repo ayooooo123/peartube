@@ -10,7 +10,7 @@ export const CINEMETA_URL = 'https://v3-cinemeta.strem.io'
 // A small buffered http(s) request that follows redirects. `maxBytes` bounds what a remote server can make us hold.
 // Every hop's host is checked (src/ssrf.js); `allowPrivate` defaults to PEARTUBE_ALLOW_PRIVATE_URLS. `body` is text,
 // or the raw bytes with `binary`.
-export function send (url, { method = 'GET', headers = {}, body = null, timeoutMs = 10_000, maxBytes = Infinity, redirects = 0, allowPrivate = privateUrlsAllowed(), binary = false } = {}) {
+export function send (url, { method = 'GET', headers = {}, body = null, timeoutMs = 10_000, maxBytes = Infinity, redirects = 0, allowPrivate = privateUrlsAllowed(), binary = false, cookies = null } = {}) {
   return new Promise((resolve, reject) => {
     let u
     try { u = new URL(url) } catch { return reject(new Error('Not a valid link')) }

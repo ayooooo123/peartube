@@ -339,67 +339,85 @@ fun ExternalVideoWatchScreen(
                         }
                     }
 
-                    // Primary Watch + Save Video + Save Audio action strip
+                    // Primary Watch + Cast + Save Video + Save Audio action strip
                     item(key = "watch-actions") {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            HeroPrimaryButton(
-                                text = "Watch",
-                                icon = PlayIcon,
-                                shape = PillShape,
-                                onClick = {
-                                    model.playExternalVideoStream(data, qualityId = activeQualityId)
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                            when {
-                                isInLibrary -> {
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(PillShape)
-                                            .background(Accent.copy(alpha = 0.16f))
-                                            .border(0.75.dp, Accent.copy(alpha = 0.50f), PillShape)
-                                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    ) {
-                                        Icon(CheckIcon, null, tint = Accent, modifier = Modifier.size(16.dp))
-                                        Text("In library", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                HeroPrimaryButton(
+                                    text = "Watch",
+                                    icon = PlayIcon,
+                                    shape = PillShape,
+                                    onClick = {
+                                        model.playExternalVideoStream(data, qualityId = activeQualityId)
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                QuietActionButton(
+                                    text = "Cast to TV",
+                                    icon = TvIcon,
+                                    onClick = {
+                                        model.castExternalVideoStream(data, qualityId = activeQualityId)
+                                    },
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                when {
+                                    isInLibrary -> {
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(PillShape)
+                                                .background(Accent.copy(alpha = 0.16f))
+                                                .border(0.75.dp, Accent.copy(alpha = 0.50f), PillShape)
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            Icon(CheckIcon, null, tint = Accent, modifier = Modifier.size(16.dp))
+                                            Text("In library", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                    isSaving -> {
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(PillShape)
+                                                .background(CardElevated)
+                                                .border(0.75.dp, Line, PillShape)
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
+                                            Text("Saving…", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                        }
+                                    }
+                                    else -> {
+                                        QuietActionButton(
+                                            text = "Save video",
+                                            icon = DownloadIcon,
+                                            onClick = { model.saveDiscoverVideo(data, audioOnly = false) },
+                                        )
                                     }
                                 }
-                                isSaving -> {
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(PillShape)
-                                            .background(CardElevated)
-                                            .border(0.75.dp, Line, PillShape)
-                                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
-                                        Text("Saving…", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                                    }
-                                }
-                                else -> {
+                                if (!isSaving) {
                                     QuietActionButton(
-                                        text = "Save video",
-                                        icon = DownloadIcon,
-                                        onClick = { model.saveDiscoverVideo(data, audioOnly = false) },
+                                        text = "Save audio",
+                                        icon = AudioIcon,
+                                        onClick = { model.saveDiscoverVideo(data, audioOnly = true) },
                                     )
                                 }
-                            }
-                            if (!isSaving) {
-                                QuietActionButton(
-                                    text = "Audio",
-                                    icon = AudioIcon,
-                                    onClick = { model.saveDiscoverVideo(data, audioOnly = true) },
-                                )
                             }
                         }
                     }

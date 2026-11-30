@@ -1904,36 +1904,510 @@ impl PearTube {
         let is_any_link = web_link.is_some() || is_pt_link;
         let ask_query = trimmed.to_string();
 
-        column()
+        // Collect ranked matches across Library, Movies & TV Catalog, and External Videos
+        let (matched_albums, matched_tracks, matched_ms, matched_clips) =
+            self.rank_library_matches(trimmed);
+        let ranked_catalog = self.rank_catalog_matches(trimmed);
+        let ranked_videos = self.rank_search_videos(trimmed);
+
+        let did_you_mean = if is_any_link {
+            None
+        } else {
+            let mut pool: Vec<String> = Vec::with_capacity(48);
+            for v in matched_ms.iter().take(6) {
+                pool.push(v.title.clone());
+            }
+            for a in matched_albums.iter().take(6) {
+                pool.push(a.album.clone());
+                if !a.artist.is_empty() {
+                    pool.push(a.artist.clone());
+                }
+            }
+            for c in ranked_catalog.iter().take(10) {
+                pool.push(c.0.title.clone());
+            }
+            for v in ranked_videos.iter().take(8) {
+                if !v.0.creator_name.is_empty() {
+                    pool.push(v.0.creator_name.clone());
+                }
+            }
+            crate::search_rank::did_you_mean(trimmed, &pool)
+        };
+
+        let top_result = if is_any_link {
+            None
+        } else {
+            self.select_desktop_top_result(trimmed, &matched_ms, &matched_albums, &ranked_catalog, &ranked_videos)
+        };
+
+        // Score primary sections so the strongest matching category leads on Desktop too
+        let lib_score = matched_ms
+            .first()
+            .map(|v| crate::search_rank::text_relevance(trimmed, &v.title, "") + 18.0)
+            .unwrap_or(0.0)
+            .max(
+                matched_albums
+                    .first()
+                    .map(|a| crate::search_rank::text_relevance(trimmed, &a.album, &a.artist) + 16.0)
+                    .unwrap_or(0.0),
+            )
+            .max(
+                matched_tracks
+                    .first()
+                    .map(|t| crate::search_rank::text_relevance(trimmed, &t.track_name, &t.artist) + 14.0)
+                    .unwrap_or(0.0),
+            )
+            .max(
+                matched_clips
+                    .first()
+                    .map(|v| crate::search_rank::text_relevance(trimmed, &v.title, "") + 14.0)
+                    .unwrap_or(0.0),
+            );
+        let cat_score = ranked_catalog.first().map(|(_, s)| *s).unwrap_or(0.0);
+        let vid_score = ranked_videos.first().map(|(_, s)| *s).unwrap_or(0.0);
+        let mut section_order: [(&'static str, f64); 3] = [
+            ("library", lib_score),
+            ("catalog", cat_score),
+            ("videos", vid_score),
+        ];
+        section_order.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let ranked_vid_items: Vec<DiscoverItem> = ranked_videos.into_iter().map(|(v, _)| v).collect();
+
+        let mut col = column()
             .py_6()
             .gap_6()
-            .child(self.render_search_link_cards(web_link, is_pt_link, trimmed, cx))
-            .child(self.render_search_library(trimmed, &query, cx))
-            .when(!is_any_link, |this| {
-                this.child(self.render_unified_streams_section(trimmed, cx))
-                    .child(self.render_catalog_search_section(trimmed, cx))
+            .child(self.render_search_link_cards(web_link, is_pt_link, trimmed, cx));
+
+        if let Some(suggestion) = did_you_mean {
+            col = col.child(self.render_search_did_you_mean(suggestion, cx));
+        }
+        if let Some(hero) = top_result {
+            col = col.child(self.render_search_top_result(hero, cx));
+        }
+
+        if is_any_link {
+            return col
+                .child(self.render_search_library_ranked(
+                    trimmed,
+                    &matched_albums,
+                    &matched_tracks,
+                    &matched_ms,
+                    &matched_clips,
+                    cx,
+                ))
+                .into_any_element();
+        }
+
+        for (kind, _) in section_order {
+            match kind {
+                "library" => {
+                    col = col.child(self.render_search_library_ranked(
+                        trimmed,
+                        &matched_albums,
+                        &matched_tracks,
+                        &matched_ms,
+                        &matched_clips,
+                        cx,
+                    ));
+                }
+                "catalog" => {
+                    col = col.child(self.render_catalog_search_section(trimmed, cx));
+                }
+                "videos" => {
+                    if !ranked_vid_items.is_empty() {
+                        col = col.child(self.render_search_top_videos_section(&ranked_vid_items, cx));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let _ = query;
+        col.child(self.render_unified_streams_section(trimmed, cx))
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap_6()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
                     .child(
-                        h_flex()
-                            .items_start()
-                            .gap_6()
-                            .pt_4()
-                            .border_t_1()
-                            .border_color(rgb(LINE))
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.render_sources_section(trimmed, ask_query.clone(), cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.render_other_relays_section(trimmed, ask_query, cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn rank_library_matches(
+        &self,
+        trimmed: &str,
+    ) -> (Vec<&AlbumTile>, Vec<&TrackRow>, Vec<&VideoTile>, Vec<&VideoTile>) {
+        let mut albums: Vec<(&AlbumTile, f64)> = self
+            .catalog
+            .albums
+            .iter()
+            .filter_map(|a| {
+                let s1 = crate::search_rank::text_relevance(trimmed, &a.album, &a.artist);
+                let s2 = crate::search_rank::text_relevance(trimmed, &a.artist, &a.album) * 0.92;
+                let s3 = crate::search_rank::text_relevance(trimmed, &a.title, &a.artist);
+                let score = s1.max(s2).max(s3);
+                (score >= 28.0).then_some((a, score))
+            })
+            .collect();
+        albums.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut tracks: Vec<(&TrackRow, f64)> = self
+            .catalog
+            .tracks
+            .iter()
+            .filter_map(|t| {
+                let sec = format!("{} {}", t.artist, t.album_title);
+                let score = crate::search_rank::text_relevance(trimmed, &t.track_name, &sec);
+                (score >= 30.0).then_some((t, score))
+            })
+            .collect();
+        tracks.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let q_low = trimmed.to_lowercase();
+        let mut ms: Vec<(&VideoTile, f64)> = self
+            .catalog
+            .movies
+            .iter()
+            .chain(self.catalog.series.iter())
+            .filter_map(|v| {
+                let imdb_hit = v
+                    .imdb
+                    .as_deref()
+                    .is_some_and(|i| i.to_lowercase().contains(&q_low));
+                let score = if imdb_hit {
+                    110.0
+                } else {
+                    crate::search_rank::text_relevance(trimmed, &v.title, "")
+                };
+                (score >= 28.0).then_some((v, score))
+            })
+            .collect();
+        ms.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut clips: Vec<(&VideoTile, f64)> = self
+            .catalog
+            .clips
+            .iter()
+            .filter_map(|v| {
+                let score = crate::search_rank::text_relevance(trimmed, &v.title, "");
+                (score >= 28.0).then_some((v, score))
+            })
+            .collect();
+        clips.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        (
+            albums.into_iter().take(12).map(|(a, _)| a).collect(),
+            tracks.into_iter().take(24).map(|(t, _)| t).collect(),
+            ms.into_iter().take(12).map(|(v, _)| v).collect(),
+            clips.into_iter().take(12).map(|(v, _)| v).collect(),
+        )
+    }
+
+    fn rank_catalog_matches(&self, trimmed: &str) -> Vec<(&crate::external_api::CatalogBrowseItem, f64)> {
+        let cat = &self.external_catalog;
+        if !cat.search_query.eq_ignore_ascii_case(trimmed) {
+            return Vec::new();
+        }
+        let mut scored: Vec<(&crate::external_api::CatalogBrowseItem, f64)> = cat
+            .search_movies
+            .iter()
+            .chain(cat.search_series.iter())
+            .enumerate()
+            .map(|(idx, item)| {
+                let yr = item.year.map(|y| y.to_string()).unwrap_or_default();
+                let rel = crate::search_rank::text_relevance(trimmed, &item.title, &yr);
+                let base_rel = if rel > 0.0 {
+                    rel
+                } else {
+                    (30.0 - (idx as f64) * 2.0).max(14.0)
+                };
+                let pop = crate::search_rank::catalog_popularity_bonus(
+                    (!item.rating.is_empty()).then_some(item.rating.as_str()),
+                    !item.poster.is_empty(),
+                    !item.backdrop.is_empty(),
+                    item.year,
+                    item.in_library,
+                    item.saved_locally,
+                );
+                (item, base_rel + pop - (idx as f64) * 0.45)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored
+    }
+
+    fn rank_search_videos(&self, trimmed: &str) -> Vec<(DiscoverItem, f64)> {
+        if self.search_video_browse_query != trimmed {
+            return Vec::new();
+        }
+        let Some(browse) = self.search_video_browse.as_ref() else {
+            return Vec::new();
+        };
+        let mut scored: Vec<(DiscoverItem, f64)> = browse
+            .items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let rel = crate::search_rank::text_relevance(trimmed, &item.title, &item.creator_name);
+                let base_rel = if rel > 0.0 {
+                    rel
+                } else {
+                    (32.0 - (idx as f64) * 1.5).max(16.0)
+                };
+                let mut bonus = 0.0;
+                if !item.thumbnail.is_empty() {
+                    bonus += 4.0;
+                }
+                if item.duration.unwrap_or(0) >= 60 {
+                    bonus += 3.0;
+                }
+                if item.in_library {
+                    bonus += 8.0;
+                }
+                (item.clone(), base_rel + bonus - (idx as f64) * 0.35)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored
+    }
+
+    fn select_desktop_top_result(
+        &self,
+        trimmed: &str,
+        matched_ms: &[&VideoTile],
+        matched_albums: &[&AlbumTile],
+        ranked_catalog: &[(&crate::external_api::CatalogBrowseItem, f64)],
+        ranked_videos: &[(DiscoverItem, f64)],
+    ) -> Option<DesktopTopResult> {
+        let mut best: Option<(f64, DesktopTopResult)> = None;
+        let mut consider = |score: f64, cand: DesktopTopResult| {
+            if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                best = Some((score, cand));
+            }
+        };
+
+        if let Some(tile) = matched_ms.first() {
+            let rel = crate::search_rank::text_relevance(trimmed, &tile.title, "");
+            if rel >= 45.0 {
+                consider(rel + 18.0, DesktopTopResult::LibraryVideo((*tile).clone()));
+            }
+        }
+        if let Some(alb) = matched_albums.first() {
+            let rel = crate::search_rank::text_relevance(trimmed, &alb.album, &alb.artist);
+            if rel >= 45.0 {
+                consider(rel + 16.0, DesktopTopResult::LibraryAlbum((*alb).clone()));
+            }
+        }
+        if let Some((cat, score)) = ranked_catalog.first() {
+            let yr = cat.year.map(|y| y.to_string()).unwrap_or_default();
+            let rel = crate::search_rank::text_relevance(trimmed, &cat.title, &yr);
+            if rel >= 40.0 {
+                consider(*score, DesktopTopResult::Catalog((*cat).clone()));
+            }
+        }
+        if let Some((vid, score)) = ranked_videos.first() {
+            let rel = crate::search_rank::text_relevance(trimmed, &vid.title, &vid.creator_name);
+            if rel >= 45.0 {
+                consider(*score, DesktopTopResult::Video(vid.clone()));
+            }
+        }
+        best.map(|(_, r)| r)
+    }
+
+    fn render_search_did_you_mean(&self, suggestion: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let apply_q = suggestion.clone();
+        h_flex()
+            .id("search-did-you-mean")
+            .items_center()
+            .gap_2()
+            .px_3p5()
+            .py_2()
+            .rounded(px(99.))
+            .bg(rgb(CARD_ELEVATED))
+            .border_1()
+            .border_color(rgb(BRAND))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(CARD)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.search_for_artist(apply_q.clone(), window, cx);
+            }))
+            .child(Icon::new(Lucide::Search).small().text_color(rgb(BRAND)))
+            .child(div().text_sm().text_color(rgb(DIM)).child("Did you mean"))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(BRAND))
+                    .child(suggestion),
+            )
+            .child(Icon::new(Lucide::ChevronRight).small().text_color(rgb(BRAND)))
+    }
+
+    fn render_search_top_result(&self, hero: DesktopTopResult, cx: &mut Context<Self>) -> Div {
+        let (badge, title, subtitle, action_label) = match &hero {
+            DesktopTopResult::LibraryVideo(tile) => {
+                let kind = match tile.kind {
+                    crate::catalog::VideoKind::Series => "In Your Library · TV",
+                    crate::catalog::VideoKind::Movie => "In Your Library · Movie",
+                    crate::catalog::VideoKind::Clip => "In Your Library · Clip",
+                };
+                (kind.to_string(), tile.title.clone(), tile.subtitle_line(format_bytes), "Open")
+            }
+            DesktopTopResult::LibraryAlbum(alb) => (
+                "In Your Library · Album".to_string(),
+                alb.album.clone(),
+                alb.artist.clone(),
+                "Open",
+            ),
+            DesktopTopResult::Catalog(cat) => {
+                let kind = if cat.media_type == "series" { "TV Show" } else { "Movie" };
+                let badge = if !cat.rating.is_empty() {
+                    format!("{kind} · ★ {}", cat.rating)
+                } else {
+                    kind.to_string()
+                };
+                let sub = cat
+                    .year
+                    .map(|y| format!("{y} · {kind}"))
+                    .unwrap_or_else(|| kind.to_string());
+                let action = if cat.media_type == "series" { "Episodes" } else { "Open" };
+                (badge, cat.title.clone(), sub, action)
+            }
+            DesktopTopResult::Video(vid) => {
+                let badge = vid.source_label().to_string();
+                let dur = vid.duration.filter(|&d| d > 0).map(format_duration);
+                let sub = match (!vid.creator_name.is_empty(), dur) {
+                    (true, Some(d)) => format!("{} · {d}", vid.creator_name),
+                    (true, None) => vid.creator_name.clone(),
+                    (false, Some(d)) => d,
+                    (false, None) => String::new(),
+                };
+                (badge, vid.title.clone(), sub, "Watch")
+            }
+        };
+
+        let hero_click = hero.clone();
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(BRAND))
+                    .child("TOP RESULT"),
+            )
+            .child(
+                h_flex()
+                    .id("search-top-result-hero")
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .p_4()
+                    .rounded(px(14.))
+                    .bg(rgb(CARD_ELEVATED))
+                    .border_1()
+                    .border_color(rgb(BRAND))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| match &hero_click {
+                        DesktopTopResult::LibraryVideo(tile) => {
+                            this.open_detail(DetailView::Title(tile.key.clone()), cx);
+                        }
+                        DesktopTopResult::LibraryAlbum(alb) => {
+                            this.open_detail(DetailView::Album(alb.key.clone()), cx);
+                        }
+                        DesktopTopResult::Catalog(cat) => {
+                            this.open_catalog_title(cat.imdb_id.clone(), cat.media_type.clone(), cx);
+                        }
+                        DesktopTopResult::Video(vid) => {
+                            this.open_external_video(
+                                vid.url.clone(),
+                                Some(vid.source.clone()),
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(self.render_sources_section(trimmed, ask_query.clone(), cx)),
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ACCENT))
+                                    .child(badge),
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(self.render_other_relays_section(trimmed, ask_query, cx)),
-                            ),
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .when(!subtitle.is_empty(), |col| {
+                                col.child(div().text_sm().text_color(rgb(DIM)).truncate().child(subtitle))
+                            }),
                     )
-            })
-            .into_any_element()
+                    .child(
+                        Button::new("search-top-result-cta")
+                            .primary()
+                            .small()
+                            .label(action_label)
+                            .on_click(cx.listener(move |this, _, window, cx| match &hero {
+                                DesktopTopResult::LibraryVideo(tile) => {
+                                    this.open_detail(DetailView::Title(tile.key.clone()), cx);
+                                }
+                                DesktopTopResult::LibraryAlbum(alb) => {
+                                    this.open_detail(DetailView::Album(alb.key.clone()), cx);
+                                }
+                                DesktopTopResult::Catalog(cat) => {
+                                    this.open_catalog_title(cat.imdb_id.clone(), cat.media_type.clone(), cx);
+                                }
+                                DesktopTopResult::Video(vid) => {
+                                    this.open_external_video(
+                                        vid.url.clone(),
+                                        Some(vid.source.clone()),
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
+            )
+    }
+
+    fn render_search_top_videos_section(&self, rows: &[DiscoverItem], cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_3()
+            .pt_4()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("Videos ({})", rows.len())),
+            )
+            .child(self.render_odysee_peertube_results(rows.iter().take(6).cloned().collect(), cx))
     }
 
     fn render_search_empty(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2088,51 +2562,15 @@ impl PearTube {
             })
     }
 
-    fn render_search_library(&self, trimmed: &str, query: &str, cx: &mut Context<Self>) -> Div {
-        let matched_albums: Vec<&AlbumTile> = self
-            .catalog
-            .albums
-            .iter()
-            .filter(|a| {
-                a.album.to_lowercase().contains(query)
-                    || a.artist.to_lowercase().contains(query)
-                    || a.title.to_lowercase().contains(query)
-            })
-            .take(12)
-            .collect();
-
-        let matched_tracks: Vec<&TrackRow> = self
-            .catalog
-            .tracks
-            .iter()
-            .filter(|t| {
-                t.track_name.to_lowercase().contains(query)
-                    || t.artist.to_lowercase().contains(query)
-                    || t.album_title.to_lowercase().contains(query)
-            })
-            .take(24)
-            .collect();
-
-        let matched_ms: Vec<&VideoTile> = self
-            .catalog
-            .movies
-            .iter()
-            .chain(self.catalog.series.iter())
-            .filter(|v| {
-                v.title.to_lowercase().contains(query)
-                    || v.imdb.as_deref().is_some_and(|i| i.to_lowercase().contains(query))
-            })
-            .take(12)
-            .collect();
-
-        let matched_clips: Vec<&VideoTile> = self
-            .catalog
-            .clips
-            .iter()
-            .filter(|v| v.title.to_lowercase().contains(query))
-            .take(12)
-            .collect();
-
+    fn render_search_library_ranked(
+        &self,
+        trimmed: &str,
+        matched_albums: &[&AlbumTile],
+        matched_tracks: &[&TrackRow],
+        matched_ms: &[&VideoTile],
+        matched_clips: &[&VideoTile],
+        cx: &mut Context<Self>,
+    ) -> Div {
         let any_local = !matched_albums.is_empty()
             || !matched_tracks.is_empty()
             || !matched_ms.is_empty()
@@ -2145,16 +2583,16 @@ impl PearTube {
                 this.child(div().text_sm().text_color(rgb(DIM)).child("Nothing in your library matches that search."))
             })
             .when(!matched_albums.is_empty(), |this| {
-                this.child(self.render_search_library_albums(&matched_albums, cx))
+                this.child(self.render_search_library_albums(matched_albums, cx))
             })
             .when(!matched_tracks.is_empty(), |this| {
-                this.child(self.render_search_library_tracks(trimmed, &matched_tracks, cx))
+                this.child(self.render_search_library_tracks(trimmed, matched_tracks, cx))
             })
             .when(!matched_ms.is_empty(), |this| {
-                this.child(self.render_search_library_videos("Movies and series", "srch-ms", &matched_ms, false, cx))
+                this.child(self.render_search_library_videos("Movies and series", "srch-ms", matched_ms, false, cx))
             })
             .when(!matched_clips.is_empty(), |this| {
-                this.child(self.render_search_library_videos("Clips", "srch-clip", &matched_clips, true, cx))
+                this.child(self.render_search_library_videos("Clips", "srch-clip", matched_clips, true, cx))
             })
     }
 
@@ -3209,7 +3647,7 @@ impl PearTube {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(DIM))
-                    .child("ODYSEE & PEERTUBE VIDEOS"),
+                    .child("VIDEOS"),
             )
             .children(rows.into_iter().take(15).enumerate().map(|(idx, item)| {
                 let watch_url = item.url.clone();
@@ -3666,4 +4104,12 @@ fn soulseek_save_button_state(job: Option<&AcquireJob>) -> (String, bool) {
     } else {
         ("Save album".into(), false)
     }
+}
+
+#[derive(Clone)]
+enum DesktopTopResult {
+    LibraryVideo(VideoTile),
+    LibraryAlbum(AlbumTile),
+    Catalog(crate::external_api::CatalogBrowseItem),
+    Video(DiscoverItem),
 }

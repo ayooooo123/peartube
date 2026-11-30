@@ -29,7 +29,7 @@ use peartube::soundfont;
 use peartube::worker::{
     AccountAccessKeysPlan, AccountDiscoverCreatorsPlan, AccountMergePlan, AccountMusicMergePlan,
     AccountNetworkPrefsPlan, AccountSoulseekPlan, AccountSourcesPlan, AccountSyncStatus,
-    AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastStatus, DATA_DIR, DiscoveredSource,
+    AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastPlayTarget, CastStatus, DATA_DIR, DiscoveredSource,
     Entry, Event, GlobalHit, MusicMeta, OpenUriResult, PairStatus, RecoveryPhraseDraft, Status,
     VaultStatus, worker,
 };
@@ -2245,8 +2245,8 @@ impl PearTube {
                         });
                     }
                     if is_rec {
-                        if let (Some(rec_id), Some((key, _, start_pos))) = (receiver_id, pending_cast) {
-                            if let Ok(st) = w.cast_play(&rec_id, &key, "auto", start_pos).await {
+                        if let (Some(rec_id), Some(target)) = (receiver_id, pending_cast) {
+                            if let Ok(st) = w.cast_play_target(&rec_id, &target, "auto").await {
                                 let _ = this.update(cx, |this, cx| {
                                     this.cast = st;
                                     this.cast_modal = None;
@@ -2397,7 +2397,11 @@ impl PearTube {
                 match outcome {
                     Ok((entry, ext_ctx)) => {
                         this.prepare_standalone_video_queue(VideoQueueItem::from_entry(entry.clone()));
-                        this.play_with_external(entry, 0, ext_ctx, window, cx);
+                        if this.cast.session.is_some() {
+                            this.cast_entry_or_sheet(entry, 0, window, cx);
+                        } else {
+                            this.play_with_external(entry, 0, ext_ctx, window, cx);
+                        }
                     }
                     Err(err) => {
                         this.unified_search.error = Some(err.into());
@@ -2573,7 +2577,7 @@ impl PearTube {
         let req_query = clean.clone();
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || {
-                client.browse_discover(&req_query, &["odysee", "peertube"], 12)
+                client.browse_discover(&req_query, &["youtube", "rumble", "odysee", "peertube"], 16)
             })
             .await;
             let outcome = match res {
@@ -4584,6 +4588,8 @@ impl PearTube {
             keychain::zeroize_string(&mut draft.mnemonic);
         }
         self.onboarding_phrase_confirmed = false;
+        self.pair_busy = false;
+        self.vault_busy = false;
         self.welcome_mode = WelcomeMode::Choice;
         self.pair_error = None;
         cx.notify();
@@ -4593,28 +4599,17 @@ impl PearTube {
         if self.pair_busy || self.vault_busy || !self.onboarding_phrase_confirmed {
             return;
         }
-        let Some(mut draft) = self.onboarding_phrase.take() else {
+        let Some(draft) = self.onboarding_phrase.as_ref() else {
             return;
         };
-        self.onboarding_phrase_confirmed = false;
+        let mut mnemonic = draft.mnemonic.clone();
+        let channel_key = draft.channel_key.clone();
         self.pair_busy = true;
         self.pair_error = None;
 
-        // Pass mnemonic strictly in memory once to initialize the node; the JS engine derives
-        // and stores ONLY masterSeed (never the 12 words), and we zeroize our copy immediately.
-        let mut mnemonic = std::mem::take(&mut draft.mnemonic);
-
-        self.settings.onboarding_completed = true;
-        self.settings.tracker.clear();
-        keychain::zeroize_string(&mut self.settings.mnemonic);
-        if let Err(err) = self.settings.save_for_vault(false) {
-            keychain::zeroize_string(&mut mnemonic);
-            self.pair_busy = false;
-            self.pair_error = Some(err.into());
-            cx.notify();
-            return;
-        }
         let mut boot_settings = self.settings.clone();
+        boot_settings.onboarding_completed = true;
+        boot_settings.tracker = channel_key.clone();
         boot_settings.mnemonic = mnemonic.clone();
         let dev_name = local_device_name();
         cx.notify();
@@ -4633,18 +4628,28 @@ impl PearTube {
                     return;
                 }
             };
-            let start_res = w.start(&boot_settings).await;
+            let start_res = w.start_founding(&boot_settings).await;
             keychain::zeroize_string(&mut boot_settings.mnemonic);
             if let Ok(st) = &start_res {
                 let _ = w.claim_device("", &mnemonic, &dev_name).await;
-                let linked_channel = st.channel.clone();
+                let linked_channel = if !st.channel.is_empty() {
+                    st.channel.clone()
+                } else {
+                    channel_key
+                };
                 keychain::zeroize_string(&mut mnemonic);
                 let _ = this.update_in(cx, |this, window, cx| {
+                    if let Some(mut old_draft) = this.onboarding_phrase.take() {
+                        keychain::zeroize_string(&mut old_draft.mnemonic);
+                    }
+                    this.onboarding_phrase_confirmed = false;
                     this.pair_busy = false;
+                    this.settings.onboarding_completed = true;
+                    keychain::zeroize_string(&mut this.settings.mnemonic);
                     if !linked_channel.is_empty() {
                         this.settings.tracker = linked_channel;
-                        let _ = this.settings.save_for_vault(false);
                     }
+                    let _ = this.settings.save_for_vault(false);
                     this.show_list(cx);
                     this.enable_keychain_vault(window, cx);
                 });
@@ -5872,7 +5877,23 @@ impl PearTube {
 
     // ---- TVs / Cast ----
 
-    pub fn open_cast_sheet(&mut self, pending_entry: Option<(String, String, u64)>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn pending_cast_for(&self, entry: &Entry, start_pos_ms: u64) -> CastPlayTarget {
+        let raw_url = entry.stream_url.trim();
+        let is_external = entry.source_kind == "external"
+            || entry.source_kind == "discover-video"
+            || !self.entries.iter().any(|e| e.key == entry.key);
+        let stream_url = (is_external && !raw_url.is_empty()).then(|| raw_url.to_string());
+        CastPlayTarget {
+            key: entry.key.clone(),
+            title: entry.title.clone(),
+            start_pos_ms,
+            stream_url,
+            id: (!entry.id.trim().is_empty()).then(|| entry.id.clone()),
+            size: entry.size,
+        }
+    }
+
+    pub fn open_cast_sheet(&mut self, pending_entry: Option<CastPlayTarget>, window: &mut Window, cx: &mut Context<Self>) {
         self.hood_open = false;
         self.add_modal = None;
         self.cast_modal = Some(CastSheetForm::new(pending_entry, window, cx));
@@ -6358,12 +6379,12 @@ impl PearTube {
     }
 
     pub fn cast_entry_or_sheet(&mut self, entry: Entry, start_pos_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.pending_cast_for(&entry, start_pos_ms);
         if let Some(sess) = &self.cast.session {
             let rec_id = sess.receiver_id.clone();
-            let key = entry.key.clone();
             cx.spawn(async move |this, cx| {
                 let Ok(w) = worker() else { return };
-                match w.cast_play(&rec_id, &key, "auto", start_pos_ms).await {
+                match w.cast_play_target(&rec_id, &target, "auto").await {
                     Ok(st) => {
                         let _ = this.update(cx, |this, cx| {
                             this.cast = st;
@@ -6381,10 +6402,9 @@ impl PearTube {
             && (self.cast.receivers[0].paired || self.cast.receivers[0].auth == "open")
         {
             let rec_id = self.cast.receivers[0].id.clone();
-            let key = entry.key.clone();
             cx.spawn(async move |this, cx| {
                 let Ok(w) = worker() else { return };
-                match w.cast_play(&rec_id, &key, "auto", start_pos_ms).await {
+                match w.cast_play_target(&rec_id, &target, "auto").await {
                     Ok(st) => {
                         let _ = this.update(cx, |this, cx| {
                             this.cast = st;
@@ -6398,7 +6418,7 @@ impl PearTube {
             })
             .detach();
         } else {
-            self.open_cast_sheet(Some((entry.key, entry.title, start_pos_ms)), window, cx);
+            self.open_cast_sheet(Some(target), window, cx);
         }
     }
 
@@ -6417,18 +6437,18 @@ impl PearTube {
 
     pub fn cast_to_receiver(&mut self, receiver_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let mut pending = self.cast_modal.as_ref().and_then(|f| f.pending_entry.clone());
-        if let (Some((p_key, _, p_pos)), Screen::Play(play)) = (&mut pending, &self.screen)
-            && play.read(cx).entry_key() == p_key
+        if let (Some(target), Screen::Play(play)) = (&mut pending, &self.screen)
+            && play.read(cx).entry_key() == target.key
         {
-            *p_pos = play.read(cx).current_position_ms();
+            target.start_pos_ms = play.read(cx).current_position_ms();
         }
-        let Some((key, _, start_pos)) = pending else {
+        let Some(target) = pending else {
             self.close_cast_modal(cx);
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
-            match w.cast_play(&receiver_id, &key, "auto", start_pos).await {
+            match w.cast_play_target(&receiver_id, &target, "auto").await {
                 Ok(st) => {
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.cast = st;
@@ -6688,7 +6708,8 @@ impl PearTube {
                 }
             }
             PlayEvent::Cast(entry, pos_ms) => {
-                self.open_cast_sheet(Some((entry.key.clone(), entry.title.clone(), *pos_ms)), window, cx);
+                let target = self.pending_cast_for(entry, *pos_ms);
+                self.open_cast_sheet(Some(target), window, cx);
             }
             PlayEvent::SaveExternal => {
                 self.save_active_external_stream(cx);
@@ -7333,7 +7354,13 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
         let _ = this.update(cx, |this, cx| {
             let prev_err = this.error.clone();
             match st {
-                Ok(status) => this.record_status_sample(status),
+                Ok(status) => {
+                    if this.error.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("Not started")) {
+                        this.error = None;
+                    }
+                    this.record_status_sample(status);
+                }
+                Err(err) if err.eq_ignore_ascii_case("Not started") => {}
                 Err(err) => this.error = Some(err.into()),
             }
             if this.error != prev_err {
@@ -7373,6 +7400,9 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
         }
         match (result.0, result.1) {
             (Ok(status), Ok(entries)) => {
+                if this.error.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("Not started")) {
+                    this.error = None;
+                }
                 this.record_status_sample(status);
                 if this.vault.configured && this.vault.locked {
                     this.clear_personal_memory_on_lock();
@@ -7397,7 +7427,11 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                     this.prefetch_album_covers(cx);
                 }
             }
-            (Err(err), _) | (_, Err(err)) => this.error = Some(err.into()),
+            (Err(err), _) | (_, Err(err)) => {
+                if !err.eq_ignore_ascii_case("Not started") {
+                    this.error = Some(err.into());
+                }
+            }
         }
         cx.notify();
     });
@@ -7688,6 +7722,24 @@ impl Render for PearTube {
                     } else if this.watch_cover_key.is_some() {
                         this.watch_cover_key = None;
                         cx.notify();
+                    } else if matches!(this.screen, Screen::Welcome) {
+                        match this.welcome_mode {
+                            WelcomeMode::ShowRecoveryPhrase => this.cancel_new_channel_onboarding(cx),
+                            WelcomeMode::LinkDevice => {
+                                this.pair_busy = false;
+                                this.pair_status.joining = None;
+                                this.welcome_mode = WelcomeMode::Choice;
+                                this.pair_error = None;
+                                cx.notify();
+                            }
+                            WelcomeMode::RecoveryPhrase => {
+                                this.pair_busy = false;
+                                this.welcome_mode = WelcomeMode::LinkDevice;
+                                this.pair_error = None;
+                                cx.notify();
+                            }
+                            WelcomeMode::Choice => {}
+                        }
                     } else if this.hood_open {
                         this.hood_open = false;
                         cx.notify();

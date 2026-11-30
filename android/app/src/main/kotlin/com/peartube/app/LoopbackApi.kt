@@ -417,16 +417,16 @@ data class YouTubeCandidate(
 
     companion object {
         fun from(json: JSONObject): YouTubeCandidate {
-            val videoId = json.optString("videoId").ifBlank { json.optString("id") }
-            val url = json.optString("url").ifBlank {
+            val videoId = optCleanString(json, "videoId").ifBlank { optCleanString(json, "id") }
+            val url = optCleanString(json, "url").ifBlank {
                 if (videoId.isNotBlank()) "https://www.youtube.com/watch?v=$videoId" else ""
             }
             return YouTubeCandidate(
                 videoId = videoId,
-                title = json.optString("title").ifBlank { videoId },
-                channel = json.optString("channel")
-                    .ifBlank { json.optString("author") }
-                    .ifBlank { json.optString("uploader") },
+                title = optCleanString(json, "title").ifBlank { videoId },
+                channel = optCleanString(json, "channel")
+                    .ifBlank { optCleanString(json, "author") }
+                    .ifBlank { optCleanString(json, "uploader") },
                 durationSec = optPositiveLong(json, "duration") ?: optPositiveLong(json, "length"),
                 url = url,
                 bitrateKbps = optPositiveInt(json, "bitrate") ?: 128,
@@ -445,14 +445,14 @@ data class SoundCloudCandidate(
 ) {
     companion object {
         fun from(json: JSONObject): SoundCloudCandidate = SoundCloudCandidate(
-            trackId = json.optString("trackId").ifBlank { json.optString("id") },
-            title = json.optString("title"),
-            artist = json.optString("artist")
-                .ifBlank { json.optString("author") }
-                .ifBlank { json.optString("uploader") },
-            album = json.optString("album"),
+            trackId = optCleanString(json, "trackId").ifBlank { optCleanString(json, "id") },
+            title = optCleanString(json, "title"),
+            artist = optCleanString(json, "artist")
+                .ifBlank { optCleanString(json, "author") }
+                .ifBlank { optCleanString(json, "uploader") },
+            album = optCleanString(json, "album"),
             durationSec = optPositiveLong(json, "duration") ?: optPositiveLong(json, "length"),
-            url = json.optString("url"),
+            url = optCleanString(json, "url"),
         )
     }
 }
@@ -463,16 +463,18 @@ data class RumbleCandidate(
     val channel: String = "",
     val durationSec: Long? = null,
     val url: String = "",
+    val thumbnail: String = "",
 ) {
     companion object {
         fun from(json: JSONObject): RumbleCandidate = RumbleCandidate(
-            rumbleId = json.optString("rumbleId").ifBlank { json.optString("id") },
-            title = json.optString("title"),
-            channel = json.optString("channel")
-                .ifBlank { json.optString("author") }
-                .ifBlank { json.optString("uploader") },
+            rumbleId = optCleanString(json, "rumbleId").ifBlank { optCleanString(json, "id") },
+            title = optCleanString(json, "title"),
+            channel = optCleanString(json, "channel")
+                .ifBlank { optCleanString(json, "author") }
+                .ifBlank { optCleanString(json, "uploader") },
             durationSec = optPositiveLong(json, "duration") ?: optPositiveLong(json, "length"),
-            url = json.optString("url"),
+            url = optCleanString(json, "url"),
+            thumbnail = optCleanString(json, "thumbnail"),
         )
     }
 }
@@ -1775,8 +1777,11 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     }
 }
 
-private fun optCleanString(json: JSONObject, key: String): String =
-    if (!json.has(key) || json.isNull(key)) "" else json.optString(key).trim()
+private fun optCleanString(json: JSONObject, key: String): String {
+    if (!json.has(key) || json.isNull(key)) return ""
+    val raw = json.optString(key).trim()
+    return if (raw.equals("null", ignoreCase = true)) "" else raw
+}
 
 private fun parseStringList(arr: JSONArray?): List<String> {
     if (arr == null || arr.length() == 0) return emptyList()

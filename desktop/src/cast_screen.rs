@@ -13,7 +13,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use peartube::worker::CastReceiver;
+use peartube::worker::{CastPlayTarget, CastReceiver};
 use serde_json::json;
 
 use crate::app::PearTube;
@@ -22,7 +22,7 @@ use crate::play::clock;
 use crate::theme::{ACCENT, BG, BRAND, CARD, CARD_ELEVATED, DANGER, DIM, INK, LINE};
 
 pub struct CastSheetForm {
-    pub pending_entry: Option<(String, String, u64)>,
+    pub pending_entry: Option<CastPlayTarget>,
     pub pair_input: Entity<InputState>,
     pub pairing_for_id: Option<String>,
     pub confirm_forget_id: Option<String>,
@@ -32,7 +32,7 @@ pub struct CastSheetForm {
 
 impl CastSheetForm {
     pub fn new(
-        pending_entry: Option<(String, String, u64)>,
+        pending_entry: Option<CastPlayTarget>,
         window: &mut Window,
         cx: &mut Context<PearTube>,
     ) -> Self {
@@ -67,10 +67,10 @@ impl PearTube {
         let receivers = self.cast.receivers.clone();
         let active_session = self.cast.session.clone();
         let headline = match &form.pending_entry {
-            Some((_, title, pos)) if *pos > 0 => {
-                format!("Play \"{title}\" on a TV ({})", clock(Duration::from_millis(*pos)))
+            Some(target) if target.start_pos_ms > 0 => {
+                format!("Play \"{}\" on a TV ({})", target.title, clock(Duration::from_millis(target.start_pos_ms)))
             }
-            Some((_, title, _)) => format!("Play \"{title}\" on a TV"),
+            Some(target) => format!("Play \"{}\" on a TV", target.title),
             None => "TVs".into(),
         };
 

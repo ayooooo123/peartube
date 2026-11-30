@@ -177,6 +177,9 @@ export async function openPeerApi ({
       info: (query, opts) => ubitInfo(query, { configDir: ubitConfigDir, ...opts }),
       download: (pageUrl, dir, opts) => downloadPage(pageUrl, dir, { configDir: ubitConfigDir, ...opts })
     },
+    rumble: {
+      info: (query, opts) => ubitInfo(query, { configDir: ubitConfigDir, ...opts })
+    },
     pluginsDir: null,
     pollIntervalMs: 0,
     onchange: emitUpdate,

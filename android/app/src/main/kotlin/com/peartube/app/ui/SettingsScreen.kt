@@ -266,12 +266,47 @@ fun SettingsScreen(model: AppModel) {
                     color = syncStatusColor,
                     fontSize = 13.sp,
                 )
-                val linkedWriters = identity?.writers.orEmpty()
-                val channelKey = identity?.channel.orEmpty()
+                val channelKey = identity?.channel.orEmpty().lowercase(java.util.Locale.ROOT)
+                val linkedWriters = remember(identity?.writers) {
+                    val byKey = LinkedHashMap<String, com.peartube.app.WriterInfo>()
+                    identity?.writers.orEmpty().forEach { w ->
+                        val k = w.key.lowercase(java.util.Locale.ROOT)
+                        val existing = byKey[k]
+                        if (existing == null) {
+                            byKey[k] = w
+                        } else {
+                            val bestAlias = when {
+                                existing.alias.isNotBlank() && !existing.alias.equals("primary", ignoreCase = true) -> existing.alias
+                                w.alias.isNotBlank() -> w.alias
+                                else -> existing.alias
+                            }
+                            byKey[k] = existing.copy(
+                                alias = bestAlias,
+                                role = if (w.role.equals("owner", ignoreCase = true)) w.role else existing.role,
+                                selfDevice = existing.selfDevice || w.selfDevice,
+                            )
+                        }
+                    }
+                    byKey.values.toList()
+                }
                 if (linkedWriters.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Linked devices", color = Dim, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text("Devices", color = Dim, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         linkedWriters.forEach { writer ->
+                            val isPrimary = writer.key.lowercase(java.util.Locale.ROOT) == channelKey
+                            val customAlias = writer.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
+                            val label = when {
+                                customAlias != null -> customAlias
+                                writer.selfDevice -> "This device"
+                                isPrimary -> "Primary device"
+                                else -> "Linked device (${writer.key.take(6)})"
+                            }
+                            val subtitle = when {
+                                writer.selfDevice && isPrimary -> "This device · Primary"
+                                writer.selfDevice -> "This device · Linked"
+                                isPrimary -> "Primary device"
+                                else -> "Linked device"
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -281,20 +316,19 @@ fun SettingsScreen(model: AppModel) {
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(Modifier.weight(1f)) {
-                                    val label = writer.alias.ifBlank { "Device ${writer.key.take(8)}" }
                                     Text(
-                                        text = if (writer.selfDevice) "$label (this device)" else label,
+                                        text = label,
                                         color = Ink,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
-                                        text = "${writer.role} · ${writer.key.take(10)}…",
+                                        text = subtitle,
                                         color = Dim,
                                         fontSize = 12.sp,
                                     )
                                 }
-                                if (writer.key != channelKey && !writer.selfDevice) {
+                                if (!isPrimary && !writer.selfDevice) {
                                     TextButton(onClick = { model.revokeLinkedWriter(writer.key) }) {
                                         Text("Remove", color = Danger, fontSize = 13.sp)
                                     }
@@ -304,14 +338,14 @@ fun SettingsScreen(model: AppModel) {
                     }
                 }
                 PrimaryBrandButton(
-                    text = if (pairBusy) "Preparing invite…" else "Add a device",
+                    text = if (pairBusy) "Preparing invite…" else "Link a new device",
                     icon = DevicesIcon,
                     enabled = !pairBusy,
                     onClick = { model.startAddDevice() },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 QuietActionButton(
-                    text = "Link to another device",
+                    text = "Join another device…",
                     icon = QrCodeScannerIcon,
                     enabled = !pairBusy,
                     onClick = { model.openLinkDeviceSheet() },

@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod external_api;
 pub mod keychain;
 pub mod playback;
+pub mod search_rank;
 pub mod settings;
 #[forbid(unsafe_code)]
 pub mod soundfont;

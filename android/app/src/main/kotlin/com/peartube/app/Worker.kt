@@ -88,6 +88,7 @@ class Worker(context: Context) {
         settings: Settings,
         masterSeed: String? = null,
         vaultKey: String? = null,
+        found: Boolean = false,
     ): Status {
         val hasSeed = !masterSeed.isNullOrBlank()
         val legacyPreSynced = settings.tracker.isEmpty() && settings.mnemonic.isEmpty() && !hasSeed && settings.sources.size == 1 &&
@@ -98,10 +99,12 @@ class Worker(context: Context) {
             runCatching { File(storeDir, "trackers/default").deleteRecursively() }
             runCatching { File(storeDir, "trackers/channels").deleteRecursively() }
         }
+        val settingsJson = effectiveSettings.toJson()
+        if (found) settingsJson.put("found", true)
         val params = JSONObject()
             .put("trackersDir", File(storeDir, "trackers").path)
             .put("defaultFolder", "channels-v2")
-            .put("settings", effectiveSettings.toJson())
+            .put("settings", settingsJson)
         if (!masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)
         if (!vaultKey.isNullOrBlank()) params.put("vaultKey", vaultKey)
         return Status.from(call("start", params) as JSONObject)
@@ -273,7 +276,16 @@ class Worker(context: Context) {
     suspend fun castRemove(id: String): CastStatus =
         CastStatus.from(call("castRemove", JSONObject().put("id", id)) as? JSONObject)
 
-    suspend fun castPlay(receiverId: String, key: String, preferMode: String = "auto", startPositionMs: Long = 0L): CastStatus =
+    suspend fun castPlay(
+        receiverId: String,
+        key: String,
+        preferMode: String = "auto",
+        startPositionMs: Long = 0L,
+        streamUrl: String = "",
+        title: String = "",
+        id: String = "",
+        size: Long = 0L,
+    ): CastStatus =
         CastStatus.from(
             call(
                 "castPlay",
@@ -281,7 +293,15 @@ class Worker(context: Context) {
                     .put("receiverId", receiverId)
                     .put("key", key)
                     .put("preferMode", preferMode)
-                    .put("startPositionMs", startPositionMs),
+                    .put("startPositionMs", startPositionMs)
+                    .apply {
+                        if (streamUrl.isNotBlank()) {
+                            put("streamUrl", streamUrl)
+                            if (title.isNotBlank()) put("title", title)
+                            if (id.isNotBlank()) put("id", id)
+                            if (size > 0L) put("size", size)
+                        }
+                    },
             ) as? JSONObject,
         )
 

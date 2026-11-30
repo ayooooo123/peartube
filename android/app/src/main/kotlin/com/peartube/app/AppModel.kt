@@ -765,6 +765,7 @@ class AppModel(private val app: Application) {
     val castReconnecting = MutableStateFlow(false)
     val lastCastSession = MutableStateFlow<CastSession?>(null)
     val pendingCast = MutableStateFlow<PendingCast?>(null)
+    private var lastCastEntry: Entry? = null
     val selectedCastReceiver = MutableStateFlow<CastReceiver?>(null)
     private var stickyCastReceiverId: String? = null
     private var castReconnectJob: Job? = null
@@ -1062,26 +1063,26 @@ class AppModel(private val app: Application) {
         if (onboardingBusy.value) return
         val phrase = draft.mnemonic
         val channelKey = draft.channelKey
-        // Clear the 12-word phrase from reactive UI state immediately — it is shown once only.
-        _onboardingPhrase.value = null
         onboardingBusy.value = true
         onboardingError.value = null
         scope.launch {
             try {
                 val base = settings.value
                 val startSettings = base.copy(tracker = channelKey, mnemonic = phrase)
-                val started = worker.start(startSettings)
+                val started = worker.start(startSettings, found = true)
                 val finalChannel = channelKey.ifBlank { started.channel }
                 runCatching { worker.claimDevice(mnemonic = phrase, alias = defaultDeviceName()) }
                 val cleanSettings = base.copy(tracker = finalChannel, mnemonic = "")
                 saveSettingsToDisk(cleanSettings)
                 settings.value = cleanSettings
+                _onboardingPhrase.value = null
                 markOnboardingCompleted()
                 refresh()
                 if (activity != null && vaultKeychain.canAuthenticate()) {
                     enableBiometricVault(activity)
                 }
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 val msg = e.message ?: "Could not create channel."
                 onboardingError.value = msg
                 error.value = msg
@@ -1569,7 +1570,12 @@ class AppModel(private val app: Application) {
             clearVideoQueueInternal()
         }
         if (entry.sourceKind == "external") {
-            openVideo(entry, startPositionMs, externalPlayback = activeExternalPlayback.value)
+            val receiver = if (localOnly) null else (cast.value.session?.receiverId ?: selectedCastReceiver.value?.id)
+            if (receiver != null && entry.streamUrl.isNotBlank()) {
+                castEntryToReceiver(receiver, entry, startPositionMs ?: 0L)
+            } else {
+                openVideo(entry, startPositionMs, externalPlayback = activeExternalPlayback.value)
+            }
             return
         }
         scope.launch {
@@ -2748,7 +2754,17 @@ class AppModel(private val app: Application) {
         selectedCastReceiver.value = receiver
         val pending = pendingCast.value
         if (pending != null) {
-            castToReceiver(receiver.id, pending.entryKey, "auto", pending.startPositionMs)
+            lastCastEntry = pending.entry
+            castToReceiver(
+                receiverId = receiver.id,
+                key = pending.entryKey,
+                preferMode = "auto",
+                startPositionMs = pending.startPositionMs,
+                streamUrl = pending.streamUrl,
+                title = pending.title,
+                id = pending.id,
+                size = pending.size,
+            )
         } else {
             showTvsDialog.value = false
             notice.value = "Ready on ${receiver.name}"
@@ -2766,18 +2782,23 @@ class AppModel(private val app: Application) {
         val pending = pendingCast.value ?: return
         pendingCast.value = null
         showTvsDialog.value = false
-        val entry = entries.value.firstOrNull { it.key == pending.entryKey } ?: return
+        val entry = entries.value.firstOrNull { it.key == pending.entryKey }
+            ?: pending.entry
+            ?: return
         playEntry(entry, localOnly = true)
     }
 
     fun switchCastToPhone() {
         val session = cast.value.session ?: lastCastSession.value ?: return
-        val entry = entries.value.firstOrNull { it.key == session.state.entry?.key } ?: return
+        val castKey = session.state.entry?.key
+        val entry = entries.value.firstOrNull { it.key == castKey }
+            ?: lastCastEntry?.takeIf { castKey.isNullOrBlank() || it.key == castKey }
+            ?: return
         recordWatchProgress(entry, session.state.positionMs, session.state.durationMs)
         selectedCastReceiver.value = null
         stopCasting()
         showTvsDialog.value = false
-        openVideo(entry)
+        openVideo(entry, startPositionMs = session.state.positionMs.takeIf { it > 0L })
     }
 
     @Volatile var inForeground: Boolean = true
@@ -3440,24 +3461,62 @@ class AppModel(private val app: Application) {
     private val globalLive: Boolean
         get() = global.value.let { !it.busy && it.askedAt > 0 && System.currentTimeMillis() - it.askedAt < 60_000 }
 
+    private fun castStreamUrlForEntry(entry: Entry): String {
+        val raw = entry.streamUrl.trim()
+        if (raw.isEmpty()) return ""
+        val isExternal = entry.sourceKind == "external" || entries.value.none { it.key == entry.key }
+        return if (isExternal) raw else ""
+    }
+
+    private fun pendingCastForEntry(entry: Entry, startPositionMs: Long): PendingCast =
+        PendingCast(
+            entryKey = entry.key,
+            title = entry.title,
+            startPositionMs = startPositionMs,
+            streamUrl = castStreamUrlForEntry(entry),
+            id = entry.id,
+            size = entry.size,
+            entry = entry,
+        )
+
+    private fun castEntryToReceiver(receiverId: String, entry: Entry, startPositionMs: Long) {
+        lastCastEntry = entry
+        castToReceiver(
+            receiverId = receiverId,
+            key = entry.key,
+            preferMode = "auto",
+            startPositionMs = startPositionMs,
+            streamUrl = castStreamUrlForEntry(entry),
+            title = entry.title,
+            id = entry.id,
+            size = entry.size,
+        )
+    }
+
     fun castEntryOrSheet(entry: Entry, startPositionMs: Long = 0L) {
         val activeId = cast.value.session?.receiverId ?: selectedCastReceiver.value?.id
         if (activeId != null) {
-            castToReceiver(activeId, entry.key, "auto", startPositionMs)
+            castEntryToReceiver(activeId, entry, startPositionMs)
         } else {
-            pendingCast.value = PendingCast(entry.key, entry.title, startPositionMs)
+            pendingCast.value = pendingCastForEntry(entry, startPositionMs)
             showTvsDialog.value = true
         }
     }
 
     fun openTvsPickerForEntry(entry: Entry, startPositionMs: Long = 0L) {
-        pendingCast.value = PendingCast(entry.key, entry.title, startPositionMs)
+        pendingCast.value = pendingCastForEntry(entry, startPositionMs)
         showTvsDialog.value = true
     }
 
     fun refreshCast() {
         scope.launch {
-            runCatching { worker.castStatus() }.onSuccess { handleCastStatusUpdate(it) }.onFailure { error.value = it.message }
+            runCatching { worker.castStatus() }
+                .onSuccess { handleCastStatusUpdate(it) }
+                .onFailure { err ->
+                    if (err.message?.contains("Not started", ignoreCase = true) != true) {
+                        error.value = err.message
+                    }
+                }
         }
     }
 
@@ -3519,19 +3578,39 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun castToReceiver(receiverId: String, key: String, preferMode: String = "auto", startPositionMs: Long = 0L) {
+    fun castToReceiver(
+        receiverId: String,
+        key: String,
+        preferMode: String = "auto",
+        startPositionMs: Long = 0L,
+        streamUrl: String = "",
+        title: String = "",
+        id: String = "",
+        size: Long = 0L,
+    ) {
         castReconnectJob?.cancel()
         castReconnectJob = null
         castReconnecting.value = false
         stickyCastReceiverId = receiverId
         scope.launch {
             try {
-                val result = worker.castPlay(receiverId, key, preferMode, startPositionMs)
+                val result = worker.castPlay(
+                    receiverId = receiverId,
+                    key = key,
+                    preferMode = preferMode,
+                    startPositionMs = startPositionMs,
+                    streamUrl = streamUrl,
+                    title = title,
+                    id = id,
+                    size = size,
+                )
                 result.receivers.firstOrNull { it.id == receiverId }?.let { selectedCastReceiver.value = it }
                 handleCastStatusUpdate(result)
                 pendingCast.value = null
                 showTvsDialog.value = false
                 if (activeVideo.value != null || screen.value is Screen.Play) closeVideo()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (cast.value.session == null && lastCastSession.value == null) {
                     clearStickyCast()
@@ -4464,6 +4543,7 @@ class AppModel(private val app: Application) {
         recordRecentSearch(q)
         searchGlobal(q)
         searchSources(q, selectedSources.value)
+        searchExternalVideoSources(q)
         searchUnifiedExternal(q)
     }
 
@@ -4549,8 +4629,8 @@ class AppModel(private val app: Application) {
         searchExternalVideosJob = scope.launch {
             val res = loopbackApi.browseDiscover(
                 query = q,
-                sources = listOf("odysee", "peertube"),
-                limit = 12,
+                sources = listOf("youtube", "rumble", "odysee", "peertube"),
+                limit = 16,
             )
             if (searchExternalVideosQuery != q) return@launch
             res.onSuccess { parsed ->
@@ -5251,15 +5331,14 @@ class AppModel(private val app: Application) {
         return "$baseApiUrl$path"
     }
 
-    fun playExternalVideoStream(
+    private fun resolveExternalVideoSelection(
         watch: DiscoverWatchResult,
         qualityId: String? = null,
-        startMs: Long = 0L,
-    ) {
+    ): Pair<Entry, ActiveExternalPlayback>? {
         val base = status.value?.apiUrl?.trim()?.trimEnd('/')
         if (base.isNullOrEmpty()) {
             notice.value = "The local peer engine is still starting. Wait a moment and try again."
-            return
+            return null
         }
         val requested = qualityId?.trim()?.takeIf { it.isNotEmpty() }
             ?: _externalVideoQuality.value?.trim()?.takeIf { it.isNotEmpty() }
@@ -5296,7 +5375,7 @@ class AppModel(private val app: Application) {
             val fallbackUrl = resolveLoopbackStreamUrl(base, watch.streamUrl)
             if (fallbackUrl.isEmpty()) {
                 notice.value = "No playable stream URL available for this video."
-                return
+                return null
             }
             Entry(
                 key = "discover-watch:${watch.id}:${requested.ifBlank { "default" }}",
@@ -5330,11 +5409,34 @@ class AppModel(private val app: Application) {
             selectedQualityId = activeQualityId,
             discoverChapters = watch.chapters,
         )
+        return selectedEntry to session
+    }
+
+    fun playExternalVideoStream(
+        watch: DiscoverWatchResult,
+        qualityId: String? = null,
+        startMs: Long = 0L,
+    ) {
+        val (selectedEntry, session) = resolveExternalVideoSelection(watch, qualityId) ?: return
+        val receiver = cast.value.session?.receiverId ?: selectedCastReceiver.value?.id
+        if (receiver != null && selectedEntry.streamUrl.isNotBlank()) {
+            castEntryToReceiver(receiver, selectedEntry, startMs)
+            return
+        }
         openVideo(
             entry = selectedEntry,
             startPositionMs = startMs.takeIf { it > 0L },
             externalPlayback = session,
         )
+    }
+
+    fun castExternalVideoStream(
+        watch: DiscoverWatchResult,
+        qualityId: String? = null,
+        startMs: Long = 0L,
+    ) {
+        val (selectedEntry, _) = resolveExternalVideoSelection(watch, qualityId) ?: return
+        openTvsPickerForEntry(selectedEntry, startMs)
     }
 
     fun switchExternalVideoQuality(
@@ -5860,6 +5962,8 @@ class AppModel(private val app: Application) {
 
     fun closeLinkDeviceSheet() {
         showLinkDeviceSheet.value = false
+        pairBusy.value = false
+        pairStatus.value = pairStatus.value.copy(joining = null)
         pairError.value = null
     }
 
@@ -7460,6 +7564,13 @@ class AppModel(private val app: Application) {
             retryAttempt = 0,
             fallbackAttempt = fallbackAttempt,
         )
+        if (!isRecovery && !preserveMode) {
+            val receiver = cast.value.session?.receiverId ?: selectedCastReceiver.value?.id
+            if (receiver != null && entry.streamUrl.isNotBlank()) {
+                castEntryToReceiver(receiver, entry, startPositionMs ?: 0L)
+                return
+            }
+        }
         openVideo(
             entry = entry,
             startPositionMs = startPositionMs,
@@ -7526,7 +7637,12 @@ class AppModel(private val app: Application) {
                 }
             }
         } catch (e: Exception) {
-            error.value = e.message
+            if (e is CancellationException) throw e
+            val msg = e.message.orEmpty()
+            // Ignore expected pre-start / pre-vault-unlock engine replies during cold startup.
+            if (!msg.contains("Not started", ignoreCase = true)) {
+                error.value = e.message
+            }
         }
     }
 }

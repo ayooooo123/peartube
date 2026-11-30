@@ -2030,11 +2030,8 @@ impl PearTube {
                         .icon(Icon::new(Lucide::Tv))
                         .label("Play on a TV")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_cast_sheet(
-                                Some((cast_e.key.clone(), cast_e.title.clone(), resume_pos)),
-                                window,
-                                cx,
-                            );
+                            let target = this.pending_cast_for(&cast_e, resume_pos);
+                            this.open_cast_sheet(Some(target), window, cx);
                         })),
                 )
             })
@@ -2236,11 +2233,8 @@ impl PearTube {
                         .small()
                         .label("Play on a TV")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_cast_sheet(
-                                Some((cast_e.key.clone(), cast_e.title.clone(), resume_pos)),
-                                window,
-                                cx,
-                            );
+                            let target = this.pending_cast_for(&cast_e, resume_pos);
+                            this.open_cast_sheet(Some(target), window, cx);
                         })),
                 )
                 .child(if is_downloading {

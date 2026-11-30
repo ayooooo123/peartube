@@ -215,6 +215,11 @@ impl PearTube {
             return;
         }
 
+        if self.cast.session.is_some() {
+            self.cast_entry_or_sheet(selected_entry, start_ms, window, cx);
+            return;
+        }
+
         let in_lib = self.ext_video_library_status(&video) == DiscoverItemStatus::InLibrary;
         let ext_ctx = ExternalPlayContext {
             token: video.webpage_url.clone(),
@@ -242,6 +247,43 @@ impl PearTube {
             window,
             cx,
         );
+    }
+
+    pub fn cast_external_video(
+        &mut self,
+        quality_override: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(video) = self.ext_video.clone() else {
+            return;
+        };
+        let Some(client) = self.api_client() else {
+            self.fail("Local engine is not ready yet.".into(), cx);
+            return;
+        };
+        let target_qid = quality_override
+            .filter(|q| !q.trim().is_empty())
+            .or_else(|| self.ext_video_quality.clone())
+            .unwrap_or_else(|| video.selected_quality.clone());
+        let selected_opt = video
+            .qualities
+            .iter()
+            .find(|q| q.id.eq_ignore_ascii_case(&target_qid))
+            .or_else(|| video.qualities.first());
+        let selected_entry = match selected_opt {
+            Some(q) => {
+                self.ext_video_quality = Some(q.id.clone());
+                quality_to_entry(&video, q, &client)
+            }
+            None => fallback_watch_entry(&video, &client),
+        };
+        if selected_entry.stream_url.trim().is_empty() {
+            self.fail("No playable stream URL available for this video.".into(), cx);
+            return;
+        }
+        let target = self.pending_cast_for(&selected_entry, 0);
+        self.open_cast_sheet(Some(target), window, cx);
     }
 
     pub fn open_creator_channel(
@@ -807,6 +849,15 @@ impl PearTube {
                     .label("Watch")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.play_external_video_at(0, None, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("ext-vid-action-cast")
+                    .ghost()
+                    .icon(Icon::new(Lucide::Tv))
+                    .label("Cast to TV")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.cast_external_video(None, window, cx);
                     })),
             )
             .child(match status {

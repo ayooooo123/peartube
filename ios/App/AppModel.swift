@@ -3524,7 +3524,15 @@ final class AppModel: ObservableObject {
     }
     func castPlay(receiver: String, entry: MediaEntry, position: Double) async {
         do {
-            _ = try await castRequest("castPlay", ["receiverId": receiver, "key": entry.key, "preferMode": "auto", "startPositionMs": position])
+            var payload: [String: Any] = ["receiverId": receiver, "key": entry.key, "preferMode": "auto", "startPositionMs": position]
+            let streamURL = entry.streamURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !streamURL.isEmpty && !entries.contains(where: { $0.key == entry.key }) {
+                payload["streamUrl"] = streamURL
+                payload["title"] = entry.title
+                payload["id"] = entry.mediaID
+                if entry.size > 0 { payload["size"] = entry.size }
+            }
+            _ = try await castRequest("castPlay", payload)
             recordProgress(force: true); player.close(deactivateAudioSession: !music.isPlaying); pendingCast = nil; showCast = false; selectedReceiver = receiver
         } catch { self.error = error.localizedDescription }
     }

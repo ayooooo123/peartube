@@ -1101,6 +1101,16 @@ pub fn release_unused_memory() {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CastPlayTarget {
+    pub key: String,
+    pub title: String,
+    pub start_pos_ms: u64,
+    pub stream_url: Option<String>,
+    pub id: Option<String>,
+    pub size: u64,
+}
+
 impl Worker {
     fn spawn() -> Result<Worker, String> {
         let shared = Arc::new(Shared::default());
@@ -1126,6 +1136,21 @@ impl Worker {
 
     pub async fn start(&self, settings: &Settings) -> Result<Status, String> {
         self.start_with_options(settings, None, None, false).await
+    }
+
+    pub async fn start_founding(&self, settings: &Settings) -> Result<Status, String> {
+        let default_folder = resolve_default_folder(settings, None, has_linked_account_storage());
+        let mut settings_json = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+        if let Some(obj) = settings_json.as_object_mut() {
+            obj.insert("found".to_string(), json!(true));
+        }
+        let params = json!({
+            "trackersDir": STORE_DIR.join("trackers").to_string_lossy(),
+            "defaultFolder": default_folder,
+            "settings": settings_json,
+            "useReceiverKey": false,
+        });
+        parse(self.call("start", params).await?)
     }
 
     pub async fn start_with_seed(&self, settings: &Settings, master_seed: Option<&str>) -> Result<Status, String> {
@@ -1307,18 +1332,45 @@ impl Worker {
     }
 
     pub async fn cast_play(&self, receiver_id: &str, key: &str, prefer_mode: &str, start_position_ms: u64) -> Result<CastStatus, String> {
-        parse(
-            self.call(
-                "castPlay",
-                json!({
-                    "receiverId": receiver_id,
-                    "key": key,
-                    "preferMode": prefer_mode,
-                    "startPositionMs": start_position_ms,
-                }),
-            )
-            .await?,
+        self.cast_play_target(
+            receiver_id,
+            &CastPlayTarget {
+                key: key.to_string(),
+                start_pos_ms: start_position_ms,
+                ..CastPlayTarget::default()
+            },
+            prefer_mode,
         )
+        .await
+    }
+
+    pub async fn cast_play_target(
+        &self,
+        receiver_id: &str,
+        target: &CastPlayTarget,
+        prefer_mode: &str,
+    ) -> Result<CastStatus, String> {
+        let mut params = json!({
+            "receiverId": receiver_id,
+            "key": target.key,
+            "preferMode": prefer_mode,
+            "startPositionMs": target.start_pos_ms,
+        });
+        if let Some(url) = target.stream_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("streamUrl".into(), json!(url));
+            if !target.title.trim().is_empty() {
+                obj.insert("title".into(), json!(target.title));
+            }
+            if let Some(id) = target.id.as_deref().map(str::trim).filter(|i| !i.is_empty()) {
+                obj.insert("id".into(), json!(id));
+            }
+            if target.size > 0 {
+                obj.insert("size".into(), json!(target.size));
+            }
+        }
+        parse(self.call("castPlay", params).await?)
     }
 
     pub async fn cast_control(&self, params: Value) -> Result<CastStatus, String> {

@@ -342,6 +342,7 @@ fun LinkDeviceSheet(
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
         if (scanner) {
+            androidx.activity.compose.BackHandler { scanner = false }
             QrScannerView(
                 onScanned = { scanned ->
                     scanner = false
@@ -406,6 +407,15 @@ fun LinkDeviceSheet(
                                 fontSize = 13.sp,
                             )
                         }
+                        QuietActionButton(
+                            text = "Cancel & go back",
+                            onClick = {
+                                model.pairBusy.value = false
+                                model.pairStatus.value = model.pairStatus.value.copy(joining = null)
+                                model.pairError.value = null
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
                 } else {
                     Text(

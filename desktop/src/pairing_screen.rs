@@ -369,7 +369,6 @@ impl PearTube {
                         Button::new("welcome-show-phrase-back")
                             .ghost()
                             .small()
-                            .disabled(busy)
                             .icon(Icon::new(Lucide::ChevronLeft))
                             .label("Back")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -613,6 +612,8 @@ impl PearTube {
                             .icon(Icon::new(Lucide::ChevronLeft))
                             .label("Back")
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.pair_busy = false;
+                                this.pair_status.joining = None;
                                 this.welcome_mode = WelcomeMode::Choice;
                                 this.pair_error = None;
                                 cx.notify();
@@ -680,6 +681,7 @@ impl PearTube {
                             .icon(Icon::new(Lucide::ChevronLeft))
                             .label("Back to Invite Code")
                             .on_click(cx.listener(|this, _, window, cx| {
+                                this.pair_busy = false;
                                 this.welcome_mode = WelcomeMode::LinkDevice;
                                 this.pair_error = None;
                                 window.focus(&this.pair_code_input.read(cx).focus_handle(cx), cx);
@@ -805,24 +807,45 @@ impl PearTube {
             .when_some(self.pair_error.clone(), |card, err| {
                 card.child(div().text_xs().text_color(rgb(DANGER)).child(err))
             })
-            // Linked devices list
+            // Linked devices list (deduplicated by key, Keet-style human labels)
             .when(!writers.is_empty(), |card| {
-                let ch_hex = channel.clone();
-                let rows: Vec<_> = writers
+                let ch_hex = channel.to_lowercase();
+                let mut deduped: Vec<peartube::worker::WriterInfo> = Vec::with_capacity(writers.len());
+                for w in writers {
+                    let key_low = w.key.to_lowercase();
+                    if let Some(existing) = deduped.iter_mut().find(|e| e.key.to_lowercase() == key_low) {
+                        if existing.alias.is_empty() || existing.alias.eq_ignore_ascii_case("primary") {
+                            if !w.alias.is_empty() {
+                                existing.alias = w.alias;
+                            }
+                        }
+                        if w.role.eq_ignore_ascii_case("owner") {
+                            existing.role = w.role;
+                        }
+                        existing.self_device = existing.self_device || w.self_device;
+                    } else {
+                        deduped.push(w);
+                    }
+                }
+                let rows: Vec<_> = deduped
                     .into_iter()
                     .map(|w| {
-                        let name = if !w.alias.is_empty() {
-                            w.alias.clone()
-                        } else {
-                            short_hex(&w.key)
+                        let is_primary = w.key.to_lowercase() == ch_hex;
+                        let custom_alias = (!w.alias.is_empty() && !w.alias.eq_ignore_ascii_case("primary"))
+                            .then_some(w.alias.as_str());
+                        let name = match custom_alias {
+                            Some(a) => a.to_string(),
+                            None if w.self_device => "This Mac".to_string(),
+                            None if is_primary => "Primary device".to_string(),
+                            None => format!("Linked device ({})", &w.key[..w.key.len().min(6)]),
                         };
-                        let role_txt = if w.role.is_empty() { "owner".to_string() } else { w.role.clone() };
-                        let subtitle = if w.self_device {
-                            format!("{role_txt} · this Mac · {}", short_hex(&w.key))
-                        } else {
-                            format!("{role_txt} · {}", short_hex(&w.key))
+                        let subtitle = match (w.self_device, is_primary) {
+                            (true, true) => "This Mac · Primary".to_string(),
+                            (true, false) => "This Mac · Linked".to_string(),
+                            (false, true) => "Primary device".to_string(),
+                            (false, false) => "Linked device".to_string(),
                         };
-                        let can_revoke = w.key != ch_hex && !w.self_device;
+                        let can_revoke = !is_primary && !w.self_device;
                         let wk = w.key.clone();
                         h_flex()
                             .justify_between()
@@ -844,7 +867,7 @@ impl PearTube {
                                     Button::new(SharedString::from(format!("settings-revoke-writer-{}", w.key)))
                                         .ghost()
                                         .small()
-                                        .label("Revoke")
+                                        .label("Remove")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.revoke_linked_writer(wk.clone(), cx);
                                         })),
@@ -860,7 +883,7 @@ impl PearTube {
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(DIM))
-                                .child("Linked Devices"),
+                                .child("Devices"),
                         )
                         .children(rows),
                 )
@@ -881,7 +904,7 @@ impl PearTube {
                             } else if self.pair_busy {
                                 "Starting…"
                             } else {
-                                "Add a device"
+                                "Link a new device"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.start_device_pairing(cx);
@@ -892,9 +915,9 @@ impl PearTube {
                             .small()
                             .ghost()
                             .label(if self.settings_link_open {
-                                "Hide Link Form"
+                                "Cancel"
                             } else {
-                                "Link to another device"
+                                "Join another device…"
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.settings_link_open = !this.settings_link_open;

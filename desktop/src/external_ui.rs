@@ -820,7 +820,11 @@ impl PearTube {
                 match outcome {
                     Ok((entry, ext_ctx)) => {
                         this.sources_picker = None;
-                        this.play_with_external(entry, 0, ext_ctx, window, cx);
+                        if this.cast.session.is_some() {
+                            this.cast_entry_or_sheet(entry, 0, window, cx);
+                        } else {
+                            this.play_with_external(entry, 0, ext_ctx, window, cx);
+                        }
                     }
                     Err(err) => {
                         this.error = Some(err.into());
@@ -925,7 +929,11 @@ impl PearTube {
                     Ok((entry, ext_ctx)) => {
                         this.sources_picker = None;
                         this.prepare_standalone_video_queue(VideoQueueItem::from_entry(entry.clone()));
-                        this.play_with_external(entry, 0, ext_ctx, window, cx);
+                        if this.cast.session.is_some() {
+                            this.cast_entry_or_sheet(entry, 0, window, cx);
+                        } else {
+                            this.play_with_external(entry, 0, ext_ctx, window, cx);
+                        }
                     }
                     Err(err) => {
                         if let Some(p) = &mut this.sources_picker {
@@ -1366,15 +1374,35 @@ impl PearTube {
         let cat = &self.external_catalog;
         let asked = cat.search_query.eq_ignore_ascii_case(typed);
         let q_click = typed.to_string();
-        let combined: Vec<&CatalogBrowseItem> = if asked {
+        let mut scored: Vec<(&CatalogBrowseItem, f64)> = if asked {
             cat.search_movies
                 .iter()
-                .take(6)
-                .chain(cat.search_series.iter().take(6))
+                .chain(cat.search_series.iter())
+                .enumerate()
+                .map(|(idx, item)| {
+                    let yr = item.year.map(|y| y.to_string()).unwrap_or_default();
+                    let rel = crate::search_rank::text_relevance(typed, &item.title, &yr);
+                    let base_rel = if rel > 0.0 {
+                        rel
+                    } else {
+                        (30.0 - (idx as f64) * 2.0).max(14.0)
+                    };
+                    let pop = crate::search_rank::catalog_popularity_bonus(
+                        (!item.rating.is_empty()).then_some(item.rating.as_str()),
+                        !item.poster.is_empty(),
+                        !item.backdrop.is_empty(),
+                        item.year,
+                        item.in_library,
+                        item.saved_locally,
+                    );
+                    (item, base_rel + pop - (idx as f64) * 0.45)
+                })
                 .collect()
         } else {
             Vec::new()
         };
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let combined: Vec<&CatalogBrowseItem> = scored.into_iter().take(12).map(|(item, _)| item).collect();
         let combined_empty = combined.is_empty();
 
         v_flex()

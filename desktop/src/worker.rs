@@ -1313,6 +1313,9 @@ impl Worker {
     pub async fn revoke_writer(&self, writer: &str, purge_entries: bool) -> Result<(), String> {
         self.call("revokeWriter", json!({ "writer": writer, "purgeEntries": purge_entries })).await.map(drop)
     }
+    pub async fn rename_writer(&self, writer: &str, name: &str) -> Result<(), String> {
+        self.call("renameWriter", json!({ "writer": writer, "name": name })).await.map(drop)
+    }
     pub async fn rotate_epoch(&self) -> Result<Value, String> {
         self.call("rotateEpoch", json!({})).await
     }

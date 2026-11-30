@@ -286,6 +286,8 @@ pub struct PearTube {
     pub pair_error: Option<SharedString>,
     pub pair_code_input: Entity<InputState>,
     pub recovery_phrase_input: Entity<InputState>,
+    pub rename_writer_target: Option<String>,
+    pub rename_writer_input: Entity<InputState>,
     pub pending_local_migration: Option<PendingLocalMigration>,
     pub onboarding_phrase: Option<RecoveryPhraseDraft>,
     pub onboarding_phrase_confirmed: bool,
@@ -424,6 +426,7 @@ pub struct PearTube {
     _discover_music: Subscription,
     _pair_code_sub: Subscription,
     _recovery_phrase_sub: Subscription,
+    _rename_writer_sub: Subscription,
 }
 
 pub fn watch_progress_for<'a>(
@@ -606,6 +609,8 @@ struct AppInputs {
     pair_code_sub: Subscription,
     recovery_phrase_input: Entity<InputState>,
     recovery_phrase_sub: Subscription,
+    rename_writer_input: Entity<InputState>,
+    rename_writer_sub: Subscription,
 }
 
 impl PearTube {
@@ -717,6 +722,19 @@ impl PearTube {
             },
         );
 
+        let rename_writer_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Device name (e.g. Living Room Mac)")
+        });
+        let rename_writer_sub = cx.subscribe_in(
+            &rename_writer_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.confirm_rename_writer(window, cx);
+                }
+            },
+        );
+
         AppInputs {
             search,
             search_sub,
@@ -734,6 +752,8 @@ impl PearTube {
             pair_code_sub,
             recovery_phrase_input,
             recovery_phrase_sub,
+            rename_writer_input,
+            rename_writer_sub,
         }
     }
 
@@ -767,6 +787,8 @@ impl PearTube {
             pair_error: None,
             pair_code_input: inputs.pair_code_input,
             recovery_phrase_input: inputs.recovery_phrase_input,
+            rename_writer_target: None,
+            rename_writer_input: inputs.rename_writer_input,
             pending_local_migration: None,
             onboarding_phrase: None,
             onboarding_phrase_confirmed: false,
@@ -910,6 +932,7 @@ impl PearTube {
             _discover_music: inputs.discover_music_sub,
             _pair_code_sub: inputs.pair_code_sub,
             _recovery_phrase_sub: inputs.recovery_phrase_sub,
+            _rename_writer_sub: inputs.rename_writer_sub,
         }
     }
 
@@ -4261,10 +4284,66 @@ impl PearTube {
     }
 
     pub fn revoke_linked_writer(&mut self, writer_key: String, cx: &mut Context<Self>) {
+        if self.rename_writer_target.as_deref() == Some(writer_key.as_str()) {
+            self.rename_writer_target = None;
+        }
         cx.spawn(async move |this, cx| {
             if let Ok(w) = worker() {
-                let _ = w.revoke_writer(&writer_key, false).await;
-                refresh(&this, cx).await;
+                match w.revoke_writer(&writer_key, false).await {
+                    Ok(()) => refresh(&this, cx).await,
+                    Err(err) => {
+                        let _ = this.update(cx, |this, cx| this.fail(err, cx));
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_rename_writer(
+        &mut self,
+        writer_key: String,
+        current_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rename_writer_target = Some(writer_key);
+        self.rename_writer_input.update(cx, |inp, cx| {
+            inp.set_value(current_name, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_rename_writer(&mut self, cx: &mut Context<Self>) {
+        self.rename_writer_target = None;
+        cx.notify();
+    }
+
+    pub fn confirm_rename_writer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(writer_key) = self.rename_writer_target.clone() else {
+            return;
+        };
+        let raw = self.rename_writer_input.read(cx).value().to_string();
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            self.fail("Device name cannot be empty.".into(), cx);
+            return;
+        }
+        self.rename_writer_target = None;
+        self.rename_writer_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+        cx.notify();
+        self.rename_linked_writer(writer_key, trimmed, cx);
+    }
+
+    pub fn rename_linked_writer(&mut self, writer_key: String, name: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            if let Ok(w) = worker() {
+                match w.rename_writer(&writer_key, &name).await {
+                    Ok(()) => refresh(&this, cx).await,
+                    Err(err) => {
+                        let _ = this.update(cx, |this, cx| this.fail(err, cx));
+                    }
+                }
             }
         })
         .detach();
@@ -4285,6 +4364,7 @@ impl PearTube {
         self.entries.clear();
         self.catalog = Catalog::default();
         self.settings_link_open = false;
+        self.rename_writer_target = None;
         self.add_modal = None;
         self.cast_modal = None;
         self.hood_open = false;

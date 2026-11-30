@@ -2706,6 +2706,14 @@ final class AppModel: ObservableObject {
             await refresh()
         } catch { self.error = error.localizedDescription }
     }
+    func renameLinkedWriter(_ writerKey: String, name: String) async {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        do {
+            _ = try await worker?.request("renameWriter", ["writer": writerKey, "name": clean])
+            await refresh()
+        } catch { self.error = error.localizedDescription }
+    }
 
     func refreshVaultStatus() async {
         guard running, let worker else { return }

@@ -4,6 +4,11 @@ import { cleanText, decodeOp, isSystemViewKey } from './protocol.js'
 
 // Deterministic ACL gate at the mouth of every unified Channel: ungranted strangers get swallowed and ignored,
 // linked devices prove ownership via detached 12-word vault claims or owner grants, and owners/mods can purge any key.
+function parseJson (buf) {
+  if (!buf) return null
+  try { return JSON.parse(b4a.toString(buf)) } catch { return null }
+}
+
 export function makeApply (getChannelHex) {
   return async function apply (nodes, view, host) {
     const chHex = getChannelHex()
@@ -38,20 +43,26 @@ export function makeApply (getChannelHex) {
       const op = decodeOp(node.value)
       if (!op) continue
       const writer = b4a.toString(node.key, 'hex')
-      let role = writer === chHex ? 'owner' : (roles.get(writer) ?? null)
+      let role = roles.get(writer) ?? null
       let claimedHere = false
       if (!role && !roles.has(writer)) {
-        const rec = await view.get(b4a.from(`writer/${writer}`))
-        if (rec) {
-          try { role = JSON.parse(b4a.toString(rec.value))?.role || null } catch {}
+        if (await isRevoked(writer)) {
+          role = ''
+          roles.set(writer, '')
+        } else if (writer === chHex) {
+          role = 'owner'
+          roles.set(writer, 'owner')
+        } else {
+          const rec = await view.get(b4a.from(`writer/${writer}`))
+          role = parseJson(rec?.value)?.role || null
+          if (role) roles.set(writer, role)
         }
-        if (role) roles.set(writer, role)
       }
       if (!role) {
         const curOwner = await getOwner()
         const claimSig = op.type === 'claim' ? op.sig : op.claim
         if (claimSig && curOwner && !(await isRevoked(writer)) && verifyClaim(chHex, writer, curOwner, claimSig)) {
-          await host.addWriter(node.key, { isIndexer: false })
+          await host.addWriter(node.key, { isIndexer: true })
           role = 'owner'
           roles.set(writer, role)
           claimedHere = true
@@ -61,7 +72,7 @@ export function makeApply (getChannelHex) {
       }
       if (!role) continue
       if (claimedHere) {
-        ops.push(['put', b4a.from(`writer/${writer}`), b4a.from(JSON.stringify({ role: 'owner', alias: cleanText(op.alias || '') }))])
+        ops.push(['put', b4a.from(`writer/${writer}`), b4a.from(JSON.stringify({ role: 'owner', alias: cleanText(op.alias || ''), indexer: true }))])
         if (op.type === 'claim') continue
       }
       if (op.type === 'init') {
@@ -103,7 +114,15 @@ export function makeApply (getChannelHex) {
           ops.push(['put', b4a.from(`writer/${op.writer}`), b4a.from(JSON.stringify(record))])
         }
       } else if (op.type === 'revoke') {
-        if (role === 'owner' && op.writer !== chHex) {
+        if (role === 'owner' && op.writer !== writer) {
+          const targetRec = op.writer === chHex ? null : await view.get(b4a.from(`writer/${op.writer}`))
+          const targetWasIndexer = op.writer === chHex || Boolean(parseJson(targetRec?.value)?.indexer)
+          if (targetWasIndexer) {
+            await host.addWriter(node.key, { isIndexer: true })
+            const selfRec = await view.get(b4a.from(`writer/${writer}`))
+            const selfAlias = cleanText(parseJson(selfRec?.value)?.alias || '')
+            ops.push(['put', b4a.from(`writer/${writer}`), b4a.from(JSON.stringify({ role: 'owner', alias: selfAlias, indexer: true }))])
+          }
           await host.removeWriter(b4a.from(op.writer, 'hex'))
           roles.set(op.writer, '')
           revokedCache.set(op.writer, true)
@@ -141,10 +160,10 @@ export function makeApply (getChannelHex) {
 export function makeIsTrusted (getChannelHex) {
   return async function isTrusted (key, reference) {
     const hex = b4a.toString(key, 'hex')
-    if (hex === getChannelHex()) return true
-    if (!reference) return false
+    if (!reference) return hex === getChannelHex()
     try {
       if (await reference.get(b4a.from(`revoked/${hex}`), { timeout: 5_000 })) return false
+      if (hex === getChannelHex()) return true
       const rec = await reference.get(b4a.from(`writer/${hex}`), { timeout: 5_000 })
       return JSON.parse(b4a.toString(rec.value)).role === 'owner'
     } catch { return false }

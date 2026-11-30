@@ -168,27 +168,16 @@ export async function createNetwork (ctx) {
   // Trigger an immediate upstream Hyperswarm discovery refresh on a joined topic (rate-limited per topic) so
   // playback on a cold or stale client discovers a restarted or NAT-rebound relay without waiting 10 minutes.
   function refreshOverlayTopic (id, { minIntervalMs = 5_000 } = {}) {
-    if (ctx.life.closing || ctx.life.suspended) return false
-    const disc = discoveries.get(id)
-    if (!disc?.refresh) return false
+    const disc = !ctx.life.closing && !ctx.life.suspended ? discoveries.get(id) : null
     const now = Date.now()
-    if (now - (lastOverlayRefresh.get(id) || 0) < minIntervalMs) return false
+    if (!disc?.refresh || now - (lastOverlayRefresh.get(id) || 0) < minIntervalMs) return false
     lastOverlayRefresh.set(id, now)
     disc.refresh().catch(() => {})
-    if (!dht) {
-      const discKey = lanTopics.get(id)
-      if (discKey) lan?.join(discKey)
-    }
+    if (!dht && lanTopics.has(id)) lan?.join(lanTopics.get(id))
     return true
   }
 
-  function refreshAllOverlayTopics (opts) {
-    let count = 0
-    for (const id of discoveries.keys()) {
-      if (refreshOverlayTopic(id, opts)) count++
-    }
-    return count
-  }
+  const refreshAllOverlayTopics = opts => [...discoveries.keys()].filter(id => refreshOverlayTopic(id, opts)).length
 
   // A topic only this LAN hears: the peers on it connect to each other here, and it is never announced on the DHT.
   function joinLanTopic (id, topic) {
@@ -367,8 +356,8 @@ export async function createNetwork (ctx) {
   }
   function lookupContent (hex) {
     if (!usable(hex) || announced.has(hex)) return
+    const now = Date.now()
     if (touch(lookups, hex)) {
-      const now = Date.now()
       if (now - (lastLookupRefresh.get(hex) || 0) >= 5_000) {
         lastLookupRefresh.set(hex, now)
         lookups.get(hex)?.session.refresh?.().catch(() => {})
@@ -376,7 +365,7 @@ export async function createNetwork (ctx) {
       return
     }
     if (lookups.size >= MAX_LOOKUPS) dropTopic(lookups, lookups.keys().next().value)
-    lastLookupRefresh.set(hex, Date.now())
+    lastLookupRefresh.set(hex, now)
     lookups.set(hex, joinTopic(hex, { server: false, client: true }))
   }
   // A title about to be read: find its peers, unless this node holds all of it.

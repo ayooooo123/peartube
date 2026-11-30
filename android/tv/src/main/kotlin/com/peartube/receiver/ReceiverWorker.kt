@@ -445,6 +445,10 @@ class ReceiverWorkletSession(
             call("generateRecoveryPhrase", JSONObject().put("wordCount", wordCount)) as? JSONObject,
         )
 
+    suspend fun renameWriter(writer: String, name: String) {
+        call("renameWriter", JSONObject().put("writer", writer).put("name", name))
+    }
+
     suspend fun revokeWriter(writer: String, purgeEntries: Boolean = false) {
         call("revokeWriter", JSONObject().put("writer", writer).put("purgeEntries", purgeEntries))
     }
@@ -733,6 +737,9 @@ class ReceiverWorker(private val appContext: Context) {
 
     suspend fun generateRecoveryPhrase(wordCount: Int = 12): RecoveryPhraseDraft =
         session.generateRecoveryPhrase(wordCount)
+
+    suspend fun renameWriter(writer: String, name: String) =
+        session.renameWriter(writer, name)
 
     suspend fun revokeWriter(writer: String, purgeEntries: Boolean = false) =
         session.revokeWriter(writer, purgeEntries)

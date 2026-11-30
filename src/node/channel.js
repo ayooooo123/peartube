@@ -355,11 +355,12 @@ export async function createChannel (ctx) {
 
   async function localRole () {
     const writerHex = b4a.toString(channel.local.key, 'hex')
-    if (writerHex === primaryKey) return 'owner'
     await applied(channel)
+    if (await channel.view.get(b4a.from(`revoked/${writerHex}`))) return null
+    if (writerHex === primaryKey) return 'owner'
     const rec = await channel.view.get(b4a.from(`writer/${writerHex}`))
     if (rec) {
-      try { return JSON.parse(b4a.toString(rec.value))?.role || null } catch {}
+      try { return JSON.parse(b4a.toString(rec.value))?.role || null } catch { return null }
     }
     const ownerRec = ctx.identity.idVault ? await channel.view.get(b4a.from('meta/owner')) : null
     return ctx.identity.idVault && (ctx.identity.idVault.channelKey === primaryKey || (ownerRec && b4a.toString(ownerRec.value) === ctx.identity.idVault.ownerPublicKey)) ? 'owner' : null
@@ -369,7 +370,10 @@ export async function createChannel (ctx) {
     await applied(channel)
     const selfHex = b4a.toString(channel.local.key, 'hex')
     const out = new Map()
-    out.set(primaryKey, { key: primaryKey, role: 'owner', alias: 'primary', self: primaryKey === selfHex, indexer: true })
+    const primaryRevoked = Boolean(await channel.view.get(b4a.from(`revoked/${primaryKey}`)))
+    if (!primaryRevoked) {
+      out.set(primaryKey, { key: primaryKey, role: 'owner', alias: 'primary', self: primaryKey === selfHex, indexer: true })
+    }
     for await (const n of channel.view.createReadStream({ gte: b4a.from('writer/'), lt: b4a.from('writer/\xff') })) {
       const k = b4a.toString(n.key).slice(7)
       let meta = {}
@@ -383,7 +387,7 @@ export async function createChannel (ctx) {
         role: meta.role || 'writer',
         alias: cleanText(meta.alias || ''),
         self: k === selfHex,
-        indexer: k === primaryKey || Boolean(meta.indexer)
+        indexer: (k === primaryKey && !primaryRevoked) || Boolean(meta.indexer)
       })
     }
     return [...out.values()]
@@ -404,7 +408,12 @@ export async function createChannel (ctx) {
   async function revokeWriter (writerKey, { purgeEntries = false, rotateEpoch = false } = {}) {
     const wHex = String(writerKey || '').trim().toLowerCase()
     if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
-    if (wHex === primaryKey) throw new Error('Cannot revoke the genesis channel founder')
+    const selfHex = b4a.toString(channel.local.key, 'hex')
+    if (wHex === selfHex) throw new Error('Cannot remove this device from itself')
+    const writers = await listWriters()
+    if (!writers.some(w => w.role === 'owner' && w.key !== wHex)) {
+      throw new Error('Cannot remove the last remaining owner device')
+    }
     const purge = Boolean(purgeEntries)
     const rotate = Boolean(rotateEpoch)
     await append({ type: 'revoke', writer: wHex, purgeEntries: purge })

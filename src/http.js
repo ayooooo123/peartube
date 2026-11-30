@@ -274,9 +274,15 @@ export function createApi (state) {
         srv.notify('update')
         return { ...res, ...(await n.identity()) }
       }
-      const writerDel = path.match(/^\/v1\/identity\/writers\/([0-9a-f]{64})$/i)
-      if (writerDel && req.method === 'DELETE') {
-        const res = await n.revokeWriter(writerDel[1], { purgeEntries: url.searchParams.get('purge') === '1' })
+      const writerPath = path.match(/^\/v1\/identity\/writers\/([0-9a-f]{64})$/i)
+      if (writerPath && req.method === 'DELETE') {
+        const res = await n.revokeWriter(writerPath[1], { purgeEntries: url.searchParams.get('purge') === '1' })
+        srv.notify('update')
+        return { ...res, ...(await n.identity()) }
+      }
+      if (writerPath && (req.method === 'PATCH' || req.method === 'PUT')) {
+        const { name = '', alias = '' } = await body(req)
+        const res = await n.renameWriter(writerPath[1], name || alias)
         srv.notify('update')
         return { ...res, ...(await n.identity()) }
       }

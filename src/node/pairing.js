@@ -241,7 +241,7 @@ export function createDevicePairing (ctx, { claimWithSeed = null, claimWithMnemo
         !/^0+$/.test(req.channelWriterKeyHex) &&
         req.channelWriterKeyHex !== ctx.channel.primaryKey
       ) {
-        await ctx.channel.grantWriter(req.channelWriterKeyHex, { role: 'owner', alias: req.deviceName }).catch(() => {})
+        await ctx.channel.grantWriter(req.channelWriterKeyHex, { role: 'owner', alias: req.deviceName, indexer: true }).catch(() => {})
       }
       const { nonce, ciphertext } = encryptPairPayload(sessionKey, {
         masterSeed: idVault.masterSeedHex(),

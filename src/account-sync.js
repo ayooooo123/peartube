@@ -81,6 +81,11 @@ export function canonicalizeAccountKey (logicalKey) {
     if (!peer) throw new Error('Account shelf key requires a peer')
     return `shelf:${peer}`
   }
+  if (lower.startsWith('device:')) {
+    const writer = lower.slice(7).trim()
+    if (!HEX64.test(writer)) throw new Error('Account device key must be 64 hex characters')
+    return `device:${writer}`
+  }
   return trimmed
 }
 
@@ -194,6 +199,11 @@ function normalizeNetworkPrefsValue (obj, now) {
   }
 }
 
+function normalizeDeviceValue (writerHex, obj, now) {
+  const acc = typeof obj.accountWriterKey === 'string' ? obj.accountWriterKey.trim().toLowerCase() : ''
+  return { key: writerHex, name: cleanText(obj.name || ''), ...(HEX64.test(acc) ? { accountWriterKey: acc } : {}), updatedAt: normalizeTsMs(obj.updatedAt, now) }
+}
+
 export function canonicalizeAccountWrite (logicalKey, value, nowMs = Date.now()) {
   const key = canonicalizeAccountKey(logicalKey)
   const now = normalizeTsMs(nowMs, Date.now())
@@ -205,6 +215,7 @@ export function canonicalizeAccountWrite (logicalKey, value, nowMs = Date.now())
   if (key.startsWith('access:')) return { key, value: normalizeAccessValue(key, obj, now) }
   if (key === 'soulseek:config') return { key, value: normalizeSoulseekValue(obj, now) }
   if (key.startsWith('shelf:')) return { key, value: normalizeShelfValue(key.slice(6), obj, now) }
+  if (key.startsWith('device:')) return { key, value: normalizeDeviceValue(key.slice(7), obj, now) }
   if (key === 'prefs:network') return { key, value: normalizeNetworkPrefsValue(obj, now) }
   if (isPlainObj(value)) return { key, value: { ...value, updatedAt: normalizeTsMs(value.updatedAt, now) } }
   return { key, value }
@@ -226,7 +237,7 @@ export function groupAccountRecords (decrypted, tombstones = null) {
   const out = {
     sources: [], metaSources: [], watchHistory: {}, musicState: null, discoverCreators: [],
     accessKeys: {}, soulseek: null, visitedShelves: [], networkPrefs: null, externalConfig: null,
-    albumArt: {}, tombstones: normalizeTombstones(tombstones), raw: {}
+    albumArt: {}, devices: {}, tombstones: normalizeTombstones(tombstones), raw: {}
   }
   const entries = decrypted instanceof Map ? decrypted.entries() : Object.entries(decrypted || {})
 
@@ -246,6 +257,7 @@ export function groupAccountRecords (decrypted, tombstones = null) {
     else if (key === 'prefs:network') out.networkPrefs = value
     else if (key === 'external:config') out.externalConfig = value
     else if (key.startsWith('art:')) out.albumArt[key.slice(4)] = value
+    else if (key.startsWith('device:')) out.devices[key.slice(7)] = value
   }
   return out
 }

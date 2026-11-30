@@ -19,6 +19,8 @@ struct SettingsScreen: View {
     @State private var scanner = false
     @State private var showAddDeviceSheet = false
     @State private var showLinkDeviceSheet = false
+    @State private var renameDeviceKey: String?
+    @State private var renameDeviceDraft = ""
     @State private var link = ""
     @State private var share: String?
     init(model: AppModel) {
@@ -62,7 +64,10 @@ struct SettingsScreen: View {
 
                     let linkedWriters = model.identity.objects("writers")
                     let localWriter = model.status.string("writer")
-                    let primaryChannel = model.status.string("channel")
+                    let ownerCount = linkedWriters.filter {
+                        let r = $0.string("role")
+                        return r.isEmpty || r == "owner"
+                    }.count
                     if linkedWriters.isEmpty {
                         Text("Only this device is linked so far.")
                             .font(.caption)
@@ -70,13 +75,15 @@ struct SettingsScreen: View {
                     } else {
                         ForEach(linkedWriters, id: \.selfKey) { w in
                             let key = w.string("key")
-                            let alias = w.string("alias")
+                            let rawAlias = w.string("alias")
+                            let customAlias = rawAlias.lowercased() == "primary" ? "" : rawAlias
                             let role = w.string("role").isEmpty ? "owner" : w.string("role")
-                            let isThisDevice = !localWriter.isEmpty && key == localWriter
+                            let isThisDevice = w.flag("self") || (!localWriter.isEmpty && key == localWriter)
+                            let canRevoke = !isThisDevice && (role != "owner" || ownerCount > 1)
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
-                                        Text(alias.isEmpty ? "Device \(key.prefix(8))" : alias)
+                                        Text(customAlias.isEmpty ? (isThisDevice ? "This device" : "Device \(key.prefix(8))") : customAlias)
                                             .font(.subheadline.weight(.medium))
                                         if isThisDevice {
                                             Text("This device")
@@ -89,8 +96,14 @@ struct SettingsScreen: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                if !isThisDevice && key != primaryChannel {
-                                    Button("Revoke", role: .destructive) {
+                                Button("Rename") {
+                                    renameDeviceKey = key
+                                    renameDeviceDraft = customAlias
+                                }
+                                .font(.caption)
+                                .accessibilityIdentifier("settings.device.rename.\(key)")
+                                if canRevoke {
+                                    Button("Remove", role: .destructive) {
                                         Task { await model.revokeLinkedWriter(key) }
                                     }
                                     .font(.caption)
@@ -312,6 +325,19 @@ struct SettingsScreen: View {
         .sheet(isPresented: $scanner) { QRScanner { uri in scanner = false; Task { await model.openURI(uri); syncFields() } } }
         .sheet(isPresented: $showAddDeviceSheet) { AddDeviceSheet(model: model) }
         .sheet(isPresented: $showLinkDeviceSheet) { LinkDeviceSheet(model: model) }
+        .alert("Rename Device", isPresented: Binding(get: { renameDeviceKey != nil }, set: { if !$0 { renameDeviceKey = nil } })) {
+            TextField("Device name", text: $renameDeviceDraft)
+            Button("Save") {
+                if let key = renameDeviceKey {
+                    let next = renameDeviceDraft
+                    renameDeviceKey = nil
+                    Task { await model.renameLinkedWriter(key, name: next) }
+                }
+            }
+            Button("Cancel", role: .cancel) { renameDeviceKey = nil }
+        } message: {
+            Text("Saved privately to your synced account.")
+        }
         .sheet(isPresented: Binding(get: { share != nil }, set: { if !$0 { share = nil } })) { if let share { ShareQR(uri: share) } }
         .onChange(of: model.pendingLocalMigration?.id) { _, id in
             if id != nil { dismiss() }
@@ -396,11 +422,25 @@ struct DiagnosticsScreen: View {
                         Button("Copy Subscriber Pass (Epoch \(Int(model.identity.number("epoch"))))") { UIPasteboard.general.string = model.identity.string("accessUri"); model.notice = "Copied subscriber pass" }.accessibilityIdentifier("hood.copyPass")
                         Button("Rotate Subscriber Pass") { Task { await model.rotateSubscriberPass() } }.accessibilityIdentifier("hood.rotatePass")
                     }
-                    ForEach(model.identity.objects("writers").filter { $0.string("key") != model.status.string("channel") }, id: \.selfKey) { w in
+                    let hoodWriters = model.identity.objects("writers")
+                    let hoodLocalWriter = model.status.string("writer")
+                    let hoodOwnerCount = hoodWriters.filter {
+                        let r = $0.string("role")
+                        return r.isEmpty || r == "owner"
+                    }.count
+                    ForEach(hoodWriters, id: \.selfKey) { w in
+                        let key = w.string("key")
+                        let rawAlias = w.string("alias")
+                        let displayAlias = rawAlias.isEmpty || rawAlias.lowercased() == "primary" ? String(key.prefix(8)) : rawAlias
+                        let role = w.string("role").isEmpty ? "owner" : w.string("role")
+                        let isSelf = w.flag("self") || (!hoodLocalWriter.isEmpty && key == hoodLocalWriter)
+                        let canRemove = !isSelf && (role != "owner" || hoodOwnerCount > 1)
                         HStack {
-                            Text("\(w.string("alias").isEmpty ? String(w.string("key").prefix(8)) : w.string("alias")) · \(w.string("role"))").font(.caption)
+                            Text("\(displayAlias) · \(role)").font(.caption)
                             Spacer()
-                            Button("Remove", role: .destructive) { Task { await model.revokeLinkedWriter(w.string("key")) } }
+                            if canRemove {
+                                Button("Remove", role: .destructive) { Task { await model.revokeLinkedWriter(key) } }
+                            }
                         }
                     }
                     Button("Add Channel or Link") { dismiss(); model.showSettings = true }.accessibilityIdentifier("hood.addSource")

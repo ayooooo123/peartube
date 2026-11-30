@@ -252,6 +252,10 @@ class Worker(context: Context) {
     suspend fun migrateLocalLibrary(): JSONObject =
         (call("migrateLocalLibrary", JSONObject()) as? JSONObject) ?: JSONObject()
 
+    suspend fun renameWriter(writer: String, name: String) {
+        call("renameWriter", JSONObject().put("writer", writer).put("name", name))
+    }
+
     suspend fun revokeWriter(writer: String, purgeEntries: Boolean = false) {
         call("revokeWriter", JSONObject().put("writer", writer).put("purgeEntries", purgeEntries))
     }

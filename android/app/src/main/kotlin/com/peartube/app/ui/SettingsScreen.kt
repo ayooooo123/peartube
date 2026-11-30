@@ -26,6 +26,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -266,7 +267,8 @@ fun SettingsScreen(model: AppModel) {
                     color = syncStatusColor,
                     fontSize = 13.sp,
                 )
-                val channelKey = identity?.channel.orEmpty().lowercase(java.util.Locale.ROOT)
+                var renameTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+                var renameDraft by remember { mutableStateOf("") }
                 val linkedWriters = remember(identity?.writers) {
                     val byKey = LinkedHashMap<String, com.peartube.app.WriterInfo>()
                     identity?.writers.orEmpty().forEach { w ->
@@ -289,24 +291,21 @@ fun SettingsScreen(model: AppModel) {
                     }
                     byKey.values.toList()
                 }
+                val ownerCount = remember(linkedWriters) {
+                    linkedWriters.count { it.role.equals("owner", ignoreCase = true) }
+                }
                 if (linkedWriters.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("Devices", color = Dim, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         linkedWriters.forEach { writer ->
-                            val isPrimary = writer.key.lowercase(java.util.Locale.ROOT) == channelKey
                             val customAlias = writer.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
                             val label = when {
                                 customAlias != null -> customAlias
                                 writer.selfDevice -> "This device"
-                                isPrimary -> "Primary device"
-                                else -> "Linked device (${writer.key.take(6)})"
+                                else -> "Paired device (${writer.key.take(6)})"
                             }
-                            val subtitle = when {
-                                writer.selfDevice && isPrimary -> "This device · Primary"
-                                writer.selfDevice -> "This device · Linked"
-                                isPrimary -> "Primary device"
-                                else -> "Linked device"
-                            }
+                            val subtitle = if (writer.selfDevice) "This device · Owner" else "Paired device · Owner"
+                            val canRemove = !writer.selfDevice && (!writer.role.equals("owner", ignoreCase = true) || ownerCount > 1)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -328,7 +327,13 @@ fun SettingsScreen(model: AppModel) {
                                         fontSize = 12.sp,
                                     )
                                 }
-                                if (!isPrimary && !writer.selfDevice) {
+                                TextButton(onClick = {
+                                    renameTarget = writer.key to label
+                                    renameDraft = customAlias.orEmpty()
+                                }) {
+                                    Text("Rename", color = Dim, fontSize = 13.sp)
+                                }
+                                if (canRemove) {
                                     TextButton(onClick = { model.revokeLinkedWriter(writer.key) }) {
                                         Text("Remove", color = Danger, fontSize = 13.sp)
                                     }
@@ -336,6 +341,34 @@ fun SettingsScreen(model: AppModel) {
                             }
                         }
                     }
+                }
+                renameTarget?.let { (targetKey, currentLabel) ->
+                    AlertDialog(
+                        onDismissRequest = { renameTarget = null },
+                        containerColor = CardElevated,
+                        title = { Text("Rename device", color = Ink) },
+                        text = {
+                            OutlinedTextField(
+                                value = renameDraft,
+                                onValueChange = { renameDraft = it },
+                                singleLine = true,
+                                placeholder = { Text(currentLabel, color = Dim) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                enabled = renameDraft.trim().isNotEmpty(),
+                                onClick = {
+                                    model.renameLinkedWriter(targetKey, renameDraft.trim())
+                                    renameTarget = null
+                                },
+                            ) { Text("Save", color = Accent) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { renameTarget = null }) { Text("Cancel", color = Dim) }
+                        },
+                    )
                 }
                 PrimaryBrandButton(
                     text = if (pairBusy) "Preparing invite…" else "Link a new device",

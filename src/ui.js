@@ -6851,12 +6851,26 @@ function renderChannels () {
   $('devicesWrap').hidden = !canEdit
   if (canEdit) {
     const writers = (ident && ident.writers) || []
-    $('devices').replaceChildren(...(writers.length ? writers.map(w => h('div', { class: 'item' },
-      h('div', { class: 'info' },
-        h('div', { class: 'name' }, (w.alias || short(w.key)) + (w.self ? ' (this relay)' : '')),
-        h('div', { class: 'meta' }, w.role + ' · ' + short(w.key))),
-      h('div', { class: 'acts' },
-        w.key === st.channel ? null : h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'DELETE' }); render() }) }, 'Remove'))))
+    const ownerCount = writers.filter(w => !w.role || w.role === 'owner').length
+    $('devices').replaceChildren(...(writers.length ? writers.map(w => {
+      const customAlias = w.alias && w.alias.toLowerCase() !== 'primary' ? w.alias : ''
+      const label = (customAlias || short(w.key)) + (w.self ? ' (this relay)' : '')
+      const isOwner = !w.role || w.role === 'owner'
+      const canRemove = !w.self && (!isOwner || ownerCount > 1)
+      return h('div', { class: 'item' },
+        h('div', { class: 'info' },
+          h('div', { class: 'name' }, label),
+          h('div', { class: 'meta' }, (w.role || 'owner') + ' · ' + short(w.key))),
+        h('div', { class: 'acts' },
+          h('button', { class: 'btn quiet', onclick: e => {
+            const next = window.prompt('Device name', customAlias)
+            if (next === null) return
+            const clean = next.trim()
+            if (!clean) return
+            act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'PATCH', body: { name: clean } }); render() })
+          } }, 'Rename'),
+          canRemove ? h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'DELETE' }); render() }) }, 'Remove') : null))
+    })
       : [h('div', { class: 'empty' }, 'Only this relay writes to your channel.')]))
     const vlt = S.vault
     if (vlt) {

@@ -807,9 +807,8 @@ impl PearTube {
             .when_some(self.pair_error.clone(), |card, err| {
                 card.child(div().text_xs().text_color(rgb(DANGER)).child(err))
             })
-            // Linked devices list (deduplicated by key, Keet-style human labels)
+            // Linked devices list (deduplicated by key, equal-owner Keet-style controls)
             .when(!writers.is_empty(), |card| {
-                let ch_hex = channel.to_lowercase();
                 let mut deduped: Vec<peartube::worker::WriterInfo> = Vec::with_capacity(writers.len());
                 for w in writers {
                     let key_low = w.key.to_lowercase();
@@ -827,29 +826,35 @@ impl PearTube {
                         deduped.push(w);
                     }
                 }
+                let owner_count = deduped
+                    .iter()
+                    .filter(|w| w.role.is_empty() || w.role.eq_ignore_ascii_case("owner"))
+                    .count();
+                let rename_target = self.rename_writer_target.clone();
                 let rows: Vec<_> = deduped
                     .into_iter()
                     .map(|w| {
-                        let is_primary = w.key.to_lowercase() == ch_hex;
+                        let is_owner = w.role.is_empty() || w.role.eq_ignore_ascii_case("owner");
                         let custom_alias = (!w.alias.is_empty() && !w.alias.eq_ignore_ascii_case("primary"))
                             .then_some(w.alias.as_str());
                         let name = match custom_alias {
                             Some(a) => a.to_string(),
                             None if w.self_device => "This Mac".to_string(),
-                            None if is_primary => "Primary device".to_string(),
-                            None => format!("Linked device ({})", &w.key[..w.key.len().min(6)]),
+                            None => format!("Device ({})", &w.key[..w.key.len().min(6)]),
                         };
-                        let subtitle = match (w.self_device, is_primary) {
-                            (true, true) => "This Mac · Primary".to_string(),
-                            (true, false) => "This Mac · Linked".to_string(),
-                            (false, true) => "Primary device".to_string(),
-                            (false, false) => "Linked device".to_string(),
+                        let role_label = if is_owner { "Owner" } else { w.role.as_str() };
+                        let subtitle = if w.self_device {
+                            format!("This Mac · {role_label}")
+                        } else {
+                            format!("Paired device · {role_label}")
                         };
-                        let can_revoke = !is_primary && !w.self_device;
-                        let wk = w.key.clone();
-                        h_flex()
-                            .justify_between()
-                            .items_center()
+                        let can_revoke = !w.self_device && (!is_owner || owner_count > 1);
+                        let is_renaming = rename_target.as_deref() == Some(w.key.as_str());
+                        let wk_rename = w.key.clone();
+                        let wk_revoke = w.key.clone();
+                        let initial_draft = custom_alias.unwrap_or("").to_string();
+                        v_flex()
+                            .gap_2()
                             .px_3()
                             .py_2()
                             .rounded(px(10.))
@@ -857,20 +862,74 @@ impl PearTube {
                             .border_1()
                             .border_color(rgb(LINE))
                             .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(name))
-                                    .child(div().text_xs().text_color(rgb(DIM)).child(subtitle)),
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(name))
+                                            .child(div().text_xs().text_color(rgb(DIM)).child(subtitle)),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .child(
+                                                Button::new(SharedString::from(format!("settings-rename-writer-{}", w.key)))
+                                                    .ghost()
+                                                    .small()
+                                                    .label("Rename")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.start_rename_writer(
+                                                            wk_rename.clone(),
+                                                            initial_draft.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .when(can_revoke, |acts| {
+                                                acts.child(
+                                                    Button::new(SharedString::from(format!("settings-revoke-writer-{}", w.key)))
+                                                        .ghost()
+                                                        .small()
+                                                        .label("Remove")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.revoke_linked_writer(wk_revoke.clone(), cx);
+                                                        })),
+                                                )
+                                            }),
+                                    ),
                             )
-                            .when(can_revoke, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!("settings-revoke-writer-{}", w.key)))
-                                        .ghost()
-                                        .small()
-                                        .label("Remove")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.revoke_linked_writer(wk.clone(), cx);
-                                        })),
+                            .when(is_renaming, |item| {
+                                item.child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&self.rename_writer_input).small()),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!("settings-rename-save-{}", w.key)))
+                                                .primary()
+                                                .small()
+                                                .label("Save")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.confirm_rename_writer(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!("settings-rename-cancel-{}", w.key)))
+                                                .ghost()
+                                                .small()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_rename_writer(cx);
+                                                })),
+                                        ),
                                 )
                             })
                     })

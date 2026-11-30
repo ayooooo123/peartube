@@ -403,11 +403,20 @@ export async function createAccountSync (ctx) {
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
     await serial(() => openUnlocked())
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee) throw new Error('Account sync unavailable while locked or suspended')
-    if (accountBee.writable) return { claimed: true, writer: b4a.toString(accountBee.local.key, 'hex') }
     const writerHex = b4a.toString(accountBee.local.key, 'hex')
-    const sig = ctx.identity.idVault.signClaim(currentAccountKey, writerHex)
-    await appendOp({ type: 'claim', sig, alias: cleanText(alias) })
+    if (accountBee.writable) return { claimed: true, writer: writerHex }
+    await appendOp({ type: 'claim', sig: ctx.identity.idVault.signClaim(currentAccountKey, writerHex), alias: cleanText(alias) })
     return { claimed: true, writer: writerHex }
+  }
+
+  async function revokeWriter (writerKey) {
+    const wHex = String(writerKey || '').trim().toLowerCase()
+    if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
+    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) return { revoked: false }
+    await serial(() => openUnlocked())
+    if (!accountBee?.writable || wHex === b4a.toString(accountBee.local.key, 'hex')) return { revoked: false }
+    await appendOp({ type: 'revoke', writer: wHex })
+    return { revoked: true, writer: wHex }
   }
 
   async function readStateMaps () {
@@ -529,7 +538,8 @@ export async function createAccountSync (ctx) {
     suspend: () => serial(() => closeUnlocked()),
     resume: () => serial(() => openUnlocked({ resuming: true })).then(() => (canFlush() ? scheduleFlush() : undefined)),
     close: () => { ctx.net.connListeners.delete(onPeerConnection); return serial(() => closeUnlocked()) },
-    put, del, get, mergePlan, claimDevice, state, status,
+    put, del, get, mergePlan, claimDevice, revokeWriter, state, status,
+    localWriterKey: () => (accountBee ? b4a.toString(accountBee.local.key, 'hex') : ''),
     onChange: fn => { changeListeners.add(fn); return () => changeListeners.delete(fn) }
   }
 }

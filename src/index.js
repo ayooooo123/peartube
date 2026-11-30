@@ -11,6 +11,7 @@ import { createSources } from './node/sources.js'
 import { createMeta } from './node/meta.js'
 import { createCatalog } from './node/catalog.js'
 import { createAccountSync } from './node/account.js'
+import { overlayDeviceNames, recordSelfDeviceLink, renameDevice, revokeDevice } from './node/devices.js'
 import { createDevicePairing } from './node/pairing.js'
 import { createMigrator } from './node/migrate.js'
 import { createGlobalSearch } from './search.js'
@@ -154,6 +155,8 @@ async function openNode ({
     if (!ctx.channel.channel.writable) {
       await ctx.channel.append({ type: 'claim', sig: nextVault.signClaim(ctx.channel.primaryKey, writerHex), alias: cleanText(alias) })
     }
+    await ctx.account.claimDevice(alias).catch(() => {})
+    await recordSelfDeviceLink(ctx, alias)
     ctx.update()
     return { claimed: true, reopenNeeded: false, channel: ctx.channel.primaryKey, writer: writerHex }
   }
@@ -177,17 +180,12 @@ async function openNode ({
   }
 
   async function identity () {
-    const ep = await ctx.channel.currentChannelEpoch()
-    const role = await ctx.channel.localRole()
-    const access = ctx.identity.epochAccess(ep, ctx.channel.primaryKey)
+    const [ep, role, rawWriters] = await Promise.all([ctx.channel.currentChannelEpoch(), ctx.channel.localRole(), ctx.channel.listWriters()])
+    const [access, writers] = [ctx.identity.epochAccess(ep, ctx.channel.primaryKey), await overlayDeviceNames(ctx, rawWriters)]
     return {
-      channel: ctx.channel.primaryKey,
-      writer: b4a.toString(ctx.channel.channel.local.key, 'hex'),
-      role,
-      writable: Boolean(ctx.channel.channel.writable || role === 'owner'),
-      ...ctx.identity.vaultIdentityFields(),
-      writers: await ctx.channel.listWriters(),
-      epoch: ep,
+      channel: ctx.channel.primaryKey, writer: b4a.toString(ctx.channel.channel.local.key, 'hex'),
+      role, writable: Boolean(ctx.channel.channel.writable || role === 'owner'),
+      ...ctx.identity.vaultIdentityFields(), writers, epoch: ep,
       ...(access ? { epochKey: access.epochKey, accessUri: access.accessUri } : {})
     }
   }
@@ -520,7 +518,8 @@ async function openNode ({
     pairJoin: ctx.pairing.join,
     onPairChange: ctx.pairing.onChange,
     grantWriter: ctx.channel.grantWriter,
-    revokeWriter: ctx.channel.revokeWriter,
+    renameWriter: (writerKey, name) => renameDevice(ctx, writerKey, name),
+    revokeWriter: (writerKey, opts) => revokeDevice(ctx, writerKey, opts),
     claimWithSeed,
     claimWithMnemonic,
     generateRecoveryPhrase,

@@ -240,10 +240,8 @@ export function createDiscover ({
     let avatarUrl = ''
     let named = false
     if (typeof ubitInfo === 'function') {
-      try {
-        const m = await ubitInfo(canonical, { timeoutMs: 8000 })
-        if (m?.title) { name = String(m.title).trim().slice(0, 120) || name; named = true }
-      } catch {}
+      const m = await ubitInfo(canonical, { timeoutMs: 8000 }).catch(() => null)
+      if (m?.title) { name = String(m.title).trim().slice(0, 120) || name; named = true }
     }
     if (typeof fetchBytes === 'function') {
       try {

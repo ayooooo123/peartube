@@ -548,22 +548,16 @@ export async function createNetwork (ctx) {
 
   return {
     swarm, destroySwarm, close,
-    isPrivate: () => isPrivate,
-    prefersLanWait: () => !isPrivate && Boolean(lan),
+    isPrivate: () => isPrivate, prefersLanWait: () => !isPrivate && Boolean(lan),
     supportsTopicDiscovery: () => Boolean(swarm.supportsTopicDiscovery?.() ?? true),
     recommendedInflightRange, syncDiscovery, start, isStarted: () => started,
-    get lan () { return lan },
-    hasLanPeer, lanPeers, peerConns, connListeners, sample, discoveries,
+    get lan () { return lan }, hasLanPeer, lanPeers, peerConns, connListeners, sample, discoveries,
     joinOverlayTopic, refreshOverlayTopic, refreshAllOverlayTopics, leaveOverlayTopic,
     joinEphemeralSource, leaveEphemeralSource, joinContentBucket, leaveContentBucket, contentBuckets,
     announceContent, lookupContent, wantContent, leaveContent, releaseContent, offerCopy,
-    joinLanTopic, leaveLanTopic,
-    rotateTimer,
-    get refreshTimer () { return refreshTimer },
+    joinLanTopic, leaveLanTopic, rotateTimer, get refreshTimer () { return refreshTimer },
     setLan, initLan, setAllowedPeers,
-    inflightRange: () => inflightRange,
-    setInflightRange: r => { inflightRange = r },
-    get downBps () { return downBps },
-    get upBps () { return upBps }
+    inflightRange: () => inflightRange, setInflightRange: r => { inflightRange = r },
+    get downBps () { return downBps }, get upBps () { return upBps }
   }
 }

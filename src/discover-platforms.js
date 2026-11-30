@@ -42,11 +42,16 @@ export function extractChaptersFromDescription (description, durationSec = 0) {
   for (const ch of raw) {
     if (!dedup.length || ch.startSec > dedup[dedup.length - 1].startSec) dedup.push(ch)
   }
-  return dedup.map((ch, idx) => ({
-    title: ch.title,
-    startSec: ch.startSec,
-    endSec: idx + 1 < dedup.length ? dedup[idx + 1].startSec : (durationSec > ch.startSec ? durationSec : null)
-  }))
+  return dedup.map((ch, idx) => {
+    let endSec = null
+    if (idx + 1 < dedup.length) endSec = dedup[idx + 1].startSec
+    else if (durationSec > ch.startSec) endSec = durationSec
+    return {
+      title: ch.title,
+      startSec: ch.startSec,
+      endSec
+    }
+  })
 }
 
 export async function fetchYoutubeInnerTubePlayer (videoId, fetchBytes, { apiBase = 'https://www.youtube.com' } = {}) {
@@ -397,7 +402,9 @@ export async function resolvePeertubeCreator (rawUrl, fetchBytes) {
   const origin = u.origin
   const chanM = /^\/(?:c|video-channels)\/([^/?#]+)/i.exec(u.pathname)
   const acctM = /^\/(?:a|accounts)\/([^/?#]+)/i.exec(u.pathname)
-  const kind = chanM ? 'video-channels' : (acctM ? 'accounts' : '')
+  let kind = ''
+  if (chanM) kind = 'video-channels'
+  else if (acctM) kind = 'accounts'
   const slug = chanM?.[1] || acctM?.[1] || ''
   if (!kind || !slug) throw Object.assign(new Error('Use a PeerTube channel link like https://instance.example/c/<channel>'), { status: 400 })
   const res = await fetchBytes(`${origin}/api/v1/${kind}/${encodeURIComponent(slug)}`, {

@@ -101,7 +101,9 @@ async function discoverCandidateChannels (store, foundedHex, primaryKey) {
   try {
     await probe.ready()
     const ref = await probe.getUserData('referrer')
-    const keyHex = ref ? b4a.toString(ref, 'hex') : (probe.length > 0 ? b4a.toString(probe.key, 'hex') : '')
+    let keyHex = ''
+    if (ref) keyHex = b4a.toString(ref, 'hex')
+    else if (probe.length > 0) keyHex = b4a.toString(probe.key, 'hex')
     if (keyHex) add('tracker', keyHex)
   } finally {
     await probe.close().catch(() => {})

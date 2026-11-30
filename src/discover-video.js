@@ -228,7 +228,8 @@ export function createDiscoverVideo ({
     const rawCaps = playerData?.captions?.playerCaptionsTracklistRenderer?.captionTracks || []
     const subtitles = rawCaps.slice(0, 12).map(c => {
       const baseUrl = String(c?.baseUrl || '').trim()
-      const vttUrl = baseUrl ? (baseUrl.includes('fmt=') ? baseUrl : `${baseUrl}&fmt=vtt`) : ''
+      let vttUrl = ''
+      if (baseUrl) vttUrl = baseUrl.includes('fmt=') ? baseUrl : `${baseUrl}&fmt=vtt`
       return {
         lang: String(c?.languageCode || 'und'),
         name: String(c?.name?.simpleText || c?.name?.runs?.[0]?.text || c?.languageCode || 'Captions'),
@@ -356,6 +357,7 @@ export function createDiscoverVideo ({
     if (source === 'rumble' || /rumble\.com/i.test(rawUrl)) {
       const customOrigin = rumbleSiteOrigin !== 'https://rumble.com'
       if (!customOrigin && typeof ubitInfo === 'function') {
+        // ast-grep-ignore: js-no-empty-catch -- fall back to direct Rumble resolver if ubit fails
         try { return await watchViaUbit(rawUrl, 'rumble', opts) } catch {}
       }
       try {
@@ -383,10 +385,13 @@ export function createDiscoverVideo ({
     const cid = String(payload.creatorId || '').trim()
     const followed = typeof getFollowedCreators === 'function' ? getFollowedCreators() : []
     const existing = cid ? followed.find(c => c.id === cid) : null
-    const targetUrl = rawUrl || existing?.url || (
-      cid.startsWith('youtube:UC') ? `https://www.youtube.com/channel/${cid.slice(8)}`
-        : (/^rumble:(c|user)\//i.test(cid) ? `${rumbleSiteOrigin.replace(/\/+$/, '')}/${cid.slice(7)}` : '')
-    )
+    let fallbackUrl = ''
+    if (cid.startsWith('youtube:UC')) {
+      fallbackUrl = `https://www.youtube.com/channel/${cid.slice(8)}`
+    } else if (/^rumble:(c|user)\//i.test(cid)) {
+      fallbackUrl = `${rumbleSiteOrigin.replace(/\/+$/, '')}/${cid.slice(7)}`
+    }
+    const targetUrl = rawUrl || existing?.url || fallbackUrl
     if (!targetUrl) throw Object.assign(new Error('channel url or creatorId is required'), { status: 400 })
     const detected = detectSourceFromInput(targetUrl)
     const src = explicitSource || existing?.source || detected?.source || (isPeertubeChannelUrl(targetUrl) ? 'peertube' : '')

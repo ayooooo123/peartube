@@ -428,6 +428,7 @@ export function createAcquirer (node, file, {
           onDone?.(publicJob(job), job.announce)
         } catch {
           // Retry on next unlock/kick if vault is locked or channel not yet writable.
+          continue
         }
       }
     } finally {

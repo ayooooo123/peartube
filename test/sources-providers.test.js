@@ -14,7 +14,6 @@ import { createApi } from '../src/http.js'
 import { createMirrorHost } from '../src/mirror.js'
 import { downloadPage, identify } from '../src/identify.js'
 import { send } from '../src/art.js'
-import { createRumblePlugin } from '../src/providers/rumble.js'
 import { albumKey } from '../src/tags.js'
 import { page } from '../src/ui.js'
 

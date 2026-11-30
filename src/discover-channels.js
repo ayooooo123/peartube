@@ -63,9 +63,14 @@ function parseYtChannelRenderer (c, registerThumb) {
   if (!/^UC[A-Za-z0-9_-]{20,30}$/.test(cid)) return null
   const name = textRuns(c.title).trim().slice(0, 120) || cid
   const base = String(c?.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl || '').trim()
-  const handle = base.startsWith('/@') ? base.slice(1) : (textRuns(c.subscriberCountText).startsWith('@') ? textRuns(c.subscriberCountText).trim() : '')
-  const subRaw = textRuns(c.videoCountText).trim() || textRuns(c.subscriberCountText).trim()
-  const subscriberText = /subscriber/i.test(subRaw) ? subRaw : (/subscriber/i.test(textRuns(c.subscriberCountText)) ? textRuns(c.subscriberCountText).trim() : '')
+  const subCountText = textRuns(c.subscriberCountText).trim()
+  let handle = ''
+  if (base.startsWith('/@')) handle = base.slice(1)
+  else if (subCountText.startsWith('@')) handle = subCountText
+  const subRaw = textRuns(c.videoCountText).trim() || subCountText
+  let subscriberText = ''
+  if (/subscriber/i.test(subRaw)) subscriberText = subRaw
+  else if (/subscriber/i.test(subCountText)) subscriberText = subCountText
   const thumbs = c?.thumbnail?.thumbnails || []
   const rawAvatar = fixUrl(thumbs[thumbs.length - 1]?.url || '')
   return {

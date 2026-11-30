@@ -2,7 +2,7 @@
 import ubitAddon from 'peartube-ubit-bare'
 import soulseekAddon from 'peartube-soulseek-bare'
 import torrentAddon from 'peartube-torrent-bare'
-import { registerUbitAddon } from '../src/identify.js'
+import { registerUbitAddon } from '../src/ubit-addon.js'
 import { registerSoulseekAddon } from '../src/providers/soulseek.js'
 import { registerTorrentAddon } from '../src/external/embedded-torrent.js'
 

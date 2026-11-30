@@ -250,7 +250,11 @@ export function buildVirtualWebmLayout ({ videoParsed, audioParsed, chapters = [
   const chunks = []
   for (const c of videoParsed.clusters) chunks.push({ kind: 'video', time: c.time, upstreamStart: c.start, size: c.size })
   for (const c of audioParsed.clusters) chunks.push({ kind: 'audio', time: c.time, upstreamStart: c.start, size: c.size })
-  chunks.sort((a, b) => (a.time - b.time) || (a.kind === b.kind ? 0 : (a.kind === 'audio' ? -1 : 1)))
+  chunks.sort((a, b) => {
+    if (a.time !== b.time) return a.time - b.time
+    if (a.kind === b.kind) return 0
+    return a.kind === 'audio' ? -1 : 1
+  })
 
   const chaptersEl = buildChaptersElement(chapters)
   const ebmlEl = buildEbmlHeader(chaptersEl ? 'matroska' : 'webm')

@@ -2487,10 +2487,11 @@ class AppModel(private val app: Application) {
                 val year = resolvedMeta?.year?.trim()?.takeIf { it.length == 4 }
                 val mbid = resolvedMeta?.mbid?.trim()?.takeIf { it.length == 32 }
                 val dzAlbum = resolvedMeta?.dzAlbum?.trim()?.takeIf { it.isNotEmpty() }
-                val bestArtUrl = if (initialIsComp && !resolvedMeta?.artUrl.isNullOrBlank()) {
-                    resolvedMeta!!.artUrl.trim()
+                val resolvedArtUrl = resolvedMeta?.artUrl?.trim().orEmpty()
+                val bestArtUrl = if (initialIsComp && resolvedArtUrl.isNotEmpty()) {
+                    resolvedArtUrl
                 } else {
-                    resolvedMeta?.artUrl?.trim()?.takeIf { it.isNotBlank() } ?: track.artUrl.trim()
+                    resolvedArtUrl.ifEmpty { track.artUrl.trim() }
                 }
                 if (bestArtUrl.isNotBlank()) {
                     ExternalDiscoveryApi.rememberAlbumArtUrl(cleanArtist, cleanAlbum, bestArtUrl)

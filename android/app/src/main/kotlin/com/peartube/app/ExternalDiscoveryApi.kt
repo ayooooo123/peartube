@@ -1719,7 +1719,7 @@ object ExternalDiscoveryApi {
                         resolved.album.isBlank() ||
                         isLikelyCompilationAlbum(resolved.album)
                     resolved = ResolvedTrackAlbumMeta(
-                        album = if (replaceExistingAlbum) bestStudio.album else resolved!!.album,
+                        album = if (replaceExistingAlbum) bestStudio.album else resolved?.album.orEmpty(),
                         albumBrowseId = resolved?.albumBrowseId.orEmpty(),
                         artist = resolved?.artist?.takeIf { it.isNotBlank() } ?: bestStudio.artist,
                         year = resolved?.year?.takeIf { it.isNotBlank() }

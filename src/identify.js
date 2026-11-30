@@ -5,6 +5,7 @@ import process from 'node:process'
 import b4a from 'b4a'
 import { send } from './art.js'
 import { MEDIA_FILE, cleanMusic } from './protocol.js'
+import { getRegisteredUbitAddon, registerUbitAddon as registerSharedUbitAddon } from './ubit-addon.js'
 
 export { posterUrl, backdropUrl } from './art.js'
 
@@ -61,10 +62,11 @@ let ubitAddonPromise = null
 let ubitAddonError = null
 
 // BareKit worklets on macOS/iOS (JSC/QuickJS) do not support dynamic `import()`, so
-// `worklet/worker.js` statically imports `peartube-ubit-bare` and registers it here at boot.
+// `worklet/addons.js` statically imports `peartube-ubit-bare` and registers it at boot.
 export function registerUbitAddon (mod) {
-  const resolved = mod?.info || mod?.download ? mod : mod?.default
-  if (resolved && (typeof resolved.info === 'function' || typeof resolved.download === 'function')) {
+  registerSharedUbitAddon(mod)
+  const resolved = getRegisteredUbitAddon()
+  if (resolved) {
     ubitAddonError = null
     ubitAddonPromise = Promise.resolve(resolved)
   }
@@ -91,6 +93,8 @@ async function loadSpawn () {
 }
 
 async function loadUbitAddon () {
+  const registered = getRegisteredUbitAddon()
+  if (registered) return registered
   if (!ubitAddonPromise) {
     ubitAddonPromise = (async () => {
       try {
@@ -310,7 +314,7 @@ async function probe (url, opts) {
   let head = null
   const host = hostOf(url)
   if (!KNOWN_PAGE_HOSTS.test(host)) {
-    try { head = await send(url, { method: 'HEAD', timeoutMs: 4000 }) } catch {}
+    try { head = await send(url, { method: 'HEAD', timeoutMs: 4000 }) } catch { head = null }
   }
   const type = String(head?.headers['content-type'] || '').toLowerCase()
   const finalUrl = head?.url || url

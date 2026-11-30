@@ -35,7 +35,9 @@ function parseMasterBestVariant (playlistUrl, body) {
     try {
       const resolved = new URL(line, playlistUrl).toString()
       if (bw >= bestBw) { bestBw = bw; bestUrl = resolved }
-    } catch {}
+    } catch {
+      continue
+    }
   }
   return bestUrl
 }

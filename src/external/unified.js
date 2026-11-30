@@ -108,7 +108,8 @@ export function buildPublishRecords (candidates, parsed, req = {}) {
     const titleRaw = reqTitle || String(c.displayTitle || c.title || releaseRaw).trim()
     if (!titleRaw && !releaseRaw) continue
     const fileIdx = Number.isInteger(c.fileIdx) && c.fileIdx >= 0 && c.fileIdx <= 4095 ? c.fileIdx : -1
-    const mediaType = parsed?.imdbId ? (parsed.type === 'series' ? 'series' : 'movie') : ''
+    let mediaType = ''
+    if (parsed?.imdbId) mediaType = parsed.type === 'series' ? 'series' : 'movie'
     const quality = c.parsed?.resolution || c.quality || parseRelease(releaseRaw || titleRaw).resolution || ''
     records.push({
       infoHash,

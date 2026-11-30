@@ -202,6 +202,9 @@ function normalizeTorrent (raw, prev) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw bad('torrent must be an object')
   const has = k => Object.hasOwn(raw, k)
   const clampInt = (n, min, max) => Math.max(min, Math.min(max, Math.round(n)))
+  const prevSeedRatio = Number.isFinite(prev.seedRatioLimit) && prev.seedRatioLimit >= 0
+    ? Math.min(100, prev.seedRatioLimit)
+    : 1.0
   return {
     enabled: has('enabled') ? Boolean(raw.enabled) : Boolean(prev.enabled),
     engineUrl: has('engineUrl') ? cleanUrl(raw.engineUrl, 'torrent.engineUrl') : (prev.engineUrl || ''),
@@ -217,7 +220,7 @@ function normalizeTorrent (raw, prev) {
       : clampInt(Number(prev.maxUploadKbps) || 0, 0, 1_000_000),
     seedRatioLimit: has('seedRatioLimit')
       ? Math.max(0, Math.min(100, parseNonNegNumber(raw.seedRatioLimit, 'torrent.seedRatioLimit')))
-      : (Number.isFinite(prev.seedRatioLimit) && prev.seedRatioLimit >= 0 ? Math.min(100, prev.seedRatioLimit) : 1.0),
+      : prevSeedRatio,
     dhtEnabled: has('dhtEnabled') ? Boolean(raw.dhtEnabled) : Boolean(prev.dhtEnabled)
   }
 }

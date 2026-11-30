@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import b4a from 'b4a'
 import { createNode } from '../src/index.js'
-import { relayKeyPair } from '../src/settings.js'
+import * as settings from '../src/settings.js'
 
 const tmp = label => mkdtempSync(join(tmpdir(), `peartube-refresh-${label}-`))
 const sha256 = buf => createHash('sha256').update(buf).digest('hex')
@@ -25,24 +25,26 @@ async function until (fn, ms, label) {
 }
 
 test('relayKeyPair persists the same Ed25519 identity across restarts with 0600 permissions', () => {
+  assert.equal(typeof settings.relayKeyPair, 'function', 'relayKeyPair must be exported')
   const dir = tmp('keypair')
-  const first = relayKeyPair(dir)
+  const first = settings.relayKeyPair(dir)
   assert.equal(first.publicKey.byteLength, 32)
   assert.equal(first.secretKey.byteLength, 64)
   assert.equal(statSync(join(dir, 'swarm-key.json')).mode & 0o777, 0o600)
 
-  const second = relayKeyPair(dir)
+  const second = settings.relayKeyPair(dir)
   assert.ok(b4a.equals(first.publicKey, second.publicKey), 'same publicKey across restarts')
   assert.ok(b4a.equals(first.secretKey, second.secretKey), 'same secretKey across restarts')
 
   // Malformed file regenerates cleanly without throwing.
   writeFileSync(join(dir, 'swarm-key.json'), '{not-json', { mode: 0o600 })
-  const recovered = relayKeyPair(dir)
+  const recovered = settings.relayKeyPair(dir)
   assert.equal(recovered.publicKey.byteLength, 32)
   assert.ok(!b4a.equals(first.publicKey, recovered.publicKey))
 })
 
 test('focusSource refreshes an already-awake channel topic and discovers a late publisher', { timeout: 90_000 }, async t => {
+  assert.equal(typeof settings.relayKeyPair, 'function', 'relayKeyPair must be exported')
   const testnet = await createTestnet(3)
   const nodes = []
   t.after(async () => {
@@ -57,7 +59,7 @@ test('focusSource refreshes an already-awake channel topic and discovers a late 
 
   // Create and close a publisher first so we know its channel key, then start the follower while it is offline.
   const pubDir = tmp('pub')
-  const pubKey = relayKeyPair(pubDir)
+  const pubKey = settings.relayKeyPair(pubDir)
   const initialPub = await open({ storage: pubDir, keyPair: pubKey })
   const payload = randomBytes(512 * 1024 + 17)
   await initialPub.publish({ id: 'imdb:tt0000401', title: 'Late Publisher' }, Readable.from([payload]))
@@ -70,7 +72,7 @@ test('focusSource refreshes an already-awake channel topic and discovers a late 
   assert.equal(follower.status().peers, 0, 'follower starts with no peers while publisher is offline')
 
   // Publisher comes back online AFTER the follower's initial lookup finished.
-  const restartedPub = await open({ storage: pubDir, keyPair: relayKeyPair(pubDir), tracker: channelKey })
+  const restartedPub = await open({ storage: pubDir, keyPair: settings.relayKeyPair(pubDir), tracker: channelKey })
   assert.equal(restartedPub.peerKey, initialPub.peerKey, 'restarted relay kept its swarm peerKey')
   await restartedPub.swarm.flush()
 

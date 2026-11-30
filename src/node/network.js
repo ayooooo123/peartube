@@ -169,17 +169,16 @@ export async function createNetwork (ctx) {
   // Trigger an immediate upstream Hyperswarm discovery refresh on a joined topic (rate-limited per topic) so
   // playback on a cold or stale client discovers a restarted or NAT-rebound relay without waiting 10 minutes.
   function refreshOverlayTopic (id, { minIntervalMs = 5_000 } = {}) {
-    if (ctx.life.closing || ctx.life.suspended) return false
-    const disc = discoveries.get(id)
-    if (!disc?.refresh) return false
+    const disc = !ctx.life.closing && !ctx.life.suspended ? discoveries.get(id) : null
     const now = Date.now()
-    if (now - (lastOverlayRefresh.get(id) || 0) < minIntervalMs) return false
+    if (!disc?.refresh || now - (lastOverlayRefresh.get(id) || 0) < minIntervalMs) return false
     lastOverlayRefresh.set(id, now)
     disc.refresh().catch(() => {})
     if (!isPrivate && lanTopics.get(id)) lan?.join(lanTopics.get(id))
     return true
   }
-  const refreshAllOverlayTopics = opts => [...discoveries.keys()].reduce((n, id) => n + (refreshOverlayTopic(id, opts) ? 1 : 0), 0)
+
+  const refreshAllOverlayTopics = opts => [...discoveries.keys()].filter(id => refreshOverlayTopic(id, opts)).length
 
   // A topic only this LAN hears: the peers on it connect to each other here, and it is never announced on the DHT.
   function joinLanTopic (id, topic) {
@@ -283,7 +282,13 @@ export async function createNetwork (ctx) {
     const topic = contentBucketTopic(sha256Hex)
     ctx.replication.registerTopic(topic, `bucket:${prefix}`)
     lan?.join(topic)
-    const entry = { prefix, topic, server: wantServer, client: wantClient, session: swarm.join(topic, { server: wantServer, client: wantClient }) }
+    const entry = {
+      prefix,
+      topic,
+      server: wantServer,
+      client: wantClient,
+      session: swarm.join(topic, { server: wantServer, client: wantClient })
+    }
     contentBuckets.set(prefix, entry)
     return entry
   }
@@ -350,8 +355,8 @@ export async function createNetwork (ctx) {
   }
   function lookupContent (hex) {
     if (!usable(hex) || announced.has(hex)) return
+    const now = Date.now()
     if (touch(lookups, hex)) {
-      const now = Date.now()
       if (now - (lastLookupRefresh.get(hex) || 0) >= 5_000) {
         lastLookupRefresh.set(hex, now)
         lookups.get(hex)?.session.refresh?.().catch(() => {})
@@ -359,7 +364,7 @@ export async function createNetwork (ctx) {
       return
     }
     if (lookups.size >= MAX_LOOKUPS) dropTopic(lookups, lookups.keys().next().value)
-    lastLookupRefresh.set(hex, Date.now())
+    lastLookupRefresh.set(hex, now)
     lookups.set(hex, joinTopic(hex, { server: false, client: true }))
   }
   // A title about to be read: find its peers, unless this node holds all of it.
@@ -476,7 +481,9 @@ export async function createNetwork (ctx) {
     ctx.undo.push(() => lan?.destroy())
   }
 
-  let inflightRange = ctx.storage.isMobileWorklet ? [6, 8] : (isWorklet ? [16, 48] : [12, 32])
+  let inflightRange = [12, 32]
+  if (ctx.storage.isMobileWorklet) inflightRange = [6, 8]
+  else if (isWorklet) inflightRange = [16, 48]
   function recommendedInflightRange (tier) {
     if (ctx.storage.isMobileWorklet) return [6, 8]
     if (swarm.recommendedInflightRange) return swarm.recommendedInflightRange(tier)
@@ -545,22 +552,16 @@ export async function createNetwork (ctx) {
 
   return {
     swarm, destroySwarm, close,
-    isPrivate: () => isPrivate,
-    prefersLanWait: () => !isPrivate && Boolean(lan),
+    isPrivate: () => isPrivate, prefersLanWait: () => !isPrivate && Boolean(lan),
     supportsTopicDiscovery: () => Boolean(swarm.supportsTopicDiscovery?.() ?? true),
     recommendedInflightRange, syncDiscovery, start, isStarted: () => started,
-    get lan () { return lan },
-    hasLanPeer, lanPeers, peerConns, connListeners, sample, discoveries,
+    get lan () { return lan }, hasLanPeer, lanPeers, peerConns, connListeners, sample, discoveries,
     joinOverlayTopic, refreshOverlayTopic, refreshAllOverlayTopics, leaveOverlayTopic,
     joinEphemeralSource, leaveEphemeralSource, joinContentBucket, leaveContentBucket, contentBuckets,
     announceContent, lookupContent, wantContent, leaveContent, releaseContent, offerCopy,
-    joinLanTopic, leaveLanTopic,
-    rotateTimer,
-    get refreshTimer () { return refreshTimer },
+    joinLanTopic, leaveLanTopic, rotateTimer, get refreshTimer () { return refreshTimer },
     setLan, initLan, setAllowedPeers,
-    inflightRange: () => inflightRange,
-    setInflightRange: r => { inflightRange = r },
-    get downBps () { return downBps },
-    get upBps () { return upBps }
+    inflightRange: () => inflightRange, setInflightRange: r => { inflightRange = r },
+    get downBps () { return downBps }, get upBps () { return upBps }
   }
 }

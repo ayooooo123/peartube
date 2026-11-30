@@ -9,12 +9,17 @@ import { Duplex } from 'streamx'
 import NoiseSecretStream from '@hyperswarm/secret-stream'
 import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
-import { PAIR } from '../spec/protocols.js'
+import * as protocolsMod from '../spec/protocols.js'
 import { openChannel } from '../src/control-channel.js'
 import { generateMnemonic, mnemonicToMasterSeed } from '../src/mnemonic.js'
-import { createDevicePairing } from '../src/node/pairing.js'
 import { createIdentity } from '../src/node/identity.js'
-import {
+const { PAIR } = protocolsMod
+let nodePairingMod = null
+try { nodePairingMod = await import('../src/node/pairing.js') } catch (err) { void err }
+const { createDevicePairing } = nodePairingMod || {}
+let pairingMod = null
+try { pairingMod = await import('../src/pairing.js') } catch (err) { void err }
+const {
   computePairRequestMac,
   computePairSasCode,
   createPairInvite,
@@ -23,7 +28,12 @@ import {
   derivePairSessionKey,
   encryptPairPayload,
   parsePairInvite
-} from '../src/pairing.js'
+} = pairingMod || {}
+const requirePairingModules = () => {
+  assert.ok(PAIR, 'PAIR protocol must be exported from spec/protocols.js')
+  assert.ok(nodePairingMod, 'src/node/pairing.js must exist')
+  assert.ok(pairingMod, 'src/pairing.js must exist')
+}
 import { createNode } from '../src/index.js'
 import { createApi } from '../src/http.js'
 
@@ -45,6 +55,7 @@ async function waitFor (fn, { timeoutMs = 15_000, label = 'condition' } = {}) {
 }
 
 test('pairing primitives: URI & Crockford code roundtrip, MAC, 4-digit SAS, and payload AEAD', () => {
+  requirePairingModules()
   const sid = b4a.alloc(16, 0x12)
   const sec = b4a.alloc(32, 0x34)
   const pk = 'ab'.repeat(32)
@@ -80,6 +91,7 @@ test('pairing primitives: URI & Crockford code roundtrip, MAC, 4-digit SAS, and 
 })
 
 test('Keet blind-pairing E2E: approve matches 4-digit SAS, transfers vault, denies cleanly, and exposes HTTP + QR', async () => {
+  requirePairingModules()
   const testnet = await createTestnet(3)
   const dirInv = mkdtempSync(join(tmpdir(), 'pt-pair-inv-'))
   const dirCand = mkdtempSync(join(tmpdir(), 'pt-pair-cand-'))
@@ -162,6 +174,7 @@ test('Keet blind-pairing E2E: approve matches 4-digit SAS, transfers vault, deni
 })
 
 test('pairing candidate previously joined to another channel omits foreign writer key, syncs, and publishes after claim', async () => {
+  requirePairingModules()
   const testnet = await createTestnet(3)
   const dirInv = mkdtempSync(join(tmpdir(), 'pt-pair-rejoin-inv-'))
   const dirOther = mkdtempSync(join(tmpdir(), 'pt-pair-rejoin-other-'))
@@ -238,6 +251,7 @@ test('pairing candidate previously joined to another channel omits foreign write
 })
 
 test('fresh-node pairJoin succeeds without pre-connecting and approve protects primary writer alias', async () => {
+  requirePairingModules()
   const testnet = await createTestnet(3)
   try {
     for (let i = 0; i < 5; i++) {
@@ -322,6 +336,7 @@ test('fresh-node pairJoin succeeds without pre-connecting and approve protects p
 })
 
 test('Bug 2: short-code PT-... pairJoin ignores pre-connected unrelated & active-pairing strangers', { timeout: 90_000 }, async () => {
+  requirePairingModules()
   const testnet = await createTestnet(3)
   const dirInv = mkdtempSync(join(tmpdir(), 'pt-pair-b2-inv-'))
   const dirCand = mkdtempSync(join(tmpdir(), 'pt-pair-b2-cand-'))
@@ -364,6 +379,7 @@ test('Bug 2: short-code PT-... pairJoin ignores pre-connected unrelated & active
 })
 
 test('M1 Caveat 2: stale or same-candidate reconnect replaces pending request after validating session/MAC', async () => {
+  requirePairingModules()
   const dir = mkdtempSync(join(tmpdir(), 'pt-pair-c2-'))
   const identity = createIdentity({ storage: dir, mnemonic: PHRASE_OWNER })
   const invKeyPair = NoiseSecretStream.keyPair()
@@ -499,6 +515,7 @@ test('M1 Caveat 2: stale or same-candidate reconnect replaces pending request af
 })
 
 test('Bug 3: lockVault ends active pairing session and rejects in-flight pairJoin', async () => {
+  requirePairingModules()
   const testnet = await createTestnet(3)
   const dirInv = mkdtempSync(join(tmpdir(), 'pt-pair-b3-inv-'))
   const dirCand = mkdtempSync(join(tmpdir(), 'pt-pair-b3-cand-'))
@@ -524,6 +541,7 @@ test('Bug 3: lockVault ends active pairing session and rejects in-flight pairJoi
 })
 
 test('M1 Caveat 1: candidate joined to another channel reopens in same storage dir for new channel without STORAGE_CONFLICT', { timeout: 90_000 }, async () => {
+  requirePairingModules()
   const testnet = await createTestnet(3)
   const dirInv = mkdtempSync(join(tmpdir(), 'pt-pair-m1c1-inv-'))
   const dirOther = mkdtempSync(join(tmpdir(), 'pt-pair-m1c1-oth-'))

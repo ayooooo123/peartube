@@ -414,9 +414,7 @@ export async function createBlobs (ctx) {
     const core = await blobCore(entry.blobs)
     if (!isOwnedBlob(entry.blobs) && core.peers.length === 0 && !wholeHere(core)) {
       const ch = typeof entry.channel === 'string' ? entry.channel.trim().toLowerCase() : ''
-      if (!ch || (!ctx.net.refreshOverlayTopic(`channel:${ch}`) && !ctx.net.refreshOverlayTopic(`source-swarm:${ch}`))) {
-        ctx.net.refreshAllOverlayTopics()
-      }
+      if (!ch || !ctx.net.refreshOverlayTopic(`channel:${ch}`)) ctx.net.refreshAllOverlayTopics()
     }
     const tag = `${entry.blobs}:${entry.blob.blockOffset}`
     if (warmRanges.has(tag)) return

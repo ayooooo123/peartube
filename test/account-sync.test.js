@@ -8,25 +8,32 @@ import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import createTestnet from 'hyperdht/testnet.js'
 import { createPrivateGuard } from '../src/private-overlay.js'
-import { deriveIdentity, mnemonicToMasterSeed } from '../src/mnemonic.js'
-import {
+import { deriveIdentity, formatAccessUri, mnemonicToMasterSeed } from '../src/mnemonic.js'
+import { createNode } from '../src/index.js'
+import { createApi } from '../src/http.js'
+let accountApplyMod = null
+try { accountApplyMod = await import('../src/account-apply.js') } catch (err) { void err }
+const {
   accountTopic,
   computeAccountAuthMac,
   decodeAccountOp,
   decryptAccountValue,
   deriveAccountSlotKey,
   encryptAccountValue
-} from '../src/account-apply.js'
-import { createNode } from '../src/index.js'
-import { createApi } from '../src/http.js'
-import { formatAccessUri } from '../src/mnemonic.js'
-import {
+} = accountApplyMod || {}
+let accountSyncMod = null
+try { accountSyncMod = await import('../src/account-sync.js') } catch (err) { void err }
+const {
   accountMergePlan,
   canonicalizeAccountKey,
   canonicalizeAccountWrite,
   groupAccountRecords,
   normalizeTsMs
-} from '../src/account-sync.js'
+} = accountSyncMod || {}
+const requireAccountModules = () => {
+  assert.ok(accountApplyMod, 'src/account-apply.js must exist')
+  assert.ok(accountSyncMod, 'src/account-sync.js must exist')
+}
 
 const PHRASE_A = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 const PHRASE_B = 'legal winner thank year wave sausage worth useful legal winner thank yellow'
@@ -74,6 +81,7 @@ function scanDirContains (dir, needle) {
 }
 
 test('account-apply crypto primitives: opaque slot key, AEAD roundtrip, cross-slot replay rejection', () => {
+  requireAccountModules()
   const id = deriveIdentity(PHRASE_A)
   const slot1 = deriveAccountSlotKey(id.accountEncryptionKey, 'source:' + 'ab'.repeat(32))
   const slot2 = deriveAccountSlotKey(id.accountEncryptionKey, 'source:' + 'cd'.repeat(32))
@@ -114,6 +122,7 @@ test('account-apply crypto primitives: opaque slot key, AEAD roundtrip, cross-sl
 })
 
 test('two owner devices sync all state types, deletes, and stay isolated from public strangers', async () => {
+  requireAccountModules()
   const dht = await startLocalDht()
   const dirA = mkdtempSync(join(tmpdir(), 'pt-acc-a-'))
   const dirB = mkdtempSync(join(tmpdir(), 'pt-acc-b-'))
@@ -184,6 +193,7 @@ test('two owner devices sync all state types, deletes, and stay isolated from pu
 })
 
 test('blind-mirror locked relay syncs offline phones, and sealed pending deltas flush on unlock + HTTP API', async () => {
+  requireAccountModules()
   const dht = await startLocalDht()
   const dirA = mkdtempSync(join(tmpdir(), 'pt-bm-a-'))
   const dirRelay = mkdtempSync(join(tmpdir(), 'pt-bm-r-'))
@@ -267,6 +277,7 @@ test('blind-mirror locked relay syncs offline phones, and sealed pending deltas 
 })
 
 test('worklet mode opens account-store with low-memory RocksDB options', async () => {
+  requireAccountModules()
   const dir = mkdtempSync(join(tmpdir(), 'pt-worklet-acc-'))
   let node = null
   try {
@@ -285,6 +296,7 @@ test('worklet mode opens account-store with low-memory RocksDB options', async (
 })
 
 test('Bug 4: immediate re-lock after unlockVault preserves sealed-pending records until flush succeeds', async () => {
+  requireAccountModules()
   const dir = mkdtempSync(join(tmpdir(), 'pt-acc-b4-'))
   let node = null
   try {
@@ -318,6 +330,7 @@ test('Bug 4: immediate re-lock after unlockVault preserves sealed-pending record
 })
 
 test('Bug 5: suspend() releases account-store RocksDB lock even without vault, resume() restores it, and close() clears timers', async () => {
+  requireAccountModules()
   const dir = mkdtempSync(join(tmpdir(), 'pt-acc-b5-'))
   let node = null
   let probeStore = null
@@ -346,6 +359,7 @@ test('Bug 5: suspend() releases account-store RocksDB lock even without vault, r
 })
 
 test('suspend() releases account-store RocksDB lock while vault is configured and unlocked, keeps vault unlocked on resume(), and allows immediate accountPut/accountState', async () => {
+  requireAccountModules()
   const dir = mkdtempSync(join(tmpdir(), 'pt-acc-vault-suspend-'))
   let node = null
   let probeStore = null
@@ -393,6 +407,7 @@ test('suspend() releases account-store RocksDB lock while vault is configured an
 })
 
 test('Bug 14: privateRouting syncs Account Autobee and short-code PT-... pairing over 2-hop guards without connectPeer', { timeout: 120_000 }, async () => {
+  requireAccountModules()
   const testnet = await createTestnet(4)
   const guards = []
   let nodeA = null
@@ -437,6 +452,7 @@ test('Bug 14: privateRouting syncs Account Autobee and short-code PT-... pairing
 })
 
 test('resume() with non-empty sealed-pending and unlocked vault flushes without deadlocking', async () => {
+  requireAccountModules()
   const dir = mkdtempSync(join(tmpdir(), 'pt-acc-resume-pending-'))
   let node = null
   try {
@@ -475,6 +491,7 @@ test('resume() with non-empty sealed-pending and unlocked vault flushes without 
 })
 
 test('account-sync canonicalization: normalizeTsMs, all 8 namespaces, 11-field music:state, access passUri, and generic LWW', () => {
+  requireAccountModules()
   assert.equal(normalizeTsMs(1_700_000_000), 1_700_000_000_000)
   assert.equal(normalizeTsMs(1_764_000_000_000), 1_764_000_000_000)
   assert.equal(normalizeTsMs(1001), 1001)
@@ -597,6 +614,7 @@ test('account-sync canonicalization: normalizeTsMs, all 8 namespaces, 11-field m
 })
 
 test('accountMergePlan: LWW, tombstones, musicPlaying deferral, accessKeys filtering, visitedShelves cap, networkPrefs', () => {
+  requireAccountModules()
   const ownCh = '11'.repeat(32)
   const trkCh = '22'.repeat(32)
   const addCh = '33'.repeat(32)
@@ -707,6 +725,7 @@ test('accountMergePlan: LWW, tombstones, musicPlaying deferral, accessKeys filte
 })
 
 test('locked vault auto-seals accountPut/accountDelete, drains on unlock, exposes accountGet/accountMergePlan, and openUri returns access key', async () => {
+  requireAccountModules()
   const dir = mkdtempSync(join(tmpdir(), 'pt-acc-autoseal-'))
   let node = null
   try {
@@ -775,6 +794,7 @@ test('locked vault auto-seals accountPut/accountDelete, drains on unlock, expose
 })
 
 test('offline join:true suspend -> lockVault/accountPut -> unlockVault -> resume does not deadlock, preserves sealed-pending until writable, and drains once paired', async () => {
+  requireAccountModules()
   const dht = await startLocalDht()
   const dirA = mkdtempSync(join(tmpdir(), 'pt-acc-join-a-'))
   const dirB = mkdtempSync(join(tmpdir(), 'pt-acc-join-b-'))
@@ -834,6 +854,7 @@ test('offline join:true suspend -> lockVault/accountPut -> unlockVault -> resume
 })
 
 test('cold-start createNode({ mnemonic, join: true, vaultKey }) offline with non-empty sealed-pending returns promptly', async () => {
+  requireAccountModules()
   const dir = mkdtempSync(join(tmpdir(), 'pt-acc-cold-join-'))
   let node = null
   try {

@@ -67,6 +67,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
@@ -388,7 +389,7 @@ data class TvVideoQueueItem(
             return TvVideoQueueItem(
                 kind = TvVideoQueueItemKind.External,
                 title = playback.title,
-                subtitle = if (isEp && entry != null) entry.episodeLabel else "Now playing",
+                subtitle = if (isEp) entry.episodeLabel else "Now playing",
                 entry = null,
                 externalId = rawId,
                 imdbId = imdb,
@@ -1054,6 +1055,98 @@ object TvStateLogic {
         )
         return if (c.followed == followed) current else current.copy(creator = c.copy(followed = followed))
     }
+
+    fun syncCreatorListFollowState(
+        candidates: List<DiscoverCreator>,
+        followedCreators: List<DiscoverCreator>,
+    ): List<DiscoverCreator> {
+        if (candidates.isEmpty()) return candidates
+        return candidates.map { c ->
+            val followed = isCreatorFollowed(
+                creators = followedCreators,
+                id = c.id,
+                url = c.url,
+                source = c.source,
+                name = c.name,
+            )
+            if (c.followed == followed) c else c.copy(followed = followed)
+        }
+    }
+
+    data class DirectExternalVideoUrlMatch(
+        val url: String,
+        val source: String,
+    )
+
+    private val RUMBLE_VIDEO_PATH_RE = Regex("^/(?:embed/)?v[a-z0-9][a-z0-9_-]*(?:\\.html)?/?$", RegexOption.IGNORE_CASE)
+    private val YT_VIDEO_PATH_RE = Regex("^/(?:shorts|live|embed)/[A-Za-z0-9_-]{6,}(?:/.*)?$", RegexOption.IGNORE_CASE)
+    private val YT_WATCH_V_RE = Regex("(?:^|&)v=([A-Za-z0-9_-]{6,})(?:&|$)")
+    private val PEERTUBE_VIDEO_PATH_RE = Regex("^/(?:w|videos/watch|videos/embed)/[A-Za-z0-9_-]{6,64}(?:/.*)?$", RegexOption.IGNORE_CASE)
+    private val SCHEMELESS_VIDEO_HOST_RE = Regex(
+        "^(?:www\\.|m\\.)?(?:rumble\\.com|youtube\\.com|youtu\\.be|odysee\\.com|lbry\\.tv)/\\S+$",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun detectDirectExternalVideoUrl(rawInput: String): DirectExternalVideoUrlMatch? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return null
+        val normalized = when {
+            trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true) -> trimmed
+            SCHEMELESS_VIDEO_HOST_RE.matches(trimmed) -> "https://$trimmed"
+            else -> return null
+        }
+        val uri = runCatching { URI(normalized) }.getOrNull() ?: return null
+        val host = uri.host?.trim()?.lowercase(Locale.ROOT)?.removePrefix("www.") ?: return null
+        val path = uri.rawPath.orEmpty()
+        val query = uri.rawQuery.orEmpty()
+
+        // 1. Rumble: rumble.com/v... or rumble.com/embed/v...
+        if (host == "rumble.com" || host.endsWith(".rumble.com")) {
+            if (RUMBLE_VIDEO_PATH_RE.matches(path)) {
+                return DirectExternalVideoUrlMatch(url = normalized, source = "rumble")
+            }
+            return null
+        }
+
+        // 2. YouTube: youtube.com/watch?v=..., shorts/..., live/..., embed/..., or youtu.be/<id>
+        if (host == "youtu.be") {
+            val id = path.trim('/').substringBefore('/')
+            if (id.length >= 6) {
+                return DirectExternalVideoUrlMatch(url = normalized, source = "youtube")
+            }
+            return null
+        }
+        if (host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" || host.endsWith(".youtube.com")) {
+            val isWatch = path.equals("/watch", ignoreCase = true) && YT_WATCH_V_RE.containsMatchIn(query)
+            if (isWatch || YT_VIDEO_PATH_RE.matches(path)) {
+                return DirectExternalVideoUrlMatch(url = normalized, source = "youtube")
+            }
+            return null
+        }
+
+        // 3. Odysee: odysee.com/@channel/video, odysee.com/video-claim:id, or odysee.com/$/embed/...
+        if (host == "odysee.com" || host == "lbry.tv") {
+            val segments = path.split('/').filter { it.isNotBlank() }
+            val isVideo = when {
+                segments.isEmpty() -> false
+                segments[0].equals("$", ignoreCase = true) ->
+                    segments.size >= 3 && segments[1].equals("embed", ignoreCase = true)
+                segments[0].startsWith("@") -> segments.size >= 2
+                else -> segments.size == 1 && !segments[0].startsWith("$")
+            }
+            if (isVideo) {
+                return DirectExternalVideoUrlMatch(url = normalized, source = "odysee")
+            }
+            return null
+        }
+
+        // 4. PeerTube (any instance): /w/<id>, /videos/watch/<id>, /videos/embed/<id>
+        if (PEERTUBE_VIDEO_PATH_RE.matches(path)) {
+            return DirectExternalVideoUrlMatch(url = normalized, source = "peertube")
+        }
+
+        return null
+    }
 }
 
 class TvModel(
@@ -1141,6 +1234,9 @@ class TvModel(
     private val _discoverCreators = MutableStateFlow<List<DiscoverCreator>>(emptyList())
     val discoverCreators: StateFlow<List<DiscoverCreator>> = _discoverCreators.asStateFlow()
 
+    private val _discoverBrowseCreators = MutableStateFlow<List<DiscoverCreator>>(emptyList())
+    val discoverBrowseCreators: StateFlow<List<DiscoverCreator>> = _discoverBrowseCreators.asStateFlow()
+
     private val _discoverVideoItems = MutableStateFlow<List<DiscoverItem>>(emptyList())
     val discoverVideoItems: StateFlow<List<DiscoverItem>> = _discoverVideoItems.asStateFlow()
 
@@ -1164,6 +1260,9 @@ class TvModel(
 
     private val _searchExternalVideos = MutableStateFlow<List<DiscoverItem>>(emptyList())
     val searchExternalVideos: StateFlow<List<DiscoverItem>> = _searchExternalVideos.asStateFlow()
+
+    private val _searchExternalCreators = MutableStateFlow<List<DiscoverCreator>>(emptyList())
+    val searchExternalCreators: StateFlow<List<DiscoverCreator>> = _searchExternalCreators.asStateFlow()
 
     private val _externalVideoWatch = MutableStateFlow<DiscoverWatchResult?>(null)
     val externalVideoWatch: StateFlow<DiscoverWatchResult?> = _externalVideoWatch.asStateFlow()
@@ -1346,6 +1445,13 @@ class TvModel(
         _errorBanner.value = null
     }
 
+    fun reportStartupError(message: String) {
+        val clean = message.trim()
+        if (clean.isNotEmpty()) {
+            _errorBanner.value = "PearTube engine could not start: $clean"
+        }
+    }
+
     fun selectTab(tab: TvTab) {
         _navState.value = TvStateLogic.selectTab(_navState.value, tab)
         when (tab) {
@@ -1460,7 +1566,14 @@ class TvModel(
             refreshCore()
             loadExternalConfig()
             refreshCatalogBrowse()
+            if (_discoverType.value == "videos") {
+                refreshDiscoverVideos(forceRefresh = false)
+            }
             refreshAcquireJobs()
+            val pendingQuery = _searchQuery.value.trim()
+            if (pendingQuery.length >= 2) {
+                submitSearch(pendingQuery)
+            }
         }
     }
 
@@ -1569,6 +1682,7 @@ class TvModel(
         discoverVideoJob = scope.launch {
             try {
                 if (topic.isEmpty()) {
+                    _discoverBrowseCreators.value = emptyList()
                     val res = loopbackApi.getDiscoverFeed(
                         source = source,
                         refresh = forceRefresh,
@@ -1612,8 +1726,12 @@ class TvModel(
                             syncDiscoverFollowStates(list)
                         }
                         browseDef.await().onSuccess { parsed ->
+                            _discoverBrowseCreators.value = TvStateLogic.syncCreatorListFollowState(
+                                candidates = parsed.creators,
+                                followedCreators = _discoverCreators.value,
+                            )
                             _discoverVideoItems.value = parsed.items
-                            _discoverVideoError.value = if (parsed.items.isEmpty()) {
+                            _discoverVideoError.value = if (parsed.items.isEmpty() && parsed.creators.isEmpty()) {
                                 parsed.errors.firstOrNull()?.message
                             } else {
                                 null
@@ -2001,6 +2119,8 @@ class TvModel(
     private fun syncDiscoverFollowStates(creators: List<DiscoverCreator>) {
         _externalVideoWatch.value = TvStateLogic.syncWatchFollowState(_externalVideoWatch.value, creators)
         _creatorChannel.value = TvStateLogic.syncChannelFollowState(_creatorChannel.value, creators)
+        _discoverBrowseCreators.value = TvStateLogic.syncCreatorListFollowState(_discoverBrowseCreators.value, creators)
+        _searchExternalCreators.value = TvStateLogic.syncCreatorListFollowState(_searchExternalCreators.value, creators)
     }
 
     fun loadTitleDetail(imdbId: String, type: String = "movie") {
@@ -2035,6 +2155,7 @@ class TvModel(
             _catalogSearch.value = TvCatalogSearchState(query = q)
             _globalSearch.value = GlobalSearch(query = q)
             _searchExternalVideos.value = emptyList()
+            _searchExternalCreators.value = emptyList()
             return
         }
         searchJob = scope.launch {
@@ -2057,6 +2178,7 @@ class TvModel(
         val prevQuery = _catalogSearch.value.query
         if (!includeExternal && !prevQuery.equals(q, ignoreCase = true)) {
             _searchExternalVideos.value = emptyList()
+            _searchExternalCreators.value = emptyList()
         }
         _catalogSearch.value = _catalogSearch.value.copy(query = q, busy = true, externalBusy = includeExternal, error = null)
         _globalSearch.value = GlobalSearch(query = q, busy = true)
@@ -2078,15 +2200,60 @@ class TvModel(
                     }
                 } else null
 
-                val movies = moviesDef.await().getOrNull()?.items.orEmpty()
-                val series = seriesDef.await().getOrNull()?.items.orEmpty()
-                val extRes = extDef?.await()
-                val extCandidates = extRes?.getOrNull()?.candidates.orEmpty().filterNot { it.rejected }
-                val extVideosRes = extVideosDef?.await()
-                if (extVideosRes != null) {
-                    _searchExternalVideos.value = extVideosRes.getOrNull()?.items.orEmpty()
+                val moviesRes = moviesDef.await()
+                val seriesRes = seriesDef.await()
+                val movies = moviesRes.getOrNull()?.items.orEmpty()
+                val series = seriesRes.getOrNull()?.items.orEmpty()
+                // Surface fast Cinemeta catalog results (~100 ms) immediately while slower
+                // external video/indexer/P2P fan-outs complete in parallel.
+                _catalogSearch.value = _catalogSearch.value.copy(
+                    query = q,
+                    busy = false,
+                    movies = movies,
+                    series = series,
+                    externalBusy = includeExternal,
+                    homeRelayConfigured = _externalConfig.value?.capabilities?.homeRelayConfigured == true,
+                    error = if (movies.isEmpty() && series.isEmpty() && !includeExternal) {
+                        moviesRes.exceptionOrNull()?.message ?: seriesRes.exceptionOrNull()?.message
+                    } else {
+                        null
+                    },
+                )
+
+                val extVideosJob = launch {
+                    val extVideosRes = extVideosDef?.await() ?: return@launch
+                    val browse = extVideosRes.getOrNull()
+                    _searchExternalVideos.value = browse?.items.orEmpty()
+                    _searchExternalCreators.value = TvStateLogic.syncCreatorListFollowState(
+                        candidates = browse?.creators.orEmpty(),
+                        followedCreators = _discoverCreators.value,
+                    )
                 }
-                val globalRes = globalDef.await()
+                val globalJob = launch {
+                    val globalRes = globalDef.await()
+                    globalRes.onSuccess { hits ->
+                        _globalSearch.value = GlobalSearch(query = q, rows = hits, busy = false, askedAt = System.currentTimeMillis())
+                    }.onFailure { err ->
+                        _globalSearch.value = GlobalSearch(query = q, busy = false, error = err.message)
+                    }
+                }
+                val extRes = extDef?.await()
+                extVideosJob.join()
+                globalJob.join()
+
+                val extCandidates = extRes?.getOrNull()?.candidates.orEmpty().filterNot { it.rejected }
+                val hasAnyHits = movies.isNotEmpty() ||
+                    series.isNotEmpty() ||
+                    extCandidates.isNotEmpty() ||
+                    _searchExternalVideos.value.isNotEmpty() ||
+                    _searchExternalCreators.value.isNotEmpty()
+                val firstErr = if (hasAnyHits) {
+                    extRes?.exceptionOrNull()?.message
+                } else {
+                    moviesRes.exceptionOrNull()?.message
+                        ?: seriesRes.exceptionOrNull()?.message
+                        ?: extRes?.exceptionOrNull()?.message
+                }
 
                 _catalogSearch.value = TvCatalogSearchState(
                     query = q,
@@ -2097,13 +2264,8 @@ class TvModel(
                     externalBusy = false,
                     homeRelayConfigured = extRes?.getOrNull()?.homeRelayConfigured
                         ?: (_externalConfig.value?.capabilities?.homeRelayConfigured == true),
-                    error = extRes?.exceptionOrNull()?.message,
+                    error = firstErr,
                 )
-                globalRes.onSuccess { hits ->
-                    _globalSearch.value = GlobalSearch(query = q, rows = hits, busy = false, askedAt = System.currentTimeMillis())
-                }.onFailure { err ->
-                    _globalSearch.value = GlobalSearch(query = q, busy = false, error = err.message)
-                }
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e

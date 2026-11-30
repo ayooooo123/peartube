@@ -213,6 +213,25 @@ internal fun sourceDisplayLabel(source: String): String = when (source.lowercase
     else -> source.replaceFirstChar { it.uppercase(Locale.ROOT) }.ifBlank { "Source" }
 }
 
+private fun detectDirectVideoSource(rawUrl: String): Pair<String, String>? {
+    val clean = rawUrl.trim()
+    if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) {
+        return null
+    }
+    val low = clean.lowercase(Locale.ROOT)
+    return when {
+        "youtube.com/watch" in low || "youtu.be/" in low || "youtube.com/shorts/" in low || "youtube.com/live/" in low ->
+            "youtube" to "YouTube"
+        "rumble.com/v" in low || "rumble.com/embed/" in low ->
+            "rumble" to "Rumble"
+        "odysee.com/" in low || "lbry.tv/" in low ->
+            "odysee" to "Odysee"
+        "/w/" in low || "/videos/watch/" in low ->
+            "peertube" to "PeerTube"
+        else -> "" to "Web Video"
+    }
+}
+
 internal fun formatRelativePublished(publishedAtMs: Long): String {
     if (publishedAtMs <= 0L) return ""
     val diffMs = (System.currentTimeMillis() - publishedAtMs).coerceAtLeast(0L)
@@ -1110,7 +1129,26 @@ fun DiscoverScreen(
                                     creator = creator,
                                     apiUrl = apiUrl,
                                     selected = selected,
-                                    onSelect = { model.setDiscoverCreatorFilter(creator.id) },
+                                    onSelect = {
+                                        if (selected) {
+                                            model.openCreatorChannel(
+                                                url = creator.url,
+                                                source = creator.source,
+                                                name = creator.displayName,
+                                                creatorId = creator.id,
+                                            )
+                                        } else {
+                                            model.setDiscoverCreatorFilter(creator.id)
+                                        }
+                                    },
+                                    onOpenChannel = {
+                                        model.openCreatorChannel(
+                                            url = creator.url,
+                                            source = creator.source,
+                                            name = creator.displayName,
+                                            creatorId = creator.id,
+                                        )
+                                    },
                                     onUnfollow = { model.unfollowDiscoverCreator(creator.id) },
                                 )
                             }
@@ -1134,6 +1172,14 @@ fun DiscoverScreen(
                                 FeaturedCreatorCard(
                                     creator = creator,
                                     busy = followBusy,
+                                    onOpen = {
+                                        model.openCreatorChannel(
+                                            url = creator.url,
+                                            source = creator.source,
+                                            name = creator.name,
+                                            creatorId = creator.id,
+                                        )
+                                    },
                                     onFollow = {
                                         model.followDiscoverCreator(
                                             input = creator.url,
@@ -1180,6 +1226,11 @@ fun DiscoverScreen(
             }
 
             if (browsing || (creators.isNotEmpty() && shownItems.isNotEmpty())) {
+                val filteredCreator = if (!browsing && creatorFilter.isNotEmpty()) {
+                    creators.firstOrNull { it.id == creatorFilter }
+                } else {
+                    null
+                }
                 item(key = "discover-all-feed-head") {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
@@ -1187,17 +1238,48 @@ fun DiscoverScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = if (browsing) "${activeTopic ?: ""} Videos" else "Latest from creators",
+                            text = when {
+                                browsing -> "${activeTopic ?: ""} Videos"
+                                filteredCreator != null -> filteredCreator.displayName
+                                else -> "Latest from creators"
+                            },
                             color = Ink,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.SemiBold,
                             letterSpacing = (-0.2).sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
                         if (loading || (browsing && shownItems.isEmpty() && externalVideosLoading)) {
                             CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
                         }
-                        if (browsing) {
+                        if (filteredCreator != null) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(PillShape)
+                                    .background(Brand.copy(alpha = 0.16f))
+                                    .border(0.75.dp, Brand.copy(alpha = 0.45f), PillShape)
+                                    .clickable {
+                                        model.openCreatorChannel(
+                                            url = filteredCreator.url,
+                                            source = filteredCreator.source,
+                                            name = filteredCreator.displayName,
+                                            creatorId = filteredCreator.id,
+                                        )
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Open channel →",
+                                    color = BrandHover,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        } else if (browsing) {
                             TextButton(
                                 onClick = { model.clearDiscoverBrowse() },
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
@@ -1210,6 +1292,54 @@ fun DiscoverScreen(
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                             ) {
                                 Text("Videos →", color = Dim, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+                }
+
+                if (browsing) {
+                    val browseCreators = browse?.creators.orEmpty().filter {
+                        sourceFilter.isEmpty() || it.source == sourceFilter
+                    }
+                    if (browseCreators.isNotEmpty()) {
+                        item(key = "discover-all-browse-creators") {
+                            LazyRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentPadding = PaddingValues(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                items(browseCreators, key = { "all-bc-${it.id}-${it.url}" }) { bc ->
+                                    val matchedFollowed = findFollowedCreator(
+                                        creators = creators,
+                                        id = bc.id,
+                                        url = bc.url,
+                                        handle = bc.handle,
+                                        source = bc.source,
+                                        name = bc.displayName,
+                                    )
+                                    val alreadyFollowed = bc.followed || matchedFollowed != null
+                                    DiscoverBrowseCreatorCard(
+                                        creator = bc,
+                                        apiUrl = apiUrl,
+                                        followed = alreadyFollowed,
+                                        followBusy = followBusy,
+                                        onOpen = {
+                                            model.openCreatorChannel(
+                                                url = bc.url,
+                                                source = bc.source,
+                                                name = bc.displayName,
+                                                creatorId = bc.id,
+                                            )
+                                        },
+                                        onFollow = {
+                                            model.followDiscoverCreator(
+                                                input = bc.url,
+                                                name = bc.displayName,
+                                            )
+                                        },
+                                        onUnfollow = matchedFollowed?.let { f -> { model.unfollowDiscoverCreator(f.id) } },
+                                    )
+                                }
                             }
                         }
                     }
@@ -1269,6 +1399,24 @@ fun DiscoverScreen(
                             video = video,
                             inLibrary = acquireKey in libraryIds,
                             isAdding = "yt:${video.videoId}" in submittingIds || acquireKey in activeAcquireIds,
+                            onWatch = {
+                                model.openExternalVideo(
+                                    url = video.watchUrl,
+                                    source = "youtube",
+                                    title = video.title,
+                                )
+                            },
+                            onOpenCreator = if (video.channelName.isNotBlank()) {
+                                {
+                                    model.openCreatorChannel(
+                                        url = video.channelUrl.ifBlank { video.watchUrl },
+                                        source = "youtube",
+                                        name = video.channelName,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
                             onAdd = { model.addExternalVideoToLibrary(video, audioOnly = false) },
                             onAddAudio = { model.addExternalVideoToLibrary(video, audioOnly = true) },
                             onLongClick = {
@@ -1381,7 +1529,26 @@ fun DiscoverScreen(
                                 creator = creator,
                                 apiUrl = apiUrl,
                                 selected = selected,
-                                onSelect = { model.setDiscoverCreatorFilter(creator.id) },
+                                onSelect = {
+                                    if (selected) {
+                                        model.openCreatorChannel(
+                                            url = creator.url,
+                                            source = creator.source,
+                                            name = creator.displayName,
+                                            creatorId = creator.id,
+                                        )
+                                    } else {
+                                        model.setDiscoverCreatorFilter(creator.id)
+                                    }
+                                },
+                                onOpenChannel = {
+                                    model.openCreatorChannel(
+                                        url = creator.url,
+                                        source = creator.source,
+                                        name = creator.displayName,
+                                        creatorId = creator.id,
+                                    )
+                                },
                                 onUnfollow = { model.unfollowDiscoverCreator(creator.id) },
                             )
                         }
@@ -1404,6 +1571,14 @@ fun DiscoverScreen(
                             FeaturedCreatorCard(
                                 creator = creator,
                                 busy = followBusy,
+                                onOpen = {
+                                    model.openCreatorChannel(
+                                        url = creator.url,
+                                        source = creator.source,
+                                        name = creator.name,
+                                        creatorId = creator.id,
+                                    )
+                                },
                                 onFollow = {
                                     model.followDiscoverCreator(
                                         input = creator.url,
@@ -1503,16 +1678,21 @@ fun DiscoverScreen(
 
         val showLocalFeed = shownItems.isNotEmpty() || (loading && (browsing || creators.isNotEmpty()) && externalVideos.isEmpty())
         if (showLocalFeed) {
+            val filteredCreator = if (!browsing && creatorFilter.isNotEmpty()) {
+                creators.firstOrNull { it.id == creatorFilter }
+            } else {
+                null
+            }
             item(key = "discover-feed-head") {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    val heading = if (browsing) {
-                        "${activeTopic ?: ""} Videos"
-                    } else {
-                        "Latest from creators"
+                    val heading = when {
+                        browsing -> "${activeTopic ?: ""} Videos"
+                        filteredCreator != null -> filteredCreator.displayName
+                        else -> "Latest from creators"
                     }
                     Text(
                         text = heading,
@@ -1520,6 +1700,8 @@ fun DiscoverScreen(
                         fontSize = 18.sp,
                         fontWeight = FontWeight.SemiBold,
                         letterSpacing = (-0.2).sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     if (loading) {
@@ -1529,7 +1711,32 @@ fun DiscoverScreen(
                             modifier = Modifier.size(16.dp),
                         )
                     }
-                    if (browsing) {
+                    if (filteredCreator != null) {
+                        Row(
+                            modifier = Modifier
+                                .clip(PillShape)
+                                .background(Brand.copy(alpha = 0.16f))
+                                .border(0.75.dp, Brand.copy(alpha = 0.45f), PillShape)
+                                .clickable {
+                                    model.openCreatorChannel(
+                                        url = filteredCreator.url,
+                                        source = filteredCreator.source,
+                                        name = filteredCreator.displayName,
+                                        creatorId = filteredCreator.id,
+                                    )
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Open channel →",
+                                color = BrandHover,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
+                    } else if (browsing) {
                         TextButton(
                             onClick = { model.clearDiscoverBrowse() },
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
@@ -1566,6 +1773,14 @@ fun DiscoverScreen(
                                     apiUrl = apiUrl,
                                     followed = alreadyFollowed,
                                     followBusy = followBusy,
+                                    onOpen = {
+                                        model.openCreatorChannel(
+                                            url = bc.url,
+                                            source = bc.source,
+                                            name = bc.displayName,
+                                            creatorId = bc.id,
+                                        )
+                                    },
                                     onFollow = {
                                         model.followDiscoverCreator(
                                             input = bc.url,
@@ -1702,6 +1917,24 @@ fun DiscoverScreen(
                         video = video,
                         inLibrary = acquireKey in libraryIds,
                         isAdding = "yt:${video.videoId}" in submittingIds || acquireKey in activeAcquireIds,
+                        onWatch = {
+                            model.openExternalVideo(
+                                url = video.watchUrl,
+                                source = "youtube",
+                                title = video.title,
+                            )
+                        },
+                        onOpenCreator = if (video.channelName.isNotBlank()) {
+                            {
+                                model.openCreatorChannel(
+                                    url = video.channelUrl.ifBlank { video.watchUrl },
+                                    source = "youtube",
+                                    name = video.channelName,
+                                )
+                            }
+                        } else {
+                            null
+                        },
                         onAdd = { model.addExternalVideoToLibrary(video, audioOnly = false) },
                         onAddAudio = { model.addExternalVideoToLibrary(video, audioOnly = true) },
                         onLongClick = {
@@ -1766,6 +1999,15 @@ fun DiscoverScreen(
                 creators = creators,
                 apiUrl = apiUrl,
                 onDismiss = { showManageFollowing = false },
+                onOpenCreator = { creator ->
+                    showManageFollowing = false
+                    model.openCreatorChannel(
+                        url = creator.url,
+                        source = creator.source,
+                        name = creator.displayName,
+                        creatorId = creator.id,
+                    )
+                },
                 onUnfollow = { creator -> model.unfollowDiscoverCreator(creator.id) },
             )
         }
@@ -1969,6 +2211,7 @@ private fun DiscoverCinemaPosterCard(
 private fun FeaturedCreatorCard(
     creator: CreatorSuggestion,
     busy: Boolean,
+    onOpen: (() -> Unit)? = null,
     onFollow: () -> Unit,
 ) {
     Column(
@@ -1977,6 +2220,7 @@ private fun FeaturedCreatorCard(
             .clip(CardShape)
             .background(CardBg)
             .border(0.75.dp, GlassBorder, CardShape)
+            .then(if (onOpen != null) Modifier.clickable(onClick = onOpen) else Modifier)
             .padding(horizontal = 10.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -2632,14 +2876,21 @@ private fun CreatorSuggestionRow(
     followed: Boolean,
     busy: Boolean,
     primary: Boolean = false,
+    onOpen: (() -> Unit)? = null,
     onFollow: () -> Unit,
     onUnfollow: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = !busy && (!followed || onUnfollow != null)) {
-                if (followed) onUnfollow?.invoke() else onFollow()
+            .clickable(enabled = onOpen != null || (!busy && (!followed || onUnfollow != null))) {
+                if (onOpen != null) {
+                    onOpen()
+                } else if (followed) {
+                    onUnfollow?.invoke()
+                } else {
+                    onFollow()
+                }
             }
             .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -2962,6 +3213,7 @@ private fun DiscoverCreatorChip(
     apiUrl: String?,
     selected: Boolean,
     onSelect: () -> Unit,
+    onOpenChannel: () -> Unit,
     onUnfollow: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
@@ -3021,6 +3273,13 @@ private fun DiscoverCreatorChip(
             containerColor = CardElevated,
         ) {
             DropdownMenuItem(
+                text = { Text("Open ${creator.displayName}'s channel", color = BrandHover) },
+                onClick = {
+                    menuOpen = false
+                    onOpenChannel()
+                },
+            )
+            DropdownMenuItem(
                 text = { Text("Filter feed by ${creator.displayName}", color = Ink) },
                 onClick = {
                     menuOpen = false
@@ -3044,6 +3303,7 @@ private fun ManageFollowingSheet(
     creators: List<DiscoverCreator>,
     apiUrl: String?,
     onDismiss: () -> Unit,
+    onOpenCreator: (DiscoverCreator) -> Unit = {},
     onUnfollow: (DiscoverCreator) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -3095,6 +3355,7 @@ private fun ManageFollowingSheet(
                             .clip(CardShape)
                             .background(CardElevated)
                             .border(0.75.dp, GlassBorder, CardShape)
+                            .clickable { onOpenCreator(creator) }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -3159,9 +3420,15 @@ private fun DiscoverBrowseCreatorCard(
     apiUrl: String?,
     followed: Boolean,
     followBusy: Boolean,
+    onOpen: () -> Unit,
     onFollow: () -> Unit,
     onUnfollow: (() -> Unit)? = null,
 ) {
+    val subLine = listOfNotNull(
+        creator.handle.takeIf { it.isNotBlank() && !it.equals(creator.displayName, ignoreCase = true) },
+        creator.subscriberText.takeIf { it.isNotBlank() },
+        sourceDisplayLabel(creator.source),
+    ).take(2).joinToString(" · ")
     Row(
         modifier = Modifier
             .clip(CardShape)
@@ -3171,26 +3438,43 @@ private fun DiscoverBrowseCreatorCard(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        LoopbackAvatar(
-            apiUrl = apiUrl,
-            path = creator.avatar,
-            name = creator.displayName,
-            source = creator.source,
-            modifier = Modifier.size(30.dp),
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(
-                text = creator.displayName,
-                color = Ink,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        Row(
+            modifier = Modifier
+                .clip(ControlShape)
+                .clickable(onClick = onOpen)
+                .padding(end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            LoopbackAvatar(
+                apiUrl = apiUrl,
+                path = creator.avatar,
+                name = creator.displayName,
+                source = creator.source,
+                modifier = Modifier.size(32.dp),
             )
-            Text(
-                text = sourceDisplayLabel(creator.source),
-                color = Dim,
-                fontSize = 11.sp,
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = creator.displayName,
+                    color = Ink,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subLine,
+                    color = Dim,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = ChevronRightIcon,
+                contentDescription = "Open ${creator.displayName}",
+                tint = Dim,
+                modifier = Modifier.size(16.dp),
             )
         }
         if (followed) {
@@ -3270,6 +3554,8 @@ private fun ExternalVideoCard(
     video: ExternalVideoPick,
     inLibrary: Boolean,
     isAdding: Boolean,
+    onWatch: (() -> Unit)? = null,
+    onOpenCreator: (() -> Unit)? = null,
     onAdd: () -> Unit,
     onAddAudio: () -> Unit,
     onLongClick: (() -> Unit)? = null,
@@ -3286,11 +3572,11 @@ private fun ExternalVideoCard(
         modifier = modifier
             .fillMaxWidth()
             .then(
-                if (onLongClick != null) {
+                if (onLongClick != null || onWatch != null) {
                     Modifier.combinedClickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
-                        onClick = {},
+                        onClick = { onWatch?.invoke() },
                         onLongClick = onLongClick,
                     )
                 } else {
@@ -3305,7 +3591,8 @@ private fun ExternalVideoCard(
                 .aspectRatio(16f / 9f)
                 .clip(CardShape)
                 .background(CardElevated)
-                .border(0.5.dp, GlassBorder, CardShape),
+                .border(0.5.dp, GlassBorder, CardShape)
+                .then(if (onWatch != null) Modifier.clickable(onClick = onWatch) else Modifier),
             contentAlignment = Alignment.Center,
         ) {
             val loaded = thumbBitmap
@@ -3367,26 +3654,85 @@ private fun ExternalVideoCard(
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
+                modifier = if (onWatch != null) Modifier.clickable(onClick = onWatch) else Modifier,
             )
 
-            val meta = listOfNotNull(
-                video.channelName.takeIf { it.isNotBlank() },
-                video.publishedText.takeIf { it.isNotBlank() },
-            ).joinToString(" · ")
-            if (meta.isNotEmpty()) {
-                Text(
-                    text = meta,
-                    color = Dim,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            val creatorLabel = video.channelName.takeIf { it.isNotBlank() }
+            val pubText = video.publishedText.takeIf { it.isNotBlank() }
+            if (creatorLabel != null || pubText != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (creatorLabel != null) {
+                        Row(
+                            modifier = if (onOpenCreator != null) {
+                                Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onOpenCreator)
+                                    .padding(vertical = 1.dp)
+                            } else {
+                                Modifier
+                            },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = creatorLabel,
+                                color = if (onOpenCreator != null) Pearl else Dim,
+                                fontSize = 12.sp,
+                                fontWeight = if (onOpenCreator != null) FontWeight.Medium else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (onOpenCreator != null) {
+                                Text(
+                                    text = "→",
+                                    color = BrandHover,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                        if (pubText != null) {
+                            Text(
+                                text = "· $pubText",
+                                color = Dim,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else if (pubText != null) {
+                        Text(
+                            text = pubText,
+                            color = Dim,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (onWatch != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(PillShape)
+                            .background(Pearl)
+                            .clickable(onClick = onWatch)
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(PlayIcon, null, tint = PearlInk, modifier = Modifier.size(15.dp))
+                        Text("Watch", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
                 when {
                     inLibrary -> {
                         Row(
@@ -3413,21 +3759,29 @@ private fun ExternalVideoCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
-                            Text("Adding…", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text("Saving…", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         }
                     }
                     else -> {
                         Row(
                             modifier = Modifier
                                 .clip(PillShape)
-                                .background(Pearl)
+                                .background(if (onWatch != null) GlassBg else Pearl)
+                                .then(
+                                    if (onWatch != null) Modifier.border(0.75.dp, GlassBorder, PillShape) else Modifier,
+                                )
                                 .clickable(onClick = onAdd)
-                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                                .padding(horizontal = 13.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            Icon(AddIcon, null, tint = PearlInk, modifier = Modifier.size(15.dp))
-                            Text("Add", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Icon(AddIcon, null, tint = if (onWatch != null) Ink else PearlInk, modifier = Modifier.size(15.dp))
+                            Text(
+                                text = "Save",
+                                color = if (onWatch != null) Ink else PearlInk,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
                     }
                 }
@@ -3948,6 +4302,8 @@ fun SearchScreen(
 
         when {
             isLink -> {
+                val directVideo = detectDirectVideoSource(trimmed)
+                val linkAccent = directVideo?.first?.takeIf { it.isNotBlank() }?.let(::sourceAccentColor) ?: Brand
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -3959,17 +4315,52 @@ fun SearchScreen(
                             .fillMaxWidth()
                             .clip(CardShape)
                             .background(CardElevated)
-                            .border(0.75.dp, GlassBorder, CardShape)
+                            .border(
+                                width = 0.75.dp,
+                                color = if (directVideo != null) linkAccent.copy(alpha = 0.50f) else GlassBorder,
+                                shape = CardShape,
+                            )
+                            .then(
+                                if (directVideo != null) {
+                                    Modifier.clickable {
+                                        focusManager.clearFocus()
+                                        model.openExternalVideo(url = trimmed, source = directVideo.first)
+                                    }
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = "Link detected",
-                                color = Ink,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = if (directVideo != null) "Direct video link" else "Link detected",
+                                    color = Ink,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                if (directVideo != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(PillShape)
+                                            .background(linkAccent.copy(alpha = 0.18f))
+                                            .border(0.75.dp, linkAccent.copy(alpha = 0.55f), PillShape)
+                                            .padding(horizontal = 9.dp, vertical = 3.dp),
+                                    ) {
+                                        Text(
+                                            text = directVideo.second,
+                                            color = Ink,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                            }
                             Text(
                                 text = trimmed,
                                 color = Dim,
@@ -3978,20 +4369,18 @@ fun SearchScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        val isWebVideoLink = trimmed.startsWith("http://", ignoreCase = true) ||
-                            trimmed.startsWith("https://", ignoreCase = true)
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (isWebVideoLink) {
+                            if (directVideo != null) {
                                 HeroPrimaryButton(
-                                    text = "Watch now",
+                                    text = "Watch video now",
                                     icon = PlayIcon,
                                     shape = PillShape,
                                     onClick = {
                                         focusManager.clearFocus()
-                                        model.openExternalVideo(url = trimmed)
+                                        model.openExternalVideo(url = trimmed, source = directVideo.first)
                                     },
                                 )
                                 HeroGlassButton(
@@ -4448,6 +4837,19 @@ fun SearchScreen(
                                                         followed = alreadyFollowed,
                                                         busy = followBusy,
                                                         primary = idx == 0,
+                                                        onOpen = if (suggestion.peartubeChannel == null && suggestion.url.isNotBlank()) {
+                                                            {
+                                                                focusManager.clearFocus()
+                                                                model.openCreatorChannel(
+                                                                    url = suggestion.url,
+                                                                    source = suggestion.source,
+                                                                    name = suggestion.name,
+                                                                    creatorId = suggestion.id,
+                                                                )
+                                                            }
+                                                        } else {
+                                                            null
+                                                        },
                                                         onFollow = { followSuggestion(suggestion) },
                                                         onUnfollow = matchedFollowed?.let { f -> { model.unfollowDiscoverCreator(f.id) } },
                                                     )
@@ -5233,6 +5635,19 @@ fun SearchScreen(
                                                     followed = alreadyFollowed,
                                                     busy = followBusy,
                                                     primary = idx == 0,
+                                                    onOpen = if (suggestion.peartubeChannel == null && suggestion.url.isNotBlank()) {
+                                                        {
+                                                            focusManager.clearFocus()
+                                                            model.openCreatorChannel(
+                                                                url = suggestion.url,
+                                                                source = suggestion.source,
+                                                                name = suggestion.name,
+                                                                creatorId = suggestion.id,
+                                                            )
+                                                        }
+                                                    } else {
+                                                        null
+                                                    },
                                                     onFollow = { followSuggestion(suggestion) },
                                                     onUnfollow = matchedFollowed?.let { f -> { model.unfollowDiscoverCreator(f.id) } },
                                                 )

@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.os.Build
 import android.os.PowerManager
 import android.system.Os
+import android.util.Log
 import com.peartube.app.Settings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +60,12 @@ class ReceiverApp : Application() {
         appScope.launch {
             val savedSettings = Settings.scrubMnemonic(castDir)
             runCatching { worker.ensureStarted(tvName, openAuth = true, settings = savedSettings) }
+                .onFailure { err ->
+                    Log.e("PearTubeTV", "Receiver ensureStarted failed", err)
+                    if (worker.apiUrl.value.isNullOrBlank()) {
+                        model.reportStartupError(err.message ?: err.toString())
+                    }
+                }
             // Catch USB 3.0 SSDs that finish vold mounting a few seconds after Android TV boot.
             for (waitMs in listOf(5_000L, 15_000L)) {
                 delay(waitMs)
@@ -69,6 +76,8 @@ class ReceiverApp : Application() {
                         settings = savedSettings,
                         forceRefreshStorage = true,
                     )
+                }.onFailure { err ->
+                    Log.e("PearTubeTV", "Receiver refresh ensureStarted failed", err)
                 }
             }
         }

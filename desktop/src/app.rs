@@ -40,7 +40,8 @@ use crate::api::{
     DiscoverWatchResult, MusicDiscoverResult,
     PluginInfo, PreviewPlayer, RumbleCandidate, SoulseekCandidate, SoulseekShelf,
     SoundcloudCandidate, SourceSearchResult, SuggestedSong, VisitedShelf, YoutubeCandidate,
-    album_cover_key, download_preview_m4a_with_policy, extract_shared_url, fetch_art_bytes,
+    album_cover_key, detect_direct_video_url, download_preview_m4a_with_policy, extract_shared_url,
+    fetch_art_bytes,
     fetch_music_discover_with_policy, imdb_backdrop_url, imdb_poster_url, is_allowed_image_url,
     is_web_url, load_visited_shelves, parse_mirror_job, primary_artist, record_visited_shelf,
     resolve_album_art_with_ids, resolve_video_art_with_options, run_blocking, save_visited_shelves,
@@ -449,6 +450,10 @@ impl PearTube {
         if let Some(target) = unwrap_peartube_add(trimmed) {
             self.search.update(cx, |inp, cx| inp.set_value("", window, cx));
             self.open_add_modal_with_url(target, window, cx);
+        } else if let Some(src) = detect_direct_video_url(trimmed) {
+            let url = trimmed.to_string();
+            self.search.update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.open_external_video(url, Some(src.to_string()), false, window, cx);
         } else if is_web_url(trimmed) {
             let url = trimmed.to_string();
             self.search.update(cx, |inp, cx| inp.set_value("", window, cx));
@@ -518,7 +523,7 @@ impl PearTube {
 
         let discover_follow_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search creators (@veritasium, 3Blue1Brown) or paste channel URL")
+                .placeholder("Search creators (@veritasium, 3Blue1Brown) or paste a channel / video URL")
         });
         let discover_follow_sub = cx.subscribe_in(
             &discover_follow_input,
@@ -2758,13 +2763,19 @@ impl PearTube {
         .detach();
     }
 
-    pub fn submit_discover_follow_input(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn submit_discover_follow_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.discover_follow_input.read(cx).value().trim().to_string();
         if raw.is_empty() {
             self.discover_error = Some(
-                "Type a creator name, @handle, or paste a YouTube, SoundCloud, or Rumble channel link.".into(),
+                "Type a creator name, @handle, or paste a YouTube, Rumble, Odysee, PeerTube, or SoundCloud link.".into(),
             );
             cx.notify();
+            return;
+        }
+        if let Some(src) = detect_direct_video_url(&raw) {
+            self.clear_creator_suggestions(cx);
+            self.discover_clear_input = true;
+            self.open_external_video(raw, Some(src.to_string()), false, window, cx);
             return;
         }
         let lower = raw.to_ascii_lowercase();

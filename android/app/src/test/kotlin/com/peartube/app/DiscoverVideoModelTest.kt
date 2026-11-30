@@ -287,4 +287,29 @@ class DiscoverVideoModelTest {
         assertEquals("odysee", browse.items[0].source)
         assertEquals("peertube", browse.items[1].source)
     }
+
+    @Test
+    fun parsesDiscoverCreatorSubscriberTextAndHandle() {
+        val yt = DiscoverCreator.from(
+            JSONObject()
+                .put("id", "youtube:UC_x5XG1OV2P6uZZ5FSM9Ttw")
+                .put("source", "youtube")
+                .put("name", "Veritasium")
+                .put("handle", "@veritasium")
+                .put("url", "https://www.youtube.com/@veritasium")
+                .put("subscriberText", "16.4M subscribers")
+                .put("followed", false),
+        )
+        assertEquals("@veritasium", yt.handle)
+        assertEquals("16.4M subscribers", yt.subscriberText)
+
+        val fallback = DiscoverCreator.from(
+            JSONObject()
+                .put("id", "odysee:123")
+                .put("source", "odysee")
+                .put("name", "Tech Lore")
+                .put("subscribers", "140K followers"),
+        )
+        assertEquals("140K followers", fallback.subscriberText)
+    }
 }

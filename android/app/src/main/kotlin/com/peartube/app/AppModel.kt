@@ -2876,7 +2876,12 @@ class AppModel(private val app: Application) {
                     accountSyncTriggers.trySend(Unit)
                     refreshPairStatus()
                 } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    android.util.Log.e("PearTube", "worker.start failed: ${e.message}", e)
                     error.value = e.message
+                    if (vaultStatus.value.configured && vaultStatus.value.locked && vaultError.value.isNullOrBlank()) {
+                        vaultError.value = "Engine failed to start: ${e.message ?: e}"
+                    }
                 }
             }
         }
@@ -3681,7 +3686,23 @@ class AppModel(private val app: Application) {
                 }
                 scope.launch {
                     try {
-                        val unlocked = worker.vaultUnlock(JSONObject().put("vmkHex", vmkHex))
+                        val unlocked = try {
+                            worker.vaultUnlock(JSONObject().put("vmkHex", vmkHex))
+                        } catch (firstErr: Exception) {
+                            if (firstErr is CancellationException) throw firstErr
+                            if (firstErr.message?.contains("Not started", ignoreCase = true) == true) {
+                                android.util.Log.w("PearTube", "vaultUnlock hit Not started; starting engine with vaultKey")
+                                worker.start(settings.value, vaultKey = vmkHex)
+                                val st = worker.vaultStatus()
+                                if (st.locked) {
+                                    worker.vaultUnlock(JSONObject().put("vmkHex", vmkHex))
+                                } else {
+                                    VaultUnlockResult(status = st, pending = emptyList())
+                                }
+                            } else {
+                                throw firstErr
+                            }
+                        }
                         manualVaultLocked = false
                         promptedForCurrentLock = false
                         updateVaultStatus(unlocked.status)
@@ -3695,6 +3716,8 @@ class AppModel(private val app: Application) {
                         refresh()
                         syncFromAccount(unlockVaultKey = vmkHex)
                     } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        android.util.Log.e("PearTube", "unlockVaultWithBiometrics failed: ${e.message}", e)
                         vaultError.value = e.message ?: "Could not unlock vault."
                     } finally {
                         vaultBusy.value = false

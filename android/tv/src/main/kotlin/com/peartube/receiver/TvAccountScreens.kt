@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -26,6 +27,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -33,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.shared.QrCodeView
 import com.peartube.shared.formatBytes
+import kotlinx.coroutines.delay
 
 @Composable
 fun TvAccountScreen(model: TvModel) {
@@ -242,7 +246,7 @@ fun TvPairJoinOverlay(model: TvModel) {
 
     TvModalOverlay(
         title = "Link This TV to Your Account",
-        subtitle = "Enter the PT-... pairing code from another device, or enter your 12- or 24-word recovery phrase.",
+        subtitle = "On your phone or Mac, open Settings → Account & Devices → Add a device, then enter the PT-... code here (or enter your 12/24-word recovery phrase).",
         onDismiss = model::dismissOverlay,
         maxWidth = 720.dp,
     ) {
@@ -284,18 +288,30 @@ fun TvPairApproveOverlay(model: TvModel) {
     val pairStatus by model.pairStatus.collectAsState()
     val pairBusy by model.pairBusy.collectAsState()
     val pairError by model.pairError.collectAsState()
+    val approveFocus = remember { FocusRequester() }
+    val refreshFocus = remember { FocusRequester() }
+    val req = pairStatus.pendingRequest
+
+    LaunchedEffect(req?.requestId) {
+        delay(80)
+        if (req != null) {
+            runCatching { approveFocus.requestFocus() }
+        } else {
+            runCatching { refreshFocus.requestFocus() }
+        }
+    }
 
     TvModalOverlay(
-        title = "Add a Device",
-        subtitle = "Scan this QR code or enter the pairing code on your phone or desktop PearTube app.",
+        title = "Add Another Device to This TV's Account",
+        subtitle = "Scan this QR code on a new device to join this TV's account. To join your phone's existing account instead, use Link TV to Account.",
         onDismiss = model::cancelAddDevice,
         maxWidth = 760.dp,
+        autoFocusClose = false,
     ) {
         pairError?.let { err ->
             TvBanner(text = err, isError = true)
         }
 
-        val req = pairStatus.pendingRequest
         if (req != null) {
             Column(
                 Modifier
@@ -310,7 +326,13 @@ fun TvPairApproveOverlay(model: TvModel) {
                 Text("Confirm that the security code matches on both devices:", color = TvDim, fontSize = 14.sp)
                 Text(req.sasCode, color = TvAccent, fontSize = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TvFocusButton("Approve & Link", primary = true, busy = pairBusy, onClick = { model.approvePairing(req.requestId) })
+                    TvFocusButton(
+                        label = "Approve & Link",
+                        primary = true,
+                        busy = pairBusy,
+                        onClick = { model.approvePairing(req.requestId) },
+                        modifier = Modifier.focusRequester(approveFocus),
+                    )
                     TvFocusButton("Deny", accent = TvDanger, busy = pairBusy, onClick = { model.denyPairing(req.requestId) })
                 }
             }
@@ -326,7 +348,11 @@ fun TvPairApproveOverlay(model: TvModel) {
                         Text(pairStatus.code, color = TvInk, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                     }
                     Text("Waiting for device to connect…", color = TvDim, fontSize = 14.sp)
-                    TvFocusButton("Refresh Status", onClick = model::refreshAccountDetails)
+                    TvFocusButton(
+                        label = "Refresh Status",
+                        onClick = model::refreshAccountDetails,
+                        modifier = Modifier.focusRequester(refreshFocus),
+                    )
                 }
             }
         }

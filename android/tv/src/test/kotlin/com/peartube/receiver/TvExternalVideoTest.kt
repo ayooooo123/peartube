@@ -1,5 +1,6 @@
 package com.peartube.receiver
 
+import android.view.KeyEvent
 import com.peartube.app.DiscoverChannelProfile
 import com.peartube.app.DiscoverChannelResult
 import com.peartube.app.DiscoverCreator
@@ -142,5 +143,65 @@ class TvExternalVideoTest {
             "yt:creator1",
             TvStateLogic.findFollowedCreator(followedList, "", "https://www.youtube.com/@techchannel", "youtube", "Tech Channel")?.id,
         )
+
+        val browseCreators = listOf(
+            DiscoverCreator(id = "yt:creator1", source = "youtube", name = "Tech Channel", url = "https://www.youtube.com/@techchannel", followed = false),
+            DiscoverCreator(id = "od:other", source = "odysee", name = "Other Creator", url = "https://odysee.com/@other:1", followed = false),
+        )
+        val syncedBrowse = TvStateLogic.syncCreatorListFollowState(browseCreators, followedList)
+        assertTrue(syncedBrowse[0].followed)
+        assertFalse(syncedBrowse[1].followed)
+    }
+
+    @Test
+    fun detectDirectExternalVideoUrlMatchesRumbleYoutubeOdyseeAndPeertube() {
+        // Rumble video & embed URLs (with and without scheme)
+        val rumbleVid = TvStateLogic.detectDirectExternalVideoUrl("https://rumble.com/v4abcde-demo-video.html")
+        assertEquals("rumble", rumbleVid?.source)
+        assertEquals("https://rumble.com/v4abcde-demo-video.html", rumbleVid?.url)
+
+        val rumbleEmbed = TvStateLogic.detectDirectExternalVideoUrl("https://www.rumble.com/embed/v4abcde/")
+        assertEquals("rumble", rumbleEmbed?.source)
+
+        val rumbleBare = TvStateLogic.detectDirectExternalVideoUrl("rumble.com/v4abcde-test.html")
+        assertEquals("rumble", rumbleBare?.source)
+        assertEquals("https://rumble.com/v4abcde-test.html", rumbleBare?.url)
+
+        // Rumble channel is NOT a direct video URL
+        assertNull(TvStateLogic.detectDirectExternalVideoUrl("https://rumble.com/c/SomeChannel"))
+
+        // YouTube watch, short, live, embed, youtu.be
+        assertEquals("youtube", TvStateLogic.detectDirectExternalVideoUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ")?.source)
+        assertEquals("youtube", TvStateLogic.detectDirectExternalVideoUrl("https://youtu.be/dQw4w9WgXcQ")?.source)
+        assertEquals("youtube", TvStateLogic.detectDirectExternalVideoUrl("https://www.youtube.com/shorts/dQw4w9WgXcQ")?.source)
+        assertEquals("youtube", TvStateLogic.detectDirectExternalVideoUrl("https://www.youtube.com/live/dQw4w9WgXcQ")?.source)
+        assertNull(TvStateLogic.detectDirectExternalVideoUrl("https://www.youtube.com/@Veritasium"))
+
+        // Odysee video & embed URLs vs channel URL
+        assertEquals("odysee", TvStateLogic.detectDirectExternalVideoUrl("https://odysee.com/@Veritasium:f/math-video:1")?.source)
+        assertEquals("odysee", TvStateLogic.detectDirectExternalVideoUrl("https://odysee.com/some-video:a")?.source)
+        assertEquals("odysee", TvStateLogic.detectDirectExternalVideoUrl("https://odysee.com/$/embed/some-video/123")?.source)
+        assertNull(TvStateLogic.detectDirectExternalVideoUrl("https://odysee.com/@Veritasium:f"))
+
+        // PeerTube /w/, /videos/watch/, /videos/embed/
+        assertEquals("peertube", TvStateLogic.detectDirectExternalVideoUrl("https://tilvids.com/w/abc123DEF456")?.source)
+        assertEquals("peertube", TvStateLogic.detectDirectExternalVideoUrl("https://framatube.org/videos/watch/12345678-1234-1234-1234-123456789abc")?.source)
+        assertEquals("peertube", TvStateLogic.detectDirectExternalVideoUrl("https://peertube.tv/videos/embed/abc123DEF456")?.source)
+
+        // Plain search text is ignored
+        assertNull(TvStateLogic.detectDirectExternalVideoUrl("linux documentaries"))
+    }
+
+    @Test
+    fun tvSelectKeyCodesMatchRemoteAndGamepadSelectButtonsOnly() {
+        assertTrue(isTvSelectKeyCode(KeyEvent.KEYCODE_DPAD_CENTER))
+        assertTrue(isTvSelectKeyCode(KeyEvent.KEYCODE_ENTER))
+        assertTrue(isTvSelectKeyCode(KeyEvent.KEYCODE_NUMPAD_ENTER))
+        assertTrue(isTvSelectKeyCode(KeyEvent.KEYCODE_BUTTON_A))
+        assertFalse(isTvSelectKeyCode(KeyEvent.KEYCODE_DPAD_UP))
+        assertFalse(isTvSelectKeyCode(KeyEvent.KEYCODE_DPAD_DOWN))
+        assertFalse(isTvSelectKeyCode(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertFalse(isTvSelectKeyCode(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertFalse(isTvSelectKeyCode(KeyEvent.KEYCODE_BACK))
     }
 }

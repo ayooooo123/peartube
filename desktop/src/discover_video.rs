@@ -1395,6 +1395,17 @@ impl PearTube {
         let save_item = item.clone();
         let status = self.discover_item_status(item);
         let dur_text = item.duration.filter(|&d| d > 0).map(format_duration);
+        let ch_source = item.source.clone();
+        let ch_url = if !item.creator_url.trim().is_empty() {
+            item.creator_url.clone()
+        } else if item.source.eq_ignore_ascii_case("youtube") {
+            item.url.clone()
+        } else {
+            String::new()
+        };
+        let ch_id = (!item.creator_id.trim().is_empty()).then(|| item.creator_id.clone());
+        let ch_name = item.creator_name.clone();
+        let can_open_creator = !ch_url.trim().is_empty() || ch_id.is_some();
 
         let thumb_el: AnyElement = match self.discover_thumbs.get(&item.thumbnail).cloned() {
             Some(image) => img(image)
@@ -1471,9 +1482,24 @@ impl PearTube {
                     .when(!item.creator_name.trim().is_empty(), |col| {
                         col.child(
                             div()
+                                .id(SharedString::from(format!("{id_prefix}-creator-{idx}")))
                                 .text_xs()
                                 .text_color(rgb(DIM))
                                 .truncate()
+                                .when(can_open_creator, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.text_color(rgb(BRAND)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_creator_channel(
+                                                ch_source.clone(),
+                                                ch_url.clone(),
+                                                ch_name.clone(),
+                                                ch_id.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                })
                                 .child(item.creator_name.clone()),
                         )
                     })

@@ -21,6 +21,7 @@ val lockEngine = (nativeLock["engine"] as Map<*, *>)["android-app"] as String
 val engine = providers.gradleProperty("peartube.engine").orNull ?: lockEngine
 require(engine == "js" || engine == "rust") { "peartube.engine must be js or rust, not $engine" }
 val nativeLocal = providers.gradleProperty("peartube.nativeLocal").orNull
+val nativePrebuilt = providers.gradleProperty("peartube.nativePrebuilt").orNull
 
 /** Packs the P2P worklet and gathers the native libraries it loads (android/worklet.mjs). */
 abstract class WorkletTask @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
@@ -191,7 +192,7 @@ androidComponents {
             variant.sources.assets?.addGeneratedSourceDirectory(workletTask, WorkletTask::assetsDir)
             variant.sources.jniLibs?.addGeneratedSourceDirectory(workletTask, WorkletTask::libsDir)
         } else {
-            val native = registerNativeEngine(variant.name, variant.buildType, nativeLocal, androidComponents.sdkComponents.ndkDirectory)
+            val native = registerNativeEngine(variant.name, variant.buildType, nativeLocal, androidComponents.sdkComponents.ndkDirectory, prebuilt = nativePrebuilt)
             variant.sources.jniLibs?.addGeneratedSourceDirectory(native, NativeEngineTask::libsDir)
         }
         val cargo = tasks.register<CargoTask>("cargo${variant.name.replaceFirstChar { it.uppercase() }}") {

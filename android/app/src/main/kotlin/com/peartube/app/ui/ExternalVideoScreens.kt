@@ -633,6 +633,20 @@ fun ExternalVideoWatchScreen(
                                         title = relatedItem.title,
                                     )
                                 },
+                                onOpenCreator = if (relatedItem.creatorName.isNotBlank() &&
+                                    (relatedItem.creatorUrl.isNotBlank() || relatedItem.creatorId.isNotBlank() || relatedItem.url.isNotBlank())
+                                ) {
+                                    {
+                                        model.openCreatorChannel(
+                                            url = relatedItem.creatorUrl.ifBlank { relatedItem.url },
+                                            source = relatedItem.source.ifBlank { data.source },
+                                            name = relatedItem.creatorName,
+                                            creatorId = relatedItem.creatorId,
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
                                 modifier = Modifier.padding(horizontal = 16.dp),
                             )
                         }
@@ -1195,6 +1209,7 @@ private fun RelatedVideoRow(
     item: DiscoverItem,
     apiUrl: String?,
     onClick: () -> Unit,
+    onOpenCreator: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -1252,17 +1267,41 @@ private fun RelatedVideoRow(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            val meta = listOfNotNull(
-                item.creatorName.takeIf { it.isNotBlank() },
-                sourceDisplayLabel(item.source),
-            ).joinToString(" · ")
-            Text(
-                text = meta,
-                color = Dim,
-                fontSize = 11.5.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            val creatorLabel = item.creatorName.takeIf { it.isNotBlank() }
+            if (creatorLabel != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = creatorLabel,
+                        color = if (onOpenCreator != null) Pearl else Dim,
+                        fontSize = 11.5.sp,
+                        fontWeight = if (onOpenCreator != null) FontWeight.Medium else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = if (onOpenCreator != null) {
+                            Modifier.clickable(onClick = onOpenCreator)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    Text(
+                        text = "· ${sourceDisplayLabel(item.source)}",
+                        color = Dim,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                    )
+                }
+            } else {
+                Text(
+                    text = sourceDisplayLabel(item.source),
+                    color = Dim,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }

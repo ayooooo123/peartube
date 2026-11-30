@@ -3,7 +3,6 @@ package com.peartube.receiver
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -41,9 +41,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.focusProperties
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,6 +67,7 @@ import com.peartube.app.trackNo
 import com.peartube.shared.QrCodeView
 import com.peartube.shared.clock
 import com.peartube.shared.formatBytes
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 private val DISCOVER_GENRES = listOf(
@@ -90,6 +93,24 @@ fun TvRootScreen(model: TvModel) {
     val musicState by model.musicState.collectAsState()
     val videoQueue by model.videoQueue.collectAsState()
     val externalPlayBusy by model.externalPlayBusy.collectAsState()
+    val view = LocalView.current
+    val tabFocusRequesters = remember { TvTab.entries.associateWith { FocusRequester() } }
+
+    LaunchedEffect(Unit) {
+        view.requestFocus()
+        delay(80)
+        runCatching { tabFocusRequesters[navState.activeTab]?.requestFocus() }
+    }
+
+    LaunchedEffect(navState.overlay, navState.currentRoute) {
+        if (navState.overlay == TvOverlay.None) {
+            delay(80)
+            view.requestFocus()
+            if (navState.currentRoute == TvRoute.Main) {
+                runCatching { tabFocusRequesters[navState.activeTab]?.requestFocus() }
+            }
+        }
+    }
 
     BackHandler(enabled = navState.overlay != TvOverlay.None || navState.backStack.size > 1 || navState.activeTab != TvTab.Home) {
         model.navigateBack()
@@ -104,12 +125,12 @@ fun TvRootScreen(model: TvModel) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .focusProperties { canFocus = navState.overlay == TvOverlay.None }
                 .padding(horizontal = 28.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             TvTopHomeBar(
                 activeTab = navState.activeTab,
+                tabFocusRequesters = tabFocusRequesters,
                 receiverInfo = info,
                 peerCount = status?.peers ?: info?.p2pPeers ?: 0L,
                 queuedCount = videoQueue.remainingCount,
@@ -187,6 +208,7 @@ fun TvRootScreen(model: TvModel) {
 @Composable
 private fun TvTopHomeBar(
     activeTab: TvTab,
+    tabFocusRequesters: Map<TvTab, FocusRequester>,
     receiverInfo: TvReceiverInfo?,
     peerCount: Long,
     queuedCount: Int,
@@ -215,10 +237,12 @@ private fun TvTopHomeBar(
         }
 
         TvTab.entries.forEach { tab ->
+            val tabMod = tabFocusRequesters[tab]?.let { Modifier.focusRequester(it) } ?: Modifier
             TvFilterChip(
                 label = tab.label,
                 selected = activeTab == tab,
                 onClick = { onSelectTab(tab) },
+                modifier = tabMod,
             )
         }
 
@@ -629,6 +653,7 @@ private fun TvSearchScreen(model: TvModel) {
     val catalog by model.catalog.collectAsState()
     val catSearch by model.catalogSearch.collectAsState()
     val searchExternalVideos by model.searchExternalVideos.collectAsState()
+    val searchExternalCreators by model.searchExternalCreators.collectAsState()
     val globalSearch by model.globalSearch.collectAsState()
     val extConfig by model.externalConfig.collectAsState()
     val resolvingId by model.resolvingCandidateId.collectAsState()
@@ -640,6 +665,7 @@ private fun TvSearchScreen(model: TvModel) {
 
     val localTiles = remember(catalog, query) { TvStateLogic.filterLibraryTiles(catalog, query) }
     val localTracks = remember(catalog, query) { TvStateLogic.filterLibraryTracks(catalog, query) }
+    val directVideoMatch = remember(query) { TvStateLogic.detectDirectExternalVideoUrl(query) }
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Row(
@@ -650,15 +676,34 @@ private fun TvSearchScreen(model: TvModel) {
             TvTextField(
                 value = query,
                 onValueChange = model::updateSearchQuery,
-                placeholder = "Search movies, TV shows, albums, releases, or peers…",
+                placeholder = "Search movies, shows, channels, videos, or paste a YouTube/Rumble/Odysee/PeerTube link…",
                 imeAction = ImeAction.Search,
-                onSubmit = { model.submitSearch(query) },
+                onSubmit = {
+                    val direct = TvStateLogic.detectDirectExternalVideoUrl(query)
+                    if (direct != null) {
+                        model.openExternalVideo(url = direct.url, source = direct.source)
+                    } else {
+                        model.submitSearch(query)
+                    }
+                },
                 modifier = Modifier.weight(1f),
             )
+            if (directVideoMatch != null) {
+                TvFocusButton(
+                    label = "Watch video",
+                    onClick = {
+                        model.openExternalVideo(
+                            url = directVideoMatch.url,
+                            source = directVideoMatch.source,
+                        )
+                    },
+                    primary = true,
+                )
+            }
             TvFocusButton(
                 label = "Search All",
                 onClick = { model.submitSearch(query) },
-                primary = true,
+                primary = directVideoMatch == null,
                 busy = catSearch.busy || catSearch.externalBusy,
             )
             if (query.isNotBlank()) {
@@ -667,6 +712,26 @@ private fun TvSearchScreen(model: TvModel) {
                     onClick = { model.updateSearchQuery("") },
                 )
             }
+        }
+
+        if (apiUrl.isNullOrBlank()) {
+            TvBanner(text = "Local engine is starting… search results will appear once ready.", isError = false)
+        } else {
+            catSearch.error?.takeIf { it.isNotBlank() }?.let { err ->
+                TvBanner(text = err, isError = true)
+            }
+        }
+
+        if (directVideoMatch != null) {
+            TvDirectVideoUrlCard(
+                match = directVideoMatch,
+                onWatch = {
+                    model.openExternalVideo(
+                        url = directVideoMatch.url,
+                        source = directVideoMatch.source,
+                    )
+                },
+            )
         }
 
         LazyColumn(
@@ -731,6 +796,32 @@ private fun TvSearchScreen(model: TvModel) {
                                         year = item.year,
                                         posterUrl = item.poster,
                                         backdropUrl = item.backdrop,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (searchExternalCreators.isNotEmpty()) {
+                item {
+                    TvSectionHeader(
+                        title = "Channels (${searchExternalCreators.size})",
+                        subtitle = "YouTube, Rumble, Odysee, PeerTube",
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        items(searchExternalCreators, key = { "sec_${it.source}_${it.id}_${it.url}" }) { creator ->
+                            TvCreatorChannelCard(
+                                creator = creator,
+                                apiUrl = apiUrl,
+                                onClick = {
+                                    model.openCreatorChannel(
+                                        url = creator.url,
+                                        source = creator.source,
+                                        fallbackName = creator.displayName,
+                                        creatorId = creator.id,
                                     )
                                 },
                             )
@@ -811,9 +902,11 @@ private fun TvSearchScreen(model: TvModel) {
             }
 
             if (query.trim().length >= 2 &&
+                directVideoMatch == null &&
                 !catSearch.busy && !globalSearch.busy &&
                 localTiles.isEmpty() && localTracks.isEmpty() && catalogHits.isEmpty() &&
-                searchExternalVideos.isEmpty() && catSearch.externalCandidates.isEmpty() && globalSearch.rows.isEmpty()
+                searchExternalCreators.isEmpty() && searchExternalVideos.isEmpty() &&
+                catSearch.externalCandidates.isEmpty() && globalSearch.rows.isEmpty()
             ) {
                 item {
                     Box(
@@ -891,6 +984,11 @@ private fun TvTitleDetailScreen(model: TvModel, route: TvRoute.TitleDetail) {
     }
     var selectedSeason by remember(route.imdbId, seasons) {
         mutableIntStateOf(resumeLocalEp?.season?.takeIf { it in seasons } ?: seasons.firstOrNull() ?: 1)
+    }
+    val primaryActionFocus = remember { FocusRequester() }
+    LaunchedEffect(route) {
+        delay(60)
+        runCatching { primaryActionFocus.requestFocus() }
     }
 
     LazyColumn(
@@ -970,6 +1068,7 @@ private fun TvTitleDetailScreen(model: TvModel, route: TvRoute.TitleDetail) {
                         TvFocusButton(
                             label = primaryLabel,
                             primary = true,
+                            modifier = Modifier.focusRequester(primaryActionFocus),
                             onClick = {
                                 if (isSeries && showQueueItems.isNotEmpty()) {
                                     model.startVideoQueue(
@@ -1219,10 +1318,20 @@ private fun TvLibraryShowDetailScreen(model: TvModel, tileKey: String) {
     val catalog by model.catalog.collectAsState()
     val watchHistory by model.watchHistory.collectAsState()
     val tile = catalog.tileByKey(tileKey)
+    val primaryActionFocus = remember { FocusRequester() }
+
+    LaunchedEffect(tileKey, tile != null) {
+        delay(60)
+        runCatching { primaryActionFocus.requestFocus() }
+    }
 
     if (tile == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            TvFocusButton("Back", onClick = { model.navigateBack() })
+            TvFocusButton(
+                label = "Back",
+                onClick = { model.navigateBack() },
+                modifier = Modifier.focusRequester(primaryActionFocus),
+            )
         }
         return
     }
@@ -1249,16 +1358,25 @@ private fun TvLibraryShowDetailScreen(model: TvModel, tileKey: String) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         nextEp?.let { ep ->
                             val verb = if (isResumePartial) "Continue" else "Play"
-                            TvFocusButton("$verb ${ep.episodeLabel}", primary = true, onClick = {
-                                model.startLibrarySeriesQueue(tile, startEntry = ep, shuffle = false)
-                            })
+                            TvFocusButton(
+                                label = "$verb ${ep.episodeLabel}",
+                                primary = true,
+                                modifier = Modifier.focusRequester(primaryActionFocus),
+                                onClick = {
+                                    model.startLibrarySeriesQueue(tile, startEntry = ep, shuffle = false)
+                                },
+                            )
                         }
                         if (showQueueItems.size > 1) {
                             TvFocusButton("Shuffle", accent = TvAccent, onClick = {
                                 model.startLibrarySeriesQueue(tile, shuffle = true)
                             })
                         }
-                        TvFocusButton("Back", onClick = { model.navigateBack() })
+                        TvFocusButton(
+                            label = "Back",
+                            onClick = { model.navigateBack() },
+                            modifier = if (nextEp == null) Modifier.focusRequester(primaryActionFocus) else Modifier,
+                        )
                     }
                 },
             )
@@ -1313,10 +1431,20 @@ private fun TvLibraryVideoDetailScreen(model: TvModel, tileKey: String) {
     val settings by model.settings.collectAsState()
     val failClosed = settings.privateRouting || settings.p2pOnlyMetadata
     val tile = catalog.tileByKey(tileKey)
+    val primaryActionFocus = remember { FocusRequester() }
+
+    LaunchedEffect(tileKey, tile != null) {
+        delay(60)
+        runCatching { primaryActionFocus.requestFocus() }
+    }
 
     if (tile == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            TvFocusButton("Back", onClick = { model.navigateBack() })
+            TvFocusButton(
+                label = "Back",
+                onClick = { model.navigateBack() },
+                modifier = Modifier.focusRequester(primaryActionFocus),
+            )
         }
         return
     }
@@ -1378,6 +1506,7 @@ private fun TvLibraryVideoDetailScreen(model: TvModel, tileKey: String) {
                             TvFocusButton(
                                 label = if (isPartial) "Continue" else "Play",
                                 primary = true,
+                                modifier = Modifier.focusRequester(primaryActionFocus),
                                 onClick = { model.playLibraryEntry(entry, tile.title) },
                             )
                             TvFocusButton(
@@ -1392,7 +1521,11 @@ private fun TvLibraryVideoDetailScreen(model: TvModel, tileKey: String) {
                                 },
                             )
                         }
-                        TvFocusButton("Back", onClick = { model.navigateBack() })
+                        TvFocusButton(
+                            label = "Back",
+                            onClick = { model.navigateBack() },
+                            modifier = if (primary == null) Modifier.focusRequester(primaryActionFocus) else Modifier,
+                        )
                     }
                 }
             }
@@ -1430,10 +1563,20 @@ private fun TvAlbumDetailScreen(model: TvModel, tileKey: String) {
     val catalog by model.catalog.collectAsState()
     val musicState by model.musicState.collectAsState()
     val album = catalog.albumByKey(tileKey)
+    val primaryActionFocus = remember { FocusRequester() }
+
+    LaunchedEffect(tileKey, album != null) {
+        delay(60)
+        runCatching { primaryActionFocus.requestFocus() }
+    }
 
     if (album == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            TvFocusButton("Back", onClick = { model.navigateBack() })
+            TvFocusButton(
+                label = "Back",
+                onClick = { model.navigateBack() },
+                modifier = Modifier.focusRequester(primaryActionFocus),
+            )
         }
         return
     }
@@ -1469,7 +1612,12 @@ private fun TvAlbumDetailScreen(model: TvModel, tileKey: String) {
                     }
                     Text(tileFactsLine(album), color = TvDim, fontSize = 13.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 6.dp)) {
-                        TvFocusButton("Play Album", primary = true, onClick = { model.playAlbumTracks(album, 0) })
+                        TvFocusButton(
+                            label = "Play Album",
+                            primary = true,
+                            modifier = Modifier.focusRequester(primaryActionFocus),
+                            onClick = { model.playAlbumTracks(album, 0) },
+                        )
                         TvFocusButton("Back", onClick = { model.navigateBack() })
                     }
                 }
@@ -1550,11 +1698,14 @@ private fun TvLibraryPosterCard(
     Column(
         modifier = modifier
             .widthIn(min = 148.dp, max = 210.dp)
+            .scale(if (focused) 1.04f else 1f)
             .clip(RoundedCornerShape(16.dp))
             .background(if (focused) TvCardElevated else TvCard)
-            .border(if (focused) 2.5.dp else 1.dp, if (focused) TvAccent else TvLine, RoundedCornerShape(16.dp))
-            .onFocusChanged { focused = it.isFocused }
-            .clickable { onClick() }
+            .border(if (focused) 3.dp else 1.dp, if (focused) TvAccent else TvLine, RoundedCornerShape(16.dp))
+            .tvClickable(
+                onFocusChange = { focused = it },
+                onClick = onClick,
+            )
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -1601,11 +1752,14 @@ private fun TvCatalogPosterCard(
     Column(
         modifier = modifier
             .widthIn(min = 148.dp, max = 210.dp)
+            .scale(if (focused) 1.04f else 1f)
             .clip(RoundedCornerShape(16.dp))
             .background(if (focused) TvCardElevated else TvCard)
-            .border(if (focused) 2.5.dp else 1.dp, if (focused) TvAccent else TvLine, RoundedCornerShape(16.dp))
-            .onFocusChanged { focused = it.isFocused }
-            .clickable { onClick() }
+            .border(if (focused) 3.dp else 1.dp, if (focused) TvAccent else TvLine, RoundedCornerShape(16.dp))
+            .tvClickable(
+                onFocusChange = { focused = it },
+                onClick = onClick,
+            )
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {

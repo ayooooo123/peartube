@@ -5,6 +5,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { parseRumbleSearchHtml } from './providers/rumble.js'
+import { RUMBLE_CHALLENGE_ERROR, isCloudflareChallenge, searchYoutubeInnerTube } from './discover-channels.js'
 import {
   fetchOdyseeChannelItems,
   fetchPeertubeChannelItems,
@@ -263,14 +264,8 @@ export function createDiscover ({
       }
     }
     return {
-      id: `rumble:${kind}/${slug.toLowerCase()}`,
-      source: 'rumble',
-      handle: slug,
-      name: name.slice(0, 120),
-      url: canonical,
-      channelId: `${kind}/${slug}`,
-      avatarUrl,
-      followedAt: now()
+      id: `rumble:${kind}/${slug.toLowerCase()}`, source: 'rumble', handle: slug,
+      name: name.slice(0, 120), url: canonical, channelId: `${kind}/${slug}`, avatarUrl, followedAt: now()
     }
   }
 
@@ -374,28 +369,18 @@ export function createDiscover ({
     if (creator.source === 'odysee') return fetchOdyseeChannelItems(creator, fetch, registerThumb, { apiBase: odyseeApiBase })
     if (creator.source === 'peertube') return fetchPeertubeChannelItems(creator, fetch, registerThumb)
     const res = await fetch(creator.url, { timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 2 * 1024 * 1024, headers: BROWSER_HEADERS })
+    if (isCloudflareChallenge(res)) throw new Error(RUMBLE_CHALLENGE_ERROR)
     if (res.status < 200 || res.status >= 300) throw new Error(`Rumble answered ${res.status}`)
     const body = asText(res.body)
     if (/^\s*<\?xml|^\s*<rss\b/i.test(body)) return parseRssItems(body, creator, registerThumb)
     const thumbs = new Map()
     const rows = parseRumbleSearchHtml(body, { limit: 15, siteOrigin: rumbleSiteOrigin, thumbUrls: thumbs })
     return rows.map(row => ({
-      id: `rumble:${row.rumbleId}`,
-      source: 'rumble',
-      kind: 'video',
-      itemId: row.rumbleId,
-      title: row.title,
-      creatorId: creator.id,
-      creatorName: row.channel || creator.name,
-      creatorUrl: creator.url,
-      url: row.url,
+      id: `rumble:${row.rumbleId}`, source: 'rumble', kind: 'video', itemId: row.rumbleId, title: row.title,
+      creatorId: creator.id, creatorName: row.channel || creator.name, creatorUrl: creator.url, url: row.url,
       thumbnail: thumbs.has(row.rumbleId) ? registerThumb(thumbs.get(row.rumbleId)) : '',
-      duration: row.length ?? null,
-      publishedAt: 0,
-      acquireId: acquireIdFor('rumble', row.url),
-      audioOnly: false,
-      music: null,
-      inLibrary: false
+      duration: row.length ?? null, publishedAt: 0, acquireId: acquireIdFor('rumble', row.url),
+      audioOnly: false, music: null, inLibrary: false
     }))
   }
 
@@ -441,41 +426,65 @@ export function createDiscover ({
       .filter(s => DISCOVER_SOURCE_SET.has(s))
     const activeSources = picked.length ? picked : DISCOVER_SOURCES
     const cap = Math.max(1, Math.min(20, Math.trunc(Number(limit)) || 12))
-    const mirrorSources = activeSources.filter(s => s === 'youtube' || s === 'soundcloud' || s === 'rumble')
     const mirror = typeof getMirror === 'function' ? getMirror() : null
+    const useYtDirect = activeSources.includes('youtube') && typeof fetchBytes === 'function'
+    const mirrorSources = activeSources.filter(s => s === 'soundcloud' || s === 'rumble' || (s === 'youtube' && !useYtDirect))
     if (mirrorSources.length && activeSources.length === mirrorSources.length && (!mirror || typeof mirror.searchSources !== 'function')) {
       throw Object.assign(new Error('Source search is not available on this device'), { status: 503 })
     }
     const errors = []
     const tasks = []
+    const directCreators = []
+    if (useYtDirect) {
+      tasks.push(searchYoutubeInnerTube(q, fetchBytes, registerThumb, { limit: cap, apiBase: youtubeSiteBase }).then(r => {
+        if (Array.isArray(r?.creators)) directCreators.push(...r.creators)
+        return Array.isArray(r?.items) ? r.items : []
+      }).catch(async err => {
+        if (mirror && typeof mirror.searchSources === 'function') {
+          const fb = await mirror.searchSources({ query: q, sources: ['youtube'], limit: cap }).catch(() => null)
+          if (Array.isArray(fb?.results) && fb.results.length) return fb.results
+        }
+        errors.push({ source: 'youtube', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) })
+        return []
+      }))
+    }
     if (mirrorSources.length && mirror && typeof mirror.searchSources === 'function') {
       tasks.push(mirror.searchSources({ query: q, sources: mirrorSources, limit: cap }).then(r => {
-        if (Array.isArray(r?.errors)) errors.push(...r.errors)
+        if (Array.isArray(r?.errors)) {
+          errors.push(...r.errors.map(e => (e?.source === 'rumble' && /403/.test(String(e?.message || ''))) ? { ...e, message: RUMBLE_CHALLENGE_ERROR } : e))
+        }
         return Array.isArray(r?.results) ? r.results.filter(row => DISCOVER_SOURCE_SET.has(row?.source) && row?.url) : []
       }).catch(err => { errors.push({ source: 'mirror', message: String(err?.message || err).slice(0, 200) }); return [] }))
     }
     if (activeSources.includes('odysee') && typeof fetchBytes === 'function') {
       tasks.push(searchOdysee(q, fetchBytes, registerThumb, { limit: cap, apiBase: odyseeApiBase }).catch(err => {
-        errors.push({ source: 'odysee', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) })
-        return []
+        errors.push({ source: 'odysee', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) }); return []
       }))
     }
     if (activeSources.includes('peertube') && typeof fetchBytes === 'function') {
       tasks.push(searchPeertube(q, fetchBytes, registerThumb, { limit: cap }).catch(err => {
-        errors.push({ source: 'peertube', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) })
-        return []
+        errors.push({ source: 'peertube', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) }); return []
       }))
     }
     const batches = await Promise.all(tasks)
     const entries = typeof getEntries === 'function' ? await Promise.resolve(getEntries()).catch(() => []) : []
     const inLib = buildLibraryMatcher(entries)
     const items = []
+    const seenItems = new Set()
     const creatorMap = new Map()
     const followedUrls = new Set(creators.map(c => c.url.toLowerCase()))
     const followedNames = new Set(creators.map(c => `${c.source}:${normText(c.name)}`))
+    for (const ch of directCreators) {
+      const cKey = `${ch.source}:${normText(ch.name)}`
+      if (!creatorMap.has(cKey)) {
+        creatorMap.set(cKey, { ...ch, followed: followedUrls.has(ch.url.toLowerCase()) || followedNames.has(cKey) })
+      }
+    }
     for (const batch of batches) {
       for (const row of batch) {
         const item = row.itemId && row.acquireId ? { ...row, inLibrary: inLib(row) } : browseRowToItem(row, inLib, soundcloudSiteBase)
+        if (seenItems.has(item.id)) continue
+        seenItems.add(item.id)
         items.push(item)
         const cKey = `${item.source}:${normText(item.creatorName)}`
         if (item.creatorUrl && !creatorMap.has(cKey) && !['YouTube', 'Rumble', 'Odysee', 'PeerTube'].includes(item.creatorName)) {
@@ -512,7 +521,7 @@ export function createDiscover ({
     getEntries: () => (typeof getEntries === 'function' ? getEntries() : []),
     getFollowedCreators: () => creators, fetchCreatorItems,
     resolveYoutubeCreator, resolveRumbleCreator, resolveSoundcloudCreator,
-    youtubeApiBase: youtubeSiteBase, odyseeApiBase, allowPrivateUrls
+    youtubeApiBase: youtubeSiteBase, odyseeApiBase, rumbleSiteOrigin, allowPrivateUrls
   })
 
   return {

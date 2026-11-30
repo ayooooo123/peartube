@@ -5,6 +5,7 @@
 import { randomBytes } from 'node:crypto'
 import b4a from 'b4a'
 import { acquireIdFor, buildLibraryMatcher, detectSourceFromInput, sha256Hex } from './discover-feeds.js'
+import { fetchYoutubeChannelPage, resolveRumbleVideo } from './discover-channels.js'
 import {
   YT_ANDROID_UA,
   extractChaptersFromDescription,
@@ -76,6 +77,7 @@ export function createDiscoverVideo ({
   resolveSoundcloudCreator = null,
   youtubeApiBase = 'https://www.youtube.com',
   odyseeApiBase = 'https://api.na-backend.odysee.com/api/v1/proxy',
+  rumbleSiteOrigin = 'https://rumble.com',
   allowPrivateUrls = privateUrlsAllowed()
 }) {
   const streamTokens = new Map()
@@ -369,6 +371,15 @@ export function createDiscoverVideo ({
     const detected = detectSourceFromInput(rawUrl)
     const source = String(payload.source || detected?.source || '').toLowerCase()
     if (source === 'youtube' || extractYoutubeVideoId(rawUrl)) return watchYoutube(rawUrl, opts)
+    if (source === 'rumble' || /rumble\.com/i.test(rawUrl)) {
+      try {
+        const raw = await resolveRumbleVideo(rawUrl, fetchBytes, { siteOrigin: rumbleSiteOrigin })
+        return finalizeDirectWatch(raw, opts)
+      } catch (err) {
+        if (typeof ubitInfo === 'function') return watchViaUbit(rawUrl, 'rumble', opts)
+        throw err
+      }
+    }
     if (source === 'odysee' || /odysee\.com|lbry\.tv/i.test(rawUrl)) {
       const raw = await resolveOdyseeVideo(rawUrl, fetchBytes, registerThumb, { apiBase: odyseeApiBase })
       return finalizeDirectWatch(raw, opts)
@@ -386,10 +397,29 @@ export function createDiscoverVideo ({
     const cid = String(payload.creatorId || '').trim()
     const followed = typeof getFollowedCreators === 'function' ? getFollowedCreators() : []
     const existing = cid ? followed.find(c => c.id === cid) : null
-    const targetUrl = rawUrl || existing?.url || ''
+    const targetUrl = rawUrl || existing?.url || (cid.startsWith('youtube:UC') ? `https://www.youtube.com/channel/${cid.slice(8)}` : '')
     if (!targetUrl) throw Object.assign(new Error('channel url or creatorId is required'), { status: 400 })
     const detected = detectSourceFromInput(targetUrl)
     const src = explicitSource || existing?.source || detected?.source || (isPeertubeChannelUrl(targetUrl) ? 'peertube' : '')
+    if (src === 'youtube' && typeof fetchBytes === 'function') {
+      try {
+        const yt = await fetchYoutubeChannelPage(existing?.channelId || targetUrl, fetchBytes, registerThumb, { apiBase: youtubeApiBase })
+        if (yt?.creator && yt.items.length) {
+          const entries = await Promise.resolve(getEntries()).catch(() => [])
+          const inLib = buildLibraryMatcher(entries)
+          return {
+            creator: {
+              ...yt.creator,
+              avatar: yt.creator.avatarUrl ? registerThumb(yt.creator.avatarUrl) : '',
+              banner: yt.creator.bannerUrl ? registerThumb(yt.creator.bannerUrl) : '',
+              followed: isFollowed('youtube', yt.creator.url, yt.creator.id)
+            },
+            items: yt.items.map(it => ({ ...it, inLibrary: inLib(it) })),
+            errors: []
+          }
+        }
+      } catch (err) { void err }
+    }
     let record = existing
     if (!record) {
       if (src === 'odysee') record = await resolveOdyseeCreator(targetUrl, fetchBytes, { apiBase: odyseeApiBase })

@@ -2,7 +2,6 @@ package com.peartube.receiver
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,7 +36,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +49,7 @@ import com.peartube.app.DiscoverItem
 import com.peartube.app.VideoChapter
 import com.peartube.app.resolveLoopbackThumbUrl
 import com.peartube.shared.clock
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 private val TV_VIDEO_SOURCES = listOf(
@@ -100,6 +101,7 @@ private fun tvFormatRelativeTime(publishedAtMs: Long): String {
 @Composable
 fun TvDiscoverVideosContent(model: TvModel) {
     val creators by model.discoverCreators.collectAsState()
+    val browseCreators by model.discoverBrowseCreators.collectAsState()
     val items by model.discoverVideoItems.collectAsState()
     val activeTopic by model.discoverVideoTopic.collectAsState()
     val activeSource by model.discoverVideoSource.collectAsState()
@@ -108,7 +110,7 @@ fun TvDiscoverVideosContent(model: TvModel) {
     val apiUrl by model.apiUrl.collectAsState()
 
     LaunchedEffect(apiUrl) {
-        if (!apiUrl.isNullOrBlank() && items.isEmpty() && !busy) {
+        if (!apiUrl.isNullOrBlank() && items.isEmpty() && browseCreators.isEmpty() && !busy) {
             model.refreshDiscoverVideos(forceRefresh = false)
         }
     }
@@ -158,25 +160,37 @@ fun TvDiscoverVideosContent(model: TvModel) {
             }
         }
 
-        // Followed creators chip strip
+        // Followed creators chip strip (direct D-pad click opens CreatorChannelScreen)
         if (creators.isNotEmpty()) {
-            LazyRow(
+            Row(
                 modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                items(creators, key = { "fc_${it.source}_${it.id}_${it.url}" }) { creator ->
-                    TvCreatorChip(
-                        creator = creator,
-                        apiUrl = apiUrl,
-                        onClick = {
-                            model.openCreatorChannel(
-                                url = creator.url,
-                                source = creator.source,
-                                fallbackName = creator.displayName,
-                                creatorId = creator.id,
-                            )
-                        },
-                    )
+                Text(
+                    text = "Following",
+                    color = TvDim,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                LazyRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(creators, key = { "fc_${it.source}_${it.id}_${it.url}" }) { creator ->
+                        TvCreatorChip(
+                            creator = creator,
+                            apiUrl = apiUrl,
+                            onClick = {
+                                model.openCreatorChannel(
+                                    url = creator.url,
+                                    source = creator.source,
+                                    fallbackName = creator.displayName,
+                                    creatorId = creator.id,
+                                )
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -186,7 +200,7 @@ fun TvDiscoverVideosContent(model: TvModel) {
         }
 
         when {
-            busy && items.isEmpty() -> {
+            busy && items.isEmpty() && browseCreators.isEmpty() -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -202,7 +216,7 @@ fun TvDiscoverVideosContent(model: TvModel) {
                 }
             }
 
-            items.isEmpty() -> {
+            items.isEmpty() && browseCreators.isEmpty() -> {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -274,6 +288,44 @@ fun TvDiscoverVideosContent(model: TvModel) {
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     contentPadding = PaddingValues(bottom = 24.dp),
                 ) {
+                    if (browseCreators.isNotEmpty()) {
+                        item(key = "disc-browse-creators") {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                TvSectionHeader(
+                                    title = "Channels (${browseCreators.size})",
+                                    subtitle = "Select a channel to browse uploads and follow",
+                                )
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    items(
+                                        browseCreators,
+                                        key = { "bc_${it.source}_${it.id}_${it.url}" },
+                                    ) { creator ->
+                                        TvCreatorChannelCard(
+                                            creator = creator,
+                                            apiUrl = apiUrl,
+                                            onClick = {
+                                                model.openCreatorChannel(
+                                                    url = creator.url,
+                                                    source = creator.source,
+                                                    fallbackName = creator.displayName,
+                                                    creatorId = creator.id,
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (browseCreators.isNotEmpty() && items.isNotEmpty()) {
+                        item(key = "disc-videos-heading") {
+                            TvSectionHeader(title = "Videos (${items.size})")
+                        }
+                    }
+
                     itemsIndexed(rows, key = { idx, row -> "vid_${idx}_${row.firstOrNull()?.id}_${row.firstOrNull()?.url}" }) { _, row ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -336,6 +388,19 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
     }
 
     var descriptionExpanded by remember(route.url) { mutableStateOf(false) }
+    val watchBtnFocus = remember { FocusRequester() }
+    val backFocus = remember { FocusRequester() }
+
+    LaunchedEffect(route, watch != null) {
+        delay(60)
+        if (watch != null) {
+            runCatching { watchBtnFocus.requestFocus() }.onFailure {
+                runCatching { backFocus.requestFocus() }
+            }
+        } else {
+            runCatching { backFocus.requestFocus() }
+        }
+    }
 
     val effectiveSource = watch?.source?.ifBlank { route.source } ?: route.source
     val accent = tvSourceAccentColor(effectiveSource)
@@ -353,6 +418,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
             TvFocusButton(
                 label = "Back",
                 onClick = { model.navigateBack() },
+                modifier = Modifier.focusRequester(backFocus),
             )
             if (effectiveSource.isNotBlank()) {
                 TvBadge(
@@ -474,17 +540,19 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                 modifier = Modifier
                                     .width(380.dp)
                                     .aspectRatio(16f / 9f)
-                                    .scale(if (previewFocused) 1.02f else 1f)
+                                    .scale(if (previewFocused) 1.03f else 1f)
                                     .clip(RoundedCornerShape(16.dp))
                                     .border(
-                                        width = if (previewFocused) 2.5.dp else 1.dp,
+                                        width = if (previewFocused) 3.dp else 1.dp,
                                         color = if (previewFocused) TvAccent else TvLine,
                                         shape = RoundedCornerShape(16.dp),
                                     )
-                                    .onFocusChanged { previewFocused = it.isFocused }
-                                    .clickable {
-                                        model.playExternalVideoStream(data, qualityId = activeQualityId)
-                                    },
+                                    .tvClickable(
+                                        onFocusChange = { previewFocused = it },
+                                        onClick = {
+                                            model.playExternalVideoStream(data, qualityId = activeQualityId)
+                                        },
+                                    ),
                             ) {
                                 TvPosterImage(
                                     url = thumbUrl,
@@ -666,6 +734,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                     TvFocusButton(
                                         label = "Watch Now",
                                         primary = true,
+                                        modifier = Modifier.focusRequester(watchBtnFocus),
                                         onClick = {
                                             model.playExternalVideoStream(data, qualityId = activeQualityId)
                                         },
@@ -821,18 +890,39 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                         data.related,
                                         key = { "rel_${it.id}_${it.url}" },
                                     ) { relatedItem ->
-                                        TvExternalVideoCard(
-                                            item = relatedItem,
-                                            apiUrl = apiUrl,
+                                        val canOpenRelChannel = relatedItem.creatorUrl.isNotBlank() ||
+                                            relatedItem.creatorId.isNotBlank()
+                                        Column(
                                             modifier = Modifier.width(290.dp),
-                                            onClick = {
-                                                model.openExternalVideo(
-                                                    url = relatedItem.url,
-                                                    source = relatedItem.source,
-                                                    fallbackTitle = relatedItem.title,
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            TvExternalVideoCard(
+                                                item = relatedItem,
+                                                apiUrl = apiUrl,
+                                                modifier = Modifier.fillMaxWidth(),
+                                                onClick = {
+                                                    model.openExternalVideo(
+                                                        url = relatedItem.url,
+                                                        source = relatedItem.source,
+                                                        fallbackTitle = relatedItem.title,
+                                                    )
+                                                },
+                                            )
+                                            if (canOpenRelChannel) {
+                                                TvInlineCreatorAction(
+                                                    name = relatedItem.creatorName.ifBlank { "Open Channel" },
+                                                    source = relatedItem.source.ifBlank { data.source },
+                                                    onClick = {
+                                                        model.openCreatorChannel(
+                                                            url = relatedItem.creatorUrl,
+                                                            source = relatedItem.source.ifBlank { data.source },
+                                                            fallbackName = relatedItem.creatorName,
+                                                            creatorId = relatedItem.creatorId,
+                                                        )
+                                                    },
                                                 )
-                                            },
-                                        )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -870,6 +960,19 @@ fun TvCreatorChannelScreen(model: TvModel, route: TvRoute.CreatorChannel) {
 
     val effectiveSource = channel?.creator?.source?.ifBlank { route.source } ?: route.source
     val accent = tvSourceAccentColor(effectiveSource)
+    val primaryFocus = remember { FocusRequester() }
+    val backFocus = remember { FocusRequester() }
+
+    LaunchedEffect(route, channel != null) {
+        delay(60)
+        if (channel != null) {
+            runCatching { primaryFocus.requestFocus() }.onFailure {
+                runCatching { backFocus.requestFocus() }
+            }
+        } else {
+            runCatching { backFocus.requestFocus() }
+        }
+    }
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -884,6 +987,7 @@ fun TvCreatorChannelScreen(model: TvModel, route: TvRoute.CreatorChannel) {
             TvFocusButton(
                 label = "Back",
                 onClick = { model.navigateBack() },
+                modifier = Modifier.focusRequester(backFocus),
             )
             if (effectiveSource.isNotBlank()) {
                 TvBadge(
@@ -1068,6 +1172,7 @@ fun TvCreatorChannelScreen(model: TvModel, route: TvRoute.CreatorChannel) {
                                     primary = !isFollowed,
                                     accent = if (isFollowed) TvAccent else TvInk,
                                     busy = followBusy,
+                                    modifier = Modifier.focusRequester(primaryFocus),
                                     onClick = {
                                         model.toggleFollowCreator(
                                             source = profileSource,
@@ -1162,16 +1267,18 @@ fun TvExternalVideoCard(
 
     Column(
         modifier = modifier
-            .scale(if (focused) 1.03f else 1f)
+            .scale(if (focused) 1.04f else 1f)
             .clip(RoundedCornerShape(16.dp))
             .background(if (focused) TvCardElevated else TvCard)
             .border(
-                width = if (focused) 2.5.dp else 1.dp,
+                width = if (focused) 3.dp else 1.dp,
                 color = if (focused) TvAccent else TvLine,
                 shape = RoundedCornerShape(16.dp),
             )
-            .onFocusChanged { focused = it.isFocused }
-            .clickable { onClick() }
+            .tvClickable(
+                onFocusChange = { focused = it },
+                onClick = onClick,
+            )
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -1242,6 +1349,195 @@ fun TvExternalVideoCard(
 }
 
 @Composable
+fun TvCreatorChannelCard(
+    creator: DiscoverCreator,
+    apiUrl: String?,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val avatarUrl = remember(creator.avatar, apiUrl) {
+        resolveLoopbackThumbUrl(apiUrl, creator.avatar).orEmpty()
+    }
+    val accent = tvSourceAccentColor(creator.source)
+    var focused by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = modifier
+            .width(280.dp)
+            .scale(if (focused) 1.04f else 1f)
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (focused) TvCardElevated else TvCard)
+            .border(
+                width = if (focused) 3.dp else 1.dp,
+                color = if (focused) TvAccent else TvLine,
+                shape = RoundedCornerShape(16.dp),
+            )
+            .tvClickable(
+                onFocusChange = { focused = it },
+                onClick = onClick,
+            )
+            .padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        TvPosterImage(
+            url = avatarUrl,
+            fallbackTitle = creator.displayName,
+            monogram = creator.displayName.take(2).uppercase(Locale.ROOT),
+            seed = (creator.id.ifBlank { creator.displayName }).hashCode().toLong(),
+            modifier = Modifier
+                .size(52.dp)
+                .clip(CircleShape)
+                .border(1.5.dp, accent.copy(alpha = 0.7f), CircleShape),
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = creator.displayName,
+                color = if (focused) TvWhite else TvInk,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (creator.handle.isNotBlank() && !creator.handle.equals(creator.displayName, ignoreCase = true)) {
+                Text(
+                    text = creator.handle,
+                    color = TvDim,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TvBadge(
+                    text = tvSourceDisplayLabel(creator.source),
+                    color = accent,
+                    background = accent.copy(alpha = 0.16f),
+                )
+                TvBadge(
+                    text = if (creator.followed) "Following" else "Channel",
+                    color = if (creator.followed) TvAccent else TvDim,
+                    background = if (creator.followed) TvAccentSoft else TvSurface,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun TvDirectVideoUrlCard(
+    match: TvStateLogic.DirectExternalVideoUrlMatch,
+    onWatch: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val accent = tvSourceAccentColor(match.source)
+    val sourceLabel = tvSourceDisplayLabel(match.source)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(TvCard)
+            .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TvBadge(
+                    text = sourceLabel.uppercase(Locale.ROOT),
+                    color = accent,
+                    background = accent.copy(alpha = 0.18f),
+                )
+                Text(
+                    text = "Direct $sourceLabel video link detected",
+                    color = TvInk,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = match.url,
+                color = TvDim,
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        TvFocusButton(
+            label = "Watch video",
+            primary = true,
+            onClick = onWatch,
+        )
+    }
+}
+
+@Composable
+private fun TvInlineCreatorAction(
+    name: String,
+    source: String,
+    onClick: () -> Unit,
+) {
+    val accent = tvSourceAccentColor(source)
+    var focused by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .scale(if (focused) 1.03f else 1f)
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (focused) TvCardElevated else TvSurface)
+            .border(
+                width = if (focused) 3.dp else 1.dp,
+                color = if (focused) TvAccent else TvLine,
+                shape = RoundedCornerShape(12.dp),
+            )
+            .tvClickable(
+                onFocusChange = { focused = it },
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(accent),
+        )
+        Text(
+            text = name,
+            color = if (focused) TvWhite else TvInk,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        TvBadge(
+            text = "Channel",
+            color = if (focused) TvAccent else TvDim,
+            background = if (focused) TvAccentSoft else TvCard,
+        )
+    }
+}
+
+@Composable
 private fun TvCreatorChip(
     creator: DiscoverCreator,
     apiUrl: String?,
@@ -1255,16 +1551,18 @@ private fun TvCreatorChip(
 
     Row(
         modifier = Modifier
-            .scale(if (focused) 1.04f else 1f)
+            .scale(if (focused) 1.05f else 1f)
             .clip(RoundedCornerShape(999.dp))
             .background(if (focused) TvCardElevated else TvCard)
             .border(
-                width = if (focused) 2.5.dp else 1.dp,
+                width = if (focused) 3.dp else 1.dp,
                 color = if (focused) TvAccent else TvLine,
                 shape = RoundedCornerShape(999.dp),
             )
-            .onFocusChanged { focused = it.isFocused }
-            .clickable { onClick() }
+            .tvClickable(
+                onFocusChange = { focused = it },
+                onClick = onClick,
+            )
             .padding(start = 8.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1291,6 +1589,13 @@ private fun TvCreatorChip(
             fontWeight = if (focused) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = "Channel",
+            color = if (focused) TvAccent else TvMuted,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
         )
     }
 }

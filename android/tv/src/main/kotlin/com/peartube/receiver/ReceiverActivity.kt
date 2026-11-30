@@ -3,10 +3,12 @@ package com.peartube.receiver
 import android.app.Activity
 import android.os.Bundle
 import android.view.KeyEvent
+import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -116,6 +118,63 @@ class ReceiverActivity : ComponentActivity() {
                 )
             }
         }
+        window.decorView.post { ensureComposeFocus() }
+    }
+
+    internal fun ensureComposeFocus() {
+        val content = window.decorView.findViewById<ViewGroup>(android.R.id.content) ?: return
+        var composeView: ComposeView? = null
+        for (i in 0 until content.childCount) {
+            val child = content.getChildAt(i) ?: continue
+            if (child is ComposeView) {
+                composeView = child
+            } else {
+                child.isFocusable = false
+                child.isFocusableInTouchMode = false
+                if (child is ViewGroup) {
+                    child.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                }
+            }
+        }
+        composeView?.apply {
+            // ComposeView is a wrapper ViewGroup around AndroidComposeView (child 0).
+            // Never make ComposeView itself focusable: if it grabs focus, AndroidComposeView
+            // never receives D-pad key events after a Dialog closes.
+            isFocusable = false
+            isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            val composeHost = getChildAt(0)
+            if (composeHost != null && !composeHost.hasFocus()) {
+                composeHost.requestFocus()
+            }
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT,
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    val focused = currentFocus
+                    if (focused == null || focused is ComposeView) {
+                        ensureComposeFocus()
+                    }
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            ensureComposeFocus()
+        }
     }
 
     override fun onStart() {
@@ -129,6 +188,7 @@ class ReceiverActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         (application as ReceiverApp).worker.activityResumed = true
+        window.decorView.post { ensureComposeFocus() }
     }
 
     override fun onPause() {
@@ -239,15 +299,16 @@ private fun TvHudButton(
         modifier
             .clip(RoundedCornerShape(14.dp))
             .background(bg)
-            .border(if (focused) 2.dp else 1.dp, borderCol, RoundedCornerShape(14.dp))
-            .onFocusChanged {
-                focused = it.isFocused
-                if (it.isFocused) onInteraction()
-            }
-            .clickable(enabled = !busy) {
-                onInteraction()
-                onClick()
-            }
+            .border(if (focused) 3.dp else 1.dp, borderCol, RoundedCornerShape(14.dp))
+            .tvClickable(
+                enabled = !busy,
+                onFocused = onInteraction,
+                onFocusChange = { focused = it },
+                onClick = {
+                    onInteraction()
+                    onClick()
+                },
+            )
             .padding(horizontal = 18.dp, vertical = 11.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -455,6 +516,7 @@ private fun TvAppRoot(
         state = PlayerState()
         if (h != 0L) {
             host.close()
+            (activity as? ReceiverActivity)?.ensureComposeFocus()
             NativePlayer.close(h)
             scope.launch {
                 if (!model.isAnyPlaybackActive(videoClosing = clearModelPlayback)) {
@@ -507,6 +569,7 @@ private fun TvAppRoot(
         touchHud()
         pendingSeekMs = play.startPositionMs.takeIf { it > 0L }
         host.open()
+        (activity as? ReceiverActivity)?.ensureComposeFocus()
         val opened = runCatching { NativePlayer.openWithOptions(play.streamUrl, null, "auto", "exact", false) }
             .onFailure {
                 host.close()

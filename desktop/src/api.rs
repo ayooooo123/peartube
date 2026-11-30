@@ -1547,6 +1547,10 @@ pub struct YoutubeCandidate {
     pub url: String,
     #[serde(alias = "author", alias = "uploader")]
     pub channel: Option<String>,
+    #[serde(alias = "creatorUrl")]
+    pub channel_url: Option<String>,
+    #[serde(alias = "creatorId")]
+    pub channel_id: Option<String>,
     #[serde(alias = "duration")]
     pub length: Option<u64>,
     pub bitrate: Option<u64>,
@@ -1579,6 +1583,10 @@ pub struct RumbleCandidate {
     pub url: String,
     #[serde(alias = "author", alias = "uploader", alias = "artist")]
     pub channel: Option<String>,
+    #[serde(alias = "creatorUrl")]
+    pub channel_url: Option<String>,
+    #[serde(alias = "creatorId")]
+    pub channel_id: Option<String>,
     #[serde(alias = "duration")]
     pub length: Option<u64>,
     pub thumbnail: Option<String>,
@@ -1963,6 +1971,75 @@ pub fn discover_source_label(source: &str) -> &'static str {
     }
 }
 
+/// Detects whether `raw` is a direct external video watch link (Rumble, YouTube,
+/// Odysee, or PeerTube) and returns its canonical source identifier.
+pub fn detect_direct_video_url(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let (host_port, rest) = match after_scheme.find(['/', '?', '#']) {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    let host_raw = host_port.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let host = host_raw
+        .strip_prefix("www.")
+        .or_else(|| host_raw.strip_prefix("m."))
+        .unwrap_or(&host_raw);
+    let path_raw = rest.split(['?', '#']).next().unwrap_or("");
+    let path = path_raw.to_ascii_lowercase();
+
+    if host == "youtu.be" && path.trim_matches('/').len() >= 6 {
+        return Some("youtube");
+    }
+    if matches!(host, "youtube.com" | "music.youtube.com")
+        && (path == "/watch"
+            || path.starts_with("/watch/")
+            || path.starts_with("/shorts/")
+            || path.starts_with("/live/")
+            || path.starts_with("/embed/"))
+    {
+        return Some("youtube");
+    }
+    if host == "rumble.com" {
+        if path.starts_with("/embed/") && path.len() > "/embed/".len() {
+            return Some("rumble");
+        }
+        if let Some(after_v) = path.strip_prefix("/v")
+            && !after_v.is_empty()
+            && !path.starts_with("/videos")
+            && after_v.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return Some("rumble");
+        }
+    }
+    if matches!(host, "odysee.com" | "lbry.tv") {
+        let mut segs = path.split('/').filter(|s| !s.is_empty());
+        if segs.next().is_some() && segs.next().is_some() {
+            return Some("odysee");
+        }
+    }
+    if !matches!(host, "youtube.com" | "youtu.be" | "music.youtube.com" | "rumble.com" | "odysee.com" | "lbry.tv" | "soundcloud.com") {
+        let pt_id = path_raw
+            .strip_prefix("/w/")
+            .or_else(|| path_raw.strip_prefix("/videos/watch/"))
+            .or_else(|| path_raw.strip_prefix("/videos/embed/"))
+            .map(|s| s.trim_end_matches('/'));
+        if let Some(id) = pt_id
+            && id.len() >= 6
+            && !id.contains('/')
+            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Some("peertube");
+        }
+    }
+    None
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DiscoverFollowRequest {
@@ -2038,6 +2115,7 @@ pub struct DiscoverCreator {
     pub url: String,
     pub channel_id: String,
     pub avatar: String,
+    pub subscriber_text: Option<String>,
     pub followed_at: u64,
     pub followed: Option<bool>,
 }
@@ -2051,6 +2129,10 @@ impl DiscoverCreator {
         } else {
             self.id.as_str()
         }
+    }
+
+    pub fn source_label(&self) -> &'static str {
+        discover_source_label(&self.source)
     }
 }
 
@@ -5104,6 +5186,77 @@ mod tests {
         assert_eq!(res.items[1].source_label(), "PeerTube");
         assert_eq!(res.errors.len(), 1);
         assert_eq!(res.errors[0].display_label(), "Veritasium: Partial page");
+    }
+
+    #[test]
+    fn parse_discover_creator_subscriber_text() {
+        let with_subs: DiscoverCreator = serde_json::from_value(json!({
+            "id": "youtube:UCabc123",
+            "source": "youtube",
+            "handle": "@veritasium",
+            "name": "Veritasium",
+            "url": "https://www.youtube.com/channel/UCabc123",
+            "channelId": "UCabc123",
+            "avatar": "/v1/discover/thumb/deadbeef",
+            "subscriberText": "16.4M subscribers",
+            "followed": false
+        }))
+        .expect("creator with subscriberText");
+        assert_eq!(with_subs.subscriber_text.as_deref(), Some("16.4M subscribers"));
+        assert_eq!(with_subs.source_label(), "YouTube");
+
+        let without_subs: DiscoverCreator = serde_json::from_value(json!({
+            "id": "rumble:ocean",
+            "source": "rumble",
+            "name": "Ocean Lab",
+            "url": "https://rumble.com/c/OceanLab"
+        }))
+        .expect("creator without subscriberText");
+        assert_eq!(without_subs.subscriber_text, None);
+    }
+
+    #[test]
+    fn detect_direct_video_url_identifies_video_vs_channel_links() {
+        assert_eq!(
+            detect_direct_video_url("https://rumble.com/v5abc12-cool-video.html"),
+            Some("rumble")
+        );
+        assert_eq!(
+            detect_direct_video_url("https://rumble.com/embed/v5abc12/"),
+            Some("rumble")
+        );
+        assert_eq!(
+            detect_direct_video_url("https://rumble.com/c/SomeChannel"),
+            None
+        );
+        assert_eq!(
+            detect_direct_video_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Some("youtube")
+        );
+        assert_eq!(
+            detect_direct_video_url("https://youtu.be/dQw4w9WgXcQ"),
+            Some("youtube")
+        );
+        assert_eq!(
+            detect_direct_video_url("https://www.youtube.com/@veritasium"),
+            None
+        );
+        assert_eq!(
+            detect_direct_video_url("https://odysee.com/@veritasium:f/turbulence:1"),
+            Some("odysee")
+        );
+        assert_eq!(
+            detect_direct_video_url("https://odysee.com/@veritasium"),
+            None
+        );
+        assert_eq!(
+            detect_direct_video_url("https://tilvids.com/w/aBcDeF123456"),
+            Some("peertube")
+        );
+        assert_eq!(
+            detect_direct_video_url("https://tilvids.com/c/open_channel"),
+            None
+        );
     }
 
     #[test]

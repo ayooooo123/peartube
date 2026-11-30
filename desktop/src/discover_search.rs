@@ -16,7 +16,8 @@ use crate::api::{
     ALL_SOURCES, AcquireJob, CreatorSuggestion, DISCOVER_SOURCES, DISCOVER_TOPICS, DiscoverCreator,
     DiscoverFeedError, DiscoverFollowRequest, DiscoverItem, MUSIC_DISCOVER_MOODS, RumbleCandidate,
     SoulseekAlbumGroup, SoundcloudCandidate, SuggestedAlbum, SuggestedArtist, SuggestedSong,
-    YoutubeCandidate, format_duration, group_soulseek_candidates, is_web_url, unwrap_peartube_add,
+    YoutubeCandidate, detect_direct_video_url, discover_source_label, format_duration,
+    group_soulseek_candidates, is_web_url, unwrap_peartube_add,
 };
 use crate::app::{DetailView, DiscoverItemStatus, DiscoverTab, PearTube};
 use crate::catalog::{AlbumTile, TrackRow, VideoTile, monogram, plural, sleeve_hash};
@@ -197,6 +198,9 @@ impl PearTube {
         let suggest_busy = self.discover_suggest_busy;
         let suggestions = self.discover_suggestions.clone();
         let show_dropdown = suggest_busy || !suggestions.is_empty();
+        let input_raw = self.discover_follow_input.read(cx).value().trim().to_string();
+        let direct_video = detect_direct_video_url(&input_raw).map(|src| (src, input_raw.clone()));
+        let direct_video_banner = direct_video.clone();
 
         v_flex()
             .gap_2p5()
@@ -214,13 +218,13 @@ impl PearTube {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(PEARL))
-                            .child("Find & follow a creator or channel"),
+                            .child("Find & follow a creator, or paste a video link"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("YouTube @handles · PearTube channels · SoundCloud · Rumble"),
+                            .child("YouTube · Rumble · Odysee · PeerTube · SoundCloud · PearTube"),
                     ),
             )
             .child(
@@ -237,17 +241,49 @@ impl PearTube {
                                     .cleanable(true),
                             ),
                     )
-                    .child(
-                        Button::new("disc-follow-submit")
-                            .primary()
+                    .when_some(direct_video, |row, (src, url)| {
+                        row.child(
+                            Button::new("disc-follow-watch-video")
+                                .primary()
+                                .icon(Icon::new(Lucide::Play))
+                                .label("Watch video")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.clear_creator_suggestions(cx);
+                                    this.discover_follow_input
+                                        .update(cx, |inp, cx| inp.set_value("", window, cx));
+                                    this.open_external_video(
+                                        url.clone(),
+                                        Some(src.to_string()),
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+                    .child({
+                        let has_video = direct_video_banner.is_some();
+                        let btn = Button::new("disc-follow-submit")
                             .disabled(busy)
                             .icon(Icon::new(Lucide::Plus))
-                            .label(if busy { "Following…" } else { "Follow" })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_discover_follow_input(window, cx);
-                            })),
-                    ),
+                            .label(if busy { "Following…" } else { "Follow" });
+                        let btn = if has_video { btn.ghost() } else { btn.primary() };
+                        btn.on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_discover_follow_input(window, cx);
+                        }))
+                    }),
             )
+            .when_some(direct_video_banner, |col, (src, _)| {
+                col.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(BRAND_HOVER))
+                        .child(format!(
+                            "{} video link detected — click Watch video to open player & chapters.",
+                            discover_source_label(src)
+                        )),
+                )
+            })
             // Elevated glass typeahead suggestion dropdown
             .when(show_dropdown, |this| {
                 this.child(self.render_creator_suggestions_dropdown(suggestions, suggest_busy, cx))
@@ -317,6 +353,10 @@ impl PearTube {
                     && self.is_discover_creator_followed(&sug.source, &sug.url, &sug.name);
                 let badge_label = if is_pt { "PearTube" } else { "YouTube" };
                 let sug_click = sug.clone();
+                let open_src = sug.source.clone();
+                let open_url = sug.url.clone();
+                let open_name = sug.name.clone();
+                let can_open_channel = !is_pt && !open_url.trim().is_empty();
                 let avatar_el: AnyElement = match self.discover_thumbs.get(&sug.avatar_url).cloned() {
                     Some(image) => div()
                         .flex_none()
@@ -358,10 +398,23 @@ impl PearTube {
                     .hover(|s| s.bg(hsla(0., 0., 1., 0.04)))
                     .child(
                         h_flex()
+                            .id(SharedString::from(format!("disc-sug-open-{idx}")))
                             .flex_1()
                             .min_w_0()
                             .items_center()
                             .gap_3()
+                            .when(can_open_channel, |el| {
+                                el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                    this.clear_creator_suggestions(cx);
+                                    this.open_creator_channel(
+                                        open_src.clone(),
+                                        open_url.clone(),
+                                        open_name.clone(),
+                                        None,
+                                        cx,
+                                    );
+                                }))
+                            })
                             .child(avatar_el)
                             .child(
                                 v_flex()
@@ -1117,11 +1170,12 @@ impl PearTube {
         let ch_id = creator.id.clone();
         let label = creator.display_name().to_string();
         let ch_name = label.clone();
+        let avatar_img = self.discover_thumbs.get(&creator.avatar).cloned();
         h_flex()
             .id(SharedString::from(format!("disc-creator-pill-{idx}")))
             .items_center()
-            .gap_1()
-            .pl_3()
+            .gap_1p5()
+            .pl_2()
             .pr_1p5()
             .py_1()
             .rounded(px(99.))
@@ -1129,27 +1183,12 @@ impl PearTube {
             .border_1()
             .border_color(if is_active { rgb(BRAND) } else { rgb(LINE) })
             .child(
-                div()
-                    .id(SharedString::from(format!("disc-creator-sel-{idx}")))
-                    .text_xs()
-                    .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                    .text_color(if is_active { rgb(INK) } else { rgb(DIM) })
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(INK)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_discover_creator_filter(Some(select_id.clone()), cx);
-                    }))
-                    .child(label),
-            )
-            .child(
-                div()
+                h_flex()
                     .id(SharedString::from(format!("disc-creator-open-{idx}")))
-                    .px_1()
-                    .rounded(px(99.))
-                    .text_xs()
-                    .text_color(rgb(DIM))
+                    .items_center()
+                    .gap_1p5()
                     .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(BRAND)))
+                    .hover(|s| s.text_color(rgb(BRAND_HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_creator_channel(
                             ch_source.clone(),
@@ -1159,7 +1198,37 @@ impl PearTube {
                             cx,
                         );
                     }))
-                    .child(Icon::new(Lucide::TvMinimalPlay).size(px(12.))),
+                    .when_some(avatar_img, |row, image| {
+                        row.child(
+                            div()
+                                .size(px(18.))
+                                .rounded(px(99.))
+                                .overflow_hidden()
+                                .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                            .text_color(if is_active { rgb(INK) } else { rgb(PEARL) })
+                            .child(label),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("disc-creator-sel-{idx}")))
+                    .px_1()
+                    .rounded(px(99.))
+                    .text_xs()
+                    .text_color(if is_active { rgb(BRAND) } else { rgb(DIM) })
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(INK)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = if is_active { None } else { Some(select_id.clone()) };
+                        this.set_discover_creator_filter(next, cx);
+                    }))
+                    .child(Icon::new(Lucide::SlidersHorizontal).size(px(11.))),
             )
             .child(
                 div()
@@ -1336,61 +1405,140 @@ impl PearTube {
         creators: Vec<DiscoverCreator>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        h_flex()
+        v_flex()
             .gap_2()
-            .flex_wrap()
-            .children(creators.into_iter().take(8).enumerate().map(|(idx, creator)| {
-                let followed = creator.followed == Some(true)
-                    || self.is_discover_creator_followed(&creator.source, &creator.url, &creator.name);
-                let req = DiscoverFollowRequest::from_creator(&creator);
-                let label = creator.display_name().to_string();
-                let ch_src = creator.source.clone();
-                let ch_url = creator.url.clone();
-                let ch_name = label.clone();
-                let ch_id = (!creator.id.is_empty()).then(|| creator.id.clone());
-                let can_open = !ch_url.is_empty() || ch_id.is_some();
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(DIM))
+                    .child("CHANNELS"),
+            )
+            .child(
                 h_flex()
-                    .id(SharedString::from(format!("disc-sugg-{idx}")))
+                    .gap_3()
+                    .flex_wrap()
+                    .children(creators.into_iter().take(12).enumerate().map(|(idx, creator)| {
+                        self.render_suggested_creator_card(idx, creator, cx)
+                    })),
+            )
+    }
+
+    fn render_suggested_creator_card(
+        &self,
+        idx: usize,
+        creator: DiscoverCreator,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let followed = creator.followed == Some(true)
+            || self.is_discover_creator_followed(&creator.source, &creator.url, &creator.name);
+        let req = DiscoverFollowRequest::from_creator(&creator);
+        let label = creator.display_name().to_string();
+        let src_label = creator.source_label();
+        let ch_src = creator.source.clone();
+        let ch_url = creator.url.clone();
+        let ch_name = label.clone();
+        let ch_id = (!creator.id.is_empty()).then(|| creator.id.clone());
+        let can_open = !ch_url.is_empty() || ch_id.is_some();
+        let mut sub_parts = vec![src_label.to_string()];
+        if let Some(subs) = creator.subscriber_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sub_parts.push(subs.to_string());
+        } else if !creator.handle.trim().is_empty() {
+            sub_parts.push(creator.handle.trim().to_string());
+        }
+        let subtitle = sub_parts.join(" · ");
+
+        let avatar_el: AnyElement = match self.discover_thumbs.get(&creator.avatar).cloned() {
+            Some(image) => img(image)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(BG))
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(PEARL))
+                .child(monogram(&label))
+                .into_any_element(),
+        };
+
+        h_flex()
+            .id(SharedString::from(format!("disc-sugg-{idx}")))
+            .w(px(300.))
+            .items_center()
+            .justify_between()
+            .gap_2p5()
+            .p_2p5()
+            .rounded(px(14.))
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(rgb(LINE))
+            .hover(|s| if can_open { s.border_color(rgb(BRAND)) } else { s })
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("disc-sugg-open-{idx}")))
+                    .flex_1()
+                    .min_w_0()
                     .items_center()
-                    .gap_2()
-                    .pl_3()
-                    .pr_1p5()
-                    .py_1()
-                    .rounded(px(99.))
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgb(LINE))
+                    .gap_2p5()
+                    .when(can_open, |el| {
+                        el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_creator_channel(
+                                ch_src.clone(),
+                                ch_url.clone(),
+                                ch_name.clone(),
+                                ch_id.clone(),
+                                cx,
+                            );
+                        }))
+                    })
                     .child(
                         div()
-                            .id(SharedString::from(format!("disc-sugg-open-{idx}")))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .when(can_open, |el| {
-                                el.cursor_pointer()
-                                    .hover(|s| s.text_color(rgb(BRAND)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_creator_channel(
-                                            ch_src.clone(),
-                                            ch_url.clone(),
-                                            ch_name.clone(),
-                                            ch_id.clone(),
-                                            cx,
-                                        );
-                                    }))
-                            })
-                            .child(label),
+                            .flex_none()
+                            .size(px(38.))
+                            .rounded(px(99.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .child(avatar_el),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("disc-sugg-follow-{idx}")))
-                            .ghost()
-                            .small()
-                            .disabled(followed || self.discover_follow_busy)
-                            .label(if followed { "Following" } else { "Follow" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.follow_discover_creator(req.clone(), false, cx);
-                            })),
-                    )
-            }))
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(INK))
+                                    .truncate()
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(
+                Button::new(SharedString::from(format!("disc-sugg-follow-{idx}")))
+                    .ghost()
+                    .small()
+                    .disabled(followed || self.discover_follow_busy)
+                    .label(if followed { "Following" } else { "Follow" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.follow_discover_creator(req.clone(), false, cx);
+                    })),
+            )
     }
 
     fn render_discover_card_thumb(&self, item: &DiscoverItem, width: f32, height: f32) -> Div {
@@ -1467,11 +1615,17 @@ impl PearTube {
         let title_src = Some(item.source.clone());
         let watch_url = item.url.clone();
         let watch_src = Some(item.source.clone());
-        let can_open_creator = !item.creator_url.trim().is_empty() || !item.creator_id.trim().is_empty();
         let ch_source = item.source.clone();
-        let ch_url = item.creator_url.clone();
+        let ch_url = if !item.creator_url.trim().is_empty() {
+            item.creator_url.clone()
+        } else if item.source.eq_ignore_ascii_case("youtube") {
+            item.url.clone()
+        } else {
+            String::new()
+        };
         let ch_name = item.creator_name.clone();
         let ch_id = (!item.creator_id.trim().is_empty()).then(|| item.creator_id.clone());
+        let can_open_creator = !ch_url.trim().is_empty() || ch_id.is_some();
 
         v_flex()
             .id(SharedString::from(format!("disc-card-{idx}-{}", item.id)))
@@ -1841,6 +1995,12 @@ impl PearTube {
         v_flex()
             .gap_3()
             .when_some(web_link, |this, target| {
+                let detected_source = detect_direct_video_url(&target);
+                let heading = match detected_source {
+                    Some(src) => format!("{} video link", discover_source_label(src)),
+                    None => "Web or media link".to_string(),
+                };
+                let watch_source = detected_source.map(str::to_string);
                 let target_watch = target.clone();
                 let target_click = target.clone();
                 this.child(
@@ -1858,7 +2018,7 @@ impl PearTube {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_0p5()
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Web or media link"))
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(heading))
                                 .child(div().text_xs().text_color(rgb(DIM)).truncate().child(target)),
                         )
                         .child(
@@ -1870,9 +2030,15 @@ impl PearTube {
                                         .primary()
                                         .small()
                                         .icon(Icon::new(Lucide::Play))
-                                        .label("Watch now")
+                                        .label("Watch video")
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_external_video(target_watch.clone(), None, false, window, cx);
+                                            this.open_external_video(
+                                                target_watch.clone(),
+                                                watch_source.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
                                         })),
                                 )
                                 .child(
@@ -2716,17 +2882,27 @@ impl PearTube {
                     format!("https://www.youtube.com/watch?v={}", cand.video_id)
                 };
                 let title_url = watch_url.clone();
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(ch) = &cand.channel {
-                    parts.push(ch.clone());
-                }
+                let ch_name = cand.channel.clone().filter(|s| !s.trim().is_empty());
+                let ch_url = cand
+                    .channel_url
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        cand.channel_id
+                            .as_deref()
+                            .filter(|s| s.starts_with("UC"))
+                            .map(|id| format!("https://www.youtube.com/channel/{id}"))
+                    })
+                    .unwrap_or_else(|| watch_url.clone());
+                let ch_id = cand.channel_id.clone().filter(|s| !s.trim().is_empty());
+                let mut detail_parts: Vec<String> = Vec::new();
                 if let Some(len) = cand.length {
-                    parts.push(format_duration(len));
+                    detail_parts.push(format_duration(len));
                 }
                 if let Some(br) = cand.bitrate {
-                    parts.push(format!("AAC {br}k"));
+                    detail_parts.push(format!("AAC {br}k"));
                 }
-                let meta = parts.join(" · ");
+                let detail_meta = detail_parts.join(" · ");
                 h_flex()
                     .id(SharedString::from(format!("yt-row-{idx}-{}", cand.video_id)))
                     .justify_between()
@@ -2761,8 +2937,48 @@ impl PearTube {
                                     .hover(|s| s.text_color(rgb(BRAND_HOVER)))
                                     .child(cand.title.clone()),
                             )
-                            .when(!meta.is_empty(), |col| {
-                                col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta))
+                            .when(ch_name.is_some() || !detail_meta.is_empty(), |col| {
+                                col.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .when_some(ch_name, |row, creator| {
+                                            let open_name = creator.clone();
+                                            let open_url = ch_url.clone();
+                                            let open_cid = ch_id.clone();
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("yt-ch-{idx}")))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(DIM))
+                                                    .truncate()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(rgb(BRAND)))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_creator_channel(
+                                                            "youtube".to_string(),
+                                                            open_url.clone(),
+                                                            open_name.clone(),
+                                                            open_cid.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(creator),
+                                            )
+                                        })
+                                        .when(!detail_meta.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(DIM))
+                                                    .truncate()
+                                                    .child(format!("· {detail_meta}")),
+                                            )
+                                        }),
+                                )
                             }),
                     )
                     .child(
@@ -2852,14 +3068,19 @@ impl PearTube {
                 let save_aud = cand.clone();
                 let watch_url = cand.url.clone();
                 let title_url = cand.url.clone();
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(ch) = &cand.channel {
-                    parts.push(ch.clone());
-                }
-                if let Some(len) = cand.length {
-                    parts.push(format_duration(len));
-                }
-                let meta = parts.join(" · ");
+                let ch_name = cand.channel.clone().filter(|s| !s.trim().is_empty());
+                let ch_url = cand
+                    .channel_url
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        ch_name.as_deref().and_then(|name| {
+                            let slug: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                            (!slug.is_empty()).then(|| format!("https://rumble.com/c/{slug}"))
+                        })
+                    });
+                let ch_id = cand.channel_id.clone().filter(|s| !s.trim().is_empty());
+                let dur_meta = cand.length.map(format_duration);
                 h_flex()
                     .id(SharedString::from(format!("rm-row-{idx}")))
                     .justify_between()
@@ -2894,8 +3115,49 @@ impl PearTube {
                                     .hover(|s| s.text_color(rgb(BRAND_HOVER)))
                                     .child(cand.title.clone()),
                             )
-                            .when(!meta.is_empty(), |col| {
-                                col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta))
+                            .when(ch_name.is_some() || dur_meta.is_some(), |col| {
+                                col.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .when_some(ch_name, |row, creator| {
+                                            let open_name = creator.clone();
+                                            let open_url = ch_url.clone();
+                                            let open_cid = ch_id.clone();
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("rm-ch-{idx}")))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(DIM))
+                                                    .truncate()
+                                                    .when_some(open_url, |el, url| {
+                                                        el.cursor_pointer()
+                                                            .hover(|s| s.text_color(rgb(BRAND)))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_creator_channel(
+                                                                    "rumble".to_string(),
+                                                                    url.clone(),
+                                                                    open_name.clone(),
+                                                                    open_cid.clone(),
+                                                                    cx,
+                                                                );
+                                                            }))
+                                                    })
+                                                    .child(creator),
+                                            )
+                                        })
+                                        .when_some(dur_meta, |row, dur| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(DIM))
+                                                    .child(format!("· {dur}")),
+                                            )
+                                        }),
+                                )
                             }),
                     )
                     .child(
@@ -2956,14 +3218,13 @@ impl PearTube {
                 let title_src = Some(item.source.clone());
                 let save_item = item.clone();
                 let status = self.discover_item_status(&item);
-                let mut parts: Vec<String> = vec![item.source_label().to_string()];
-                if !item.creator_name.trim().is_empty() {
-                    parts.push(item.creator_name.clone());
-                }
-                if let Some(len) = item.duration.filter(|&d| d > 0) {
-                    parts.push(format_duration(len));
-                }
-                let meta = parts.join(" · ");
+                let src_label = item.source_label();
+                let ch_source = item.source.clone();
+                let ch_url = item.creator_url.clone();
+                let ch_id = (!item.creator_id.trim().is_empty()).then(|| item.creator_id.clone());
+                let ch_name = (!item.creator_name.trim().is_empty()).then(|| item.creator_name.clone());
+                let can_open_creator = !ch_url.trim().is_empty() || ch_id.is_some();
+                let dur_meta = item.duration.filter(|&d| d > 0).map(format_duration);
                 h_flex()
                     .id(SharedString::from(format!("op-row-{idx}-{}", item.id)))
                     .justify_between()
@@ -2998,7 +3259,43 @@ impl PearTube {
                                     .hover(|s| s.text_color(rgb(BRAND_HOVER)))
                                     .child(item.title.clone()),
                             )
-                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta)),
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(div().text_xs().text_color(rgb(DIM)).child(src_label))
+                                    .when_some(ch_name, |row, creator| {
+                                        let open_name = creator.clone();
+                                        row.child(div().text_xs().text_color(rgb(DIM)).child("·"))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("op-ch-{idx}")))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(DIM))
+                                                    .truncate()
+                                                    .when(can_open_creator, |el| {
+                                                        el.cursor_pointer()
+                                                            .hover(|s| s.text_color(rgb(BRAND)))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_creator_channel(
+                                                                    ch_source.clone(),
+                                                                    ch_url.clone(),
+                                                                    open_name.clone(),
+                                                                    ch_id.clone(),
+                                                                    cx,
+                                                                );
+                                                            }))
+                                                    })
+                                                    .child(creator),
+                                            )
+                                    })
+                                    .when_some(dur_meta, |row, dur| {
+                                        row.child(div().text_xs().text_color(rgb(DIM)).child(format!("· {dur}")))
+                                    }),
+                            ),
                     )
                     .child(
                         h_flex()

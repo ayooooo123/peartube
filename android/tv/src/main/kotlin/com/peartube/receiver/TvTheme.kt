@@ -1,5 +1,6 @@
 package com.peartube.receiver
 
+import android.view.KeyEvent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,13 +39,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -131,6 +138,41 @@ fun tvSleeveColor(seed: Long): Color {
     return TvSleeveColors[idx]
 }
 
+fun isTvSelectKeyCode(keyCode: Int): Boolean =
+    keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+        keyCode == KeyEvent.KEYCODE_ENTER ||
+        keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER ||
+        keyCode == KeyEvent.KEYCODE_BUTTON_A
+
+fun Modifier.tvClickable(
+    enabled: Boolean = true,
+    onFocused: (() -> Unit)? = null,
+    onFocusChange: (Boolean) -> Unit = {},
+    onClick: () -> Unit,
+): Modifier = this
+    .onFocusChanged { state ->
+        val focused = state.isFocused || state.hasFocus
+        onFocusChange(focused)
+        if (focused) onFocused?.invoke()
+    }
+    .onPreviewKeyEvent { ev ->
+        if (!enabled || !isTvSelectKeyCode(ev.nativeKeyEvent.keyCode)) {
+            return@onPreviewKeyEvent false
+        }
+        when (ev.type) {
+            KeyEventType.KeyDown -> {
+                if (ev.nativeKeyEvent.repeatCount == 0) {
+                    onClick()
+                }
+                true
+            }
+            KeyEventType.KeyUp -> true
+            else -> false
+        }
+    }
+    .focusable(enabled = enabled)
+    .clickable(enabled = enabled, onClick = onClick)
+
 @Composable
 fun TvFocusButton(
     label: String,
@@ -163,15 +205,16 @@ fun TvFocusButton(
     )
     Row(
         modifier = modifier
-            .scale(if (focused) 1.03f else 1f)
+            .scale(if (focused) 1.04f else 1f)
             .clip(RoundedCornerShape(14.dp))
             .background(bg)
-            .border(if (focused) 2.5.dp else 1.dp, border, RoundedCornerShape(14.dp))
-            .onFocusChanged {
-                focused = it.isFocused
-                if (it.isFocused) onFocused?.invoke()
-            }
-            .clickable(enabled = enabled && !busy) { onClick() }
+            .border(if (focused) 3.dp else 1.dp, border, RoundedCornerShape(14.dp))
+            .tvClickable(
+                enabled = enabled && !busy,
+                onFocused = onFocused,
+                onFocusChange = { focused = it },
+                onClick = onClick,
+            )
             .padding(horizontal = 18.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
@@ -220,12 +263,14 @@ fun TvFilterChip(
     }
     Row(
         modifier = modifier
-            .scale(if (focused) 1.04f else 1f)
+            .scale(if (focused) 1.05f else 1f)
             .clip(RoundedCornerShape(999.dp))
             .background(bg)
-            .border(if (focused) 2.5.dp else 1.dp, border, RoundedCornerShape(999.dp))
-            .onFocusChanged { focused = it.isFocused }
-            .clickable { onClick() }
+            .border(if (focused) 3.dp else 1.dp, border, RoundedCornerShape(999.dp))
+            .tvClickable(
+                onFocusChange = { focused = it },
+                onClick = onClick,
+            )
             .padding(horizontal = 16.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -259,9 +304,11 @@ fun TvFocusableCard(
             .scale(if (focused) 1.03f else 1f)
             .clip(shape)
             .background(if (focused) TvCardElevated else TvCard)
-            .border(if (focused) 2.5.dp else 1.dp, if (focused) TvAccent else TvLine, shape)
-            .onFocusChanged { focused = it.isFocused }
-            .clickable { onClick() }
+            .border(if (focused) 3.dp else 1.dp, if (focused) TvAccent else TvLine, shape)
+            .tvClickable(
+                onFocusChange = { focused = it },
+                onClick = onClick,
+            )
             .padding(padding),
         content = content,
     )
@@ -302,12 +349,41 @@ fun TvTextField(
     onSubmit: (() -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .background(TvSurface)
-            .border(if (focused) 2.5.dp else 1.dp, if (focused) TvAccent else TvLine, RoundedCornerShape(12.dp))
+            .background(if (focused) TvCardElevated else TvSurface)
+            .border(if (focused) 3.dp else 1.dp, if (focused) TvAccent else TvLine, RoundedCornerShape(12.dp))
             .onFocusChanged { focused = it.hasFocus }
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (ev.nativeKeyEvent.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_CENTER -> {
+                        keyboardController?.show()
+                        false
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        focusManager.moveFocus(FocusDirection.Down)
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        focusManager.moveFocus(FocusDirection.Up)
+                        true
+                    }
+                    KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        if (singleLine && onSubmit != null && value.isNotBlank()) {
+                            keyboardController?.hide()
+                            onSubmit()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    else -> false
+                }
+            }
             .padding(horizontal = 16.dp, vertical = 13.dp),
     ) {
         if (value.isEmpty()) {
@@ -328,9 +404,18 @@ fun TvTextField(
             visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
             keyboardOptions = KeyboardOptions(imeAction = imeAction, keyboardType = keyboardType),
             keyboardActions = KeyboardActions(
-                onSearch = { onSubmit?.invoke() },
-                onDone = { onSubmit?.invoke() },
-                onGo = { onSubmit?.invoke() },
+                onSearch = {
+                    keyboardController?.hide()
+                    onSubmit?.invoke()
+                },
+                onDone = {
+                    keyboardController?.hide()
+                    onSubmit?.invoke()
+                },
+                onGo = {
+                    keyboardController?.hide()
+                    onSubmit?.invoke()
+                },
             ),
             modifier = Modifier.fillMaxWidth(),
         )
@@ -351,9 +436,11 @@ fun TvSwitchRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(if (focused) TvCardElevated else TvCard)
-            .border(if (focused) 2.5.dp else 1.dp, if (focused) TvAccent else TvLine, RoundedCornerShape(14.dp))
-            .onFocusChanged { focused = it.isFocused }
-            .clickable { onToggle(!checked) }
+            .border(if (focused) 3.dp else 1.dp, if (focused) TvAccent else TvLine, RoundedCornerShape(14.dp))
+            .tvClickable(
+                onFocusChange = { focused = it },
+                onClick = { onToggle(!checked) },
+            )
             .padding(horizontal = 16.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -402,13 +489,16 @@ fun TvModalOverlay(
     subtitle: String? = null,
     onDismiss: () -> Unit,
     maxWidth: Dp = 760.dp,
+    autoFocusClose: Boolean = true,
     headerAction: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val closeFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        delay(60)
-        runCatching { closeFocus.requestFocus() }
+    LaunchedEffect(autoFocusClose) {
+        if (autoFocusClose) {
+            delay(60)
+            runCatching { closeFocus.requestFocus() }
+        }
     }
     Dialog(
         onDismissRequest = onDismiss,

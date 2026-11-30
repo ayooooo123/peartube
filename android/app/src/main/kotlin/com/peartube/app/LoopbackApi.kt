@@ -699,6 +699,7 @@ data class DiscoverCreator(
     val url: String = "",
     val channelId: String = "",
     val avatar: String = "",
+    val subscriberText: String = "",
     val followedAt: Long = 0L,
     val followed: Boolean = false,
 ) {
@@ -724,6 +725,7 @@ data class DiscoverCreator(
                 url = optCleanString(json, "url"),
                 channelId = optCleanString(json, "channelId"),
                 avatar = optCleanString(json, "avatar").ifBlank { optCleanString(json, "avatarUrl") },
+                subscriberText = optCleanString(json, "subscriberText").ifBlank { optCleanString(json, "subscribers") },
                 followedAt = followedAt,
                 followed = followed,
             )

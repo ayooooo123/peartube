@@ -237,3 +237,19 @@ test('a Rumble channel lists through ubit info', async t => {
   assert.match(feed.items[0].thumbnail, /^\/v1\/discover\/thumb\/[0-9a-f]{20}$/)
   assert.ok(seen.some(u => u === 'https://rumble.com/c/chan'))
 })
+
+test('a Rumble channel name comes from its listing when ubit reports only the handle', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'discover-rumble-name-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const blocked = async () => ({ status: 403, headers: {}, body: b4a.from('Just a moment...') })
+  const ubitInfo = async () => ({
+    id: 'chan',
+    title: 'chan',
+    entries: [
+      { id: 'vabc123', title: 'A Clip', duration: 120, url: 'https://rumble.com/vabc123-a-clip.html', thumbnail: 'https://cdn.example/x.jpg', author: 'Chan Name' }
+    ]
+  })
+  const discover = createDiscover({ storage: dir, fetchBytes: blocked, ubitInfo })
+  const followed = await discover.followCreator({ url: 'https://rumble.com/c/chan' })
+  assert.equal(followed.creator.name, 'Chan Name')
+})

@@ -197,7 +197,7 @@ struct SettingsScreen: View {
                     if let vaultError = model.vaultError {
                         Text(vaultError).font(.caption).foregroundStyle(PTColor.bad).accessibilityIdentifier("settings.vault.error")
                     }
-                } header: { Text("Vault & Biometric Lock") } footer: { Text("Encrypts your derived account seed in vault.enc using the iOS Keychain. Secret keys are wiped from memory immediately when the app enters the background while music, casting, and downloads keep running.") }
+                } header: { Text("Vault & Biometric Lock") } footer: { Text("Encrypts your recovery phrase in vault.enc using the iOS Keychain. Stays unlocked across quick app switches while storage and sockets park safely, and locks when your device locks, after 10 minutes in the background, on force-quit, or when you tap Lock Vault Now.") }
                 if !model.sources.isEmpty || !model.discovered.isEmpty {
                     Section("Channels & Sources") {
                         ForEach(model.sources, id: \.selfKey) { source in

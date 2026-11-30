@@ -18,7 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::worker::Entry;
 
-use crate::app::{DetailView, PearTube, Room, WatchKind, WatchProgress, WatchViewMode};
+use crate::app::{DetailView, PearTube, Room, WatchKind, WatchProgress, WatchViewMode, watch_progress_for};
 use crate::catalog::{VideoKind, VideoTile, format_time_left, is_saved, monogram, plural, sleeve_hash};
 use crate::external_api::{ExternalSearchRequest, PlayTargetMeta};
 use crate::home::ResumeVideo;
@@ -232,7 +232,7 @@ fn featured_hero_data(resume: Option<&ResumeVideo>, tile: Option<VideoTile>) -> 
 }
 
 fn item_duration_secs(entry: &Entry, kind: VideoKind, history: &HashMap<String, WatchProgress>) -> u64 {
-    if let Some(h) = history.get(&entry.id)
+    if let Some(h) = watch_progress_for(history, entry)
         && h.duration_ms >= 60_000
     {
         return h.duration_ms / 1000;
@@ -794,7 +794,7 @@ impl PearTube {
         for tile in &self.catalog.series {
             let mut latest: Option<(u64, usize)> = None;
             for (idx, item) in tile.items.iter().enumerate() {
-                if let Some(h) = self.watch_history.get(&item.entry.id)
+                if let Some(h) = watch_progress_for(&self.watch_history, &item.entry)
                     && latest.is_none_or(|(t, _)| h.updated_at > t)
                 {
                     latest = Some((h.updated_at, idx));
@@ -804,7 +804,7 @@ impl PearTube {
                 let target_idx = if tile.items[idx].entry.series_key == cont_series {
                     idx + 1
                 } else {
-                    let h = self.watch_history.get(&tile.items[idx].entry.id);
+                    let h = watch_progress_for(&self.watch_history, &tile.items[idx].entry);
                     let done = h.is_some_and(|p| p.duration_ms > 0 && p.position_ms * 100 >= p.duration_ms * 93);
                     if done { idx + 1 } else { idx }
                 };
@@ -1338,7 +1338,7 @@ impl PearTube {
         for item in &tile.items {
             let pos = self.resume_position_for(&item.entry);
             if pos > 0
-                && let Some(h) = self.watch_history.get(&item.entry.id)
+                && let Some(h) = watch_progress_for(&self.watch_history, &item.entry)
                 && h.duration_ms > 0
             {
                 let rem = h.duration_ms.saturating_sub(pos);
@@ -1859,7 +1859,7 @@ impl PearTube {
                 .enumerate()
                 .filter_map(|(i, item)| {
                     if self.resume_position_for(&item.entry) > 0 {
-                        let upd = self.watch_history.get(&item.entry.id).map_or(0, |w| w.updated_at);
+                        let upd = watch_progress_for(&self.watch_history, &item.entry).map_or(0, |w| w.updated_at);
                         Some((upd, i))
                     } else {
                         None

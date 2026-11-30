@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::worker::Entry;
 
-use crate::app::{DetailView, ListenTab, PearTube, Room, WatchKind};
+use crate::app::{DetailView, ListenTab, PearTube, Room, WatchKind, watch_progress_for};
 use crate::catalog::{AlbumTile, VideoKind, VideoTile, format_time_left, is_music_entry, plural, sleeve_hash};
 use crate::list::{column, format_bytes, label};
 use crate::music::TrackItem;
@@ -38,7 +38,7 @@ impl PearTube {
             .iter()
             .filter(|e| !is_music_entry(e))
             .filter_map(|e| {
-                let prog = self.watch_history.get(&e.id)?;
+                let prog = watch_progress_for(&self.watch_history, e)?;
                 if prog.duration_ms == 0 {
                     return None;
                 }

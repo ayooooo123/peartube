@@ -1,6 +1,6 @@
 # Native Keychain Vault & At-Rest Encryption (Task 1)
 
-This specification defines how PearTube protects an owner's recovery vault and private account keys at rest, locks and zeroizes keys on suspend or close, isolates private account replication from public peers, and unlocks via native hardware keychains, WebAuthn Passkeys, or headless relay key files. Both the JavaScript engine (`peartube`) and the Rust engine (`peartube-native`) implement the exact same file formats and cryptographic derivations.
+This specification defines how PearTube protects an owner's recovery vault and private account keys at rest, keeps unlocked keys across quick mobile app switches while parking storage/sockets cleanly, locks and zeroizes keys on device lock, extended background timeout, manual lock, or termination/`close()`, isolates private account replication from public peers, and unlocks via native hardware keychains, WebAuthn Passkeys, or headless relay key files. Both the JavaScript engine (`peartube`) and the Rust engine (`peartube-native`) implement the exact same file formats and cryptographic derivations.
 
 ---
 
@@ -16,14 +16,18 @@ To prevent any public peer or stranger from ever seeing, probing, or receiving m
 2. **Authenticated replication gate (`peartube/account-auth/v1`):** Two linked owner devices mutually prove knowledge of `accountAuthKey` (derived from the 12-word vault) bound to their Noise session keys before attaching `accountStore.replicate(conn)` and a dedicated `accountWakeup` stream. Unauthenticated peers never receive a discovery key, wakeup hint, or block for the account store.
 3. **Wire + at-rest block encryption without disk key persistence:** The Account Autobee uses `accountEncryptionKey` in RAM only (never persisted to `autobee/encryption` `userData` on disk). When locked, `accountStore` is closed and `accountEncryptionKey` is wiped from memory.
 
-### 1.2 Zero Secret Keys in RAM on Suspend / Background Playback
+### 1.2 Secret Keys in RAM Across App Switches vs. Lock Triggers
 
-Mobile and desktop apps keep the public node alive in the background during music playback, TV casting, or active downloads (`TransferService`). Keeping secret keys in RAM while backgrounded defeats at-rest protection.
+Mobile and desktop apps keep the public node alive in the background during music playback, TV casting, or active downloads (`TransferService`). On mobile, `node.suspend()` parks `corestore`, `accountStore`, and `swarm` sockets to release RocksDB `LOCK`/`flock` handles (preventing iOS `0xdead10cc` crashes) **without** wiping unlocked vault keys during quick app switches, so switching apps and returning stays unlocked.
 
-PearTube solves this by splitting runtime state into two layers:
+PearTube splits runtime state into two layers:
 
-- **Public & media layer (`corestore`, `channel`, `sources`, `blobs`, `blobServer`, `swarm`, `cast`):** Continues streaming cached/public audio, casting, and running active transfers without any secret key in RAM.
-- **Locked vault & private account layer (`vault`, `accountStore`, `idVault`):** On **suspend** (app enters background) or **close**, the engine **immediately** closes the private Account Autobee and zeroes every secret buffer in RAM (`sodium_memzero` in JS, `zeroize` in Rust): `vmk`, `mnemonic`, `vaultKey`, `ownerKeyPair.secretKey`, `accountKeyPair.secretKey`, `accountEncryptionKey`, `accountAuthKey`, and `sealKeyPair.secretKey`.
+- **Public & media layer (`corestore`, `channel`, `sources`, `blobs`, `blobServer`, `swarm`, `cast`):** Continues streaming cached/public audio, casting, and running active transfers without any secret key in RAM when the vault is locked.
+- **Vault & private account layer (`vault`, `accountStore`, `idVault`):** Secret buffers (`vmk`, `mnemonic`, `epochRootKey`, `ownerKeyPair.secretKey`, `accountKeyPair.secretKey`, `accountEncryptionKey`, `accountAuthKey`, and `sealKeyPair.secretKey`) are **immediately** zeroized (`sodium_memzero` in JS, `zeroize` in Rust) and `accountStore` is closed when:
+  1. The app is force-quit / terminated or `node.close()` runs (cold starts always boot locked from `vault.enc`),
+  2. The device itself locks (iOS `protectedDataWillBecomeUnavailableNotification`, Android `ACTION_SCREEN_OFF` / `KeyguardManager.isDeviceLocked`),
+  3. An extended mobile background grace timeout elapses (10 minutes in background, enforced via timer while awake or upon returning to foreground), or
+  4. The user explicitly taps **Lock Vault Now** (`vaultLock()`).
 - **Write-only background queue (`sealed-pending.ndjson`):** `vault.enc` exposes a non-secret X25519 **public sealing key** (`sealPublicKey`). While locked, background playback or downloads can append small encrypted deltas (e.g., playback resume position) using libsodium `crypto_box_seal(plaintext, sealPublicKey)`. Because sealing uses only the public key, **no secret key exists in RAM**. On the next biometric/PIN/Passkey unlock, the engine opens each sealed line with `crypto_box_seal_open`, delivers the pending records to the Account Sync layer, and truncates `sealed-pending.ndjson`.
 
 ---
@@ -133,7 +137,7 @@ Given a validated 12- or 24-word BIP-39 mnemonic `M`, `seed = SHA256("peartube:m
 
 | Platform | Hardware Store | Biometric / PIN Gate | Lock Trigger |
 |---|---|---|---|
-| **Android** (`VaultKeychain.kt`) | `AndroidKeyStore` AES-256-GCM wrapping key + `noBackupFilesDir/vault-key.bin` | `BiometricPrompt` + `CryptoObject` (`BIOMETRIC_STRONG \| DEVICE_CREDENTIAL`) | `AppModel.onBackground()` calls `worker.vaultLock()` immediately (even when `TransferService` keeps audio/cast/downloads running) + `Bare.on('suspend')` |
-| **iOS** (`VaultKeychain.swift`) | Apple Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) | `SecAccessControlCreateWithFlags([.biometryCurrentSet, .or, .devicePasscode])` + `LAContext` | `AppModel.sceneChanged(.background)` calls `worker.vaultLock()` immediately + `Bare.on('suspend')` |
+| **Android** (`VaultKeychain.kt`) | `AndroidKeyStore` AES-256-GCM wrapping key + `noBackupFilesDir/vault-key.bin` | `BiometricPrompt` + `CryptoObject` (`BIOMETRIC_STRONG \| DEVICE_CREDENTIAL`) | Screen off / device lock (`ACTION_SCREEN_OFF`, `KeyguardManager.isDeviceLocked`), 10-minute background grace timeout, manual **Lock Vault Now**, or process termination / `node.close()` (quick app switches stay unlocked while `corestore`/`account-store`/`swarm` park cleanly) |
+| **iOS** (`VaultKeychain.swift`) | Apple Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) | `SecAccessControlCreateWithFlags([.biometryCurrentSet, .or, .devicePasscode])` + `LAContext` | Device lock (`protectedDataWillBecomeUnavailableNotification`), 10-minute background grace timeout, manual **Lock Vault Now**, or termination / `node.close()` (quick app switches stay unlocked while `corestore`/`account-store`/`swarm` park cleanly) |
 | **macOS Desktop** (`desktop/src/keychain.rs`) | macOS Keychain (`Security.framework`) | `SecAccessControlCreateWithFlags` (Touch ID / device passcode) with Login Keychain fallback | App hide / sleep / quit calls `worker.vault_lock()` |
 | **Relay (Linux/Docker/Web UI)** | `vault.enc` slots (`passkey` WebAuthn PRF, `passphrase` PBKDF2-SHA256, `PEARTUBE_VAULT_KEY_FILE`) | Browser WebAuthn Passkey (Touch ID / YubiKey / OS passkey) or passphrase in Relay UI | Manual Lock button or configurable idle lock timeout |

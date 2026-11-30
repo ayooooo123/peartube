@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		022914D6C31A4F8265BC7723 /* PearTubeShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 4B490916BF6B0001DCB06865 /* PearTubeShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		082500538F16A4CAC19A2B70 /* AccountMergePlanTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD4F5FDE97E83DED99CB0236 /* AccountMergePlanTests.swift */; };
 		08ADDC35BD0D705A6822F5D0 /* Sleeves.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4230C4A66C096F26968EB031 /* Sleeves.swift */; };
 		0B522A22E564B3F24E58EDC9 /* NativePlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE630C60C7D0BE89C70C3CA9 /* NativePlayer.swift */; };
 		0B738AFD1D8209FDA66DE2AB /* DiscoverModelsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4600B7C0BD1D3D009E051925 /* DiscoverModelsTests.swift */; };
@@ -118,6 +119,7 @@
 		EE630C60C7D0BE89C70C3CA9 /* NativePlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePlayer.swift; sourceTree = "<group>"; };
 		EFB7C0BBFA57A92FAA9036D1 /* AccountPairingScreens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountPairingScreens.swift; sourceTree = "<group>"; };
 		F2B69C976F4DBCD7A66103F6 /* PearTubeTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PearTubeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		FD4F5FDE97E83DED99CB0236 /* AccountMergePlanTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountMergePlanTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -202,6 +204,7 @@
 		AB25EB2A5536AF9838E5B230 /* Tests */ = {
 			isa = PBXGroup;
 			children = (
+				FD4F5FDE97E83DED99CB0236 /* AccountMergePlanTests.swift */,
 				4600B7C0BD1D3D009E051925 /* DiscoverModelsTests.swift */,
 				2C67676E08A74821433F5986 /* ExternalStreamingApiTests.swift */,
 			);
@@ -397,6 +400,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				082500538F16A4CAC19A2B70 /* AccountMergePlanTests.swift in Sources */,
 				0B738AFD1D8209FDA66DE2AB /* DiscoverModelsTests.swift in Sources */,
 				DFEC9338228F04D4FC4289F8 /* ExternalStreamingApiTests.swift in Sources */,
 			);

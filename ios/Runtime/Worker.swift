@@ -89,10 +89,21 @@ final class Worker {
         return AccountState(raw)
     }
 
+    func accountMergePlan(localSnapshot: [String: Any]) async throws -> [String: Any] {
+        try await request("accountMergePlan", ["localSnapshot": localSnapshot]) as? [String: Any] ?? [:]
+    }
+
+    func openUri(_ uri: String) async throws -> OpenURIResult {
+        let raw = try await request("openUri", ["uri": uri]) as? [String: Any] ?? [:]
+        return OpenURIResult(raw)
+    }
+
+    @discardableResult
     func accountPut(key: String, value: Any) async throws -> [String: Any] {
         try await request("accountPut", ["key": key, "value": value]) as? [String: Any] ?? [:]
     }
 
+    @discardableResult
     func accountDelete(key: String) async throws -> [String: Any] {
         try await request("accountDelete", ["key": key]) as? [String: Any] ?? [:]
     }

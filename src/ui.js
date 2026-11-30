@@ -812,7 +812,7 @@ export const page = `<!doctype html>
   .yt-thumb img { z-index: 1; }
   .yt-dur { position: absolute; z-index: 2; right: 4px; bottom: 4px; padding: 1px 5px; border-radius: 4px; background: rgba(0,0,0,.72); color: var(--on-media); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .yt-pick { position: sticky; bottom: calc(12px + var(--nav-h)); z-index: 5; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-top: 12px; padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); box-shadow: 0 10px 30px rgba(0,0,0,.25); }
-  body.np-on .yt-pick { bottom: calc(var(--np-h) + 12px + var(--nav-h)); }
+  body.np-on .yt-pick { bottom: calc(var(--np-h) + var(--np-band) + 12px + var(--nav-h)); }
   .yt-pick .grow { flex: 1 1 140px; min-width: 0; font-weight: 600; font-size: 14px; overflow-wrap: anywhere; }
   #ytSaveClose { position: absolute; top: 14px; right: 14px; }
   .yt-save { padding: 22px; }
@@ -1428,7 +1428,7 @@ export const page = `<!doctype html>
         <div class="row"><input class="grow" id="pairInput" type="text" autocomplete="off" spellcheck="false" placeholder="K7M2QX" required><button class="btn primary" type="submit">Pair</button></div>
         <span class="hint">Open PearTube on the TV to see its code.</span>
       </div>
-      <div class="msg" id="pairMsg" role="status"></div>
+      <div class="msg" id="tvPairMsg" role="status"></div>
     </form>
   </div>
 </dialog>
@@ -1944,8 +1944,9 @@ function paintBoot () {
   if (!b.hidden) b.textContent = S.offline ? 'Cannot reach the relay. Check that it is running, then reload the page.' : 'Loading the library…'
   document.body.classList.toggle('loaded', !!S.loaded)
 }
+const playerBlocking = () => Boolean(player && !$('playerModal').classList.contains('mini'))
 async function refresh () {
-  if (pressing || player) { refreshQueued = true; return }
+  if (pressing || playerBlocking()) { refreshQueued = true; return }
   try {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
     const asked = Date.now()
@@ -1978,7 +1979,7 @@ async function refresh () {
     S.offline = !needsToken
   }
   paintBoot()
-  if (pressing || player) { refreshQueued = true; return }
+  if (pressing || playerBlocking()) { refreshQueued = true; return }
   render()
   if (S.jobs.some(srcActive)) pollMirrors()
   if (tab === 'settings') refreshSettingsView()
@@ -7351,7 +7352,7 @@ function tvState (tv) {
   return { word: 'Ready', dot: 'ready', ok: true }
 }
 function openTvs (opener) {
-  say('pairMsg', '')
+  say('tvPairMsg', '')
   tvsShown = ''
   return openOverlay($('tvsDlg'), { opener }).then(() => { renderCast(); loadCast() })
 }
@@ -7364,9 +7365,9 @@ $('pairForm').onsubmit = async ev => {
     const r = await api('/v1/cast/pair', { body })
     $('pairInput').value = ''
     $('tvsDlg')._dirty = false
-    say('pairMsg', 'Paired with ' + ((r && r.name) || 'the TV') + '.')
+    say('tvPairMsg', 'Paired with ' + ((r && r.name) || 'the TV') + '.')
     loadCast()
-  }, 'pairMsg')
+  }, 'tvPairMsg')
 }
 function castControl (body) {
   return api('/v1/cast/control', { body }).then(s => { S.cast = s; renderCast() }, err => toast(err.message))
@@ -8690,6 +8691,7 @@ const ASSET_VER = ${JSON.stringify(ASSET_VER)}
 let sharedWorker = null
 let workerWarm = false
 let streamBlockBytes = 0
+let maxCacheBlocks = 48
 function showStatus (text, isErr = false) {
   const el = $('pStatus')
   el.classList.toggle('err', Boolean(isErr))
@@ -8709,6 +8711,7 @@ function getWorker () {
     sharedWorker.onmessage = ev => {
       if (ev.data?.type === 'warm') workerWarm = true
       if (ev.data?.streamBlock) streamBlockBytes = ev.data.streamBlock
+      if (ev.data?.limits?.maxCacheBlocks > 0) maxCacheBlocks = ev.data.limits.maxCacheBlocks
     }
     // The Worker's OffscreenCanvas renderer dropped pictures on long titles (18 fps on Batman's
     // VC-1 where this page-side GL holds 24). Keep the canvas here and let the worker post frames.
@@ -8744,7 +8747,9 @@ function setMiniPlayer (mini) {
   modal.classList.toggle('mini', mini)
   modal.setAttribute('aria-modal', String(!mini))
   modal.classList.remove('chrome-hidden')
-  if (!mini) {
+  if (mini) {
+    if (refreshQueued && !pressing) { refreshQueued = false; setTimeout(refresh, 0) }
+  } else {
     if (!(history.state && history.state.player === playerState)) {
       playerState = ++playerSeq
       history.pushState({ ...history.state, player: playerState }, '')
@@ -9326,7 +9331,12 @@ function openPlayer (entry, at = 0) {
   worker.onmessage = ev => {
     if (player !== p) return
     const m = ev.data || {}
-    if (m.type === 'warm') { workerWarm = true; if (m.streamBlock) streamBlockBytes = m.streamBlock; return }
+    if (m.type === 'warm') {
+      workerWarm = true
+      if (m.streamBlock) streamBlockBytes = m.streamBlock
+      if (m.limits?.maxCacheBlocks > 0) maxCacheBlocks = m.limits.maxCacheBlocks
+      return
+    }
     if (m.seq && m.seq !== p.seq) return
     if (m.type === 'stage') {
       if (!p.primed && m.status) showStatus(m.status)
@@ -9339,6 +9349,7 @@ function openPlayer (entry, at = 0) {
     }
     if (m.type === 'manifest') {
       if (m.streamBlock) streamBlockBytes = m.streamBlock
+      if (m.limits?.maxCacheBlocks > 0) maxCacheBlocks = m.limits.maxCacheBlocks
       p.fileBlocks = Math.ceil(m.byteLength / streamBlockBytes)
       const mf = m.manifest
       p.manifest = mf
@@ -9503,6 +9514,8 @@ function openPlayer (entry, at = 0) {
       // mark m.block done here so pumpPrefetch puts full P2P bandwidth onto m.block + 1..N instead of duplicating it.
       if (m.force && !p.prefetchInFlight.has(m.block)) p.prefetchDone.add(m.block)
       pumpPrefetch(p)
+    } else if (m.type === 'cacheEvict') {
+      p.prefetchDone.delete(m.block)
     } else if (m.type === 'videoCrop') {
       p.videoCrop = m.full ? null : { x: m.left, y: m.top, w: m.right - m.left, h: m.bottom - m.top, cw: m.w, ch: m.h }
     } else if (m.type === 'flushed') {
@@ -9523,9 +9536,13 @@ function openPlayer (entry, at = 0) {
     const base = p.lastReadBlock
     if (!Number.isFinite(base) || base < 0) return
     const evictBefore = typeof p.prefetchEvictBefore === 'number' ? p.prefetchEvictBefore : Math.max(0, base - (p.manifest?.rules?.evictTrailBlocks ?? 4))
-    if (p.prefetchDone.size > 96) {
+    if (p.prefetchDone.size > maxCacheBlocks) {
       for (const k of p.prefetchDone) {
         if (k < evictBefore) p.prefetchDone.delete(k)
+      }
+      for (const k of p.prefetchDone) {
+        if (p.prefetchDone.size <= maxCacheBlocks) break
+        p.prefetchDone.delete(k)
       }
     }
     const maxInFlight = p.prefetchMaxInFlight || p.manifest?.rules?.prefetchInFlight || 6

@@ -443,14 +443,20 @@ const methods = {
   vaultSealPending: async ({ record } = {}) => (await current()).sealPending(record),
   accountSyncStatus: async () => (await current()).accountSyncStatus(),
   accountState: async () => (await current()).accountState(),
+  accountGet: async ({ key } = {}) => (await current()).accountGet(key),
+  accountMergePlan: async ({ localSnapshot, local } = {}) => (await current()).accountMergePlan(localSnapshot ?? local ?? {}),
   accountPut: async ({ key, value } = {}) => {
-    const res = await (await current()).accountPut(key, value)
-    send({ event: 'account' })
+    const n = await current()
+    const res = await n.accountPut(key, value)
+    if (res?.queued) send({ event: 'vault', vault: n.vaultStatus() })
+    else send({ event: 'account' })
     return res
   },
   accountDelete: async ({ key } = {}) => {
-    const res = await (await current()).accountDelete(key)
-    send({ event: 'account' })
+    const n = await current()
+    const res = await n.accountDelete(key)
+    if (res?.queued) send({ event: 'vault', vault: n.vaultStatus() })
+    else send({ event: 'account' })
     return res
   },
   pairStart: async params => (await current()).pairStart(params),
@@ -552,28 +558,18 @@ Bare.on('uncaughtException', fatal).on('unhandledRejection', fatal)
 let suspending = null
 Bare.on('suspend', linger => {
   // A second suspend before the resume must not leave the first timer behind.
-  // Keep vault keys intact during brief system sheets / biometric prompts / app-switcher trips;
-  // once the linger window expires and the app truly suspends, lock and zeroize before parking.
+  // Keep vault keys unlocked across brief app switches while parking storage/sockets cleanly;
+  // native device-lock / 10-min grace / explicit Lock Vault Now / cold start own vault locking.
   clearTimeout(suspending)
   suspending = setTimeout(() => {
     suspended = true
-    if (node?.vaultStatus?.().configured) {
-      const st = node.lockVault()
-      send({ event: 'vault', vault: st })
-    }
-    serial(async () => {
-      await moveLan()
-      await node?.suspend()
-    }).catch(fatal)
+    serial(async () => { await moveLan(); await node?.suspend() }).catch(fatal)
   }, Math.min(linger, 5000))
 })
 Bare.on('resume', () => {
   clearTimeout(suspending)
   suspended = false
-  serial(async () => {
-    await node?.resume()
-    await moveLan()
-  }).catch(fatal)
+  serial(async () => { await node?.resume(); await moveLan() }).catch(fatal)
 })
 
 // Joining or leaving a network does not suspend the app.

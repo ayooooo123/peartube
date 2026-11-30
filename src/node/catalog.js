@@ -295,7 +295,7 @@ export function createCatalog (ctx) {
     if (parsed.action === 'receiver') throw new Error('A TV receiver link pairs through casting, not the catalog')
     if (parsed.action === 'access') {
       const source = await ctx.sources.addSource(uri)
-      return { action: 'access', channel: parsed.channel, epoch: parsed.epoch, source }
+      return { action: 'access', channel: parsed.channel, epoch: parsed.epoch, key: parsed.epochKey, source }
     }
     if (parsed.action === 'meta') {
       const source = await ctx.meta.addSource(uri)

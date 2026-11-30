@@ -239,3 +239,63 @@ test('cleanMusic preserves canonical mbid and dzAlbum IDs and drops invalid shap
   })
   assert.deepEqual(invalid, { title: 'Empty Walls' })
 })
+
+test('openPeerApi passes allowPrivateUrls to createAcquirer overriding env in both directions', { timeout: 60_000 }, async () => {
+  const mediaBytes = Buffer.from('000000186674797069736f6d0000020069736f6d69736f32', 'hex')
+  const fixture = createServer((req, res) => {
+    if (req.url === '/clip.mp4') {
+      res.writeHead(200, {
+        'content-type': 'video/mp4',
+        'content-length': String(mediaBytes.length),
+        'accept-ranges': 'bytes'
+      })
+      return res.end(req.method === 'HEAD' ? undefined : mediaBytes)
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve))
+  const mediaUrl = `http://127.0.0.1:${fixture.address().port}/clip.mp4`
+  const prevPrivate = process.env.PEARTUBE_ALLOW_PRIVATE_URLS
+
+  const runAcquire = async (envVal, allowPrivateUrls) => {
+    if (envVal === undefined) delete process.env.PEARTUBE_ALLOW_PRIVATE_URLS
+    else process.env.PEARTUBE_ALLOW_PRIVATE_URLS = envVal
+    const dir = mkdtempSync(join(tmpdir(), 'peartube-peer-api-ssrf-'))
+    const node = await createNode({ storage: dir, bootstrap: [], worklet: true })
+    const peerApi = await openPeerApi({ node, storage: dir, preferredPort: 0, allowPrivateUrls })
+    try {
+      await peerApi.ready
+      const acq = await reqJson(peerApi.url, '/v1/acquire', {
+        method: 'POST',
+        body: { id: 'clip:ssrfoverride01', title: 'SSRF Override', source: { url: mediaUrl } }
+      })
+      assert.equal(acq.status, 200)
+      const deadline = Date.now() + 10_000
+      let job = acq.json
+      while (!['done', 'failed'].includes(job?.status) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 40))
+        const res = await reqJson(peerApi.url, `/v1/jobs/${acq.json.jobId}`)
+        job = res.json
+      }
+      return job
+    } finally {
+      await peerApi.close()
+      await node.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  try {
+    const allowed = await runAcquire(undefined, true)
+    assert.equal(allowed.status, 'done', `expected done when allowPrivateUrls=true with unset env, got ${allowed.status}: ${allowed.error}`)
+
+    const refused = await runAcquire('1', false)
+    assert.equal(refused.status, 'failed', `expected failed when allowPrivateUrls=false even with env=1, got ${refused.status}`)
+    assert.match(refused.error || '', /Refusing to fetch/)
+  } finally {
+    if (prevPrivate === undefined) delete process.env.PEARTUBE_ALLOW_PRIVATE_URLS
+    else process.env.PEARTUBE_ALLOW_PRIVATE_URLS = prevPrivate
+    await new Promise(resolve => fixture.close(resolve))
+  }
+})

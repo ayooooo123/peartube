@@ -301,6 +301,7 @@ async function start () {
   }
   state.fallbackStatus.tracker = node.status().tracker
   state.node = node
+  node.setCacheMaxBytes(cfg('cacheMaxGb') * 1e9)
   node.onAccountChange?.(() => { state.external?.syncFromAccount().catch(() => {}) })
   await state.external?.applyNodeState?.().catch(() => {})
   state.external?.syncFromAccount().catch(() => {})

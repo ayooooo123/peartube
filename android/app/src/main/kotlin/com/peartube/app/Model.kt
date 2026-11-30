@@ -537,15 +537,27 @@ data class AccountSyncStatus(
 data class AccountMusicState(
     val trackKey: String = "",
     val queueKeys: List<String> = emptyList(),
+    val order: List<Int> = emptyList(),
     val index: Int = 0,
     val positionMs: Long = 0L,
+    val sourceLabel: String = "",
+    val shuffle: Boolean = false,
+    val repeatMode: String = "off",
+    val pausedForVideo: Boolean = false,
+    val finished: Boolean = false,
     val updatedAt: Long = 0L,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("trackKey", trackKey)
         .put("queueKeys", JSONArray(queueKeys))
+        .put("order", JSONArray(order))
         .put("index", index)
         .put("positionMs", positionMs)
+        .put("sourceLabel", sourceLabel)
+        .put("shuffle", shuffle)
+        .put("repeatMode", repeatMode)
+        .put("pausedForVideo", pausedForVideo)
+        .put("finished", finished)
         .put("updatedAt", updatedAt)
 
     companion object {
@@ -553,12 +565,33 @@ data class AccountMusicState(
             if (json == null) return null
             val trackKey = json.optString("trackKey")
             val queueKeys = json.optJSONArray("queueKeys").strings()
-            if (trackKey.isBlank() && queueKeys.isEmpty()) return null
+            val finished = json.optBoolean("finished", false)
+            if (trackKey.isBlank() && queueKeys.isEmpty() && !finished) return null
+            val orderArr = json.optJSONArray("order")
+            val parsedOrder = if (orderArr == null) {
+                emptyList()
+            } else {
+                (0 until orderArr.length()).mapNotNull { idx ->
+                    val n = orderArr.optInt(idx, -1)
+                    n.takeIf { it >= 0 }
+                }
+            }
+            val rawRepeat = json.optString("repeatMode").trim().lowercase(Locale.ROOT)
+            val repeatMode = when (rawRepeat) {
+                "all", "one" -> rawRepeat
+                else -> "off"
+            }
             return AccountMusicState(
                 trackKey = trackKey,
                 queueKeys = queueKeys,
+                order = parsedOrder,
                 index = json.optInt("index", 0).coerceAtLeast(0),
                 positionMs = json.optLong("positionMs", 0L).coerceAtLeast(0L),
+                sourceLabel = json.optString("sourceLabel"),
+                shuffle = json.optBoolean("shuffle", false),
+                repeatMode = repeatMode,
+                pausedForVideo = json.optBoolean("pausedForVideo", false),
+                finished = finished,
                 updatedAt = json.optLong("updatedAt", 0L).coerceAtLeast(0L),
             )
         }
@@ -592,12 +625,14 @@ data class AccountSoulseekConfig(
     val password: String = "",
     val server: String = "",
     val sharePublicMusic: Boolean = false,
+    val updatedAt: Long = 0L,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("username", username)
         .put("password", password)
         .put("server", server)
         .put("sharePublicMusic", sharePublicMusic)
+        .apply { if (updatedAt > 0L) put("updatedAt", updatedAt) }
 
     companion object {
         fun from(json: JSONObject?): AccountSoulseekConfig? {
@@ -612,6 +647,7 @@ data class AccountSoulseekConfig(
                 password = password,
                 server = server,
                 sharePublicMusic = share,
+                updatedAt = json.optLong("updatedAt", 0L).coerceAtLeast(0L),
             )
         }
     }
@@ -621,11 +657,13 @@ data class AccountNetworkPrefs(
     val privateRouting: Boolean = false,
     val relayThrough: List<String> = emptyList(),
     val bootstrap: List<String> = emptyList(),
+    val updatedAt: Long = 0L,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("privateRouting", privateRouting)
         .put("relayThrough", JSONArray(relayThrough))
         .put("bootstrap", JSONArray(bootstrap))
+        .apply { if (updatedAt > 0L) put("updatedAt", updatedAt) }
 
     companion object {
         fun from(json: JSONObject?): AccountNetworkPrefs? {
@@ -634,6 +672,7 @@ data class AccountNetworkPrefs(
                 privateRouting = json.optBoolean("privateRouting", false),
                 relayThrough = json.optJSONArray("relayThrough").strings(),
                 bootstrap = json.optJSONArray("bootstrap").strings(),
+                updatedAt = json.optLong("updatedAt", 0L).coerceAtLeast(0L),
             )
         }
     }
@@ -763,6 +802,267 @@ data class AccountState(
                 soulseek = AccountSoulseekConfig.from(json.optJSONObject("soulseek")),
                 visitedShelves = parsedShelves,
                 networkPrefs = AccountNetworkPrefs.from(json.optJSONObject("networkPrefs")),
+                albumArt = parsedAlbumArt,
+            )
+        }
+    }
+}
+
+data class AccountSourceAliasUpdate(
+    val key: String,
+    val alias: String,
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountSourceAliasUpdate? {
+            if (json == null) return null
+            val key = json.optString("key").trim().lowercase(Locale.ROOT)
+            if (key.isEmpty()) return null
+            return AccountSourceAliasUpdate(key = key, alias = json.optString("alias"))
+        }
+    }
+}
+
+data class AccountSourcesMergePlan(
+    val add: List<SourceSpec> = emptyList(),
+    val updateAlias: List<AccountSourceAliasUpdate> = emptyList(),
+    val remove: List<String> = emptyList(),
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountSourcesMergePlan {
+            if (json == null) return AccountSourcesMergePlan()
+            val addArr = json.optJSONArray("add")
+            val add = if (addArr == null) emptyList() else (0 until addArr.length()).mapNotNull {
+                addArr.optJSONObject(it)?.let(SourceSpec::from)?.takeIf { s -> s.key.isNotBlank() }
+            }
+            val updArr = json.optJSONArray("updateAlias")
+            val updateAlias = if (updArr == null) emptyList() else (0 until updArr.length()).mapNotNull {
+                AccountSourceAliasUpdate.from(updArr.optJSONObject(it))
+            }
+            val remove = json.optJSONArray("remove").strings()
+                .map { it.trim().lowercase(Locale.ROOT) }
+                .filter { it.isNotEmpty() }
+            return AccountSourcesMergePlan(add = add, updateAlias = updateAlias, remove = remove)
+        }
+    }
+}
+
+data class AccountWatchMergePlan(
+    val put: List<WatchProgress> = emptyList(),
+    val remove: List<String> = emptyList(),
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountWatchMergePlan {
+            if (json == null) return AccountWatchMergePlan()
+            val putArr = json.optJSONArray("put")
+            val put = if (putArr == null) emptyList() else (0 until putArr.length()).mapNotNull { idx ->
+                val item = putArr.optJSONObject(idx) ?: return@mapNotNull null
+                val entryKey = item.optString("entryKey").ifBlank { item.optString("key") }.trim()
+                if (entryKey.isBlank()) return@mapNotNull null
+                val id = item.optString("id").ifBlank { entryKey }
+                WatchProgress(
+                    entryKey = entryKey,
+                    id = id,
+                    positionMs = item.optLong("positionMs", 0L).coerceAtLeast(0L),
+                    durationMs = item.optLong("durationMs", 0L).coerceAtLeast(0L),
+                    updatedAt = item.optLong("updatedAt", 0L).coerceAtLeast(0L),
+                )
+            }
+            val remove = json.optJSONArray("remove").strings().map { it.trim() }.filter { it.isNotEmpty() }
+            return AccountWatchMergePlan(put = put, remove = remove)
+        }
+    }
+}
+
+data class AccountMusicMergePlan(
+    val apply: AccountMusicState? = null,
+    val deferred: Boolean = false,
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountMusicMergePlan {
+            if (json == null) return AccountMusicMergePlan()
+            return AccountMusicMergePlan(
+                apply = AccountMusicState.from(json.optJSONObject("apply")),
+                deferred = json.optBoolean("deferred", false),
+            )
+        }
+    }
+}
+
+data class AccountDiscoverRemoval(
+    val key: String = "",
+    val source: String = "",
+    val id: String = "",
+    val url: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountDiscoverRemoval? {
+            if (json == null) return null
+            val key = json.optString("key").trim()
+            val source = json.optString("source").trim().lowercase(Locale.ROOT)
+            val id = json.optString("id").trim()
+            val url = json.optString("url").trim()
+            if (key.isEmpty() && id.isEmpty() && url.isEmpty()) return null
+            return AccountDiscoverRemoval(key = key, source = source, id = id, url = url)
+        }
+    }
+}
+
+data class AccountDiscoverMergePlan(
+    val follow: List<DiscoverCreator> = emptyList(),
+    val remove: List<AccountDiscoverRemoval> = emptyList(),
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountDiscoverMergePlan {
+            if (json == null) return AccountDiscoverMergePlan()
+            val followArr = json.optJSONArray("follow")
+            val follow = if (followArr == null) emptyList() else (0 until followArr.length()).mapNotNull { idx ->
+                val obj = followArr.optJSONObject(idx) ?: return@mapNotNull null
+                val base = DiscoverCreator.from(obj)
+                if (base.id.isBlank() && base.url.isBlank()) return@mapNotNull null
+                val addedAt = obj.optLong("addedAt", 0L).coerceAtLeast(0L)
+                if (base.followedAt == 0L && addedAt > 0L) {
+                    base.copy(followedAt = addedAt, followed = true)
+                } else {
+                    base.copy(followed = true)
+                }
+            }
+            val remArr = json.optJSONArray("remove")
+            val remove = if (remArr == null) emptyList() else (0 until remArr.length()).mapNotNull {
+                AccountDiscoverRemoval.from(remArr.optJSONObject(it))
+            }
+            return AccountDiscoverMergePlan(follow = follow, remove = remove)
+        }
+    }
+}
+
+data class AccountAccessKeyPlanItem(
+    val id: String,
+    val channel: String,
+    val epoch: Long,
+    val key: String,
+    val passUri: String,
+    val updatedAt: Long = 0L,
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountAccessKeyPlanItem? {
+            if (json == null) return null
+            val channel = json.optString("channel").trim().lowercase(Locale.ROOT)
+            val epoch = json.optLong("epoch", 0L)
+            val key = json.optString("key").trim().lowercase(Locale.ROOT)
+            if (channel.isEmpty() || key.isEmpty() || epoch < 1L) return null
+            val id = json.optString("id").trim().lowercase(Locale.ROOT).ifBlank { "$channel:$epoch" }
+            val passUri = json.optString("passUri").trim().ifBlank { "peartube://access/$channel:$epoch:$key" }
+            return AccountAccessKeyPlanItem(
+                id = id,
+                channel = channel,
+                epoch = epoch,
+                key = key,
+                passUri = passUri,
+                updatedAt = json.optLong("updatedAt", 0L).coerceAtLeast(0L),
+            )
+        }
+    }
+}
+
+data class AccountAccessKeysMergePlan(
+    val add: List<AccountAccessKeyPlanItem> = emptyList(),
+    val remove: List<String> = emptyList(),
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountAccessKeysMergePlan {
+            if (json == null) return AccountAccessKeysMergePlan()
+            val addArr = json.optJSONArray("add")
+            val add = if (addArr == null) emptyList() else (0 until addArr.length()).mapNotNull {
+                AccountAccessKeyPlanItem.from(addArr.optJSONObject(it))
+            }
+            val remove = json.optJSONArray("remove").strings()
+                .map { it.trim().lowercase(Locale.ROOT) }
+                .filter { it.isNotEmpty() }
+            return AccountAccessKeysMergePlan(add = add, remove = remove)
+        }
+    }
+}
+
+data class AccountSoulseekMergePlan(
+    val apply: AccountSoulseekConfig? = null,
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountSoulseekMergePlan {
+            if (json == null) return AccountSoulseekMergePlan()
+            return AccountSoulseekMergePlan(
+                apply = AccountSoulseekConfig.from(json.optJSONObject("apply")),
+            )
+        }
+    }
+}
+
+data class AccountVisitedShelvesMergePlan(
+    val list: List<VisitedShelf> = emptyList(),
+    val changed: Boolean = false,
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountVisitedShelvesMergePlan {
+            if (json == null) return AccountVisitedShelvesMergePlan()
+            val arr = json.optJSONArray("list")
+            val list = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull {
+                arr.optJSONObject(it)?.let(VisitedShelf::from)?.takeIf { s -> s.peer.isNotBlank() }
+            }
+            return AccountVisitedShelvesMergePlan(
+                list = list,
+                changed = json.optBoolean("changed", false),
+            )
+        }
+    }
+}
+
+data class AccountNetworkPrefsMergePlan(
+    val apply: AccountNetworkPrefs? = null,
+    val restartNeeded: Boolean = false,
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountNetworkPrefsMergePlan {
+            if (json == null) return AccountNetworkPrefsMergePlan()
+            return AccountNetworkPrefsMergePlan(
+                apply = AccountNetworkPrefs.from(json.optJSONObject("apply")),
+                restartNeeded = json.optBoolean("restartNeeded", false),
+            )
+        }
+    }
+}
+
+data class AccountMergePlan(
+    val sources: AccountSourcesMergePlan = AccountSourcesMergePlan(),
+    val watchHistory: AccountWatchMergePlan = AccountWatchMergePlan(),
+    val musicState: AccountMusicMergePlan = AccountMusicMergePlan(),
+    val discoverCreators: AccountDiscoverMergePlan = AccountDiscoverMergePlan(),
+    val accessKeys: AccountAccessKeysMergePlan = AccountAccessKeysMergePlan(),
+    val soulseek: AccountSoulseekMergePlan = AccountSoulseekMergePlan(),
+    val visitedShelves: AccountVisitedShelvesMergePlan = AccountVisitedShelvesMergePlan(),
+    val networkPrefs: AccountNetworkPrefsMergePlan = AccountNetworkPrefsMergePlan(),
+    val albumArt: Map<String, JSONObject> = emptyMap(),
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountMergePlan {
+            if (json == null) return AccountMergePlan()
+            val artObj = json.optJSONObject("albumArt")
+            val parsedAlbumArt = buildMap {
+                if (artObj != null) {
+                    val keys = artObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        artObj.optJSONObject(k)?.let { put(k, it) }
+                    }
+                }
+            }
+            return AccountMergePlan(
+                sources = AccountSourcesMergePlan.from(json.optJSONObject("sources")),
+                watchHistory = AccountWatchMergePlan.from(json.optJSONObject("watchHistory")),
+                musicState = AccountMusicMergePlan.from(json.optJSONObject("musicState")),
+                discoverCreators = AccountDiscoverMergePlan.from(json.optJSONObject("discoverCreators")),
+                accessKeys = AccountAccessKeysMergePlan.from(json.optJSONObject("accessKeys")),
+                soulseek = AccountSoulseekMergePlan.from(json.optJSONObject("soulseek")),
+                visitedShelves = AccountVisitedShelvesMergePlan.from(json.optJSONObject("visitedShelves")),
+                networkPrefs = AccountNetworkPrefsMergePlan.from(json.optJSONObject("networkPrefs")),
                 albumArt = parsedAlbumArt,
             )
         }
@@ -931,6 +1231,9 @@ data class OpenUriResult(
     val source: SourceInfo?,
     val entry: Entry?,
     val receiver: CastReceiver? = null,
+    val channel: String = "",
+    val epoch: Long = 0L,
+    val key: String = "",
 ) {
     companion object {
         fun from(json: JSONObject) = OpenUriResult(
@@ -938,6 +1241,9 @@ data class OpenUriResult(
             source = json.optJSONObject("source")?.let(SourceInfo::from),
             entry = json.optJSONObject("entry")?.let(Entry::from),
             receiver = json.optJSONObject("receiver")?.let(CastReceiver::from),
+            channel = json.optString("channel").trim().lowercase(Locale.ROOT),
+            epoch = json.optLong("epoch", 0L).coerceAtLeast(0L),
+            key = json.optString("key").trim().lowercase(Locale.ROOT),
         )
     }
 }

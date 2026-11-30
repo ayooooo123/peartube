@@ -90,7 +90,7 @@ function readStream (host, port, search, start, end) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => req.destroy(new Error('Stream read timed out')), 4000)
     const fail = err => { clearTimeout(timer); reject(err) }
-    const req = httpRequest({ host, port, path: '/' + search, headers: { range: `bytes=${start}-${end}` } }, res => {
+    const req = httpRequest({ host, port, path: '/' + search, headers: { range: `bytes=${start}-${end}`, 'x-peartube-probe': '1' } }, res => {
       if (res.statusCode !== 206) { res.destroy(); fail(new Error(`Stream read returned ${res.statusCode}`)); return }
       const chunks = []
       res.on('data', chunk => chunks.push(chunk))
@@ -176,7 +176,22 @@ export function createApi (state) {
     mediaInfos.set(search, record)
     return record.promise
   }
+  async function isHeldOrOpen (n, entry, streamUrl) {
+    if (mediaInfos.get(new URL(streamUrl).search)?.info) return true
+    if (n.entryHealth(entry).open) return true
+    return (await n.heldBytes(entry)) >= entry.size
+  }
+  async function canProbeEntry (n, entry) {
+    if (!entry?.streamUrl || entry.locked) return false
+    if (mediaInfos.get(new URL(entry.streamUrl).search)?.info) return true
+    if (entry.local || (Number(entry.size) > 0 && Number(entry.cachedBytes) >= Number(entry.size))) return true
+    if (typeof n?.findEntry !== 'function' || typeof n?.entryHealth !== 'function' || !entry.key) return false
+    const raw = await n.findEntry(entry.key).catch(() => null)
+    if (!raw?.blobs || !raw.blob) return false
+    return isHeldOrOpen(n, raw, entry.streamUrl)
+  }
   async function resolutionOf (entry) {
+    if (!(await canProbeEntry(state.node, entry))) return null
     const picture = (await mediaOf(entry.streamUrl))?.video.find(v => v.width && v.height)
     return picture ? resolutionLabel(picture) : null
   }
@@ -515,10 +530,8 @@ export function createApi (state) {
       const entry = key ? await n.findEntry(key) : null
       if (!entry?.blobs || !entry.blob) throw Object.assign(new Error('No such entry'), { status: 404 })
       const trusted = isOwner(req)
-      const health = n.entryHealth(entry)
       const streamUrl = n.streamUrl(entry)
-      const readable = health.open || Boolean(mediaInfos.get(new URL(streamUrl).search)?.info) ||
-        (await n.heldBytes(entry)) >= entry.size || (trusted && url.searchParams.get('read') === '1')
+      const readable = (await isHeldOrOpen(n, entry, streamUrl)) || (trusted && url.searchParams.get('read') === '1')
       let media
       if (readable) {
         let timer

@@ -160,7 +160,7 @@ test('vault manager: multiple slots, lock zeroization, write-only sealed queue w
   }
 })
 
-test('node vault lifecycle: scrubs identity.json, locks on suspend, boots locked, unlocks via HTTP', async () => {
+test('node vault lifecycle: scrubs identity.json, stays unlocked on suspend/resume, locks on lockVault/close, boots locked, unlocks via HTTP', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pt-node-vault-'))
   let node = null
   let srv = null
@@ -185,10 +185,22 @@ test('node vault lifecycle: scrubs identity.json, locks on suspend, boots locked
     assert.equal(unlockedIdent.mnemonic, undefined)
     assert.equal(unlockedIdent.mnemonicSet, true)
 
-    // Suspend immediately locks vault and zeroes keys in RAM.
+    // Suspend/resume keeps vault unlocked across brief backgrounding while parking storage/sockets.
     let lockEvents = 0
     node.onVaultLock(() => { lockEvents++ })
     await node.suspend()
+    assert.equal(lockEvents, 0)
+    assert.equal(node.vaultStatus().locked, false)
+    await node.resume()
+    assert.equal(lockEvents, 0)
+    assert.equal(node.vaultStatus().locked, false)
+    const resumedIdent = await node.identity({ revealMnemonic: true })
+    assert.equal(resumedIdent.mnemonic, undefined)
+    assert.equal(resumedIdent.mnemonicSet, true)
+    assert.equal(resumedIdent.vaultLocked, false)
+
+    // Explicit lockVault() locks vault and zeroes keys in RAM.
+    node.lockVault()
     assert.equal(lockEvents, 1)
     assert.equal(node.vaultStatus().locked, true)
     const lockedIdent = await node.identity({ revealMnemonic: true })
@@ -239,6 +251,16 @@ test('node vault lifecycle: scrubs identity.json, locks on suspend, boots locked
 
     const lockRes = await fetch(`${base}/v1/vault/lock`, { method: 'POST', headers: auth, body: '{}' })
     assert.equal((await lockRes.json()).locked, true)
+
+    // node.close() also locks and zeroizes an unlocked vault.
+    node.unlockVault({ passphrase: 'test-vault-passphrase' })
+    assert.equal(node.vaultStatus().locked, false)
+    let closeLockEvents = 0
+    node.onVaultLock(() => { closeLockEvents++ })
+    await node.close()
+    assert.equal(closeLockEvents, 1)
+    assert.equal(node.vaultStatus().locked, true)
+    node = null
   } finally {
     if (srv) await new Promise(resolve => srv.close(() => resolve()))
     if (node) await node.close()

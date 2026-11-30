@@ -399,3 +399,36 @@ test('SoundCloud and Rumble providers: search, thumbnails, mirror, unified searc
   assert.ok(page.includes('addAudioOnly'), 'UI link preview includes Audio only switch')
   assert.equal(page.includes('Planned: Rumble, SoundCloud.'), false, 'Planned placeholder removed from Discover')
 })
+
+test('the Rumble provider searches through ubit info', async t => {
+  const mod = await import('../src/providers/rumble.js').catch(() => null)
+  assert.ok(mod?.createRumblePlugin, 'the Rumble provider module exports createRumblePlugin')
+  const dir = mkdtempSync(join(tmpdir(), 'rumble-ubit-search-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const calls = []
+  const ubitInfo = async url => {
+    calls.push(url)
+    return {
+      id: 'search',
+      title: 'Rumble search',
+      entries: [
+        { id: 'v7j0tou', title: 'I Never Thought', duration: 474, url: 'https://rumble.com/v7j0tou-i-never-thought.html', thumbnail: 'https://cdn.example/t.jpg', author: 'Colion Noir' },
+        { id: 'v7j4iy0', title: 'Tucker Carlson', duration: 49, url: 'https://rumble.com/v7j4iy0-tucker.html', thumbnail: 'https://cdn.example/u.jpg', author: 'TRUMP TV' }
+      ]
+    }
+  }
+  const plugin = mod.createRumblePlugin({
+    storage: dir,
+    ubitInfo,
+    fetchBytes: async () => { throw new Error('the relay fetch must not be used') },
+    download: async () => ({})
+  })
+  const res = await plugin.search({ query: 'nick fuentes' }).catch(err => assert.fail(`search threw: ${err.message}`))
+  assert.equal(res.candidates.length, 2)
+  assert.equal(res.candidates[0].rumbleId, 'v7j0tou')
+  assert.equal(res.candidates[0].title, 'I Never Thought')
+  assert.equal(res.candidates[0].length, 474)
+  assert.equal(res.candidates[0].channel, 'Colion Noir')
+  assert.equal(res.candidates[0].thumbnail, '/v1/providers/rumble/thumb/v7j0tou')
+  assert.match(calls[0], /^https:\/\/rumble\.com\/search\/video\?q=nick%20fuentes$/)
+})

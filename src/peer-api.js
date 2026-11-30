@@ -82,10 +82,23 @@ export async function openPeerApi ({
     identify: link => identify(link, { cinemetaUrl: cfg('cinemetaUrl') || CINEMETA_URL, configDir: ubitConfigDir }),
     posterUrl: metahub('poster', 'small'),
     backdropUrl: metahub('background', 'medium'),
+    p2pOnlyMetadata: () => Boolean(node.meta?.isP2pOnly?.() || cfg('p2pOnlyMetadata')),
     get cast () { return getCast() },
     extraStatus: () => (extraStatus ? extraStatus(url) : {}),
     onSourcesChanged,
+    onMetaSourcesChanged: list => {
+      try { settings.update({ metaSources: list.map(s => s.key) }) } catch (err) { void err }
+    },
     async applySettings (changed) {
+      if (changed.includes('p2pOnlyMetadata')) node.meta?.setP2pOnly?.(cfg('p2pOnlyMetadata'))
+      if (changed.includes('seedFullMetadata')) node.meta?.setSeedFull?.(cfg('seedFullMetadata'))
+      if (changed.includes('metaSources') && node.meta) {
+        const want = new Set(cfg('metaSources'))
+        for (const s of node.meta.listSources()) {
+          if (!want.has(s.key) && !s.writable) await node.meta.removeSource(s.key)
+        }
+        for (const key of want) await node.meta.addSource(key)
+      }
       if (!changed.some(k => SLSK_LIVE_KEYS.has(k))) return
       state.mirror?.configure({
         slskUser: cfg('slskUser'),
@@ -93,6 +106,11 @@ export async function openPeerApi ({
         slskServer: cfg('slskServer')
       })
     }
+  }
+  if (cfg('p2pOnlyMetadata')) node.meta?.setP2pOnly?.(true)
+  if (cfg('seedFullMetadata')) node.meta?.setSeedFull?.(true)
+  for (const key of cfg('metaSources')) {
+    await node.meta?.addSource?.(key).catch(err => { void err })
   }
 
   const fetchBytes = (targetUrl, opts = {}) => fetchArt(targetUrl, {
@@ -106,6 +124,7 @@ export async function openPeerApi ({
   state.discover = createDiscover({
     storage,
     fetchBytes,
+    ubitInfo: (u, opts) => ubitInfo(u, { configDir: ubitConfigDir, ...opts }),
     getMirror: () => state.mirror,
     getEntries: () => state.node?.search(null) ?? [],
     onchange: emitUpdate
@@ -134,6 +153,9 @@ export async function openPeerApi ({
     youtube: {
       info: (query, opts) => ubitInfo(query, { configDir: ubitConfigDir, ...opts }),
       download: (pageUrl, dir, opts) => downloadPage(pageUrl, dir, { configDir: ubitConfigDir, ...opts })
+    },
+    rumble: {
+      info: (query, opts) => ubitInfo(query, { configDir: ubitConfigDir, ...opts })
     },
     pluginsDir: null,
     pollIntervalMs: 0,

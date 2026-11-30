@@ -135,6 +135,13 @@ export function formatWatchUri (entry, source = '', sourceKind = '') {
   return `peartube://watch/${entry.blobs}:${b.blockOffset}:${b.blockLength}:${b.byteOffset}:${b.byteLength}?${q.join('&')}`
 }
 
+export function formatMetaUri (key, alias = '') {
+  const k = String(key || '').trim().toLowerCase()
+  if (!HEX64.test(k)) throw new Error('Metadata channel key must be 64 hex characters')
+  const name = cleanText(alias)
+  return name ? `peartube://meta/${k}?name=${encodeURIComponent(name)}` : `peartube://meta/${k}`
+}
+
 export function cleanName (v, fallback = 'PearTube TV') {
   return String(v || fallback).trim().slice(0, 80).toWellFormed() || fallback
 }
@@ -177,6 +184,11 @@ export function parseUri (input) {
     const key = body.toLowerCase()
     if (!HEX64.test(key)) throw new Error('Channel key must be 64 hex characters')
     return { action: 'source', key, kind: 'channel', alias: cleanText(q.name || q.alias || '') }
+  }
+  if (verb === 'meta') {
+    const key = body.toLowerCase()
+    if (!HEX64.test(key)) throw new Error('Metadata channel key must be 64 hex characters')
+    return { action: 'meta', key, alias: cleanText(q.name || q.alias || '') }
   }
   if (verb === 'receiver' || verb === 'cast') return parseReceiver(body, q)
   if (verb === 'access') {
@@ -230,7 +242,11 @@ export function decodeOp (value) {
   if (op.type === 'owner') return str(op.owner, HEX64) ? op : null
   if (op.type === 'epoch') return Number.isSafeInteger(op.epoch) && op.epoch >= 1 ? op : null
   if (op.type === 'claim') return str(op.sig, HEX128) ? op : null
-  if (op.type === 'grant') return str(op.writer, HEX64) && ROLES.has(op.role || 'writer') ? op : null
+  if (op.type === 'grant') {
+    if (!str(op.writer, HEX64) || !ROLES.has(op.role || 'writer')) return null
+    if (op.indexer !== undefined && typeof op.indexer !== 'boolean') return null
+    return op
+  }
   if (op.type === 'revoke') return str(op.writer, HEX64) ? op : null
   if (op.type === 'remove') return typeof op.key === 'string' ? op : null
   if (op.type === 'source') {

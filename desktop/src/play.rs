@@ -30,7 +30,7 @@ use crate::video::VideoView;
 const CONTEXT: &str = "Player";
 const SHOW_FOR: Duration = Duration::from_secs(3);
 
-actions!(player, [TogglePlay, SkipBack, SkipForward, ToggleFullscreen, Back]);
+actions!(player, [TogglePlay, SkipBack, SkipForward, ToggleFullscreen, Minimize, Back]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -38,12 +38,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("left", SkipBack, Some(CONTEXT)),
         KeyBinding::new("right", SkipForward, Some(CONTEXT)),
         KeyBinding::new("f", ToggleFullscreen, Some(CONTEXT)),
+        KeyBinding::new("m", Minimize, Some(CONTEXT)),
         KeyBinding::new("escape", Back, Some(CONTEXT)),
     ]);
 }
 
 pub enum PlayEvent {
     Back,
+    Minimize,
     Cast(Entry, u64),
     DismissCast,
     SwitchEntry(Entry, u64),
@@ -57,11 +59,13 @@ pub struct PlayScreen {
     selected_season: u32,
     info_open: bool,
     cast_open: bool,
+    minimized: bool,
     pending_seek_ms: Option<u64>,
     audio_mode: AudioOutputMode,
     frame_rate_mode: FrameRateMode,
     prefer_fel_12bit: bool,
     last_progress_saved: Instant,
+    last_mem_trim: Instant,
     player: Option<Arc<Player>>,
     video: Option<VideoView>,
     open_error: Option<String>,
@@ -76,6 +80,7 @@ pub struct PlayScreen {
     pending_click: Option<Task<()>>,
     last_fullscreen_at: Option<Instant>,
     focus: FocusHandle,
+    fast_tick: Arc<AtomicBool>,
     _tick: Task<()>,
 }
 
@@ -116,13 +121,129 @@ impl PlayScreen {
         &self.entry.key
     }
 
+    pub fn entry(&self) -> &Entry {
+        &self.entry
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.state.playing
+    }
+
+    pub fn is_buffering(&self) -> bool {
+        self.state.buffering && self.state.error.is_none()
+    }
+
+    pub fn position(&self) -> Duration {
+        self.state.position
+    }
+
+    pub fn duration(&self) -> Option<Duration> {
+        self.state.duration
+    }
+
+    pub fn set_minimized(&mut self, minimized: bool, cx: &mut Context<Self>) {
+        if self.minimized != minimized {
+            self.minimized = minimized;
+            if minimized {
+                self.info_open = false;
+                self.cast_open = false;
+                self.frame = None;
+            } else {
+                self.frame = None;
+                self.controls_until = Instant::now() + SHOW_FOR;
+            }
+            self.sync_overlay();
+            cx.notify();
+        }
+    }
+
+    pub fn focus_player(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+    }
+
+    pub fn place_mini(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
+        if self.frame != Some(bounds) {
+            self.frame = Some(bounds);
+            if let Some(video) = &self.video {
+                let [x, y, w, h] = [bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height]
+                    .map(|p| f64::from(f32::from(p)));
+                video.set_frame([x, y, w, h]);
+            }
+        }
+        if !self.transparent_applied {
+            self.transparent_applied = true;
+            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+        }
+        if let Some(video) = &self.video {
+            video.set_overlay_visible(true);
+        }
+    }
+
+    pub fn hide_mini_frame(&mut self) {
+        let zero = Bounds::default();
+        if self.frame != Some(zero) {
+            self.frame = Some(zero);
+            if let Some(video) = &self.video {
+                video.set_frame([0.0, 0.0, 0.0, 0.0]);
+            }
+        }
+    }
+
+    pub fn pause_playback(&mut self, cx: &mut Context<Self>) {
+        if let Some(player) = &self.player
+            && player.state().playing
+        {
+            player.pause();
+            self.state = player.state();
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_play_mini(&mut self, cx: &mut Context<Self>) {
+        let Some(player) = &self.player else { return };
+        if player.state().playing {
+            player.pause();
+        } else {
+            player.play();
+        }
+        self.state = player.state();
+        cx.notify();
+    }
+
+    pub fn skip_mini(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let (Some(player), Some(duration)) = (&self.player, self.state.duration) else { return };
+        let at = if forward {
+            (self.state.position + SKIP).min(duration)
+        } else {
+            self.state.position.saturating_sub(SKIP)
+        };
+        player.seek(at);
+        self.state = player.state();
+        cx.notify();
+    }
+
     pub fn set_cast_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.cast_open != open {
             self.cast_open = open;
             if open {
                 self.controls_until = Instant::now() + SHOW_FOR;
             }
+            self.sync_overlay();
             cx.notify();
+        }
+    }
+
+    fn sync_overlay(&self) {
+        let visible = self.minimized
+            || overlay_needed(
+                self.has_picture(),
+                self.state.buffering,
+                self.state.error.is_some() || self.open_error.is_some(),
+                self.controls_shown(),
+            );
+        self.fast_tick.store(visible || self.pending_seek_ms.is_some(), Ordering::Relaxed);
+        if let Some(video) = &self.video {
+            video.set_overlay_visible(visible);
         }
     }
 
@@ -145,9 +266,16 @@ impl PlayScreen {
             }
             Err(err) => (None, None, Some(err.into())),
         };
+        let fast_tick = Arc::new(AtomicBool::new(true));
+        let fast_tick_loop = Arc::clone(&fast_tick);
         let tick = cx.spawn_in(window, async move |this, cx| {
             loop {
-                let beat = cx.background_executor().timer(Duration::from_millis(250));
+                let interval = if fast_tick_loop.load(Ordering::Relaxed) {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(1)
+                };
+                let beat = cx.background_executor().timer(interval);
                 let ended = match select(events.next(), beat).await {
                     Either::Left((None, _)) => return,
                     Either::Left((Some(event), _)) => matches!(event, Event::Ended),
@@ -168,11 +296,13 @@ impl PlayScreen {
             selected_season,
             info_open: false,
             cast_open: false,
+            minimized: false,
             pending_seek_ms: (start_pos_ms > 0).then_some(start_pos_ms),
             audio_mode: AudioOutputMode::Auto,
             frame_rate_mode: FrameRateMode::Seamless,
             prefer_fel_12bit: false,
             last_progress_saved: Instant::now(),
+            last_mem_trim: Instant::now(),
             player,
             video,
             open_error,
@@ -187,13 +317,14 @@ impl PlayScreen {
             pending_click: None,
             last_fullscreen_at: None,
             focus,
+            fast_tick,
             _tick: tick,
         }
     }
 
     fn tick(&mut self, ended: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(player) = &self.player else { return };
-        let prev_shown = self.controls_drawn;
+        let prev_shown = self.controls_drawn || self.minimized;
         let prev = (
             self.has_picture(),
             self.state.buffering,
@@ -223,29 +354,22 @@ impl PlayScreen {
             self.seek = Some((seek, subscription));
             seek_created = true;
         }
-        let shown = self.controls_shown();
+        let shown = self.controls_shown() || self.minimized;
         self.controls_drawn = shown;
-        if shown {
+        if shown && !self.minimized {
             self.sync_seek(window, cx);
         }
-        if self.last_progress_saved.elapsed() >= Duration::from_secs(4)
+        if self.last_progress_saved.elapsed() >= Duration::from_secs(15)
             && let Some(dur) = self.state.duration
         {
             self.last_progress_saved = Instant::now();
-            // Return freed xzone/malloc pages off the main thread so 4K packet
-            // churn does not leave hundreds of MB of MALLOC_*(empty) resident
-            // without ever stalling AppKit/AVSampleBufferDisplayLayer.
-            static PURGING: AtomicBool = AtomicBool::new(false);
-            if PURGING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-                cx.background_executor()
-                    .spawn(async {
-                        peartube::worker::release_unused_memory();
-                        PURGING.store(false, Ordering::Release);
-                    })
-                    .detach();
-            }
             cx.emit(PlayEvent::Progress(self.entry.id.clone(), self.entry.key.clone(), self.state.position.as_millis() as u64, dur.as_millis() as u64));
         }
+        if self.last_mem_trim.elapsed() >= Duration::from_secs(60) {
+            self.last_mem_trim = Instant::now();
+            peartube::worker::release_unused_memory();
+        }
+        self.sync_overlay();
         let next = (
             self.has_picture(),
             self.state.buffering,
@@ -282,9 +406,15 @@ impl PlayScreen {
         });
         self.player = Some(Arc::new(player));
         self.pending_seek_ms = (pos_ms > 0).then_some(pos_ms);
+        let fast_tick_loop = Arc::clone(&self.fast_tick);
         self._tick = cx.spawn_in(window, async move |this, cx| {
             loop {
-                let beat = cx.background_executor().timer(Duration::from_millis(250));
+                let interval = if fast_tick_loop.load(Ordering::Relaxed) {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(1)
+                };
+                let beat = cx.background_executor().timer(interval);
                 let ended = match select(events.next(), beat).await {
                     Either::Left((None, _)) => return,
                     Either::Left((Some(event), _)) => matches!(event, Event::Ended),
@@ -296,6 +426,7 @@ impl PlayScreen {
             }
         });
         self.controls_until = Instant::now() + SHOW_FOR;
+        self.sync_overlay();
         cx.notify();
     }
 
@@ -333,6 +464,7 @@ impl PlayScreen {
                 self.state = p.state();
             }
             self.sync_seek(window, cx);
+            self.sync_overlay();
             cx.notify();
         }
     }
@@ -437,6 +569,7 @@ impl PlayScreen {
             self.transparent_applied = true;
             window.set_background_appearance(WindowBackgroundAppearance::Transparent);
         }
+        self.sync_overlay();
     }
 
     fn track_menu(&self, kind: TrackKind, button: Button, anchor: Anchor, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -895,6 +1028,10 @@ impl PlayScreen {
                     .child(div().flex_1().ml_2().truncate().font_weight(FontWeight::SEMIBOLD).child(format!("{}{ep_tag}", self.entry.title)))
                     .children(audio)
                     .children(subtitles)
+                    .child(
+                        overlay_button("hud-minimize", Lucide::Minimize2.into(), "Mini-player (M)")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(PlayEvent::Minimize))),
+                    )
                     .child({
                         let btn = Button::new("hud-cast").icon(Icon::new(Lucide::Cast)).tooltip("Play on TV");
                         let btn = if self.cast_open { btn.primary().small() } else { btn.ghost() };
@@ -1023,6 +1160,7 @@ impl Render for PlayScreen {
             .on_action(cx.listener(|this, _: &SkipBack, window, cx| this.skip(false, window, cx)))
             .on_action(cx.listener(|this, _: &SkipForward, window, cx| this.skip(true, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleFullscreen, window, _| this.toggle_fullscreen_smooth(window)))
+            .on_action(cx.listener(|_, _: &Minimize, _, cx| cx.emit(PlayEvent::Minimize)))
             .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
             .child(slot)
     }
@@ -1117,6 +1255,10 @@ fn pretty_decoder(dec: &str) -> (String, bool) {
     (format!("{} · {dec}", if hw { "HW" } else { "SW" }), hw)
 }
 
+fn overlay_needed(has_picture: bool, buffering: bool, has_error: bool, controls_shown: bool) -> bool {
+    !has_picture || buffering || has_error || controls_shown
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackAction {
     DismissCast,
@@ -1139,7 +1281,7 @@ fn escape_action(cast_open: bool, info_open: bool, is_fullscreen: bool) -> BackA
 
 #[cfg(test)]
 mod tests {
-    use super::{BackAction, escape_action};
+    use super::{BackAction, escape_action, overlay_needed};
 
     #[test]
     fn escape_exits_overlays_then_fullscreen_then_leaves() {
@@ -1147,5 +1289,14 @@ mod tests {
         assert_eq!(escape_action(false, true, true), BackAction::CloseInfo);
         assert_eq!(escape_action(false, false, true), BackAction::ExitFullscreen);
         assert_eq!(escape_action(false, false, false), BackAction::Leave);
+    }
+
+    #[test]
+    fn overlay_hides_only_during_clean_idle_playback() {
+        assert!(!overlay_needed(true, false, false, false));
+        assert!(overlay_needed(false, false, false, false));
+        assert!(overlay_needed(true, true, false, false));
+        assert!(overlay_needed(true, false, true, false));
+        assert!(overlay_needed(true, false, false, true));
     }
 }

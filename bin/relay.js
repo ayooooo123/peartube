@@ -2,7 +2,7 @@
 import 'bare-process/global'
 import { spawn } from 'node:child_process'
 import { createServer as createHttpsServer } from 'node:https'
-import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import os from 'node:os'
 import b4a from 'b4a'
@@ -14,6 +14,7 @@ import { createMirrorHost } from '../src/mirror.js'
 import { createCastController } from '../src/cast.js'
 import { createSettings, relayKeyPair } from '../src/settings.js'
 import { createDiscover } from '../src/discover.js'
+import { createMetaMirror } from '../src/meta-mirror.js'
 import { send as fetchArt } from '../src/art.js'
 import { identify, posterUrl, backdropUrl, ubitInfo, downloadPage } from '../src/identify.js'
 import { API_PORT } from '../src/protocol.js'
@@ -36,6 +37,7 @@ mkdirSync(storage, { recursive: true, mode: 0o700 })
 const settings = createSettings(storage, env)
 const cfg = settings.get
 const jobsFile = join(storage, 'jobs.json')
+const metaChannelFile = join(storage, 'meta-channel.json')
 const ubitConfigDir = env.UBIT_CONFIG_DIR || join(storage, 'ubit')
 const sourcesFile = join(storage, 'sources.json')
 function loadSavedSources () {
@@ -110,7 +112,15 @@ const state = {
   identify: link => identify(link, { cinemetaUrl: cfg('cinemetaUrl'), configDir: ubitConfigDir }),
   posterUrl: imdb => posterUrl(cfg('cinemetaUrl'), imdb),
   backdropUrl: imdb => backdropUrl(cfg('cinemetaUrl'), imdb),
+  p2pOnlyMetadata: () => cfg('p2pOnlyMetadata'),
   onSourcesChanged: saveSources,
+  onMetaSourcesChanged: list => {
+    const savedLocal = readSavedMetaChannelKey()
+    if (savedLocal && !list.some(s => s.key === savedLocal)) {
+      try { unlinkSync(metaChannelFile) } catch (err) { void err }
+    }
+    try { settings.update({ metaSources: list.map(s => s.key) }) } catch (err) { void err }
+  },
   fallbackStatus: { ...idleStatus(), tracker: cfg('channel') },
   fallbackJobs () {
     try { return JSON.parse(readFileSync(jobsFile, 'utf8')).map(publicJob) } catch { return [] }
@@ -220,6 +230,44 @@ const mirrorConfig = () => ({
 // Global search answers (src/search.js) offer only files the `media-check` plugin found to be media.
 const searchServe = () => cfg('globalSearch') ? { isMedia: key => Boolean(state.mirror?.isMedia(key)) } : null
 
+function readSavedMetaChannelKey () {
+  try {
+    const saved = JSON.parse(readFileSync(metaChannelFile, 'utf8'))
+    if (typeof saved?.key === 'string' && /^[0-9a-f]{64}$/i.test(saved.key)) return saved.key.toLowerCase()
+  } catch (err) { void err }
+  return ''
+}
+
+let autoMirrorTask = null
+async function runAutoMirrorMetadata (node) {
+  let metaKey = readSavedMetaChannelKey()
+  let writable = false
+  if (metaKey) {
+    try {
+      const src = await node.meta.addSource(metaKey)
+      writable = Boolean(src?.writable)
+    } catch (err) { void err }
+  }
+  if (!writable) {
+    const ch = await node.meta.createChannel({ alias: 'Local Relay' })
+    metaKey = ch.key
+    writeFileSync(metaChannelFile + '.tmp', JSON.stringify({ key: metaKey }, null, 2), { mode: 0o600 })
+    renameSync(metaChannelFile + '.tmp', metaChannelFile)
+  }
+  if (shuttingDown || state.node !== node) return
+  const mirror = createMetaMirror({ node, metaKey, cinemetaUrl: cfg('cinemetaUrl') })
+  const res = await mirror.mirrorNodeCatalog({ limit: 25 })
+  if (!shuttingDown && state.node === node && res.mirrored > 0) await mirror.rebuildSnapshot()
+}
+function triggerAutoMirrorMetadata () {
+  if (shuttingDown || autoMirrorTask || !state.node?.meta) return
+  if (!cfg('autoMirrorMetadata') || cfg('privateRouting') || cfg('p2pOnlyMetadata')) return
+  const task = runAutoMirrorMetadata(state.node).catch(err => {
+    console.error(JSON.stringify({ msg: 'auto-mirror metadata failed', error: reasonOf(err) }))
+  }).finally(() => { if (autoMirrorTask === task) autoMirrorTask = null })
+  autoMirrorTask = task
+}
+
 // The node, its jobs, plugins and cast stack open from the current settings; a reopen closes them and opens them
 // again in this process, so settings that shape the node apply without restarting the relay. The API stays up.
 async function start () {
@@ -237,6 +285,9 @@ async function start () {
     dhtPort: cfg('dhtPort') || undefined,
     privateRouting: cfg('privateRouting'),
     relayThrough: list(cfg('relayThrough')),
+    metaSources: cfg('metaSources'),
+    p2pOnlyMetadata: cfg('p2pOnlyMetadata'),
+    seedFullMetadata: cfg('seedFullMetadata'),
     lan: lanFactory(),
     announceCache: true,
     onchange: () => {
@@ -255,6 +306,8 @@ async function start () {
   }
   state.fallbackStatus.tracker = node.status().tracker
   state.node = node
+  const savedLocalMeta = readSavedMetaChannelKey()
+  if (savedLocalMeta) await node.meta?.addSource?.(savedLocalMeta).catch(err => { void err })
   node.serveSearch(searchServe())
   await syncDirectory(node.listSources()).catch(err => console.error(JSON.stringify({ msg: 'directory sync failed', error: err.message })))
   state.acquirer = createAcquirer(node, jobsFile, {
@@ -305,6 +358,7 @@ async function start () {
   }).then(mirror => { state.mirror = mirror }, err => {
     console.error(JSON.stringify({ msg: 'plugins failed to start', error: err?.message || String(err) }))
   })
+  triggerAutoMirrorMetadata()
   api.notify('update')
 }
 
@@ -332,6 +386,7 @@ async function closeAll () {
   const { node, acquirer, cast } = state
   state.node = state.acquirer = state.cast = state.mirror = null
   mirrorHost = null
+  await autoMirrorTask?.catch(() => {})
   await cast?.close().catch(() => {})
   acquirer?.close()
   try {
@@ -465,6 +520,16 @@ state.applySettings = changed => serial(async () => {
       state.mirror?.configure(mirrorConfig())
     }
     if (has('globalSearch')) node.serveSearch(searchServe())
+    if (has('metaSources') && node.meta) {
+      const want = new Set(cfg('metaSources'))
+      for (const s of node.meta.listSources()) {
+        if (!want.has(s.key) && !s.writable) await node.meta.removeSource(s.key)
+      }
+      for (const key of want) await node.meta.addSource(key)
+    }
+    if (has('p2pOnlyMetadata')) node.meta?.setP2pOnly?.(cfg('p2pOnlyMetadata'))
+    if (has('seedFullMetadata')) node.meta?.setSeedFull?.(cfg('seedFullMetadata'))
+    if (has('autoMirrorMetadata', 'p2pOnlyMetadata') && cfg('autoMirrorMetadata')) triggerAutoMirrorMetadata()
     if (has('lan', 'lanHost')) {
       await state.cast.setLanHost(lanHost()).catch(() => {})
       assertRunning()

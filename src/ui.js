@@ -1569,7 +1569,7 @@ for (const evName of ['pointerup', 'pointercancel', 'blur']) {
   })
 }
 
-const S = { status: {}, sources: { sources: [], discovered: [], published: [] }, entries: [], jobs: [], plugins: [], cast: null, settings: null, identity: null }
+const S = { status: {}, sources: { sources: [], discovered: [], published: [] }, entries: [], jobs: [], plugins: [], cast: null, settings: null, identity: null, metaSources: null }
 const plugin = name => S.plugins.find(p => p.name === name) || {}
 // The sources this page can search, in the order their groups are drawn: the one that can hold the better
 // copy first. Display names only; the ids stay off screen.
@@ -1885,6 +1885,7 @@ async function refresh () {
 }
 let settingsShown = ''
 function refreshSettingsView () {
+  loadMetaSources()
   const shown = JSON.stringify([S.settings, S.status.privateGuard ? S.status.privateGuard.port : 0])
   if (shown === settingsShown || $('settingsBody').contains(document.activeElement)) return
   renderSettings()
@@ -7168,7 +7169,7 @@ const INPUT_TYPE = { host: 'text', hostport: 'text', text: 'text', port: 'number
 const dirtyCards = new Set()
 
 async function saveSettings (patch, card = null) {
-  const reopens = Object.keys(patch).some(k => !setting(k).live)
+  const reopens = Object.keys(patch).some(k => { const s = setting(k); return s && !s.live })
   const msg = card && card.querySelector('.save-msg')
   if (msg) { msg.textContent = ''; msg.hidden = true }
   if (reopens) toast('Applying…')
@@ -7318,6 +7319,106 @@ function settingsCard (g) {
   return card
 }
 
+let metaSourcesLoading = false
+let metaSourcesAt = 0
+async function loadMetaSources (force) {
+  if (metaSourcesLoading) return
+  if (!force && S.metaSources && Date.now() - metaSourcesAt < 4000) return
+  metaSourcesLoading = true
+  try {
+    const data = await api('/v1/meta/sources')
+    metaSourcesAt = Date.now()
+    const changed = force || JSON.stringify(S.metaSources) !== JSON.stringify(data)
+    S.metaSources = data
+    if (changed && tab === 'settings') renderMetaCard()
+  } catch (err) {
+    void err
+    metaSourcesAt = Date.now()
+  } finally {
+    metaSourcesLoading = false
+  }
+}
+
+function metaSourceLabel (src) {
+  const short = src.key ? src.key.slice(0, 12) + '…' : ''
+  if (src.alias) return src.alias + (short ? ' (' + short + ')' : '')
+  return src.uri || ('peartube://meta/' + short)
+}
+
+function fillMetaCard (box) {
+  const st = S.status || {}
+  const ms = S.metaSources
+  const pm = ms && ms.peerMesh
+  const peers = Number(pm && (pm.peers ?? pm.connectedPeers)) || 0
+  const peerHits = Number(pm && (pm.peerHits ?? pm.hits)) || 0
+  const priv = Boolean(st.privateRouting)
+  const p2pOnly = priv || Boolean(setting('p2pOnlyMetadata') ? sval('p2pOnlyMetadata') : (ms && ms.p2pOnlyMetadata))
+  const seedFull = Boolean(setting('seedFullMetadata') ? sval('seedFullMetadata') : (ms && ms.seedFullMetadata))
+  const autoMirror = Boolean(sval('autoMirrorMetadata'))
+  const list = (ms && ms.sources) || []
+  const p2pNote = priv ? 'Enforced by private routing' : envNote('p2pOnlyMetadata')
+  let mirrorNote = envNote('autoMirrorMetadata')
+  if (priv) mirrorNote = 'Off with private routing'
+  else if (p2pOnly) mirrorNote = 'Off in P2P-only mode'
+  const rows = [
+    h('div', { class: 'meta', style: 'margin:8px 0 10px' }, 'Peer metadata mesh: ' + peers + ' connected peers · ' + peerHits + ' peer hits'),
+    h('div', { style: 'margin-top:8px' }, switchRow('P2P-only metadata', p2pOnly, on => saveSettings({ p2pOnlyMetadata: on }).then(() => { if (S.metaSources) S.metaSources.p2pOnlyMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { disabled: priv, note: p2pNote, fk: 'p2pOnlyMetadata' })),
+    h('div', { style: 'margin-top:8px' }, switchRow('Seed full metadata catalog', seedFull, on => saveSettings({ seedFullMetadata: on }).then(() => { if (S.metaSources) S.metaSources.seedFullMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { note: envNote('seedFullMetadata'), fk: 'seedFullMetadata' })),
+    h('div', { style: 'margin-top:8px' }, switchRow('Auto-mirror library metadata', autoMirror, on => saveSettings({ autoMirrorMetadata: on }).catch(err => { renderMetaCard(); throw err }), { disabled: priv || p2pOnly, note: mirrorNote, fk: 'autoMirrorMetadata' })),
+    list.length
+      ? h('div', { class: 'listedit', style: 'margin-top:12px' }, list.map(src => h('div', { class: 'entry' },
+        h('span', null, metaSourceLabel(src), src.writable ? [' ', h('span', { class: 'tag ok' }, 'Yours')] : null),
+        h('button', {
+          class: 'btn quiet',
+          'data-fk': 'meta-rm-' + src.key,
+          onclick: e => act(e.currentTarget, async () => {
+            const r = await api('/v1/meta/sources/' + encodeURIComponent(src.key), { method: 'DELETE' })
+            S.metaSources = { ...(S.metaSources || {}), ...r, sources: r.sources || [] }
+            renderMetaCard()
+            toast('Removed metadata channel')
+            refresh()
+          })
+        }, 'Remove'))))
+      : h('div', { class: 'hint', style: 'margin-top:10px' }, ms ? 'No subscribed metadata channels yet. Add a peartube://meta/ link or rely on connected peers.' : 'Loading metadata sources…')
+  ]
+  redrawKeepingFocus(box, rows)
+}
+
+function renderMetaCard () {
+  const box = $('metaSettingsDynamic')
+  if (box) fillMetaCard(box)
+}
+
+function metaSettingsCard () {
+  const dyn = h('div', { id: 'metaSettingsDynamic' })
+  fillMetaCard(dyn)
+  const addInput = h('input', { id: 'metaSourceInput', type: 'text', spellcheck: 'false', placeholder: 'peartube://meta/… or 64-hex key', 'aria-label': 'Metadata channel link or key' })
+  const addBtn = h('button', { class: 'btn', type: 'submit', 'data-fk': 'meta-add' }, 'Add')
+  const addMsg = h('div', { class: 'msg', id: 'metaSourceMsg', role: 'status' })
+  const addForm = h('form', { class: 'row', style: 'margin-top:10px', novalidate: true }, h('span', { class: 'grow' }, addInput), addBtn)
+  addForm.onsubmit = async ev => {
+    ev.preventDefault()
+    const spec = addInput.value.trim()
+    if (!spec) { say('metaSourceMsg', 'Paste a peartube://meta/ link or 64-hex key first.', true); addInput.focus(); return }
+    say('metaSourceMsg', '')
+    await act(addBtn, async () => {
+      const body = /^peartube:/i.test(spec) ? { uri: spec } : { key: spec }
+      const r = await api('/v1/meta/sources', { body })
+      S.metaSources = r
+      addInput.value = ''
+      renderMetaCard()
+      toast('Metadata channel added')
+      refresh()
+    }, 'metaSourceMsg')
+  }
+  return h('div', { class: 'card', id: 'metaSettingsCard' },
+    h('h3', null, 'Metadata & artwork'),
+    h('div', { class: 'hint', style: 'margin:-2px 0 6px' }, 'Connected peers share verified metadata and artwork directly, with no central server.'),
+    dyn,
+    addForm,
+    addMsg)
+}
+
 function renderSettings (force) {
   const body = $('settingsBody')
   if (!S.settings) {
@@ -7339,6 +7440,8 @@ function renderSettings (force) {
       h('div', { class: 'row', style: 'margin-top:8px' }, names.map(n => h('span', { class: 'tag' }, n)), again)))
   }
   for (const g of GROUPS) blocks.push(settingsCard(g))
+  blocks.push(metaSettingsCard())
+  loadMetaSources()
   const rechunk = plugin('blob-rechunk')
   if (rechunk.running || rechunk.remaining > 0) {
     const done = (rechunk.migrated || 0) + (rechunk.deduped || 0)

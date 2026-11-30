@@ -402,6 +402,8 @@ test('SoundCloud and Rumble providers: search, thumbnails, mirror, unified searc
 })
 
 test('the Rumble provider searches through ubit info', async t => {
+  const mod = await import('../src/providers/rumble.js').catch(() => null)
+  assert.ok(mod?.createRumblePlugin, 'the Rumble provider module exports createRumblePlugin')
   const dir = mkdtempSync(join(tmpdir(), 'rumble-ubit-search-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const calls = []
@@ -416,13 +418,13 @@ test('the Rumble provider searches through ubit info', async t => {
       ]
     }
   }
-  const plugin = createRumblePlugin({
+  const plugin = mod.createRumblePlugin({
     storage: dir,
     ubitInfo,
     fetchBytes: async () => { throw new Error('the relay fetch must not be used') },
     download: async () => ({})
   })
-  const res = await plugin.search({ query: 'nick fuentes' })
+  const res = await plugin.search({ query: 'nick fuentes' }).catch(err => assert.fail(`search threw: ${err.message}`))
   assert.equal(res.candidates.length, 2)
   assert.equal(res.candidates[0].rumbleId, 'v7j0tou')
   assert.equal(res.candidates[0].title, 'I Never Thought')

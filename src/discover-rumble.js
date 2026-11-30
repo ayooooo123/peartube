@@ -74,8 +74,8 @@ export async function resolveRumbleCreatorRecord ({ info, fallbackName, siteOrig
   let name = fallbackName || slug
   let avatarUrl = ''
   const ubitRes = await resolveRumbleNameViaUbit(canonical, ubitInfo)
-  let named = false
-  if (ubitRes.name) { name = ubitRes.name; named = true }
+  let named = Boolean(fallbackName)
+  if (!named && ubitRes.name) { name = ubitRes.name; named = true }
   if (ubitRes.avatarUrl) avatarUrl = ubitRes.avatarUrl
   if (typeof fetchBytes === 'function') {
     const res = await fetchBytes(canonical, { timeoutMs: 8000, maxBytes: 2 * 1024 * 1024, headers }).catch(() => null)

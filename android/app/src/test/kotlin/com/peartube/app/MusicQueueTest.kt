@@ -356,4 +356,68 @@ class MusicQueueTest {
             resolveStreamSaveState(streamingTrack, libCatalog, emptyList(), emptyMap(), emptySet(), emptySet()),
         )
     }
+
+    @Test
+    fun finishedFlagTransitionsAndApplyRemoteStatePreservesAllFields() {
+        val entries = (1..3).map { track(it).entry }
+        val base = MusicQueue.playList(MusicState(), (1..3).map { track(it) }, startIndex = 2, sourceLabel = "Blue Train", shuffleOn = false, nowMs = 100L).state
+        assertFalse(base.finished)
+
+        val reachedEnd = MusicQueue.next(base, userTriggered = false, nowMs = 200L)
+        assertTrue(reachedEnd.reachedEnd)
+        assertTrue(reachedEnd.state.finished)
+        val roundtripped = MusicQueue.fromJson(MusicQueue.toJson(reachedEnd.state))
+        assertTrue(roundtripped.finished)
+
+        val stopped = MusicQueue.stop(base, nowMs = 250L)
+        assertTrue(stopped.finished)
+
+        // Apply remote state with shuffled order where track-2 is temporarily absent from availableEntries
+        val remote = AccountMusicState(
+            trackKey = "track-3",
+            queueKeys = listOf("track-1", "track-2", "track-3"),
+            order = listOf(2, 0, 1),
+            index = 0,
+            positionMs = 54_321L,
+            sourceLabel = "Coltrane Night",
+            shuffle = true,
+            repeatMode = "all",
+            pausedForVideo = true,
+            finished = false,
+            updatedAt = 500L,
+        )
+        val applied = MusicQueue.applyRemoteState(MusicState(updatedAt = 100L), remote, listOf(entries[0], entries[2]))
+        assertNotNull(applied)
+        assertEquals(listOf("track-1", "track-3"), applied?.queue?.map { it.key })
+        assertEquals(listOf(1, 0), applied?.order)
+        assertEquals(0, applied?.index)
+        assertEquals("track-3", applied?.currentTrack?.key)
+        assertEquals("Coltrane Night", applied?.sourceLabel)
+        assertTrue(applied?.shuffle == true)
+        assertEquals(RepeatMode.All, applied?.repeat)
+        assertTrue(applied?.pausedForVideo == true)
+        assertFalse(applied?.finished == true)
+        assertEquals(54_321L, applied?.positionMs)
+        assertEquals(500L, applied?.updatedAt)
+
+        // Remote finished empty-queue stop clears local queue
+        val remoteFinished = AccountMusicState(
+            trackKey = "",
+            queueKeys = emptyList(),
+            order = emptyList(),
+            index = 0,
+            positionMs = 0L,
+            sourceLabel = "",
+            shuffle = false,
+            repeatMode = "one",
+            pausedForVideo = false,
+            finished = true,
+            updatedAt = 900L,
+        )
+        val stoppedByRemote = MusicQueue.applyRemoteState(applied ?: MusicState(), remoteFinished, entries)
+        assertNotNull(stoppedByRemote)
+        assertTrue(stoppedByRemote?.finished == true)
+        assertTrue(stoppedByRemote?.queue?.isEmpty() == true)
+        assertEquals(RepeatMode.One, stoppedByRemote?.repeat)
+    }
 }

@@ -22,13 +22,19 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use peartube::keychain;
 use peartube::playback::clock;
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
-use peartube::worker::{CastStatus, DATA_DIR, DiscoveredSource, Entry, Event, GlobalHit, MusicMeta, Status, worker};
+use peartube::worker::{
+    AccountAccessKeysPlan, AccountDiscoverCreatorsPlan, AccountMergePlan, AccountMusicMergePlan,
+    AccountNetworkPrefsPlan, AccountSoulseekPlan, AccountSourcesPlan, AccountSyncStatus,
+    AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastStatus, DATA_DIR, DiscoveredSource,
+    Entry, Event, GlobalHit, MusicMeta, OpenUriResult, PairStatus, Status, VaultStatus, worker,
+};
 use player::{Event as PlayerEvent, State as PlayerState};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::api::{
     ALL_SOURCES, AcquireJob, AcquireRequest, ApiClient, CreatorSuggestion, DiscoverBrowseResult,
@@ -44,6 +50,7 @@ use crate::cast_screen::CastSheetForm;
 use crate::catalog::{Catalog, VideoTile, build_catalog, is_music_entry};
 use crate::list::{AddModalForm, label};
 use crate::music::{MusicAudio, MusicQueue, PreviousAction, TrackItem};
+use crate::pairing_screen::render_pending_approval_card;
 use crate::play::{PlayEvent, PlayScreen};
 use crate::settings_screen::SettingsForm;
 use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, DIM, GLASS_BORDER, INK, PEARL};
@@ -129,7 +136,24 @@ pub struct WatchProgress {
     pub updated_at: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WelcomeMode {
+    #[default]
+    Choice,
+    LinkDevice,
+    RecoveryPhrase,
+}
+
+pub struct PendingLocalMigration {
+    pub mnemonic: String,
+    pub channel_key: String,
+    pub account_key: String,
+    pub inviter_name: String,
+    pub local_item_count: usize,
+}
+
 pub enum Screen {
+    Welcome,
     List,
     Settings(SettingsForm),
     Play(Entity<PlayScreen>),
@@ -210,6 +234,25 @@ pub struct PearTube {
     pub settings: Settings,
     pub status: Option<Status>,
     pub identity: Option<peartube::worker::IdentityInfo>,
+    pub vault: VaultStatus,
+    pub vault_busy: bool,
+    pub vault_error: Option<SharedString>,
+    pub account_sync: AccountSyncStatus,
+    pub pair_status: PairStatus,
+    pub pair_busy: bool,
+    pub pair_error: Option<SharedString>,
+    pub pair_code_input: Entity<InputState>,
+    pub recovery_phrase_input: Entity<InputState>,
+    pub pending_local_migration: Option<PendingLocalMigration>,
+    pub welcome_mode: WelcomeMode,
+    pub settings_link_open: bool,
+    pub settings_link_fallback: bool,
+    pair_ttl_tick: Option<Task<()>>,
+    last_watch_sync: HashMap<String, Instant>,
+    last_music_account_sync: Option<Instant>,
+    applied_access_keys: HashSet<String>,
+    account_syncing: bool,
+    last_synced_slsk_sig: String,
     pub entries: Vec<Entry>,
     pub catalog: Catalog,
     pub error: Option<SharedString>,
@@ -299,13 +342,61 @@ pub struct PearTube {
     _track_filter: Subscription,
     _discover_follow: Subscription,
     _discover_music: Subscription,
+    _pair_code_sub: Subscription,
+    _recovery_phrase_sub: Subscription,
+}
+
+pub fn watch_progress_for<'a>(
+    history: &'a HashMap<String, WatchProgress>,
+    entry: &Entry,
+) -> Option<&'a WatchProgress> {
+    if !entry.key.is_empty()
+        && let Some(prog) = history.get(&entry.key)
+    {
+        return Some(prog);
+    }
+    if !entry.id.is_empty()
+        && let Some(prog) = history.get(&entry.id)
+    {
+        return Some(prog);
+    }
+    None
+}
+
+fn normalize_loaded_watch_history(
+    raw: HashMap<String, WatchProgress>,
+) -> HashMap<String, WatchProgress> {
+    let mut out: HashMap<String, WatchProgress> = HashMap::with_capacity(raw.len());
+    for (map_key, mut prog) in raw {
+        let canonical = if !prog.entry_key.trim().is_empty() {
+            prog.entry_key.trim().to_string()
+        } else {
+            map_key.trim().to_string()
+        };
+        if canonical.is_empty() {
+            continue;
+        }
+        if prog.id.trim().is_empty() {
+            prog.id = map_key.trim().to_string();
+        }
+        prog.entry_key = canonical.clone();
+        prog.updated_at = normalize_ts_ms(prog.updated_at);
+        let replace = out
+            .get(&canonical)
+            .is_none_or(|cur| prog.updated_at >= cur.updated_at);
+        if replace {
+            out.insert(canonical, prog);
+        }
+    }
+    out
 }
 
 fn load_watch_history() -> HashMap<String, WatchProgress> {
-    std::fs::read(DATA_DIR.join("watch-history.json"))
+    let raw: HashMap<String, WatchProgress> = std::fs::read(DATA_DIR.join("watch-history.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    normalize_loaded_watch_history(raw)
 }
 
 fn save_watch_history(map: &HashMap<String, WatchProgress>) {
@@ -404,8 +495,35 @@ impl PearTube {
             },
         );
 
-        let screen = if !settings.has_sources() {
-            Screen::Settings(SettingsForm::new(&settings, window, cx))
+        let pair_code_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste peartube://pair/… link or PT-… invite code")
+        });
+        let pair_code_sub = cx.subscribe_in(
+            &pair_code_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_pair_join(window, cx);
+                }
+            },
+        );
+
+        let recovery_phrase_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Enter your 12-word recovery phrase")
+        });
+        let recovery_phrase_sub = cx.subscribe_in(
+            &recovery_phrase_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_recovery_phrase_link(window, cx);
+                }
+            },
+        );
+
+        let screen = if !settings.is_onboarded() {
+            Screen::Welcome
         } else {
             Screen::List
         };
@@ -414,6 +532,25 @@ impl PearTube {
             settings,
             status: None,
             identity: None,
+            vault: VaultStatus::default(),
+            vault_busy: false,
+            vault_error: None,
+            account_sync: AccountSyncStatus::default(),
+            pair_status: PairStatus::default(),
+            pair_busy: false,
+            pair_error: None,
+            pair_code_input,
+            recovery_phrase_input,
+            pending_local_migration: None,
+            welcome_mode: WelcomeMode::Choice,
+            settings_link_open: false,
+            settings_link_fallback: false,
+            pair_ttl_tick: None,
+            last_watch_sync: HashMap::new(),
+            last_music_account_sync: None,
+            applied_access_keys: HashSet::new(),
+            account_syncing: false,
+            last_synced_slsk_sig: String::new(),
             entries: Vec::new(),
             catalog: Catalog::default(),
             error: None,
@@ -508,6 +645,8 @@ impl PearTube {
             _track_filter: track_filter_sub,
             _discover_follow: discover_follow_sub,
             _discover_music: discover_music_sub,
+            _pair_code_sub: pair_code_sub,
+            _recovery_phrase_sub: recovery_phrase_sub,
         }
     }
 
@@ -609,7 +748,10 @@ impl PearTube {
             return None;
         }
         let is_unwatched = |tile: &&VideoTile| -> bool {
-            !tile.items.iter().any(|i| self.watch_history.contains_key(&i.entry.id))
+            !tile
+                .items
+                .iter()
+                .any(|i| watch_progress_for(&self.watch_history, &i.entry).is_some())
         };
         let not_excluded = |tile: &&VideoTile| -> bool {
             exclude_key.is_none_or(|ex| tile.key != ex)
@@ -1105,6 +1247,7 @@ impl PearTube {
                     refresh(&this, cx).await;
                     let _ = this.update(cx, |this, cx| {
                         this.refresh_jobs(cx);
+                        this.sync_from_account(cx);
                         if matches!(this.room, Room::Discover)
                             && this.discover_feed.is_none()
                             && !this.discover_loading
@@ -1127,7 +1270,7 @@ impl PearTube {
     }
 
     pub fn resume_position_for(&self, entry: &Entry) -> u64 {
-        let Some(prog) = self.watch_history.get(&entry.id) else {
+        let Some(prog) = watch_progress_for(&self.watch_history, entry) else {
             return 0;
         };
         if prog.duration_ms == 0 || prog.position_ms < 15_000 {
@@ -1141,25 +1284,62 @@ impl PearTube {
         }
     }
 
-    pub fn record_watch_progress(&mut self, id: String, entry_key: String, position_ms: u64, duration_ms: u64) {
+    pub fn record_watch_progress(
+        &mut self,
+        id: String,
+        entry_key: String,
+        position_ms: u64,
+        duration_ms: u64,
+        force_sync: bool,
+        cx: &mut Context<Self>,
+    ) {
         if duration_ms == 0 {
             return;
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let clean_key = entry_key.trim().to_string();
+        let store_key = if !clean_key.is_empty() {
+            clean_key.clone()
+        } else {
+            id.clone()
+        };
+        if store_key.is_empty() {
+            return;
+        }
+        let now_ms = now_epoch_ms();
+        if !id.is_empty() && store_key != id {
+            self.watch_history.remove(&id);
+        }
         self.watch_history.insert(
-            id.clone(),
+            store_key.clone(),
             WatchProgress {
-                entry_key,
-                id,
+                entry_key: store_key.clone(),
+                id: id.clone(),
                 position_ms,
                 duration_ms,
-                updated_at: now,
+                updated_at: now_ms,
             },
         );
         save_watch_history(&self.watch_history);
+
+        let sync_due = force_sync
+            || self
+                .last_watch_sync
+                .get(&clean_key)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+        if sync_due && !clean_key.is_empty() {
+            self.last_watch_sync.insert(clean_key.clone(), Instant::now());
+            self.push_account_put(
+                format!("watch:{clean_key}"),
+                json!({
+                    "key": clean_key,
+                    "id": id,
+                    "positionMs": position_ms,
+                    "durationMs": duration_ms,
+                    "updatedAt": now_ms,
+                }),
+                cx,
+            );
+        }
     }
 
     // ---- Music playback & Rules 1-4 handoff ----
@@ -1190,6 +1370,27 @@ impl PearTube {
         self.music_audio.is_open() && self.music_state.playing
     }
 
+    pub fn push_music_state_to_account(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !self.settings.is_onboarded() {
+            return;
+        }
+        if !force
+            && self
+                .last_music_account_sync
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+        {
+            return;
+        }
+        self.last_music_account_sync = Some(Instant::now());
+        let pos_ms = if self.music_queue.has_list() {
+            self.music_position_ms()
+        } else {
+            0
+        };
+        let payload = self.music_queue.to_account_music_state(pos_ms);
+        self.push_account_put("music:state".to_string(), payload, cx);
+    }
+
     /// Rule 4: Starting music while a video is open closes the fullscreen video
     /// (saving its progress), pauses any minimized mini-player video, and stops any 30s preview.
     fn close_video_for_music(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1197,7 +1398,7 @@ impl PearTube {
         if let Screen::Play(play) = &self.screen {
             let (id, key, pos, dur) = play.read(cx).progress_snapshot();
             if dur > 0 {
-                self.record_watch_progress(id, key, pos, dur);
+                self.record_watch_progress(id, key, pos, dur, true, cx);
             }
             self.close_player(window, cx);
         } else if let Some(mini) = &self.minimized_video {
@@ -1224,6 +1425,7 @@ impl PearTube {
 
         self.music_queue.clear_paused_for_video();
         self.music_queue.save();
+        self.push_music_state_to_account(true, cx);
 
         let warm_key = track.entry.key.clone();
         cx.background_executor()
@@ -1282,6 +1484,7 @@ impl PearTube {
                 self.music_state = PlayerState::default();
                 self.music_queue.saved_position_ms = 0;
                 self.music_queue.save();
+                self.push_music_state_to_account(true, cx);
                 cx.notify();
             }
             return;
@@ -1317,6 +1520,7 @@ impl PearTube {
                 self.music_queue.saved_duration_ms = d.as_millis() as u64;
             }
             self.music_queue.save();
+            self.push_music_state_to_account(false, cx);
         }
         let next_sig = (
             self.music_state.playing,
@@ -1344,7 +1548,9 @@ impl PearTube {
                 let secs = at.start().max(0.0);
                 self.music_audio.seek(Duration::from_secs_f32(secs));
                 self.music_queue.saved_position_ms = (secs * 1000.0) as u64;
+                self.music_queue.stamp_updated_at();
                 self.music_queue.save();
+                self.push_music_state_to_account(true, cx);
             }
         }
         cx.notify();
@@ -1381,6 +1587,7 @@ impl PearTube {
         if should_start {
             self.open_current_music_track(0, window, cx);
         } else {
+            self.push_music_state_to_account(true, cx);
             self.show_notice("Added to play next".into(), cx);
         }
     }
@@ -1397,6 +1604,7 @@ impl PearTube {
         if should_start {
             self.open_current_music_track(0, window, cx);
         } else {
+            self.push_music_state_to_account(true, cx);
             self.show_notice("Added to Up next".into(), cx);
         }
     }
@@ -1538,13 +1746,16 @@ impl PearTube {
                 self.music_audio.pause();
                 self.music_state.playing = false;
                 self.music_queue.saved_position_ms = self.music_state.position.as_millis() as u64;
+                self.music_queue.stamp_updated_at();
                 self.music_queue.save();
+                self.push_music_state_to_account(true, cx);
             } else {
                 self.close_video_for_music(window, cx);
                 self.music_queue.clear_paused_for_video();
                 self.music_audio.play();
                 self.music_state.playing = true;
                 self.music_queue.save();
+                self.push_music_state_to_account(true, cx);
             }
             cx.notify();
         } else {
@@ -1556,6 +1767,12 @@ impl PearTube {
     pub fn music_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.music_queue.next(false).is_some() {
             self.open_current_music_track(0, window, cx);
+        } else {
+            self.music_audio.close();
+            self.music_state = PlayerState::default();
+            self.music_queue.save();
+            self.push_music_state_to_account(true, cx);
+            cx.notify();
         }
     }
 
@@ -1567,6 +1784,7 @@ impl PearTube {
                     self.music_audio.seek(Duration::ZERO);
                     self.music_queue.saved_position_ms = 0;
                     self.music_queue.save();
+                    self.push_music_state_to_account(true, cx);
                     cx.notify();
                 } else {
                     self.open_current_music_track(0, window, cx);
@@ -1588,24 +1806,28 @@ impl PearTube {
     pub fn music_toggle_shuffle(&mut self, cx: &mut Context<Self>) {
         self.music_queue.toggle_shuffle();
         self.music_queue.save();
+        self.push_music_state_to_account(true, cx);
         cx.notify();
     }
 
     pub fn music_cycle_repeat(&mut self, cx: &mut Context<Self>) {
         self.music_queue.cycle_repeat();
         self.music_queue.save();
+        self.push_music_state_to_account(true, cx);
         cx.notify();
     }
 
     pub fn music_remove_at(&mut self, order_idx: usize, cx: &mut Context<Self>) {
         self.music_queue.remove_at(order_idx);
         self.music_queue.save();
+        self.push_music_state_to_account(true, cx);
         cx.notify();
     }
 
     pub fn music_clear_up_next(&mut self, cx: &mut Context<Self>) {
         self.music_queue.clear_up_next();
         self.music_queue.save();
+        self.push_music_state_to_account(true, cx);
         cx.notify();
     }
 
@@ -1617,6 +1839,7 @@ impl PearTube {
         self.music_tick = None;
         self.music_queue.stop();
         self.music_queue.save();
+        self.push_music_state_to_account(true, cx);
         if matches!(self.detail, Some(DetailView::Playing)) {
             self.detail = None;
         }
@@ -1636,6 +1859,7 @@ impl PearTube {
             self.watch_source_filter = None;
         }
         let _ = self.settings.save();
+        self.push_account_delete(format!("source:{}", key.to_ascii_lowercase()), cx);
         cx.spawn(async move |this, cx| {
             if let Ok(w) = worker() {
                 let _ = w.remove_source(&key).await;
@@ -1645,9 +1869,92 @@ impl PearTube {
         .detach();
     }
 
+    fn handle_open_uri_result(&mut self, res: OpenUriResult, cx: &mut Context<Self>) -> bool {
+        let mut needs_start = false;
+        if res.action == "access"
+            && let (Some(channel), Some(epoch), Some(key)) = (res.channel, res.epoch, res.key)
+        {
+            let ch = channel.trim().to_ascii_lowercase();
+            let k = key.trim().to_ascii_lowercase();
+            if ch.len() == 64 && k.len() == 64 && epoch >= 1 {
+                self.applied_access_keys.insert(format!("{ch}:{epoch}"));
+                self.push_account_put(
+                    format!("access:{ch}:{epoch}"),
+                    json!({
+                        "channel": ch,
+                        "epoch": epoch,
+                        "key": k,
+                        "updatedAt": now_epoch_ms(),
+                    }),
+                    cx,
+                );
+            }
+        }
+        if res.action == "meta" {
+            if let Some(src) = res.source {
+                let key_lower = src.key.trim().to_ascii_lowercase();
+                if !key_lower.is_empty() {
+                    let added = self.settings.add_meta_source(&key_lower);
+                    if added {
+                        let _ = self.settings.save();
+                    }
+                    let label = if !src.alias.trim().is_empty() {
+                        src.alias.trim().to_string()
+                    } else {
+                        format!("{}…", key_lower.chars().take(12).collect::<String>())
+                    };
+                    let msg = if added {
+                        format!("Subscribed to metadata channel “{label}”")
+                    } else {
+                        format!("Metadata channel “{label}” already subscribed")
+                    };
+                    self.show_notice(msg.into(), cx);
+                    self.hood_open = false;
+                    self.clear_failed_thumbs_and_prefetch(cx);
+                    self.refresh_meta_sources(cx);
+                }
+            }
+        } else if let Some(src) = res.source {
+            let sync_key = src.key.to_ascii_lowercase();
+            let sync_alias = src.alias.clone();
+            self.settings.add_or_update_source(SourceSpec {
+                key: src.key,
+                kind: src.kind,
+                alias: src.alias,
+            });
+            self.settings.onboarding_completed = true;
+            let _ = self.settings.save();
+            self.push_account_put(
+                format!("source:{sync_key}"),
+                json!({
+                    "key": sync_key,
+                    "kind": "channel",
+                    "alias": sync_alias,
+                    "addedAt": now_epoch_ms(),
+                }),
+                cx,
+            );
+            self.hood_open = false;
+            self.show_list(cx);
+            if self.status.is_none() {
+                needs_start = true;
+            }
+        }
+        if let Some(entry) = res.entry {
+            let resume = self.resume_position_for(&entry);
+            self.pending_watch = Some((entry, resume));
+        }
+        cx.notify();
+        needs_start
+    }
+
     pub fn open_uri_or_key(&mut self, raw: String, cx: &mut Context<Self>) {
         let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.to_ascii_lowercase().starts_with("peartube://pair/") {
+            self.start_pair_join_with_code(trimmed, cx);
             return;
         }
         if let Some(target) = unwrap_peartube_add(&trimmed) {
@@ -1672,52 +1979,9 @@ impl PearTube {
                         .and_then(|v| v.as_str())
                         .map(String::from);
                     let is_rec = res.action == "receiver";
-                    let is_meta = res.action == "meta";
-                    let mut needs_start = false;
-                    let _ = this.update(cx, |this, cx| {
-                        if is_meta {
-                            if let Some(src) = res.source {
-                                let key_lower = src.key.trim().to_ascii_lowercase();
-                                if !key_lower.is_empty() {
-                                    let added = this.settings.add_meta_source(&key_lower);
-                                    if added {
-                                        let _ = this.settings.save();
-                                    }
-                                    let label = if !src.alias.trim().is_empty() {
-                                        src.alias.trim().to_string()
-                                    } else {
-                                        format!("{}…", key_lower.chars().take(12).collect::<String>())
-                                    };
-                                    let msg = if added {
-                                        format!("Subscribed to metadata channel “{label}”")
-                                    } else {
-                                        format!("Metadata channel “{label}” already subscribed")
-                                    };
-                                    this.show_notice(msg.into(), cx);
-                                    this.hood_open = false;
-                                    this.clear_failed_thumbs_and_prefetch(cx);
-                                    this.refresh_meta_sources(cx);
-                                }
-                            }
-                        } else if let Some(src) = res.source {
-                            this.settings.add_or_update_source(SourceSpec {
-                                key: src.key,
-                                kind: src.kind,
-                                alias: src.alias,
-                            });
-                            let _ = this.settings.save();
-                            this.hood_open = false;
-                            this.show_list(cx);
-                            if this.status.is_none() {
-                                needs_start = true;
-                            }
-                        }
-                        if let Some(entry) = res.entry {
-                            let resume = this.resume_position_for(&entry);
-                            this.pending_watch = Some((entry, resume));
-                        }
-                        cx.notify();
-                    });
+                    let needs_start = this
+                        .update(cx, |this, cx| this.handle_open_uri_result(res, cx))
+                        .unwrap_or(false);
                     if needs_start {
                         let _ = this.update(cx, |this, cx| {
                             let next = this.settings.clone();
@@ -2031,6 +2295,15 @@ impl PearTube {
                 match outcome {
                     Ok(shelf) => {
                         record_visited_shelf(&mut this.visited_shelves, &shelf.peer, shelf.tracks, shelf.size);
+                        this.push_account_put(
+                            format!("shelf:{}", shelf.peer),
+                            json!({
+                                "peer": shelf.peer,
+                                "label": shelf.peer,
+                                "visitedAt": now_epoch_ms(),
+                            }),
+                            cx,
+                        );
                         this.shelf.data = Some(shelf);
                         this.shelf.error = None;
                     }
@@ -2048,6 +2321,7 @@ impl PearTube {
         self.visited_shelves
             .retain(|s| !s.peer.eq_ignore_ascii_case(&peer));
         save_visited_shelves(&self.visited_shelves);
+        self.push_account_delete(format!("shelf:{peer}"), cx);
         cx.notify();
     }
 
@@ -2203,6 +2477,20 @@ impl PearTube {
                 match outcome {
                     Ok(reply) => {
                         let name = reply.creator.display_name().to_string();
+                        if !reply.creator.source.is_empty() && !reply.creator.id.is_empty() {
+                            this.push_account_put(
+                                format!("discover:{}:{}", reply.creator.source, reply.creator.id),
+                                json!({
+                                    "source": reply.creator.source,
+                                    "id": reply.creator.id,
+                                    "name": reply.creator.name,
+                                    "url": reply.creator.url,
+                                    "handle": reply.creator.handle,
+                                    "addedAt": now_epoch_ms(),
+                                }),
+                                cx,
+                            );
+                        }
                         this.discover_creators = reply.creators;
                         if let Some(browse) = &mut this.discover_browse {
                             for c in &mut browse.creators {
@@ -2239,6 +2527,12 @@ impl PearTube {
             cx.notify();
             return;
         };
+        let sync_source = self
+            .discover_creators
+            .iter()
+            .find(|c| c.id == creator_id)
+            .map(|c| c.source.clone())
+            .unwrap_or_default();
         let target = creator_id.clone();
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || client.unfollow_discover_creator(&target)).await;
@@ -2248,6 +2542,9 @@ impl PearTube {
             };
             let _ = this.update(cx, |this, cx| match outcome {
                 Ok(reply) => {
+                    if !sync_source.is_empty() {
+                        this.push_account_delete(format!("discover:{sync_source}:{creator_id}"), cx);
+                    }
                     this.discover_creators = reply.creators;
                     if this.discover_creator_filter.as_deref() == Some(creator_id.as_str()) {
                         this.discover_creator_filter = None;
@@ -3093,6 +3390,196 @@ impl PearTube {
         .detach();
     }
 
+    pub fn enable_keychain_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
+        }
+        self.vault_busy = true;
+        self.vault_error = None;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let key_res = run_blocking(|| {
+                let mut vmk_hex = keychain::generate_vmk_hex()?;
+                if let Err(err) = keychain::save_key(vmk_hex.as_bytes()) {
+                    keychain::zeroize_string(&mut vmk_hex);
+                    return Err(err);
+                }
+                Ok::<String, String>(vmk_hex)
+            })
+            .await;
+
+            let mut vmk_hex = match key_res {
+                Ok(Ok(hex)) => hex,
+                Ok(Err(err)) | Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.vault_busy = false;
+                        this.vault_error = Some(err.into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let setup_res = match worker() {
+                Ok(w) => {
+                    w.vault_setup(json!({
+                        "vmkHex": vmk_hex.as_str(),
+                        "slotKind": "keychain",
+                        "slotLabel": "macOS Keychain",
+                    }))
+                    .await
+                }
+                Err(err) => Err(err),
+            };
+            keychain::zeroize_string(&mut vmk_hex);
+
+            if setup_res.is_err() {
+                let _ = run_blocking(keychain::delete_key).await;
+            }
+
+            let succeeded = setup_res.is_ok();
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.vault_busy = false;
+                match setup_res {
+                    Ok(mut res) => {
+                        keychain::zeroize_string(&mut res.vmk_hex);
+                        this.vault = res.status;
+                        this.vault_error = None;
+                        if !this.settings.mnemonic.is_empty() {
+                            keychain::zeroize_string(&mut this.settings.mnemonic);
+                            let _ = this.settings.save();
+                        }
+                        if let Screen::Settings(form) = &mut this.screen {
+                            form.clear_mnemonic(window, cx);
+                        }
+                        this.show_notice("Vault encrypted and protected with macOS Keychain.".into(), cx);
+                    }
+                    Err(err) => {
+                        this.vault_error = Some(err.into());
+                        cx.notify();
+                    }
+                }
+            });
+            if succeeded {
+                refresh(&this, cx).await;
+            }
+        })
+        .detach();
+    }
+
+    pub fn unlock_keychain_vault(&mut self, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
+        }
+        self.vault_busy = true;
+        self.vault_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let loaded = run_blocking(|| keychain::load_key("Unlock your PearTube recovery vault")).await;
+            let mut vmk_bytes = match loaded {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(err)) | Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.vault_busy = false;
+                        this.vault_error = Some(err.into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let mut vmk_hex = match String::from_utf8(std::mem::take(&mut vmk_bytes)) {
+                Ok(s) => s,
+                Err(err) => {
+                    let mut raw = err.into_bytes();
+                    keychain::zeroize_bytes(&mut raw);
+                    let _ = this.update(cx, |this, cx| {
+                        this.vault_busy = false;
+                        this.vault_error = Some("Stored vault key is not valid UTF-8 hex.".into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            keychain::zeroize_bytes(&mut vmk_bytes);
+
+            let trimmed = vmk_hex.trim();
+            let unlock_res = if trimmed.len() != 64 {
+                Err("Stored vault key has an invalid length.".to_string())
+            } else {
+                match worker() {
+                    Ok(w) => w.vault_unlock(json!({ "vmkHex": trimmed })).await,
+                    Err(err) => Err(err),
+                }
+            };
+            keychain::zeroize_string(&mut vmk_hex);
+
+            let succeeded = unlock_res.is_ok();
+            let _ = this.update(cx, |this, cx| {
+                this.vault_busy = false;
+                match unlock_res {
+                    Ok(res) => {
+                        this.vault = res.status;
+                        this.vault_error = None;
+                        let pending = res.pending.len();
+                        let msg = if pending > 0 {
+                            format!("Vault unlocked ({pending} sealed updates applied).")
+                        } else {
+                            "Vault unlocked.".to_string()
+                        };
+                        this.show_notice(msg.into(), cx);
+                        this.sync_from_account(cx);
+                    }
+                    Err(err) => {
+                        this.vault_error = Some(err.into());
+                        cx.notify();
+                    }
+                }
+            });
+            if succeeded {
+                refresh(&this, cx).await;
+            }
+        })
+        .detach();
+    }
+
+    pub fn lock_vault_now(&mut self, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
+        }
+        self.vault_busy = true;
+        self.vault_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let lock_res = match worker() {
+                Ok(w) => w.vault_lock().await,
+                Err(err) => Err(err),
+            };
+            let succeeded = lock_res.is_ok();
+            let _ = this.update(cx, |this, cx| {
+                this.vault_busy = false;
+                match lock_res {
+                    Ok(st) => {
+                        this.vault = st;
+                        this.vault_error = None;
+                        this.show_notice("Vault locked — keys cleared from memory.".into(), cx);
+                    }
+                    Err(err) => {
+                        this.vault_error = Some(err.into());
+                        cx.notify();
+                    }
+                }
+            });
+            if succeeded {
+                refresh(&this, cx).await;
+            }
+        })
+        .detach();
+    }
+
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hood_open = false;
         self.cast_modal = None;
@@ -3100,6 +3587,34 @@ impl PearTube {
         self.screen = Screen::Settings(SettingsForm::new(&self.settings, window, cx));
         self.load_soulseek_settings(window, cx);
         self.load_meta_sources(window, cx);
+        if self.settings.is_onboarded() {
+            cx.spawn(async move |this, cx| {
+                let Ok(w) = worker() else { return };
+                let (acc, pair) = futures_util::join!(w.account_sync_status(), w.pair_status());
+                let _ = this.update(cx, |this, cx| {
+                    if let Ok(st) = acc {
+                        this.account_sync = st;
+                    }
+                    if let Ok(ps) = pair {
+                        this.pair_status = ps;
+                        if this.pair_status.active {
+                            this.ensure_pair_ttl_ticker(cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub fn show_welcome(&mut self, cx: &mut Context<Self>) {
+        self.cast_modal = None;
+        self.add_modal = None;
+        self.welcome_mode = WelcomeMode::Choice;
+        self.pair_error = None;
+        self.screen = Screen::Welcome;
         cx.notify();
     }
 
@@ -3109,6 +3624,1082 @@ impl PearTube {
         self.screen = Screen::List;
         cx.notify();
     }
+
+    // ---- Onboarding, Device Pairing & Live Account Sync ----
+
+    pub fn start_new_channel(&mut self, cx: &mut Context<Self>) {
+        self.pair_error = None;
+        self.settings.onboarding_completed = true;
+        if let Err(err) = self.settings.save() {
+            self.pair_error = Some(err.into());
+            cx.notify();
+            return;
+        }
+        let next = self.settings.clone();
+        self.show_list(cx);
+        self.start(next, cx);
+    }
+
+    fn ensure_pair_ttl_ticker(&mut self, cx: &mut Context<Self>) {
+        if !self.pair_status.active || self.pair_ttl_tick.is_some() {
+            return;
+        }
+        self.pair_ttl_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if !this.pair_status.active {
+                            this.pair_ttl_tick = None;
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub fn start_device_pairing(&mut self, cx: &mut Context<Self>) {
+        if self.pair_busy {
+            return;
+        }
+        self.pair_busy = true;
+        self.pair_error = None;
+        cx.notify();
+
+        let dev_name = local_device_name();
+        cx.spawn(async move |this, cx| {
+            let res = match worker() {
+                Ok(w) => w.pair_start(json!({ "deviceName": dev_name })).await,
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.pair_busy = false;
+                match res {
+                    Ok(st) => {
+                        this.pair_status = st;
+                        this.pair_error = None;
+                        this.ensure_pair_ttl_ticker(cx);
+                    }
+                    Err(err) => {
+                        this.pair_error = Some(err.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_device_pairing(&mut self, cx: &mut Context<Self>) {
+        self.pair_busy = true;
+        self.pair_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = match worker() {
+                Ok(w) => w.pair_cancel().await,
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.pair_busy = false;
+                this.pair_ttl_tick = None;
+                match res {
+                    Ok(st) => this.pair_status = st,
+                    Err(err) => this.pair_error = Some(err.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn approve_pairing_request(&mut self, request_id: String, cx: &mut Context<Self>) {
+        if self.pair_busy {
+            return;
+        }
+        self.pair_busy = true;
+        self.pair_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = match worker() {
+                Ok(w) => w.pair_approve(&request_id).await,
+                Err(err) => Err(err),
+            };
+            let ok = res.is_ok();
+            let _ = this.update(cx, |this, cx| {
+                this.pair_busy = false;
+                match res {
+                    Ok(val) => {
+                        let dev = val
+                            .get("deviceName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("New device");
+                        this.pair_status = PairStatus::default();
+                        this.pair_ttl_tick = None;
+                        this.pair_error = None;
+                        this.show_notice(format!("Approved and linked “{dev}”.").into(), cx);
+                    }
+                    Err(err) => {
+                        this.pair_error = Some(err.into());
+                        cx.notify();
+                    }
+                }
+            });
+            if ok {
+                refresh(&this, cx).await;
+            }
+        })
+        .detach();
+    }
+
+    pub fn deny_pairing_request(&mut self, request_id: String, cx: &mut Context<Self>) {
+        if self.pair_busy {
+            return;
+        }
+        self.pair_busy = true;
+        self.pair_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = match worker() {
+                Ok(w) => w.pair_deny(&request_id).await,
+                Err(err) => Err(err),
+            };
+            let next_status = match worker() {
+                Ok(w) => w.pair_status().await.ok(),
+                Err(_) => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.pair_busy = false;
+                if let Some(st) = next_status {
+                    this.pair_status = st;
+                }
+                match res {
+                    Ok(_) => {
+                        this.pair_error = None;
+                        this.show_notice("Pairing request denied.".into(), cx);
+                    }
+                    Err(err) => {
+                        this.pair_error = Some(err.into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_pair_join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.pair_code_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.pair_error = Some("Paste the peartube://pair/… link or PT-… short invite code.".into());
+            cx.notify();
+            return;
+        }
+        self.pair_code_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.start_pair_join_with_code(raw, cx);
+    }
+
+    fn start_pair_join_with_code(&mut self, raw: String, cx: &mut Context<Self>) {
+        if self.pair_busy {
+            return;
+        }
+        let needs_bootstrap_node = self.status.is_none();
+        let boot_settings = self.settings.clone();
+        self.pair_busy = true;
+        self.pair_error = None;
+        cx.notify();
+
+        let dev_name = local_device_name();
+        cx.spawn(async move |this, cx| {
+            let w = match worker() {
+                Ok(w) => w,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.pair_busy = false;
+                        this.pair_error = Some(err.into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            if needs_bootstrap_node
+                && let Err(err) = w.start(&boot_settings).await
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.pair_busy = false;
+                    this.pair_error = Some(err.into());
+                    cx.notify();
+                });
+                return;
+            }
+            let join_res = w
+                .pair_join(json!({
+                    "uri": raw,
+                    "deviceName": dev_name,
+                    "applyNow": false,
+                }))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.pair_busy = false;
+                match join_res {
+                    Ok(res) if res.paired && !res.mnemonic.is_empty() => {
+                        this.pair_error = None;
+                        this.begin_account_link(
+                            res.mnemonic,
+                            res.channel_key,
+                            res.account_key,
+                            res.inviter_name,
+                            cx,
+                        );
+                    }
+                    Ok(_) => {
+                        this.pair_error = Some("Pairing did not return an account recovery phrase.".into());
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.pair_error = Some(err.into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_recovery_phrase_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pair_busy {
+            return;
+        }
+        let raw = self.recovery_phrase_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.pair_error = Some("Enter your 12- or 24-word recovery phrase.".into());
+            cx.notify();
+            return;
+        }
+        self.pair_busy = true;
+        self.pair_error = None;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let norm = match worker() {
+                Ok(w) => w.normalize_settings(json!({ "mnemonic": raw }), false).await,
+                Err(err) => Err(err),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.pair_busy = false;
+                match norm {
+                    Ok(s) if !s.mnemonic.is_empty() => {
+                        this.recovery_phrase_input
+                            .update(cx, |inp, cx| inp.set_value("", window, cx));
+                        this.pair_error = None;
+                        this.begin_account_link(s.mnemonic, String::new(), String::new(), String::new(), cx);
+                    }
+                    Ok(_) => {
+                        this.pair_error = Some("Recovery phrase must be 12 or 24 English words.".into());
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.pair_error = Some(err.into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn local_published_count(&self) -> usize {
+        let own_channel = self
+            .status
+            .as_ref()
+            .map(|s| s.channel.as_str())
+            .filter(|s| !s.is_empty());
+        self.entries
+            .iter()
+            .filter(|e| e.local && (e.source.is_empty() || own_channel.is_some_and(|ch| e.source == ch)))
+            .count()
+    }
+
+    fn begin_account_link(
+        &mut self,
+        mnemonic: String,
+        channel_key: String,
+        account_key: String,
+        inviter_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let current_channel = self
+            .status
+            .as_ref()
+            .map(|s| s.channel.as_str())
+            .unwrap_or("");
+        let same_channel = !channel_key.is_empty() && channel_key.eq_ignore_ascii_case(current_channel);
+        let local_count = if same_channel { 0 } else { self.local_published_count() };
+
+        if local_count > 0 {
+            self.pending_local_migration = Some(PendingLocalMigration {
+                mnemonic,
+                channel_key,
+                account_key,
+                inviter_name,
+                local_item_count: local_count,
+            });
+            cx.notify();
+            return;
+        }
+        // 0 local published items: silently retire empty local channel and merge local data into Account Sync.
+        self.complete_account_link(mnemonic, channel_key, account_key, inviter_name, true, false, cx);
+    }
+
+    pub fn resolve_local_migration(&mut self, import_local: bool, cx: &mut Context<Self>) {
+        let Some(mig) = self.pending_local_migration.take() else {
+            return;
+        };
+        self.complete_account_link(
+            mig.mnemonic,
+            mig.channel_key,
+            mig.account_key,
+            mig.inviter_name,
+            import_local,
+            import_local,
+            cx,
+        );
+    }
+
+    pub fn cancel_local_migration(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut mig) = self.pending_local_migration.take() {
+            keychain::zeroize_string(&mut mig.mnemonic);
+        }
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_account_link(
+        &mut self,
+        mut mnemonic: String,
+        channel_key: String,
+        _account_key: String,
+        inviter_name: String,
+        merge_local_data: bool,
+        keep_local_channel: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.pair_busy = true;
+        self.pair_error = None;
+        self.settings_link_open = false;
+
+        let old_channel = self
+            .status
+            .as_ref()
+            .map(|s| s.channel.clone())
+            .filter(|s| !s.is_empty());
+        let old_sources = self.settings.sources.clone();
+        let old_watch = self.watch_history.clone();
+        let old_creators = self.discover_creators.clone();
+        let old_shelves = self.visited_shelves.clone();
+        let old_api = self.api_client();
+
+        let mut next_settings = self.settings.clone();
+        next_settings.tracker = channel_key.clone();
+        next_settings.mnemonic = mnemonic.clone();
+        next_settings.onboarding_completed = true;
+        if keep_local_channel
+            && let Some(old_ch) = old_channel.as_ref()
+            && !old_ch.eq_ignore_ascii_case(&channel_key)
+        {
+            next_settings.add_or_update_source(SourceSpec {
+                key: old_ch.clone(),
+                kind: "channel".to_string(),
+                alias: "Previous Mac channel".to_string(),
+            });
+        }
+        if !merge_local_data {
+            next_settings.sources.clear();
+        }
+        if let Err(err) = next_settings.save() {
+            keychain::zeroize_string(&mut mnemonic);
+            self.pair_busy = false;
+            self.pair_error = Some(err.into());
+            cx.notify();
+            return;
+        }
+        self.settings = next_settings.clone();
+        self.status = None;
+        self.entries.clear();
+        self.catalog = crate::catalog::Catalog::default();
+        self.show_list(cx);
+
+        let dev_name = local_device_name();
+        cx.spawn(async move |this, cx| {
+            let old_slsk = if merge_local_data {
+                if let Some(client) = old_api {
+                    run_blocking(move || client.get_soulseek_settings().ok())
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let w = match worker() {
+                Ok(w) => w,
+                Err(err) => {
+                    keychain::zeroize_string(&mut mnemonic);
+                    let _ = this.update(cx, |this, cx| {
+                        this.pair_busy = false;
+                        this.fail(err, cx);
+                    });
+                    return;
+                }
+            };
+
+            let start_res = w.start(&next_settings).await;
+            match start_res {
+                Ok(st) => {
+                    let _ = w.claim_device(&mnemonic, &dev_name).await;
+                    if merge_local_data {
+                        let now_ms = now_epoch_ms();
+                        for src in &old_sources {
+                            let k = src.key.to_ascii_lowercase();
+                            if !k.is_empty() && k != st.channel.to_ascii_lowercase() {
+                                let _ = w
+                                    .account_put(
+                                        &format!("source:{k}"),
+                                        json!({
+                                            "key": k,
+                                            "kind": "channel",
+                                            "alias": src.alias,
+                                            "addedAt": now_ms,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                        }
+                        if keep_local_channel
+                            && let Some(old_ch) = old_channel.as_ref()
+                            && !old_ch.eq_ignore_ascii_case(&st.channel)
+                        {
+                            let k = old_ch.to_ascii_lowercase();
+                            let _ = w
+                                .account_put(
+                                    &format!("source:{k}"),
+                                    json!({
+                                        "key": k,
+                                        "kind": "channel",
+                                        "alias": "Previous Mac channel",
+                                        "addedAt": now_ms,
+                                    }),
+                                )
+                                .await;
+                        }
+                        for prog in old_watch.values() {
+                            if !prog.entry_key.is_empty() && prog.duration_ms > 0 {
+                                let _ = w
+                                    .account_put(
+                                        &format!("watch:{}", prog.entry_key),
+                                        json!({
+                                            "key": prog.entry_key,
+                                            "id": prog.id,
+                                            "positionMs": prog.position_ms,
+                                            "durationMs": prog.duration_ms,
+                                            "updatedAt": normalize_ts_ms(prog.updated_at),
+                                        }),
+                                    )
+                                    .await;
+                            }
+                        }
+                        for c in &old_creators {
+                            if !c.source.is_empty() && !c.id.is_empty() {
+                                let _ = w
+                                    .account_put(
+                                        &format!("discover:{}:{}", c.source, c.id),
+                                        json!({
+                                            "source": c.source,
+                                            "id": c.id,
+                                            "name": c.name,
+                                            "url": c.url,
+                                            "handle": c.handle,
+                                            "addedAt": now_ms,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                        }
+                        for sh in &old_shelves {
+                            if !sh.peer.is_empty() {
+                                let _ = w
+                                    .account_put(
+                                        &format!("shelf:{}", sh.peer),
+                                        json!({
+                                            "peer": sh.peer,
+                                            "label": sh.peer,
+                                            "visitedAt": sh.visited_at,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                        }
+                        if let Some(slsk) = old_slsk
+                            && !slsk.user.is_empty()
+                        {
+                            let _ = w
+                                .account_put(
+                                    "soulseek:config",
+                                    json!({
+                                        "username": slsk.user,
+                                        "sharePublicMusic": slsk.share,
+                                    }),
+                                )
+                                .await;
+                        }
+                    }
+
+                    keychain::zeroize_string(&mut mnemonic);
+                    let linked_channel = st.channel.clone();
+                    let _ = this.update(cx, |this, cx| {
+                        this.pair_busy = false;
+                        if !linked_channel.is_empty() {
+                            this.settings.tracker = linked_channel;
+                            keychain::zeroize_string(&mut this.settings.mnemonic);
+                            let _ = this.settings.save();
+                        }
+                        let label = if !inviter_name.is_empty() {
+                            format!("Linked to “{inviter_name}” — Account Sync active.")
+                        } else {
+                            "Device linked — Account Sync active.".to_string()
+                        };
+                        this.show_notice(label.into(), cx);
+                        this.sync_from_account(cx);
+                    });
+                    refresh(&this, cx).await;
+                }
+                Err(err) => {
+                    keychain::zeroize_string(&mut mnemonic);
+                    let _ = this.update(cx, |this, cx| {
+                        this.pair_busy = false;
+                        this.fail(err, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn push_account_put(&self, logical_key: String, value: Value, cx: &mut Context<Self>) {
+        if !self.settings.is_onboarded() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let Ok(w) = worker() else { return };
+            if let Ok(res) = w.account_put(&logical_key, value).await
+                && res.get("queued").and_then(Value::as_bool) == Some(true)
+                && let Some(count) = res.get("pendingCount").and_then(Value::as_u64)
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.vault.pending_count = count;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn push_account_delete(&self, logical_key: String, cx: &mut Context<Self>) {
+        if !self.settings.is_onboarded() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let Ok(w) = worker() else { return };
+            if let Ok(res) = w.account_delete(&logical_key).await
+                && res.get("queued").and_then(Value::as_bool) == Some(true)
+                && let Some(count) = res.get("pendingCount").and_then(Value::as_u64)
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.vault.pending_count = count;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn push_settings_to_account(
+        &self,
+        prev_sources: &[SourceSpec],
+        next: &Settings,
+        cx: &mut Context<Self>,
+    ) {
+        let next_keys: HashSet<String> = next
+            .sources
+            .iter()
+            .map(|s| s.key.to_ascii_lowercase())
+            .collect();
+        let prev_keys: HashSet<String> = prev_sources
+            .iter()
+            .map(|s| s.key.to_ascii_lowercase())
+            .collect();
+        let now_ms = now_epoch_ms();
+        for src in &next.sources {
+            let k = src.key.to_ascii_lowercase();
+            if !prev_keys.contains(&k) {
+                self.push_account_put(
+                    format!("source:{k}"),
+                    json!({
+                        "key": k,
+                        "kind": "channel",
+                        "alias": src.alias,
+                        "addedAt": now_ms,
+                    }),
+                    cx,
+                );
+            }
+        }
+        for old in prev_sources {
+            let k = old.key.to_ascii_lowercase();
+            if !next_keys.contains(&k) {
+                self.push_account_delete(format!("source:{k}"), cx);
+            }
+        }
+        self.push_account_put(
+            "prefs:network".to_string(),
+            json!({
+                "privateRouting": next.private_routing,
+                "relayThrough": next.relay_through,
+                "bootstrap": next.bootstrap,
+            }),
+            cx,
+        );
+    }
+
+    pub fn push_soulseek_to_account(
+        &self,
+        username: String,
+        password: Option<String>,
+        share: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut payload = serde_json::Map::new();
+        payload.insert("username".into(), Value::String(username));
+        if let Some(pass) = password.filter(|p| !p.is_empty()) {
+            payload.insert("password".into(), Value::String(pass));
+        }
+        payload.insert("sharePublicMusic".into(), Value::Bool(share));
+        self.push_account_put("soulseek:config".to_string(), Value::Object(payload), cx);
+    }
+
+    pub fn sync_from_account(&mut self, cx: &mut Context<Self>) {
+        if self.account_syncing || !self.settings.is_onboarded() {
+            return;
+        }
+        self.account_syncing = true;
+        let locked = self.vault.configured && self.vault.locked;
+        let local_snapshot = self.build_account_local_snapshot();
+        cx.spawn(async move |this, cx| {
+            let Ok(w) = worker() else {
+                let _ = this.update(cx, |this, _| this.account_syncing = false);
+                return;
+            };
+            let status = w.account_sync_status().await.ok();
+            let plan = if !locked && status.as_ref().is_some_and(|s| s.open && !s.blind_mirror) {
+                w.account_merge_plan(local_snapshot).await.ok()
+            } else {
+                None
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.account_syncing = false;
+                if let Some(st) = status {
+                    this.account_sync = st;
+                }
+                if let Some(merge_plan) = plan {
+                    this.apply_account_merge_plan(merge_plan, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn build_account_local_snapshot(&self) -> Value {
+        let own_channel = self
+            .status
+            .as_ref()
+            .map(|s| s.channel.to_ascii_lowercase())
+            .unwrap_or_default();
+        let sources: Vec<Value> = self
+            .settings
+            .sources
+            .iter()
+            .map(|s| json!({ "key": s.key, "kind": s.kind, "alias": s.alias }))
+            .collect();
+        let watch_history: serde_json::Map<String, Value> = self
+            .watch_history
+            .iter()
+            .map(|(k, p)| {
+                let entry_key = if p.entry_key.is_empty() { k } else { &p.entry_key };
+                (
+                    entry_key.clone(),
+                    json!({
+                        "entryKey": entry_key,
+                        "key": entry_key,
+                        "id": p.id,
+                        "positionMs": p.position_ms,
+                        "durationMs": p.duration_ms,
+                        "updatedAt": normalize_ts_ms(p.updated_at),
+                    }),
+                )
+            })
+            .collect();
+        let discover_creators: Vec<Value> = self
+            .discover_creators
+            .iter()
+            .map(|c| {
+                json!({
+                    "source": c.source,
+                    "id": c.id,
+                    "url": c.url,
+                    "name": c.name,
+                    "handle": c.handle,
+                })
+            })
+            .collect();
+        let applied_access_key_ids: Vec<String> = self.applied_access_keys.iter().cloned().collect();
+        let visited_shelves: Vec<Value> = self
+            .visited_shelves
+            .iter()
+            .map(|s| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("peer".into(), Value::String(s.peer.clone()));
+                obj.insert("label".into(), Value::String(s.peer.clone()));
+                obj.insert("visitedAt".into(), json!(normalize_ts_ms(s.visited_at)));
+                if s.tracks > 0 {
+                    obj.insert("trackCount".into(), json!(s.tracks));
+                }
+                if s.size > 0 {
+                    obj.insert("folderCount".into(), json!(s.size));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+
+        json!({
+            "ownChannel": own_channel,
+            "trackerKey": self.settings.tracker.to_ascii_lowercase(),
+            "sources": sources,
+            "watchHistory": Value::Object(watch_history),
+            "musicState": { "updatedAt": self.music_queue.updated_at },
+            "musicUpdatedAt": self.music_queue.updated_at,
+            "musicPlaying": self.music_is_playing(),
+            "discoverCreators": discover_creators,
+            "appliedAccessKeyIds": applied_access_key_ids,
+            "visitedShelves": visited_shelves,
+            "networkPrefs": {
+                "privateRouting": self.settings.private_routing,
+                "relayThrough": self.settings.relay_through,
+                "bootstrap": self.settings.bootstrap,
+            }
+        })
+    }
+
+    fn apply_account_merge_plan(&mut self, plan: AccountMergePlan, cx: &mut Context<Self>) {
+        let mut settings_changed = self.apply_account_sources_plan(plan.sources, cx);
+        self.apply_account_watch_plan(plan.watch_history);
+        self.apply_account_music_plan(plan.music_state);
+        self.apply_account_discover_plan(plan.discover_creators, cx);
+        self.apply_account_access_keys_plan(plan.access_keys, cx);
+        self.apply_account_soulseek_plan(plan.soulseek, cx);
+        self.apply_account_shelves_plan(plan.visited_shelves);
+        let (net_changed, net_restart_needed) = self.apply_account_network_plan(plan.network_prefs);
+        settings_changed |= net_changed;
+
+        if settings_changed {
+            let _ = self.settings.save();
+        }
+        if net_restart_needed && !matches!(self.screen, Screen::Play(_)) {
+            let next = self.settings.clone();
+            self.start(next, cx);
+        }
+    }
+
+    fn apply_account_sources_plan(&mut self, plan: AccountSourcesPlan, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        let mut to_add: Vec<(String, String)> = Vec::new();
+        for item in plan.add {
+            self.settings.add_or_update_source(SourceSpec {
+                key: item.key.clone(),
+                kind: if item.kind.is_empty() { "channel".to_string() } else { item.kind },
+                alias: item.alias.clone(),
+            });
+            to_add.push((item.key, item.alias));
+            changed = true;
+        }
+        for upd in plan.update_alias {
+            if let Some(cur) = self.settings.sources.iter_mut().find(|s| s.key.eq_ignore_ascii_case(&upd.key))
+                && cur.alias != upd.alias
+            {
+                cur.alias = upd.alias;
+                changed = true;
+            }
+        }
+        let to_remove = plan.remove;
+        if !to_remove.is_empty() {
+            let rm_set: HashSet<String> = to_remove.iter().map(|s| s.to_ascii_lowercase()).collect();
+            let before = self.settings.sources.len();
+            self.settings.sources.retain(|s| !rm_set.contains(&s.key.to_ascii_lowercase()));
+            if self.settings.sources.len() != before {
+                changed = true;
+            }
+            if self.watch_source_filter.as_deref().is_some_and(|k| rm_set.contains(&k.to_ascii_lowercase())) {
+                self.watch_source_filter = None;
+            }
+        }
+        if !to_add.is_empty() || !to_remove.is_empty() {
+            cx.spawn(async move |this, cx| {
+                if let Ok(w) = worker() {
+                    for (key, alias) in to_add {
+                        let _ = w.add_source(&key, &alias).await;
+                    }
+                    for key in to_remove {
+                        let _ = w.remove_source(&key).await;
+                    }
+                    refresh(&this, cx).await;
+                }
+            })
+            .detach();
+        }
+        changed
+    }
+
+    fn apply_account_watch_plan(&mut self, plan: AccountWatchHistoryPlan) {
+        let mut changed = false;
+        for item in plan.put {
+            if item.entry_key.is_empty() || item.duration_ms == 0 {
+                continue;
+            }
+            if !item.id.is_empty() && item.id != item.entry_key {
+                self.watch_history.remove(&item.id);
+            }
+            self.watch_history.insert(
+                item.entry_key.clone(),
+                WatchProgress {
+                    entry_key: item.entry_key,
+                    id: item.id,
+                    position_ms: item.position_ms,
+                    duration_ms: item.duration_ms,
+                    updated_at: normalize_ts_ms(item.updated_at),
+                },
+            );
+            changed = true;
+        }
+        for key in plan.remove {
+            if self.watch_history.remove(&key).is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            save_watch_history(&self.watch_history);
+        }
+    }
+
+    fn apply_account_music_plan(&mut self, plan: AccountMusicMergePlan) {
+        if self.music_is_playing() {
+            return;
+        }
+        let Some(remote) = plan.apply else {
+            return;
+        };
+        if self.music_queue.apply_remote_music_state(&remote, &self.entries) {
+            if self.music_audio.is_open() {
+                self.music_audio.close();
+                self.music_state = PlayerState::default();
+                self.music_seek = None;
+                self.music_tick = None;
+            }
+            self.music_queue.save();
+        }
+    }
+
+    fn apply_account_discover_plan(&mut self, plan: AccountDiscoverCreatorsPlan, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        let to_follow: Vec<DiscoverFollowRequest> = plan
+            .follow
+            .into_iter()
+            .filter(|item| !item.url.is_empty())
+            .map(|item| DiscoverFollowRequest {
+                url: item.url,
+                source: (!item.source.is_empty()).then_some(item.source),
+                name: (!item.name.is_empty()).then_some(item.name),
+                channel_id: None,
+                handle: (!item.handle.is_empty()).then_some(item.handle),
+            })
+            .collect();
+        let to_remove: Vec<String> = plan
+            .remove
+            .into_iter()
+            .map(|rem| {
+                self.discover_creators
+                    .iter()
+                    .find(|c| {
+                        (!rem.id.is_empty() && c.id == rem.id)
+                            || (!rem.url.is_empty() && c.url.eq_ignore_ascii_case(&rem.url))
+                    })
+                    .map(|c| c.id.clone())
+                    .unwrap_or(rem.id)
+            })
+            .filter(|id| !id.is_empty())
+            .collect();
+        if to_follow.is_empty() && to_remove.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let latest = run_blocking(move || {
+                let mut last_creators = None;
+                for req in to_follow {
+                    if let Ok(reply) = client.follow_discover_creator(&req) {
+                        last_creators = Some(reply.creators);
+                    }
+                }
+                for cid in to_remove {
+                    if let Ok(reply) = client.unfollow_discover_creator(&cid) {
+                        last_creators = Some(reply.creators);
+                    }
+                }
+                last_creators
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(creators) = latest {
+                let _ = this.update(cx, |this, cx| {
+                    this.discover_creators = creators;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_account_access_keys_plan(&mut self, plan: AccountAccessKeysPlan, cx: &mut Context<Self>) {
+        for id in plan.remove {
+            self.applied_access_keys.remove(&id.to_ascii_lowercase());
+        }
+        let mut to_open: Vec<(String, String)> = Vec::new();
+        for item in plan.add {
+            let id = item.id.trim().to_ascii_lowercase();
+            if id.is_empty() || item.pass_uri.is_empty() {
+                continue;
+            }
+            if self.applied_access_keys.insert(id.clone()) {
+                to_open.push((id, item.pass_uri));
+            }
+        }
+        if to_open.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let Ok(w) = worker() else { return };
+            let mut failed_ids = Vec::new();
+            let mut any_ok = false;
+            for (id, uri) in to_open {
+                if w.open_uri(&uri).await.is_ok() {
+                    any_ok = true;
+                } else {
+                    failed_ids.push(id);
+                }
+            }
+            if !failed_ids.is_empty() {
+                let _ = this.update(cx, |this, _| {
+                    for id in failed_ids {
+                        this.applied_access_keys.remove(&id);
+                    }
+                });
+            }
+            if any_ok {
+                refresh(&this, cx).await;
+            }
+        })
+        .detach();
+    }
+
+    fn apply_account_soulseek_plan(&mut self, plan: AccountSoulseekPlan, cx: &mut Context<Self>) {
+        let (Some(slsk), Some(client)) = (plan.apply, self.api_client()) else {
+            return;
+        };
+        let user = slsk.username.trim().to_string();
+        if user.is_empty() {
+            return;
+        }
+        let pass = slsk.password.filter(|s| !s.is_empty());
+        let share = slsk.share_public_music;
+        let sig = format!("{user}:{}:{share}", pass.as_deref().unwrap_or(""));
+        if sig == self.last_synced_slsk_sig {
+            return;
+        }
+        self.last_synced_slsk_sig = sig;
+        cx.background_executor()
+            .spawn(async move {
+                let _ = run_blocking(move || {
+                    let cur = client.get_soulseek_settings().unwrap_or_default();
+                    let _ = client.save_soulseek_settings(&user, pass.as_deref(), share, cur.uses_slsk_keys);
+                })
+                .await;
+            })
+            .detach();
+    }
+
+    fn apply_account_shelves_plan(&mut self, plan: AccountVisitedShelvesPlan) {
+        if !plan.changed {
+            return;
+        }
+        let existing: HashMap<String, (usize, u64)> = self
+            .visited_shelves
+            .iter()
+            .map(|s| (s.peer.to_ascii_lowercase(), (s.tracks, s.size)))
+            .collect();
+        self.visited_shelves = plan
+            .list
+            .into_iter()
+            .map(|s| {
+                let prev = existing.get(&s.peer.to_ascii_lowercase()).copied().unwrap_or((0, 0));
+                VisitedShelf {
+                    peer: s.peer,
+                    tracks: s.track_count.unwrap_or(prev.0),
+                    size: s.folder_count.unwrap_or(prev.1),
+                    visited_at: normalize_ts_ms(s.visited_at),
+                }
+            })
+            .collect();
+        save_visited_shelves(&self.visited_shelves);
+    }
+
+    fn apply_account_network_plan(&mut self, plan: AccountNetworkPrefsPlan) -> (bool, bool) {
+        let Some(prefs) = plan.apply else {
+            return (false, false);
+        };
+        let changed = self.settings.private_routing != prefs.private_routing
+            || self.settings.relay_through != prefs.relay_through
+            || self.settings.bootstrap != prefs.bootstrap;
+        if changed {
+            self.settings.private_routing = prefs.private_routing;
+            self.settings.relay_through = prefs.relay_through;
+            self.settings.bootstrap = prefs.bootstrap;
+        }
+        (changed, changed && plan.restart_needed)
+    }
+
+
 
     // ---- TVs / Cast ----
 
@@ -3384,6 +4975,7 @@ impl PearTube {
             self.music_state.playing = false;
             self.music_queue.pause_for_video(pos, dur);
             self.music_queue.save();
+            self.push_music_state_to_account(true, cx);
         }
 
         let warm_key = entry.key.clone();
@@ -3438,7 +5030,7 @@ impl PearTube {
             PlayEvent::Minimize => this.minimize_player(window, cx),
             PlayEvent::DismissCast => this.close_cast_modal(cx),
             PlayEvent::Progress(id, key, pos, dur) => {
-                this.record_watch_progress(id.clone(), key.clone(), *pos, *dur);
+                this.record_watch_progress(id.clone(), key.clone(), *pos, *dur, false, cx);
             }
             PlayEvent::SwitchEntry(next_entry, pos_ms) => {
                 let target = next_entry.clone();
@@ -3493,7 +5085,7 @@ impl PearTube {
         if let Some(play) = self.minimized_video.take() {
             let (id, key, pos, dur) = play.read(cx).progress_snapshot();
             if dur > 0 {
-                self.record_watch_progress(id, key, pos, dur);
+                self.record_watch_progress(id, key, pos, dur, true, cx);
             }
             drop(play);
             self.player_events = None;
@@ -3843,6 +5435,50 @@ impl PearTube {
     }
 }
 
+impl Drop for PearTube {
+    fn drop(&mut self) {
+        if let Some(mut mig) = self.pending_local_migration.take() {
+            keychain::zeroize_string(&mut mig.mnemonic);
+        }
+        if self.vault.configured {
+            peartube::worker::lock_vault_if_running();
+        }
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn normalize_ts_ms(ts: u64) -> u64 {
+    if (1_000_000_000..100_000_000_000).contains(&ts) {
+        ts.saturating_mul(1000)
+    } else {
+        ts
+    }
+}
+
+fn local_device_name() -> String {
+    if let Ok(out) = std::process::Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "PearTube Mac".to_string())
+}
+
 async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
     let w = match worker() {
         Ok(w) => w,
@@ -3853,12 +5489,13 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
     };
     let mut events = w.subscribe();
     let _ = this.update(cx, |this, cx| {
-        if this.settings.has_sources() {
+        if this.settings.is_onboarded() {
             this.start(this.settings.clone(), cx);
         }
     });
     while let Some(mut event) = events.next().await {
         let mut needs_refresh = false;
+        let mut needs_account_sync = false;
         cx.background_executor().timer(Duration::from_millis(180)).await;
         loop {
             match event {
@@ -3870,6 +5507,27 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 Event::Cast(st) => {
                     let _ = this.update(cx, |this, cx| {
                         this.cast = st;
+                        cx.notify();
+                    });
+                }
+                Event::Vault(st) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.vault = st;
+                        cx.notify();
+                    });
+                }
+                Event::Account => {
+                    needs_account_sync = true;
+                }
+                Event::Pair(st) => {
+                    let _ = this.update(cx, |this, cx| {
+                        let active = st.active;
+                        this.pair_status = st;
+                        if active {
+                            this.ensure_pair_ttl_ticker(cx);
+                        } else {
+                            this.pair_ttl_tick = None;
+                        }
                         cx.notify();
                     });
                 }
@@ -3886,6 +5544,9 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 Ok(next) => event = next,
                 Err(_) => break,
             }
+        }
+        if needs_account_sync {
+            let _ = this.update(cx, |this, cx| this.sync_from_account(cx));
         }
         if needs_refresh {
             refresh(&this, cx).await;
@@ -3940,7 +5601,7 @@ async fn poll_network_status(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
         }
         let should_poll = this
             .read_with(cx, |this, _| {
-                this.settings.has_sources() && !matches!(this.screen, Screen::Play(_))
+                this.settings.is_onboarded() && !matches!(this.screen, Screen::Play(_))
             })
             .unwrap_or(false);
         if !should_poll {
@@ -3959,10 +5620,10 @@ async fn poll_network_status(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
 
 async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
     let Ok(w) = worker() else { return };
-    let (has_sources, playing) = this
-        .read_with(cx, |this, _| (this.settings.has_sources(), matches!(this.screen, Screen::Play(_))))
+    let (onboarded, playing) = this
+        .read_with(cx, |this, _| (this.settings.is_onboarded(), matches!(this.screen, Screen::Play(_))))
         .unwrap_or((false, false));
-    if !has_sources {
+    if !onboarded {
         return;
     }
     if playing {
@@ -3979,11 +5640,31 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
         });
         return;
     }
-    let result = futures_util::join!(w.status(), w.search(None), w.identity(false));
+    let result = futures_util::join!(
+        w.status(),
+        w.search(None),
+        w.identity(false),
+        w.vault_status(),
+        w.account_sync_status(),
+        w.pair_status()
+    );
     let mut count_changed = false;
     let _ = this.update(cx, |this, cx| {
         if let Ok(ident) = result.2 {
             this.identity = Some(ident);
+        }
+        if let Ok(vs) = result.3 {
+            this.vault = vs;
+        }
+        if let Ok(acc) = result.4 {
+            this.account_sync = acc;
+        }
+        if let Ok(ps) = result.5 {
+            let active = ps.active;
+            this.pair_status = ps;
+            if active {
+                this.ensure_pair_ttl_ticker(cx);
+            }
         }
         match (result.0, result.1) {
             (Ok(status), Ok(entries)) => {
@@ -3991,6 +5672,17 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 this.record_status_sample(status);
                 this.catalog = build_catalog(&entries);
                 this.entries = entries;
+                if !this.music_is_playing()
+                    && this.music_queue.apply_pending_remote_music_state(&this.entries)
+                {
+                    if this.music_audio.is_open() {
+                        this.music_audio.close();
+                        this.music_state = PlayerState::default();
+                        this.music_seek = None;
+                        this.music_tick = None;
+                    }
+                    this.music_queue.save();
+                }
                 this.prefetch_catalog_posters(cx);
             }
             (Err(err), _) | (_, Err(err)) => this.error = Some(err.into()),
@@ -4195,10 +5887,13 @@ impl Render for PearTube {
         }
         let is_video = matches!(self.screen, Screen::Play(_));
         let is_list = matches!(self.screen, Screen::List);
+        let is_welcome = matches!(self.screen, Screen::Welcome);
+        let is_settings = matches!(self.screen, Screen::Settings(_));
         if !is_list && let Some(mini) = &self.minimized_video {
             mini.update(cx, |p, _| p.hide_mini_frame());
         }
         let screen = match &self.screen {
+            Screen::Welcome => self.render_welcome(cx).into_any_element(),
             Screen::List => self.render_list(window, cx).into_any_element(),
             Screen::Settings(form) => self.render_settings(form, cx).into_any_element(),
             Screen::Play(play) => play.clone().into_any_element(),
@@ -4215,6 +5910,25 @@ impl Render for PearTube {
             .watch_cover_key
             .as_deref()
             .and_then(|key| self.render_watch_cover_modal(key, cx).map(IntoElement::into_any_element));
+        let migration_popup = self
+            .pending_local_migration
+            .as_ref()
+            .map(|mig| self.render_migration_modal(mig, cx).into_any_element());
+        let global_pair_banner = if !is_settings && !is_video {
+            self.pair_status
+                .pending_request
+                .as_ref()
+                .map(|req| {
+                    div()
+                        .bg(rgb(BG))
+                        .px_4()
+                        .pt_3()
+                        .child(render_pending_approval_card(req, self.pair_busy, "global-pair", cx))
+                        .into_any_element()
+                })
+        } else {
+            None
+        };
         let transparent_video = matches!(&self.screen, Screen::Play(play) if play.read(cx).has_picture());
         let video_mini_bar = if is_list {
             self.minimized_video
@@ -4229,7 +5943,7 @@ impl Render for PearTube {
         } else {
             None
         };
-        let music_dock = if !is_video {
+        let music_dock = if !is_video && !is_welcome {
             self.render_music_dock(cx).map(IntoElement::into_any_element)
         } else {
             None
@@ -4241,7 +5955,9 @@ impl Render for PearTube {
             .when(!transparent_root, |this| this.bg(rgb(BG)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
-                    if this.cast_modal.is_some() {
+                    if this.pending_local_migration.is_some() {
+                        this.cancel_local_migration(cx);
+                    } else if this.cast_modal.is_some() {
                         this.close_cast_modal(cx);
                     } else if this.add_modal.is_some() {
                         this.close_add_modal(cx);
@@ -4256,6 +5972,7 @@ impl Render for PearTube {
                     }
                 }
             }))
+            .when_some(global_pair_banner, |this, banner| this.child(banner))
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div().bg(rgb(BG)).px_4().pt_3().child(
@@ -4335,10 +6052,110 @@ impl Render for PearTube {
                     .child(screen)
                     .when_some(cover_popup, |this, popup| this.child(popup))
                     .when_some(add_popup, |this, popup| this.child(popup))
-                    .when_some(cast_popup, |this, popup| this.child(popup)),
+                    .when_some(cast_popup, |this, popup| this.child(popup))
+                    .when_some(migration_popup, |this, popup| this.child(popup)),
             )
             .when_some(video_mini_bar, |this, bar| this.child(bar))
             .when_some(remote_bar, |this, bar| this.child(bar))
             .when_some(music_dock, |this, dock| this.child(dock))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{
+        Entry, WatchProgress, normalize_loaded_watch_history, normalize_ts_ms, watch_progress_for,
+    };
+
+    #[test]
+    fn normalize_ts_ms_converts_seconds_and_preserves_ms_and_small_values() {
+        assert_eq!(normalize_ts_ms(0), 0);
+        assert_eq!(normalize_ts_ms(1001), 1001);
+        assert_eq!(normalize_ts_ms(1_700_000_000), 1_700_000_000_000);
+        assert_eq!(normalize_ts_ms(1_764_000_000_000), 1_764_000_000_000);
+    }
+
+    #[test]
+    fn normalize_loaded_watch_history_migrates_id_keys_and_seconds_to_entry_key_and_ms() {
+        let mut legacy = HashMap::new();
+        legacy.insert(
+            "imdb:tt0133093".to_string(),
+            WatchProgress {
+                entry_key: "chA/tt0133093".to_string(),
+                id: "imdb:tt0133093".to_string(),
+                position_ms: 42_000,
+                duration_ms: 120_000,
+                updated_at: 1_700_000_100,
+            },
+        );
+        legacy.insert(
+            "imdb:ttLegacyOnlyId".to_string(),
+            WatchProgress {
+                entry_key: String::new(),
+                id: String::new(),
+                position_ms: 15_000,
+                duration_ms: 60_000,
+                updated_at: 1_700_000_200,
+            },
+        );
+
+        let normalized = normalize_loaded_watch_history(legacy);
+        assert!(!normalized.contains_key("imdb:tt0133093"));
+        let migrated = normalized.get("chA/tt0133093").expect("migrated entry_key");
+        assert_eq!(migrated.entry_key, "chA/tt0133093");
+        assert_eq!(migrated.id, "imdb:tt0133093");
+        assert_eq!(migrated.updated_at, 1_700_000_100_000);
+
+        let id_only = normalized.get("imdb:ttLegacyOnlyId").expect("legacy id fallback");
+        assert_eq!(id_only.entry_key, "imdb:ttLegacyOnlyId");
+        assert_eq!(id_only.id, "imdb:ttLegacyOnlyId");
+        assert_eq!(id_only.updated_at, 1_700_000_200_000);
+    }
+
+    #[test]
+    fn watch_progress_for_prefers_entry_key_and_falls_back_to_id() {
+        let mut history = HashMap::new();
+        history.insert(
+            "chA/tt1".to_string(),
+            WatchProgress {
+                entry_key: "chA/tt1".to_string(),
+                id: "imdb:tt1".to_string(),
+                position_ms: 55_000,
+                duration_ms: 100_000,
+                updated_at: 1_700_000_300_000,
+            },
+        );
+        history.insert(
+            "imdb:tt1".to_string(),
+            WatchProgress {
+                entry_key: "imdb:tt1".to_string(),
+                id: "imdb:tt1".to_string(),
+                position_ms: 10_000,
+                duration_ms: 100_000,
+                updated_at: 1_700_000_100_000,
+            },
+        );
+
+        let entry_with_key = Entry {
+            key: "chA/tt1".to_string(),
+            id: "imdb:tt1".to_string(),
+            ..Entry::default()
+        };
+        assert_eq!(
+            watch_progress_for(&history, &entry_with_key).map(|p| p.position_ms),
+            Some(55_000)
+        );
+
+        let entry_unmigrated = Entry {
+            key: "chB/tt1".to_string(),
+            id: "imdb:tt1".to_string(),
+            ..Entry::default()
+        };
+        assert_eq!(
+            watch_progress_for(&history, &entry_unmigrated).map(|p| p.position_ms),
+            Some(10_000)
+        );
     }
 }

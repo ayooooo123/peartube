@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::api::{MetaSourceInfo, run_blocking};
 use crate::app::{PearTube, Screen};
 use crate::list::{column, format_bytes};
-use crate::theme::{ACCENT, CARD, DANGER, DIM, LINE};
+use crate::theme::{ACCENT, CARD, DANGER, DIM, LINE, WARN};
 
 pub struct SettingsForm {
     tracker: Entity<InputState>,
@@ -93,6 +93,10 @@ impl SettingsForm {
         self.cache_max_gb = gb;
     }
 
+    pub fn clear_mnemonic(&mut self, window: &mut Window, cx: &mut Context<PearTube>) {
+        self.mnemonic.update(cx, |inp, cx| inp.set_value("", window, cx));
+    }
+
     pub fn new(settings: &Settings, window: &mut Window, cx: &mut Context<PearTube>) -> Self {
         let advanced_open = !settings.relay_through.is_empty() || !settings.bootstrap.is_empty() || settings.private_routing;
         let meta_sources = settings.meta_sources.iter().map(|s| meta_info_from_saved(s)).collect();
@@ -151,7 +155,7 @@ impl PearTube {
     pub fn render_settings(&self, form: &SettingsForm, cx: &mut Context<Self>) -> impl IntoElement {
         let bank = &self.bank;
         let adv = form.advanced_open;
-        let first_run = !self.settings.has_sources();
+        let first_run = !self.settings.is_onboarded();
 
         v_flex()
             .size_full()
@@ -162,10 +166,19 @@ impl PearTube {
                             .justify_between()
                             .items_center()
                             .min_h(px(32.))
-                            .child(div().text_xl().font_weight(FontWeight::BOLD).child(if first_run { "Welcome to PearTube" } else { "Settings" }))
-                            .when(!first_run, |this| {
-                                this.child(Button::new("cancel").ghost().label("Close").on_click(cx.listener(|this, _, _, cx| this.show_list(cx))))
-                            }),
+                            .child(div().text_xl().font_weight(FontWeight::BOLD).child(if first_run { "Manual Setup" } else { "Settings" }))
+                            .child(
+                                Button::new("cancel")
+                                    .ghost()
+                                    .label(if first_run { "Back to Welcome" } else { "Close" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if first_run {
+                                            this.show_welcome(cx);
+                                        } else {
+                                            this.show_list(cx);
+                                        }
+                                    })),
+                            ),
                     ),
                 ),
             )
@@ -175,6 +188,7 @@ impl PearTube {
                         .py_6()
                         .gap_4()
                         .when_some(form.error.clone(), |this, error| this.child(inline_error(error)))
+                        .when(!first_run, |this| this.child(self.render_account_devices_card(cx)))
                         .child(card_section(
                             "Channels & Account",
                             "Follow creator channels, connect a primary channel key, or link your 12-word recovery phrase.",
@@ -199,6 +213,98 @@ impl PearTube {
                                         .child(Textarea::new(&form.sources)),
                                 ),
                         ))
+                        .when(!first_run || self.vault.configured, |this| {
+                            let vault = &self.vault;
+                            let busy = self.vault_busy;
+                            let status_text = if !vault.configured {
+                                "Not enabled — recovery phrase is stored unencrypted on this Mac.".to_string()
+                            } else if vault.locked {
+                                if vault.pending_count > 0 {
+                                    format!(
+                                        "Locked (keys cleared from memory · {} sealed updates pending)",
+                                        vault.pending_count
+                                    )
+                                } else {
+                                    "Locked — secret keys are cleared from memory.".to_string()
+                                }
+                            } else {
+                                let labels = vault
+                                    .slots
+                                    .iter()
+                                    .map(|s| s.label.as_str())
+                                    .filter(|l| !l.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                if labels.is_empty() {
+                                    "Unlocked — protected in macOS Keychain.".to_string()
+                                } else {
+                                    format!("Unlocked · {labels}")
+                                }
+                            };
+                            let status_color = if !vault.configured {
+                                DIM
+                            } else if vault.locked {
+                                WARN
+                            } else {
+                                ACCENT
+                            };
+                            this.child(card_section(
+                                "Vault & Keychain Lock",
+                                "Encrypts your 12-word recovery phrase in vault.enc using Touch ID / macOS Keychain and clears keys from RAM on lock or quit.",
+                                v_flex()
+                                    .gap_3()
+                                    .when_some(self.vault_error.clone(), |t, err| t.child(inline_error(err)))
+                                    .child(div().text_xs().text_color(rgb(status_color)).child(status_text))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .when(!vault.configured, |t| {
+                                                t.child(
+                                                    Button::new("vault-enable-keychain")
+                                                        .small()
+                                                        .primary()
+                                                        .disabled(busy)
+                                                        .label(if busy {
+                                                            "Encrypting…"
+                                                        } else {
+                                                            "Enable Touch ID / Keychain Lock"
+                                                        })
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.enable_keychain_vault(window, cx);
+                                                        })),
+                                                )
+                                            })
+                                            .when(vault.configured && vault.locked, |t| {
+                                                t.child(
+                                                    Button::new("vault-unlock-keychain")
+                                                        .small()
+                                                        .primary()
+                                                        .disabled(busy)
+                                                        .label(if busy {
+                                                            "Unlocking…"
+                                                        } else {
+                                                            "Unlock with Touch ID / Keychain"
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.unlock_keychain_vault(cx);
+                                                        })),
+                                                )
+                                            })
+                                            .when(vault.configured && !vault.locked, |t| {
+                                                t.child(
+                                                    Button::new("vault-lock-now")
+                                                        .ghost()
+                                                        .small()
+                                                        .disabled(busy)
+                                                        .label(if busy { "Locking…" } else { "Lock Now" })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.lock_vault_now(cx);
+                                                        })),
+                                                )
+                                            }),
+                                    ),
+                            ))
+                        })
                         .when(!first_run, |this| {
                             this.child(card_section(
                                 "Playback & MIDI",
@@ -400,6 +506,8 @@ impl PearTube {
     }
 
     fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let require_channel = !self.settings.is_onboarded();
+        let prev_sources = self.settings.sources.clone();
         let Screen::Settings(form) = &mut self.screen else { return };
         let tracker = form.tracker.read(cx).value();
         let mnemonic = form.mnemonic.read(cx).value();
@@ -429,11 +537,15 @@ impl PearTube {
 
         cx.spawn(async move |this, cx| {
             let normalized = match worker() {
-                Ok(w) => w.normalize_settings(raw, true).await,
+                Ok(w) => w.normalize_settings(raw, require_channel).await,
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
-                match normalized.and_then(|new| new.save().map(|()| new)) {
+                let saved = normalized.and_then(|mut new| {
+                    new.onboarding_completed = true;
+                    new.save().map(|()| new)
+                });
+                match saved {
                     Err(err) => {
                         if let Screen::Settings(form) = &mut this.screen {
                             form.error = Some(err.into());
@@ -441,6 +553,7 @@ impl PearTube {
                         }
                     }
                     Ok(new) => {
+                        this.push_settings_to_account(&prev_sources, &new, cx);
                         this.settings = new.clone();
                         this.status = None;
                         this.entries.clear();
@@ -537,6 +650,8 @@ impl PearTube {
         cx.notify();
 
         let sent_password = password.as_ref().is_some_and(|p| !p.is_empty());
+        let sync_user = user.clone();
+        let sync_pass = password.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || {
                 client.save_soulseek_settings(&user, password.as_deref(), share, uses_legacy)
@@ -547,10 +662,12 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                let mut saved_ok = false;
                 if let Screen::Settings(form) = &mut this.screen {
                     form.slsk_busy = false;
                     match outcome {
                         Ok(updated) => {
+                            saved_ok = true;
                             form.slsk_password_set = updated.password_set || sent_password;
                             form.slsk_share = updated.share;
                             form.slsk_uses_slsk_keys = updated.uses_slsk_keys;
@@ -565,6 +682,9 @@ impl PearTube {
                         }
                     }
                     cx.notify();
+                }
+                if saved_ok {
+                    this.push_soulseek_to_account(sync_user, sync_pass, share, cx);
                 }
             });
         })

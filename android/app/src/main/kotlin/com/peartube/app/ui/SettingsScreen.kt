@@ -33,6 +33,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -45,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -57,8 +59,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.MainActivity
 import com.peartube.app.PodcastImportFormat
 import com.peartube.app.ShareImportMode
+import com.peartube.app.findFragmentActivity
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -86,6 +90,12 @@ fun SettingsScreen(model: AppModel) {
     val bankSelected by model.soundFontSelected.collectAsState()
     val bankBusy by model.soundFontBusy.collectAsState()
     val bankError by model.soundFontError.collectAsState()
+    val identity by model.identity.collectAsState()
+    val accountSync by model.accountSyncStatus.collectAsState()
+    val pairBusy by model.pairBusy.collectAsState()
+    val vault by model.vaultStatus.collectAsState()
+    val vaultBusy by model.vaultBusy.collectAsState()
+    val vaultError by model.vaultError.collectAsState()
     val soulseek by model.soulseekSettings.collectAsState()
     val soulseekBusy by model.soulseekBusy.collectAsState()
     val soulseekError by model.soulseekError.collectAsState()
@@ -101,11 +111,17 @@ fun SettingsScreen(model: AppModel) {
     var slskShare by rememberSaveable { mutableStateOf(soulseek.sharePublicMusic) }
     var slskInitialized by remember { mutableStateOf(false) }
 
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         model.refreshSoulseekSettings()
         model.refreshMetaSources()
+    }
+    LaunchedEffect(settings.mnemonic, vault.configured) {
+        if (vault.configured && settings.mnemonic.isEmpty()) {
+            mnemonic = ""
+        }
     }
     LaunchedEffect(soulseek) {
         if (!slskInitialized || (slskUser.isEmpty() && soulseek.username.isNotEmpty())) {
@@ -227,6 +243,139 @@ fun SettingsScreen(model: AppModel) {
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     Text(err, color = Danger, fontSize = 13.sp)
+                }
+            }
+
+            // Account & Devices
+            SettingsGroupCard {
+                Text("Account & Devices", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                val syncStatusLine = when {
+                    vault.configured && vault.locked -> "Vault locked · Unlock to sync across devices."
+                    accountSync.open -> buildString {
+                        append("Encrypted sync active · ")
+                        append("${accountSync.recordCount} record")
+                        if (accountSync.recordCount != 1) append("s")
+                        if (accountSync.authenticatedPeers > 0) {
+                            append(" · ${accountSync.authenticatedPeers} peer")
+                            if (accountSync.authenticatedPeers != 1) append("s")
+                        }
+                    }
+                    else -> "Link your phones, computer, and home relay with a 5-minute QR invite."
+                }
+                val syncStatusColor = when {
+                    vault.configured && vault.locked -> Warn
+                    accountSync.open -> Accent
+                    else -> Dim
+                }
+                Text(
+                    text = syncStatusLine,
+                    color = syncStatusColor,
+                    fontSize = 13.sp,
+                )
+                val linkedWriters = identity?.writers.orEmpty()
+                val channelKey = identity?.channel.orEmpty()
+                if (linkedWriters.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Linked devices", color = Dim, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        linkedWriters.forEach { writer ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(ControlShape)
+                                    .background(CardElevated)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    val label = writer.alias.ifBlank { "Device ${writer.key.take(8)}" }
+                                    Text(
+                                        text = if (writer.selfDevice) "$label (this device)" else label,
+                                        color = Ink,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = "${writer.role} · ${writer.key.take(10)}…",
+                                        color = Dim,
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                                if (writer.key != channelKey && !writer.selfDevice) {
+                                    TextButton(onClick = { model.revokeLinkedWriter(writer.key) }) {
+                                        Text("Remove", color = Danger, fontSize = 13.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                PrimaryBrandButton(
+                    text = if (pairBusy) "Preparing invite…" else "Add a device",
+                    icon = DevicesIcon,
+                    enabled = !pairBusy,
+                    onClick = { model.startAddDevice() },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                QuietActionButton(
+                    text = "Link to another device",
+                    icon = QrCodeScannerIcon,
+                    enabled = !pairBusy,
+                    onClick = { model.openLinkDeviceSheet() },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            // Vault & Biometric Lock
+            SettingsGroupCard {
+                Text("Vault & Biometric Lock", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                val vaultStateLine = when {
+                    !vault.configured -> "Not configured — recovery phrase is not yet protected by hardware lock."
+                    vault.locked -> "Locked — secret keys wiped from memory. Public playback continues normally."
+                    else -> "Unlocked — protected by Android Keystore biometrics / PIN."
+                }
+                val vaultStateColor = when {
+                    !vault.configured -> Dim
+                    vault.locked -> Warn
+                    else -> Accent
+                }
+                Text(
+                    text = vaultStateLine,
+                    color = vaultStateColor,
+                    fontSize = 13.sp,
+                )
+                if (vault.configured && vault.pendingCount > 0) {
+                    Hint("${vault.pendingCount} sealed update${if (vault.pendingCount == 1) "" else "s"} queued while locked.")
+                }
+                vaultError?.let { Text(it, color = Danger, fontSize = 13.sp) }
+                val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
+                when {
+                    !vault.configured || (!vault.locked && !model.vaultKeychain.hasStoredKey()) -> {
+                        PrimaryLightButton(
+                            text = if (vaultBusy) "Protecting…" else "Protect vault with Biometrics / PIN",
+                            icon = LockIcon,
+                            enabled = !vaultBusy && activity != null,
+                            onClick = { activity?.let(model::enableBiometricVault) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    vault.locked -> {
+                        PrimaryBrandButton(
+                            text = if (vaultBusy) "Unlocking…" else "Unlock with Biometrics / PIN",
+                            icon = LockOpenIcon,
+                            enabled = !vaultBusy && activity != null,
+                            onClick = { activity?.let(model::unlockVaultWithBiometrics) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    else -> {
+                        QuietActionButton(
+                            text = if (vaultBusy) "Locking…" else "Lock now",
+                            icon = LockIcon,
+                            enabled = !vaultBusy,
+                            onClick = model::lockVaultNow,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
 

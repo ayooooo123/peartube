@@ -283,6 +283,520 @@ struct CastReceiver: Identifiable {
     var openAuth: Bool { json.string("auth") == "none" }
 }
 
+struct VaultSlotInfo: Identifiable, Hashable {
+    var id: String
+    var kind: String
+    var label: String
+    var createdAt: Double
+    var kdf: String
+
+    init(_ j: [String: Any]) {
+        id = j.string("id")
+        kind = j.string("kind")
+        label = j.string("label")
+        createdAt = j.number("createdAt")
+        kdf = j.string("kdf")
+    }
+}
+
+struct VaultStatus: Equatable {
+    var configured = false
+    var locked = false
+    var channelKey = ""
+    var ownerPublicKey = ""
+    var sealPublicKey = ""
+    var slots: [VaultSlotInfo] = []
+    var pendingCount = 0
+
+    init() {}
+    init(_ j: [String: Any]) {
+        configured = j.flag("configured")
+        locked = j.flag("locked")
+        channelKey = j.string("channelKey")
+        ownerPublicKey = j.string("ownerPublicKey")
+        sealPublicKey = j.string("sealPublicKey")
+        slots = j.objects("slots").map(VaultSlotInfo.init)
+        pendingCount = Int(j.number("pendingCount"))
+    }
+}
+
+struct AccountSyncStatus: Equatable {
+    var open = false
+    var writable = false
+    var blindMirror = false
+    var accountKey = ""
+    var peers = 0
+    var recordCount = 0
+    var lastSyncAt: Double = 0
+
+    init() {}
+    init(_ j: [String: Any]) {
+        open = j.flag("open")
+        writable = j.flag("writable")
+        blindMirror = j.flag("blindMirror")
+        accountKey = j.string("accountKey")
+        if j["authenticatedPeers"] != nil {
+            peers = Int(j.number("authenticatedPeers"))
+        } else {
+            peers = Int(j.number("peers"))
+        }
+        recordCount = Int(j.number("recordCount"))
+        lastSyncAt = j.number("lastSyncAt")
+    }
+}
+
+struct AccountState {
+    var sources: [SourceSpec] = []
+    var watchHistory: [String: WatchProgress] = [:]
+    var musicState: [String: Any]?
+    var discoverCreators: [[String: Any]] = []
+    var accessKeys: [String: [String: Any]] = [:]
+    var soulseek: [String: Any]?
+    var visitedShelves: [[String: Any]] = []
+    var networkPrefs: [String: Any]?
+    var raw: [String: Any] = [:]
+
+    init() {}
+    init(_ j: [String: Any]) {
+        sources = j.objects("sources").map(SourceSpec.init).filter { !$0.key.isEmpty }
+        var wh: [String: WatchProgress] = [:]
+        for (k, rawVal) in j.object("watchHistory") {
+            guard let dict = rawVal as? [String: Any] else { continue }
+            let entryKey = dict.string("key").isEmpty ? k : dict.string("key")
+            guard !entryKey.isEmpty else { continue }
+            wh[entryKey] = WatchProgress(
+                positionMs: dict.number("positionMs"),
+                durationMs: dict.number("durationMs"),
+                updatedAt: dict.number("updatedAt")
+            )
+        }
+        watchHistory = wh
+        let ms = j.object("musicState")
+        musicState = ms.isEmpty ? nil : ms
+        discoverCreators = j.objects("discoverCreators")
+        var ak: [String: [String: Any]] = [:]
+        for (k, rawVal) in j.object("accessKeys") {
+            if let dict = rawVal as? [String: Any] { ak[k] = dict }
+        }
+        accessKeys = ak
+        let slsk = j.object("soulseek")
+        soulseek = slsk.isEmpty ? nil : slsk
+        visitedShelves = j.objects("visitedShelves")
+        let np = j.object("networkPrefs")
+        networkPrefs = np.isEmpty ? nil : np
+        raw = j.object("raw")
+    }
+}
+
+struct OpenURIResult {
+    var action = ""
+    var channel = ""
+    var epoch = 0
+    var key = ""
+    var source: SourceSpec?
+    var entry: MediaEntry?
+    var receiverId = ""
+
+    init() {}
+    init(_ j: [String: Any]) {
+        action = j.string("action")
+        channel = j.string("channel")
+        epoch = Int(j.number("epoch"))
+        key = j.string("key")
+        let src = j.object("source")
+        source = src.isEmpty ? nil : SourceSpec(src)
+        let ent = j.object("entry")
+        entry = ent.isEmpty ? nil : MediaEntry(ent)
+        receiverId = j.object("receiver").string("id")
+    }
+}
+
+struct AccountMusicState: Equatable {
+    var trackKey = ""
+    var queueKeys: [String] = []
+    var order: [Int] = []
+    var index = 0
+    var positionMs: Double = 0
+    var sourceLabel = ""
+    var shuffle = false
+    var repeatMode: RepeatMode = .off
+    var pausedForVideo = false
+    var finished = false
+    var updatedAt: Double = 0
+
+    init() {}
+    init(_ j: [String: Any]) {
+        trackKey = j.string("trackKey")
+        let rawQueue = (j["queueKeys"] as? [Any])?.compactMap { $0 as? String } ?? []
+        queueKeys = rawQueue.isEmpty && !trackKey.isEmpty ? [trackKey] : rawQueue
+        order = (j["order"] as? [NSNumber])?.map(\.intValue) ?? []
+        index = max(0, Int(j.number("index")))
+        positionMs = max(0, j.number("positionMs"))
+        sourceLabel = j.string("sourceLabel")
+        shuffle = j.flag("shuffle")
+        repeatMode = RepeatMode(rawValue: j.string("repeatMode")) ?? .off
+        pausedForVideo = j.flag("pausedForVideo")
+        finished = j.flag("finished")
+        updatedAt = j.number("updatedAt")
+    }
+
+    func toPersistedMusicState() -> PersistedMusicState {
+        let resolvedKeys = queueKeys.isEmpty && !trackKey.isEmpty ? [trackKey] : queueKeys
+        return PersistedMusicState(
+            queueKeys: resolvedKeys,
+            order: order,
+            index: index,
+            positionMs: positionMs,
+            sourceLabel: sourceLabel,
+            shuffle: shuffle,
+            repeatMode: repeatMode,
+            pausedForVideo: pausedForVideo,
+            finished: finished,
+            updatedAt: updatedAt
+        )
+    }
+}
+
+struct AccountMergePlan {
+    struct SourceAliasUpdate: Equatable {
+        var key: String
+        var alias: String
+    }
+
+    struct SourcesPlan: Equatable {
+        var add: [SourceSpec] = []
+        var updateAlias: [SourceAliasUpdate] = []
+        var remove: [String] = []
+
+        init() {}
+        init(_ j: [String: Any]) {
+            add = j.objects("add").map(SourceSpec.init).filter { !$0.key.isEmpty }
+            updateAlias = j.objects("updateAlias").compactMap { item in
+                let k = item.string("key")
+                guard !k.isEmpty else { return nil }
+                return SourceAliasUpdate(key: k, alias: item.string("alias"))
+            }
+            remove = (j["remove"] as? [Any])?.compactMap { $0 as? String }.filter { !$0.isEmpty } ?? []
+        }
+    }
+
+    struct WatchHistoryPut {
+        var entryKey: String
+        var id: String
+        var progress: WatchProgress
+    }
+
+    struct WatchHistoryPlan {
+        var put: [WatchHistoryPut] = []
+        var remove: [String] = []
+
+        init() {}
+        init(_ j: [String: Any]) {
+            put = j.objects("put").compactMap { item in
+                let rawEntryKey = item.string("entryKey")
+                let fallbackKey = item.string("key")
+                let entryKey = rawEntryKey.isEmpty ? fallbackKey : rawEntryKey
+                guard !entryKey.isEmpty else { return nil }
+                let id = item.string("id")
+                return WatchHistoryPut(
+                    entryKey: entryKey,
+                    id: id.isEmpty ? entryKey : id,
+                    progress: WatchProgress(
+                        positionMs: max(0, item.number("positionMs")),
+                        durationMs: max(0, item.number("durationMs")),
+                        updatedAt: item.number("updatedAt")
+                    )
+                )
+            }
+            remove = (j["remove"] as? [Any])?.compactMap { $0 as? String }.filter { !$0.isEmpty } ?? []
+        }
+    }
+
+    struct MusicStatePlan: Equatable {
+        var apply: AccountMusicState?
+        var deferred = false
+
+        init() {}
+        init(_ j: [String: Any]) {
+            if let applyObj = j["apply"] as? [String: Any], !applyObj.isEmpty {
+                apply = AccountMusicState(applyObj)
+            }
+            deferred = j.flag("deferred")
+        }
+    }
+
+    struct DiscoverCreatorFollow: Equatable {
+        var source: String
+        var id: String
+        var name: String
+        var url: String
+        var handle: String
+        var addedAt: Double
+    }
+
+    struct DiscoverCreatorRemove: Equatable {
+        var key: String
+        var source: String
+        var id: String
+        var url: String
+    }
+
+    struct DiscoverCreatorsPlan: Equatable {
+        var follow: [DiscoverCreatorFollow] = []
+        var remove: [DiscoverCreatorRemove] = []
+
+        init() {}
+        init(_ j: [String: Any]) {
+            follow = j.objects("follow").map { item in
+                DiscoverCreatorFollow(
+                    source: item.string("source"),
+                    id: item.string("id"),
+                    name: item.string("name"),
+                    url: item.string("url"),
+                    handle: item.string("handle"),
+                    addedAt: item.number("addedAt")
+                )
+            }
+            remove = j.objects("remove").map { item in
+                DiscoverCreatorRemove(
+                    key: item.string("key"),
+                    source: item.string("source"),
+                    id: item.string("id"),
+                    url: item.string("url")
+                )
+            }
+        }
+    }
+
+    struct AccessKeyAdd: Equatable {
+        var id: String
+        var channel: String
+        var epoch: Int
+        var key: String
+        var passUri: String
+        var updatedAt: Double
+    }
+
+    struct AccessKeysPlan: Equatable {
+        var add: [AccessKeyAdd] = []
+        var remove: [String] = []
+
+        init() {}
+        init(_ j: [String: Any]) {
+            add = j.objects("add").compactMap { item in
+                let channel = item.string("channel").lowercased()
+                let epoch = Int(item.number("epoch"))
+                let key = item.string("key").lowercased()
+                let passUri = item.string("passUri")
+                let rawId = item.string("id")
+                let id = rawId.isEmpty ? "\(channel):\(epoch)" : rawId.lowercased()
+                guard !channel.isEmpty, epoch >= 1, !key.isEmpty, !passUri.isEmpty else { return nil }
+                return AccessKeyAdd(
+                    id: id,
+                    channel: channel,
+                    epoch: epoch,
+                    key: key,
+                    passUri: passUri,
+                    updatedAt: item.number("updatedAt")
+                )
+            }
+            remove = (j["remove"] as? [Any])?.compactMap { ($0 as? String)?.lowercased() }.filter { !$0.isEmpty } ?? []
+        }
+    }
+
+    struct SoulseekApply: Equatable {
+        var username: String
+        var password: String?
+        var server: String
+        var sharePublicMusic: Bool
+        var updatedAt: Double
+    }
+
+    struct SoulseekPlan: Equatable {
+        var apply: SoulseekApply?
+
+        init() {}
+        init(_ j: [String: Any]) {
+            guard let obj = j["apply"] as? [String: Any], !obj.isEmpty else { return }
+            let username = obj.string("username")
+            guard !username.isEmpty else { return }
+            let rawPass = obj.string("password")
+            apply = SoulseekApply(
+                username: username,
+                password: rawPass.isEmpty ? nil : rawPass,
+                server: obj.string("server"),
+                sharePublicMusic: obj.flag("sharePublicMusic"),
+                updatedAt: obj.number("updatedAt")
+            )
+        }
+    }
+
+    struct VisitedShelvesPlan: Equatable {
+        var list: [VisitedShelf] = []
+        var changed = false
+
+        init() {}
+        init(_ j: [String: Any]) {
+            changed = j.flag("changed")
+            list = j.objects("list").compactMap { item in
+                let peer = item.string("peer").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !peer.isEmpty else { return nil }
+                return VisitedShelf(
+                    peer: peer,
+                    visitedAt: item.number("visitedAt"),
+                    trackCount: (item["trackCount"] as? NSNumber)?.intValue,
+                    folderCount: (item["folderCount"] as? NSNumber)?.intValue
+                )
+            }
+        }
+    }
+
+    struct NetworkPrefsApply: Equatable {
+        var privateRouting: Bool
+        var relayThrough: [String]
+        var bootstrap: [String]
+        var updatedAt: Double
+    }
+
+    struct NetworkPrefsPlan: Equatable {
+        var apply: NetworkPrefsApply?
+        var restartNeeded = false
+
+        init() {}
+        init(_ j: [String: Any]) {
+            restartNeeded = j.flag("restartNeeded")
+            guard let obj = j["apply"] as? [String: Any], !obj.isEmpty else { return }
+            apply = NetworkPrefsApply(
+                privateRouting: obj.flag("privateRouting"),
+                relayThrough: (obj["relayThrough"] as? [Any])?.compactMap { $0 as? String } ?? [],
+                bootstrap: (obj["bootstrap"] as? [Any])?.compactMap { $0 as? String } ?? [],
+                updatedAt: obj.number("updatedAt")
+            )
+        }
+    }
+
+    var sources = SourcesPlan()
+    var watchHistory = WatchHistoryPlan()
+    var musicState = MusicStatePlan()
+    var discoverCreators = DiscoverCreatorsPlan()
+    var accessKeys = AccessKeysPlan()
+    var soulseek = SoulseekPlan()
+    var visitedShelves = VisitedShelvesPlan()
+    var networkPrefs = NetworkPrefsPlan()
+
+    init() {}
+    init(_ j: [String: Any]) {
+        sources = SourcesPlan(j.object("sources"))
+        watchHistory = WatchHistoryPlan(j.object("watchHistory"))
+        musicState = MusicStatePlan(j.object("musicState"))
+        discoverCreators = DiscoverCreatorsPlan(j.object("discoverCreators"))
+        accessKeys = AccessKeysPlan(j.object("accessKeys"))
+        soulseek = SoulseekPlan(j.object("soulseek"))
+        visitedShelves = VisitedShelvesPlan(j.object("visitedShelves"))
+        networkPrefs = NetworkPrefsPlan(j.object("networkPrefs"))
+    }
+}
+
+struct PairPendingRequest: Equatable, Identifiable {
+    var requestId: String
+    var deviceName: String
+    var sasCode: String
+    var channelWriterKey: String
+    var id: String { requestId }
+
+    init(requestId: String = "", deviceName: String = "", sasCode: String = "", channelWriterKey: String = "") {
+        self.requestId = requestId
+        self.deviceName = deviceName
+        self.sasCode = sasCode
+        self.channelWriterKey = channelWriterKey
+    }
+
+    init?(_ j: [String: Any]?) {
+        guard let j, !j.isEmpty else { return nil }
+        let reqId = j.string("requestId")
+        guard !reqId.isEmpty else { return nil }
+        requestId = reqId
+        let name = j.string("deviceName")
+        deviceName = name.isEmpty ? "New Device" : name
+        sasCode = j.string("sasCode")
+        let cwk = j.string("channelWriterKey")
+        channelWriterKey = cwk.isEmpty ? j.string("writerKey") : cwk
+    }
+}
+
+struct PairJoining: Equatable {
+    var sasCode: String
+    var deviceName: String
+    var startedAt: Double
+
+    init(sasCode: String = "", deviceName: String = "", startedAt: Double = 0) {
+        self.sasCode = sasCode
+        self.deviceName = deviceName
+        self.startedAt = startedAt
+    }
+
+    init?(_ j: [String: Any]?) {
+        guard let j, !j.isEmpty else { return nil }
+        let sas = j.string("sasCode")
+        guard !sas.isEmpty else { return nil }
+        sasCode = sas
+        deviceName = j.string("deviceName")
+        startedAt = j.number("startedAt")
+    }
+}
+
+struct PairStatus: Equatable {
+    var active = false
+    var sessionId = ""
+    var uri = ""
+    var code = ""
+    var expiresAt: Double = 0
+    var pendingRequest: PairPendingRequest?
+    var joining: PairJoining?
+
+    init() {}
+    init(_ j: [String: Any]) {
+        active = j.flag("active")
+        sessionId = j.string("sessionId")
+        uri = j.string("uri")
+        code = j.string("code")
+        expiresAt = j.number("expiresAt")
+        pendingRequest = PairPendingRequest(j["pendingRequest"] as? [String: Any])
+        joining = PairJoining(j["joining"] as? [String: Any])
+    }
+}
+
+struct PairJoinResult: Equatable {
+    var paired = false
+    var sasCode = ""
+    var mnemonic = ""
+    var channelKey = ""
+    var accountKey = ""
+    var inviterName = ""
+    var reopenNeeded = false
+
+    init() {}
+    init(_ j: [String: Any]) {
+        paired = j.flag("paired")
+        sasCode = j.string("sasCode")
+        mnemonic = j.string("mnemonic")
+        channelKey = j.string("channelKey")
+        accountKey = j.string("accountKey")
+        inviterName = j.string("inviterName")
+        reopenNeeded = j.flag("reopenNeeded")
+    }
+}
+
+struct PendingLocalMigration: Identifiable, Equatable {
+    let id = UUID()
+    let mnemonic: String
+    let channelKey: String
+    let accountKey: String
+    let inviterName: String
+    let localItemCount: Int
+    let previousChannelKey: String
+}
+
 struct AppStorage {
     let root: URL
     let trackers: URL

@@ -18,6 +18,7 @@ import { createMetaMirror } from '../src/meta-mirror.js'
 import { send as fetchArt } from '../src/art.js'
 import { identify, posterUrl, backdropUrl, ubitInfo, downloadPage } from '../src/identify.js'
 import { API_PORT } from '../src/protocol.js'
+import { readRelayEnvVmk } from '../src/vault.js'
 
 const env = process.env
 // A flag env var: unset, empty, `0` and `false` are off.
@@ -278,6 +279,7 @@ async function start () {
     storage,
     keyPair: relayKeyPair(storage),
     tracker: cfg('channel') || null,
+    vaultKey: readRelayEnvVmk(env) || null,
     sources: loadSavedSources(),
     allowedPeers: list(cfg('allowedPeers')),
     // The blob server stays on loopback; clients stream through /v1/blob on the API port.
@@ -306,6 +308,7 @@ async function start () {
   }
   state.fallbackStatus.tracker = node.status().tracker
   state.node = node
+  node.setCacheMaxBytes(cfg('cacheMaxGb') * 1e9)
   const savedLocalMeta = readSavedMetaChannelKey()
   if (savedLocalMeta) await node.meta?.addSource?.(savedLocalMeta).catch(err => { void err })
   node.serveSearch(searchServe())
@@ -509,32 +512,22 @@ state.applySettings = changed => serial(async () => {
       assertRunning()
     }
     // "Convert at every start": turning it on converts now, as a start would. Off only skips later starts.
-    if (has('rechunk') && cfg('rechunk')) {
-      await mirrorStarting
-      assertRunning()
-      state.mirror?.run('blob-rechunk').catch(() => {})
-    }
+    if (has('rechunk') && cfg('rechunk')) { await mirrorStarting; assertRunning(); state.mirror?.run('blob-rechunk').catch(() => {}) }
     if (has('feeds', 'replicate', 'replicateSources', 'replicateFreeGb', 'replicateMbps', 'globalSearch', 'slskUser', 'slskPass', 'slskServer')) {
-      await mirrorStarting
-      assertRunning()
-      state.mirror?.configure(mirrorConfig())
+      await mirrorStarting; assertRunning(); state.mirror?.configure(mirrorConfig())
     }
     if (has('globalSearch')) node.serveSearch(searchServe())
     if (has('metaSources') && node.meta) {
       const want = new Set(cfg('metaSources'))
-      for (const s of node.meta.listSources()) {
-        if (!want.has(s.key) && !s.writable) await node.meta.removeSource(s.key)
-      }
+      for (const s of node.meta.listSources()) { if (!want.has(s.key) && !s.writable) await node.meta.removeSource(s.key) }
       for (const key of want) await node.meta.addSource(key)
     }
     if (has('p2pOnlyMetadata')) node.meta?.setP2pOnly?.(cfg('p2pOnlyMetadata'))
     if (has('seedFullMetadata')) node.meta?.setSeedFull?.(cfg('seedFullMetadata'))
     if (has('autoMirrorMetadata', 'p2pOnlyMetadata') && cfg('autoMirrorMetadata')) triggerAutoMirrorMetadata()
     if (has('lan', 'lanHost')) {
-      await state.cast.setLanHost(lanHost()).catch(() => {})
-      assertRunning()
-      await node.setLan(lanFactory())
-      assertRunning()
+      await state.cast.setLanHost(lanHost()).catch(() => {}); assertRunning()
+      await node.setLan(lanFactory()); assertRunning()
     }
   }
   await applyGuard()

@@ -1,9 +1,10 @@
 import { createServer, request as httpRequest } from 'node:http'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import b4a from 'b4a'
 import { page } from './ui.js'
+import { qrSvg } from './qr.js'
 import { mediaInfo, resolutionLabel } from './resolution.js'
 import { handleArtRequest, handleLegacyArtRequest, handleMetaApiRoute } from './meta-http.js'
 import { MEDIA_FILE, ipv6Groups, mediaFormat, parseUri, safeEqual } from './protocol.js'
@@ -25,7 +26,7 @@ const CORS = {
   'access-control-allow-headers': 'content-type, authorization, range',
   'access-control-expose-headers': 'content-length, content-range, accept-ranges, content-disposition'
 }
-const ownerPath = path => path === '/v1/settings' || path === '/v1/restart' || path.startsWith('/v1/identity') || path.startsWith('/v1/discover')
+const ownerPath = path => path === '/v1/settings' || path === '/v1/restart' || path.startsWith('/v1/identity') || path.startsWith('/v1/vault') || path.startsWith('/v1/account') || path.startsWith('/v1/pair') || path.startsWith('/v1/discover')
 const isWrite = req => req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE'
 // On an open LAN relay (no token), a DNS-rebound page can send matching `Host` and `Origin` (`evil.example:8174`)
 // to `127.0.0.1` or `10.x`. Only an IP literal, `localhost` or `.local` counts as the relay's own host without a token.
@@ -89,7 +90,7 @@ function readStream (host, port, search, start, end) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => req.destroy(new Error('Stream read timed out')), 4000)
     const fail = err => { clearTimeout(timer); reject(err) }
-    const req = httpRequest({ host, port, path: '/' + search, headers: { range: `bytes=${start}-${end}` } }, res => {
+    const req = httpRequest({ host, port, path: '/' + search, headers: { range: `bytes=${start}-${end}`, 'x-peartube-probe': '1' } }, res => {
       if (res.statusCode !== 206) { res.destroy(); fail(new Error(`Stream read returned ${res.statusCode}`)); return }
       const chunks = []
       res.on('data', chunk => chunks.push(chunk))
@@ -164,7 +165,22 @@ export function createApi (state) {
     mediaInfos.set(search, record)
     return record.promise
   }
+  async function isHeldOrOpen (n, entry, streamUrl) {
+    if (mediaInfos.get(new URL(streamUrl).search)?.info) return true
+    if (n.entryHealth(entry).open) return true
+    return (await n.heldBytes(entry)) >= entry.size
+  }
+  async function canProbeEntry (n, entry) {
+    if (!entry?.streamUrl || entry.locked) return false
+    if (mediaInfos.get(new URL(entry.streamUrl).search)?.info) return true
+    if (entry.local || (Number(entry.size) > 0 && Number(entry.cachedBytes) >= Number(entry.size))) return true
+    if (typeof n?.findEntry !== 'function' || typeof n?.entryHealth !== 'function' || !entry.key) return false
+    const raw = await n.findEntry(entry.key).catch(() => null)
+    if (!raw?.blobs || !raw.blob) return false
+    return isHeldOrOpen(n, raw, entry.streamUrl)
+  }
   async function resolutionOf (entry) {
+    if (!(await canProbeEntry(state.node, entry))) return null
     const picture = (await mediaOf(entry.streamUrl))?.video.find(v => v.width && v.height)
     return picture ? resolutionLabel(picture) : null
   }
@@ -262,6 +278,97 @@ export function createApi (state) {
         return { ...res, ...(await n.identity()) }
       }
     }
+    if (path === '/v1/vault' || path.startsWith('/v1/vault/')) {
+      const n = requireNode(node)
+      if (req.method === 'GET' && path === '/v1/vault/status') {
+        return n.vaultStatus()
+      }
+      if (req.method === 'POST' && path === '/v1/vault/passkey/challenge') {
+        return {
+          challengeHex: b4a.toString(randomBytes(32), 'hex'),
+          saltHex: b4a.toString(randomBytes(32), 'hex')
+        }
+      }
+      if (req.method === 'POST' && path === '/v1/vault/setup') {
+        const res = n.setupVault(await body(req))
+        srv.notify('update')
+        return res
+      }
+      if (req.method === 'POST' && path === '/v1/vault/unlock') {
+        const res = n.unlockVault(await body(req))
+        srv.notify('update')
+        return res
+      }
+      if (req.method === 'POST' && path === '/v1/vault/lock') {
+        const st = n.lockVault()
+        srv.notify('update')
+        return st
+      }
+      if (req.method === 'POST' && path === '/v1/vault/slots') {
+        const slot = n.addVaultSlot(await body(req))
+        srv.notify('update')
+        return { slot, vault: n.vaultStatus() }
+      }
+      const slotDel = path.match(/^\/v1\/vault\/slots\/([^/]+)$/)
+      if (slotDel && req.method === 'DELETE') {
+        const res = n.removeVaultSlot(decodeURIComponent(slotDel[1]), { force: url.searchParams.get('force') === '1' })
+        srv.notify('update')
+        return { ...res, vault: n.vaultStatus() }
+      }
+    }
+    if (path === '/v1/account' || path.startsWith('/v1/account/')) {
+      const n = requireNode(node)
+      if (req.method === 'GET' && path === '/v1/account/status') return n.accountSyncStatus()
+      if (req.method === 'GET' && path === '/v1/account/state') return n.accountState()
+      if (req.method === 'PUT' && path === '/v1/account/item') {
+        const { key, value } = await body(req)
+        const res = await n.accountPut(key, value)
+        srv.notify('update')
+        return res
+      }
+      if (req.method === 'DELETE' && path === '/v1/account/item') {
+        const key = url.searchParams.get('key') || (await body(req)).key
+        const res = await n.accountDelete(key)
+        srv.notify('update')
+        return res
+      }
+    }
+    if (path === '/v1/pair' || path.startsWith('/v1/pair/')) {
+      const n = requireNode(node)
+      const withQr = st => (st?.active && st.uri ? { ...st, qrSvg: qrSvg(st.uri) } : st)
+      if (req.method === 'GET' && path === '/v1/pair/status') return withQr(n.pairStatus())
+      if (req.method === 'POST' && path === '/v1/pair/start') {
+        const st = n.pairStart(await body(req))
+        srv.notify('update')
+        return withQr(st)
+      }
+      if (req.method === 'POST' && path === '/v1/pair/cancel') {
+        const st = n.pairCancel()
+        srv.notify('update')
+        return st
+      }
+      if (req.method === 'POST' && path === '/v1/pair/approve') {
+        const { requestId = '' } = await body(req)
+        const res = await n.pairApprove(requestId)
+        srv.notify('update')
+        return { ...res, pair: n.pairStatus() }
+      }
+      if (req.method === 'POST' && path === '/v1/pair/deny') {
+        const { requestId = '' } = await body(req)
+        const res = n.pairDeny(requestId)
+        srv.notify('update')
+        return { ...res, pair: withQr(n.pairStatus()) }
+      }
+      if (req.method === 'POST' && path === '/v1/pair/join') {
+        const payload = await body(req)
+        const res = await n.pairJoin({ ...payload, applyNow: !state.recoverMnemonic })
+        if (state.recoverMnemonic && res.mnemonic) {
+          await state.recoverMnemonic(res.mnemonic, payload.deviceName || 'Relay')
+        }
+        srv.notify('update')
+        return { paired: true, sasCode: res.sasCode, channelKey: res.channelKey, accountKey: res.accountKey, inviterName: res.inviterName, reopenNeeded: res.reopenNeeded }
+      }
+    }
     if (path.startsWith('/v1/discover')) {
       if (!state.discover) throw Object.assign(new Error('Discover unavailable on this peer'), { status: 404 })
       if (req.method === 'GET' && path === '/v1/discover/creators') return state.discover.listCreators()
@@ -339,10 +446,8 @@ export function createApi (state) {
       const entry = key ? await n.findEntry(key) : null
       if (!entry?.blobs || !entry.blob) throw Object.assign(new Error('No such entry'), { status: 404 })
       const trusted = isOwner(req)
-      const health = n.entryHealth(entry)
       const streamUrl = n.streamUrl(entry)
-      const readable = health.open || Boolean(mediaInfos.get(new URL(streamUrl).search)?.info) ||
-        (await n.heldBytes(entry)) >= entry.size || (trusted && url.searchParams.get('read') === '1')
+      const readable = (await isHeldOrOpen(n, entry, streamUrl)) || (trusted && url.searchParams.get('read') === '1')
       let media
       if (readable) {
         let timer

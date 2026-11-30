@@ -11,7 +11,7 @@ use std::ffi::c_void;
 #[cfg(not(feature = "engine-rust"))]
 use std::ffi::{c_char, c_int};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use futures_channel::{mpsc, oneshot};
@@ -202,6 +202,10 @@ pub struct IdentityInfo {
     #[serde(default)]
     pub mnemonic_set: bool,
     #[serde(default)]
+    pub vault_configured: bool,
+    #[serde(default)]
+    pub vault_locked: bool,
+    #[serde(default)]
     pub mnemonic: String,
     #[serde(default)]
     pub writers: Vec<WriterInfo>,
@@ -209,6 +213,293 @@ pub struct IdentityInfo {
     pub epoch: u64,
     #[serde(default)]
     pub access_uri: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultSlotInfo {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub created_at: u64,
+    pub kdf: String,
+    pub salt: Option<String>,
+    pub iterations: Option<u64>,
+    pub credential_id: Option<String>,
+    pub rp_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultStatus {
+    pub configured: bool,
+    pub locked: bool,
+    pub channel_key: String,
+    pub owner_public_key: String,
+    pub seal_public_key: String,
+    pub slots: Vec<VaultSlotInfo>,
+    pub pending_count: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultSetupResult {
+    pub vmk_hex: String,
+    pub status: VaultStatus,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultUnlockResult {
+    pub status: VaultStatus,
+    pub pending: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultSealResult {
+    pub queued: bool,
+    pub pending_count: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountSyncStatus {
+    pub open: bool,
+    pub writable: bool,
+    pub blind_mirror: bool,
+    pub account_key: String,
+    #[serde(alias = "peers")]
+    pub authenticated_peers: u64,
+    pub record_count: u64,
+    pub last_sync_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountState {
+    pub sources: Vec<Value>,
+    pub watch_history: HashMap<String, Value>,
+    pub music_state: Option<Value>,
+    pub discover_creators: Vec<Value>,
+    pub access_keys: HashMap<String, Value>,
+    pub soulseek: Option<Value>,
+    pub visited_shelves: Vec<Value>,
+    pub network_prefs: Option<Value>,
+    pub raw: HashMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountSourceAdd {
+    pub key: String,
+    pub kind: String,
+    pub alias: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountSourceAliasUpdate {
+    pub key: String,
+    pub alias: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountSourcesPlan {
+    pub add: Vec<AccountSourceAdd>,
+    pub update_alias: Vec<AccountSourceAliasUpdate>,
+    pub remove: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountWatchPut {
+    pub entry_key: String,
+    pub key: String,
+    pub id: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountWatchHistoryPlan {
+    pub put: Vec<AccountWatchPut>,
+    pub remove: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountMusicStatePlan {
+    pub track_key: String,
+    pub queue_keys: Vec<String>,
+    pub order: Vec<usize>,
+    pub index: usize,
+    pub position_ms: u64,
+    pub source_label: String,
+    pub shuffle: bool,
+    pub repeat_mode: String,
+    pub paused_for_video: bool,
+    pub finished: bool,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountMusicMergePlan {
+    pub apply: Option<AccountMusicStatePlan>,
+    pub deferred: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountDiscoverFollow {
+    pub source: String,
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub handle: String,
+    pub added_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountDiscoverRemove {
+    pub key: String,
+    pub source: String,
+    pub id: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountDiscoverCreatorsPlan {
+    pub follow: Vec<AccountDiscoverFollow>,
+    pub remove: Vec<AccountDiscoverRemove>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountAccessKeyAdd {
+    pub id: String,
+    pub channel: String,
+    pub epoch: u64,
+    pub key: String,
+    pub pass_uri: String,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountAccessKeysPlan {
+    pub add: Vec<AccountAccessKeyAdd>,
+    pub remove: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountSoulseekApply {
+    pub username: String,
+    pub password: Option<String>,
+    pub server: String,
+    pub share_public_music: bool,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountSoulseekPlan {
+    pub apply: Option<AccountSoulseekApply>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountVisitedShelf {
+    pub peer: String,
+    pub label: String,
+    pub visited_at: u64,
+    pub track_count: Option<usize>,
+    pub folder_count: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountVisitedShelvesPlan {
+    pub list: Vec<AccountVisitedShelf>,
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountNetworkPrefsApply {
+    pub private_routing: bool,
+    pub relay_through: Vec<String>,
+    pub bootstrap: Vec<String>,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountNetworkPrefsPlan {
+    pub apply: Option<AccountNetworkPrefsApply>,
+    pub restart_needed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountMergePlan {
+    pub sources: AccountSourcesPlan,
+    pub watch_history: AccountWatchHistoryPlan,
+    pub music_state: AccountMusicMergePlan,
+    pub discover_creators: AccountDiscoverCreatorsPlan,
+    pub access_keys: AccountAccessKeysPlan,
+    pub soulseek: AccountSoulseekPlan,
+    pub visited_shelves: AccountVisitedShelvesPlan,
+    pub network_prefs: AccountNetworkPrefsPlan,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairPendingRequest {
+    pub request_id: String,
+    pub device_name: String,
+    pub sas_code: String,
+    #[serde(alias = "writerKey")]
+    pub channel_writer_key: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairJoining {
+    pub sas_code: String,
+    pub device_name: String,
+    pub started_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairStatus {
+    pub active: bool,
+    pub session_id: String,
+    pub uri: String,
+    pub code: String,
+    pub expires_at: u64,
+    pub pending_request: Option<PairPendingRequest>,
+    pub joining: Option<PairJoining>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairJoinResult {
+    pub paired: bool,
+    pub sas_code: String,
+    pub mnemonic: String,
+    pub channel_key: String,
+    pub account_key: String,
+    pub inviter_name: String,
+    pub reopen_needed: bool,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,6 +511,12 @@ pub struct OpenUriResult {
     pub entry: Option<Entry>,
     #[serde(default)]
     pub receiver: Option<Value>,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub epoch: Option<u64>,
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 /// One global search row (src/search.js): a file a relay this app does not follow holds whole. Play it with `open_uri`.
@@ -392,6 +689,12 @@ pub enum Event {
     Sources(Vec<SourceSpec>),
     /// Cast receivers, remote session, or local TV receiver metadata changed.
     Cast(CastStatus),
+    /// Encrypted vault lock/unlock or slot configuration changed.
+    Vault(VaultStatus),
+    /// Remote or local Account Sync Autobee state updated.
+    Account,
+    /// Ephemeral device pairing session or pending approval status changed.
+    Pair(PairStatus),
     /// A remote sender pushed a playback command into our local TV Receiver mode.
     ReceiverCommand(ReceiverCommand),
     /// The worker hit an uncaught error.
@@ -743,10 +1046,27 @@ pub struct Worker {
     shared: Arc<Shared>,
 }
 
-static WORKER: LazyLock<Result<Worker, String>> = LazyLock::new(Worker::spawn);
+static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+static WORKER: LazyLock<Result<Worker, String>> = LazyLock::new(|| {
+    let res = Worker::spawn();
+    if res.is_ok() {
+        WORKER_STARTED.store(true, Ordering::SeqCst);
+    }
+    res
+});
 
 pub fn worker() -> Result<&'static Worker, String> {
     WORKER.as_ref().map_err(Clone::clone)
+}
+
+/// Immediately sends `vaultLock` to the running worker (without spawning a new worker if none was started).
+pub fn lock_vault_if_running() {
+    if !WORKER_STARTED.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Ok(w) = worker() {
+        w.lock_vault_now();
+    }
 }
 
 /// Drains empty xzone magazines across Rust, RocksDB, the engine, and VideoToolbox back to macOS as clean pages.
@@ -810,6 +1130,10 @@ impl Worker {
         parse(self.call("search", json!({ "id": id })).await?)
     }
 
+    pub async fn add_source(&self, key: &str, alias: &str) -> Result<Value, String> {
+        self.call("addSource", json!({ "key": key, "kind": "channel", "alias": alias })).await
+    }
+
     pub async fn remove_source(&self, key: &str) -> Result<(), String> {
         self.call("removeSource", json!({ "key": key })).await.map(drop)
     }
@@ -843,6 +1167,65 @@ impl Worker {
     }
     pub async fn identity(&self, reveal_mnemonic: bool) -> Result<IdentityInfo, String> {
         parse(self.call("identity", json!({ "revealMnemonic": reveal_mnemonic })).await?)
+    }
+    pub async fn vault_status(&self) -> Result<VaultStatus, String> {
+        parse(self.call("vaultStatus", json!({})).await?)
+    }
+    pub async fn vault_setup(&self, params: Value) -> Result<VaultSetupResult, String> {
+        parse(self.call("vaultSetup", params).await?)
+    }
+    pub async fn vault_unlock(&self, params: Value) -> Result<VaultUnlockResult, String> {
+        parse(self.call("vaultUnlock", params).await?)
+    }
+    pub async fn vault_lock(&self) -> Result<VaultStatus, String> {
+        parse(self.call("vaultLock", json!({})).await?)
+    }
+    pub async fn vault_seal_pending(&self, record: Value) -> Result<VaultSealResult, String> {
+        parse(self.call("vaultSealPending", json!({ "record": record })).await?)
+    }
+    pub async fn account_sync_status(&self) -> Result<AccountSyncStatus, String> {
+        parse(self.call("accountSyncStatus", json!({})).await?)
+    }
+    pub async fn account_state(&self) -> Result<AccountState, String> {
+        parse(self.call("accountState", json!({})).await?)
+    }
+    pub async fn account_merge_plan(&self, local_snapshot: Value) -> Result<AccountMergePlan, String> {
+        parse(self.call("accountMergePlan", json!({ "localSnapshot": local_snapshot })).await?)
+    }
+    pub async fn account_put(&self, key: &str, value: Value) -> Result<Value, String> {
+        self.call("accountPut", json!({ "key": key, "value": value })).await
+    }
+    pub async fn account_delete(&self, key: &str) -> Result<Value, String> {
+        self.call("accountDelete", json!({ "key": key })).await
+    }
+    pub async fn pair_start(&self, params: Value) -> Result<PairStatus, String> {
+        parse(self.call("pairStart", params).await?)
+    }
+    pub async fn pair_cancel(&self) -> Result<PairStatus, String> {
+        parse(self.call("pairCancel", json!({})).await?)
+    }
+    pub async fn pair_status(&self) -> Result<PairStatus, String> {
+        parse(self.call("pairStatus", json!({})).await?)
+    }
+    pub async fn pair_approve(&self, request_id: &str) -> Result<Value, String> {
+        self.call("pairApprove", json!({ "requestId": request_id })).await
+    }
+    pub async fn pair_deny(&self, request_id: &str) -> Result<Value, String> {
+        self.call("pairDeny", json!({ "requestId": request_id })).await
+    }
+    pub async fn pair_join(&self, params: Value) -> Result<PairJoinResult, String> {
+        parse(self.call("pairJoin", params).await?)
+    }
+    pub async fn claim_device(&self, mnemonic: &str, alias: &str) -> Result<Value, String> {
+        self.call("claimDevice", json!({ "mnemonic": mnemonic, "alias": alias })).await
+    }
+    /// Fire-and-forget synchronous `vaultLock` dispatch for app shutdown paths.
+    pub fn lock_vault_now(&self) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut line) = serde_json::to_vec(&json!({ "id": id, "method": "vaultLock", "params": {} })) {
+            line.push(b'\n');
+            let _ = self.send_line(&line);
+        }
     }
     pub async fn revoke_writer(&self, writer: &str, purge_entries: bool) -> Result<(), String> {
         self.call("revokeWriter", json!({ "writer": writer, "purgeEntries": purge_entries })).await.map(drop)
@@ -963,6 +1346,19 @@ impl Shared {
                         self.broadcast(Event::Cast(st));
                     }
                 }
+                Some("vault") => {
+                    if let Ok(st) = serde_json::from_value::<VaultStatus>(msg.get("vault").cloned().unwrap_or(Value::Null)) {
+                        self.broadcast(Event::Vault(st));
+                    }
+                }
+                Some("account") => {
+                    self.broadcast(Event::Account);
+                }
+                Some("pair") => {
+                    if let Ok(st) = serde_json::from_value::<PairStatus>(msg.get("pair").cloned().unwrap_or(Value::Null)) {
+                        self.broadcast(Event::Pair(st));
+                    }
+                }
                 Some("receiverCommand") => {
                     if let Ok(cmd) = serde_json::from_value::<ReceiverCommand>(msg.get("command").cloned().unwrap_or(Value::Null)) {
                         self.broadcast(Event::ReceiverCommand(cmd));
@@ -1009,4 +1405,187 @@ fn app_dir(in_home: &str) -> PathBuf {
         return dir.into();
     }
     PathBuf::from(std::env::var_os("HOME").expect("HOME is set")).join(in_home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_uri_result_deserializes_access_and_channel_payloads() {
+        let ch = "aa".repeat(32);
+        let ep_key = "ef".repeat(32);
+        let access_json = json!({
+            "action": "access",
+            "channel": ch,
+            "epoch": 4,
+            "key": ep_key,
+            "source": {
+                "key": ch,
+                "kind": "channel",
+                "alias": "Private",
+                "primary": false,
+                "writable": false
+            }
+        });
+        let parsed: OpenUriResult = serde_json::from_value(access_json).expect("access OpenUriResult");
+        assert_eq!(parsed.action, "access");
+        assert_eq!(parsed.channel.as_deref(), Some(ch.as_str()));
+        assert_eq!(parsed.epoch, Some(4));
+        assert_eq!(parsed.key.as_deref(), Some(ep_key.as_str()));
+        assert_eq!(parsed.source.as_ref().map(|s| s.key.as_str()), Some(ch.as_str()));
+
+        let chan_json = json!({
+            "action": "channel",
+            "source": { "key": ch, "kind": "channel", "alias": "Public" }
+        });
+        let chan_parsed: OpenUriResult = serde_json::from_value(chan_json).expect("channel OpenUriResult");
+        assert_eq!(chan_parsed.action, "channel");
+        assert!(chan_parsed.channel.is_none());
+        assert!(chan_parsed.epoch.is_none());
+        assert!(chan_parsed.key.is_none());
+    }
+
+    #[test]
+    fn account_merge_plan_deserializes_canonical_core_payload() {
+        let add_ch = "33".repeat(32);
+        let upd_ch = "44".repeat(32);
+        let del_ch = "55".repeat(32);
+        let pass_ch = "66".repeat(32);
+        let pass_key = "77".repeat(32);
+        let payload = json!({
+            "sources": {
+                "add": [{ "key": add_ch, "kind": "channel", "alias": "New Channel" }],
+                "updateAlias": [{ "key": upd_ch, "alias": "Renamed Channel" }],
+                "remove": [del_ch]
+            },
+            "watchHistory": {
+                "put": [{
+                    "entryKey": "chA/tt1",
+                    "key": "chA/tt1",
+                    "id": "imdb:tt1",
+                    "positionMs": 45000,
+                    "durationMs": 100000,
+                    "updatedAt": 1700000200000_u64
+                }],
+                "remove": ["chA/ttDel"]
+            },
+            "musicState": {
+                "apply": {
+                    "trackKey": "t2",
+                    "queueKeys": ["t1", "t2"],
+                    "order": [1, 0],
+                    "index": 0,
+                    "positionMs": 9000,
+                    "sourceLabel": "Late Night",
+                    "shuffle": true,
+                    "repeatMode": "all",
+                    "pausedForVideo": false,
+                    "finished": false,
+                    "updatedAt": 1700000999000_u64
+                },
+                "deferred": false
+            },
+            "discoverCreators": {
+                "follow": [{
+                    "source": "youtube",
+                    "id": "UC_NEW",
+                    "name": "New",
+                    "url": "https://youtube.com/@new",
+                    "handle": "@new",
+                    "addedAt": 1700000100000_u64
+                }],
+                "remove": [{
+                    "key": "discover:youtube:UC_GONE",
+                    "source": "youtube",
+                    "id": "UC_GONE",
+                    "url": "https://youtube.com/@gone"
+                }]
+            },
+            "accessKeys": {
+                "add": [{
+                    "id": format!("{pass_ch}:2"),
+                    "channel": pass_ch,
+                    "epoch": 2,
+                    "key": pass_key,
+                    "passUri": format!("peartube://access/{pass_ch}:2:{pass_key}"),
+                    "updatedAt": 1700000000000_u64
+                }],
+                "remove": [format!("{add_ch}:1")]
+            },
+            "soulseek": {
+                "apply": {
+                    "username": "alice",
+                    "password": "local-secret-password",
+                    "server": "",
+                    "sharePublicMusic": true,
+                    "updatedAt": 1700000500000_u64
+                }
+            },
+            "visitedShelves": {
+                "list": [
+                    { "peer": "peer-top", "label": "peer-top", "visitedAt": 200000, "trackCount": 44, "folderCount": 2 },
+                    { "peer": "peer-00", "label": "Peer 0", "visitedAt": 99999 }
+                ],
+                "changed": true
+            },
+            "networkPrefs": {
+                "apply": {
+                    "privateRouting": true,
+                    "relayThrough": [add_ch],
+                    "bootstrap": ["dht.example.org:49737"],
+                    "updatedAt": 1700000600000_u64
+                },
+                "restartNeeded": true
+            }
+        });
+
+        let plan: AccountMergePlan = serde_json::from_value(payload).expect("AccountMergePlan");
+        assert_eq!(plan.sources.add.len(), 1);
+        assert_eq!(plan.sources.add[0].alias, "New Channel");
+        assert_eq!(plan.sources.update_alias[0].alias, "Renamed Channel");
+        assert_eq!(plan.sources.remove, vec![del_ch]);
+        assert_eq!(plan.watch_history.put[0].entry_key, "chA/tt1");
+        assert_eq!(plan.watch_history.put[0].updated_at, 1_700_000_200_000);
+        assert_eq!(plan.watch_history.remove, vec!["chA/ttDel"]);
+        let music = plan.music_state.apply.expect("musicState.apply");
+        assert_eq!(music.track_key, "t2");
+        assert_eq!(music.order, vec![1, 0]);
+        assert_eq!(music.repeat_mode, "all");
+        assert!(!plan.music_state.deferred);
+        assert_eq!(plan.discover_creators.follow[0].id, "UC_NEW");
+        assert_eq!(plan.discover_creators.remove[0].id, "UC_GONE");
+        assert_eq!(plan.access_keys.add[0].epoch, 2);
+        assert_eq!(plan.access_keys.remove.len(), 1);
+        let slsk = plan.soulseek.apply.expect("soulseek.apply");
+        assert_eq!(slsk.username, "alice");
+        assert_eq!(slsk.password.as_deref(), Some("local-secret-password"));
+        assert!(slsk.share_public_music);
+        assert!(plan.visited_shelves.changed);
+        assert_eq!(plan.visited_shelves.list[0].track_count, Some(44));
+        assert_eq!(plan.visited_shelves.list[1].track_count, None);
+        assert!(plan.network_prefs.restart_needed);
+        assert!(plan.network_prefs.apply.expect("networkPrefs.apply").private_routing);
+    }
+
+    #[test]
+    fn account_merge_plan_handles_nullable_and_deferred_fields() {
+        let payload = json!({
+            "sources": { "add": [], "updateAlias": [], "remove": [] },
+            "watchHistory": { "put": [], "remove": [] },
+            "musicState": { "apply": null, "deferred": true },
+            "discoverCreators": { "follow": [], "remove": [] },
+            "accessKeys": { "add": [], "remove": [] },
+            "soulseek": { "apply": null },
+            "visitedShelves": { "list": [], "changed": false },
+            "networkPrefs": { "apply": null, "restartNeeded": false }
+        });
+        let plan: AccountMergePlan = serde_json::from_value(payload).expect("deferred AccountMergePlan");
+        assert!(plan.music_state.apply.is_none());
+        assert!(plan.music_state.deferred);
+        assert!(plan.soulseek.apply.is_none());
+        assert!(!plan.visited_shelves.changed);
+        assert!(plan.network_prefs.apply.is_none());
+        assert!(!plan.network_prefs.restart_needed);
+    }
 }

@@ -73,6 +73,8 @@ export async function createBlobs (ctx) {
   let cacheGrowth = 0
   let ceilingPass = null
   let ceilingTimer = null
+  let cacheBootTimer = null
+  let closingPromise = null
   // What the filesystem can spare, minus a reserve: the ceiling must never be
   // the thing that fills the disk, even if the user sets a huge contribution.
   const CACHE_DISK_RESERVE = 2 * 1024 * 1024 * 1024
@@ -87,6 +89,11 @@ export async function createBlobs (ctx) {
   const cachedByDiscovery = new Map() // discoveryKeyHex -> blobsHex
   const encryptedBlobs = new Map() // blobsHex -> { source, epoch, wrappedKey }
   const unlockedVideoKeys = new Map() // blobsHex -> Buffer(32)
+  const unsubVaultLock = ctx.identity.onVaultLock(() => {
+    for (const vk of unlockedVideoKeys.values()) b4a.fill(vk, 0)
+    unlockedVideoKeys.clear()
+    for (const hex of encryptedBlobs.keys()) server?.abortStreams?.(hex).catch(() => {})
+  })
   const registerOwned = (hex, meta) => {
     ownedBlobs.set(hex, meta)
     const discHex = b4a.toString(hypercoreCrypto.discoveryKey(b4a.from(hex, 'hex')), 'hex')
@@ -96,23 +103,28 @@ export async function createBlobs (ctx) {
   function resolveVideoKey (entry, sourceHex) {
     if (!entry?.wrappedKey) return null
     encryptedBlobs.set(entry.blobs, { source: sourceHex, epoch: entry.epoch || 1, wrappedKey: entry.wrappedKey })
+    if (ctx.identity.isVaultLocked()) return null
     const cached = unlockedVideoKeys.get(entry.blobs)
     if (cached) return cached
     const ep = entry.epoch || 1
     const candidates = []
-    if (ctx.identity.idVault) {
-      candidates.push(ctx.identity.idVault.epochKey(sourceHex, ep))
-    }
-    const passHex = ctx.identity.accessKeys.get(`${sourceHex}:${ep}`)
-    if (passHex) candidates.push(b4a.from(passHex, 'hex'))
-    for (const ek of candidates) {
-      const vk = unwrapVideoKey(entry.wrappedKey, ek)
-      if (vk) {
-        unlockedVideoKeys.set(entry.blobs, vk)
-        return vk
+    try {
+      if (ctx.identity.idVault) {
+        candidates.push(ctx.identity.idVault.epochKey(sourceHex, ep))
       }
+      const passHex = ctx.identity.accessKeys.get(`${sourceHex}:${ep}`)
+      if (passHex) candidates.push(b4a.from(passHex, 'hex'))
+      for (const ek of candidates) {
+        const vk = unwrapVideoKey(entry.wrappedKey, ek)
+        if (vk) {
+          unlockedVideoKeys.set(entry.blobs, vk)
+          return vk
+        }
+      }
+      return null
+    } finally {
+      for (const ek of candidates) b4a.fill(ek, 0)
     }
-    return null
   }
   function resolveBlobEncryptionKey (hex) {
     const cached = unlockedVideoKeys.get(hex)
@@ -700,13 +712,17 @@ export async function createBlobs (ctx) {
     const next = Math.max(0, Math.floor(Number(bytes) || 0))
     cacheMaxBytes = next
     cacheGrowth = 0
-    if (next > 0) {
+    clearTimeout(cacheBootTimer)
+    cacheBootTimer = null
+    if (next > 0 && !ctx.life.closing) {
       // The first pass must see blocks that survived a restart: the ledger is
       // only whole after the catalog has been walked once.
-      const boot = setTimeout(() => {
+      cacheBootTimer = setTimeout(() => {
+        cacheBootTimer = null
+        if (ctx.life.closing) return
         ctx.catalog?.search?.('').catch(() => {}).finally(() => scheduleCeiling())
       }, 5000)
-      boot.unref?.()
+      cacheBootTimer.unref?.()
     }
     return cacheMaxBytes
   }
@@ -783,7 +799,8 @@ export async function createBlobs (ctx) {
       ep = explicitEpoch || await ctx.channel.currentChannelEpoch()
       // A resumed private core must keep the key it was started with, so the job carries it across restarts.
       videoKey = meta.storeKey ? b4a.from(meta.storeKey, 'hex') : hypercoreCrypto.randomBytes(32)
-      wrappedKey = wrapVideoKey(videoKey, ctx.identity.idVault.epochKey(ctx.channel.primaryKey, ep))
+      const ek = ctx.identity.idVault.epochKey(ctx.channel.primaryKey, ep)
+      try { wrappedKey = wrapVideoKey(videoKey, ek) } finally { b4a.fill(ek, 0) }
     }
     const core = ctx.storage.store.get({
       name: storeName || `video:${b4a.toString(hypercoreCrypto.randomBytes(16), 'hex')}`,
@@ -911,7 +928,8 @@ export async function createBlobs (ctx) {
       registerOwned(keyHex, { length: core.length, byteLength: core.byteLength })
       if (videoKey) {
         encryptedBlobs.set(keyHex, { source: ctx.channel.primaryKey, epoch: ep, wrappedKey })
-        unlockedVideoKeys.set(keyHex, videoKey)
+        if (!ctx.identity.isVaultLocked()) unlockedVideoKeys.set(keyHex, videoKey)
+        else b4a.fill(videoKey, 0)
       }
       await core.close()
       ctx.net.announceContent(keyHex)
@@ -927,6 +945,7 @@ export async function createBlobs (ctx) {
         ...(videoKey ? { epoch: ep, wrappedKey } : {})
       }
     } catch (err) {
+      if (videoKey) b4a.fill(videoKey, 0)
       // A restart, a dropped connection or a shutdown leaves a named core on disk for the next attempt; a source that
       // changed under us (`restart`) or a one-shot ingest is purged so it cannot sit there as a half-file.
       if (storeName && !err.restart) { await core.close().catch(() => {}); throw err }
@@ -1340,6 +1359,35 @@ export async function createBlobs (ctx) {
     }
   }
 
+  function close () {
+    if (closingPromise) return closingPromise
+    closingPromise = (async () => {
+      unsubVaultLock()
+      if (lruTimer) {
+        clearTimeout(lruTimer)
+        lruTimer = null
+        // ast-grep-ignore: js-no-empty-catch -- best-effort LRU flush on close
+        try { writeFileSync(cacheLruPath, JSON.stringify(Object.fromEntries(lastUsedAt)), { mode: 0o600 }) } catch {}
+      }
+      clearTimeout(ceilingTimer)
+      ceilingTimer = null
+      clearTimeout(cacheBootTimer)
+      cacheBootTimer = null
+      ctx.storage.store.unwatch(onCoreWake)
+      for (const ranges of warmRanges.values()) for (const r of ranges) r.destroy()
+      warmRanges.clear()
+      await server?.close().catch(() => {})
+      for (const rec of httpOwned.values()) { clearTimeout(rec.timer); await rec.core.close().catch(() => {}) }
+      httpOwned.clear()
+      for (const s of weakOwned.values()) await s.close().catch(() => {})
+      weakOwned.clear()
+      await ceilingPass?.catch(() => {})
+      await gcQueue.catch(() => {})
+    })()
+    return closingPromise
+  }
+  ctx.undo.push(() => close())
+
   return {
     blobSlots,
     blobCores,
@@ -1386,6 +1434,7 @@ export async function createBlobs (ctx) {
     rechunkLegacyBlobs,
     setPlayerActive,
     startServer,
+    close,
     weakOwned,
     httpOwned
   }

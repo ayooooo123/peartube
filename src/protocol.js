@@ -191,6 +191,22 @@ export function parseUri (input) {
     return { action: 'meta', key, alias: cleanText(q.name || q.alias || '') }
   }
   if (verb === 'receiver' || verb === 'cast') return parseReceiver(body, q)
+  if (verb === 'pair') {
+    const token = body.trim()
+    if (!/^[A-Za-z0-9_-]{60,80}$/.test(token)) throw new Error('Malformed peartube://pair invite token')
+    const peerKey = String(q.pk || '').trim().toLowerCase()
+    if (peerKey && !HEX64.test(peerKey)) throw new Error('Malformed peartube://pair peer key')
+    let lanHost = ''
+    let lanPort = 0
+    if (q.lan) {
+      const idx = String(q.lan).lastIndexOf(':')
+      if (idx > 0) {
+        lanHost = String(q.lan).slice(0, idx).trim()
+        lanPort = Number(String(q.lan).slice(idx + 1)) || 0
+      }
+    }
+    return { action: 'pair', token, peerKey, lanHost, lanPort }
+  }
   if (verb === 'access') {
     const parts = body.split(':')
     if (parts.length !== 3 || !HEX64.test(parts[0].toLowerCase()) || !HEX64.test(parts[2].toLowerCase())) {

@@ -55,6 +55,7 @@ function decodeRequest (req) {
   try {
     const info = {
       head: req.method === 'HEAD',
+      probe: req.headers['x-peartube-probe'] === '1',
       range: parseRange(req.headers.range),
       token: null,
       key: null,
@@ -218,7 +219,7 @@ export function createBlobRangeServer (store, opts = {}) {
     let core = null
     let onEarlyClose = null
     try {
-      resolved = await resolve(info.key, info)
+      resolved = await resolve(info.key, info.probe ? { ...info, head: true } : info)
       if (!resolved) {
         if (!res.destroyed) { res.statusCode = 404; res.end() }
         return
@@ -361,7 +362,7 @@ export function createBlobRangeServer (store, opts = {}) {
       served += chunk.byteLength
       // Where the viewer's playhead is: the ceiling keeps a window around this
       // and trims behind it when one film alone exceeds the budget.
-      progress.set(hex, Math.max(progress.get(hex) || 0, start + served))
+      if (!info.probe) progress.set(hex, Math.max(progress.get(hex) || 0, start + served))
       advanceWindow()
       if (!res.write(chunk)) rs.pause()
     })

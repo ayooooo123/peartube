@@ -1,0 +1,417 @@
+//! Native macOS Keychain bridge for the 32-byte Vault Master Key (VMK).
+//!
+//! Stores the 64-byte lowercase hex VMK under service `"com.peartube.vault.vmk.v1"` using
+//! `Security.framework`'s `SecAccessControlCreateWithFlags` (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`,
+//! `kSecAccessControlBiometryAny | kSecAccessControlOr | kSecAccessControlDevicePasscode`) in the
+//! Data Protection Keychain. When running as an unsigned debug binary that lacks a
+//! `keychain-access-groups` entitlement (`errSecMissingEntitlement`), transparently falls back to the
+//! standard macOS Login Keychain so local `cargo run` development keeps working.
+//!
+//! Temporary key material is explicitly zeroized with `write_volatile` + `compiler_fence`.
+
+use std::sync::atomic::{Ordering, compiler_fence};
+
+pub const SERVICE: &str = "com.peartube.vault.vmk.v1";
+
+/// Explicitly overwrites a byte slice with zeroes using volatile writes and a compiler fence
+/// so the optimizer cannot elide the wipe.
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, uniquely borrowed mutable reference.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Explicitly zeroes a `String`'s backing buffer and clears its length.
+pub fn zeroize_string(s: &mut String) {
+    // SAFETY: Overwriting every byte with 0x00 keeps the buffer valid UTF-8, and `clear()`
+    // resets the length to 0 immediately afterward.
+    unsafe {
+        zeroize_bytes(s.as_bytes_mut());
+    }
+    s.clear();
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use super::{SERVICE, zeroize_bytes};
+
+    const ACCOUNT: &str = "vmk";
+    const LABEL: &str = "PearTube Recovery Vault";
+
+    type CFTypeRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFDataRef = *const c_void;
+    type CFMutableDictionaryRef = *mut c_void;
+    type CFIndex = isize;
+    type OSStatus = i32;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    // SecAccessControlCreateFlags from macOS Security.framework/Headers/SecAccessControl.h
+    const K_SEC_ACCESS_CONTROL_BIOMETRY_ANY: usize = 1 << 1;
+    const K_SEC_ACCESS_CONTROL_DEVICE_PASSCODE: usize = 1 << 4;
+    const K_SEC_ACCESS_CONTROL_OR: usize = 1 << 14;
+
+    // OSStatus codes from macOS Security.framework/Headers/SecBase.h
+    const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_PARAM: OSStatus = -50;
+    const ERR_SEC_USER_CANCELED: OSStatus = -128;
+    const ERR_SEC_AUTH_FAILED: OSStatus = -25293;
+    const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+    const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
+    const ERR_SEC_MISSING_ENTITLEMENT: OSStatus = -34018;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFAllocatorDefault: CFAllocatorRef;
+        static kCFBooleanTrue: CFTypeRef;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+
+        fn CFRelease(cf: CFTypeRef);
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: u32,
+            is_external: u8,
+        ) -> CFStringRef;
+        fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
+        fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
+        fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+        fn CFDictionaryCreateMutable(
+            alloc: CFAllocatorRef,
+            capacity: CFIndex,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFMutableDictionaryRef;
+        fn CFDictionarySetValue(dict: CFMutableDictionaryRef, key: *const c_void, value: *const c_void);
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecClass: CFTypeRef;
+        static kSecClassGenericPassword: CFTypeRef;
+        static kSecAttrService: CFTypeRef;
+        static kSecAttrAccount: CFTypeRef;
+        static kSecAttrLabel: CFTypeRef;
+        static kSecAttrAccessible: CFTypeRef;
+        static kSecAttrAccessibleWhenUnlockedThisDeviceOnly: CFTypeRef;
+        static kSecAttrAccessControl: CFTypeRef;
+        static kSecUseDataProtectionKeychain: CFTypeRef;
+        static kSecValueData: CFTypeRef;
+        static kSecReturnData: CFTypeRef;
+        static kSecReturnAttributes: CFTypeRef;
+        static kSecMatchLimit: CFTypeRef;
+        static kSecMatchLimitOne: CFTypeRef;
+        static kSecUseOperationPrompt: CFTypeRef;
+        static kSecUseAuthenticationUI: CFTypeRef;
+        static kSecUseAuthenticationUIFail: CFTypeRef;
+        static kSecRandomDefault: *const c_void;
+
+        fn SecAccessControlCreateWithFlags(
+            allocator: CFAllocatorRef,
+            protection: CFTypeRef,
+            flags: usize,
+            error: *mut CFTypeRef,
+        ) -> CFTypeRef;
+        fn SecItemAdd(attributes: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemDelete(query: CFTypeRef) -> OSStatus;
+        fn SecRandomCopyBytes(rnd: *const c_void, count: usize, bytes: *mut u8) -> i32;
+    }
+
+    struct CfRef(CFTypeRef);
+
+    impl CfRef {
+        fn new(ptr: CFTypeRef) -> Option<Self> {
+            if ptr.is_null() { None } else { Some(Self(ptr)) }
+        }
+
+        fn as_ptr(&self) -> CFTypeRef {
+            self.0
+        }
+    }
+
+    impl Drop for CfRef {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    struct CfDict(CFMutableDictionaryRef);
+
+    impl CfDict {
+        fn new() -> Result<Self, String> {
+            let ptr = unsafe {
+                CFDictionaryCreateMutable(
+                    kCFAllocatorDefault,
+                    0,
+                    &raw const kCFTypeDictionaryKeyCallBacks,
+                    &raw const kCFTypeDictionaryValueCallBacks,
+                )
+            };
+            if ptr.is_null() {
+                Err("CoreFoundation failed to allocate CFDictionary".to_string())
+            } else {
+                Ok(Self(ptr))
+            }
+        }
+
+        fn set(&mut self, key: CFTypeRef, value: CFTypeRef) {
+            unsafe { CFDictionarySetValue(self.0, key, value) };
+        }
+
+        fn as_cf(&self) -> CFTypeRef {
+            self.0 as CFTypeRef
+        }
+    }
+
+    impl Drop for CfDict {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0 as CFTypeRef) };
+            }
+        }
+    }
+
+    fn cf_string(text: &str) -> Result<CfRef, String> {
+        let ptr = unsafe {
+            CFStringCreateWithBytes(
+                kCFAllocatorDefault,
+                text.as_ptr(),
+                text.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        CfRef::new(ptr).ok_or_else(|| "CoreFoundation failed to allocate CFString".to_string())
+    }
+
+    fn cf_data(bytes: &[u8]) -> Result<CfRef, String> {
+        let ptr = unsafe { CFDataCreate(kCFAllocatorDefault, bytes.as_ptr(), bytes.len() as CFIndex) };
+        CfRef::new(ptr).ok_or_else(|| "CoreFoundation failed to allocate CFData".to_string())
+    }
+
+    fn base_query(data_protection: bool) -> Result<(CfDict, CfRef, CfRef), String> {
+        let mut dict = CfDict::new()?;
+        let service = cf_string(SERVICE)?;
+        let account = cf_string(ACCOUNT)?;
+        unsafe {
+            dict.set(kSecClass, kSecClassGenericPassword);
+            dict.set(kSecAttrService, service.as_ptr());
+            dict.set(kSecAttrAccount, account.as_ptr());
+            if data_protection {
+                dict.set(kSecUseDataProtectionKeychain, kCFBooleanTrue);
+            }
+        }
+        Ok((dict, service, account))
+    }
+
+    fn probe_exists(data_protection: bool) -> bool {
+        let Ok((mut query, _svc, _acc)) = base_query(data_protection) else {
+            return false;
+        };
+        unsafe {
+            query.set(kSecReturnAttributes, kCFBooleanTrue);
+            query.set(kSecMatchLimit, kSecMatchLimitOne);
+            query.set(kSecUseAuthenticationUI, kSecUseAuthenticationUIFail);
+            let mut result: CFTypeRef = ptr::null();
+            let status = SecItemCopyMatching(query.as_cf(), &mut result);
+            let _owned = CfRef::new(result);
+            status == ERR_SEC_SUCCESS || status == ERR_SEC_INTERACTION_NOT_ALLOWED
+        }
+    }
+
+    fn read_from_keychain(data_protection: bool, prompt: &str) -> Result<Option<Vec<u8>>, OSStatus> {
+        let Ok((mut query, _svc, _acc)) = base_query(data_protection) else {
+            return Err(ERR_SEC_PARAM);
+        };
+        let prompt_cf = cf_string(prompt).ok();
+        unsafe {
+            query.set(kSecReturnData, kCFBooleanTrue);
+            query.set(kSecMatchLimit, kSecMatchLimitOne);
+            if let Some(p) = &prompt_cf {
+                query.set(kSecUseOperationPrompt, p.as_ptr());
+            }
+            let mut result: CFTypeRef = ptr::null();
+            let status = SecItemCopyMatching(query.as_cf(), &mut result);
+            let owned = CfRef::new(result);
+            if status == ERR_SEC_ITEM_NOT_FOUND {
+                return Ok(None);
+            }
+            if status != ERR_SEC_SUCCESS {
+                return Err(status);
+            }
+            let Some(data_ref) = owned else {
+                return Ok(None);
+            };
+            let len = CFDataGetLength(data_ref.as_ptr());
+            if len <= 0 {
+                return Ok(None);
+            }
+            let ptr = CFDataGetBytePtr(data_ref.as_ptr());
+            if ptr.is_null() {
+                return Ok(None);
+            }
+            let slice = std::slice::from_raw_parts(ptr, len as usize);
+            Ok(Some(slice.to_vec()))
+        }
+    }
+
+    pub fn generate_vmk_hex() -> Result<String, String> {
+        let mut raw = [0u8; 32];
+        let rc = unsafe { SecRandomCopyBytes(kSecRandomDefault, raw.len(), raw.as_mut_ptr()) };
+        if rc != 0 {
+            zeroize_bytes(&mut raw);
+            return Err(format!("SecRandomCopyBytes failed ({rc})"));
+        }
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for &b in &raw {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        zeroize_bytes(&mut raw);
+        Ok(out)
+    }
+
+    pub fn has_stored_key() -> bool {
+        probe_exists(true) || probe_exists(false)
+    }
+
+    pub fn delete_key() -> Result<(), String> {
+        let mut last_err = None;
+        for data_protection in [true, false] {
+            let (query, _svc, _acc) = base_query(data_protection)?;
+            let status = unsafe { SecItemDelete(query.as_cf()) };
+            if status != ERR_SEC_SUCCESS
+                && status != ERR_SEC_ITEM_NOT_FOUND
+                && status != ERR_SEC_MISSING_ENTITLEMENT
+                && status != ERR_SEC_PARAM
+            {
+                last_err = Some(format!("SecItemDelete failed (OSStatus {status})"));
+            }
+        }
+        if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn save_key(vmk_bytes: &[u8]) -> Result<(), String> {
+        if vmk_bytes.is_empty() {
+            return Err("Vault master key cannot be empty".to_string());
+        }
+        let _ = delete_key();
+
+        let label = cf_string(LABEL)?;
+        let value = cf_data(vmk_bytes)?;
+
+        // First attempt: Data Protection Keychain gated by Touch ID or macOS device passcode.
+        let flags = K_SEC_ACCESS_CONTROL_BIOMETRY_ANY
+            | K_SEC_ACCESS_CONTROL_OR
+            | K_SEC_ACCESS_CONTROL_DEVICE_PASSCODE;
+        let mut cf_err: CFTypeRef = ptr::null();
+        let access_ptr = unsafe {
+            SecAccessControlCreateWithFlags(
+                kCFAllocatorDefault,
+                kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                flags,
+                &mut cf_err,
+            )
+        };
+        let _owned_err = CfRef::new(cf_err);
+
+        if let Some(access) = CfRef::new(access_ptr) {
+            let (mut attrs, _svc, _acc) = base_query(true)?;
+            unsafe {
+                attrs.set(kSecAttrLabel, label.as_ptr());
+                attrs.set(kSecAttrAccessControl, access.as_ptr());
+                attrs.set(kSecValueData, value.as_ptr());
+                let status = SecItemAdd(attrs.as_cf(), ptr::null_mut());
+                if status == ERR_SEC_SUCCESS {
+                    return Ok(());
+                }
+                if status != ERR_SEC_MISSING_ENTITLEMENT && status != ERR_SEC_PARAM {
+                    return Err(format!("Could not save vault key to Keychain (OSStatus {status})"));
+                }
+            }
+        }
+
+        // Fallback for unsigned debug binaries lacking a `keychain-access-groups` entitlement:
+        // store in the standard macOS Login Keychain.
+        let (mut fallback, _svc, _acc) = base_query(false)?;
+        unsafe {
+            fallback.set(kSecAttrLabel, label.as_ptr());
+            fallback.set(kSecAttrAccessible, kSecAttrAccessibleWhenUnlockedThisDeviceOnly);
+            fallback.set(kSecValueData, value.as_ptr());
+            let status = SecItemAdd(fallback.as_cf(), ptr::null_mut());
+            if status == ERR_SEC_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("Could not save vault key to Login Keychain (OSStatus {status})"))
+            }
+        }
+    }
+
+    pub fn load_key(prompt: &str) -> Result<Vec<u8>, String> {
+        match read_from_keychain(true, prompt) {
+            Ok(Some(bytes)) => return Ok(bytes),
+            Ok(None) => {}
+            Err(ERR_SEC_USER_CANCELED | ERR_SEC_AUTH_FAILED) => {
+                return Err("Touch ID or macOS password unlock was cancelled.".to_string());
+            }
+            Err(ERR_SEC_MISSING_ENTITLEMENT | ERR_SEC_PARAM) => {}
+            Err(status) => {
+                return Err(format!("Could not read vault key from Keychain (OSStatus {status})"));
+            }
+        }
+
+        match read_from_keychain(false, prompt) {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => Err("No vault key is stored in the macOS Keychain.".to_string()),
+            Err(ERR_SEC_USER_CANCELED | ERR_SEC_AUTH_FAILED) => {
+                Err("Keychain unlock was cancelled.".to_string())
+            }
+            Err(status) => Err(format!("Could not read vault key from Login Keychain (OSStatus {status})")),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos::{delete_key, generate_vmk_hex, has_stored_key, load_key, save_key};
+
+#[cfg(not(target_os = "macos"))]
+pub fn generate_vmk_hex() -> Result<String, String> {
+    Err("Native Keychain vault is only supported on macOS.".to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn has_stored_key() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn save_key(_vmk_bytes: &[u8]) -> Result<(), String> {
+    Err("Native Keychain vault is only supported on macOS.".to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn load_key(_prompt: &str) -> Result<Vec<u8>, String> {
+    Err("Native Keychain vault is only supported on macOS.".to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn delete_key() -> Result<(), String> {
+    Err("Native Keychain vault is only supported on macOS.".to_string())
+}

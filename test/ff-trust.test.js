@@ -282,3 +282,32 @@ test('a relay keeps the owner\'s landed cores whole and hands the newest stamp o
   assert.deepEqual(landed, [sys2.key.toString('hex')])
   assert.ok(c.channel.stats.applies < 15, `replayed ${c.channel.stats.applies} batches`)
 })
+
+test('createNode with accountStore and saved primary source defers swarming until return so immediate move-to listener never misses fast-forward', async t => {
+  const testnet = await createTestnet(3)
+  const a = await createNode({ storage: tmp(), bootstrap: testnet.bootstrap })
+  const tracker = a.status().tracker
+  let c = null
+  t.after(async () => { await c?.close(); await a.close(); await testnet.destroy() })
+
+  for (let i = 0; i < 30; i++) await a.append(announce(`imdb:tt${9100000 + i}`, 'Owner'))
+  assert.ok(a.channel.flushes >= 30)
+  const ownerSystem = a.channel.views()[0].key.toString('hex')
+
+  c = await createNode({
+    storage: tmp(),
+    bootstrap: testnet.bootstrap,
+    tracker,
+    mnemonic: 'legal winner thank year wave sausage worth useful legal winner thank yellow',
+    sources: [{ key: tracker, kind: 'channel', alias: 'Primary' }]
+  })
+  assert.equal(c.channel.stats.fastForwards, 0, 'primary channel must not fast-forward before createNode returns')
+  const landed = []
+  c.channel.on('move-to', to => landed.push(to.key.toString('hex')))
+  assert.equal(typeof c.accountSyncStatus, 'function', 'createNode must expose accountSyncStatus')
+  assert.equal((await c.accountSyncStatus()).open, true, 'accountStore opened during createNode')
+
+  await until(async () => (await c.search(null, { limit: 1000 })).length === 30, 120000)
+  assert.equal(c.channel.stats.fastForwards, 1)
+  assert.deepEqual(landed, [ownerSystem])
+})

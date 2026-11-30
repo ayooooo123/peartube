@@ -2,9 +2,10 @@ import Autobee from 'autobee'
 import b4a from 'b4a'
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { cleanText, decodeOp, isSystemViewKey, parseUri } from '../protocol.js'
+import { cleanText, parseUri } from '../protocol.js'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { applied } from './channel.js'
+import { applyDiffChanges, diffChannelView, indexChannelRecords, scanChannelView, viewHeadInfo } from './sources-view.js'
 
 export async function createSources (ctx) {
   const { storage, worklet: isWorklet, maxActiveSources, sources: initialSources = [] } = ctx.opts
@@ -55,34 +56,6 @@ export async function createSources (ctx) {
 
   let lastSwarmFlushAt = 0
 
-  function indexChannelRecords (target, entriesList, discoveredList, { merge = false } = {}) {
-    // A view can be read while it is still catching up, and a follower's scan then holds fewer
-    // announces than the library already knows. Replacing wholesale let one partial read wipe the
-    // catalog down to a single title; merging keeps what was already proven and adds what is new.
-    const byId = merge ? new Map(target.byId) : new Map()
-    const bySub = merge ? new Map(target.bySub) : new Map()
-    const entries = merge ? new Map(target.entries.map(it => [it.sub, it])) : new Map()
-    for (const item of entriesList) {
-      if (!bySub.has(item.sub)) {
-        let bucket = byId.get(item.entry.id)
-        if (!bucket) { bucket = []; byId.set(item.entry.id, bucket) }
-        bucket.push(item)
-      }
-      bySub.set(item.sub, item.entry)
-      entries.set(item.sub, item)
-    }
-    target.entries = [...entries.values()]
-    target.byId = byId
-    target.bySub = bySub
-    target.discovered = discoveredList
-  }
-
-  function viewHeadInfo (view) {
-    const head = view.head()
-    if (!head) return null
-    return { key: head.key ? b4a.toString(head.key, 'hex') : '', length: head.length, fork: view.core?.fork || 0 }
-  }
-
   function registerCachedKeys (src) {
     if (src.keysRegistered) return
     const scopeId = `channel:${src.key}`
@@ -90,107 +63,7 @@ export async function createSources (ctx) {
     src.keysRegistered = true
   }
 
-  async function scanChannelView (view, viaKey) {
-    const entriesList = []
-    const discoveredList = []
-    const discoveredBySub = new Map()
-    for await (const node of view.createReadStream({ timeout: 5_000 })) {
-      const sub = b4a.toString(node.key)
-      if (sub.startsWith('source/')) {
-        const op = decodeOp(node.value)
-        if (op?.type === 'source') {
-          const item = { key: op.sourceKey, kind: 'channel', title: cleanText(op.title, op.sourceKey.slice(0, 12)), via: viaKey }
-          discoveredList.push(item)
-          discoveredBySub.set(sub, item)
-        }
-      } else if (!isSystemViewKey(sub)) {
-        const op = decodeOp(node.value)
-        if (op?.type === 'announce') {
-          ctx.replication.registerKey(op.blobs, `channel:${viaKey}`)
-          entriesList.push({ sub, entry: op })
-        }
-      }
-    }
-    return { entriesList, discoveredList, discoveredBySub }
-  }
-
-  function removeIdEntry (byId, id, sub) {
-    const bucket = byId.get(id)
-    if (!bucket) return
-    const next = bucket.filter(it => it.sub !== sub)
-    if (next.length > 0) byId.set(id, next)
-    else byId.delete(id)
-  }
-
-  function applyDiffChanges (src, diffOps) {
-    const scopeId = `channel:${src.key}`
-    const deletedSubs = new Set()
-    const updatedItems = new Map()
-    const addedItems = []
-    const removedDiscKeys = new Set()
-    const addedDisc = []
-    let changed = false
-
-    for (const { left, right } of diffOps) {
-      const sub = b4a.toString(left ? left.key : right.key)
-      if (sub.startsWith('source/')) {
-        const prevOp = right ? decodeOp(right.value) : null
-        const nextOp = left ? decodeOp(left.value) : null
-        if (prevOp?.type === 'source') {
-          if (src.discoveredBySub.size === 0 && src.discovered.length > 0) return null
-          src.discoveredBySub.delete(sub); removedDiscKeys.add(prevOp.sourceKey); changed = true
-        }
-        if (nextOp?.type === 'source') {
-          const item = { key: nextOp.sourceKey, kind: 'channel', title: cleanText(nextOp.title, nextOp.sourceKey.slice(0, 12)), via: src.key }
-          src.discoveredBySub.set(sub, item); addedDisc.push(item); changed = true
-        }
-        continue
-      }
-      if (isSystemViewKey(sub)) continue
-      const prevEntry = src.bySub.get(sub)
-      const nextOp = left ? decodeOp(left.value) : null
-      if (prevEntry) removeIdEntry(src.byId, prevEntry.id, sub)
-      if (nextOp?.type === 'announce') {
-        ctx.replication.registerKey(nextOp.blobs, scopeId)
-        const item = { sub, entry: nextOp }
-        src.bySub.set(sub, nextOp)
-        let bucket = src.byId.get(nextOp.id)
-        if (!bucket) { bucket = []; src.byId.set(nextOp.id, bucket) }
-        bucket.push(item)
-        if (prevEntry) updatedItems.set(sub, item)
-        else addedItems.push(item)
-        changed = true
-      } else if (prevEntry) {
-        src.bySub.delete(sub); deletedSubs.add(sub); changed = true
-      }
-    }
-
-    if (deletedSubs.size > 0 || updatedItems.size > 0) {
-      src.entries = src.entries.filter(it => !deletedSubs.has(it.sub)).map(it => updatedItems.get(it.sub) || it).concat(addedItems)
-    } else if (addedItems.length > 0) {
-      src.entries.push(...addedItems)
-    }
-
-    if (removedDiscKeys.size > 0 || addedDisc.length > 0) {
-      const byKey = new Map(src.discovered.map(d => [d.key, d]))
-      for (const dk of removedDiscKeys) byKey.delete(dk)
-      for (const item of src.discoveredBySub.values()) byKey.set(item.key, item)
-      for (const item of addedDisc) byKey.set(item.key, item)
-      src.discovered = [...byKey.values()]
-    }
-    return changed
-  }
-
-  async function diffChannelView (snap, prevVersion, currentViewKey) {
-    const prevView = snap.checkout({ length: prevVersion, key: b4a.from(currentViewKey, 'hex') })
-    const diffOps = []
-    try {
-      for await (const change of snap.createDiffStream(prevView, { timeout: 5_000 })) diffOps.push(change)
-    } finally {
-      await prevView.close().catch(() => {})
-    }
-    return diffOps
-  }
+  const registerKey = (blobs, scopeId) => ctx.replication.registerKey(blobs, scopeId)
 
   function commitSync (src, revSnap, head, bumped) {
     const prevKey = src.viewKey
@@ -210,7 +83,7 @@ export async function createSources (ctx) {
   async function runRefreshSourceCache (src, { waitSync = true, force = false } = {}) {
     if (!src?.bee || ctx.life.closing) return
     if (force) {
-      if (!ctx.net.dht && src.hydrated && Date.now() - lastSwarmFlushAt > 10_000) {
+      if (src.hydrated && Date.now() - lastSwarmFlushAt > 10_000) {
         lastSwarmFlushAt = Date.now()
         await Promise.race([ctx.net.swarm.flush().catch(() => {}), new Promise(r => setTimeout(r, 3_000))])
       }
@@ -250,7 +123,7 @@ export async function createSources (ctx) {
           if (err?.code !== 'BLOCK_NOT_AVAILABLE' && err?.code !== 'REQUEST_TIMEOUT') throw err
         }
         if (diffOps !== null) {
-          const changed = applyDiffChanges(src, diffOps)
+          const changed = applyDiffChanges(src, diffOps, registerKey)
           if (changed !== null) {
             commitSync(src, revSnap, head, changed)
             return
@@ -260,7 +133,7 @@ export async function createSources (ctx) {
 
       let scan
       try {
-        scan = await scanChannelView(snap, src.key)
+        scan = await scanChannelView(snap, src.key, registerKey)
       } catch (err) {
         if (err?.code !== 'REQUEST_TIMEOUT') throw err
         src.cachedRev = -1
@@ -421,12 +294,7 @@ export async function createSources (ctx) {
         activeSources.add(k)
         registerCachedKeys(src)
         ctx.net.joinOverlayTopic(`channel:${k}`, bee.key, bee.discoveryKey)
-        const done = !ctx.net.dht ? beeNs.findingPeers() : null
-        if (done) {
-          const t = setTimeout(done, 3_000)
-          t.unref?.()
-          ctx.net.swarm.flush().then(done, done).finally(() => clearTimeout(t))
-        }
+        ctx.net.syncDiscovery(() => beeNs.findingPeers())
         bee.update().then(() => {
           if (!ctx.life.closing && src.bee === bee) {
             src.cachedRev = -1
@@ -453,7 +321,9 @@ export async function createSources (ctx) {
     if (key === ctx.channel.primaryKey) {
       if (alias) primaryAlias = alias
       ctx.channel.markUsePrimary()
-      ctx.net.joinOverlayTopic(`channel:${ctx.channel.primaryKey}`, ctx.channel.channel.key, ctx.channel.channel.discoveryKey)
+      if (ctx.net.isStarted?.() ?? true) {
+        ctx.net.joinOverlayTopic(`channel:${ctx.channel.primaryKey}`, ctx.channel.channel.key, ctx.channel.channel.discoveryKey)
+      }
       ctx.update()
       return { key, kind: 'channel', alias: primaryAlias, primary: true, writable: Boolean(ctx.channel.channel.writable || (ctx.identity.idVault && ctx.identity.idVault.channelKey === ctx.channel.primaryKey)) }
     }
@@ -543,9 +413,24 @@ export async function createSources (ctx) {
   armSourceRotator()
   ctx.undo.push(() => clearTimeout(sourceRotateTimer))
 
+  async function close () {
+    clearTimeout(sourceRotateTimer)
+    sourceRotateTimer = null
+    flushCatalogCache()
+    for (const s of extraSources.values()) {
+      if (s.opening) await s.opening.catch(() => {})
+      if (s.closing) await s.closing.catch(() => {})
+      if (s.bee) await s.bee.close().catch(() => {})
+    }
+    extraSources.clear()
+    activeSources.clear()
+  }
+
   return {
-    extraSources, activeSources, flushCatalogCache, indexChannelRecords, scanChannelView,
+    extraSources, activeSources, flushCatalogCache, indexChannelRecords,
+    scanChannelView: (view, viaKey) => scanChannelView(view, viaKey, registerKey),
     refreshSourceCache, wakeSource, addSource, removeSource, listSources,
+    close,
     get sourceRotateTimer () { return sourceRotateTimer },
     set sourceRotateTimer (t) { sourceRotateTimer = t }
   }

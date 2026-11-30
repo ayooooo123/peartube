@@ -4,6 +4,7 @@ import android.content.Context
 import com.peartube.shared.EngineBridge
 import com.peartube.shared.IpcTransport
 import com.peartube.shared.NativeTransport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +25,9 @@ class Worker(context: Context) {
         data object Update : Event
         data class Sources(val list: List<SourceSpec>) : Event
         data class Cast(val status: CastStatus) : Event
+        data class Vault(val status: VaultStatus) : Event
+        data object Account : Event
+        data class Pair(val status: PairStatus) : Event
         data class Fatal(val message: String) : Event
         data object Exited : Event
     }
@@ -63,6 +67,7 @@ class Worker(context: Context) {
                     scope.launch { bridge.read() }
                     afterStart()
                 } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
                     ready.complete(null)
                     initialized.complete(Unit)
                     bridge.fail("The P2P worker did not start: ${e.message ?: e}")
@@ -145,6 +150,86 @@ class Worker(context: Context) {
     suspend fun identity(revealMnemonic: Boolean = false): IdentityInfo =
         IdentityInfo.from(call("identity", JSONObject().put("revealMnemonic", revealMnemonic)) as JSONObject)
 
+    suspend fun vaultStatus(): VaultStatus =
+        VaultStatus.from(call("vaultStatus") as? JSONObject)
+
+    suspend fun vaultSetup(params: JSONObject = JSONObject()): VaultSetupResult =
+        VaultSetupResult.from(call("vaultSetup", params) as? JSONObject)
+
+    suspend fun vaultUnlock(params: JSONObject): VaultUnlockResult =
+        VaultUnlockResult.from(call("vaultUnlock", params) as? JSONObject)
+
+    suspend fun vaultLock(): VaultStatus =
+        VaultStatus.from(call("vaultLock") as? JSONObject)
+
+    suspend fun vaultAddSlot(params: JSONObject): VaultSlotInfo =
+        VaultSlotInfo.from((call("vaultAddSlot", params) as? JSONObject) ?: JSONObject())
+
+    suspend fun vaultRemoveSlot(id: String, force: Boolean = false): JSONObject =
+        (call("vaultRemoveSlot", JSONObject().put("id", id).put("force", force)) as? JSONObject) ?: JSONObject()
+
+    suspend fun vaultSealPending(record: JSONObject): Int {
+        val res = call("vaultSealPending", JSONObject().put("record", record)) as? JSONObject
+        return res?.optInt("pendingCount", 0) ?: 0
+    }
+
+    suspend fun accountSyncStatus(): AccountSyncStatus =
+        AccountSyncStatus.from(call("accountSyncStatus") as? JSONObject)
+
+    suspend fun accountState(): AccountState =
+        AccountState.from(call("accountState") as? JSONObject)
+
+    suspend fun accountMergePlan(localSnapshot: JSONObject): AccountMergePlan =
+        AccountMergePlan.from(call("accountMergePlan", JSONObject().put("localSnapshot", localSnapshot)) as? JSONObject)
+
+    suspend fun accountPut(key: String, value: JSONObject): JSONObject =
+        (call("accountPut", JSONObject().put("key", key).put("value", value)) as? JSONObject) ?: JSONObject()
+
+    suspend fun accountDelete(key: String): JSONObject =
+        (call("accountDelete", JSONObject().put("key", key)) as? JSONObject) ?: JSONObject()
+
+    suspend fun pairStart(deviceName: String = "", ttlMs: Long? = null): PairStatus {
+        val params = JSONObject()
+        if (deviceName.isNotBlank()) params.put("deviceName", deviceName)
+        if (ttlMs != null && ttlMs > 0L) params.put("ttlMs", ttlMs)
+        return PairStatus.from(call("pairStart", params) as? JSONObject)
+    }
+
+    suspend fun pairCancel(): PairStatus =
+        PairStatus.from(call("pairCancel") as? JSONObject)
+
+    suspend fun pairStatus(): PairStatus =
+        PairStatus.from(call("pairStatus") as? JSONObject)
+
+    suspend fun pairApprove(requestId: String): JSONObject =
+        (call("pairApprove", JSONObject().put("requestId", requestId)) as? JSONObject) ?: JSONObject()
+
+    suspend fun pairDeny(requestId: String): JSONObject =
+        (call("pairDeny", JSONObject().put("requestId", requestId)) as? JSONObject) ?: JSONObject()
+
+    suspend fun pairJoin(uriOrCode: String, deviceName: String = "", applyNow: Boolean = true): PairJoinResult {
+        val trimmed = uriOrCode.trim()
+        val params = JSONObject()
+            .put("deviceName", deviceName)
+            .put("applyNow", applyNow)
+        if (trimmed.startsWith("peartube:", ignoreCase = true)) {
+            params.put("uri", trimmed)
+        } else {
+            params.put("code", trimmed)
+        }
+        return PairJoinResult.from(call("pairJoin", params) as? JSONObject)
+    }
+
+    suspend fun claimDevice(mnemonic: String, alias: String = ""): ClaimDeviceResult =
+        ClaimDeviceResult.from(
+            call(
+                "claimDevice",
+                JSONObject()
+                    .put("mnemonic", mnemonic)
+                    .put("alias", alias),
+            ) as? JSONObject,
+        )
+
     suspend fun revokeWriter(writer: String, purgeEntries: Boolean = false) {
         call("revokeWriter", JSONObject().put("writer", writer).put("purgeEntries", purgeEntries))
     }
@@ -216,6 +301,9 @@ class Worker(context: Context) {
                 _events.tryEmit(Event.Update)
             }
             "cast" -> _events.tryEmit(Event.Cast(CastStatus.from(msg.optJSONObject("cast"))))
+            "vault" -> _events.tryEmit(Event.Vault(VaultStatus.from(msg.optJSONObject("vault"))))
+            "account" -> _events.tryEmit(Event.Account)
+            "pair" -> _events.tryEmit(Event.Pair(PairStatus.from(msg.optJSONObject("pair"))))
             "fatal" -> _events.tryEmit(Event.Fatal(msg.optString("error")))
         }
     }

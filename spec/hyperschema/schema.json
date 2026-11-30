@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 3,
   "schema": [
     {
       "name": "frame",
@@ -722,6 +722,156 @@
           "required": true,
           "type": "uint",
           "version": 1
+        }
+      ]
+    },
+    {
+      "name": "account-auth-hello",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "nonce",
+          "required": true,
+          "type": "fixed32",
+          "version": 2
+        }
+      ]
+    },
+    {
+      "name": "account-auth-challenge",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "nonce",
+          "required": true,
+          "type": "fixed32",
+          "version": 2
+        },
+        {
+          "name": "mac",
+          "required": true,
+          "type": "fixed32",
+          "version": 2
+        }
+      ]
+    },
+    {
+      "name": "account-auth-confirm",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "nonceA",
+          "required": true,
+          "type": "fixed32",
+          "version": 2
+        },
+        {
+          "name": "nonceB",
+          "required": true,
+          "type": "fixed32",
+          "version": 2
+        },
+        {
+          "name": "mac",
+          "required": true,
+          "type": "fixed32",
+          "version": 2
+        }
+      ]
+    },
+    {
+      "name": "account-auth-ack",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": 0,
+      "fields": [
+        {
+          "name": "ok",
+          "required": false,
+          "type": "bool",
+          "version": 2
+        }
+      ]
+    },
+    {
+      "name": "pair-request",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "sessionId",
+          "required": true,
+          "type": "fixed16",
+          "version": 3
+        },
+        {
+          "name": "nonceC",
+          "required": true,
+          "type": "fixed32",
+          "version": 3
+        },
+        {
+          "name": "mac",
+          "required": true,
+          "type": "fixed32",
+          "version": 3
+        },
+        {
+          "name": "deviceName",
+          "required": true,
+          "type": "string",
+          "version": 3
+        },
+        {
+          "name": "channelWriterKey",
+          "required": true,
+          "type": "fixed32",
+          "version": 3
+        },
+        {
+          "name": "accountWriterKey",
+          "required": true,
+          "type": "fixed32",
+          "version": 3
+        }
+      ]
+    },
+    {
+      "name": "pair-decision",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": 0,
+      "fields": [
+        {
+          "name": "approved",
+          "required": false,
+          "type": "bool",
+          "version": 3
+        },
+        {
+          "name": "nonce",
+          "required": true,
+          "type": "fixed24",
+          "version": 3
+        },
+        {
+          "name": "ciphertext",
+          "required": true,
+          "type": "buffer",
+          "version": 3
+        },
+        {
+          "name": "error",
+          "required": true,
+          "type": "string",
+          "version": 3
         }
       ]
     }

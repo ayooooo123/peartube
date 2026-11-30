@@ -4,17 +4,19 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_channel::mpsc::{UnboundedReceiver, unbounded};
 use peartube::playback::CODECS;
 use peartube::soundfont;
-use peartube::worker::{DATA_DIR, Entry};
+use peartube::worker::{AccountMusicStatePlan, DATA_DIR, Entry};
 use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
-use crate::catalog::{AlbumTile, TrackRow, track_name, track_no};
+use crate::catalog::{AlbumTile, TrackRow, fold, monogram, sleeve_hash, track_name, track_no};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +41,22 @@ impl RepeatMode {
             RepeatMode::Off => "Repeat off",
             RepeatMode::All => "Repeat all",
             RepeatMode::One => "Repeat one",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => RepeatMode::All,
+            "one" => RepeatMode::One,
+            _ => RepeatMode::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RepeatMode::Off => "off",
+            RepeatMode::All => "all",
+            RepeatMode::One => "one",
         }
     }
 }
@@ -99,6 +117,35 @@ impl TrackItem {
             track_no: row.track_no.clone(),
         }
     }
+
+    pub fn from_entry(entry: &Entry) -> TrackItem {
+        let title = track_name(entry);
+        let artist = entry
+            .music
+            .as_ref()
+            .and_then(|m| m.artist.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
+        let album = if !entry.base_title.trim().is_empty() {
+            entry.base_title.clone()
+        } else {
+            entry.title.clone()
+        };
+        let seed = sleeve_hash(&format!("{}\n{}", fold(&artist), fold(&album)));
+        TrackItem {
+            entry: entry.clone(),
+            title,
+            artist,
+            album: album.clone(),
+            album_key: format!("album:{}", entry.series_key),
+            hue: seed % 360,
+            seed,
+            monogram: monogram(&album),
+            track_no: track_no(entry),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +167,64 @@ pub struct MusicQueue {
     pub paused_for_video: bool,
     pub saved_position_ms: u64,
     pub saved_duration_ms: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub finished: bool,
+    #[serde(skip)]
+    pub pending_remote: Option<AccountMusicStatePlan>,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn normalize_ts_ms(ts: u64) -> u64 {
+    if (1_000_000_000..100_000_000_000).contains(&ts) {
+        ts.saturating_mul(1000)
+    } else {
+        ts
+    }
+}
+
+fn remap_remote_order(
+    remote_order: &[usize],
+    remote_index: usize,
+    orig_to_new: &[Option<usize>],
+    items: &[TrackItem],
+    track_key: &str,
+) -> (Vec<usize>, usize) {
+    let mut new_order = Vec::with_capacity(items.len());
+    let mut seen = HashSet::with_capacity(items.len());
+    for &orig in remote_order {
+        if let Some(Some(mapped)) = orig_to_new.get(orig)
+            && seen.insert(*mapped)
+        {
+            new_order.push(*mapped);
+        }
+    }
+    for idx in 0..items.len() {
+        if seen.insert(idx) {
+            new_order.push(idx);
+        }
+    }
+    let target_q = remote_order
+        .get(remote_index)
+        .and_then(|&orig| orig_to_new.get(orig).copied().flatten());
+    let new_index = target_q
+        .and_then(|q| new_order.iter().position(|&idx| idx == q))
+        .or_else(|| {
+            (!track_key.is_empty()).then(|| {
+                new_order
+                    .iter()
+                    .position(|&q| items[q].entry.key == track_key)
+            })?
+        })
+        .unwrap_or_else(|| remote_index.min(new_order.len().saturating_sub(1)));
+    (new_order, new_index)
 }
 
 fn default_seed() -> u64 {
@@ -169,6 +274,7 @@ impl MusicQueue {
     }
 
     fn sanitize(&mut self) {
+        self.updated_at = normalize_ts_ms(self.updated_at);
         let len = self.queue.len();
         self.order.retain(|&idx| idx < len);
         if len == 0 {
@@ -251,8 +357,11 @@ impl MusicQueue {
         self.queue = items;
         self.source_label = source_label.into();
         self.paused_for_video = false;
+        self.finished = false;
+        self.pending_remote = None;
         self.saved_position_ms = 0;
         self.saved_duration_ms = 0;
+        self.updated_at = now_epoch_ms();
 
         if self.shuffle {
             let mut rest: Vec<usize> = (0..self.queue.len()).filter(|&i| i != start).collect();
@@ -285,6 +394,9 @@ impl MusicQueue {
         let insert_at = (self.index + 1).min(self.order.len());
         let new_indices = base..(base + count);
         self.order.splice(insert_at..insert_at, new_indices);
+        self.finished = false;
+        self.pending_remote = None;
+        self.updated_at = now_epoch_ms();
         false
     }
 
@@ -302,6 +414,9 @@ impl MusicQueue {
         let count = items.len();
         self.queue.extend(items);
         self.order.extend(base..(base + count));
+        self.finished = false;
+        self.pending_remote = None;
+        self.updated_at = now_epoch_ms();
         false
     }
 
@@ -310,19 +425,26 @@ impl MusicQueue {
             return None;
         }
         self.paused_for_video = false;
+        self.pending_remote = None;
+        self.updated_at = now_epoch_ms();
         if from_ended && self.repeat == RepeatMode::One {
+            self.finished = false;
             self.saved_position_ms = 0;
             return self.current();
         }
         if self.index + 1 < self.order.len() {
             self.index += 1;
+            self.finished = false;
             self.saved_position_ms = 0;
             self.current()
         } else if self.repeat == RepeatMode::All {
             self.index = 0;
+            self.finished = false;
             self.saved_position_ms = 0;
             self.current()
         } else {
+            self.finished = true;
+            self.saved_position_ms = 0;
             None
         }
     }
@@ -332,6 +454,9 @@ impl MusicQueue {
             return PreviousAction::None;
         }
         self.paused_for_video = false;
+        self.finished = false;
+        self.pending_remote = None;
+        self.updated_at = now_epoch_ms();
         if current_pos_ms > 3_000 {
             self.saved_position_ms = 0;
             return PreviousAction::Restart;
@@ -356,7 +481,10 @@ impl MusicQueue {
         }
         self.index = order_idx;
         self.paused_for_video = false;
+        self.finished = false;
+        self.pending_remote = None;
         self.saved_position_ms = 0;
+        self.updated_at = now_epoch_ms();
         self.current()
     }
 
@@ -368,6 +496,7 @@ impl MusicQueue {
 
     pub fn toggle_shuffle_with_seed(&mut self, seed: u64) {
         self.shuffle = !self.shuffle;
+        self.updated_at = now_epoch_ms();
         if !self.has_list() {
             return;
         }
@@ -386,6 +515,7 @@ impl MusicQueue {
 
     pub fn cycle_repeat(&mut self) {
         self.repeat = self.repeat.cycle();
+        self.updated_at = now_epoch_ms();
     }
 
     pub fn remove_at(&mut self, order_idx: usize) -> bool {
@@ -393,11 +523,13 @@ impl MusicQueue {
             return false;
         }
         self.order.remove(order_idx);
+        self.updated_at = now_epoch_ms();
         if self.order.is_empty() {
             self.queue.clear();
             self.index = 0;
             self.source_label.clear();
             self.paused_for_video = false;
+            self.finished = true;
             return true;
         }
         if order_idx < self.index {
@@ -413,6 +545,7 @@ impl MusicQueue {
             return;
         }
         self.order.truncate(self.index + 1);
+        self.updated_at = now_epoch_ms();
     }
 
     pub fn pause_for_video(&mut self, position_ms: u64, duration_ms: u64) {
@@ -424,10 +557,13 @@ impl MusicQueue {
         if duration_ms > 0 {
             self.saved_duration_ms = duration_ms;
         }
+        self.updated_at = now_epoch_ms();
     }
 
     pub fn clear_paused_for_video(&mut self) {
         self.paused_for_video = false;
+        self.finished = false;
+        self.updated_at = now_epoch_ms();
     }
 
     pub fn stop(&mut self) {
@@ -436,8 +572,125 @@ impl MusicQueue {
         self.index = 0;
         self.source_label.clear();
         self.paused_for_video = false;
+        self.finished = true;
+        self.pending_remote = None;
         self.saved_position_ms = 0;
         self.saved_duration_ms = 0;
+        self.updated_at = now_epoch_ms();
+    }
+
+    pub fn stamp_updated_at(&mut self) {
+        self.updated_at = now_epoch_ms();
+    }
+
+    pub fn to_account_music_state(&self, position_ms: u64) -> Value {
+        let track_key = self
+            .current()
+            .map(|t| t.entry.key.clone())
+            .unwrap_or_default();
+        let queue_keys: Vec<String> = self
+            .queue
+            .iter()
+            .map(|t| t.entry.key.clone())
+            .collect();
+        let updated_at = if self.updated_at > 0 {
+            self.updated_at
+        } else {
+            now_epoch_ms()
+        };
+        json!({
+            "trackKey": track_key,
+            "queueKeys": queue_keys,
+            "order": self.order,
+            "index": self.index,
+            "positionMs": position_ms,
+            "sourceLabel": self.source_label,
+            "shuffle": self.shuffle,
+            "repeatMode": self.repeat.as_str(),
+            "pausedForVideo": self.paused_for_video,
+            "finished": self.finished,
+            "updatedAt": updated_at,
+        })
+    }
+
+    pub fn apply_remote_music_state(
+        &mut self,
+        remote: &AccountMusicStatePlan,
+        entries: &[Entry],
+    ) -> bool {
+        let remote_ts = normalize_ts_ms(remote.updated_at);
+        let target_keys: Vec<String> = if !remote.queue_keys.is_empty() {
+            remote.queue_keys.clone()
+        } else if !remote.track_key.is_empty() {
+            vec![remote.track_key.clone()]
+        } else {
+            Vec::new()
+        };
+        if target_keys.is_empty() {
+            self.queue.clear();
+            self.order.clear();
+            self.index = 0;
+            self.source_label = remote.source_label.clone();
+            self.shuffle = remote.shuffle;
+            self.repeat = RepeatMode::parse(&remote.repeat_mode);
+            self.paused_for_video = remote.paused_for_video;
+            self.finished = remote.finished;
+            self.saved_position_ms = remote.position_ms;
+            self.saved_duration_ms = 0;
+            self.updated_at = remote_ts;
+            self.pending_remote = None;
+            return true;
+        }
+        if entries.is_empty() {
+            self.pending_remote = Some(remote.clone());
+            return false;
+        }
+        let by_key: HashMap<&str, &Entry> = entries
+            .iter()
+            .filter(|e| !e.key.is_empty())
+            .map(|e| (e.key.as_str(), e))
+            .collect();
+        let mut items = Vec::new();
+        let mut orig_to_new = Vec::with_capacity(target_keys.len());
+        for key in &target_keys {
+            if let Some(entry) = by_key.get(key.as_str()) {
+                orig_to_new.push(Some(items.len()));
+                items.push(TrackItem::from_entry(entry));
+            } else {
+                orig_to_new.push(None);
+            }
+        }
+        if items.is_empty() {
+            self.pending_remote = Some(remote.clone());
+            return false;
+        }
+        let (order, index) = remap_remote_order(
+            &remote.order,
+            remote.index,
+            &orig_to_new,
+            &items,
+            &remote.track_key,
+        );
+        self.queue = items;
+        self.order = order;
+        self.index = index;
+        self.source_label = remote.source_label.clone();
+        self.shuffle = remote.shuffle;
+        self.repeat = RepeatMode::parse(&remote.repeat_mode);
+        self.paused_for_video = remote.paused_for_video;
+        self.finished = remote.finished;
+        self.saved_position_ms = remote.position_ms;
+        self.saved_duration_ms = 0;
+        self.updated_at = remote_ts;
+        self.pending_remote = None;
+        true
+    }
+
+    pub fn apply_pending_remote_music_state(&mut self, entries: &[Entry]) -> bool {
+        let Some(pending) = self.pending_remote.clone() else {
+            return false;
+        };
+        self.apply_remote_music_state(&pending, entries)
     }
 }
 
@@ -646,5 +899,109 @@ mod tests {
 
         q.clear_paused_for_video();
         assert!(!q.paused_for_video);
+    }
+
+    #[test]
+    fn to_account_music_state_emits_all_11_fields_and_tracks_finished_and_updated_at() {
+        let mut q = MusicQueue::default();
+        q.play_list_with_seed(vec![track(1), track(2)], 0, "Blue Train", Some(true), 7);
+        q.cycle_repeat();
+        q.pause_for_video(12_345, 90_000);
+
+        let val = q.to_account_music_state(12_345);
+        let obj = val.as_object().expect("json object");
+        assert_eq!(obj.len(), 11);
+        assert_eq!(val["trackKey"], "k1");
+        assert_eq!(val["queueKeys"], json!(["k1", "k2"]));
+        assert_eq!(val["order"], json!([0, 1]));
+        assert_eq!(val["index"], 0);
+        assert_eq!(val["positionMs"], 12_345);
+        assert_eq!(val["sourceLabel"], "Blue Train");
+        assert_eq!(val["shuffle"], true);
+        assert_eq!(val["repeatMode"], "all");
+        assert_eq!(val["pausedForVideo"], true);
+        assert_eq!(val["finished"], false);
+        assert!(val["updatedAt"].as_u64().unwrap_or(0) >= 1_000_000_000_000);
+
+        // End of queue with RepeatMode::Off sets finished = true
+        q.repeat = RepeatMode::Off;
+        assert!(q.next(true).is_some());
+        assert!(!q.finished);
+        assert!(q.next(true).is_none());
+        assert!(q.finished);
+
+        q.stop();
+        assert!(q.finished);
+        let stopped = q.to_account_music_state(0);
+        assert_eq!(stopped.as_object().unwrap().len(), 11);
+        assert_eq!(stopped["finished"], true);
+        assert_eq!(stopped["trackKey"], "");
+        assert_eq!(stopped["queueKeys"], json!([]));
+    }
+
+    #[test]
+    fn apply_remote_music_state_applies_all_11_fields_and_remaps_order() {
+        let entries: Vec<Entry> = (1..=3).map(|n| track(n).entry).collect();
+        let remote = AccountMusicStatePlan {
+            track_key: "k3".to_string(),
+            queue_keys: vec![
+                "k1".to_string(),
+                "missing".to_string(),
+                "k2".to_string(),
+                "k3".to_string(),
+            ],
+            order: vec![3, 1, 0, 2],
+            index: 0,
+            position_ms: 54_321,
+            source_label: "Late Night".to_string(),
+            shuffle: true,
+            repeat_mode: "one".to_string(),
+            paused_for_video: true,
+            finished: false,
+            updated_at: 1_700_000_555_000,
+        };
+
+        let mut q = MusicQueue::default();
+        assert!(q.apply_remote_music_state(&remote, &entries));
+        assert!(q.pending_remote.is_none());
+        assert_eq!(q.queue.len(), 3);
+        // "missing" at orig index 1 dropped -> k1=0, k2=1, k3=2
+        assert_eq!(q.order, vec![2, 0, 1]);
+        assert_eq!(q.index, 0);
+        assert_eq!(q.current().unwrap().entry.key, "k3");
+        assert_eq!(q.saved_position_ms, 54_321);
+        assert_eq!(q.source_label, "Late Night");
+        assert!(q.shuffle);
+        assert_eq!(q.repeat, RepeatMode::One);
+        assert!(q.paused_for_video);
+        assert!(!q.finished);
+        assert_eq!(q.updated_at, 1_700_000_555_000);
+    }
+
+    #[test]
+    fn apply_remote_music_state_defers_until_entries_load() {
+        let remote = AccountMusicStatePlan {
+            track_key: "k2".to_string(),
+            queue_keys: vec!["k1".to_string(), "k2".to_string()],
+            order: vec![1, 0],
+            index: 0,
+            position_ms: 8_000,
+            source_label: "Miles".to_string(),
+            shuffle: false,
+            repeat_mode: "all".to_string(),
+            paused_for_video: false,
+            finished: false,
+            updated_at: 1_700_000_777_000,
+        };
+        let mut q = MusicQueue::default();
+        assert!(!q.apply_remote_music_state(&remote, &[]));
+        assert!(q.pending_remote.is_some());
+
+        let entries = vec![track(1).entry, track(2).entry];
+        assert!(q.apply_pending_remote_music_state(&entries));
+        assert!(q.pending_remote.is_none());
+        assert_eq!(q.current().unwrap().entry.key, "k2");
+        assert_eq!(q.repeat, RepeatMode::All);
+        assert_eq!(q.saved_position_ms, 8_000);
     }
 }

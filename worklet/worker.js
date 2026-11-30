@@ -481,6 +481,7 @@ const methods = {
     if (res.migrated > 0 || res.cleanedSources.length > 0) update()
     return res
   },
+  renameWriter: async ({ writer, name = '', alias = '' }) => { const res = await (await current()).renameWriter(writer, name || alias); update(); return res },
   revokeWriter: async ({ writer, purgeEntries = false }) => { const res = await (await current()).revokeWriter(writer, { purgeEntries }); update(); return res },
   rotateEpoch: async () => { const res = await (await current()).rotateEpoch(); update(); return res },
   clearCache: async ({ key = null } = {}) => { const res = await (await current()).clearCache(key); update(); return res },

@@ -50,6 +50,8 @@ fun TvAccountScreen(model: TvModel) {
     var privateRouting by remember(settings) { mutableStateOf(settings.privateRouting) }
     var p2pOnlyMeta by remember(settings) { mutableStateOf(settings.p2pOnlyMetadata) }
     var cacheMaxGb by remember(settings) { mutableIntStateOf(settings.cacheMaxGb.coerceIn(1, 500)) }
+    var renameKey by remember { mutableStateOf<String?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -135,8 +137,9 @@ fun TvAccountScreen(model: TvModel) {
             }
         }
 
-        // Linked Writers
+        // Linked Devices (equal owners)
         val writers = identity?.writers.orEmpty()
+        val ownerCount = writers.count { it.role.equals("owner", ignoreCase = true) }
         if (writers.isNotEmpty()) {
             item {
                 Column(
@@ -148,25 +151,61 @@ fun TvAccountScreen(model: TvModel) {
                         .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("Linked Devices (${writers.size})", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text("Paired Devices (${writers.size})", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     writers.forEach { w ->
-                        Row(
+                        val customAlias = w.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
+                        val title = customAlias ?: if (w.selfDevice) "This TV" else "Paired device (${w.key.take(6)})"
+                        val canRemove = !w.selfDevice && identity?.role == "owner" && (!w.role.equals("owner", ignoreCase = true) || ownerCount > 1)
+                        Column(
                             Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(TvSurface)
                                 .border(1.dp, TvLine, RoundedCornerShape(12.dp))
                                 .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(Modifier.weight(1f)) {
-                                val title = w.alias.ifBlank { w.key.take(16) }
-                                Text(if (w.selfDevice) "$title (This TV)" else title, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                                Text("${w.role} · ${w.key.take(20)}…", color = TvDim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(if (w.selfDevice && customAlias != null) "$title (This TV)" else title, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(if (w.selfDevice) "This TV · Owner" else "Paired device · Owner", color = TvDim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                TvFocusButton("Rename", onClick = {
+                                    renameKey = w.key
+                                    renameDraft = customAlias.orEmpty()
+                                })
+                                if (canRemove) {
+                                    TvFocusButton("Remove", accent = TvDanger, onClick = { model.revokeWriter(w.key) })
+                                }
                             }
-                            if (!w.selfDevice && identity?.role in setOf("owner", "mod")) {
-                                TvFocusButton("Remove", accent = TvDanger, onClick = { model.revokeWriter(w.key) })
+                            if (renameKey == w.key) {
+                                TvTextField(
+                                    value = renameDraft,
+                                    onValueChange = { renameDraft = it },
+                                    placeholder = title,
+                                    imeAction = ImeAction.Done,
+                                    onSubmit = {
+                                        val clean = renameDraft.trim()
+                                        if (clean.isNotEmpty()) {
+                                            model.renameWriter(w.key, clean)
+                                            renameKey = null
+                                        }
+                                    },
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    TvFocusButton("Save", primary = true, onClick = {
+                                        val clean = renameDraft.trim()
+                                        if (clean.isNotEmpty()) {
+                                            model.renameWriter(w.key, clean)
+                                            renameKey = null
+                                        }
+                                    })
+                                    TvFocusButton("Cancel", onClick = { renameKey = null })
+                                }
                             }
                         }
                     }

@@ -133,6 +133,11 @@ function isNewerSlot (op, writer, cur) {
   return writer > String(cur.writer || '')
 }
 
+function parseAccountJson (buf) {
+  if (!buf) return null
+  try { return JSON.parse(b4a.toString(buf)) } catch { return null }
+}
+
 // Deterministic, blind apply() for the private Account Sync Autobee:
 // only owner devices (genesis or verified 12-word claim) may write, and apply() never needs accountEncryptionKey.
 export function makeAccountApply (getAccountHex) {
@@ -171,20 +176,26 @@ export function makeAccountApply (getAccountHex) {
       const op = decodeAccountOp(node.value)
       if (!op) continue
       const writer = b4a.toString(node.key, 'hex')
-      let isOwner = writer === accHex ? true : owners.get(writer)
+      let isOwner = owners.get(writer)
       let claimedHere = false
       if (isOwner === undefined) {
-        const rec = await view.get(b4a.from(`writer/${writer}`))
-        if (rec) {
-          try { isOwner = JSON.parse(b4a.toString(rec.value))?.role === 'owner' } catch { isOwner = false }
+        if (await isRevoked(writer)) {
+          isOwner = false
+          owners.set(writer, false)
+        } else if (writer === accHex) {
+          isOwner = true
+          owners.set(writer, true)
+        } else {
+          const rec = await view.get(b4a.from(`writer/${writer}`))
+          isOwner = parseAccountJson(rec?.value)?.role === 'owner'
+          if (isOwner) owners.set(writer, true)
         }
-        if (isOwner) owners.set(writer, true)
       }
       if (!isOwner) {
         const curOwner = await getOwner()
         const claimSig = op.type === 'claim' ? op.sig : op.claim
         if (claimSig && curOwner && !(await isRevoked(writer)) && verifyClaim(accHex, writer, curOwner, claimSig)) {
-          await host.addWriter(node.key, { isIndexer: false })
+          await host.addWriter(node.key, { isIndexer: true })
           isOwner = true
           owners.set(writer, true)
           claimedHere = true
@@ -194,7 +205,7 @@ export function makeAccountApply (getAccountHex) {
       }
       if (!isOwner) continue
       if (claimedHere) {
-        ops.push(['put', b4a.from(`writer/${writer}`), b4a.from(JSON.stringify({ role: 'owner', alias: cleanText(op.alias || '') }))])
+        ops.push(['put', b4a.from(`writer/${writer}`), b4a.from(JSON.stringify({ role: 'owner', alias: cleanText(op.alias || ''), indexer: true }))])
         if (op.type === 'claim') continue
       }
       if (op.type === 'init' && writer === accHex) {
@@ -207,7 +218,15 @@ export function makeAccountApply (getAccountHex) {
       } else if (op.type === 'owner' && !(await getOwner())) {
         ownerHex = op.owner
         ops.push(['put', b4a.from('meta/owner'), b4a.from(op.owner)])
-      } else if (op.type === 'revoke' && op.writer !== accHex) {
+      } else if (op.type === 'revoke' && op.writer !== writer) {
+        const targetRec = op.writer === accHex ? null : await view.get(b4a.from(`writer/${op.writer}`))
+        const targetWasIndexer = op.writer === accHex || Boolean(parseAccountJson(targetRec?.value)?.indexer)
+        if (targetWasIndexer) {
+          await host.addWriter(node.key, { isIndexer: true })
+          const selfRec = await view.get(b4a.from(`writer/${writer}`))
+          const selfAlias = cleanText(parseAccountJson(selfRec?.value)?.alias || '')
+          ops.push(['put', b4a.from(`writer/${writer}`), b4a.from(JSON.stringify({ role: 'owner', alias: selfAlias, indexer: true }))])
+        }
         await host.removeWriter(b4a.from(op.writer, 'hex'))
         owners.set(op.writer, false)
         revokedCache.set(op.writer, true)
@@ -237,10 +256,10 @@ export function makeAccountApply (getAccountHex) {
 export function makeAccountIsTrusted (getAccountHex) {
   return async function isTrusted (key, reference) {
     const hex = b4a.toString(key, 'hex')
-    if (hex === getAccountHex()) return true
-    if (!reference) return false
+    if (!reference) return hex === getAccountHex()
     try {
       if (await reference.get(b4a.from(`revoked/${hex}`), { timeout: 5_000 })) return false
+      if (hex === getAccountHex()) return true
       const rec = await reference.get(b4a.from(`writer/${hex}`), { timeout: 5_000 })
       return JSON.parse(b4a.toString(rec.value)).role === 'owner'
     } catch { return false }

@@ -3690,6 +3690,16 @@ class AppModel(private val app: Application) {
         }
     }
 
+    fun renameLinkedWriter(writerKey: String, name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        scope.launch {
+            runCatching { worker.renameWriter(writerKey, clean) }
+                .onSuccess { notice.value = "Device renamed"; refresh() }
+                .onFailure { error.value = it.message }
+        }
+    }
+
     fun revokeLinkedWriter(writerKey: String) {
         scope.launch {
             runCatching { worker.revokeWriter(writerKey) }

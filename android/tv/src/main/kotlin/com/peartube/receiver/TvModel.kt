@@ -3667,13 +3667,26 @@ class TvModel(
         }
     }
 
+    fun renameWriter(writerKey: String, name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        scope.launch {
+            runCatching { worker.renameWriter(writerKey, clean) }.onSuccess {
+                _notice.value = "Device renamed"
+                refreshCore()
+            }.onFailure { err ->
+                _notice.value = err.message ?: "Could not rename device."
+            }
+        }
+    }
+
     fun revokeWriter(writerKey: String) {
         scope.launch {
             runCatching { worker.revokeWriter(writerKey) }.onSuccess {
-                _notice.value = "Removed writer"
+                _notice.value = "Removed device"
                 refreshCore()
             }.onFailure { err ->
-                _notice.value = err.message ?: "Could not remove writer."
+                _notice.value = err.message ?: "Could not remove device."
             }
         }
     }

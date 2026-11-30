@@ -238,10 +238,14 @@ export function createDiscover ({
     const canonical = `${rumbleSiteOrigin.replace(/\/+$/, '')}/${kind}/${slug}`
     let name = fallbackName || slug
     let avatarUrl = ''
-    let named = false
+    let named = Boolean(fallbackName)
     if (typeof ubitInfo === 'function') {
       const m = await ubitInfo(canonical, { timeoutMs: 8000 }).catch(() => null)
-      if (m?.title) { name = String(m.title).trim().slice(0, 120) || name; named = true }
+      // ubit reports a channel page's own title as the handle, so prefer its listing author in that case.
+      const title = String(m?.title || '').trim()
+      const author = (Array.isArray(m?.entries) ? m.entries.find(e => e && typeof e.author === 'string' && e.author.trim())?.author : '') || ''
+      const shown = title && title.toLowerCase() !== slug.toLowerCase() ? title : author
+      if (!named && shown) { name = String(shown).trim().slice(0, 120) || name; named = true }
     }
     if (typeof fetchBytes === 'function') {
       try {

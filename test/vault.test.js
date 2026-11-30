@@ -5,16 +5,21 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import b4a from 'b4a'
-import {
+import * as mnemonicMod from '../src/mnemonic.js'
+const { deriveIdentity, generateMnemonic, sealForPublicKey, unsealWithKeyPair } = mnemonicMod
+let cryptoPrimMod = null
+try { cryptoPrimMod = await import('../src/crypto-primitives.js') } catch (err) { void err }
+const {
   DEFAULT_PBKDF2_ITERATIONS,
   HEX48,
   bufEqual,
-  hmacSha256 as primHmacSha256,
-  pbkdf2Sha256 as primPbkdf2Sha256,
+  hmacSha256: primHmacSha256,
+  pbkdf2Sha256: primPbkdf2Sha256,
   sha256
-} from '../src/crypto-primitives.js'
-import { deriveIdentity, generateMnemonic, sealForPublicKey, unsealWithKeyPair } from '../src/mnemonic.js'
-import {
+} = cryptoPrimMod || {}
+let vaultMod = null
+try { vaultMod = await import('../src/vault.js') } catch (err) { void err }
+const {
   createVaultManager,
   decryptVaultPayload,
   derivePrfKek,
@@ -25,13 +30,19 @@ import {
   readRelayEnvVmk,
   unwrapSlotKey,
   wrapSlotKey
-} from '../src/vault.js'
+} = vaultMod || {}
+const requireVaultModules = () => {
+  assert.ok(cryptoPrimMod, 'src/crypto-primitives.js must exist')
+  assert.ok(vaultMod, 'src/vault.js must exist')
+  assert.equal(typeof sealForPublicKey, 'function', 'sealForPublicKey must be exported')
+}
 import { createNode } from '../src/index.js'
 import { createApi } from '../src/http.js'
 
 const PHRASE = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 
 test('mnemonic derives deterministic account and sealed-box keys and zeroizes secrets', () => {
+  requireVaultModules()
   const a = deriveIdentity(PHRASE)
   const b = deriveIdentity(PHRASE)
   assert.equal(a.channelKey, b.channelKey)
@@ -59,6 +70,7 @@ test('mnemonic derives deterministic account and sealed-box keys and zeroizes se
 })
 
 test('vault primitives: pbkdf2-sha256, prf kek, slot wrap, and payload AEAD', () => {
+  requireVaultModules()
   // RFC 6070 test vector: PBKDF2-HMAC-SHA256("password", "salt", 1, 32)
   const dk1 = pbkdf2Sha256('password', b4a.from('salt'), 1, 32)
   assert.equal(b4a.toString(dk1, 'hex'), '120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b')
@@ -86,6 +98,7 @@ test('vault primitives: pbkdf2-sha256, prf kek, slot wrap, and payload AEAD', ()
 })
 
 test('vault manager: multiple slots, lock zeroization, write-only sealed queue while locked', () => {
+  requireVaultModules()
   const dir = mkdtempSync(join(tmpdir(), 'pt-vault-'))
   try {
     const id = deriveIdentity(PHRASE)
@@ -161,6 +174,7 @@ test('vault manager: multiple slots, lock zeroization, write-only sealed queue w
 })
 
 test('node vault lifecycle: scrubs identity.json, stays unlocked on suspend/resume, locks on lockVault/close, boots locked, unlocks via HTTP', async () => {
+  requireVaultModules()
   const dir = mkdtempSync(join(tmpdir(), 'pt-node-vault-'))
   let node = null
   let srv = null
@@ -263,6 +277,7 @@ test('node vault lifecycle: scrubs identity.json, stays unlocked on suspend/resu
 })
 
 test('crypto-primitives is pure with zero node:fs or vault.js leaks in pure leaves', () => {
+  requireVaultModules()
   assert.equal(DEFAULT_PBKDF2_ITERATIONS, 600_000)
   assert.equal(HEX48.test('ab'.repeat(24)), true)
   assert.equal(HEX48.test('ab'.repeat(23)), false)
@@ -291,6 +306,7 @@ test('crypto-primitives is pure with zero node:fs or vault.js leaks in pure leav
 })
 
 test('two-phase readSealedPending / clearSealedPending preserves unconsumed and concurrently sealed lines', () => {
+  requireVaultModules()
   const dir = mkdtempSync(join(tmpdir(), 'pt-vault-2phase-'))
   try {
     const id = deriveIdentity(PHRASE)
@@ -326,6 +342,7 @@ test('two-phase readSealedPending / clearSealedPending preserves unconsumed and 
 })
 
 test('lockVault zeroizes unlockedVideoKeys, aborts private blob streams, and ends active pairing; narrow DI claim/rotateEpoch work', async () => {
+  requireVaultModules()
   const dir = mkdtempSync(join(tmpdir(), 'pt-vault-zero-'))
   let node = null
   try {

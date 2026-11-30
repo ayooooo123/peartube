@@ -304,6 +304,7 @@ test('createNode with accountStore and saved primary source defers swarming unti
   assert.equal(c.channel.stats.fastForwards, 0, 'primary channel must not fast-forward before createNode returns')
   const landed = []
   c.channel.on('move-to', to => landed.push(to.key.toString('hex')))
+  assert.equal(typeof c.accountSyncStatus, 'function', 'createNode must expose accountSyncStatus')
   assert.equal((await c.accountSyncStatus()).open, true, 'accountStore opened during createNode')
 
   await until(async () => (await c.search(null, { limit: 1000 })).length === 30, 120000)

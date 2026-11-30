@@ -618,6 +618,7 @@ test('createPrivateSwarm polymorphic join, leave, flush, and supportsTopicDiscov
   }
   swarm = await createPrivateSwarm({ host: '127.0.0.1', bootstrap: testnet.bootstrap })
   await swarm.listening
+  assert.equal(typeof swarm.supportsTopicDiscovery, 'function', 'createPrivateSwarm must expose supportsTopicDiscovery')
   assert.equal(swarm.supportsTopicDiscovery(), true)
   assert.deepEqual(swarm.recommendedInflightRange('seeder'), [64, 192])
 

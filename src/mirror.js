@@ -1174,6 +1174,7 @@ export async function createMirrorHost ({
     placeAndScan: scanStaged,
     download: rumble?.download || youtube?.download || null,
     fetchBytes: rumble?.fetchBytes || fetchBytes,
+    ubitInfo: rumble?.info || youtube?.info || null,
     searchBase: rumble?.searchBase,
     siteOrigin: rumble?.siteOrigin,
     onchange

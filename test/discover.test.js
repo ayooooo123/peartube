@@ -207,3 +207,33 @@ test('discover HTTP endpoints: follow, feed, browse, thumb proxy, persistence, a
   assert.equal(delRes.data.removed, true)
   assert.equal(delRes.data.creators.length, 2)
 })
+
+test('a Rumble channel lists through ubit info', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'discover-rumble-ubit-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const blocked = async () => ({ status: 403, headers: {}, body: b4a.from('Just a moment...') })
+  const seen = []
+  const ubitInfo = async url => {
+    seen.push(url)
+    return {
+      id: 'chan',
+      title: 'Chan Name',
+      entries: [
+        { id: 'vabc123', title: 'A Clip', duration: 120, url: 'https://rumble.com/vabc123-a-clip.html', thumbnail: 'https://cdn.example/x.jpg', author: 'Chan Name', uploadDate: '2026-11-29T00:00:00+00:00' }
+      ]
+    }
+  }
+  const discover = createDiscover({ storage: dir, fetchBytes: blocked, ubitInfo })
+  const followed = await discover.followCreator({ url: 'https://rumble.com/c/chan' })
+  assert.equal(followed.creator.name, 'Chan Name')
+  assert.equal(followed.creator.id, 'rumble:c/chan')
+  const feed = await discover.feed({ refresh: true })
+  assert.deepEqual(feed.errors, [])
+  assert.equal(feed.items.length, 1)
+  assert.equal(feed.items[0].itemId, 'vabc123')
+  assert.equal(feed.items[0].title, 'A Clip')
+  assert.equal(feed.items[0].duration, 120)
+  assert.equal(feed.items[0].creatorName, 'Chan Name')
+  assert.match(feed.items[0].thumbnail, /^\/v1\/discover\/thumb\/[0-9a-f]{20}$/)
+  assert.ok(seen.some(u => u === 'https://rumble.com/c/chan'))
+})

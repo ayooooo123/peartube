@@ -318,7 +318,7 @@ test('smooth v0.5.0 in-place disk upgrade preserves channel, writer, identity, l
   assert.equal(upStatus.writer, origWriter, 'writer key survived in-place upgrade')
   assert.equal(upStatus.writable, true, 'node remains writable after upgrade')
   const upId = await upgraded.identity({ revealMnemonic: true })
-  assert.equal(upId.mnemonic, mnemonic, 'identity.json recovery mnemonic preserved')
+  assert.equal(upId.mnemonic, undefined, 'identity() never leaks show-once mnemonic after upgrade to masterSeed')
   assert.equal(upId.role, 'owner', 'owner role preserved')
 
   // Catalog-cache.json v1 hydrated without error.
@@ -434,7 +434,8 @@ test('contentBucketTopic determinism, prefix bucketing, cap enforcement, and pri
   const privBucket = privNet.joinContentBucket(shaOther, { server: true, client: true })
   assert.equal(privBucket, null, 'joinContentBucket is disabled under privateRouting')
   assert.equal(privNet.contentBuckets.size, 0, 'privateRouting holds zero content buckets')
-  assert.equal(privHarness.registeredTopics.size, 1, 'only default SEARCH_TOPIC registered; zero bucket topics registered')
+  assert.equal(privHarness.registeredTopics.size, 2, 'only default SEARCH_TOPIC and MAGNET_INDEX_TOPIC registered; zero bucket topics registered')
+  assert.equal(privHarness.registeredTopics.has(b4a.toString(topicOther, 'hex')), false, 'zero content bucket topics registered under privateRouting')
 
   const seenOnDht = new Set()
   for await (const rep of observer.lookup(topicOther)) {

@@ -18,6 +18,7 @@ import { createNode } from '../src/index.js'
 import { createAcquirer } from '../src/acquire.js'
 import { createMirrorHost } from '../src/mirror.js'
 import { createApi } from '../src/http.js'
+import { generateMnemonic } from '../src/mnemonic.js'
 const tmp = name => mkdtempSync(join(tmpdir(), `peartube-prolif-${name}-`))
 // Acquire sources and feeds are loopback HTTP servers: opt in to private URLs (src/ssrf.js).
 process.env.PEARTUBE_ALLOW_PRIVATE_URLS = '1'
@@ -370,15 +371,17 @@ test('12-word recovery phrase links multi-device writers fork-free and paid epoc
     await testnet.destroy()
   })
 
-  // 1. Creator Device 1 (Relay) founds a Channel with an automatic 12-word BIP-39 phrase; Device 2 (Phone) links with ONLY those 12 words.
+  // 1. Creator Device 1 (Relay) founds a Channel with a 12-word BIP-39 phrase; Device 2 (Phone) links with ONLY those 12 words.
   const d1Dir = tmp('creator-relay')
-  const d1 = await createNode({ storage: d1Dir, bootstrap: testnet.bootstrap })
+  const mnemonic = generateMnemonic()
+  assert.equal(mnemonic.split(' ').length, 12, 'generated 12-word BIP-39 phrase')
+  const d1 = await createNode({ storage: d1Dir, bootstrap: testnet.bootstrap, mnemonic })
   nodes.push(d1)
   const d1Ident = await d1.identity({ revealMnemonic: true })
-  assert.equal(d1Ident.mnemonic.split(' ').length, 12, 'generated 12-word BIP-39 phrase')
+  assert.equal(d1Ident.mnemonic, undefined, 'identity() never reveals show-once mnemonic after setup')
   const channelKey = d1.status().channel
 
-  const d2 = await createNode({ storage: tmp('creator-phone'), bootstrap: testnet.bootstrap, mnemonic: d1Ident.mnemonic, join: true })
+  const d2 = await createNode({ storage: tmp('creator-phone'), bootstrap: testnet.bootstrap, mnemonic, join: true })
   nodes.push(d2)
   assert.equal(d2.status().channel, channelKey, '12-word phrase deterministically resolves exact Channel key')
   assert.notEqual(d2.status().writer, d1.status().writer, 'linked devices never share a Hypercore writer keypair (fork-proof)')

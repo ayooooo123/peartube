@@ -11,12 +11,14 @@ import Autobee from 'autobee'
 import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import { makeApply } from './apply.js'
-import { deriveIdentity } from './mnemonic.js'
+import { deriveIdentity, deriveIdentityFromSeed } from './mnemonic.js'
 import { HEX64, decodeOp, isSystemViewKey } from './protocol.js'
 
 export async function rebuildView ({ storage, channel = null, check = false, rollback = false, log = () => {} }) {
   const identity = JSON.parse(readFileSync(join(storage, 'identity.json'), 'utf8'))
-  const vault = identity.mnemonic ? deriveIdentity(identity.mnemonic) : null
+  let vault = null
+  if (identity.masterSeed) vault = deriveIdentityFromSeed(identity.masterSeed)
+  else if (identity.mnemonic) vault = deriveIdentity(identity.mnemonic)
   const channelHex = String(channel || identity.founded || vault?.channelKey || '').toLowerCase()
   if (!HEX64.test(channelHex)) throw new Error('Channel key unknown: pass it as the second argument')
   const owner = Boolean(vault && vault.channelKey === channelHex)

@@ -13,7 +13,7 @@ import Hyperswarm from 'hyperswarm'
 import b4a from 'b4a'
 import { createNode } from '../src/index.js'
 import { makeApply } from '../src/apply.js'
-import { deriveIdentity } from '../src/mnemonic.js'
+import { deriveIdentity, deriveIdentityFromSeed } from '../src/mnemonic.js'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-test-'))
 const zero = '0'.repeat(64)
@@ -71,7 +71,7 @@ test('rebuild-view replays the owner\'s oplog with the current apply, keeps the 
   const tracker = a.status().tracker
   await a.close()
   const identity = JSON.parse(readFileSync(join(dirA, 'identity.json'), 'utf8'))
-  const vault = deriveIdentity(identity.mnemonic)
+  const vault = identity.masterSeed ? deriveIdentityFromSeed(identity.masterSeed) : deriveIdentity(identity.mnemonic)
   assert.equal(vault.channelKey, tracker)
 
   const storeOld = openStore(dirA)

@@ -1,5 +1,11 @@
 'use strict'
-const binding = require('../binding.js')
+let binding = null
+let bindingError = null
+try {
+  binding = require('../binding.js')
+} catch (err) {
+  bindingError = err
+}
 
 const MAX_READ_RANGE = 16 * 1024 * 1024
 
@@ -38,6 +44,9 @@ function closedStatus () {
 
 class TorrentEngine {
   constructor (config = {}) {
+    if (!binding) {
+      throw bindingError || new Error('peartube-torrent-bare native addon is unavailable on this platform')
+    }
     const cfg = { enableHttpServer: true, ...config }
     this._handle = binding.create(JSON.stringify(cfg))
     this._closed = false

@@ -323,10 +323,8 @@ export async function createChannel (ctx) {
     const writerHex = b4a.toString(channel.local.key, 'hex')
     const ownerRec = !channel.writable && ctx.identity.idVault ? await channel.view.get(b4a.from('meta/owner')) : null
     const canClaim = Boolean(ctx.identity.idVault && (ctx.identity.idVault.channelKey === primaryKey || (ownerRec && b4a.toString(ownerRec.value) === ctx.identity.idVault.ownerPublicKey)))
-    if (!channel.writable && !canClaim && op.type !== 'claim') {
-      throw new Error(ctx.identity.isVaultLocked()
-        ? 'Vault is locked'
-        : 'This device is not authorized to publish to this channel')
+    if (!channel.writable && !canClaim && op.type !== 'claim' && ctx.identity.isVaultLocked()) {
+      throw new Error('Vault is locked')
     }
     const payload = (!channel.writable && canClaim && op.type !== 'claim')
       ? { ...op, claim: ctx.identity.idVault.signClaim(primaryKey, writerHex) }

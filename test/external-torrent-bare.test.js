@@ -36,6 +36,11 @@ function runBareEval (code, env = {}) {
 }
 
 test('Bare runtime loads peartube-torrent-bare, streams HTTP 206 from local swarm, saves to PearTube, and exits cleanly', async t => {
+  const torrentMod = await import('peartube-torrent-bare')
+  if (!torrentMod.binding) {
+    assert.equal(torrentMod.binding, null, 'native prebuild is absent on this platform; module loads without crashing')
+    return
+  }
   const tmp = mkdtempSync(join(tmpdir(), 'peartube-bt-bare-'))
   t.after(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
 
@@ -183,6 +188,11 @@ console.log('BARE_TORRENT_OK')
 })
 
 test('close/destroy rejects in-flight resolveMagnet & readRange with BT_CLOSED and rejects invalid external handles in Node and Bare', async t => {
+  const torrentMod = await import('peartube-torrent-bare')
+  if (!torrentMod.binding) {
+    assert.throws(() => torrentMod.createTorrentEngine({}), /Cannot find addon|unavailable/i)
+    return
+  }
   const { createServer: createTcpServer } = await import('node:net')
   const tmp = mkdtempSync(join(tmpdir(), 'peartube-bt-cabi-'))
   t.after(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))

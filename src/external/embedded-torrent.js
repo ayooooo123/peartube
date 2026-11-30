@@ -17,7 +17,7 @@ const RANGE_CHUNK_BYTES = 512 * 1024
 let registeredTorrentAddon = null
 export function registerTorrentAddon (mod) {
   const resolved = mod?.createTorrentEngine ? mod : mod?.default
-  if (typeof resolved?.createTorrentEngine === 'function') registeredTorrentAddon = resolved
+  if (typeof resolved?.createTorrentEngine === 'function' && resolved.binding !== null) registeredTorrentAddon = resolved
 }
 
 function effectiveCacheMaxMb (cfg, cacheMaxGb) {

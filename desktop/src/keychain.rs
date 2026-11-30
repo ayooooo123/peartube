@@ -35,10 +35,47 @@ pub fn zeroize_string(s: &mut String) {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::ffi::c_void;
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::ptr;
 
     use super::{SERVICE, zeroize_bytes};
+
+    unsafe extern "C" {
+        fn pt_authenticate_device_owner(
+            reason_utf8: *const c_char,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+    }
+
+    pub fn authenticate_device_owner(prompt: &str) -> Result<(), String> {
+        let c_prompt = CString::new(prompt)
+            .unwrap_or_else(|_| CString::new("Unlock your PearTube vault").expect("static string"));
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            pt_authenticate_device_owner(c_prompt.as_ptr(), err_buf.as_mut_ptr(), err_buf.len())
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        if rc == 1 {
+            Err(if msg.is_empty() {
+                "Touch ID or macOS password unlock was cancelled.".to_string()
+            } else {
+                msg
+            })
+        } else {
+            Err(if msg.is_empty() {
+                "Touch ID or macOS password authentication failed.".to_string()
+            } else {
+                msg
+            })
+        }
+    }
 
     const ACCOUNT: &str = "vmk";
     const LABEL: &str = "PearTube Recovery Vault";
@@ -348,8 +385,10 @@ mod macos {
             }
         }
 
-        // Fallback for unsigned debug binaries lacking a `keychain-access-groups` entitlement:
-        // store in the standard macOS Login Keychain.
+        // Fallback for ad-hoc / unsigned bundles lacking a `keychain-access-groups` entitlement:
+        // verify the macOS owner via LocalAuthentication (Touch ID / macOS login password) right now,
+        // then store in the Login Keychain (and gate every future read with LocalAuthentication).
+        authenticate_device_owner("Enable Touch ID / macOS password lock for your PearTube vault")?;
         let (mut fallback, _svc, _acc) = base_query(false)?;
         unsafe {
             fallback.set(kSecAttrLabel, label.as_ptr());
@@ -377,6 +416,9 @@ mod macos {
             }
         }
 
+        // Always require native Touch ID / macOS login password verification via LocalAuthentication
+        // before reading the VMK from the Login Keychain fallback.
+        authenticate_device_owner(prompt)?;
         match read_from_keychain(false, prompt) {
             Ok(Some(bytes)) => Ok(bytes),
             Ok(None) => Err("No vault key is stored in the macOS Keychain.".to_string()),

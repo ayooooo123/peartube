@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.LibraryCatalog
@@ -220,9 +221,24 @@ fun HomeScreen(
                     fullBleed = topPadding == 0.dp,
                     onPlayVideo = { tile ->
                         val entry = primaryEntryForVideo(tile, history)
-                        if (entry != null) model.playEntry(entry) else onOpenTitle(tile.key)
+                        if (entry != null) {
+                            model.playEntryOrCascade(entry, tile = tile)
+                        } else if (tile.kind == LibraryKind.Movie || tile.kind == LibraryKind.Series) {
+                            model.openSourcesForTitle(tile)
+                        } else {
+                            onOpenTitle(tile.key)
+                        }
                     },
-                    onResumeVideo = { info -> model.playEntry(info.entry) },
+                    onResumeVideo = { info ->
+                        model.playEntryOrCascade(
+                            entry = info.entry,
+                            tile = info.tile,
+                            startPositionMs = info.progress.positionMs,
+                        )
+                    },
+                    onSourcesVideo = { tile, entry ->
+                        model.openSourcesForTitle(tile, primaryEntry = entry)
+                    },
                     onOpenTitle = onOpenTitle,
                     onPlayAlbum = { album, isActive ->
                         if (isActive) {
@@ -359,6 +375,7 @@ private fun HomeEditorialHero(
     fullBleed: Boolean,
     onPlayVideo: (LibraryTile) -> Unit,
     onResumeVideo: (VideoResumeInfo) -> Unit,
+    onSourcesVideo: (LibraryTile, Entry?) -> Unit,
     onOpenTitle: (String) -> Unit,
     onPlayAlbum: (LibraryTile, Boolean) -> Unit,
     onOpenAlbum: (String) -> Unit,
@@ -615,6 +632,25 @@ private fun HomeEditorialHero(
                         }
                     },
                 )
+                val spotlightVideoTile = when (spotlight) {
+                    is HomeSpotlight.ContinueVideo -> spotlight.info.tile
+                    is HomeSpotlight.FeaturedVideo -> spotlight.tile
+                    is HomeSpotlight.FeaturedAlbum -> null
+                }
+                if (spotlightVideoTile != null &&
+                    (spotlightVideoTile.kind == LibraryKind.Movie || spotlightVideoTile.kind == LibraryKind.Series)
+                ) {
+                    HeroGlassButton(
+                        text = "Sources",
+                        icon = GlobeIcon,
+                        shape = PillShape,
+                        onClick = {
+                            val entry = (spotlight as? HomeSpotlight.ContinueVideo)?.info?.entry
+                                ?: spotlightVideoTile.items.firstOrNull()?.entry
+                            onSourcesVideo(spotlightVideoTile, entry)
+                        },
+                    )
+                }
                 HeroGlassButton(
                     text = "Details",
                     shape = PillShape,
@@ -672,7 +708,13 @@ private fun buildKeepPlaying(
                 seed = tile.seed,
                 imdb = tile.imdb,
                 kindLabel = posterKindLabel(tile.kind),
-                onClick = { model.playEntry(entry) },
+                onClick = {
+                    model.playEntryOrCascade(
+                        entry = entry,
+                        tile = tile,
+                        startPositionMs = prog.positionMs,
+                    )
+                },
                 onLongClick = { model.openPeek(PeekTarget.LibraryTitle(tile)) },
             ),
         )

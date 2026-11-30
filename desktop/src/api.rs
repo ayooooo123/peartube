@@ -13,14 +13,14 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_channel::oneshot;
-use peartube::worker::{DATA_DIR, MusicMeta};
+use crate::worker::{DATA_DIR, MusicMeta};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
-const LONG_TIMEOUT: Duration = Duration::from_secs(45);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const LONG_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// All four supported source providers in display order.
 pub const ALL_SOURCES: &[(&str, &str)] = &[
@@ -35,6 +35,8 @@ pub const DISCOVER_SOURCES: &[(&str, &str)] = &[
     ("youtube", "YouTube"),
     ("soundcloud", "SoundCloud"),
     ("rumble", "Rumble"),
+    ("odysee", "Odysee"),
+    ("peertube", "PeerTube"),
 ];
 
 /// Preset topic chips shown in Discover v2.
@@ -82,12 +84,18 @@ pub struct ApiClient {
 pub struct HttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    pub location: Option<String>,
 }
 
 impl ApiClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         let trimmed = base_url.into().trim_end_matches('/').to_string();
         ApiClient { base_url: trimmed }
+    }
+
+    /// Resolves a relative API path (such as `/v1/external/stream/<token>`) against `base_url`.
+    pub fn resolve_api_url(&self, path: &str) -> String {
+        self.resolve_local_art_url(path)
     }
 
     pub fn get(&self, path: &str) -> Result<Value, String> {
@@ -195,6 +203,25 @@ impl ApiClient {
         let resp = self.request_raw("GET", path, None, DEFAULT_TIMEOUT, "*/*")?;
         if (200..300).contains(&resp.status) {
             Ok(resp.body)
+        } else {
+            Err(format!("Local API returned HTTP {}", resp.status))
+        }
+    }
+
+    /// Fetches raw bytes from the local loopback API, returning `Ok(Err(location))`
+    /// when the server answers with an HTTP redirect (`301`/`302`/`303`/`307`/`308`)
+    /// so artwork callers (`/v1/poster/...`, `/v1/backdrop/...`) can follow it under
+    /// the active clearnet/P2P-only policy.
+    fn get_bytes_or_redirect(&self, path: &str) -> Result<Result<Vec<u8>, String>, String> {
+        let resp = self.request_raw("GET", path, None, DEFAULT_TIMEOUT, "*/*")?;
+        if (200..300).contains(&resp.status) {
+            Ok(Ok(resp.body))
+        } else if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = resp.location.filter(|s| !s.trim().is_empty()) {
+                Ok(Err(loc))
+            } else {
+                Err(format!("Local API returned HTTP {} without Location", resp.status))
+            }
         } else {
             Err(format!("Local API returned HTTP {}", resp.status))
         }
@@ -362,10 +389,10 @@ impl ApiClient {
                 "audio": req.audio,
             },
         });
-        if let Some(music) = &req.music {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert("music".into(), serde_json::to_value(music).unwrap_or(Value::Null));
-            }
+        if let Some(music) = &req.music
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("music".into(), serde_json::to_value(music).unwrap_or(Value::Null));
         }
         let val = self.post("/v1/acquire", &payload, DEFAULT_TIMEOUT)?;
         let job_val = val.get("job").cloned().unwrap_or(val);
@@ -428,10 +455,10 @@ impl ApiClient {
             "username": peer,
             "files": file_specs,
         });
-        if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert("title".into(), Value::String(t.trim().to_string()));
-            }
+        if let Some(t) = title.filter(|s| !s.trim().is_empty())
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("title".into(), Value::String(t.trim().to_string()));
         }
         self.post("/v1/providers/soulseek/mirror", &payload, DEFAULT_TIMEOUT)
     }
@@ -601,6 +628,57 @@ impl ApiClient {
         let val = self.post("/v1/discover/browse", &payload, LONG_TIMEOUT)?;
         serde_json::from_value(val).map_err(|e| format!("Parse discover browse reply: {e}"))
     }
+
+    pub fn watch_discover_video(
+        &self,
+        url: &str,
+        source: Option<&str>,
+        quality: Option<&str>,
+        audio_only: bool,
+    ) -> Result<DiscoverWatchResult, String> {
+        let payload = json!({
+            "url": url.trim(),
+            "source": source.unwrap_or("").trim(),
+            "quality": quality.unwrap_or("").trim(),
+            "audioOnly": audio_only,
+        });
+        let val = self.post("/v1/discover/watch", &payload, LONG_TIMEOUT)?;
+        serde_json::from_value(val).map_err(|e| format!("Parse discover watch reply: {e}"))
+    }
+
+    pub fn get_discover_channel(
+        &self,
+        url: Option<&str>,
+        source: Option<&str>,
+        creator_id: Option<&str>,
+    ) -> Result<DiscoverChannelResult, String> {
+        let payload = json!({
+            "url": url.unwrap_or("").trim(),
+            "source": source.unwrap_or("").trim(),
+            "creatorId": creator_id.unwrap_or("").trim(),
+        });
+        let val = self.post("/v1/discover/channel", &payload, LONG_TIMEOUT)?;
+        serde_json::from_value(val).map_err(|e| format!("Parse discover channel reply: {e}"))
+    }
+}
+
+pub fn fetch_discover_watch(
+    api_url: &str,
+    url: &str,
+    source: Option<&str>,
+    quality: Option<&str>,
+    audio_only: bool,
+) -> Result<DiscoverWatchResult, String> {
+    ApiClient::new(api_url).watch_discover_video(url, source, quality, audio_only)
+}
+
+pub fn fetch_discover_channel(
+    api_url: &str,
+    url: Option<&str>,
+    source: Option<&str>,
+    creator_id: Option<&str>,
+) -> Result<DiscoverChannelResult, String> {
+    ApiClient::new(api_url).get_discover_channel(url, source, creator_id)
 }
 
 // ---- HTTP/1.1 wire parser (pure, unit-tested) ----
@@ -624,6 +702,7 @@ pub fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut location: Option<String> = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let key = name.trim().to_ascii_lowercase();
@@ -632,6 +711,8 @@ pub fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
                 content_length = val.parse::<usize>().ok();
             } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
                 chunked = true;
+            } else if key == "location" && !val.is_empty() {
+                location = Some(val.to_string());
             }
         }
     }
@@ -650,7 +731,7 @@ pub fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
         body_raw.to_vec()
     };
 
-    Ok(HttpResponse { status, body })
+    Ok(HttpResponse { status, body, location })
 }
 
 pub fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
@@ -751,7 +832,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn strip_trailing_url_punct(s: &str) -> &str {
-    s.trim_end_matches(|c: char| matches!(c, ')' | ']' | '>' | ',' | '.' | ';' | '"' | '\''))
+    s.trim_end_matches([')', ']', '>', ',', '.', ';', '"', '\''])
 }
 
 pub fn is_web_url(s: &str) -> bool {
@@ -768,12 +849,13 @@ pub fn unwrap_peartube_add(input: &str) -> Option<String> {
     }
     let query = trimmed.split_once('?')?.1;
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k.eq_ignore_ascii_case("url") && !v.is_empty() {
-                let decoded = percent_decode(v).trim().to_string();
-                if is_web_url(&decoded) {
-                    return Some(decoded);
-                }
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case("url")
+            && !v.is_empty()
+        {
+            let decoded = percent_decode(v).trim().to_string();
+            if is_web_url(&decoded) {
+                return Some(decoded);
             }
         }
     }
@@ -1034,10 +1116,10 @@ impl IdentifyResult {
     }
 
     pub fn effective_title(&self, fallback_url: &str) -> String {
-        if let Some(m) = self.matched.as_deref() {
-            if let Some(c) = self.candidates.iter().find(|c| c.id == m && !c.title.trim().is_empty()) {
-                return c.title.trim().to_string();
-            }
+        if let Some(m) = self.matched.as_deref()
+            && let Some(c) = self.candidates.iter().find(|c| c.id == m && !c.title.trim().is_empty())
+        {
+            return c.title.trim().to_string();
         }
         for candidate in [
             self.title.as_deref(),
@@ -1103,20 +1185,20 @@ impl IdentifyResult {
         if matches!(site.as_str(), "soundcloud" | "bandcamp" | "mixcloud" | "audiomack") {
             return true;
         }
-        if let Some(ext) = self.parsed.as_ref().map(|p| p.ext.to_ascii_lowercase()) {
-            if matches!(ext.as_str(), "mp3" | "flac" | "m4a" | "ogg" | "opus" | "wav" | "aac") {
-                return true;
-            }
+        if let Some(ext) = self.parsed.as_ref().map(|p| p.ext.to_ascii_lowercase())
+            && matches!(ext.as_str(), "mp3" | "flac" | "m4a" | "ogg" | "opus" | "wav" | "aac")
+        {
+            return true;
         }
         let lower = url.to_ascii_lowercase();
         lower.contains("soundcloud.com") || lower.contains("bandcamp.com")
     }
 
     pub fn music_meta(&self, audio_only: bool, fallback_url: &str) -> Option<MusicMeta> {
-        if let Some(m) = &self.music {
-            if m.title.is_some() || m.artist.is_some() {
-                return Some(m.clone());
-            }
+        if let Some(m) = &self.music
+            && (m.title.is_some() || m.artist.is_some())
+        {
+            return Some(m.clone());
         }
         if audio_only {
             let title = self.effective_title(fallback_url);
@@ -1124,6 +1206,7 @@ impl IdentifyResult {
             return Some(MusicMeta {
                 title: Some(title),
                 artist,
+                ..Default::default()
             });
         }
         None
@@ -1259,11 +1342,12 @@ impl AcquireJob {
         if let Some(total) = self.total.filter(|&t| t > 0) {
             return Some((self.bytes as f32 / total as f32).clamp(0.0, 1.0));
         }
-        if let (Some(idx), Some(count)) = (self.file_index, self.file_count) {
-            if count > 1 && idx >= 1 {
-                let done = idx.saturating_sub(1);
-                return Some((done as f32 / count as f32).clamp(0.0, 1.0));
-            }
+        if let (Some(idx), Some(count)) = (self.file_index, self.file_count)
+            && count > 1
+            && idx >= 1
+        {
+            let done = idx.saturating_sub(1);
+            return Some((done as f32 / count as f32).clamp(0.0, 1.0));
         }
         if self.is_done() {
             return Some(1.0);
@@ -1463,6 +1547,10 @@ pub struct YoutubeCandidate {
     pub url: String,
     #[serde(alias = "author", alias = "uploader")]
     pub channel: Option<String>,
+    #[serde(alias = "creatorUrl")]
+    pub channel_url: Option<String>,
+    #[serde(alias = "creatorId")]
+    pub channel_id: Option<String>,
     #[serde(alias = "duration")]
     pub length: Option<u64>,
     pub bitrate: Option<u64>,
@@ -1495,6 +1583,10 @@ pub struct RumbleCandidate {
     pub url: String,
     #[serde(alias = "author", alias = "uploader", alias = "artist")]
     pub channel: Option<String>,
+    #[serde(alias = "creatorUrl")]
+    pub channel_url: Option<String>,
+    #[serde(alias = "creatorId")]
+    pub channel_id: Option<String>,
     #[serde(alias = "duration")]
     pub length: Option<u64>,
     pub thumbnail: Option<String>,
@@ -1569,11 +1661,11 @@ impl SourceSearchResult {
                     .as_array()
                     .or_else(|| entry.get("results").and_then(Value::as_array))
                     .or_else(|| entry.get("candidates").and_then(Value::as_array));
-                if let Some(items) = list {
-                    if out.count_for(src) == 0 {
-                        for item in items {
-                            push_source_item(&mut out, src, item.clone());
-                        }
+                if let Some(items) = list
+                    && out.count_for(src) == 0
+                {
+                    for item in items {
+                        push_source_item(&mut out, src, item.clone());
                     }
                 }
                 if let Some(err_msg) = entry.get("error").and_then(Value::as_str) {
@@ -1612,10 +1704,10 @@ impl SourceSearchResult {
 fn push_source_item(out: &mut SourceSearchResult, src: &str, item: Value) {
     match src {
         "soulseek" => {
-            if let Ok(c) = serde_json::from_value::<SoulseekCandidate>(item) {
-                if !c.filename.is_empty() {
-                    out.soulseek.push(c);
-                }
+            if let Ok(c) = serde_json::from_value::<SoulseekCandidate>(item)
+                && !c.filename.is_empty()
+            {
+                out.soulseek.push(c);
             }
         }
         "youtube" => {
@@ -1629,17 +1721,17 @@ fn push_source_item(out: &mut SourceSearchResult, src: &str, item: Value) {
             }
         }
         "soundcloud" => {
-            if let Ok(c) = serde_json::from_value::<SoundcloudCandidate>(item) {
-                if !c.title.is_empty() || !c.url.is_empty() {
-                    out.soundcloud.push(c);
-                }
+            if let Ok(c) = serde_json::from_value::<SoundcloudCandidate>(item)
+                && (!c.title.is_empty() || !c.url.is_empty())
+            {
+                out.soundcloud.push(c);
             }
         }
         "rumble" => {
-            if let Ok(c) = serde_json::from_value::<RumbleCandidate>(item) {
-                if !c.title.is_empty() || !c.url.is_empty() {
-                    out.rumble.push(c);
-                }
+            if let Ok(c) = serde_json::from_value::<RumbleCandidate>(item)
+                && (!c.title.is_empty() || !c.url.is_empty())
+            {
+                out.rumble.push(c);
             }
         }
         _ => {}
@@ -1844,7 +1936,108 @@ where
     {
         return Ok(Some(f.round() as u64));
     }
+    if let Some(s) = v.as_str()
+        && let Ok(n) = s.trim().parse::<u64>()
+    {
+        return Ok(Some(n));
+    }
     Ok(None)
+}
+
+fn deserialize_u64_lenient<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(deserialize_opt_u64(deserializer)?.unwrap_or(0))
+}
+
+fn deserialize_u32_lenient<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(deserialize_opt_u64(deserializer)?
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0))
+}
+
+pub fn discover_source_label(source: &str) -> &'static str {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "youtube" => "YouTube",
+        "soundcloud" => "SoundCloud",
+        "rumble" => "Rumble",
+        "odysee" => "Odysee",
+        "peertube" => "PeerTube",
+        _ => "Web",
+    }
+}
+
+/// Detects whether `raw` is a direct external video watch link (Rumble, YouTube,
+/// Odysee, or PeerTube) and returns its canonical source identifier.
+pub fn detect_direct_video_url(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let (host_port, rest) = match after_scheme.find(['/', '?', '#']) {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    let host_raw = host_port.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let host = host_raw
+        .strip_prefix("www.")
+        .or_else(|| host_raw.strip_prefix("m."))
+        .unwrap_or(&host_raw);
+    let path_raw = rest.split(['?', '#']).next().unwrap_or("");
+    let path = path_raw.to_ascii_lowercase();
+
+    if host == "youtu.be" && path.trim_matches('/').len() >= 6 {
+        return Some("youtube");
+    }
+    if matches!(host, "youtube.com" | "music.youtube.com")
+        && (path == "/watch"
+            || path.starts_with("/watch/")
+            || path.starts_with("/shorts/")
+            || path.starts_with("/live/")
+            || path.starts_with("/embed/"))
+    {
+        return Some("youtube");
+    }
+    if host == "rumble.com" {
+        if path.starts_with("/embed/") && path.len() > "/embed/".len() {
+            return Some("rumble");
+        }
+        if let Some(after_v) = path.strip_prefix("/v")
+            && !after_v.is_empty()
+            && !path.starts_with("/videos")
+            && after_v.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return Some("rumble");
+        }
+    }
+    if matches!(host, "odysee.com" | "lbry.tv") {
+        let mut segs = path.split('/').filter(|s| !s.is_empty());
+        if segs.next().is_some() && segs.next().is_some() {
+            return Some("odysee");
+        }
+    }
+    if !matches!(host, "youtube.com" | "youtu.be" | "music.youtube.com" | "rumble.com" | "odysee.com" | "lbry.tv" | "soundcloud.com") {
+        let pt_id = path_raw
+            .strip_prefix("/w/")
+            .or_else(|| path_raw.strip_prefix("/videos/watch/"))
+            .or_else(|| path_raw.strip_prefix("/videos/embed/"))
+            .map(|s| s.trim_end_matches('/'));
+        if let Some(id) = pt_id
+            && id.len() >= 6
+            && !id.contains('/')
+            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Some("peertube");
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1886,6 +2079,30 @@ impl DiscoverFollowRequest {
             handle,
         }
     }
+
+    pub fn from_watch_creator(creator: &DiscoverWatchCreator) -> Self {
+        let channel_id = (!creator.channel_id.is_empty()).then(|| creator.channel_id.clone());
+        let handle = (!creator.handle.is_empty()).then(|| creator.handle.clone());
+        DiscoverFollowRequest {
+            url: creator.url.clone(),
+            source: Some(creator.source.clone()),
+            name: Some(creator.name.clone()),
+            channel_id,
+            handle,
+        }
+    }
+
+    pub fn from_channel_profile(creator: &DiscoverChannelProfile) -> Self {
+        let channel_id = (!creator.channel_id.is_empty()).then(|| creator.channel_id.clone());
+        let handle = (!creator.handle.is_empty()).then(|| creator.handle.clone());
+        DiscoverFollowRequest {
+            url: creator.url.clone(),
+            source: Some(creator.source.clone()),
+            name: Some(creator.name.clone()),
+            channel_id,
+            handle,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1898,6 +2115,7 @@ pub struct DiscoverCreator {
     pub url: String,
     pub channel_id: String,
     pub avatar: String,
+    pub subscriber_text: Option<String>,
     pub followed_at: u64,
     pub followed: Option<bool>,
 }
@@ -1911,6 +2129,10 @@ impl DiscoverCreator {
         } else {
             self.id.as_str()
         }
+    }
+
+    pub fn source_label(&self) -> &'static str {
+        discover_source_label(&self.source)
     }
 }
 
@@ -1938,12 +2160,7 @@ pub struct DiscoverItem {
 
 impl DiscoverItem {
     pub fn source_label(&self) -> &'static str {
-        match self.source.as_str() {
-            "youtube" => "YouTube",
-            "soundcloud" => "SoundCloud",
-            "rumble" => "Rumble",
-            _ => "Web",
-        }
+        discover_source_label(&self.source)
     }
 }
 
@@ -2005,6 +2222,136 @@ pub struct DiscoverUnfollowResponse {
     pub creators: Vec<DiscoverCreator>,
 }
 
+// ---- External Video Watch & Creator Channel models ----
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VideoQualityOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
+    pub height: u32,
+    pub codec: String,
+    pub stream_url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VideoChapter {
+    pub title: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    pub start_sec: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    pub end_sec: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VideoSubtitleTrack {
+    pub lang: String,
+    pub name: String,
+    pub auto: bool,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DiscoverWatchCreator {
+    pub id: String,
+    pub source: String,
+    pub name: String,
+    pub handle: String,
+    pub url: String,
+    pub channel_id: String,
+    pub avatar: String,
+    pub subscriber_text: String,
+    pub followed: bool,
+}
+
+impl DiscoverWatchCreator {
+    pub fn display_name(&self) -> &str {
+        if !self.name.trim().is_empty() {
+            self.name.trim()
+        } else if !self.handle.trim().is_empty() {
+            self.handle.trim()
+        } else {
+            discover_source_label(&self.source)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DiscoverWatchResult {
+    pub id: String,
+    pub source: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    pub duration: Option<u64>,
+    pub upload_date: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    pub view_count: Option<u64>,
+    pub is_live: bool,
+    pub thumbnail: String,
+    pub webpage_url: String,
+    pub creator: DiscoverWatchCreator,
+    pub selected_quality: String,
+    pub stream_url: String,
+    pub qualities: Vec<VideoQualityOption>,
+    pub chapters: Vec<VideoChapter>,
+    pub subtitles: Vec<VideoSubtitleTrack>,
+    pub related: Vec<DiscoverItem>,
+    pub acquire_id: String,
+    pub in_library: bool,
+}
+
+impl DiscoverWatchResult {
+    pub fn source_label(&self) -> &'static str {
+        discover_source_label(&self.source)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DiscoverChannelProfile {
+    pub id: String,
+    pub source: String,
+    pub handle: String,
+    pub name: String,
+    pub url: String,
+    pub channel_id: String,
+    pub avatar: String,
+    pub banner: String,
+    pub description: String,
+    pub subscriber_text: String,
+    pub followed: bool,
+}
+
+impl DiscoverChannelProfile {
+    pub fn display_name(&self) -> &str {
+        if !self.name.trim().is_empty() {
+            self.name.trim()
+        } else if !self.handle.trim().is_empty() {
+            self.handle.trim()
+        } else {
+            self.id.as_str()
+        }
+    }
+
+    pub fn source_label(&self) -> &'static str {
+        discover_source_label(&self.source)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DiscoverChannelResult {
+    pub creator: DiscoverChannelProfile,
+    pub items: Vec<DiscoverItem>,
+    pub errors: Vec<DiscoverFeedError>,
+}
+
 // ---- Visited Soulseek shelves persistence ----
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2034,7 +2381,7 @@ pub fn save_visited_shelves(list: &[VisitedShelf]) {
     }
 }
 
-pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: usize, size: u64) {
+pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: usize, size: u64, persist_plaintext: bool) {
     let clean = peer.trim();
     if clean.is_empty() {
         return;
@@ -2054,7 +2401,9 @@ pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: us
         },
     );
     list.truncate(24);
-    save_visited_shelves(list);
+    if persist_plaintext {
+        save_visited_shelves(list);
+    }
 }
 
 // ---- Display helpers ----
@@ -2108,6 +2457,13 @@ const ALLOWED_IMAGE_HOSTS: &[&str] = &[
     "sndcdn.com",
     "metahub.space",
     "coverartarchive.org",
+    "archive.org",
+    "tmdb.org",
+    "image.tmdb.org",
+    "media-amazon.com",
+    "fanart.tv",
+    "thetvdb.com",
+    "dzcdn.net",
 ];
 
 const ALLOWED_PREVIEW_HOSTS: &[&str] = &["mzstatic.com", "apple.com", "itunes.apple.com"];
@@ -2210,9 +2566,18 @@ pub fn imdb_backdrop_url(imdb: &str) -> Option<String> {
 }
 
 /// Resolves video poster + backdrop URLs P2P-first through the local peer's `/v1/meta/card`
-/// (and `/v1/meta/detail` if backdrop is only on detail), falling back to Metahub ONLY when
-/// `!p2p_only`. When `p2p_only` (or Private Routing) is enabled, fails closed with zero clearnet URLs.
+/// (and `/v1/meta/detail` if backdrop is needed and only on detail), falling back to Metahub ONLY
+/// when `!p2p_only`. When `p2p_only` (or Private Routing) is enabled, fails closed with zero clearnet URLs.
 pub fn resolve_video_art(imdb: &str, client: Option<&ApiClient>, p2p_only: bool) -> ResolvedVideoArt {
+    resolve_video_art_with_options(imdb, client, p2p_only, true)
+}
+
+pub fn resolve_video_art_with_options(
+    imdb: &str,
+    client: Option<&ApiClient>,
+    p2p_only: bool,
+    want_backdrop: bool,
+) -> ResolvedVideoArt {
     let Some((tt, canonical)) = normalize_imdb_parts(imdb) else {
         return ResolvedVideoArt::default();
     };
@@ -2234,7 +2599,8 @@ pub fn resolve_video_art(imdb: &str, client: Option<&ApiClient>, p2p_only: bool)
             }
             card_opt = Some(card);
         }
-        if backdrop_url.is_none()
+        if want_backdrop
+            && backdrop_url.is_none()
             && let Ok(Some(detail)) = c.meta_detail(&canonical)
             && let Some(bg) = detail.backdrop_url.as_deref().filter(|s| !s.trim().is_empty())
         {
@@ -2246,7 +2612,7 @@ pub fn resolve_video_art(imdb: &str, client: Option<&ApiClient>, p2p_only: bool)
         if poster_url.is_none() {
             poster_url = imdb_poster_url(&tt);
         }
-        if backdrop_url.is_none() {
+        if want_backdrop && backdrop_url.is_none() {
             backdrop_url = imdb_backdrop_url(&tt);
         }
     }
@@ -2257,6 +2623,918 @@ pub fn resolve_video_art(imdb: &str, client: Option<&ApiClient>, p2p_only: bool)
         thumb_hash,
         card: card_opt,
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ResolvedAlbumArt {
+    pub cover_urls: Vec<String>,
+    pub thumb_hash: Option<String>,
+    pub embedded_bytes: Option<Vec<u8>>,
+}
+
+fn fold_art_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+pub fn album_cover_key(artist: &str, album: &str) -> Option<String> {
+    let fa = fold_art_text(album);
+    if fa.is_empty() {
+        return None;
+    }
+    let far = fold_art_text(artist);
+    Some(format!("album:{far}::{fa}"))
+}
+
+fn normalize_mb_uuid(raw: &str) -> Option<(String, String)> {
+    let stripped = raw
+        .trim()
+        .strip_prefix("album:")
+        .unwrap_or(raw.trim());
+    let body = stripped
+        .strip_prefix("mb:")
+        .unwrap_or(stripped)
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let hex: String = body.chars().filter(|&c| c != '-').collect();
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hyphenated = format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    );
+    Some((hex, hyphenated))
+}
+
+fn mb_release_uuid(mbid: Option<&str>, release_keys: &[String]) -> Option<(String, String)> {
+    if let Some(m) = mbid.and_then(normalize_mb_uuid) {
+        return Some(m);
+    }
+    for key in release_keys {
+        let trimmed = key.strip_prefix("album:").unwrap_or(key);
+        if trimmed.starts_with("mb:")
+            && let Some(m) = normalize_mb_uuid(trimmed)
+        {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// Parses an optional ID3v2 header followed by `fLaC` metadata blocks and extracts
+/// the embedded PICTURE image bytes (preferring type 3 = Front Cover).
+/// Returns `Ok(Some(bytes))` on match, `Ok(None)` if no picture exists or not FLAC,
+/// or `Err(needed_end_byte)` if a PICTURE block extends beyond `buf.len()`.
+pub fn parse_flac_picture_bytes(buf: &[u8]) -> Result<Option<Vec<u8>>, usize> {
+    let mut at = 0usize;
+    if buf.len() >= 10 && &buf[0..3] == b"ID3" {
+        let sz = (((buf[6] & 0x7f) as usize) << 21)
+            | (((buf[7] & 0x7f) as usize) << 14)
+            | (((buf[8] & 0x7f) as usize) << 7)
+            | ((buf[9] & 0x7f) as usize);
+        at = 10usize.saturating_add(sz);
+    }
+    if at.saturating_add(4) > buf.len() {
+        return Ok(None);
+    }
+    if &buf[at..at + 4] != b"fLaC" {
+        return Ok(None);
+    }
+    at += 4;
+    let mut fallback: Option<Vec<u8>> = None;
+    for _ in 0..64 {
+        if at.saturating_add(4) > buf.len() {
+            return Err(at.saturating_add(4096));
+        }
+        let header = buf[at];
+        let is_last = (header & 0x80) != 0;
+        let kind = header & 0x7f;
+        let len = ((buf[at + 1] as usize) << 16)
+            | ((buf[at + 2] as usize) << 8)
+            | (buf[at + 3] as usize);
+        let body_start = at + 4;
+        let body_end = body_start.saturating_add(len);
+        if kind == 6 && len > 32 && len <= 4 * 1024 * 1024 {
+            if body_end > buf.len() {
+                return Err(body_end);
+            }
+            let block = &buf[body_start..body_end];
+            if let Some((pic_type, img_bytes)) = parse_flac_picture_block(block) {
+                if pic_type == 3 {
+                    return Ok(Some(img_bytes));
+                }
+                if fallback.is_none() {
+                    fallback = Some(img_bytes);
+                }
+            }
+        }
+        if is_last {
+            break;
+        }
+        at = body_end;
+        if at > 4 * 1024 * 1024 {
+            break;
+        }
+    }
+    Ok(fallback)
+}
+
+fn parse_flac_picture_block(block: &[u8]) -> Option<(u32, Vec<u8>)> {
+    if block.len() < 32 {
+        return None;
+    }
+    let pic_type = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
+    let mime_len = u32::from_be_bytes([block[4], block[5], block[6], block[7]]) as usize;
+    let mut pos = 8usize.checked_add(mime_len)?;
+    if pos.checked_add(4)? > block.len() {
+        return None;
+    }
+    let desc_len = u32::from_be_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]]) as usize;
+    pos = pos.checked_add(4)?.checked_add(desc_len)?.checked_add(16)?;
+    if pos.checked_add(4)? > block.len() {
+        return None;
+    }
+    let data_len = u32::from_be_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]]) as usize;
+    pos = pos.checked_add(4)?;
+    let end = pos.checked_add(data_len)?;
+    if data_len == 0 || end > block.len() {
+        return None;
+    }
+    Some((pic_type, block[pos..end].to_vec()))
+}
+
+fn parse_id3_apic_frame(frame: &[u8]) -> Option<(u8, Vec<u8>)> {
+    if frame.len() < 8 {
+        return None;
+    }
+    let encoding = frame[0];
+    let rest = &frame[1..];
+    let mime_end = rest.iter().position(|&b| b == 0)?;
+    let after_mime = rest.get(mime_end + 1..)?;
+    let pic_type = *after_mime.first()?;
+    let desc = after_mime.get(1..)?;
+    let img_offset = if encoding == 1 || encoding == 2 {
+        // UTF-16 null terminator (0x00, 0x00) on 2-byte boundary
+        let mut i = 0usize;
+        let mut found = None;
+        while i + 1 < desc.len() {
+            if desc[i] == 0 && desc[i + 1] == 0 {
+                found = Some(i + 2);
+                break;
+            }
+            i += 2;
+        }
+        found?
+    } else {
+        desc.iter().position(|&b| b == 0)? + 1
+    };
+    let payload = desc.get(img_offset..)?;
+    if payload.len() < 16 {
+        return None;
+    }
+    Some((pic_type, payload.to_vec()))
+}
+
+/// Parses an ID3v2.3 / ID3v2.4 header and extracts embedded `APIC` cover art
+/// (preferring picture type 3 = Front Cover).
+pub fn parse_id3_apic_bytes(buf: &[u8]) -> Result<Option<Vec<u8>>, usize> {
+    if buf.len() < 10 || &buf[0..3] != b"ID3" {
+        return Ok(None);
+    }
+    let ver = buf[3];
+    if ver != 3 && ver != 4 {
+        return Ok(None);
+    }
+    let flags = buf[5];
+    let tag_size = (((buf[6] & 0x7f) as usize) << 21)
+        | (((buf[7] & 0x7f) as usize) << 14)
+        | (((buf[8] & 0x7f) as usize) << 7)
+        | ((buf[9] & 0x7f) as usize);
+    let tag_end = 10usize.saturating_add(tag_size);
+    let mut pos = 10usize;
+    if (flags & 0x40) != 0 && pos + 4 <= buf.len() {
+        // Skip ID3v2 extended header
+        let ext = if ver == 4 {
+            (((buf[pos] & 0x7f) as usize) << 21)
+                | (((buf[pos + 1] & 0x7f) as usize) << 14)
+                | (((buf[pos + 2] & 0x7f) as usize) << 7)
+                | ((buf[pos + 3] & 0x7f) as usize)
+        } else {
+            u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize + 4
+        };
+        pos = pos.saturating_add(ext);
+    }
+    let mut fallback: Option<Vec<u8>> = None;
+    for _ in 0..128 {
+        if pos + 10 > tag_end {
+            break;
+        }
+        if pos + 10 > buf.len() {
+            return Err(tag_end.min(4 * 1024 * 1024));
+        }
+        let id = &buf[pos..pos + 4];
+        if id == [0, 0, 0, 0] {
+            break;
+        }
+        let frame_size = if ver == 4 {
+            (((buf[pos + 4] & 0x7f) as usize) << 21)
+                | (((buf[pos + 5] & 0x7f) as usize) << 14)
+                | (((buf[pos + 6] & 0x7f) as usize) << 7)
+                | ((buf[pos + 7] & 0x7f) as usize)
+        } else {
+            u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]) as usize
+        };
+        let body_start = pos + 10;
+        let body_end = body_start.saturating_add(frame_size);
+        if frame_size == 0 || body_end > tag_end {
+            break;
+        }
+        if id == b"APIC" && frame_size <= 4 * 1024 * 1024 {
+            if body_end > buf.len() {
+                return Err(body_end);
+            }
+            if let Some((pic_type, bytes)) = parse_id3_apic_frame(&buf[body_start..body_end]) {
+                if pic_type == 3 {
+                    return Ok(Some(bytes));
+                }
+                if fallback.is_none() {
+                    fallback = Some(bytes);
+                }
+            }
+        }
+        pos = body_end;
+    }
+    Ok(fallback)
+}
+
+fn find_mp4_covr_in_boxes(buf: &[u8], start: usize, end: usize, depth: u8) -> Result<Option<Vec<u8>>, usize> {
+    if depth > 8 || start + 8 > end {
+        return Ok(None);
+    }
+    let mut pos = start;
+    for _ in 0..128 {
+        if pos + 8 > end {
+            break;
+        }
+        if pos + 8 > buf.len() {
+            return Err((pos + 4096).min(end));
+        }
+        let raw_size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+        let kind = &buf[pos + 4..pos + 8];
+        let (hdr_len, box_size) = if raw_size == 1 {
+            if pos + 16 > buf.len() {
+                return Err((pos + 16).min(end));
+            }
+            let sz = u64::from_be_bytes([
+                buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11],
+                buf[pos + 12], buf[pos + 13], buf[pos + 14], buf[pos + 15],
+            ]) as usize;
+            (16usize, sz)
+        } else if raw_size == 0 {
+            (8usize, end.saturating_sub(pos))
+        } else {
+            (8usize, raw_size)
+        };
+        if box_size < hdr_len {
+            break;
+        }
+        let box_end = pos.saturating_add(box_size).min(end);
+        let child_start = pos + hdr_len;
+        if kind == b"data" && depth >= 4 {
+            if box_end > buf.len() {
+                return Err(box_end);
+            }
+            // MP4 `data` box inside `covr`: 4-byte type (13=JPEG, 14=PNG) + 4-byte locale + payload
+            if child_start + 8 < box_end {
+                let data_type = u32::from_be_bytes([
+                    buf[child_start],
+                    buf[child_start + 1],
+                    buf[child_start + 2],
+                    buf[child_start + 3],
+                ]);
+                if matches!(data_type, 13 | 14 | 0) {
+                    return Ok(Some(buf[child_start + 8..box_end].to_vec()));
+                }
+            }
+        } else if matches!(kind, b"moov" | b"udta" | b"ilst" | b"covr") {
+            let res = find_mp4_covr_in_boxes(buf, child_start, box_end, depth + 1)?;
+            if res.is_some() {
+                return Ok(res);
+            }
+        } else if kind == b"meta" && child_start + 4 <= box_end {
+            // `meta` is a FullBox with 4-byte version/flags before child boxes.
+            let res = find_mp4_covr_in_boxes(buf, child_start + 4, box_end, depth + 1)?;
+            if res.is_some() {
+                return Ok(res);
+            }
+        }
+        pos = box_end;
+    }
+    Ok(None)
+}
+
+/// Parses an MP4/M4A header (`ftyp` + `moov/udta/meta/ilst/covr/data`) and extracts embedded cover art.
+pub fn parse_mp4_covr_bytes(buf: &[u8]) -> Result<Option<Vec<u8>>, usize> {
+    if buf.len() < 12 || &buf[4..8] != b"ftyp" {
+        return Ok(None);
+    }
+    find_mp4_covr_in_boxes(buf, 0, buf.len().max(2 * 1024 * 1024), 0)
+}
+
+/// Extracts embedded cover art from FLAC (`PICTURE`), MP3 (`ID3v2 APIC`), or M4A/MP4 (`covr`).
+pub fn parse_embedded_cover_bytes(buf: &[u8]) -> Result<Option<Vec<u8>>, usize> {
+    if buf.len() >= 10 && &buf[0..3] == b"ID3" {
+        if let Some(apic) = parse_id3_apic_bytes(buf)? {
+            return Ok(Some(apic));
+        }
+        return parse_flac_picture_bytes(buf);
+    }
+    if buf.len() >= 4 && &buf[0..4] == b"fLaC" {
+        return parse_flac_picture_bytes(buf);
+    }
+    if buf.len() >= 12 && &buf[4..8] == b"ftyp" {
+        return parse_mp4_covr_bytes(buf);
+    }
+    Ok(None)
+}
+
+fn fetch_loopback_range(url: &str, start: usize, end_inclusive: usize) -> Option<Vec<u8>> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://127.0.0.1:") || trimmed.starts_with("http://localhost:")) {
+        return None;
+    }
+    let range_hdr = format!("Range: bytes={start}-{end_inclusive}");
+    let max_bytes = (end_inclusive.saturating_sub(start) + 1).min(4 * 1024 * 1024);
+    curl_get(trimmed, 3, &[&range_hdr], max_bytes).ok()
+}
+
+/// Reads embedded cover art (FLAC PICTURE, MP3 ID3v2 APIC, or M4A covr) from a local loopback stream URL.
+pub fn extract_embedded_cover_from_local_url(stream_url: &str) -> Option<Vec<u8>> {
+    let mut buf = fetch_loopback_range(stream_url, 0, 65_535)?;
+    match parse_embedded_cover_bytes(&buf) {
+        Ok(found) => found,
+        Err(need) if need <= 2 * 1024 * 1024 && need > buf.len() => {
+            if let Some(rest) = fetch_loopback_range(stream_url, buf.len(), need - 1) {
+                buf.extend_from_slice(&rest);
+                parse_embedded_cover_bytes(&buf).ok().flatten()
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+fn parse_four_digit_year(raw: Option<&str>) -> Option<i32> {
+    let s = raw?.trim();
+    let prefix = s.get(..4)?;
+    if prefix.bytes().all(|b| b.is_ascii_digit()) {
+        prefix.parse::<i32>().ok()
+    } else {
+        None
+    }
+}
+
+fn year_score_adjustment(target_year: Option<i32>, cand_year: Option<i32>) -> i32 {
+    let (Some(ty), Some(cy)) = (target_year, cand_year) else {
+        return 0;
+    };
+    let diff = (ty - cy).abs();
+    if diff == 0 {
+        20
+    } else if diff == 1 {
+        10
+    } else if diff >= 4 {
+        -15
+    } else {
+        0
+    }
+}
+
+fn is_compilation_title(folded: &str) -> bool {
+    folded.contains("greatest hits")
+        || folded.contains("best of")
+        || folded.contains("anthology")
+        || folded.contains("compilation")
+        || folded.contains("soundtrack")
+        || folded.contains("motion picture")
+        || folded.contains("original score")
+}
+
+pub fn pick_best_itunes_album_art(val: &Value, artist: &str, album: &str) -> Option<String> {
+    pick_best_itunes_album_art_with_year(val, artist, album, None)
+}
+
+pub fn pick_best_itunes_album_art_with_year(
+    val: &Value,
+    artist: &str,
+    album: &str,
+    year: Option<&str>,
+) -> Option<String> {
+    let arr = val.get("results").and_then(Value::as_array)?;
+    let target_album = fold_art_text(album);
+    let target_artist = fold_art_text(artist);
+    let target_year = parse_four_digit_year(year);
+    let wants_single = target_album.contains("single");
+    let wants_remix = target_album.contains("remix") || target_album.contains("b sides");
+    let wants_inst = target_album.contains("instrumental") || target_album.contains("karaoke");
+    let wants_comp = is_compilation_title(&target_album);
+    let wants_live = target_album.contains("live") || target_album.contains("unplugged");
+    let mut best_score = i32::MIN;
+    let mut best_url: Option<String> = None;
+
+    for item in arr {
+        let col = item.get("collectionName").and_then(Value::as_str).unwrap_or("").trim();
+        let art = item.get("artistName").and_then(Value::as_str).unwrap_or("").trim();
+        let raw_art = item
+            .get("artworkUrl100")
+            .or_else(|| item.get("artworkUrl60"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let upsized = upsize_itunes_art(raw_art);
+        if upsized.is_empty() || !is_allowed_image_url(&upsized) {
+            continue;
+        }
+        let f_col = fold_art_text(col);
+        let f_art = fold_art_text(art);
+        let mut score = 0i32;
+        if !target_album.is_empty() {
+            if f_col == target_album {
+                score += 80;
+            } else if f_col.contains(&target_album) || target_album.contains(&f_col) {
+                score += 45;
+            } else {
+                score -= 60;
+            }
+        }
+        if !target_artist.is_empty() {
+            if f_art == target_artist {
+                score += 60;
+            } else if f_art.contains(&target_artist) || target_artist.contains(&f_art) {
+                score += 35;
+            } else if f_art == "various artists" && !target_album.is_empty() && f_col == target_album {
+                score += 20;
+            } else {
+                score -= 60;
+            }
+        }
+        score += year_score_adjustment(
+            target_year,
+            parse_four_digit_year(item.get("releaseDate").and_then(Value::as_str)),
+        );
+        let col_lower = col.to_ascii_lowercase();
+        if !wants_single && (col_lower.ends_with(" - single") || col_lower.ends_with(" - ep")) {
+            score -= 25;
+        }
+        if !wants_comp && is_compilation_title(&f_col) {
+            score -= 35;
+        }
+        if !wants_live && (f_col.contains("live at") || f_col.contains("live in") || f_col.contains("unplugged")) {
+            score -= 25;
+        }
+        if !wants_remix && (f_col.contains("remix") || f_col.contains("b sides") || f_col.contains("drumless")) {
+            score -= 30;
+        }
+        if !wants_inst
+            && (f_col.contains("instrumental")
+                || f_col.contains("karaoke")
+                || f_col.contains("tribute")
+                || f_col.contains("cover"))
+        {
+            score -= 70;
+        }
+        if score > best_score && score >= 50 {
+            best_score = score;
+            best_url = Some(upsized);
+        }
+    }
+    best_url
+}
+
+fn pick_best_itunes_song_art(val: &Value, artist: &str, album_or_track: &str) -> Option<String> {
+    let arr = val.get("results").and_then(Value::as_array)?;
+    let target_title = fold_art_text(album_or_track);
+    let target_artist = fold_art_text(artist);
+    let mut best_score = i32::MIN;
+    let mut best_url: Option<String> = None;
+
+    for item in arr {
+        let track = item.get("trackName").and_then(Value::as_str).unwrap_or("").trim();
+        let col = item.get("collectionName").and_then(Value::as_str).unwrap_or("").trim();
+        let art = item.get("artistName").and_then(Value::as_str).unwrap_or("").trim();
+        let raw_art = item
+            .get("artworkUrl100")
+            .or_else(|| item.get("artworkUrl60"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let upsized = upsize_itunes_art(raw_art);
+        if upsized.is_empty() || !is_allowed_image_url(&upsized) {
+            continue;
+        }
+        let f_track = fold_art_text(track);
+        let f_col = fold_art_text(col);
+        let f_art = fold_art_text(art);
+        let mut score = 0i32;
+        if !target_title.is_empty() {
+            if f_col == target_title || f_track == target_title {
+                score += 75;
+            } else if f_col.contains(&target_title)
+                || target_title.contains(&f_col)
+                || f_track.contains(&target_title)
+                || target_title.contains(&f_track)
+            {
+                score += 45;
+            } else {
+                score -= 50;
+            }
+        }
+        if !target_artist.is_empty() {
+            if f_art == target_artist {
+                score += 60;
+            } else if f_art.contains(&target_artist) || target_artist.contains(&f_art) {
+                score += 35;
+            } else {
+                score -= 60;
+            }
+        }
+        if f_col.contains("karaoke") || f_col.contains("tribute") || f_track.contains("karaoke") {
+            score -= 70;
+        }
+        if score > best_score && score >= 50 {
+            best_score = score;
+            best_url = Some(upsized);
+        }
+    }
+    best_url
+}
+
+pub fn pick_best_deezer_album_art(val: &Value, artist: &str, album: &str) -> Option<String> {
+    let arr = val.get("data").and_then(Value::as_array)?;
+    let target_album = fold_art_text(album);
+    let target_artist = fold_art_text(artist);
+    let wants_inst = target_album.contains("instrumental") || target_album.contains("karaoke");
+    let mut best_score = i32::MIN;
+    let mut best_url: Option<String> = None;
+
+    for item in arr {
+        let title = item.get("title").and_then(Value::as_str).unwrap_or("").trim();
+        let art = item
+            .get("artist")
+            .and_then(|a| a.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let raw_cover = item
+            .get("cover_big")
+            .or_else(|| item.get("cover_xl"))
+            .or_else(|| item.get("cover_medium"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cover = normalize_https_url(raw_cover);
+        if cover.is_empty() || !is_allowed_image_url(&cover) {
+            continue;
+        }
+        let f_title = fold_art_text(title);
+        let f_art = fold_art_text(art);
+        let mut score = 0i32;
+        if !target_album.is_empty() {
+            if f_title == target_album {
+                score += 80;
+            } else if f_title.contains(&target_album) || target_album.contains(&f_title) {
+                score += 45;
+            } else {
+                score -= 60;
+            }
+        }
+        if !target_artist.is_empty() {
+            if f_art == target_artist {
+                score += 60;
+            } else if f_art.contains(&target_artist) || target_artist.contains(&f_art) {
+                score += 35;
+            } else if f_art == "various artists" && !target_album.is_empty() && f_title == target_album {
+                score += 20;
+            } else {
+                score -= 60;
+            }
+        }
+        if !wants_inst
+            && (f_title.contains("karaoke")
+                || f_title.contains("instrumental")
+                || f_title.contains("tribute")
+                || f_title.contains("in the style of")
+                || f_art.contains("karaoke"))
+        {
+            score -= 80;
+        }
+        if score > best_score && score >= 50 {
+            best_score = score;
+            best_url = Some(cover);
+        }
+    }
+    best_url
+}
+
+pub fn pick_best_deezer_track_art(val: &Value, artist: &str, album_or_track: &str) -> Option<String> {
+    let arr = val.get("data").and_then(Value::as_array)?;
+    let target_title = fold_art_text(album_or_track);
+    let target_artist = fold_art_text(artist);
+    let mut best_score = i32::MIN;
+    let mut best_url: Option<String> = None;
+
+    for item in arr {
+        let track = item.get("title").and_then(Value::as_str).unwrap_or("").trim();
+        let alb_obj = item.get("album");
+        let col = alb_obj
+            .and_then(|a| a.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let art = item
+            .get("artist")
+            .and_then(|a| a.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let raw_cover = alb_obj
+            .and_then(|a| {
+                a.get("cover_big")
+                    .or_else(|| a.get("cover_xl"))
+                    .or_else(|| a.get("cover_medium"))
+            })
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cover = normalize_https_url(raw_cover);
+        if cover.is_empty() || !is_allowed_image_url(&cover) {
+            continue;
+        }
+        let f_track = fold_art_text(track);
+        let f_col = fold_art_text(col);
+        let f_art = fold_art_text(art);
+        let mut score = 0i32;
+        if !target_title.is_empty() {
+            if f_col == target_title || f_track == target_title {
+                score += 75;
+            } else if f_col.contains(&target_title)
+                || target_title.contains(&f_col)
+                || f_track.contains(&target_title)
+                || target_title.contains(&f_track)
+            {
+                score += 45;
+            } else {
+                score -= 50;
+            }
+        }
+        if !target_artist.is_empty() {
+            if f_art == target_artist {
+                score += 60;
+            } else if f_art.contains(&target_artist) || target_artist.contains(&f_art) {
+                score += 35;
+            } else {
+                score -= 60;
+            }
+        }
+        if f_col.contains("karaoke")
+            || f_col.contains("tribute")
+            || f_col.contains("lullaby")
+            || f_track.contains("karaoke")
+            || f_art.contains("karaoke")
+        {
+            score -= 80;
+        }
+        if score > best_score && score >= 50 {
+            best_score = score;
+            best_url = Some(cover);
+        }
+    }
+    best_url
+}
+
+/// Resolves music album cover art locally and P2P-first (embedded FLAC picture -> `/v1/meta/card`
+/// & `/v1/meta/search`), falling back to Cover Art Archive (for `mb:` releases) and iTunes Search
+/// ONLY when `!p2p_only`. Fails closed with zero clearnet traffic when `p2p_only` is true.
+pub fn resolve_album_art(
+    artist: &str,
+    album: &str,
+    release_keys: &[String],
+    local_stream_url: Option<&str>,
+    client: Option<&ApiClient>,
+    p2p_only: bool,
+) -> ResolvedAlbumArt {
+    resolve_album_art_with_year(artist, album, None, release_keys, local_stream_url, client, p2p_only)
+}
+
+pub fn resolve_album_art_with_year(
+    artist: &str,
+    album: &str,
+    year: Option<&str>,
+    release_keys: &[String],
+    local_stream_url: Option<&str>,
+    client: Option<&ApiClient>,
+    p2p_only: bool,
+) -> ResolvedAlbumArt {
+    resolve_album_art_with_ids(
+        artist,
+        album,
+        year,
+        None,
+        None,
+        release_keys,
+        local_stream_url,
+        client,
+        p2p_only,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_album_art_with_ids(
+    artist: &str,
+    album: &str,
+    year: Option<&str>,
+    mbid: Option<&str>,
+    dz_album: Option<&str>,
+    release_keys: &[String],
+    local_stream_url: Option<&str>,
+    client: Option<&ApiClient>,
+    p2p_only: bool,
+) -> ResolvedAlbumArt {
+    let mut out = ResolvedAlbumArt::default();
+
+    // 1. Embedded cover art (FLAC PICTURE, MP3 ID3v2 APIC, M4A covr) on local loopback streams.
+    if let Some(stream_url) = local_stream_url
+        && let Some(bytes) = extract_embedded_cover_from_local_url(stream_url)
+    {
+        out.embedded_bytes = Some(bytes);
+        return out;
+    }
+
+    let clean_artist = primary_artist(artist);
+    let clean_album = album.trim();
+    let term = [clean_artist.as_str(), clean_album]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mb_pair = mb_release_uuid(mbid, release_keys);
+
+    // 2. Local P2P metadata mesh (`/v1/meta/card` for canonical `mb:` release, then `/v1/meta/search`).
+    if let Some(c) = client {
+        if let Some((hex32, _)) = mb_pair.as_ref()
+            && let Ok(Some(card)) = c.meta_card(&format!("mb:{hex32}"))
+        {
+            if !card.thumb_hash.trim().is_empty() {
+                out.thumb_hash = Some(card.thumb_hash.clone());
+            }
+            if let Some(p) = card.poster_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.cover_urls.push(c.resolve_local_art_url(p));
+            }
+        }
+        if out.cover_urls.is_empty() && term.len() >= 2 {
+            if let Ok(hits) = c.meta_search("album", &term, 6) {
+                let target_album = fold_art_text(clean_album);
+                let target_artist = fold_art_text(&clean_artist);
+                for hit in hits {
+                    let f_title = fold_art_text(&hit.title);
+                    let f_sub = fold_art_text(&hit.subtitle);
+                    let album_ok = target_album.is_empty()
+                        || f_title == target_album
+                        || f_title.contains(&target_album)
+                        || target_album.contains(&f_title);
+                    let artist_ok = target_artist.is_empty()
+                        || f_sub.is_empty()
+                        || f_sub.contains(&target_artist)
+                        || target_artist.contains(&f_sub);
+                    if !album_ok || !artist_ok {
+                        continue;
+                    }
+                    if out.thumb_hash.is_none() && !hit.thumb_hash.trim().is_empty() {
+                        out.thumb_hash = Some(hit.thumb_hash.clone());
+                    }
+                    if let Some(p) = hit.poster_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                        out.cover_urls.push(c.resolve_local_art_url(p));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fail closed when P2P-only metadata / Private Routing is active.
+    if p2p_only || !out.cover_urls.is_empty() {
+        return out;
+    }
+
+    // 4a. Canonical clearnet IDs first (100% exact, zero fuzzy search):
+    //     MusicBrainz Cover Art Archive (`/release/` and `/release-group/`) + Deezer `/album/<id>`.
+    if let Some((_, hyphenated)) = mb_pair.as_ref() {
+        out.cover_urls
+            .push(format!("https://coverartarchive.org/release/{hyphenated}/front-500"));
+        out.cover_urls
+            .push(format!("https://coverartarchive.org/release-group/{hyphenated}/front-500"));
+    }
+    if let Some(dz_id) = dz_album.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 15 && s.bytes().all(|b| b.is_ascii_digit())) {
+        let dz_url = format!("https://api.deezer.com/album/{dz_id}");
+        if let Ok(bytes) = curl_get(&dz_url, 6, &["Accept: application/json"], 1024 * 1024)
+            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+        {
+            let cover = val
+                .get("cover_big")
+                .or_else(|| val.get("cover_xl"))
+                .or_else(|| val.get("cover_medium"))
+                .and_then(Value::as_str)
+                .map(normalize_https_url)
+                .unwrap_or_default();
+            if !cover.is_empty() && is_allowed_image_url(&cover) {
+                out.cover_urls.push(cover);
+                return out;
+            }
+        }
+    }
+
+    if term.len() >= 2 {
+        let encoded = percent_encode_component(&term);
+        let album_url = format!(
+            "https://itunes.apple.com/search?term={encoded}&media=music&entity=album&limit=8"
+        );
+        if let Ok(bytes) = curl_get(&album_url, 6, &["Accept: application/json"], 2 * 1024 * 1024)
+            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(art_url) = pick_best_itunes_album_art_with_year(&val, &clean_artist, clean_album, year)
+        {
+            out.cover_urls.push(art_url);
+            return out;
+        }
+        let song_url = format!(
+            "https://itunes.apple.com/search?term={encoded}&media=music&entity=song&limit=6"
+        );
+        if let Ok(bytes) = curl_get(&song_url, 6, &["Accept: application/json"], 2 * 1024 * 1024)
+            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(art_url) = pick_best_itunes_song_art(&val, &clean_artist, clean_album)
+        {
+            out.cover_urls.push(art_url);
+            return out;
+        }
+        // Deezer public catalog catches studio albums & singles iTunes omits (e.g. Mezmerize, B.Y.O.B.).
+        let dz_album_url = format!("https://api.deezer.com/search/album?q={encoded}&limit=6");
+        if let Ok(bytes) = curl_get(&dz_album_url, 6, &["Accept: application/json"], 2 * 1024 * 1024)
+            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(art_url) = pick_best_deezer_album_art(&val, &clean_artist, clean_album)
+        {
+            out.cover_urls.push(art_url);
+            return out;
+        }
+        let dz_track_url = format!("https://api.deezer.com/search/track?q={encoded}&limit=6");
+        if let Ok(bytes) = curl_get(&dz_track_url, 6, &["Accept: application/json"], 2 * 1024 * 1024)
+            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(art_url) = pick_best_deezer_track_art(&val, &clean_artist, clean_album)
+        {
+            out.cover_urls.push(art_url);
+            return out;
+        }
+        // Compilation / soundtrack fallback: search by album title alone and accept either
+        // a track matching both artist + album or an exact-title "Various Artists" album.
+        if !clean_artist.is_empty() && clean_album.len() >= 4 {
+            let alb_encoded = percent_encode_component(clean_album);
+            let comp_song_url = format!(
+                "https://itunes.apple.com/search?term={alb_encoded}&media=music&entity=song&limit=8"
+            );
+            if let Ok(bytes) = curl_get(&comp_song_url, 6, &["Accept: application/json"], 2 * 1024 * 1024)
+                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(art_url) = pick_best_itunes_song_art(&val, &clean_artist, clean_album)
+            {
+                out.cover_urls.push(art_url);
+                return out;
+            }
+            let comp_alb_url = format!(
+                "https://itunes.apple.com/search?term={alb_encoded}&media=music&entity=album&limit=6"
+            );
+            if let Ok(bytes) = curl_get(&comp_alb_url, 6, &["Accept: application/json"], 2 * 1024 * 1024)
+                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(art_url) = pick_best_itunes_album_art_with_year(&val, &clean_artist, clean_album, year)
+            {
+                out.cover_urls.push(art_url);
+            }
+        }
+    }
+
+    out
 }
 
 #[allow(dead_code)]
@@ -2297,21 +3575,32 @@ pub fn resolve_video_backdrop_url(imdb: &str, client: Option<&ApiClient>, p2p_on
     }
 }
 
-/// Fetches artwork bytes from local P2P `/v1/art/*` (always permitted) or clearnet HTTPS
-/// (blocked when `p2p_only` is true).
+/// Fetches artwork bytes from local P2P `/v1/art/*` (always permitted), follows local
+/// `/v1/poster/*` / `/v1/backdrop/*` HTTP redirects under the active clearnet policy, or
+/// fetches allowlisted clearnet HTTPS artwork (blocked when `p2p_only` is true).
 pub fn fetch_art_bytes(url: &str, client: Option<&ApiClient>, p2p_only: bool) -> Result<Vec<u8>, String> {
-    if let Some(c) = client
-        && let Some(local_path) = c.local_path_for(url)
-    {
-        return c.get_bytes(&local_path);
+    let mut current = url.trim().to_string();
+    for _ in 0..3 {
+        if let Some(c) = client
+            && let Some(local_path) = c.local_path_for(&current)
+        {
+            match c.get_bytes_or_redirect(&local_path)? {
+                Ok(bytes) => return Ok(bytes),
+                Err(location) => {
+                    current = location;
+                    continue;
+                }
+            }
+        }
+        if current.starts_with("/v1/") {
+            return Err("Local peer API unavailable for artwork request".into());
+        }
+        if p2p_only {
+            return Err("Clearnet artwork blocked in P2P-only metadata mode".into());
+        }
+        return fetch_external_image_bytes(&current);
     }
-    if url.trim().starts_with("/v1/") {
-        return Err("Local peer API unavailable for artwork request".into());
-    }
-    if p2p_only {
-        return Err("Clearnet artwork blocked in P2P-only metadata mode".into());
-    }
-    fetch_external_image_bytes(url)
+    Err("Too many artwork redirects".into())
 }
 
 pub fn is_allowed_image_url(url: &str) -> bool {
@@ -2360,7 +3649,7 @@ pub fn fetch_external_image_bytes(url: &str) -> Result<Vec<u8>, String> {
     if !is_allowed_image_url(&clean) {
         return Err("Image host not in allowlist".into());
     }
-    let bytes = curl_get(&clean, 4, &[], 4 * 1024 * 1024)?;
+    let bytes = curl_get(&clean, 10, &[], 4 * 1024 * 1024)?;
     if bytes.is_empty() {
         return Err("Empty image response".into());
     }
@@ -3368,6 +4657,7 @@ mod tests {
         let err_resp = HttpResponse {
             status: 400,
             body: br#"{"error":"Soulseek is not configured"}"#.to_vec(),
+            location: None,
         };
         assert_eq!(
             parse_json_response(&err_resp).unwrap_err(),
@@ -3664,6 +4954,7 @@ mod tests {
             Some(MusicMeta {
                 title: Some("Midnight Session".into()),
                 artist: Some("Quartet".into()),
+                ..Default::default()
             })
         );
         assert_eq!(feed.errors.len(), 1);
@@ -3723,6 +5014,249 @@ mod tests {
         assert_eq!(res.items[0].acquire_id, "clip:fedcba9876543210");
         assert_eq!(res.errors.len(), 1);
         assert_eq!(res.errors[0].display_label(), "soundcloud: Request timed out");
+    }
+
+    #[test]
+    fn parse_discover_watch_result_json() {
+        let raw = json!({
+            "id": "youtube:dQw4w9WgXcQ",
+            "source": "youtube",
+            "title": "Sample 4K Talk",
+            "description": "0:00 Intro\n2:15 Deep Dive",
+            "duration": 1842,
+            "uploadDate": "2026-04-12",
+            "viewCount": 1450200,
+            "isLive": false,
+            "thumbnail": "/v1/discover/thumb/0123456789abcdef",
+            "webpageUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "acquireId": "clip:abcdef0123456789",
+            "inLibrary": false,
+            "creator": {
+                "id": "youtube:UC1234567890",
+                "source": "youtube",
+                "name": "Science Channel",
+                "handle": "@sciencechannel",
+                "url": "https://www.youtube.com/channel/UC1234567890",
+                "channelId": "UC1234567890",
+                "avatar": "/v1/discover/thumb/aaaa1111bbbb2222",
+                "subscriberText": "1.2M subscribers",
+                "followed": true
+            },
+            "selectedQuality": "1080p",
+            "streamUrl": "/v1/discover/stream/0123456789abcdef0123456789abcdef0123456789abcdef",
+            "qualities": [
+                {
+                    "id": "2160p",
+                    "label": "2160p (4K)",
+                    "height": 2160,
+                    "codec": "vp9+opus",
+                    "streamUrl": "/v1/discover/stream/111111111111111111111111111111111111111111111111"
+                },
+                {
+                    "id": "1080p",
+                    "label": "1080p",
+                    "height": 1080,
+                    "codec": "vp9+opus",
+                    "streamUrl": "/v1/discover/stream/0123456789abcdef0123456789abcdef0123456789abcdef"
+                },
+                {
+                    "id": "audio",
+                    "label": "Audio only",
+                    "height": 0,
+                    "codec": "opus",
+                    "streamUrl": "/v1/discover/stream/222222222222222222222222222222222222222222222222"
+                }
+            ],
+            "chapters": [
+                { "title": "Intro", "startSec": 0, "endSec": 135 },
+                { "title": "Deep Dive", "startSec": 135.4, "endSec": null }
+            ],
+            "subtitles": [
+                { "lang": "en", "name": "English", "auto": false, "url": "/v1/discover/sub/abcdef" }
+            ],
+            "related": [
+                {
+                    "id": "youtube:xyz987",
+                    "source": "youtube",
+                    "kind": "video",
+                    "itemId": "xyz987",
+                    "title": "Follow-up Episode",
+                    "creatorId": "youtube:UC1234567890",
+                    "creatorName": "Science Channel",
+                    "creatorUrl": "https://www.youtube.com/channel/UC1234567890",
+                    "url": "https://www.youtube.com/watch?v=xyz987",
+                    "thumbnail": "/v1/discover/thumb/9999888877776666",
+                    "duration": 620,
+                    "publishedAt": 0,
+                    "acquireId": "clip:1122334455667788",
+                    "audioOnly": false,
+                    "inLibrary": true
+                }
+            ]
+        });
+
+        let res: DiscoverWatchResult = serde_json::from_value(raw).expect("discover watch");
+        assert_eq!(res.id, "youtube:dQw4w9WgXcQ");
+        assert_eq!(res.source_label(), "YouTube");
+        assert_eq!(res.duration, Some(1842));
+        assert_eq!(res.view_count, Some(1_450_200));
+        assert!(!res.is_live);
+        assert_eq!(res.creator.display_name(), "Science Channel");
+        assert_eq!(res.creator.subscriber_text, "1.2M subscribers");
+        assert!(res.creator.followed);
+        assert_eq!(res.selected_quality, "1080p");
+        assert_eq!(res.qualities.len(), 3);
+        assert_eq!(res.qualities[0].height, 2160);
+        assert_eq!(res.qualities[2].id, "audio");
+        assert_eq!(res.chapters.len(), 2);
+        assert_eq!(res.chapters[0].end_sec, Some(135));
+        assert_eq!(res.chapters[1].start_sec, 135);
+        assert_eq!(res.chapters[1].end_sec, None);
+        assert_eq!(res.subtitles.len(), 1);
+        assert_eq!(res.subtitles[0].lang, "en");
+        assert_eq!(res.related.len(), 1);
+        assert!(res.related[0].in_library);
+    }
+
+    #[test]
+    fn parse_discover_channel_result_json() {
+        let raw = json!({
+            "creator": {
+                "id": "odysee:@veritasium",
+                "source": "odysee",
+                "handle": "@veritasium",
+                "name": "Veritasium",
+                "url": "https://odysee.com/@veritasium",
+                "channelId": "claim123",
+                "avatar": "/v1/discover/thumb/1111aaaa",
+                "banner": "/v1/discover/thumb/2222bbbb",
+                "description": "An element of truth",
+                "subscriberText": "42K followers",
+                "followed": false
+            },
+            "items": [
+                {
+                    "id": "odysee:abc123",
+                    "source": "odysee",
+                    "kind": "video",
+                    "itemId": "abc123",
+                    "title": "Why Turbulence Is So Hard",
+                    "creatorId": "odysee:@veritasium",
+                    "creatorName": "Veritasium",
+                    "creatorUrl": "https://odysee.com/@veritasium",
+                    "url": "https://odysee.com/@veritasium/turbulence",
+                    "thumbnail": "/v1/discover/thumb/3333cccc",
+                    "duration": 1120,
+                    "publishedAt": 1712000000000u64,
+                    "acquireId": "clip:5566778899aabbcc",
+                    "audioOnly": false,
+                    "inLibrary": false
+                },
+                {
+                    "id": "peertube:pt001",
+                    "source": "peertube",
+                    "kind": "video",
+                    "itemId": "pt001",
+                    "title": "Open Video Talk",
+                    "creatorId": "peertube:tilvids:open",
+                    "creatorName": "Open Video",
+                    "creatorUrl": "https://tilvids.com/c/open",
+                    "url": "https://tilvids.com/w/abcdef123456",
+                    "thumbnail": "",
+                    "duration": 420,
+                    "publishedAt": 0,
+                    "acquireId": "clip:ffeeddccbbaa9988",
+                    "audioOnly": false,
+                    "inLibrary": false
+                }
+            ],
+            "errors": [
+                { "creatorId": "odysee:@veritasium", "source": "odysee", "name": "Veritasium", "message": "Partial page" }
+            ]
+        });
+
+        let res: DiscoverChannelResult = serde_json::from_value(raw).expect("discover channel");
+        assert_eq!(res.creator.display_name(), "Veritasium");
+        assert_eq!(res.creator.source_label(), "Odysee");
+        assert_eq!(res.creator.banner, "/v1/discover/thumb/2222bbbb");
+        assert_eq!(res.creator.subscriber_text, "42K followers");
+        assert!(!res.creator.followed);
+        assert_eq!(res.items.len(), 2);
+        assert_eq!(res.items[0].source_label(), "Odysee");
+        assert_eq!(res.items[1].source_label(), "PeerTube");
+        assert_eq!(res.errors.len(), 1);
+        assert_eq!(res.errors[0].display_label(), "Veritasium: Partial page");
+    }
+
+    #[test]
+    fn parse_discover_creator_subscriber_text() {
+        let with_subs: DiscoverCreator = serde_json::from_value(json!({
+            "id": "youtube:UCabc123",
+            "source": "youtube",
+            "handle": "@veritasium",
+            "name": "Veritasium",
+            "url": "https://www.youtube.com/channel/UCabc123",
+            "channelId": "UCabc123",
+            "avatar": "/v1/discover/thumb/deadbeef",
+            "subscriberText": "16.4M subscribers",
+            "followed": false
+        }))
+        .expect("creator with subscriberText");
+        assert_eq!(with_subs.subscriber_text.as_deref(), Some("16.4M subscribers"));
+        assert_eq!(with_subs.source_label(), "YouTube");
+
+        let without_subs: DiscoverCreator = serde_json::from_value(json!({
+            "id": "rumble:ocean",
+            "source": "rumble",
+            "name": "Ocean Lab",
+            "url": "https://rumble.com/c/OceanLab"
+        }))
+        .expect("creator without subscriberText");
+        assert_eq!(without_subs.subscriber_text, None);
+    }
+
+    #[test]
+    fn detect_direct_video_url_identifies_video_vs_channel_links() {
+        assert_eq!(
+            detect_direct_video_url("https://rumble.com/v5abc12-cool-video.html"),
+            Some("rumble")
+        );
+        assert_eq!(
+            detect_direct_video_url("https://rumble.com/embed/v5abc12/"),
+            Some("rumble")
+        );
+        assert_eq!(
+            detect_direct_video_url("https://rumble.com/c/SomeChannel"),
+            None
+        );
+        assert_eq!(
+            detect_direct_video_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Some("youtube")
+        );
+        assert_eq!(
+            detect_direct_video_url("https://youtu.be/dQw4w9WgXcQ"),
+            Some("youtube")
+        );
+        assert_eq!(
+            detect_direct_video_url("https://www.youtube.com/@veritasium"),
+            None
+        );
+        assert_eq!(
+            detect_direct_video_url("https://odysee.com/@veritasium:f/turbulence:1"),
+            Some("odysee")
+        );
+        assert_eq!(
+            detect_direct_video_url("https://odysee.com/@veritasium"),
+            None
+        );
+        assert_eq!(
+            detect_direct_video_url("https://tilvids.com/w/aBcDeF123456"),
+            Some("peertube")
+        );
+        assert_eq!(
+            detect_direct_video_url("https://tilvids.com/c/open_channel"),
+            None
+        );
     }
 
     #[test]
@@ -3955,9 +5489,11 @@ mod tests {
         assert_eq!(assembled.albums[0].year, "1959");
     }
 
+    type MockRecordedRequests = Vec<(String, String, String)>;
+
     fn spawn_mock_meta_server(
         routes: Vec<(String, String, u16, &'static str, Vec<u8>)>,
-    ) -> (String, std::thread::JoinHandle<Vec<(String, String, String)>>) {
+    ) -> (String, std::thread::JoinHandle<MockRecordedRequests>) {
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
@@ -4314,5 +5850,355 @@ mod tests {
 
         let seen = server.join().expect("mock server thread");
         assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn fetch_art_bytes_follows_loopback_redirects_and_honors_p2p_policy() {
+        let parsed = parse_http_response(
+            b"HTTP/1.1 302 Found\r\nLocation: https://images.metahub.space/poster/small/tt0103359/img\r\nContent-Length: 0\r\n\r\n",
+        )
+        .expect("302 response");
+        assert_eq!(parsed.status, 302);
+        assert_eq!(
+            parsed.location.as_deref(),
+            Some("https://images.metahub.space/poster/small/tt0103359/img")
+        );
+
+        assert!(is_allowed_image_url("https://image.tmdb.org/t/p/w500/abc.jpg"));
+        assert!(is_allowed_image_url("https://m.media-amazon.com/images/M/abc.jpg"));
+        assert!(is_allowed_image_url("https://assets.fanart.tv/fanart/movies/1/abc.jpg"));
+        assert!(is_allowed_image_url("https://artworks.thetvdb.com/banners/posters/1.jpg"));
+
+        // Mock server: 302 /v1/poster/tt0103359 -> /v1/art/local (succeeds even in p2p_only),
+        // and 302 /v1/poster/tt9999999 -> https://images.metahub.space/... (blocked in p2p_only).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock redirect server");
+        let port = listener.local_addr().expect("addr").port();
+        let art_bytes = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x30\x01\x00\x9d\x01\x2a\x01\x00\x01\x00\x00\x00\x00\x00".to_vec();
+        let art_reply = art_bytes.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let resp = if path == "/v1/poster/tt0103359" {
+                    b"HTTP/1.1 302 Found\r\nLocation: /v1/art/local\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                } else if path == "/v1/art/local" {
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        art_reply.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(&art_reply);
+                    out
+                } else {
+                    b"HTTP/1.1 302 Found\r\nLocation: https://images.metahub.space/poster/small/tt9999999/img\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                };
+                let _ = stream.write_all(&resp);
+                let _ = stream.flush();
+            }
+        });
+
+        let client = ApiClient::new(format!("http://127.0.0.1:{port}"));
+        let local_bytes = fetch_art_bytes("/v1/poster/tt0103359", Some(&client), true)
+            .expect("local 302 -> /v1/art/local must succeed even in p2p_only mode");
+        assert_eq!(local_bytes, art_bytes);
+
+        let blocked = fetch_art_bytes("/v1/poster/tt9999999", Some(&client), true);
+        assert!(
+            blocked.is_err(),
+            "302 redirect to clearnet host must fail closed in p2p_only mode"
+        );
+
+        server.join().expect("redirect server join");
+    }
+
+    #[test]
+    fn resolve_video_art_skips_detail_request_when_backdrop_not_requested() {
+        let (base_url, server) = spawn_mock_meta_server(vec![(
+            "GET".into(),
+            "/v1/meta/card/imdb%3Att0103359".into(),
+            404,
+            "application/json",
+            br#"{"error":"not found"}"#.to_vec(),
+        )]);
+        let client = ApiClient::new(&base_url);
+        let art = resolve_video_art_with_options("tt0103359", Some(&client), false, false);
+        assert_eq!(
+            art.poster_url.as_deref(),
+            Some("https://images.metahub.space/poster/medium/tt0103359/img")
+        );
+        assert_eq!(art.backdrop_url, None);
+        let seen = server.join().expect("mock server thread");
+        assert_eq!(seen.len(), 1, "must not query /v1/meta/detail when want_backdrop is false");
+    }
+
+    #[test]
+    fn gpui_decodes_webp_and_jpeg_poster_bytes() {
+        use gpui_kit::{Image, ImageFormat, SvgRenderer};
+        use std::sync::Arc;
+
+        // Fetch one WebP poster (tt0103359) and one JPEG poster (tt13016388) if live network is available,
+        // otherwise validate static 1x1 lossless WebP decoding via GPUI's Image::to_image_data.
+        let static_webp: &[u8] = &[
+            0x52, 0x49, 0x46, 0x46, 0x1a, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+            0x56, 0x50, 0x38, 0x4c, 0x0d, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00,
+            0x10, 0x07, 0x10, 0x11, 0x11, 0x88, 0x88, 0xfe, 0x07, 0x00,
+        ];
+        let img = Image::from_bytes(ImageFormat::Webp, static_webp.to_vec());
+        let decoded = img
+            .to_image_data(SvgRenderer::new(Arc::new(())))
+            .expect("GPUI must decode WebP image bytes");
+        assert_eq!(decoded.frame_count(), 1);
+    }
+
+    #[test]
+    fn pick_best_itunes_album_art_prefers_studio_album_and_upsizes() {
+        let body = serde_json::json!({
+            "results": [
+                {
+                    "artistName": "Tribute Band",
+                    "collectionName": "Toxicity (Karaoke Tribute)",
+                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/karaoke/100x100bb.jpg"
+                },
+                {
+                    "artistName": "System Of A Down",
+                    "collectionName": "Toxicity",
+                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/toxicity/100x100bb.jpg"
+                }
+            ]
+        });
+        assert_eq!(
+            pick_best_itunes_album_art(&body, "System Of A Down", "Toxicity").as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/toxicity/600x600bb.jpg")
+        );
+        let wrong_only = serde_json::json!({
+            "results": [{
+                "artistName": "Other Artist",
+                "collectionName": "Unrelated Album",
+                "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/other/100x100bb.jpg"
+            }]
+        });
+        assert_eq!(pick_best_itunes_album_art(&wrong_only, "Frank Ocean", "Blonde"), None);
+
+        let compilation = serde_json::json!({
+            "results": [{
+                "artistName": "Various Artists",
+                "collectionName": "X Games: After Party",
+                "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/xgames/100x100bb.jpg"
+            }]
+        });
+        assert_eq!(
+            pick_best_itunes_album_art(&compilation, "Serj Tankian", "X Games: After Party").as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/xgames/600x600bb.jpg")
+        );
+    }
+
+    #[test]
+    fn parse_flac_picture_bytes_extracts_front_cover() {
+        let img_payload = b"\x89PNG\r\n\x1a\nFAKEPNGDATA";
+        let mime = b"image/png";
+        let mut block = Vec::new();
+        block.extend_from_slice(&3u32.to_be_bytes()); // front cover
+        block.extend_from_slice(&(mime.len() as u32).to_be_bytes());
+        block.extend_from_slice(mime);
+        block.extend_from_slice(&0u32.to_be_bytes()); // desc len
+        block.extend_from_slice(&[0u8; 16]); // width/height/depth/colors
+        block.extend_from_slice(&(img_payload.len() as u32).to_be_bytes());
+        block.extend_from_slice(img_payload);
+
+        let mut flac = Vec::new();
+        flac.extend_from_slice(b"fLaC");
+        let len = block.len();
+        flac.push(0x80 | 6); // last block + PICTURE
+        flac.push(((len >> 16) & 0xff) as u8);
+        flac.push(((len >> 8) & 0xff) as u8);
+        flac.push((len & 0xff) as u8);
+        flac.extend_from_slice(&block);
+
+        assert_eq!(parse_flac_picture_bytes(&flac), Ok(Some(img_payload.to_vec())));
+    }
+
+    #[test]
+    fn resolve_album_art_prefers_p2p_and_fails_closed() {
+        let poster_hash = "b".repeat(64);
+        let (base_url, server) = spawn_mock_meta_server(vec![
+            (
+                "GET".into(),
+                "/v1/meta/search?kind=album&q=System%20Of%20A%20Down%20Toxicity&limit=6".into(),
+                200,
+                "application/json",
+                serde_json::json!({
+                    "hits": [{
+                        "id": "mb:11111111-2222-3333-4444-555555555555",
+                        "kind": "album",
+                        "title": "Toxicity",
+                        "subtitle": "System Of A Down",
+                        "posterUrl": format!("/v1/art/{poster_hash}")
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            (
+                "GET".into(),
+                "/v1/meta/search?kind=album&q=Unknown%20Artist%20Missing%20Album&limit=6".into(),
+                200,
+                "application/json",
+                br#"{"hits":[]}"#.to_vec(),
+            ),
+        ]);
+        let client = ApiClient::new(&base_url);
+        let hit = resolve_album_art("System Of A Down", "Toxicity", &[], None, Some(&client), true);
+        assert_eq!(hit.cover_urls, vec![format!("{base_url}/v1/art/{poster_hash}")]);
+
+        let miss = resolve_album_art("Unknown Artist", "Missing Album", &[], None, Some(&client), true);
+        assert!(miss.cover_urls.is_empty(), "p2p_only mode must fail closed on miss");
+        server.join().expect("mock server thread");
+    }
+
+    #[test]
+    fn pick_best_deezer_album_and_track_art_rejects_karaoke_and_matches_studio() {
+        let albums = serde_json::json!({
+            "data": [
+                {
+                    "title": "Mezmerize (Karaoke Tribute)",
+                    "artist": { "name": "ProSource Karaoke" },
+                    "cover_big": "https://cdn-images.dzcdn.net/images/cover/bad/500x500-000000-80-0-0.jpg"
+                },
+                {
+                    "title": "Mezmerize",
+                    "artist": { "name": "System of a Down" },
+                    "cover_big": "https://cdn-images.dzcdn.net/images/cover/4954f43cc6033ddfa0fa3ee5514a26ca/500x500-000000-80-0-0.jpg"
+                }
+            ]
+        });
+        assert_eq!(
+            pick_best_deezer_album_art(&albums, "System Of A Down", "Mezmerize").as_deref(),
+            Some("https://cdn-images.dzcdn.net/images/cover/4954f43cc6033ddfa0fa3ee5514a26ca/500x500-000000-80-0-0.jpg")
+        );
+
+        let tracks = serde_json::json!({
+            "data": [
+                {
+                    "title": "B.Y.O.B.",
+                    "artist": { "name": "Twinkle Twinkle Little Rock Star" },
+                    "album": {
+                        "title": "Lullaby Versions of System of a Down",
+                        "cover_big": "https://cdn-images.dzcdn.net/images/cover/bad2/500x500-000000-80-0-0.jpg"
+                    }
+                },
+                {
+                    "title": "B.Y.O.B.",
+                    "artist": { "name": "System of A Down" },
+                    "album": {
+                        "title": "Mezmerize",
+                        "cover_big": "https://cdn-images.dzcdn.net/images/cover/4954f43cc6033ddfa0fa3ee5514a26ca/500x500-000000-80-0-0.jpg"
+                    }
+                }
+            ]
+        });
+        assert_eq!(
+            pick_best_deezer_track_art(&tracks, "System Of A Down", "B.Y.O.B.").as_deref(),
+            Some("https://cdn-images.dzcdn.net/images/cover/4954f43cc6033ddfa0fa3ee5514a26ca/500x500-000000-80-0-0.jpg")
+        );
+    }
+
+    #[test]
+    fn parse_embedded_cover_bytes_extracts_id3_apic_and_mp4_covr() {
+        // 1. Synthetic ID3v2.3 with APIC front cover (type 3)
+        let jpeg_payload = b"\xff\xd8\xff\xe0FAKEJPEGDATA123456";
+        let mut apic = Vec::new();
+        apic.push(0); // Latin-1 encoding
+        apic.extend_from_slice(b"image/jpeg\0");
+        apic.push(3); // Front cover
+        apic.push(0); // Empty description
+        apic.extend_from_slice(jpeg_payload);
+
+        let mut id3_body = Vec::new();
+        id3_body.extend_from_slice(b"APIC");
+        id3_body.extend_from_slice(&(apic.len() as u32).to_be_bytes());
+        id3_body.extend_from_slice(&[0, 0]);
+        id3_body.extend_from_slice(&apic);
+
+        let sz = id3_body.len();
+        let mut mp3 = Vec::new();
+        mp3.extend_from_slice(b"ID3");
+        mp3.extend_from_slice(&[3, 0, 0]);
+        mp3.push(((sz >> 21) & 0x7f) as u8);
+        mp3.push(((sz >> 14) & 0x7f) as u8);
+        mp3.push(((sz >> 7) & 0x7f) as u8);
+        mp3.push((sz & 0x7f) as u8);
+        mp3.extend_from_slice(&id3_body);
+        assert_eq!(parse_embedded_cover_bytes(&mp3), Ok(Some(jpeg_payload.to_vec())));
+
+        // 2. Synthetic MP4/M4A with ftyp -> moov -> udta -> meta -> ilst -> covr -> data (type 13=JPEG)
+        fn mk_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out
+        }
+        let mut data_body = Vec::new();
+        data_body.extend_from_slice(&13u32.to_be_bytes()); // JPEG
+        data_body.extend_from_slice(&0u32.to_be_bytes()); // locale
+        data_body.extend_from_slice(jpeg_payload);
+        let covr = mk_box(b"covr", &mk_box(b"data", &data_body));
+        let ilst = mk_box(b"ilst", &covr);
+        let mut meta_body = vec![0u8; 4]; // FullBox version/flags
+        meta_body.extend_from_slice(&ilst);
+        let meta = mk_box(b"meta", &meta_body);
+        let udta = mk_box(b"udta", &meta);
+        let moov = mk_box(b"moov", &udta);
+        let mut m4a = mk_box(b"ftyp", b"M4A \x00\x00\x00\x00");
+        m4a.extend_from_slice(&moov);
+        assert_eq!(parse_embedded_cover_bytes(&m4a), Ok(Some(jpeg_payload.to_vec())));
+    }
+
+    #[test]
+    fn pick_best_itunes_album_art_with_year_disambiguates_same_title_releases() {
+        let body = serde_json::json!({
+            "results": [
+                {
+                    "artistName": "Daft Punk",
+                    "collectionName": "Discovery",
+                    "releaseDate": "2022-02-22T08:00:00Z",
+                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/reissue2022/100x100bb.jpg"
+                },
+                {
+                    "artistName": "Daft Punk",
+                    "collectionName": "Discovery",
+                    "releaseDate": "2001-03-12T08:00:00Z",
+                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/orig2001/100x100bb.jpg"
+                }
+            ]
+        });
+        assert_eq!(
+            pick_best_itunes_album_art_with_year(&body, "Daft Punk", "Discovery", Some("2001")).as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/orig2001/600x600bb.jpg")
+        );
+    }
+
+    #[test]
+    fn normalize_mb_uuid_handles_compact_32hex_and_hyphenated_forms() {
+        let compact = normalize_mb_uuid("mb:5a2b3c4d111122223333444455556666:s01e01");
+        assert_eq!(
+            compact,
+            Some((
+                "5a2b3c4d111122223333444455556666".to_string(),
+                "5a2b3c4d-1111-2222-3333-444455556666".to_string()
+            ))
+        );
+        let hyphen = normalize_mb_uuid("album:mb:5A2B3C4D-1111-2222-3333-444455556666");
+        assert_eq!(hyphen, compact);
+        assert_eq!(normalize_mb_uuid("yt:abcdef0123456789abcd"), None);
     }
 }

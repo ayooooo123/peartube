@@ -120,7 +120,7 @@ enum MediaSourceKind: String, CaseIterable, Codable, Hashable, Identifiable {
 
 // MARK: - Flexible JSON Helpers
 
-private struct FlexibleString: Decodable {
+struct FlexibleString: Decodable {
     let value: String?
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
@@ -132,7 +132,7 @@ private struct FlexibleString: Decodable {
     }
 }
 
-private struct FlexibleDouble: Decodable {
+struct FlexibleDouble: Decodable {
     let value: Double?
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
@@ -144,7 +144,7 @@ private struct FlexibleDouble: Decodable {
     }
 }
 
-private struct FlexibleInt: Decodable {
+struct FlexibleInt: Decodable {
     let value: Int?
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
@@ -1563,17 +1563,31 @@ struct LoopbackApi {
 
     // MARK: - Transport
 
-    private func getJSON<T: Decodable>(_ path: String, timeout: TimeInterval) async throws -> T {
-        let data = try await requestRaw(method: "GET", path: path, body: nil, timeout: timeout)
+    func resolveStreamURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.hasPrefix("/") {
+            return URL(string: trimmed, relativeTo: baseURL)?.absoluteURL.absoluteString ?? trimmed
+        }
+        return trimmed
+    }
+
+    func getJSON<T: Decodable>(_ path: String, queryItems: [URLQueryItem] = [], percentEncodedTail: String? = nil, timeout: TimeInterval) async throws -> T {
+        let data = try await requestRaw(method: "GET", path: path, queryItems: queryItems, percentEncodedTail: percentEncodedTail, body: nil, timeout: timeout)
         return try decode(T.self, from: data)
     }
 
-    private func postJSON<T: Decodable>(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> T {
+    func postJSON<T: Decodable>(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> T {
         let data = try await requestRaw(method: "POST", path: path, body: body, timeout: timeout)
         return try decode(T.self, from: data)
     }
 
-    private func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+    func putJSON<T: Decodable>(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> T {
+        let data = try await requestRaw(method: "PUT", path: path, body: body, timeout: timeout)
+        return try decode(T.self, from: data)
+    }
+
+    func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         do {
             return try JSONDecoder().decode(type, from: data)
         } catch {
@@ -1581,7 +1595,7 @@ struct LoopbackApi {
         }
     }
 
-    private func makeURL(path: String, queryItems: [URLQueryItem] = [], percentEncodedTail: String? = nil) throws -> URL {
+    func makeURL(path: String, queryItems: [URLQueryItem] = [], percentEncodedTail: String? = nil) throws -> URL {
         let base = baseURL.appendingPathComponent(path)
         guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
             throw AppFailure("Invalid peer engine URL.")
@@ -1599,7 +1613,7 @@ struct LoopbackApi {
         return url
     }
 
-    private func requestRaw(
+    func requestRaw(
         method: String,
         path: String,
         queryItems: [URLQueryItem] = [],

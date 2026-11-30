@@ -20,6 +20,7 @@ use peartube::worker::Entry;
 
 use crate::app::{DetailView, PearTube, Room, WatchKind, WatchProgress, WatchViewMode, watch_progress_for};
 use crate::catalog::{VideoKind, VideoTile, format_time_left, is_saved, monogram, plural, sleeve_hash};
+use crate::external_api::{ExternalSearchRequest, PlayTargetMeta};
 use crate::home::ResumeVideo;
 use crate::list::{column, format_bytes, grid_columns, label};
 use crate::sleeves::{
@@ -27,6 +28,7 @@ use crate::sleeves::{
     hero_surface_with_backdrop, video_art_with_poster,
 };
 use crate::theme::{ACCENT, BRAND, CARD, CARD_ELEVATED, DIM, INK, LINE};
+use crate::video_queue::{VideoQueueItem, build_library_series_queue};
 
 const FALLBACK_EP_SECS: u64 = 42 * 60;
 const FALLBACK_MOVIE_SECS: u64 = 100 * 60;
@@ -1216,6 +1218,16 @@ impl PearTube {
             VideoKind::Clip => "Clip",
         };
         let (play_entry, resume_pos, remaining_ms, ratio) = self.tile_resume_state(&tile);
+        let cover_src_entry = play_entry.clone();
+        let is_series = tile.kind == VideoKind::Series;
+        let series_shuffle_items = if is_series {
+            build_library_series_queue(&tile, None).0
+        } else {
+            Vec::new()
+        };
+        let can_shuffle = is_series && series_shuffle_items.len() > 1;
+        let cover_tile_play = tile.clone();
+        let cover_shuf_title = tile.title.clone();
         let facts = format!("{} · {}", tile.subtitle_line(format_bytes), tile.state_label());
         let det_key = tile.key.clone();
 
@@ -1260,6 +1272,9 @@ impl PearTube {
                             .flex_wrap()
                             .when_some(play_entry, |row, pe| {
                                 let lbl = if resume_pos > 0 { "Continue" } else { "Play" };
+                                let q_entry = pe.clone();
+                                let locked = pe.locked;
+                                let tile_for_play = cover_tile_play.clone();
                                 row.child(
                                     Button::new("cover-play")
                                         .primary()
@@ -1268,9 +1283,43 @@ impl PearTube {
                                         .label(lbl)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.watch_cover_key = None;
-                                            this.activate_entry(pe.clone(), None, window, cx);
+                                            if tile_for_play.kind == VideoKind::Series {
+                                                let (items, start_idx) = build_library_series_queue(&tile_for_play, Some(&pe));
+                                                this.start_video_queue(items, start_idx, false, tile_for_play.title.clone(), window, cx);
+                                            } else {
+                                                this.activate_entry(pe.clone(), None, window, cx);
+                                            }
                                         })),
                                 )
+                                .when(!is_series && !locked, |r| {
+                                    r.child(
+                                        Button::new("cover-queue")
+                                            .ghost()
+                                            .small()
+                                            .icon(Icon::new(Lucide::Plus))
+                                            .label("Queue")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.enqueue_video(VideoQueueItem::from_entry(q_entry.clone()), false, cx);
+                                            })),
+                                    )
+                                })
+                            })
+                            .when(can_shuffle, |row| {
+                                let shuf_items = series_shuffle_items.clone();
+                                let shuf_label = format!("{cover_shuf_title} (Shuffled)");
+                                row.child(
+                                    Button::new("cover-shuffle")
+                                        .small()
+                                        .icon(Icon::new(Lucide::Shuffle))
+                                        .label("Shuffle")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.watch_cover_key = None;
+                                            this.start_video_queue(shuf_items.clone(), 0, true, shuf_label.clone(), window, cx);
+                                        })),
+                                )
+                            })
+                            .when(cover_tile_play.kind == VideoKind::Movie || cover_tile_play.kind == VideoKind::Series, |row| {
+                                row.child(self.render_title_sources_btn(&cover_tile_play, cover_src_entry.as_ref(), 1, cx))
                             })
                             .child(
                                 Button::new("cover-details")
@@ -1645,7 +1694,80 @@ impl PearTube {
                     .children(tiles.iter().map(|tile| self.render_video_card(tile, true, cx))),
             )
     }
+}
 
+pub(crate) fn build_title_source_target(
+    title: &str,
+    imdb: Option<&str>,
+    year: Option<u32>,
+    episode: Option<(u32, u32)>,
+) -> (ExternalSearchRequest, PlayTargetMeta) {
+    let clean_imdb = imdb.and_then(crate::external_api::normalize_imdb_code);
+    match (clean_imdb.as_deref(), episode) {
+        (Some(tt), Some((s, e))) => (
+            ExternalSearchRequest::for_episode(tt, title, year, s, e),
+            PlayTargetMeta {
+                id: format!("imdb:{tt}:s{s:02}e{e:02}"),
+                title: title.to_string(),
+                year,
+                season: Some(s),
+                episode: Some(e),
+            },
+        ),
+        (Some(tt), None) => (
+            ExternalSearchRequest::for_movie(tt, title, year),
+            PlayTargetMeta {
+                id: format!("imdb:{tt}"),
+                title: title.to_string(),
+                year,
+                season: None,
+                episode: None,
+            },
+        ),
+        (None, Some((s, e))) => (
+            ExternalSearchRequest {
+                media_type: Some("series".into()),
+                title: Some(title.to_string()),
+                query: Some(title.to_string()),
+                year,
+                season: Some(s),
+                episode: Some(e),
+                ..Default::default()
+            },
+            PlayTargetMeta {
+                id: String::new(),
+                title: title.to_string(),
+                year,
+                season: Some(s),
+                episode: Some(e),
+            },
+        ),
+        (None, None) => (
+            ExternalSearchRequest {
+                media_type: Some("movie".into()),
+                title: Some(title.to_string()),
+                query: Some(title.to_string()),
+                year,
+                ..Default::default()
+            },
+            PlayTargetMeta {
+                id: String::new(),
+                title: title.to_string(),
+                year,
+                season: None,
+                episode: None,
+            },
+        ),
+    }
+}
+
+struct TitleActionTarget {
+    primary_entry: Option<Entry>,
+    next_ep: Option<Entry>,
+    active_season: u32,
+}
+
+impl PearTube {
     pub fn render_title_detail(&self, tile_key: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(tile) = self.catalog.video_by_key(tile_key).cloned() else {
             return column()
@@ -1661,46 +1783,7 @@ impl PearTube {
                 .into_any_element();
         };
 
-        let kind_word = match tile.kind {
-            VideoKind::Movie => "Film",
-            VideoKind::Series => "Series",
-            VideoKind::Clip => "Clip",
-        };
-        let is_clip = tile.kind == VideoKind::Clip;
-        let art_w = if is_clip { 240. } else { 148. };
-        let art_h = if is_clip { 135. } else { 220. };
-
-        let mut facts = vec![tile.subtitle_line(format_bytes), tile.state_label()];
-        if tile.kind == VideoKind::Series
-            && let Some(y) = &tile.year
-        {
-            facts.insert(0, y.clone());
-        }
-
-        let (primary_entry, next_ep): (Option<Entry>, Option<Entry>) = if tile.kind == VideoKind::Series {
-            let resume_idx = tile
-                .items
-                .iter()
-                .enumerate()
-                .filter_map(|(i, item)| {
-                    let pos = self.resume_position_for(&item.entry);
-                    if pos > 0 {
-                        let upd = watch_progress_for(&self.watch_history, &item.entry).map_or(0, |w| w.updated_at);
-                        Some((upd, i))
-                    } else {
-                        None
-                    }
-                })
-                .max_by_key(|(u, _)| *u)
-                .map(|(_, i)| i);
-            let idx = resume_idx.unwrap_or(0);
-            let cur = tile.items.get(idx).map(|i| i.entry.clone());
-            let nxt = tile.items.get(idx + 1).map(|i| i.entry.clone());
-            (cur, nxt)
-        } else {
-            (tile.items.first().map(|i| i.entry.clone()), None)
-        };
-
+        let (primary_entry, next_ep) = self.resolve_title_resume_entries(&tile);
         let seasons = tile.seasons();
         let active_season = self
             .selected_seasons
@@ -1723,17 +1806,9 @@ impl PearTube {
 
         let rows_heading = match tile.kind {
             VideoKind::Series => plural(visible_items.len(), "episode", "episodes"),
-            VideoKind::Movie => {
-                if tile.items.len() > 1 {
-                    format!("{} versions", tile.items.len())
-                } else {
-                    "File".to_string()
-                }
-            }
-            VideoKind::Clip => "File".to_string(),
+            VideoKind::Movie if tile.items.len() > 1 => format!("{} versions", tile.items.len()),
+            VideoKind::Movie | VideoKind::Clip => "File".to_string(),
         };
-
-        let tile_key_s = tile.key.clone();
 
         column()
             .py_6()
@@ -1748,98 +1823,17 @@ impl PearTube {
                         .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
                 ),
             )
-            .child(
-                h_flex()
-                    .items_start()
-                    .gap_6()
-                    .child(video_art_with_poster(
-                        &tile.title,
-                        Some(kind_word),
-                        self.video_poster_image(&tile),
-                        art_w,
-                        art_h,
-                    ))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child(kind_word))
-                            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(tile.title.clone()))
-                            .child(div().text_sm().text_color(rgb(DIM)).child(facts.join(" · ")))
-                            .child(
-                                h_flex()
-                                    .pt_2()
-                                    .gap_2()
-                                    .flex_wrap()
-                                    .when_some(primary_entry.clone(), |row, pe| {
-                                        let cast_e = pe.clone();
-                                        let resume_pos = self.resume_position_for(&pe);
-                                        let play_lbl = if tile.kind == VideoKind::Series {
-                                            if resume_pos > 0 {
-                                                format!("Resume {}", label(&pe))
-                                            } else {
-                                                format!("Play {}", label(&pe))
-                                            }
-                                        } else if resume_pos > 0 {
-                                            "Resume".to_string()
-                                        } else {
-                                            "Play".to_string()
-                                        };
-                                        row.child(
-                                            Button::new("title-play-primary")
-                                                .primary()
-                                                .icon(Icon::new(Lucide::Play))
-                                                .label(play_lbl)
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.activate_entry(pe.clone(), None, window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("title-cast-primary")
-                                                .icon(Icon::new(Lucide::Tv))
-                                                .label("Play on a TV")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.open_cast_sheet(
-                                                        Some((cast_e.key.clone(), cast_e.title.clone(), resume_pos)),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                    })
-                                    .when_some(next_ep, |row, ne| {
-                                        let lbl = format!("Next episode ({})", label(&ne));
-                                        row.child(
-                                            Button::new("title-next-ep")
-                                                .ghost()
-                                                .label(lbl)
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.activate_entry(ne.clone(), Some(0), window, cx);
-                                                })),
-                                        )
-                                    }),
-                            ),
-                    ),
-            )
+            .child(self.render_title_detail_hero(
+                &tile,
+                TitleActionTarget {
+                    primary_entry,
+                    next_ep,
+                    active_season,
+                },
+                cx,
+            ))
             .when(tile.kind == VideoKind::Series && seasons.len() > 1, |this| {
-                this.child(
-                    h_flex()
-                        .gap_1p5()
-                        .flex_wrap()
-                        .children(seasons.iter().copied().map(|s| {
-                            let tk = tile_key_s.clone();
-                            let active = s == active_season;
-                            let btn = Button::new(SharedString::from(format!("det-season-{s}")))
-                                .small()
-                                .label(format!("Season {s}"));
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_seasons.insert(tk.clone(), s);
-                                cx.notify();
-                            }))
-                        })),
-                )
+                this.child(self.render_title_season_pills(&tile.key, &seasons, active_season, cx))
             })
             .child(
                 v_flex()
@@ -1850,31 +1844,255 @@ impl PearTube {
                             .border_t_1()
                             .border_color(rgb(LINE))
                             .children(visible_items.into_iter().enumerate().map(|(idx, e)| {
-                                self.render_title_file_row(idx, e, tile.kind == VideoKind::Series, cx)
+                                self.render_title_file_row(idx, e, &tile, cx)
                             })),
                     ),
             )
             .into_any_element()
     }
 
-    fn render_title_file_row(&self, idx: usize, entry: &Entry, is_series: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let play_e = entry.clone();
-        let cast_e = entry.clone();
-        let dl_e = entry.clone();
-        let magnet = (!entry.magnet_url.is_empty()).then(|| entry.magnet_url.clone());
-        let clear_key = (!entry.local && entry.cached_bytes > 0).then(|| entry.key.clone());
-        let can_delete = self
-            .status
-            .as_ref()
-            .is_some_and(|st| st.writable && !st.channel.is_empty() && st.channel == entry.source);
-        let del_key = can_delete.then(|| entry.key.clone());
+    fn resolve_title_resume_entries(&self, tile: &VideoTile) -> (Option<Entry>, Option<Entry>) {
+        if tile.kind == VideoKind::Series {
+            let resume_idx = tile
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| {
+                    if self.resume_position_for(&item.entry) > 0 {
+                        let upd = watch_progress_for(&self.watch_history, &item.entry).map_or(0, |w| w.updated_at);
+                        Some((upd, i))
+                    } else {
+                        None
+                    }
+                })
+                .max_by_key(|(u, _)| *u)
+                .map(|(_, i)| i);
+            let idx = resume_idx.unwrap_or(0);
+            let cur = tile.items.get(idx).map(|i| i.entry.clone());
+            let nxt = tile.items.get(idx + 1).map(|i| i.entry.clone());
+            (cur, nxt)
+        } else {
+            (tile.items.first().map(|i| i.entry.clone()), None)
+        }
+    }
+
+    fn render_title_detail_hero(
+        &self,
+        tile: &VideoTile,
+        target: TitleActionTarget,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let kind_word = match tile.kind {
+            VideoKind::Movie => "Film",
+            VideoKind::Series => "Series",
+            VideoKind::Clip => "Clip",
+        };
+        let is_clip = tile.kind == VideoKind::Clip;
+        let art_w = if is_clip { 240. } else { 148. };
+        let art_h = if is_clip { 135. } else { 220. };
+        let mut facts = vec![tile.subtitle_line(format_bytes), tile.state_label()];
+        if tile.kind == VideoKind::Series
+            && let Some(y) = &tile.year
+        {
+            facts.insert(0, y.clone());
+        }
+
+        h_flex()
+            .items_start()
+            .gap_6()
+            .child(video_art_with_poster(
+                &tile.title,
+                Some(kind_word),
+                self.video_poster_image(tile),
+                art_w,
+                art_h,
+            ))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child(kind_word))
+                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child(tile.title.clone()))
+                    .child(div().text_sm().text_color(rgb(DIM)).child(facts.join(" · ")))
+                    .child(self.render_title_detail_actions(tile, target, cx)),
+            )
+    }
+
+    fn render_title_season_pills(
+        &self,
+        tile_key: &str,
+        seasons: &[u32],
+        active_season: u32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tile_key_s = tile_key.to_string();
+        h_flex()
+            .gap_1p5()
+            .flex_wrap()
+            .children(seasons.iter().copied().map(|s| {
+                let tk = tile_key_s.clone();
+                let active = s == active_season;
+                let btn = Button::new(SharedString::from(format!("det-season-{s}")))
+                    .small()
+                    .label(format!("Season {s}"));
+                let btn = if active { btn.primary() } else { btn.ghost() };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_seasons.insert(tk.clone(), s);
+                    cx.notify();
+                }))
+            }))
+    }
+
+    fn render_title_detail_actions(
+        &self,
+        tile: &VideoTile,
+        target: TitleActionTarget,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let TitleActionTarget {
+            primary_entry,
+            next_ep,
+            active_season,
+        } = target;
+        let is_series = tile.kind == VideoKind::Series;
+        let all_series_items = if is_series {
+            build_library_series_queue(tile, None).0
+        } else {
+            Vec::new()
+        };
+        let can_shuffle = is_series && all_series_items.len() > 1;
+        let tile_for_play = tile.clone();
+        let tile_for_next = tile.clone();
+        let shuffle_label = format!("{} (Shuffled)", tile.title);
+
+        h_flex()
+            .pt_2()
+            .gap_2()
+            .flex_wrap()
+            .when_some(primary_entry.clone(), |row, pe| {
+                let cast_e = pe.clone();
+                let queue_e = pe.clone();
+                let locked = pe.locked;
+                let resume_pos = self.resume_position_for(&pe);
+                let play_lbl = if is_series {
+                    if resume_pos > 0 {
+                        format!("Resume {}", label(&pe))
+                    } else {
+                        format!("Play {}", label(&pe))
+                    }
+                } else if resume_pos > 0 {
+                    "Resume".to_string()
+                } else {
+                    "Play".to_string()
+                };
+                row.child(
+                    Button::new("title-play-primary")
+                        .primary()
+                        .icon(Icon::new(Lucide::Play))
+                        .label(play_lbl)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if tile_for_play.kind == VideoKind::Series {
+                                let (items, start_idx) = build_library_series_queue(&tile_for_play, Some(&pe));
+                                this.start_video_queue(items, start_idx, false, tile_for_play.title.clone(), window, cx);
+                            } else {
+                                this.activate_entry(pe.clone(), None, window, cx);
+                            }
+                        })),
+                )
+                .when(can_shuffle, |r| {
+                    let shuf_items = all_series_items.clone();
+                    let shuf_lbl = shuffle_label.clone();
+                    r.child(
+                        Button::new("title-shuffle-series")
+                            .icon(Icon::new(Lucide::Shuffle))
+                            .label("Shuffle")
+                            .tooltip("Shuffle all episodes")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_video_queue(shuf_items.clone(), 0, true, shuf_lbl.clone(), window, cx);
+                            })),
+                    )
+                })
+                .when(!is_series && !locked, |r| {
+                    r.child(
+                        Button::new("title-queue-primary")
+                            .ghost()
+                            .icon(Icon::new(Lucide::Plus))
+                            .label("Queue")
+                            .tooltip("Add to Up Next")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.enqueue_video(VideoQueueItem::from_entry(queue_e.clone()), false, cx);
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("title-cast-primary")
+                        .icon(Icon::new(Lucide::Tv))
+                        .label("Play on a TV")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let target = this.pending_cast_for(&cast_e, resume_pos);
+                            this.open_cast_sheet(Some(target), window, cx);
+                        })),
+                )
+            })
+            .when_some(next_ep, |row, ne| {
+                let lbl = format!("Next episode ({})", label(&ne));
+                row.child(
+                    Button::new("title-next-ep")
+                        .ghost()
+                        .label(lbl)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let (items, start_idx) = build_library_series_queue(&tile_for_next, Some(&ne));
+                            this.start_video_queue(items, start_idx, false, tile_for_next.title.clone(), window, cx);
+                        })),
+                )
+            })
+            .when(tile.kind == VideoKind::Movie || tile.kind == VideoKind::Series, |row| {
+                row.child(self.render_title_sources_btn(tile, primary_entry.as_ref(), active_season, cx))
+            })
+    }
+
+    fn render_title_sources_btn(
+        &self,
+        tile: &VideoTile,
+        primary_entry: Option<&Entry>,
+        active_season: u32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let title_s = tile.title.clone();
+        let imdb = tile.imdb.clone();
+        let year_u = tile.year.as_deref().and_then(|y| y.parse::<u32>().ok());
+        let ep_pair = if tile.kind == VideoKind::Series {
+            primary_entry
+                .filter(|e| e.season == Some(active_season))
+                .and_then(|e| e.season.zip(e.episode))
+                .or_else(|| {
+                    tile.items
+                        .iter()
+                        .find(|i| i.season == Some(active_season))
+                        .and_then(|i| i.season.zip(i.episode))
+                })
+                .or(Some((active_season, 1)))
+        } else {
+            None
+        };
+        Button::new("title-external-sources")
+            .ghost()
+            .icon(Icon::new(Lucide::SlidersHorizontal))
+            .label("Sources")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let (req, meta) = build_title_source_target(&title_s, imdb.as_deref(), year_u, ep_pair);
+                this.open_sources_picker(req, meta, cx);
+            }))
+    }
+
+    fn render_title_file_row(&self, idx: usize, entry: &Entry, tile: &VideoTile, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let is_series = tile.kind == VideoKind::Series;
         let active_dl = self.downloads.get(&entry.key).map(|d| {
             let got = d.downloaded.load(std::sync::atomic::Ordering::Relaxed);
             let tot = d.total.max(entry.size);
             (got, tot)
         });
-        let is_downloading = active_dl.is_some();
-        let cancel_key = entry.key.clone();
         let row_title = if is_series {
             format!("{} · {}", label(entry), entry.title)
         } else {
@@ -1909,7 +2127,6 @@ impl PearTube {
         } else if entry.is_private {
             meta.push("Subscribers only".into());
         }
-        let resume_pos = self.resume_position_for(entry);
 
         h_flex()
             .id(SharedString::from(format!("file-row-{idx}-{}", entry.key)))
@@ -1936,79 +2153,134 @@ impl PearTube {
                             .child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta.join(" · "))),
                     ),
             )
+            .child(self.render_title_file_row_actions(idx, entry, tile, active_dl.is_some(), cx))
+    }
+
+    fn render_title_file_row_actions(
+        &self,
+        idx: usize,
+        entry: &Entry,
+        tile: &VideoTile,
+        is_downloading: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_series = tile.kind == VideoKind::Series;
+        let row_tile = is_series.then(|| tile.clone());
+        let play_e = entry.clone();
+        let queue_e = entry.clone();
+        let cast_e = entry.clone();
+        let dl_e = entry.clone();
+        let magnet = (!entry.magnet_url.is_empty()).then(|| entry.magnet_url.clone());
+        let clear_key = (!entry.local && entry.cached_bytes > 0).then(|| entry.key.clone());
+        let can_delete = self
+            .status
+            .as_ref()
+            .is_some_and(|st| st.writable && !st.channel.is_empty() && st.channel == entry.source);
+        let del_key = can_delete.then(|| entry.key.clone());
+        let cancel_key = entry.key.clone();
+        let resume_pos = self.resume_position_for(entry);
+
+        h_flex()
+            .items_center()
+            .gap_1p5()
+            .flex_wrap()
             .child(
-                h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .flex_wrap()
-                    .child(
-                        Button::new(SharedString::from(format!("fr-play-{idx}-{}", entry.key)))
-                            .primary()
-                            .small()
-                            .label(if resume_pos > 0 { "Resume" } else { "Play" })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.activate_entry(play_e.clone(), None, window, cx);
-                            })),
-                    )
-                    .when(!entry.locked, |row| {
-                        row.child(
-                            Button::new(SharedString::from(format!("fr-tv-{idx}-{}", entry.key)))
-                                .ghost()
-                                .small()
-                                .label("Play on a TV")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_cast_sheet(
-                                        Some((cast_e.key.clone(), cast_e.title.clone(), resume_pos)),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(if is_downloading {
-                            Button::new(SharedString::from(format!("fr-dl-{idx}-{}", entry.key)))
-                                .ghost()
-                                .small()
-                                .label("Cancel")
-                                .on_click(cx.listener(move |this, _, _, cx| this.cancel_download(&cancel_key, cx)))
+                Button::new(SharedString::from(format!("fr-play-{idx}-{}", entry.key)))
+                    .primary()
+                    .small()
+                    .label(if resume_pos > 0 { "Resume" } else { "Play" })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(t) = row_tile.as_ref() {
+                            let (items, start_idx) = build_library_series_queue(t, Some(&play_e));
+                            this.start_video_queue(items, start_idx, false, t.title.clone(), window, cx);
                         } else {
-                            Button::new(SharedString::from(format!("fr-dl-{idx}-{}", entry.key)))
-                                .ghost()
-                                .small()
-                                .label("Download")
-                                .on_click(cx.listener(move |this, _, _, cx| this.download_entry(dl_e.clone(), None, cx)))
-                        })
-                    })
-                    .when_some(magnet, |row, url| {
-                        row.child(
-                            Button::new(SharedString::from(format!("fr-copy-{idx}-{}", entry.key)))
-                                .ghost()
-                                .small()
-                                .label("Copy link")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                                    this.show_notice("Copied link".into(), cx);
-                                })),
-                        )
-                    })
-                    .when_some(clear_key, |row, ck| {
-                        row.child(
-                            Button::new(SharedString::from(format!("fr-clr-{idx}-{}", entry.key)))
-                                .ghost()
-                                .small()
-                                .label("Free up cache")
-                                .on_click(cx.listener(move |this, _, _, cx| this.clear_cache(Some(ck.clone()), cx))),
-                        )
-                    })
-                    .when_some(del_key, |row, dk| {
-                        row.child(
-                            Button::new(SharedString::from(format!("fr-del-{idx}-{}", entry.key)))
-                                .ghost()
-                                .small()
-                                .label("Delete")
-                                .on_click(cx.listener(move |this, _, _, cx| this.remove_channel_entry(dk.clone(), cx))),
-                        )
-                    }),
+                            this.activate_entry(play_e.clone(), None, window, cx);
+                        }
+                    })),
             )
+            .when(tile.kind == VideoKind::Movie || tile.kind == VideoKind::Series, |row| {
+                let src_title = tile.title.clone();
+                let src_imdb = tile.imdb.clone();
+                let src_year = tile.year.as_deref().and_then(|y| y.parse::<u32>().ok());
+                let src_ep = entry.season.zip(entry.episode);
+                row.child(
+                    Button::new(SharedString::from(format!("fr-src-{idx}-{}", entry.key)))
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(Lucide::SlidersHorizontal))
+                        .label("Sources")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let (req, meta) = build_title_source_target(&src_title, src_imdb.as_deref(), src_year, src_ep);
+                            this.open_sources_picker(req, meta, cx);
+                        })),
+                )
+            })
+            .when(!entry.locked, |row| {
+                row.child(
+                    Button::new(SharedString::from(format!("fr-queue-{idx}-{}", entry.key)))
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(Lucide::Plus))
+                        .label("Queue")
+                        .tooltip("Add to Up Next")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.enqueue_video(VideoQueueItem::from_entry(queue_e.clone()), false, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("fr-tv-{idx}-{}", entry.key)))
+                        .ghost()
+                        .small()
+                        .label("Play on a TV")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let target = this.pending_cast_for(&cast_e, resume_pos);
+                            this.open_cast_sheet(Some(target), window, cx);
+                        })),
+                )
+                .child(if is_downloading {
+                    Button::new(SharedString::from(format!("fr-dl-{idx}-{}", entry.key)))
+                        .ghost()
+                        .small()
+                        .label("Cancel")
+                        .on_click(cx.listener(move |this, _, _, cx| this.cancel_download(&cancel_key, cx)))
+                } else {
+                    Button::new(SharedString::from(format!("fr-dl-{idx}-{}", entry.key)))
+                        .ghost()
+                        .small()
+                        .label("Download")
+                        .on_click(cx.listener(move |this, _, _, cx| this.download_entry(dl_e.clone(), None, cx)))
+                })
+            })
+            .when_some(magnet, |row, url| {
+                row.child(
+                    Button::new(SharedString::from(format!("fr-copy-{idx}-{}", entry.key)))
+                        .ghost()
+                        .small()
+                        .label("Copy link")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                            this.show_notice("Copied link".into(), cx);
+                        })),
+                )
+            })
+            .when_some(clear_key, |row, ck| {
+                row.child(
+                    Button::new(SharedString::from(format!("fr-clr-{idx}-{}", entry.key)))
+                        .ghost()
+                        .small()
+                        .label("Free up cache")
+                        .on_click(cx.listener(move |this, _, _, cx| this.clear_cache(Some(ck.clone()), cx))),
+                )
+            })
+            .when_some(del_key, |row, dk| {
+                row.child(
+                    Button::new(SharedString::from(format!("fr-del-{idx}-{}", entry.key)))
+                        .ghost()
+                        .small()
+                        .label("Delete")
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_channel_entry(dk.clone(), cx))),
+                )
+            })
     }
 }
 
@@ -2016,7 +2288,7 @@ impl PearTube {
 mod tests {
     use peartube::worker::Entry;
 
-    use super::{ChannelItem, build_channel_schedule, index_letter};
+    use super::{ChannelItem, build_channel_schedule, build_title_source_target, index_letter};
 
     #[test]
     fn channel_schedule_is_deterministic_and_covers_four_hours() {
@@ -2049,5 +2321,48 @@ mod tests {
         assert_eq!(index_letter("A Clockwork Orange"), 'C');
         assert_eq!(index_letter("An Autumn Afternoon"), 'A');
         assert_eq!(index_letter("2001: A Space Odyssey"), '#');
+    }
+
+    #[test]
+    fn build_title_source_target_formats_movie_episode_and_unmatched_series() {
+        let (req_ep, meta_ep) = build_title_source_target("Breaking Bad", Some("tt0903747"), Some(2008), Some((2, 3)));
+        assert_eq!(req_ep.id.as_deref(), Some("imdb:tt0903747:s02e03"));
+        assert_eq!(req_ep.season, Some(2));
+        assert_eq!(req_ep.episode, Some(3));
+        assert_eq!(meta_ep.id, "imdb:tt0903747:s02e03");
+        assert_eq!(meta_ep.season, Some(2));
+        assert_eq!(meta_ep.episode, Some(3));
+
+        let (req_mov, meta_mov) = build_title_source_target("The Matrix", Some("tt0133093"), Some(1999), None);
+        assert_eq!(req_mov.id.as_deref(), Some("imdb:tt0133093"));
+        assert_eq!(req_mov.media_type.as_deref(), Some("movie"));
+        assert_eq!(meta_mov.id, "imdb:tt0133093");
+
+        let (req_un_ep, meta_un_ep) = build_title_source_target("Unknown Show", None, None, Some((1, 4)));
+        assert_eq!(req_un_ep.media_type.as_deref(), Some("series"));
+        assert_eq!(req_un_ep.season, Some(1));
+        assert_eq!(req_un_ep.episode, Some(4));
+        assert!(meta_un_ep.id.is_empty());
+
+        let (req_un_mov, meta_un_mov) = build_title_source_target("Indie Film", None, Some(2024), None);
+        assert_eq!(req_un_mov.media_type.as_deref(), Some("movie"));
+        assert_eq!(req_un_mov.year, Some(2024));
+        assert!(meta_un_mov.id.is_empty());
+    }
+
+    #[test]
+    fn build_title_source_target_normalizes_imdb_and_ignores_empty() {
+        let (req_prefixed, meta_prefixed) =
+            build_title_source_target("Breaking Bad", Some("IMDB:TT0903747:s01e01"), Some(2008), Some((2, 1)));
+        assert_eq!(req_prefixed.id.as_deref(), Some("imdb:tt0903747:s02e01"));
+        assert_eq!(req_prefixed.imdb_id.as_deref(), Some("tt0903747"));
+        assert_eq!(meta_prefixed.id, "imdb:tt0903747:s02e01");
+
+        let (req_empty, meta_empty) = build_title_source_target("Show", Some(""), None, Some((2, 1)));
+        assert_eq!(req_empty.id, None);
+        assert_eq!(req_empty.media_type.as_deref(), Some("series"));
+        assert_eq!(req_empty.season, Some(2));
+        assert_eq!(req_empty.episode, Some(1));
+        assert!(meta_empty.id.is_empty());
     }
 }

@@ -37,6 +37,14 @@ const MAX_AUTO_WAKE_RESUMES = 3
 const STALE_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const JOBS_FILENAME = 'soulseek-jobs.json'
 
+// BareKit worklets on macOS/iOS (JSC/QuickJS) do not support dynamic `import()`, so
+// `worklet/worker.js` statically imports `peartube-soulseek-bare` and registers it here at boot.
+let registeredSoulseekAddon = null
+export function registerSoulseekAddon (mod) {
+  const resolved = mod?.Soulseek ? mod : mod?.default
+  if (typeof resolved?.Soulseek === 'function') registeredSoulseekAddon = resolved
+}
+
 function isTransientError (err) {
   const msg = String(err?.message || err || '')
   if (msg === 'Cancelled' || err?.reason === 'unplaced' || err?.status === 400 || err?.status === 422) return false
@@ -290,6 +298,7 @@ export function createSoulseekPlugin ({
   let addonState = 'unloaded' // 'unloaded' | 'loaded' | 'unavailable'
   let addonMod = null
   let addonPromise = null
+  let addonError = null
   let client = null
   let clientKey = ''
   let loginPromise = null
@@ -314,13 +323,17 @@ export function createSoulseekPlugin ({
     if (!addonPromise) {
       addonPromise = (async () => {
         try {
-          const mod = loadAddon ? await loadAddon() : await import('peartube-soulseek-bare')
+          const mod = loadAddon
+            ? await loadAddon()
+            : (registeredSoulseekAddon || await import('peartube-soulseek-bare'))
           const resolved = mod?.Soulseek ? mod : mod?.default
           if (typeof resolved?.Soulseek !== 'function') throw new Error('Invalid Soulseek addon export')
           addonMod = resolved
           addonState = 'loaded'
           return addonMod
-        } catch {
+        } catch (err) {
+          addonError = String(err?.message || err || 'unknown error').slice(0, 240)
+          if (globalThis.Bare) console.error('[peartube-soulseek-bare] load failed:', err?.stack || err?.message || String(err))
           addonState = 'unavailable'
           return null
         } finally {
@@ -343,7 +356,10 @@ export function createSoulseekPlugin ({
     if (closed) throw Object.assign(new Error('Soulseek plugin is closed'), { status: 503 })
     if (!configured()) throw Object.assign(new Error('Soulseek credentials are not configured'), { status: 400 })
     const mod = await ensureAddon()
-    if (!mod) throw Object.assign(new Error('Soulseek addon is unavailable on this platform'), { status: 503 })
+    if (!mod) {
+      const detail = addonError ? ` (${addonError})` : ''
+      throw Object.assign(new Error(`Soulseek addon is unavailable on this platform${detail}`), { status: 503 })
+    }
     const { host, port } = parseServer(creds.server)
     const wantKey = `${host}:${port}\n${creds.user}\n${creds.pass}`
     if (client && clientKey !== wantKey) closeClient()

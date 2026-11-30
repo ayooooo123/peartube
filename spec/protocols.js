@@ -62,3 +62,12 @@ export const PAIR = {
     request('request', 'pair-request', 'pair-decision')
   ]
 }
+
+const MAGNET_HITS = { maxItems: 24, flags: false }
+
+export const MAGNET_INDEX = {
+  protocol: 'peartube/magnet-index/v1',
+  ops: [
+    request('query', 'magnet-query', 'magnet-hits', MAGNET_HITS)
+  ]
+}

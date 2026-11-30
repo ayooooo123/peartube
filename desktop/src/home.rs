@@ -19,7 +19,7 @@ use crate::catalog::{AlbumTile, VideoKind, VideoTile, format_time_left, is_music
 use crate::list::{column, format_bytes, label};
 use crate::music::TrackItem;
 use crate::sleeves::{
-    album_sleeve, hero_primary_btn, hero_progress_bar, hero_secondary_btn, hero_surface,
+    album_sleeve_with_cover, hero_primary_btn, hero_progress_bar, hero_secondary_btn, hero_surface,
     hero_surface_with_backdrop, video_art_with_poster,
 };
 use crate::theme::{BRAND, CARD, CARD_ELEVATED, DIM, INK, LINE};
@@ -231,7 +231,11 @@ impl PearTube {
                 this.play_all_library_tracks(Some(true), window, cx);
             }));
 
-        let has_collage = !collage_albums.is_empty();
+        let collage_with_covers: Vec<(AlbumTile, Option<std::sync::Arc<Image>>)> = collage_albums
+            .iter()
+            .map(|a| (a.clone(), self.album_cover(&a.artist, &a.album)))
+            .collect();
+        let has_collage = !collage_with_covers.is_empty();
 
         hero_surface(258, false)
             .id("home-hero-listen")
@@ -247,7 +251,7 @@ impl PearTube {
                         .absolute()
                         .top(px(18.))
                         .right(px(18.))
-                        .child(render_sleeve_collage(&collage_albums)),
+                        .child(render_sleeve_collage(&collage_with_covers)),
                 )
             })
             .child(
@@ -452,7 +456,13 @@ impl PearTube {
                             .child(
                                 div()
                                     .relative()
-                                    .child(album_sleeve(album.hue, album.seed, &album.monogram, 148.))
+                                    .child(album_sleeve_with_cover(
+                                        album.hue,
+                                        album.seed,
+                                        &album.monogram,
+                                        self.album_cover(&album.artist, &album.album),
+                                        148.,
+                                    ))
                                     .child(
                                         div()
                                             .absolute()
@@ -677,7 +687,13 @@ impl PearTube {
             .bg(rgb(CARD))
             .border_1()
             .border_color(rgb(LINE))
-            .child(album_sleeve(m.hue, m.seed, &m.monogram, 92.))
+            .child(album_sleeve_with_cover(
+                m.hue,
+                m.seed,
+                &m.monogram,
+                self.album_cover(&m.artist, &m.album),
+                92.,
+            ))
             .child(
                 v_flex()
                     .flex_1()
@@ -726,7 +742,13 @@ impl PearTube {
             .cursor_pointer()
             .hover(|s| s.bg(rgb(CARD_ELEVATED)))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_music_play(window, cx)))
-            .child(album_sleeve(m.hue, m.seed, &m.monogram, 42.))
+            .child(album_sleeve_with_cover(
+                m.hue,
+                m.seed,
+                &m.monogram,
+                self.album_cover(&m.artist, &m.album),
+                42.,
+            ))
             .child(
                 v_flex()
                     .flex_1()
@@ -740,10 +762,10 @@ impl PearTube {
 }
 
 /// 2x2 album sleeve collage for the Home `Listen` hero card.
-fn render_sleeve_collage(albums: &[AlbumTile]) -> Div {
+fn render_sleeve_collage(albums: &[(AlbumTile, Option<std::sync::Arc<Image>>)]) -> Div {
     let tile_at = |idx: usize| -> Div {
-        let tile = if let Some(a) = albums.get(idx).or_else(|| albums.first()) {
-            album_sleeve(a.hue, a.seed, &a.monogram, 72.)
+        let tile = if let Some((a, cover)) = albums.get(idx).or_else(|| albums.first()) {
+            album_sleeve_with_cover(a.hue, a.seed, &a.monogram, cover.clone(), 72.)
         } else {
             div().size(px(72.)).rounded(px(10.)).bg(rgb(CARD_ELEVATED))
         };

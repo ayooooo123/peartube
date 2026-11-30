@@ -5,6 +5,7 @@ import process from 'node:process'
 import b4a from 'b4a'
 import { send } from './art.js'
 import { MEDIA_FILE, cleanMusic } from './protocol.js'
+import { getRegisteredUbitAddon, registerUbitAddon as registerSharedUbitAddon } from './ubit-addon.js'
 
 export { posterUrl, backdropUrl } from './art.js'
 
@@ -48,10 +49,6 @@ function ubitEnv (configDir) {
   return out
 }
 
-function missing () {
-  return Object.assign(new Error('Install ubit to add page links'), { status: 501, code: 'UBIT_MISSING' })
-}
-
 function tagStatus (msg) {
   if (/\bdrm\b/i.test(msg)) return { status: 451 }
   const m = msg.match(/\b(401|403|404|410|451)\b/)
@@ -62,6 +59,23 @@ let bareBin = null
 let bareUbitCli = null
 let spawnFn = null
 let ubitAddonPromise = null
+let ubitAddonError = null
+
+// BareKit worklets on macOS/iOS (JSC/QuickJS) do not support dynamic `import()`, so
+// `worklet/addons.js` statically imports `peartube-ubit-bare` and registers it at boot.
+export function registerUbitAddon (mod) {
+  registerSharedUbitAddon(mod)
+  const resolved = getRegisteredUbitAddon()
+  if (resolved) {
+    ubitAddonError = null
+    ubitAddonPromise = Promise.resolve(resolved)
+  }
+}
+
+function missing () {
+  const detail = ubitAddonError ? ` (${ubitAddonError})` : ''
+  return Object.assign(new Error(`Install ubit to add page links${detail}`), { status: 501, code: 'UBIT_MISSING' })
+}
 
 // Loaded dynamically so mobile/desktop worklets (which pack no subprocess runtime) can import
 // this module for direct-URL identification and optional in-process ubit without bundling bare-subprocess.
@@ -79,14 +93,18 @@ async function loadSpawn () {
 }
 
 async function loadUbitAddon () {
+  const registered = getRegisteredUbitAddon()
+  if (registered) return registered
   if (!ubitAddonPromise) {
     ubitAddonPromise = (async () => {
       try {
         const mod = await import('peartube-ubit-bare')
         const resolved = mod?.info || mod?.download ? mod : mod?.default
         return resolved && (typeof resolved.info === 'function' || typeof resolved.download === 'function') ? resolved : null
-      } catch {
+      } catch (err) {
         // Optional in-process addon: absent on Node builds that use bare-ubit or UBIT_BIN.
+        ubitAddonError = String(err?.message || err || 'unknown error').slice(0, 240)
+        if (globalThis.Bare) console.error('[peartube-ubit-bare] load failed:', err?.stack || err?.message || String(err))
         return null
       }
     })()
@@ -290,9 +308,14 @@ function guessSite (rawUrl, reported = '') {
   return host
 }
 
+const KNOWN_PAGE_HOSTS = /(^|\.)(youtube\.com|youtu\.be|rumble\.com|soundcloud\.com|bandcamp\.com|mixcloud\.com|vimeo\.com|twitch\.tv)$/i
+
 async function probe (url, opts) {
   let head = null
-  try { head = await send(url, { method: 'HEAD' }) } catch {}
+  const host = hostOf(url)
+  if (!KNOWN_PAGE_HOSTS.test(host)) {
+    try { head = await send(url, { method: 'HEAD', timeoutMs: 4000 }) } catch { head = null }
+  }
   const type = String(head?.headers['content-type'] || '').toLowerCase()
   const finalUrl = head?.url || url
   const name = fileName(finalUrl, head?.headers)

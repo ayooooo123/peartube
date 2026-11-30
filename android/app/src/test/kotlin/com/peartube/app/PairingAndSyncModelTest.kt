@@ -269,6 +269,91 @@ class PairingAndSyncModelTest {
     }
 
     @Test
+    fun parsesMasterSeedPairJoinResultAndLegacyMnemonicFallback() {
+        val seedHex = "ab".repeat(32)
+        val modern = PairJoinResult.from(
+            JSONObject()
+                .put("paired", true)
+                .put("sasCode", "9012")
+                .put("masterSeed", seedHex)
+                .put("channelKey", "c".repeat(64))
+                .put("accountKey", "d".repeat(64))
+                .put("inviterName", "Home Mac")
+                .put("reopenNeeded", true),
+        )
+        assertTrue(modern.paired)
+        assertTrue(modern.hasSecret)
+        assertEquals(seedHex, modern.masterSeed)
+        assertEquals("", modern.mnemonic)
+        assertEquals("c".repeat(64), modern.channelKey)
+        assertEquals("d".repeat(64), modern.accountKey)
+
+        // When both masterSeed and mnemonic appear, masterSeed wins and mnemonic is ignored.
+        val both = PairJoinResult.from(
+            JSONObject()
+                .put("paired", true)
+                .put("masterSeed", seedHex)
+                .put("mnemonic", "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"),
+        )
+        assertEquals(seedHex, both.masterSeed)
+        assertEquals("", both.mnemonic)
+        assertTrue(both.hasSecret)
+
+        // Legacy peer fallback when masterSeed is absent.
+        val legacy = PairJoinResult.from(
+            JSONObject()
+                .put("paired", true)
+                .put("mnemonic", "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"),
+        )
+        assertEquals("", legacy.masterSeed)
+        assertTrue(legacy.mnemonic.startsWith("abandon "))
+        assertTrue(legacy.hasSecret)
+
+        val empty = PairJoinResult.from(JSONObject().put("paired", true))
+        assertFalse(empty.hasSecret)
+    }
+
+    @Test
+    fun parsesRecoveryPhraseDraftAndAccountMetaSources() {
+        val phrase = "abandon ability able about above absent absorb abstract absurd abuse access accident"
+        val draft = RecoveryPhraseDraft.from(
+            JSONObject()
+                .put("mnemonic", phrase)
+                .put("channelKey", "1".repeat(64))
+                .put("accountKey", "2".repeat(64)),
+        )
+        assertEquals(phrase, draft.mnemonic)
+        assertEquals(12, draft.words.size)
+        assertEquals("abandon", draft.words.first())
+        assertEquals("accident", draft.words.last())
+        assertEquals("1".repeat(64), draft.channelKey)
+        assertEquals("2".repeat(64), draft.accountKey)
+
+        val nullDraft = RecoveryPhraseDraft.from(null)
+        assertEquals("", nullDraft.mnemonic)
+        assertTrue(nullDraft.words.isEmpty())
+
+        val metaKey = "3".repeat(64)
+        val state = AccountState.from(
+            JSONObject().put(
+                "metaSources",
+                JSONArray()
+                    .put("peartube://meta/$metaKey")
+                    .put(JSONObject().put("key", "4".repeat(64)))
+                    .put(JSONObject().put("uri", "peartube://meta/${"5".repeat(64)}")),
+            ),
+        )
+        assertEquals(
+            listOf(
+                "peartube://meta/$metaKey",
+                "4".repeat(64),
+                "peartube://meta/${"5".repeat(64)}",
+            ),
+            state.metaSources,
+        )
+    }
+
+    @Test
     fun accountMusicStateRoundTripsAllElevenFieldsAndFinishedEmptyQueue() {
         val full = AccountMusicState(
             trackKey = "album:abc/s01e02",

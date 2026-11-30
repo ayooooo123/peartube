@@ -175,8 +175,17 @@ export function createRumblePlugin ({
           candidates = (Array.isArray(m?.entries) ? m.entries : []).slice(0, cap + 1).map(e => {
             const rumbleId = String(e.id || '').toLowerCase()
             if (thumbUrls && e.thumbnail) thumbUrls.set(rumbleId, e.thumbnail)
-            return { title: e.title || rumbleId, channel: e.author || null, length: e.duration ? Math.round(e.duration) : null, rumbleId, url: e.url, thumbnail: `/v1/providers/rumble/thumb/${rumbleId}`, video: true }
-          }).filter(c => /^v[a-z0-9]{2,32}$/.test(c.rumbleId))
+            return {
+              title: e.title || rumbleId,
+              channel: e.author || null,
+              length: e.duration ? Math.round(e.duration) : null,
+              uploadDate: e.uploadDate || null,
+              rumbleId,
+              url: e.url,
+              thumbnail: `/v1/providers/rumble/thumb/${rumbleId}`,
+              video: true
+            }
+          }).filter(c => RUMBLE_ID.test(c.rumbleId))
         } catch {
           candidates = []
         }

@@ -59,7 +59,9 @@ export async function createChannel (ctx) {
 
   let chNs = legacyNs
   if (targetKey) {
-    let matchesLegacy = (!hasPreMnemonicLocal && !refHex) || refHex === targetKey || legacyLocalHex === targetKey
+    const founded = ctx.identity.foundedKey()
+    const legacyHasOtherFounder = Boolean(founded && founded !== targetKey)
+    let matchesLegacy = (!hasPreMnemonicLocal && !refHex && !legacyHasOtherFounder) || refHex === targetKey || legacyLocalHex === targetKey
     if (!matchesLegacy && hasPreMnemonicLocal && !refHex) {
       const tb = legacyNs.get({ key: b4a.from(targetKey, 'hex'), active: false })
       await tb.ready()
@@ -215,11 +217,23 @@ export async function createChannel (ctx) {
     return next
   }
 
-  if (usePrimaryChannel) await (isWorklet ? applied(channel) : channel.update())
-  if (channel.writable && ctx.identity.idVault && ctx.identity.foundedKey() === primaryKey && !(await channel.view.get(b4a.from('meta/owner')))) {
-    await channel.append(b4a.from(JSON.stringify({ type: 'owner', owner: ctx.identity.idVault.ownerPublicKey })))
-    await channel.updated()
+  async function ensureOwnerAndClaim () {
+    if (ctx.life.closing || !ctx.identity.idVault) return
+    if (channel.writable && ctx.identity.foundedKey() === primaryKey && !(await channel.view.get(b4a.from('meta/owner')))) {
+      await channel.append(b4a.from(JSON.stringify({ type: 'owner', owner: ctx.identity.idVault.ownerPublicKey })))
+      await channel.updated()
+    }
+    if (!channel.writable && ctx.identity.idVault.channelKey === primaryKey) {
+      const writerHex = b4a.toString(channel.local.key, 'hex')
+      await append({ type: 'claim', sig: ctx.identity.idVault.signClaim(primaryKey, writerHex), alias: '' }).catch(() => {})
+    }
   }
+
+  if (usePrimaryChannel) await (isWorklet ? applied(channel) : channel.update())
+  await ensureOwnerAndClaim()
+  const unsubUnlock = ctx.identity.onVaultUnlock?.(() => {
+    ensureOwnerAndClaim().catch(() => {})
+  })
 
   async function refreshPrimaryCache ({ force = false } = {}) {
     if (ctx.life.closing) return
@@ -309,6 +323,9 @@ export async function createChannel (ctx) {
     const writerHex = b4a.toString(channel.local.key, 'hex')
     const ownerRec = !channel.writable && ctx.identity.idVault ? await channel.view.get(b4a.from('meta/owner')) : null
     const canClaim = Boolean(ctx.identity.idVault && (ctx.identity.idVault.channelKey === primaryKey || (ownerRec && b4a.toString(ownerRec.value) === ctx.identity.idVault.ownerPublicKey)))
+    if (!channel.writable && !canClaim && op.type !== 'claim' && ctx.identity.isVaultLocked()) {
+      throw new Error('Vault is locked')
+    }
     const payload = (!channel.writable && canClaim && op.type !== 'claim')
       ? { ...op, claim: ctx.identity.idVault.signClaim(primaryKey, writerHex) }
       : op
@@ -320,7 +337,20 @@ export async function createChannel (ctx) {
       await new Promise(resolve => setTimeout(resolve, 500))
       await channel.update()
     }
+    if (op.type === 'announce' && op.blobs) {
+      ctx.replication.registerKey(op.blobs, primaryScope)
+    }
     await syncWriterCores()
+    const hint = [{ key: channel.local.key, length: channel.local.length }]
+    for (const session of ctx.replication.getWakeupSessions(primaryScope, channel.key, { discoveryKey: channel.discoveryKey })) {
+      for (const peer of session.peers) {
+        // ast-grep-ignore: js-no-empty-catch -- wakeup announce is best-effort
+        try { session.announce(peer, hint) } catch {}
+      }
+      // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
+      try { session.broadcastLookup() } catch {}
+    }
+    ctx.update()
   }
 
   async function localRole () {
@@ -397,6 +427,7 @@ export async function createChannel (ctx) {
   }
 
   async function close () {
+    unsubUnlock?.()
     for (const wc of writerCores.values()) await wc.close().catch(() => {})
     writerCores.clear()
     for (const c of landedCores.values()) await c.close().catch(() => {})

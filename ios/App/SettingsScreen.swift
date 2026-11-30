@@ -7,7 +7,6 @@ struct SettingsScreen: View {
     @ObservedObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var tracker: String
-    @State private var mnemonic: String
     @State private var sources: String
     @State private var relay: String
     @State private var bootstrap: String
@@ -25,7 +24,6 @@ struct SettingsScreen: View {
     init(model: AppModel) {
         self.model = model
         _tracker = State(initialValue: model.settings.tracker)
-        _mnemonic = State(initialValue: model.settings.mnemonic)
         _sources = State(initialValue: model.settings.sources.map(\.key).joined(separator: "\n"))
         _relay = State(initialValue: model.settings.relayThrough.joined(separator: "\n"))
         _bootstrap = State(initialValue: model.settings.bootstrap.joined(separator: "\n"))
@@ -132,8 +130,11 @@ struct SettingsScreen: View {
                 Section {
                     TextField("Primary channel key or URI", text: $tracker, axis: .vertical).lineLimit(1...3).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.tracker")
                     TextField("Channels, one per line", text: $sources, axis: .vertical).lineLimit(3...8).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.sources")
-                    TextField("12-word recovery phrase (link account)", text: $mnemonic, axis: .vertical).lineLimit(2...4).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.mnemonic")
-                } header: { Text("Channels & Account") } footer: { Text("Use 64-hex channel keys, peartube://channel/<key>?name=Alias links, or your 12-word recovery phrase.") }
+                    Text("Recovery phrases are shown once when creating a channel and are never stored on this device. To restore an account from a 12-word phrase, use Account & Devices → Link Existing Device.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("settings.mnemonicNote")
+                } header: { Text("Channels & Account") } footer: { Text("Use 64-hex channel keys or peartube://channel/<key>?name=Alias links.") }
                 Section {
                     if !model.vault.configured {
                         HStack {
@@ -252,6 +253,7 @@ struct SettingsScreen: View {
                         Text(err).font(.caption).foregroundStyle(PTColor.bad)
                     }
                 } header: { Text("Soulseek") } footer: { Text("Connect this device as its own Soulseek peer to search and browse music shelves directly. Credentials stay private on this device.") }
+                ExternalProvidersSettingsSection(model: model, privateRoutingDraft: privateRouting)
                 Section("MIDI SoundFont") {
                     Text(model.soundfontPresent ? "A local SoundFont 2 bank is selected." : "No bank selected. MIDI playback requires your own SoundFont.").foregroundStyle(.secondary)
                     Button(model.soundfontBusy ? "Importing…" : "Import SoundFont (.sf2)") { importer = true }.disabled(model.soundfontBusy).accessibilityIdentifier("settings.soundfont.import")
@@ -270,7 +272,6 @@ struct SettingsScreen: View {
                                 let raw: [String: Any] = [
                                     "tracker": tracker,
                                     "sources": sources,
-                                    "mnemonic": mnemonic,
                                     "relayThrough": relay,
                                     "bootstrap": bootstrap,
                                     "lanDiscovery": lan,
@@ -292,11 +293,14 @@ struct SettingsScreen: View {
             .task {
                 model.soulseekSettingsMessage = nil
                 model.soulseekSettingsError = nil
+                model.externalConfigMessage = nil
+                model.externalConfigError = nil
                 model.vaultError = nil
                 await model.refreshVaultStatus()
                 await model.refreshAccountSyncStatus()
                 await model.refreshPairStatus()
                 await model.loadSoulseekSettings()
+                await model.loadExternalConfig()
                 slskUser = model.soulseekSettings.user
                 slskShare = model.soulseekSettings.share
                 syncFields()
@@ -313,7 +317,7 @@ struct SettingsScreen: View {
             if id != nil { dismiss() }
         }
     }
-    private func syncFields() { tracker = model.settings.tracker; mnemonic = model.settings.mnemonic; sources = model.settings.sources.map(\.key).joined(separator: "\n") }
+    private func syncFields() { tracker = model.settings.tracker; sources = model.settings.sources.map(\.key).joined(separator: "\n") }
 }
 
 struct SourceRow: View {
@@ -388,7 +392,6 @@ struct DiagnosticsScreen: View {
                     }
                     if !model.status.string("channel").isEmpty { Button("Share My Channel") { share = "peartube://channel/\(model.status.string("channel"))" }.accessibilityIdentifier("hood.shareChannel") }
                     if !model.status.string("writer").isEmpty { Button("Copy Device Key") { UIPasteboard.general.string = model.status.string("writer"); model.notice = "Copied device key" }.accessibilityIdentifier("hood.copyWriter") }
-                    if model.identity.flag("mnemonicSet") { Button("Copy 12-Word Recovery Phrase") { Task { await model.copyRecoveryPhrase() } }.accessibilityIdentifier("hood.copyMnemonic") }
                     if !model.identity.string("accessUri").isEmpty {
                         Button("Copy Subscriber Pass (Epoch \(Int(model.identity.number("epoch"))))") { UIPasteboard.general.string = model.identity.string("accessUri"); model.notice = "Copied subscriber pass" }.accessibilityIdentifier("hood.copyPass")
                         Button("Rotate Subscriber Pass") { Task { await model.rotateSubscriberPass() } }.accessibilityIdentifier("hood.rotatePass")

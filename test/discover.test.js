@@ -237,7 +237,6 @@ test('a Rumble channel lists through ubit info', async t => {
   assert.match(feed.items[0].thumbnail, /^\/v1\/discover\/thumb\/[0-9a-f]{20}$/)
   assert.ok(seen.some(u => u === 'https://rumble.com/c/chan'))
 })
-
 test('a Rumble channel name comes from its listing when ubit reports only the handle', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'discover-rumble-name-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))

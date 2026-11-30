@@ -227,6 +227,15 @@ impl PearTube {
             Some(DetailView::Album(key)) => self.render_album_detail(key, cx).into_any_element(),
             Some(DetailView::Artist(key)) => self.render_artist_detail(key, cx).into_any_element(),
             Some(DetailView::Title(key)) => self.render_title_detail(key, cx).into_any_element(),
+            Some(DetailView::CatalogTitle(imdb, mt)) => {
+                self.render_catalog_title_detail(imdb, mt, cx)
+            }
+            Some(DetailView::ExternalVideo(_)) => {
+                self.render_external_video_detail(cx).into_any_element()
+            }
+            Some(DetailView::CreatorChannel { .. }) => {
+                self.render_creator_channel_detail(cx).into_any_element()
+            }
             Some(DetailView::Shelf(peer)) => self.render_shelf_detail(peer, cx).into_any_element(),
             Some(DetailView::Playing) => self.render_playing_view(cx).into_any_element(),
             None => match &self.room {
@@ -409,6 +418,16 @@ impl PearTube {
                                             )
                                         }),
                                 )
+                                .when(self.vault.configured && !self.vault.locked, |row| {
+                                    row.child(
+                                        Button::new("top-lock-vault")
+                                            .ghost()
+                                            .small()
+                                            .icon(Icon::new(Lucide::Lock))
+                                            .tooltip("Lock Vault")
+                                            .on_click(cx.listener(|this, _, _, cx| this.lock_vault_now(cx))),
+                                    )
+                                })
                                 .child(
                                     Button::new("top-settings")
                                         .ghost()
@@ -1019,7 +1038,6 @@ impl PearTube {
                         let ident = self.identity.as_ref();
                         let access_uri = ident.map(|i| i.access_uri.clone()).unwrap_or_default();
                         let epoch = ident.map_or(1, |i| i.epoch);
-                        let has_mnemonic = ident.is_some_and(|i| i.mnemonic_set);
                         let writers = ident.map(|i| i.writers.clone()).unwrap_or_default();
                         this.child(
                             v_flex()
@@ -1068,17 +1086,6 @@ impl PearTube {
                                                                     .label("Copy device key")
                                                                     .on_click(cx.listener(move |_, _, _, cx| {
                                                                         cx.write_to_clipboard(ClipboardItem::new_string(wk.clone()));
-                                                                    })),
-                                                            )
-                                                        })
-                                                        .when(has_mnemonic, |row| {
-                                                            row.child(
-                                                                Button::new("hood-copy-mnemonic")
-                                                                    .ghost()
-                                                                    .small()
-                                                                    .label("Copy 12-word phrase")
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                                        this.copy_recovery_phrase(cx)
                                                                     })),
                                                             )
                                                         }),

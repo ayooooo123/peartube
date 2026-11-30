@@ -417,16 +417,16 @@ data class YouTubeCandidate(
 
     companion object {
         fun from(json: JSONObject): YouTubeCandidate {
-            val videoId = json.optString("videoId").ifBlank { json.optString("id") }
-            val url = json.optString("url").ifBlank {
+            val videoId = optCleanString(json, "videoId").ifBlank { optCleanString(json, "id") }
+            val url = optCleanString(json, "url").ifBlank {
                 if (videoId.isNotBlank()) "https://www.youtube.com/watch?v=$videoId" else ""
             }
             return YouTubeCandidate(
                 videoId = videoId,
-                title = json.optString("title").ifBlank { videoId },
-                channel = json.optString("channel")
-                    .ifBlank { json.optString("author") }
-                    .ifBlank { json.optString("uploader") },
+                title = optCleanString(json, "title").ifBlank { videoId },
+                channel = optCleanString(json, "channel")
+                    .ifBlank { optCleanString(json, "author") }
+                    .ifBlank { optCleanString(json, "uploader") },
                 durationSec = optPositiveLong(json, "duration") ?: optPositiveLong(json, "length"),
                 url = url,
                 bitrateKbps = optPositiveInt(json, "bitrate") ?: 128,
@@ -445,14 +445,14 @@ data class SoundCloudCandidate(
 ) {
     companion object {
         fun from(json: JSONObject): SoundCloudCandidate = SoundCloudCandidate(
-            trackId = json.optString("trackId").ifBlank { json.optString("id") },
-            title = json.optString("title"),
-            artist = json.optString("artist")
-                .ifBlank { json.optString("author") }
-                .ifBlank { json.optString("uploader") },
-            album = json.optString("album"),
+            trackId = optCleanString(json, "trackId").ifBlank { optCleanString(json, "id") },
+            title = optCleanString(json, "title"),
+            artist = optCleanString(json, "artist")
+                .ifBlank { optCleanString(json, "author") }
+                .ifBlank { optCleanString(json, "uploader") },
+            album = optCleanString(json, "album"),
             durationSec = optPositiveLong(json, "duration") ?: optPositiveLong(json, "length"),
-            url = json.optString("url"),
+            url = optCleanString(json, "url"),
         )
     }
 }
@@ -463,16 +463,18 @@ data class RumbleCandidate(
     val channel: String = "",
     val durationSec: Long? = null,
     val url: String = "",
+    val thumbnail: String = "",
 ) {
     companion object {
         fun from(json: JSONObject): RumbleCandidate = RumbleCandidate(
-            rumbleId = json.optString("rumbleId").ifBlank { json.optString("id") },
-            title = json.optString("title"),
-            channel = json.optString("channel")
-                .ifBlank { json.optString("author") }
-                .ifBlank { json.optString("uploader") },
+            rumbleId = optCleanString(json, "rumbleId").ifBlank { optCleanString(json, "id") },
+            title = optCleanString(json, "title"),
+            channel = optCleanString(json, "channel")
+                .ifBlank { optCleanString(json, "author") }
+                .ifBlank { optCleanString(json, "uploader") },
             durationSec = optPositiveLong(json, "duration") ?: optPositiveLong(json, "length"),
-            url = json.optString("url"),
+            url = optCleanString(json, "url"),
+            thumbnail = optCleanString(json, "thumbnail"),
         )
     }
 }
@@ -699,6 +701,7 @@ data class DiscoverCreator(
     val url: String = "",
     val channelId: String = "",
     val avatar: String = "",
+    val subscriberText: String = "",
     val followedAt: Long = 0L,
     val followed: Boolean = false,
 ) {
@@ -724,6 +727,7 @@ data class DiscoverCreator(
                 url = optCleanString(json, "url"),
                 channelId = optCleanString(json, "channelId"),
                 avatar = optCleanString(json, "avatar").ifBlank { optCleanString(json, "avatarUrl") },
+                subscriberText = optCleanString(json, "subscriberText").ifBlank { optCleanString(json, "subscribers") },
                 followedAt = followedAt,
                 followed = followed,
             )
@@ -1167,6 +1171,8 @@ class LoopbackApiException(message: String, val statusCode: Int? = null) : IOExc
  */
 class LoopbackApi(private val baseUrlProvider: () -> String?) {
 
+    internal fun baseUrl(): String? = baseUrlProvider()?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+
     suspend fun identify(url: String): Result<IdentifyResult> = requestJson(
         method = "POST",
         path = "/v1/identify",
@@ -1181,30 +1187,68 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         page: Boolean,
         audio: Boolean,
         music: MusicMeta? = null,
+        headers: Map<String, String> = emptyMap(),
     ): Result<AcquireJob> {
-        val source = JSONObject()
-            .put("url", url)
-            .put("page", page)
-            .put("audio", audio)
-        val payload = JSONObject()
-            .put("id", id)
-            .put("title", title)
-            .put("source", source)
-        if (music != null && (!music.title.isNullOrBlank() || !music.artist.isNullOrBlank())) {
-            payload.put(
-                "music",
-                JSONObject().apply {
-                    music.title?.takeIf { it.isNotBlank() }?.let { put("title", it) }
-                    music.artist?.takeIf { it.isNotBlank() }?.let { put("artist", it) }
-                },
-            )
-        }
+        val payload = buildAcquirePayload(
+            id = id,
+            title = title,
+            url = url,
+            page = page,
+            audio = audio,
+            music = music,
+            headers = headers,
+        )
         return requestJson(
             method = "POST",
             path = "/v1/acquire",
             body = payload,
             readTimeoutMs = 20_000,
         ).mapCatching { AcquireJob.from(it) }
+    }
+
+    internal companion object {
+        internal fun buildAcquirePayload(
+            id: String,
+            title: String,
+            url: String,
+            page: Boolean,
+            audio: Boolean,
+            music: MusicMeta? = null,
+            headers: Map<String, String> = emptyMap(),
+        ): JSONObject {
+            val source = JSONObject()
+                .put("url", url)
+                .put("page", page)
+                .put("audio", audio)
+            val cleanHeaders = headers.filter { (k, v) -> k.isNotBlank() && v.isNotBlank() }
+            if (cleanHeaders.isNotEmpty()) {
+                val headersObj = JSONObject()
+                cleanHeaders.forEach { (k, v) -> headersObj.put(k, v) }
+                source.put("headers", headersObj)
+            }
+            val payload = JSONObject()
+                .put("id", id)
+                .put("title", title)
+                .put("source", source)
+            if (music != null && (
+                    !music.title.isNullOrBlank() ||
+                        !music.artist.isNullOrBlank() ||
+                        !music.mbid.isNullOrBlank() ||
+                        !music.dzAlbum.isNullOrBlank()
+                    )
+            ) {
+                payload.put(
+                    "music",
+                    JSONObject().apply {
+                        music.title?.takeIf { it.isNotBlank() }?.let { put("title", it) }
+                        music.artist?.takeIf { it.isNotBlank() }?.let { put("artist", it) }
+                        music.mbid?.takeIf { it.isNotBlank() }?.let { put("mbid", it) }
+                        music.dzAlbum?.takeIf { it.isNotBlank() }?.let { put("dzAlbum", it) }
+                    },
+                )
+            }
+            return payload
+        }
     }
 
     suspend fun listJobs(): Result<List<AcquireJob>> = requestJson(
@@ -1477,7 +1521,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
 
     suspend fun browseDiscover(
         query: String,
-        sources: List<String> = listOf("youtube", "soundcloud", "rumble"),
+        sources: List<String> = listOf("youtube", "soundcloud", "rumble", "odysee", "peertube"),
         limit: Int = 12,
     ): Result<DiscoverBrowseResult> {
         val payload = JSONObject()
@@ -1490,6 +1534,42 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             body = payload,
             readTimeoutMs = 45_000,
         ).mapCatching { DiscoverBrowseResult.from(it) }
+    }
+
+    suspend fun discoverWatch(
+        url: String,
+        source: String = "",
+        quality: String = "",
+        audioOnly: Boolean = false,
+    ): Result<DiscoverWatchResult> {
+        val payload = JSONObject()
+            .put("url", url.trim())
+            .put("source", source.trim().lowercase(Locale.ROOT))
+            .put("quality", quality.trim())
+            .put("audioOnly", audioOnly)
+        return requestJson(
+            method = "POST",
+            path = "/v1/discover/watch",
+            body = payload,
+            readTimeoutMs = 45_000,
+        ).mapCatching { DiscoverWatchResult.from(it) }
+    }
+
+    suspend fun discoverChannel(
+        url: String = "",
+        source: String = "",
+        creatorId: String = "",
+    ): Result<DiscoverChannelResult> {
+        val payload = JSONObject()
+            .put("url", url.trim())
+            .put("source", source.trim().lowercase(Locale.ROOT))
+            .put("creatorId", creatorId.trim())
+        return requestJson(
+            method = "POST",
+            path = "/v1/discover/channel",
+            body = payload,
+            readTimeoutMs = 35_000,
+        ).mapCatching { DiscoverChannelResult.from(it) }
     }
 
     suspend fun getMetaCard(id: String): MetaCard? {
@@ -1630,7 +1710,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         ).mapCatching { MetaSourcesState.from(it) }.getOrThrow()
     }
 
-    private suspend fun requestJson(
+    internal suspend fun requestJson(
         method: String,
         path: String,
         body: JSONObject? = null,
@@ -1697,8 +1777,11 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     }
 }
 
-private fun optCleanString(json: JSONObject, key: String): String =
-    if (!json.has(key) || json.isNull(key)) "" else json.optString(key).trim()
+private fun optCleanString(json: JSONObject, key: String): String {
+    if (!json.has(key) || json.isNull(key)) return ""
+    val raw = json.optString(key).trim()
+    return if (raw.equals("null", ignoreCase = true)) "" else raw
+}
 
 private fun parseStringList(arr: JSONArray?): List<String> {
     if (arr == null || arr.length() == 0) return emptyList()

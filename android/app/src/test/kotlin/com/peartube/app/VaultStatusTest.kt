@@ -187,4 +187,47 @@ class VaultStatusTest {
         VaultKeychain.zeroize(sample)
         assertTrue(sample.all { it == 0.toByte() })
     }
+
+    @Test
+    fun forDiskStripsPersonalFieldsWhenVaultConfiguredAndKeepsHardwareKnobs() {
+        val dir = Files.createTempDirectory("peartube-vault-fordisk-test").toFile()
+        try {
+            val full = Settings(
+                tracker = "f".repeat(64),
+                mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+                sources = listOf(SourceSpec(key = "e".repeat(64), kind = "channel", alias = "Friends")),
+                relayThrough = listOf("d".repeat(64)),
+                bootstrap = listOf("127.0.0.1:49737"),
+                lanDiscovery = false,
+                privateRouting = true,
+                cacheMaxGb = 25,
+            )
+
+            // Unvaulted preserves fields unchanged.
+            assertEquals(full, full.forDisk(vaultConfigured = false))
+
+            // Vaulted strips mnemonic, sources, relayThrough, bootstrap while preserving hardware-local knobs.
+            val vaultedDisk = full.forDisk(vaultConfigured = true)
+            assertEquals("", vaultedDisk.mnemonic)
+            assertTrue(vaultedDisk.sources.isEmpty())
+            assertTrue(vaultedDisk.relayThrough.isEmpty())
+            assertTrue(vaultedDisk.bootstrap.isEmpty())
+            assertEquals(full.tracker, vaultedDisk.tracker)
+            assertFalse(vaultedDisk.lanDiscovery)
+            assertTrue(vaultedDisk.privateRouting)
+            assertEquals(25, vaultedDisk.cacheMaxGb)
+
+            vaultedDisk.save(dir)
+            val rawJson = JSONObject(File(dir, "settings.json").readText())
+            assertFalse(rawJson.has("mnemonic"))
+            assertEquals(0, rawJson.getJSONArray("sources").length())
+            assertEquals(0, rawJson.getJSONArray("relayThrough").length())
+            assertEquals(0, rawJson.getJSONArray("bootstrap").length())
+
+            val reloaded = Settings.load(dir)
+            assertEquals(vaultedDisk, reloaded)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

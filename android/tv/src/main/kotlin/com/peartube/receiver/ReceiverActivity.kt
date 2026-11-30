@@ -1,15 +1,14 @@
 package com.peartube.receiver
 
 import android.app.Activity
-import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
-import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.Canvas
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,17 +21,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -56,11 +55,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -73,42 +70,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
-import com.peartube.shared.QrCodeView
-import com.peartube.shared.clock
-import com.peartube.shared.formatBytes
-import com.peartube.shared.prettyCodec
-import com.peartube.shared.setImmersive
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
+import com.peartube.app.plural
+import com.peartube.shared.clock
+import com.peartube.shared.formatBytes
+import com.peartube.shared.prettyCodec
+import com.peartube.shared.setImmersive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
-import kotlin.math.min
 import kotlin.math.roundToInt
-
-private val TvBg = Color(0xFF0A0C10)
-private val TvCard = Color(0xFF131720)
-private val TvCardElevated = Color(0xFF1C2230)
-private val TvLine = Color(0xFF232A38)
-private val TvInk = Color(0xFFF3F5FA)
-private val TvDim = Color(0xFF8A93A6)
-private val TvBrand = Color(0xFF9147FF)
-private val TvAccent = Color(0xFF4ADE80)
-private val TvDanger = Color(0xFFFF6B6B)
-
-private val TvScrim = Brush.verticalGradient(
-    0f to Color.Black.copy(alpha = 0.78f),
-    0.26f to Color.Transparent,
-    0.62f to Color.Transparent,
-    1f to Color.Black.copy(alpha = 0.90f),
-)
 
 class ReceiverActivity : ComponentActivity() {
     private lateinit var player: PlayerHost
@@ -120,7 +98,7 @@ class ReceiverActivity : ComponentActivity() {
         setTurnScreenOn(true)
         // Opening the app must never be what keeps the receiver alive.
         ReceiverService.start(this)
-        val worker = (application as ReceiverApp).worker
+        val app = application as ReceiverApp
         player = PlayerHost(this)
         setContent {
             MaterialTheme(
@@ -132,8 +110,70 @@ class ReceiverActivity : ComponentActivity() {
                     onSurface = TvInk,
                 ),
             ) {
-                DumbTvReceiverScreen(activity = this, worker = worker, host = player)
+                TvAppRoot(
+                    activity = this,
+                    model = app.model,
+                    worker = app.worker,
+                    host = player,
+                )
             }
+        }
+        window.decorView.post { ensureComposeFocus() }
+    }
+
+    internal fun ensureComposeFocus() {
+        val content = window.decorView.findViewById<ViewGroup>(android.R.id.content) ?: return
+        var composeView: ComposeView? = null
+        for (i in 0 until content.childCount) {
+            val child = content.getChildAt(i) ?: continue
+            if (child is ComposeView) {
+                composeView = child
+            } else {
+                child.isFocusable = false
+                child.isFocusableInTouchMode = false
+                if (child is ViewGroup) {
+                    child.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                }
+            }
+        }
+        composeView?.apply {
+            // ComposeView is a wrapper ViewGroup around AndroidComposeView (child 0).
+            // Never make ComposeView itself focusable: if it grabs focus, AndroidComposeView
+            // never receives D-pad key events after a Dialog closes.
+            isFocusable = false
+            isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            val composeHost = getChildAt(0)
+            if (composeHost != null && !composeHost.hasFocus()) {
+                composeHost.requestFocus()
+            }
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT,
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    val focused = currentFocus
+                    if (focused == null || focused is ComposeView) {
+                        ensureComposeFocus()
+                    }
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            ensureComposeFocus()
         }
     }
 
@@ -148,6 +188,7 @@ class ReceiverActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         (application as ReceiverApp).worker.activityResumed = true
+        window.decorView.post { ensureComposeFocus() }
     }
 
     override fun onPause() {
@@ -174,7 +215,7 @@ class ReceiverActivity : ComponentActivity() {
 private fun formatStorageFree(bytes: Long, external: Boolean): String? {
     if (bytes <= 0L) return null
     val sizeTxt = formatBytes(bytes)
-    return if (external) "$sizeTxt external seed drive ready" else "$sizeTxt internal seed storage · external drive not in use"
+    return if (external) "$sizeTxt external seed drive ready" else "$sizeTxt internal seed storage"
 }
 
 private fun shortTrackBadge(track: Track?): String {
@@ -214,7 +255,6 @@ private fun playerStateJson(
         .put("videoBitDepth", st.videoBitDepth ?: JSONObject.NULL)
         .put("audioOutput", st.audioOutput ?: JSONObject.NULL)
         .put("droppedFrames", st.droppedFrames)
-    // Only pack the full track catalog when it actually changed, sparing QuickJS and Kotlin repeated 48-track JSON churn.
     if (includeTracks) {
         val tracks = JSONArray().apply {
             st.tracks.forEach { t ->
@@ -234,45 +274,47 @@ private fun playerStateJson(
 }
 
 @Composable
-private fun TvControlButton(
+private fun TvHudButton(
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     accent: Color = TvInk,
     primary: Boolean = false,
+    busy: Boolean = false,
     onInteraction: () -> Unit = {},
 ) {
     var focused by remember { mutableStateOf(false) }
     val bg = when {
         focused && primary -> TvBrand
         focused -> TvCardElevated
-        primary -> TvBrand.copy(alpha = 0.82f)
-        else -> Color.Black.copy(alpha = 0.62f)
+        primary -> TvBrand.copy(alpha = 0.84f)
+        else -> TvBlack.copy(alpha = 0.65f)
     }
     val borderCol = when {
         focused -> TvAccent
         primary -> TvBrand
-        else -> Color.White.copy(alpha = 0.18f)
+        else -> TvWhite.copy(alpha = 0.20f)
     }
     Box(
         modifier
             .clip(RoundedCornerShape(14.dp))
             .background(bg)
-            .border(if (focused) 2.dp else 1.dp, borderCol, RoundedCornerShape(14.dp))
-            .onFocusChanged {
-                focused = it.isFocused
-                if (it.isFocused) onInteraction()
-            }
-            .clickable {
-                onInteraction()
-                onClick()
-            }
+            .border(if (focused) 3.dp else 1.dp, borderCol, RoundedCornerShape(14.dp))
+            .tvClickable(
+                enabled = !busy,
+                onFocused = onInteraction,
+                onFocusChange = { focused = it },
+                onClick = {
+                    onInteraction()
+                    onClick()
+                },
+            )
             .padding(horizontal = 18.dp, vertical = 11.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             label,
-            color = if (focused && !primary && accent == TvInk) Color.White else accent,
+            color = if (focused && !primary && accent == TvInk) TvWhite else accent,
             fontSize = 15.sp,
             fontWeight = if (focused || primary) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1,
@@ -297,7 +339,7 @@ private fun TvSeekBar(
         modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(if (focused) Color.White.copy(alpha = 0.08f) else Color.Transparent)
+            .background(if (focused) TvWhite.copy(alpha = 0.08f) else Color.Transparent)
             .border(if (focused) 1.5.dp else 0.dp, if (focused) TvAccent else Color.Transparent, RoundedCornerShape(12.dp))
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .onFocusChanged {
@@ -339,7 +381,7 @@ private fun TvSeekBar(
                     .fillMaxWidth()
                     .height(if (focused) 8.dp else 6.dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.24f)),
+                    .background(TvWhite.copy(alpha = 0.24f)),
             )
             Box(
                 Modifier
@@ -356,7 +398,7 @@ private fun TvSeekBar(
         ) {
             Text(
                 "${clock(positionMs)} / ${durationMs?.let(::clock) ?: "--:--"}",
-                color = Color.White,
+                color = TvWhite,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
             )
@@ -372,28 +414,48 @@ private fun TvSeekBar(
     }
 }
 
-private enum class TvOverlaySheet { Chapters, Audio, Subtitles, Info }
+private enum class TvOverlaySheet { Chapters, Audio, Subtitles, UpNext, Info }
+
+private data class TvUpNextCountdown(
+    val id: Long,
+    val nextItem: TvVideoQueueItem,
+    val secondsLeft: Int,
+    val totalSeconds: Int = 6,
+)
 
 @Composable
-private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, host: PlayerHost) {
+private fun TvAppRoot(
+    activity: Activity,
+    model: TvModel,
+    worker: ReceiverWorker,
+    host: PlayerHost,
+) {
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val info by worker.info.collectAsState()
-    val workerErr by worker.error.collectAsState()
+    val activePlayback by model.activePlayback.collectAsState()
+    val videoQueue by model.videoQueue.collectAsState()
+    val navState by model.navState.collectAsState()
+    val externalPlayBusy by model.externalPlayBusy.collectAsState()
+    val externalSaveBusy by model.externalSaveBusy.collectAsState()
+    val notice by model.notice.collectAsState()
 
     var handle by remember { mutableLongStateOf(0L) }
-    var activeTitle by remember { mutableStateOf("PearTube Cast") }
-    var initialMode by remember { mutableStateOf("http") }
+    var loadedPlayback by remember { mutableStateOf<TvActivePlayback?>(null) }
     var state by remember { mutableStateOf(PlayerState()) }
     var openError by remember { mutableStateOf<String?>(null) }
     var pendingSeekMs by remember { mutableStateOf<Long?>(null) }
     var hudVisible by remember { mutableStateOf(true) }
     var hudTouches by remember { mutableIntStateOf(0) }
     var overlaySheet by remember { mutableStateOf<TvOverlaySheet?>(null) }
+    var upNextCountdown by remember { mutableStateOf<TvUpNextCountdown?>(null) }
 
     val stageFocus = remember { FocusRequester() }
     val playBtnFocus = remember { FocusRequester() }
     val sheetFirstFocus = remember { FocusRequester() }
+    val countdownPlayNowFocus = remember { FocusRequester() }
+
+    val latestHolder = remember(handle) { object { var snap: PlayerState? = null; var reportedTracksSig: String = "" } }
 
     fun touchHud() {
         hudVisible = true
@@ -402,59 +464,146 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
 
     fun syncStateSoon() {
         val h = handle
+        val curPlay = loadedPlayback
         if (h == 0L) return
         scope.launch {
             delay(80)
             if (handle == h) {
                 runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()?.let { snap ->
                     state = snap
-                    runCatching { worker.reportState(playerStateJson(snap)) }
+                    if (TvStateLogic.shouldReportCastState(curPlay?.kind)) {
+                        runCatching { worker.reportState(playerStateJson(snap)) }
+                    }
                 }
             }
         }
     }
 
-    fun closeStream() {
+    fun closeStream(clearModelPlayback: Boolean = true, reportCastIdle: Boolean = true) {
         val h = handle
+        val closingPlay = loadedPlayback
+        val lastSnap = latestHolder.snap
+        val closeAction = TvStateLogic.planStreamClose(
+            handle = h,
+            closingPlayback = closingPlay,
+            positionMs = lastSnap?.positionMs,
+            durationMs = lastSnap?.durationMs,
+            allowReportCastIdle = reportCastIdle,
+        )
+        closeAction.saveWatchEntry?.let { entry ->
+            model.recordWatchProgress(entry, closeAction.savePositionMs, closeAction.saveDurationMs)
+        }
+        if (closeAction.reportCastIdle) {
+            scope.launch {
+                runCatching {
+                    worker.reportState(
+                        JSONObject()
+                            .put("idle", true)
+                            .put("playing", false)
+                            .put("buffering", false)
+                            .put("ended", true)
+                            .put("positionMs", 0),
+                    )
+                }
+            }
+        }
         handle = 0L
+        loadedPlayback = null
         (activity as? ReceiverActivity)?.activePlayerHandle = 0L
         overlaySheet = null
-        worker.isStreaming = false
+        upNextCountdown = null
         pendingSeekMs = null
         state = PlayerState()
         if (h != 0L) {
             host.close()
+            (activity as? ReceiverActivity)?.ensureComposeFocus()
             NativePlayer.close(h)
+            scope.launch {
+                if (!model.isAnyPlaybackActive(videoClosing = clearModelPlayback)) {
+                    runCatching { worker.setPlayerActive(false) }
+                }
+            }
+        }
+        if (clearModelPlayback) {
+            model.clearActivePlayback()
+        } else {
+            model.syncStreamingFlag()
         }
     }
 
-    fun stopAndReport() {
-        scope.launch {
-            runCatching {
-                worker.reportState(
-                    JSONObject()
-                        .put("idle", true)
-                        .put("playing", false)
-                        .put("buffering", false)
-                        .put("ended", true)
-                        .put("positionMs", 0),
-                )
-            }
-        }
-        closeStream()
+    fun stopPlayback() {
+        closeStream(clearModelPlayback = true, reportCastIdle = true)
     }
 
     DisposableEffect(Unit) {
         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val tvName = Build.MODEL?.takeIf { it.isNotBlank() }?.let { "PearTube TV · $it" } ?: "PearTube TV"
         scope.launch {
-            runCatching { worker.ensureStarted(tvName, openAuth = true, forceRefreshStorage = true) }
-                .onFailure { openError = it.message }
+            runCatching {
+                worker.ensureStarted(
+                    name = model.defaultTvName(),
+                    openAuth = true,
+                    settings = model.settings.value,
+                    forceRefreshStorage = true,
+                )
+            }.onFailure { openError = it.message }
         }
         onDispose {
-            closeStream()
+            closeStream(clearModelPlayback = false, reportCastIdle = false)
             activity.setImmersive(false, view)
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    // Open or replace NativePlayer whenever the playback session changes.
+    LaunchedEffect(activePlayback?.sessionId) {
+        upNextCountdown = null
+        val play = activePlayback
+        if (play == null) {
+            if (handle != 0L) closeStream(clearModelPlayback = false, reportCastIdle = true)
+            return@LaunchedEffect
+        }
+        closeStream(clearModelPlayback = false, reportCastIdle = true)
+        worker.isStreaming = true
+        openError = null
+        overlaySheet = null
+        touchHud()
+        pendingSeekMs = play.startPositionMs.takeIf { it > 0L }
+        host.open()
+        (activity as? ReceiverActivity)?.ensureComposeFocus()
+        val opened = runCatching { NativePlayer.openWithOptions(play.streamUrl, null, "auto", "exact", false) }
+            .onFailure {
+                host.close()
+                openError = "Player could not start: ${it.message}"
+            }
+            .getOrDefault(0L)
+        if (opened != 0L) {
+            loadedPlayback = play
+            handle = opened
+            (activity as? ReceiverActivity)?.activePlayerHandle = opened
+            runCatching { worker.setPlayerActive(true) }
+        } else {
+            loadedPlayback = null
+            host.close()
+            model.clearActivePlayback()
+        }
+    }
+
+    LaunchedEffect(upNextCountdown?.id) {
+        val active = upNextCountdown ?: return@LaunchedEffect
+        delay(80)
+        runCatching { countdownPlayNowFocus.requestFocus() }
+        var remaining = active.secondsLeft
+        while (remaining > 0) {
+            delay(1_000L)
+            val current = upNextCountdown ?: return@LaunchedEffect
+            if (current.id != active.id) return@LaunchedEffect
+            remaining -= 1
+            if (remaining <= 0) {
+                upNextCountdown = null
+                model.playNextInVideoQueue()
+                return@LaunchedEffect
+            }
+            upNextCountdown = current.copy(secondsLeft = remaining)
         }
     }
 
@@ -468,82 +617,62 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
         onDispose {}
     }
 
-    LaunchedEffect(hudVisible, overlaySheet, handle) {
-        if (overlaySheet != null) {
+    LaunchedEffect(hudVisible, overlaySheet, handle, navState.overlay, upNextCountdown != null) {
+        if (upNextCountdown != null) return@LaunchedEffect
+        if (overlaySheet != null && navState.overlay == TvOverlay.None) {
             delay(80)
             runCatching { sheetFirstFocus.requestFocus() }
-        } else if (handle != 0L && hudVisible) {
+        } else if (handle != 0L && hudVisible && navState.overlay == TvOverlay.None) {
             delay(80)
             runCatching { playBtnFocus.requestFocus() }
+        } else if (handle != 0L && !hudVisible && overlaySheet == null && navState.overlay == TvOverlay.None) {
+            delay(80)
+            runCatching { stageFocus.requestFocus() }
         }
     }
 
+    // Incoming Cast commands from connected sender devices.
     LaunchedEffect(Unit) {
         worker.commands.collect { cmd ->
             if (cmd.seq <= worker.lastHandledSeq) return@collect
             worker.lastHandledSeq = cmd.seq
             touchHud()
             when (cmd.action) {
-                "load" -> {
-                    val url = cmd.streamUrl ?: cmd.httpStreamUrl
-                    if (url.isNullOrBlank()) {
-                        openError = "Cast load arrived without a playable stream URL"
-                        return@collect
-                    }
-                    closeStream()
-                    // Set before the open, which takes seconds: a storage re-probe meanwhile must not restart the receiver under it.
-                    worker.isStreaming = true
-                    openError = null
-                    overlaySheet = null
-                    activeTitle = cmd.title
-                    initialMode = cmd.mode ?: "http"
-                    pendingSeekMs = cmd.startPositionMs.takeIf { it > 0L }
-                    host.open()
-                    val opened = runCatching { NativePlayer.openWithOptions(url, null, "auto", "exact", false) }
-                        .onFailure {
-                            host.close()
-                            openError = "Player could not start: ${it.message}"
-                        }
-                        .getOrDefault(0L)
-                    if (opened != 0L) {
-                        handle = opened
-                        (activity as? ReceiverActivity)?.activePlayerHandle = opened
-                    } else {
-                        worker.isStreaming = false
-                        host.close()
-                    }
+                "load" -> model.launchCastPlayback(cmd)
+                "play" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) {
+                    NativePlayer.play(handle); syncStateSoon()
                 }
-                "play" -> if (handle != 0L) { NativePlayer.play(handle); syncStateSoon() }
-                "pause" -> if (handle != 0L) { NativePlayer.pause(handle); syncStateSoon() }
-                "togglePlay" -> if (handle != 0L) {
+                "pause" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) {
+                    NativePlayer.pause(handle); syncStateSoon()
+                }
+                "togglePlay" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) {
                     if (state.playing) NativePlayer.pause(handle) else NativePlayer.play(handle)
                     syncStateSoon()
                 }
-                "seek" -> if (handle != 0L && cmd.positionMs != null) {
+                "seek" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.positionMs != null) {
                     NativePlayer.seek(handle, cmd.positionMs.coerceAtLeast(0L))
                     syncStateSoon()
                 }
-                "skip" -> if (handle != 0L && cmd.deltaMs != null) {
+                "skip" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.deltaMs != null) {
                     val next = (state.positionMs + cmd.deltaMs).coerceAtLeast(0L)
                     val clamped = state.durationMs?.let { next.coerceAtMost(it) } ?: next
                     NativePlayer.seek(handle, clamped)
                     syncStateSoon()
                 }
-                "selectAudio" -> if (handle != 0L && cmd.stream != null) {
+                "selectAudio" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.stream != null) {
                     NativePlayer.selectAudio(handle, cmd.stream)
                     syncStateSoon()
                 }
-                "selectSubtitle" -> if (handle != 0L) {
+                "selectSubtitle" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) {
                     NativePlayer.selectSubtitle(handle, cmd.stream ?: -1)
                     syncStateSoon()
                 }
-                "stop" -> closeStream()
+                "stop" -> if (loadedPlayback?.kind == TvPlaybackKind.Cast || activePlayback?.kind == TvPlaybackKind.Cast) {
+                    closeStream(clearModelPlayback = true, reportCastIdle = true)
+                }
             }
         }
     }
-
-    // Hold the freshest snapshot off-Compose so hidden-HUD movie playback causes zero UI recompositions.
-    val latestHolder = remember(handle) { object { var snap: PlayerState? = null; var reportedTracksSig: String = "" } }
 
     LaunchedEffect(hudVisible, overlaySheet, handle) {
         if ((hudVisible || overlaySheet != null) && handle != 0L) {
@@ -555,8 +684,9 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
         }
     }
 
-    LaunchedEffect(handle) {
+    LaunchedEffect(handle, loadedPlayback) {
         val h = handle
+        val curPlay = loadedPlayback ?: return@LaunchedEffect
         if (h == 0L) return@LaunchedEffect
         var ticks = 0
         while (handle == h) {
@@ -568,7 +698,6 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                     latestHolder.snap = snap
                     snap.displayAspect?.let { host.fit(it) }
                     snap.videoFps?.let { host.matchFrameRate(it) }
-                    // Keep AndroidComposeView dead-still while the HUD is tucked away unless playback status visibly shifted.
                     val visibleChange = uiOpen ||
                         snap.playing != state.playing ||
                         snap.buffering != state.buffering ||
@@ -585,17 +714,44 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                         pendingSeekMs = null
                         NativePlayer.seek(h, seek)
                     }
+                    if (curPlay.entry != null && curPlay.kind == TvPlaybackKind.Local && ticks % 20 == 0 && snap.positionMs > 0L) {
+                        model.recordWatchProgress(curPlay.entry, snap.positionMs, snap.durationMs ?: 0L)
+                    }
                     val sig = tracksSignature(snap)
                     val includeTracks = sig != latestHolder.reportedTracksSig
                     if (snap.ended) {
-                        latestHolder.reportedTracksSig = sig
-                        scope.launch { runCatching { worker.reportState(playerStateJson(snap, endedOverride = true, includeTracks = includeTracks)) } }
-                        closeStream()
+                        if (TvStateLogic.shouldReportCastState(curPlay.kind)) {
+                            latestHolder.reportedTracksSig = sig
+                            scope.launch {
+                                runCatching { worker.reportState(playerStateJson(snap, endedOverride = true, includeTracks = includeTracks)) }
+                            }
+                            closeStream(clearModelPlayback = true, reportCastIdle = false)
+                            break
+                        }
+                        if (curPlay.kind == TvPlaybackKind.Local && curPlay.entry != null) {
+                            val dur = snap.durationMs ?: snap.positionMs
+                            model.recordWatchProgress(curPlay.entry, dur, dur)
+                        }
+                        val nextQueued = TvStateLogic.nextItemForAutoAdvance(curPlay.kind, model.videoQueue.value)
+                        if (nextQueued != null) {
+                            model.prewarmNextInVideoQueue()
+                            overlaySheet = null
+                            hudVisible = false
+                            upNextCountdown = TvUpNextCountdown(
+                                id = TvStateLogic.nextPlaybackSessionId(),
+                                nextItem = nextQueued,
+                                secondsLeft = 6,
+                            )
+                            break
+                        }
+                        closeStream(clearModelPlayback = true, reportCastIdle = false)
                         break
                     }
-                    if (ticks % 4 == 0 || includeTracks) {
+                    if (TvStateLogic.shouldReportCastState(curPlay.kind) && (ticks % 4 == 0 || includeTracks)) {
                         latestHolder.reportedTracksSig = sig
-                        scope.launch { runCatching { worker.reportState(playerStateJson(snap, includeTracks = includeTracks)) } }
+                        scope.launch {
+                            runCatching { worker.reportState(playerStateJson(snap, includeTracks = includeTracks)) }
+                        }
                     }
                 }
             }
@@ -604,16 +760,38 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
         }
     }
 
-    LaunchedEffect(hudVisible, hudTouches, state.playing, overlaySheet, handle) {
-        if (handle != 0L && hudVisible && overlaySheet == null && state.playing && state.error == null) {
+    LaunchedEffect(hudVisible, hudTouches, state.playing, overlaySheet, handle, navState.overlay, upNextCountdown != null) {
+        if (handle != 0L && hudVisible && overlaySheet == null && navState.overlay == TvOverlay.None && upNextCountdown == null && state.playing && state.error == null) {
             delay(5000)
             hudVisible = false
             runCatching { stageFocus.requestFocus() }
         }
     }
 
-    BackHandler(enabled = handle != 0L) {
+    if (handle == 0L || loadedPlayback == null) {
+        Column(Modifier.fillMaxSize()) {
+            openError?.let { err ->
+                TvBanner(text = err, isError = true, onDismiss = { openError = null })
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                TvRootScreen(model = model)
+            }
+        }
+        return
+    }
+
+    val currentPlay = loadedPlayback
+    val currentExternal = activePlayback
+        ?.takeIf { it.sessionId == currentPlay?.sessionId }
+        ?.external
+        ?: currentPlay?.external
+    BackHandler(enabled = true) {
         when {
+            navState.overlay != TvOverlay.None -> model.dismissOverlay()
+            upNextCountdown != null -> {
+                upNextCountdown = null
+                stopPlayback()
+            }
             overlaySheet != null -> {
                 overlaySheet = null
                 touchHud()
@@ -622,86 +800,38 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                 hudVisible = false
                 runCatching { stageFocus.requestFocus() }
             }
-            else -> stopAndReport()
+            else -> stopPlayback()
         }
     }
 
-    if (handle == 0L) {
-        Box(
-            Modifier.fillMaxSize().background(TvBg).safeDrawingPadding().padding(32.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Row(
-                Modifier
-                    .widthIn(max = 860.dp)
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(26.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(26.dp))
-                    .padding(36.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(36.dp),
-            ) {
-                Box(Modifier.size(230.dp), contentAlignment = Alignment.Center) {
-                    val uri = info?.pairingUri.orEmpty()
-                    if (uri.isNotEmpty()) QrCodeView(uri, Modifier.fillMaxSize())
-                    else CircularProgressIndicator(color = TvAccent)
-                }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "READY TO CAST",
-                        color = TvAccent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.4.sp,
-                    )
-                    Text(
-                        info?.name ?: "PearTube TV",
-                        color = TvInk,
-                        fontSize = 30.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        "Open PearTube on your phone or Mac, tap Cast, and pick this TV — or scan the QR code to beam a video straight here.",
-                        color = TvDim,
-                        fontSize = 15.sp,
-                        lineHeight = 22.sp,
-                    )
-                    val netAndDisk = info?.let { formatStorageFree(it.storageFreeBytes, it.externalStorage) }
-                    if (netAndDisk != null) {
-                        Text(
-                            netAndDisk,
-                            color = if (info?.externalStorage == true) TvAccent else TvDim,
-                            fontSize = 13.sp,
-                        )
-                    }
-                    (openError ?: workerErr)?.let { err ->
-                        Text(err, color = TvDanger, fontSize = 13.sp)
-                    }
-                }
-            }
+    val effectiveMode = info?.mode ?: currentPlay?.mode ?: "http"
+    val badgeTxt = when (currentPlay?.kind) {
+        TvPlaybackKind.Cast -> when (effectiveMode) {
+            "private-p2p" -> "CAST · PRIVATE 2-HOP P2P"
+            "p2p" -> "CAST · P2P PEER"
+            else -> "CAST · LAN STREAM"
         }
-        return
-    }
-
-    val effectiveMode = info?.mode ?: initialMode
-    val badgeTxt = when (effectiveMode) {
-        "private-p2p" -> "PRIVATE 2-HOP P2P"
-        "p2p" -> "P2P SWARM PEER"
-        else -> "LAN STREAM"
+        TvPlaybackKind.External -> {
+            val prov = currentExternal?.provider?.takeIf { it.isNotBlank() }?.uppercase(Locale.ROOT)
+            if (prov != null) "STREAM · $prov" else "EXTERNAL STREAM"
+        }
+        TvPlaybackKind.Local -> if (effectiveMode == "private-p2p") "PRIVATE P2P" else "PEARTUBE P2P"
+        null -> "STREAM"
     }
     val audioTracks = remember(state.tracks) { state.tracks.filter { it.kind == "audio" } }
     val subTracks = remember(state.tracks) { state.tracks.filter { it.kind == "subtitle" } }
     val activeAudio = audioTracks.firstOrNull { it.stream == state.audio } ?: audioTracks.firstOrNull()
     val activeSub = subTracks.firstOrNull { it.stream == state.subtitle }
-    val showHud = hudVisible || overlaySheet != null || !state.playing || state.error != null
+    val showHud = (hudVisible || overlaySheet != null || !state.playing || state.error != null) &&
+        navState.overlay == TvOverlay.None &&
+        upNextCountdown == null
 
     Box(
         Modifier
             .fillMaxSize()
+            .focusProperties { canFocus = navState.overlay == TvOverlay.None && overlaySheet == null }
             .onPreviewKeyEvent { ev ->
+                if (navState.overlay != TvOverlay.None) return@onPreviewKeyEvent false
                 if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 val code = ev.nativeKeyEvent.keyCode
                 when (code) {
@@ -709,6 +839,10 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                     KeyEvent.KEYCODE_ESCAPE -> {
                         if (ev.nativeKeyEvent.repeatCount == 0) {
                             when {
+                                upNextCountdown != null -> {
+                                    upNextCountdown = null
+                                    stopPlayback()
+                                }
                                 overlaySheet != null -> {
                                     overlaySheet = null
                                     touchHud()
@@ -717,10 +851,18 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                                     hudVisible = false
                                     runCatching { stageFocus.requestFocus() }
                                 }
-                                else -> stopAndReport()
+                                else -> stopPlayback()
                             }
                         }
                         return@onPreviewKeyEvent true
+                    }
+                    KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                        if (currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext) {
+                            touchHud()
+                            upNextCountdown = null
+                            model.playNextInVideoQueue()
+                            return@onPreviewKeyEvent true
+                        }
                     }
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                         touchHud()
@@ -754,7 +896,7 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                         return@onPreviewKeyEvent true
                     }
                     KeyEvent.KEYCODE_MEDIA_STOP -> {
-                        stopAndReport()
+                        stopPlayback()
                         return@onPreviewKeyEvent true
                     }
                     KeyEvent.KEYCODE_CAPTIONS -> {
@@ -768,7 +910,7 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                         return@onPreviewKeyEvent true
                     }
                 }
-                if (!showHud) {
+                if (!showHud && upNextCountdown == null) {
                     when (code) {
                         KeyEvent.KEYCODE_DPAD_LEFT -> {
                             touchHud()
@@ -808,6 +950,7 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
             .focusRequester(stageFocus)
             .focusable()
             .clickable {
+                if (upNextCountdown != null) return@clickable
                 if (overlaySheet != null) {
                     overlaySheet = null
                 } else {
@@ -825,8 +968,23 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                 host.place(b.left.roundToInt(), b.top.roundToInt(), b.width.roundToInt(), b.height.roundToInt())
             },
         )
-        if (state.buffering && state.error == null) {
-            CircularProgressIndicator(color = Color.White, modifier = Modifier.align(Alignment.Center))
+        if (state.buffering && state.error == null && !externalPlayBusy && upNextCountdown == null) {
+            CircularProgressIndicator(color = TvWhite, modifier = Modifier.align(Alignment.Center))
+        }
+        if (externalPlayBusy) {
+            Row(
+                Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(TvCard.copy(alpha = 0.94f))
+                    .border(1.5.dp, TvAccent, RoundedCornerShape(18.dp))
+                    .padding(horizontal = 24.dp, vertical = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                CircularProgressIndicator(color = TvAccent, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+                Text("Loading next stream…", color = TvInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            }
         }
         state.error?.let { errTxt ->
             Column(
@@ -844,9 +1002,14 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                 Text(errTxt, color = TvInk, fontSize = 14.sp)
             }
         }
+        notice?.let { msg ->
+            Box(Modifier.align(Alignment.TopCenter).padding(top = 20.dp, start = 32.dp, end = 32.dp)) {
+                TvBanner(text = msg, isError = false, onDismiss = model::clearNotice)
+            }
+        }
         if (showHud) {
             Column(
-                Modifier.fillMaxSize().background(TvScrim).padding(horizontal = 32.dp, vertical = 24.dp),
+                Modifier.fillMaxSize().background(TvPlayerScrim).padding(horizontal = 32.dp, vertical = 24.dp),
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
                 Row(
@@ -856,8 +1019,8 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            activeTitle,
-                            color = Color.White,
+                            currentPlay?.title ?: "PearTube",
+                            color = TvWhite,
                             fontSize = 24.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -885,7 +1048,7 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                         modifier = Modifier
                             .padding(start = 12.dp)
                             .clip(RoundedCornerShape(99.dp))
-                            .background(Color.Black.copy(alpha = 0.55f))
+                            .background(TvBlack.copy(alpha = 0.55f))
                             .border(1.dp, TvAccent, RoundedCornerShape(99.dp))
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                     )
@@ -909,7 +1072,7 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        TvControlButton(
+                        TvHudButton(
                             label = if (state.playing) "Pause" else "Play",
                             primary = true,
                             onInteraction = ::touchHud,
@@ -919,7 +1082,7 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                             },
                             modifier = Modifier.focusRequester(playBtnFocus),
                         )
-                        TvControlButton(
+                        TvHudButton(
                             label = "-10s",
                             onInteraction = ::touchHud,
                             onClick = {
@@ -927,7 +1090,7 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                                 syncStateSoon()
                             },
                         )
-                        TvControlButton(
+                        TvHudButton(
                             label = "+10s",
                             onInteraction = ::touchHud,
                             onClick = {
@@ -936,8 +1099,77 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                                 syncStateSoon()
                             },
                         )
+                        if (currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext) {
+                            TvHudButton(
+                                label = "Next",
+                                accent = TvAccent,
+                                onInteraction = ::touchHud,
+                                onClick = {
+                                    upNextCountdown = null
+                                    model.playNextInVideoQueue()
+                                },
+                            )
+                        }
+                        if (currentPlay?.kind != TvPlaybackKind.Cast && (videoQueue.items.size > 1 || videoQueue.hasNext)) {
+                            val upNextLabel = buildString {
+                                if (videoQueue.shuffleMode) append("Shuffle · ")
+                                append("Up Next (${videoQueue.remainingCount})")
+                            }
+                            TvHudButton(
+                                label = upNextLabel,
+                                onInteraction = ::touchHud,
+                                onClick = {
+                                    overlaySheet = if (overlaySheet == TvOverlaySheet.UpNext) null else TvOverlaySheet.UpNext
+                                },
+                            )
+                        }
+                        val ext = currentExternal
+                        if (ext != null && ext.canSaveToPearTube) {
+                            val isLocalTorrent = ext.provider.equals("bittorrent", ignoreCase = true)
+                            if (ext.homeRelayConfigured && !isLocalTorrent) {
+                                TvHudButton(
+                                    label = when {
+                                        externalSaveBusy -> "Saving…"
+                                        ext.saved && ext.savedTarget == "relay" -> "Saved to Relay"
+                                        else -> "Save to Home Relay"
+                                    },
+                                    accent = TvAccent,
+                                    busy = externalSaveBusy,
+                                    onInteraction = ::touchHud,
+                                    onClick = { model.saveActiveExternalStream(target = "relay") },
+                                )
+                            }
+                            TvHudButton(
+                                label = when {
+                                    externalSaveBusy -> "Saving…"
+                                    ext.saved && ext.savedTarget != "relay" -> "Saved to PearTube"
+                                    else -> "Save to PearTube"
+                                },
+                                accent = TvAccent,
+                                busy = externalSaveBusy,
+                                onInteraction = ::touchHud,
+                                onClick = { model.saveActiveExternalStream(target = "local") },
+                            )
+                        }
+                        if (currentPlay?.kind != TvPlaybackKind.Cast) {
+                            val targetId = currentExternal?.id?.ifBlank { currentPlay?.entry?.id.orEmpty() }
+                                ?: currentPlay?.entry?.id.orEmpty()
+                            TvHudButton(
+                                label = "Sources / Versions",
+                                onInteraction = ::touchHud,
+                                onClick = {
+                                    model.openSourcesPicker(
+                                        id = targetId,
+                                        title = currentPlay?.entry?.baseTitle?.ifBlank { currentPlay.title } ?: currentPlay?.title.orEmpty(),
+                                        year = currentExternal?.year ?: currentPlay?.entry?.year?.toIntOrNull(),
+                                        season = currentPlay?.entry?.season,
+                                        episode = currentPlay?.entry?.episode,
+                                    )
+                                },
+                            )
+                        }
                         if (state.chapters.isNotEmpty()) {
-                            TvControlButton(
+                            TvHudButton(
                                 label = "Chapters (${state.chapters.size})",
                                 onInteraction = ::touchHud,
                                 onClick = {
@@ -946,7 +1178,7 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                             )
                         }
                         if (audioTracks.isNotEmpty()) {
-                            TvControlButton(
+                            TvHudButton(
                                 label = "Audio · ${shortTrackBadge(activeAudio)}",
                                 onInteraction = ::touchHud,
                                 onClick = {
@@ -955,7 +1187,7 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                             )
                         }
                         if (subTracks.isNotEmpty()) {
-                            TvControlButton(
+                            TvHudButton(
                                 label = "Subtitles · ${activeSub?.let(::shortTrackBadge) ?: "Off"}",
                                 onInteraction = ::touchHud,
                                 onClick = {
@@ -963,7 +1195,7 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                                 },
                             )
                         }
-                        TvControlButton(
+                        TvHudButton(
                             label = "Info",
                             onInteraction = ::touchHud,
                             onClick = {
@@ -971,156 +1203,395 @@ private fun DumbTvReceiverScreen(activity: Activity, worker: ReceiverWorker, hos
                             },
                         )
                         Spacer(Modifier.width(8.dp))
-                        TvControlButton(
+                        TvHudButton(
                             label = "Stop",
                             accent = TvDanger,
                             onInteraction = ::touchHud,
-                            onClick = ::stopAndReport,
+                            onClick = ::stopPlayback,
                         )
                     }
                 }
             }
         }
 
-        overlaySheet?.let { sheet ->
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.60f))
-                    .clickable { overlaySheet = null },
-                contentAlignment = Alignment.Center,
+        upNextCountdown?.let { countdown ->
+            val progressFrac = if (countdown.totalSeconds > 0) {
+                (countdown.secondsLeft.toFloat() / countdown.totalSeconds.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(36.dp)
+                    .widthIn(min = 380.dp, max = 520.dp)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(TvCard.copy(alpha = 0.96f))
+                    .border(2.dp, TvAccent, RoundedCornerShape(22.dp))
+                    .padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Column(
-                    Modifier
-                        .widthIn(max = 560.dp)
-                        .fillMaxWidth(0.88f)
-                        .heightIn(max = 460.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(TvCard)
-                        .border(1.dp, TvLine, RoundedCornerShape(22.dp))
-                        .clickable(enabled = false) {}
-                        .padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val header = when (sheet) {
-                        TvOverlaySheet.Chapters -> "Chapters (${state.chapters.size})"
-                        TvOverlaySheet.Audio -> "Audio Track (${audioTracks.size})"
-                        TvOverlaySheet.Subtitles -> "Subtitles (${subTracks.size})"
-                        TvOverlaySheet.Info -> "Stream & Decoder Info"
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TvBadge("UP NEXT", color = TvAccent, background = TvAccentSoft)
+                        if (videoQueue.shuffleMode) {
+                            TvBadge("SHUFFLE", color = TvBrand, background = TvBrandSoft)
+                        }
                     }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                    Text(
+                        "Starting in ${countdown.secondsLeft}s",
+                        color = TvAccent,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Text(
+                    countdown.nextItem.title,
+                    color = TvWhite,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (countdown.nextItem.subtitle.isNotBlank()) {
+                    Text(
+                        countdown.nextItem.subtitle,
+                        color = TvDim,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(CircleShape)
+                        .background(TvWhite.copy(alpha = 0.18f)),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth(progressFrac)
+                            .fillMaxHeight()
+                            .clip(CircleShape)
+                            .background(TvAccent),
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvHudButton(
+                        label = "Play Now",
+                        primary = true,
+                        onClick = {
+                            upNextCountdown = null
+                            model.playNextInVideoQueue()
+                        },
+                        modifier = Modifier.focusRequester(countdownPlayNowFocus),
+                    )
+                    TvHudButton(
+                        label = "Up Next",
+                        onClick = {
+                            upNextCountdown = null
+                            overlaySheet = TvOverlaySheet.UpNext
+                        },
+                    )
+                    TvHudButton(
+                        label = "Cancel",
+                        accent = TvDim,
+                        onClick = {
+                            upNextCountdown = null
+                            stopPlayback()
+                        },
+                    )
+                }
+            }
+        }
+
+        if (navState.overlay == TvOverlay.SourcesPicker) {
+            TvSourcesPickerOverlay(model = model)
+        }
+
+        overlaySheet?.let { sheet ->
+            val closeGetsInitialFocus = sheet == TvOverlaySheet.Info ||
+                (sheet == TvOverlaySheet.Audio && audioTracks.isEmpty()) ||
+                (sheet == TvOverlaySheet.Chapters && state.chapters.isEmpty()) ||
+                (sheet == TvOverlaySheet.UpNext && videoQueue.remainingCount == 0)
+            Dialog(
+                onDismissRequest = {
+                    overlaySheet = null
+                    touchHud()
+                },
+                properties = DialogProperties(
+                    usePlatformDefaultWidth = false,
+                    decorFitsSystemWindows = false,
+                ),
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(TvBlack.copy(alpha = 0.60f))
+                        .pointerInput(Unit) {
+                            detectTapGestures {
+                                overlaySheet = null
+                                touchHud()
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        Modifier
+                            .widthIn(max = if (sheet == TvOverlaySheet.UpNext) 760.dp else 560.dp)
+                            .fillMaxWidth(0.90f)
+                            .heightIn(max = if (sheet == TvOverlaySheet.UpNext) 540.dp else 460.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(TvCard)
+                            .border(1.dp, TvLine, RoundedCornerShape(22.dp))
+                            .pointerInput(Unit) { detectTapGestures { } }
+                            .padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        Text(header, color = TvInk, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                        TvControlButton(
-                            label = "Close",
-                            onInteraction = ::touchHud,
-                            onClick = { overlaySheet = null },
-                            modifier = if (sheet == TvOverlaySheet.Info) Modifier.focusRequester(sheetFirstFocus) else Modifier,
-                        )
-                    }
-                    when (sheet) {
-                        TvOverlaySheet.Chapters -> {
-                            LazyColumn(
-                                Modifier.weight(1f, fill = false),
-                                contentPadding = PaddingValues(vertical = 4.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                itemsIndexed(state.chapters, key = { idx, _ -> idx }) { idx, chap ->
-                                    val active = state.positionMs >= chap.startMs && (chap.endMs == null || state.positionMs < chap.endMs)
-                                    TvControlButton(
-                                        label = "${if (active) "✓  " else ""}${clock(chap.startMs)} · ${chap.title}",
-                                        primary = active,
-                                        onInteraction = ::touchHud,
-                                        onClick = {
-                                            NativePlayer.seek(handle, chap.startMs)
-                                            overlaySheet = null
-                                            syncStateSoon()
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .then(if (idx == 0) Modifier.focusRequester(sheetFirstFocus) else Modifier),
-                                    )
+                        val header = when (sheet) {
+                            TvOverlaySheet.Chapters -> "Chapters (${state.chapters.size})"
+                            TvOverlaySheet.Audio -> "Audio Track (${audioTracks.size})"
+                            TvOverlaySheet.Subtitles -> "Subtitles (${subTracks.size})"
+                            TvOverlaySheet.UpNext -> {
+                                val mode = if (videoQueue.shuffleMode) "Shuffle Queue" else "Up Next"
+                                if (videoQueue.sourceLabel.isNotBlank()) "${videoQueue.sourceLabel} · $mode" else mode
+                            }
+                            TvOverlaySheet.Info -> "Stream & Decoder Info"
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(header, color = TvInk, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                            TvHudButton(
+                                label = "Close",
+                                onInteraction = ::touchHud,
+                                onClick = {
+                                    overlaySheet = null
+                                    touchHud()
+                                },
+                                modifier = if (closeGetsInitialFocus) Modifier.focusRequester(sheetFirstFocus) else Modifier,
+                            )
+                        }
+                        when (sheet) {
+                            TvOverlaySheet.Chapters -> {
+                                if (state.chapters.isEmpty()) {
+                                    Text("No chapters available", color = TvDim, fontSize = 14.sp)
+                                } else {
+                                    LazyColumn(
+                                        Modifier.weight(1f, fill = false),
+                                        contentPadding = PaddingValues(vertical = 4.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        itemsIndexed(state.chapters, key = { idx, _ -> idx }) { idx, chap ->
+                                            val active = state.positionMs >= chap.startMs && (chap.endMs == null || state.positionMs < chap.endMs)
+                                            TvHudButton(
+                                                label = "${if (active) "✓  " else ""}${clock(chap.startMs)} · ${chap.title}",
+                                                primary = active,
+                                                onInteraction = ::touchHud,
+                                                onClick = {
+                                                    NativePlayer.seek(handle, chap.startMs)
+                                                    overlaySheet = null
+                                                    syncStateSoon()
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .then(if (idx == 0) Modifier.focusRequester(sheetFirstFocus) else Modifier),
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        TvOverlaySheet.Audio -> {
-                            LazyColumn(
-                                Modifier.weight(1f, fill = false),
-                                contentPadding = PaddingValues(vertical = 4.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                itemsIndexed(audioTracks, key = { _, t -> t.stream }) { idx, track ->
-                                    val selected = track.stream == activeAudio?.stream
-                                    TvControlButton(
-                                        label = "${if (selected) "✓  " else ""}${fullTrackTitle(track)}",
-                                        primary = selected,
-                                        onInteraction = ::touchHud,
-                                        onClick = {
-                                            NativePlayer.selectAudio(handle, track.stream)
-                                            overlaySheet = null
-                                            syncStateSoon()
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .then(if (idx == 0) Modifier.focusRequester(sheetFirstFocus) else Modifier),
-                                    )
+                            TvOverlaySheet.Audio -> {
+                                if (audioTracks.isEmpty()) {
+                                    Text("No audio tracks available", color = TvDim, fontSize = 14.sp)
+                                } else {
+                                    LazyColumn(
+                                        Modifier.weight(1f, fill = false),
+                                        contentPadding = PaddingValues(vertical = 4.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        itemsIndexed(audioTracks, key = { _, t -> t.stream }) { idx, track ->
+                                            val selected = track.stream == activeAudio?.stream
+                                            TvHudButton(
+                                                label = "${if (selected) "✓  " else ""}${fullTrackTitle(track)}",
+                                                primary = selected,
+                                                onInteraction = ::touchHud,
+                                                onClick = {
+                                                    NativePlayer.selectAudio(handle, track.stream)
+                                                    overlaySheet = null
+                                                    syncStateSoon()
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .then(if (idx == 0) Modifier.focusRequester(sheetFirstFocus) else Modifier),
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        TvOverlaySheet.Subtitles -> {
-                            LazyColumn(
-                                Modifier.weight(1f, fill = false),
-                                contentPadding = PaddingValues(vertical = 4.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                item(key = -1) {
-                                    val offSelected = activeSub == null
-                                    TvControlButton(
-                                        label = "${if (offSelected) "✓  " else ""}Subtitles Off",
-                                        primary = offSelected,
-                                        onInteraction = ::touchHud,
-                                        onClick = {
-                                            NativePlayer.selectSubtitle(handle, -1)
-                                            overlaySheet = null
-                                            syncStateSoon()
-                                        },
-                                        modifier = Modifier.fillMaxWidth().focusRequester(sheetFirstFocus),
-                                    )
-                                }
-                                itemsIndexed(subTracks, key = { _, t -> t.stream }) { _, track ->
-                                    val selected = track.stream == activeSub?.stream
-                                    TvControlButton(
-                                        label = "${if (selected) "✓  " else ""}${fullTrackTitle(track)}",
-                                        primary = selected,
-                                        onInteraction = ::touchHud,
-                                        onClick = {
-                                            NativePlayer.selectSubtitle(handle, track.stream)
-                                            overlaySheet = null
-                                            syncStateSoon()
-                                        },
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
+                            TvOverlaySheet.Subtitles -> {
+                                LazyColumn(
+                                    Modifier.weight(1f, fill = false),
+                                    contentPadding = PaddingValues(vertical = 4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    item(key = -1) {
+                                        val offSelected = activeSub == null
+                                        TvHudButton(
+                                            label = "${if (offSelected) "✓  " else ""}Subtitles Off",
+                                            primary = offSelected,
+                                            onInteraction = ::touchHud,
+                                            onClick = {
+                                                NativePlayer.selectSubtitle(handle, -1)
+                                                overlaySheet = null
+                                                syncStateSoon()
+                                            },
+                                            modifier = Modifier.fillMaxWidth().focusRequester(sheetFirstFocus),
+                                        )
+                                    }
+                                    itemsIndexed(subTracks, key = { _, t -> t.stream }) { _, track ->
+                                        val selected = track.stream == activeSub?.stream
+                                        TvHudButton(
+                                            label = "${if (selected) "✓  " else ""}${fullTrackTitle(track)}",
+                                            primary = selected,
+                                            onInteraction = ::touchHud,
+                                            onClick = {
+                                                NativePlayer.selectSubtitle(handle, track.stream)
+                                                overlaySheet = null
+                                                syncStateSoon()
+                                            },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
                                 }
                             }
-                        }
-                        TvOverlaySheet.Info -> {
-                            val resTxt = if (state.videoWidth != null && state.videoHeight != null) {
-                                "${state.videoWidth} × ${state.videoHeight}"
-                            } else "Probing…"
-                            val vCodec = state.tracks.firstOrNull { it.kind == "video" }?.codec?.let(::prettyCodec) ?: "—"
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                InfoRow("Title", activeTitle)
-                                InfoRow("Picture", listOfNotNull("$resTxt · $vCodec", state.videoBitDepth?.let { "${it}-bit" }, state.videoChroma).joinToString(" · "))
-                                InfoRow("Dynamic Range", state.videoDynamicRange ?: "SDR")
-                                InfoRow("Decoder", "${state.videoDecoder ?: "MediaCodec"} · ${state.droppedFrames} dropped frames")
-                                InfoRow("Audio", listOfNotNull(shortTrackBadge(activeAudio), state.audioOutput).joinToString(" · "))
-                                InfoRow("Subtitles", activeSub?.let(::shortTrackBadge) ?: "Off")
-                                InfoRow("Network", "$badgeTxt · ${info?.p2pPeers ?: 0} P2P peers")
-                                info?.let { formatStorageFree(it.storageFreeBytes, it.externalStorage) }?.let { diskTxt ->
-                                    InfoRow("Seed Storage", diskTxt)
+                            TvOverlaySheet.UpNext -> {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        if (videoQueue.remainingCount > 0) {
+                                            "${plural(videoQueue.remainingCount, "video", "videos")} upcoming"
+                                        } else {
+                                            "No upcoming videos"
+                                        },
+                                        color = TvDim,
+                                        fontSize = 14.sp,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (videoQueue.remainingCount >= 2) {
+                                            TvHudButton(
+                                                label = "Shuffle Upcoming",
+                                                accent = TvAccent,
+                                                onInteraction = ::touchHud,
+                                                onClick = { model.shuffleUpcomingVideoQueue() },
+                                            )
+                                        }
+                                        if (videoQueue.remainingCount >= 1) {
+                                            TvHudButton(
+                                                label = "Clear",
+                                                accent = TvDanger,
+                                                onInteraction = ::touchHud,
+                                                onClick = { model.clearUpcomingVideoQueue() },
+                                            )
+                                        }
+                                    }
+                                }
+                                if (videoQueue.items.isEmpty()) {
+                                    Text("Queue is empty.", color = TvDim, fontSize = 14.sp)
+                                } else {
+                                    val startIdx = if (videoQueue.isActive) videoQueue.currentIndex else 0
+                                    val visibleRows = videoQueue.items.mapIndexed { idx, item -> idx to item }.drop(startIdx)
+                                    val firstUpcomingIdx = visibleRows.firstOrNull { (idx, _) -> !(videoQueue.isActive && idx == videoQueue.currentIndex) }?.first
+                                    LazyColumn(
+                                        Modifier.weight(1f, fill = false),
+                                        contentPadding = PaddingValues(vertical = 4.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        items(visibleRows, key = { (_, item) -> item.queueItemId }) { (idx, item) ->
+                                            val isNow = videoQueue.isActive && idx == videoQueue.currentIndex
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .background(if (isNow) TvBrandSoft else TvSurface)
+                                                    .border(1.dp, if (isNow) TvBrand else TvLine, RoundedCornerShape(14.dp))
+                                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                        if (isNow) {
+                                                            TvBadge("NOW PLAYING", color = TvAccent, background = TvAccentSoft)
+                                                        }
+                                                        Text(
+                                                            item.title,
+                                                            color = TvInk,
+                                                            fontSize = 15.sp,
+                                                            fontWeight = if (isNow) FontWeight.Bold else FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                    val sub = if (isNow) {
+                                                        item.subtitle.ifBlank { "Now playing" }
+                                                    } else {
+                                                        item.subtitle.ifBlank {
+                                                            if (item.kind == TvVideoQueueItemKind.Local) "Library" else "External / PearTube"
+                                                        }
+                                                    }
+                                                    Text(sub, color = TvDim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                                if (!isNow) {
+                                                    TvHudButton(
+                                                        label = "Play",
+                                                        primary = idx == firstUpcomingIdx,
+                                                        onInteraction = ::touchHud,
+                                                        onClick = {
+                                                            overlaySheet = null
+                                                            upNextCountdown = null
+                                                            model.jumpVideoQueue(idx)
+                                                        },
+                                                        modifier = if (idx == firstUpcomingIdx) Modifier.focusRequester(sheetFirstFocus) else Modifier,
+                                                    )
+                                                    TvHudButton(
+                                                        label = "Remove",
+                                                        accent = TvDanger,
+                                                        onInteraction = ::touchHud,
+                                                        onClick = { model.removeVideoQueueItem(idx) },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            TvOverlaySheet.Info -> {
+                                val resTxt = if (state.videoWidth != null && state.videoHeight != null) {
+                                    "${state.videoWidth} × ${state.videoHeight}"
+                                } else "Probing…"
+                                val vCodec = state.tracks.firstOrNull { it.kind == "video" }?.codec?.let(::prettyCodec) ?: "—"
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    InfoRow("Title", currentPlay?.title ?: "PearTube")
+                                    InfoRow("Picture", listOfNotNull("$resTxt · $vCodec", state.videoBitDepth?.let { "${it}-bit" }, state.videoChroma).joinToString(" · "))
+                                    InfoRow("Dynamic Range", state.videoDynamicRange ?: "SDR")
+                                    InfoRow("Decoder", "${state.videoDecoder ?: "MediaCodec"} · ${state.droppedFrames} dropped frames")
+                                    InfoRow("Audio", listOfNotNull(shortTrackBadge(activeAudio), state.audioOutput).joinToString(" · "))
+                                    InfoRow("Subtitles", activeSub?.let(::shortTrackBadge) ?: "Off")
+                                    InfoRow("Network", "$badgeTxt · ${info?.p2pPeers ?: 0} P2P peers")
+                                    info?.let { formatStorageFree(it.storageFreeBytes, it.externalStorage) }?.let { diskTxt ->
+                                        InfoRow("Seed Storage", diskTxt)
+                                    }
                                 }
                             }
                         }

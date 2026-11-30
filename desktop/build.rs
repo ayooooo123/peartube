@@ -32,11 +32,32 @@ fn main() {
         target => panic!("PearTube's desktop app builds for macOS only, not {target:?}"),
     };
 
+    build_macos_auth(&manifest, &out);
+
     if env::var_os("CARGO_FEATURE_ENGINE_RUST").is_some() {
         rust_engine(&manifest, root, &out, host);
         return;
     }
     bare_worklet(&manifest, root, &out, host);
+}
+
+/// Compiles the tiny LocalAuthentication.framework shim so Touch ID / macOS login password prompts
+/// work reliably even on ad-hoc signed desktop bundles.
+fn build_macos_auth(manifest: &Path, out: &Path) {
+    let src = manifest.join("src/macos_auth.m");
+    println!("cargo:rerun-if-changed={}", src.display());
+    let obj = out.join("macos_auth.o");
+    let lib = out.join("libpt_macos_auth.a");
+    run(Command::new("clang")
+        .args(["-fobjc-arc", "-O2", "-c"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj));
+    run(Command::new("ar").args(["rcs"]).arg(&lib).arg(&obj));
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=pt_macos_auth");
+    println!("cargo:rustc-link-lib=framework=LocalAuthentication");
+    println!("cargo:rustc-link-lib=framework=Foundation");
 }
 
 /// The Rust engine: sync-native.py's pinned library, linked by the C ABI.
@@ -90,7 +111,7 @@ fn rust_engine(manifest: &Path, root: &Path, out: &Path, host: &str) {
 /// The JS engine: worklet/worker.js packed with bare-pack and run by bare-kit.
 fn bare_worklet(manifest: &Path, root: &Path, out: &Path, host: &str) {
     let worklet = root.join("worklet");
-    for path in ["worker.js", "build.mjs", "pack.cjs", "imports.json", "crypto", "vendor/bare-kit"] {
+    for path in ["worker.js", "addons.js", "build.mjs", "pack.cjs", "imports.json", "crypto", "vendor/bare-kit"] {
         println!("cargo:rerun-if-changed={}", worklet.join(path).display());
     }
     for path in ["src", "patches", "package.json", "package-lock.json"] {

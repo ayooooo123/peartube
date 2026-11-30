@@ -12,7 +12,7 @@ use std::ffi::c_void;
 use std::ffi::{c_char, c_int};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use futures_channel::{mpsc, oneshot};
 use parking_lot::Mutex;
@@ -133,6 +133,10 @@ pub struct Status {
 pub struct MusicMeta {
     pub title: Option<String>,
     pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mbid: Option<String>,
+    #[serde(rename = "dzAlbum", default, skip_serializing_if = "Option::is_none")]
+    pub dz_album: Option<String>,
 }
 
 /// One tracker or channel entry, matching `/v1/search` results.
@@ -279,6 +283,7 @@ pub struct AccountSyncStatus {
 #[serde(rename_all = "camelCase", default)]
 pub struct AccountState {
     pub sources: Vec<Value>,
+    pub meta_sources: Vec<Value>,
     pub watch_history: HashMap<String, Value>,
     pub music_state: Option<Value>,
     pub discover_creators: Vec<Value>,
@@ -286,6 +291,10 @@ pub struct AccountState {
     pub soulseek: Option<Value>,
     pub visited_shelves: Vec<Value>,
     pub network_prefs: Option<Value>,
+    #[serde(default)]
+    pub external_config: Option<Value>,
+    #[serde(default)]
+    pub album_art: HashMap<String, Value>,
     pub raw: HashMap<String, Value>,
 }
 
@@ -451,6 +460,7 @@ pub struct AccountNetworkPrefsPlan {
 #[serde(rename_all = "camelCase", default)]
 pub struct AccountMergePlan {
     pub sources: AccountSourcesPlan,
+    pub meta_sources: Vec<Value>,
     pub watch_history: AccountWatchHistoryPlan,
     pub music_state: AccountMusicMergePlan,
     pub discover_creators: AccountDiscoverCreatorsPlan,
@@ -458,6 +468,7 @@ pub struct AccountMergePlan {
     pub soulseek: AccountSoulseekPlan,
     pub visited_shelves: AccountVisitedShelvesPlan,
     pub network_prefs: AccountNetworkPrefsPlan,
+    pub album_art: HashMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -492,9 +503,18 @@ pub struct PairStatus {
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct RecoveryPhraseDraft {
+    pub mnemonic: String,
+    pub channel_key: String,
+    pub account_key: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PairJoinResult {
     pub paired: bool,
     pub sas_code: String,
+    pub master_seed: String,
     pub mnemonic: String,
     pub channel_key: String,
     pub account_key: String,
@@ -644,6 +664,10 @@ pub struct ReceiverInfo {
     pub pair_code: String,
     #[serde(default)]
     pub pairing_uri: String,
+    #[serde(default)]
+    pub auth_required: bool,
+    #[serde(default)]
+    pub api_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -681,6 +705,7 @@ pub struct ReceiverCommand {
     pub stream: Option<i32>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// A tracker, channel, or peer set changed.
@@ -1012,7 +1037,7 @@ impl Transport {
         // casting keeps its identity.
         let config = b"{}";
         let mut handle = std::ptr::null_mut();
-        let user_data = Arc::as_ptr(shared) as *const Shared as *mut c_void;
+        let user_data = Arc::as_ptr(shared) as *mut c_void;
         let status = unsafe { pt_init(config.as_ptr(), config.len(), engine_line, user_data, &mut handle) };
         if status != PT_OK {
             return Err(format!("The Rust engine could not start ({status})"));
@@ -1076,6 +1101,16 @@ pub fn release_unused_memory() {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CastPlayTarget {
+    pub key: String,
+    pub title: String,
+    pub start_pos_ms: u64,
+    pub stream_url: Option<String>,
+    pub id: Option<String>,
+    pub size: u64,
+}
+
 impl Worker {
     fn spawn() -> Result<Worker, String> {
         let shared = Arc::new(Shared::default());
@@ -1100,11 +1135,48 @@ impl Worker {
     }
 
     pub async fn start(&self, settings: &Settings) -> Result<Status, String> {
+        self.start_with_options(settings, None, None, false).await
+    }
+
+    pub async fn start_founding(&self, settings: &Settings) -> Result<Status, String> {
+        let default_folder = resolve_default_folder(settings, None, has_linked_account_storage());
+        let mut settings_json = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+        if let Some(obj) = settings_json.as_object_mut() {
+            obj.insert("found".to_string(), json!(true));
+        }
         let params = json!({
             "trackersDir": STORE_DIR.join("trackers").to_string_lossy(),
-            "defaultFolder": "default",
-            "settings": settings,
+            "defaultFolder": default_folder,
+            "settings": settings_json,
+            "useReceiverKey": false,
         });
+        parse(self.call("start", params).await?)
+    }
+
+    pub async fn start_with_seed(&self, settings: &Settings, master_seed: Option<&str>) -> Result<Status, String> {
+        self.start_with_options(settings, master_seed, None, false).await
+    }
+
+    pub async fn start_with_options(
+        &self,
+        settings: &Settings,
+        master_seed: Option<&str>,
+        vault_key: Option<&str>,
+        use_receiver_key: bool,
+    ) -> Result<Status, String> {
+        let default_folder = resolve_default_folder(settings, master_seed, has_linked_account_storage());
+        let mut params = json!({
+            "trackersDir": STORE_DIR.join("trackers").to_string_lossy(),
+            "defaultFolder": default_folder,
+            "settings": settings,
+            "useReceiverKey": use_receiver_key,
+        });
+        if let Some(seed) = master_seed.filter(|s| !s.is_empty()) {
+            params["masterSeed"] = Value::String(seed.to_string());
+        }
+        if let Some(vk) = vault_key.filter(|s| !s.is_empty()) {
+            params["vaultKey"] = Value::String(vk.to_string());
+        }
         let status: Status = parse(self.call("start", params).await?)?;
         eprintln!("PearTube: node started, channel {} tracker {}", status.channel, status.tracker);
         Ok(status)
@@ -1216,8 +1288,19 @@ impl Worker {
     pub async fn pair_join(&self, params: Value) -> Result<PairJoinResult, String> {
         parse(self.call("pairJoin", params).await?)
     }
-    pub async fn claim_device(&self, mnemonic: &str, alias: &str) -> Result<Value, String> {
-        self.call("claimDevice", json!({ "mnemonic": mnemonic, "alias": alias })).await
+    pub async fn generate_recovery_phrase(&self, word_count: u8) -> Result<RecoveryPhraseDraft, String> {
+        parse(self.call("generateRecoveryPhrase", json!({ "wordCount": word_count })).await?)
+    }
+    pub async fn claim_device(&self, master_seed: &str, mnemonic: &str, alias: &str) -> Result<Value, String> {
+        let params = if !master_seed.is_empty() {
+            json!({ "masterSeed": master_seed, "alias": alias })
+        } else {
+            json!({ "mnemonic": mnemonic, "alias": alias })
+        };
+        self.call("claimDevice", params).await
+    }
+    pub async fn migrate_local_library(&self) -> Result<Value, String> {
+        self.call("migrateLocalLibrary", json!({})).await
     }
     /// Fire-and-forget synchronous `vaultLock` dispatch for app shutdown paths.
     pub fn lock_vault_now(&self) {
@@ -1249,18 +1332,45 @@ impl Worker {
     }
 
     pub async fn cast_play(&self, receiver_id: &str, key: &str, prefer_mode: &str, start_position_ms: u64) -> Result<CastStatus, String> {
-        parse(
-            self.call(
-                "castPlay",
-                json!({
-                    "receiverId": receiver_id,
-                    "key": key,
-                    "preferMode": prefer_mode,
-                    "startPositionMs": start_position_ms,
-                }),
-            )
-            .await?,
+        self.cast_play_target(
+            receiver_id,
+            &CastPlayTarget {
+                key: key.to_string(),
+                start_pos_ms: start_position_ms,
+                ..CastPlayTarget::default()
+            },
+            prefer_mode,
         )
+        .await
+    }
+
+    pub async fn cast_play_target(
+        &self,
+        receiver_id: &str,
+        target: &CastPlayTarget,
+        prefer_mode: &str,
+    ) -> Result<CastStatus, String> {
+        let mut params = json!({
+            "receiverId": receiver_id,
+            "key": target.key,
+            "preferMode": prefer_mode,
+            "startPositionMs": target.start_pos_ms,
+        });
+        if let Some(url) = target.stream_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("streamUrl".into(), json!(url));
+            if !target.title.trim().is_empty() {
+                obj.insert("title".into(), json!(target.title));
+            }
+            if let Some(id) = target.id.as_deref().map(str::trim).filter(|i| !i.is_empty()) {
+                obj.insert("id".into(), json!(id));
+            }
+            if target.size > 0 {
+                obj.insert("size".into(), json!(target.size));
+            }
+        }
+        parse(self.call("castPlay", params).await?)
     }
 
     pub async fn cast_control(&self, params: Value) -> Result<CastStatus, String> {
@@ -1272,7 +1382,31 @@ impl Worker {
     }
 
     pub async fn receiver_start(&self, name: &str, open_auth: bool) -> Result<ReceiverInfo, String> {
-        parse(self.call("receiverStart", json!({ "name": name, "openAuth": open_auth })).await?)
+        self.receiver_start_with_options(name, open_auth, None, None, None).await
+    }
+
+    pub async fn receiver_start_with_options(
+        &self,
+        name: &str,
+        open_auth: bool,
+        settings: Option<&Settings>,
+        vault_key: Option<&str>,
+        master_seed: Option<&str>,
+    ) -> Result<ReceiverInfo, String> {
+        let mut params = json!({
+            "name": name,
+            "openAuth": open_auth,
+        });
+        if let Some(s) = settings {
+            params["settings"] = serde_json::to_value(s).map_err(|e| e.to_string())?;
+        }
+        if let Some(vk) = vault_key.filter(|s| !s.is_empty()) {
+            params["vaultKey"] = Value::String(vk.to_string());
+        }
+        if let Some(seed) = master_seed.filter(|s| !s.is_empty()) {
+            params["masterSeed"] = Value::String(seed.to_string());
+        }
+        parse(self.call("receiverStart", params).await?)
     }
 
     pub async fn receiver_report_state(&self, state: Value) -> Result<(), String> {
@@ -1390,15 +1524,56 @@ fn whole_bytes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64,
     Ok(f64::deserialize(deserializer)?.max(0.0).round() as u64)
 }
 
+static APP_DIR_NAME: OnceLock<&'static str> = OnceLock::new();
+
+/// Sets the per-app directory segment under `Library/Application Support/` and `Library/Caches/`.
+/// Must be called before `DATA_DIR`, `STORE_DIR`, or `worker()` is accessed. Defaults to `"PearTube"`.
+pub fn set_app_dir_name(name: &'static str) {
+    let _ = APP_DIR_NAME.set(name);
+}
+
+fn app_dir_name() -> &'static str {
+    APP_DIR_NAME.get().copied().unwrap_or("PearTube")
+}
+
+/// Chooses the `defaultFolder` passed to `worklet/worker.js` `start`.
+/// When a device linked via recovery phrase (leaving `settings.tracker` empty on disk)
+/// restarts with `trackers/linked/` present, return `"linked"` so `nodeOptions`
+/// reopens the linked identity instead of falling back to `"default"`.
+pub fn resolve_default_folder(
+    settings: &Settings,
+    master_seed: Option<&str>,
+    has_linked_storage: bool,
+) -> &'static str {
+    let has_tracker = !settings.tracker.trim().is_empty();
+    let has_mnemonic = !settings.mnemonic.trim().is_empty();
+    let has_seed = master_seed.is_some_and(|s| !s.trim().is_empty());
+    if !has_tracker && !has_mnemonic && !has_seed && has_linked_storage {
+        "linked"
+    } else {
+        "default"
+    }
+}
+
+/// Returns `true` when linked multi-device account storage (`trackers/linked/identity.json` or `vault.enc`) exists.
+pub fn has_linked_account_storage() -> bool {
+    STORE_DIR.join("trackers/linked/identity.json").is_file()
+        || STORE_DIR.join("trackers/linked/vault.enc").is_file()
+}
+
 /// Where the app keeps its settings and the engine's unpacked assets: the same
 /// place the Dioxus app used, so an upgrade keeps them. PEARTUBE_STORAGE
 /// overrides this and STORE_DIR.
-pub static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| app_dir("Library/Application Support/PearTube"));
+pub static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+    app_dir(&format!("Library/Application Support/{}", app_dir_name()))
+});
 
 /// Where each tracker's Corestore lives. The app only reads, so its stores hold
 /// nothing peers cannot serve again, and they can be large: keep them out of
 /// backups (Time Machine skips Library/Caches).
-static STORE_DIR: LazyLock<PathBuf> = LazyLock::new(|| app_dir("Library/Caches/PearTube"));
+static STORE_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+    app_dir(&format!("Library/Caches/{}", app_dir_name()))
+});
 
 fn app_dir(in_home: &str) -> PathBuf {
     if let Some(dir) = std::env::var_os("PEARTUBE_STORAGE") {

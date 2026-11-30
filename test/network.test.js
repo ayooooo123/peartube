@@ -10,6 +10,7 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createAcquirer } from '../src/acquire.js'
 import { createApi } from '../src/http.js'
+import { generateMnemonic } from '../src/mnemonic.js'
 import { createPrivateGuard } from '../src/private-overlay.js'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-test-'))
@@ -182,8 +183,8 @@ test('a new relay can publish twice before it has synced the tracker', async t =
 test('an acquire finished before first sync survives a restart and is announced', async t => {
   const net = await createTestnet(3)
   const isolated = await createTestnet(3)
-  const a = await createNode({ storage: tmp(), bootstrap: net.bootstrap })
-  const { mnemonic } = await a.identity({ revealMnemonic: true })
+  const mnemonic = generateMnemonic()
+  const a = await createNode({ storage: tmp(), bootstrap: net.bootstrap, mnemonic })
   const bytes = randomBytes(200 * 1024)
   const source = createServer((req, res) => res.end(bytes))
   await new Promise(resolve => source.listen(0, '127.0.0.1', resolve))

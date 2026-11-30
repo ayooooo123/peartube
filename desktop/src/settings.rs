@@ -86,10 +86,31 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        self.save_for_vault(false)
+    }
+
+    /// Saves settings to disk. When `vault_configured` is true, strips all sensitive/synced fields
+    /// (`mnemonic`, `sources`, `meta_sources`, `relay_through`, `bootstrap`) so the encrypted Private
+    /// Account Autobee (`account-store/`) is the single source of truth on disk.
+    pub fn save_for_vault(&self, vault_configured: bool) -> Result<(), String> {
+        let to_write = if vault_configured {
+            let mut stripped = self.clone();
+            stripped.mnemonic.clear();
+            stripped.sources.clear();
+            stripped.meta_sources.clear();
+            stripped.relay_through.clear();
+            stripped.bootstrap.clear();
+            stripped
+        } else {
+            let mut clean = self.clone();
+            clean.mnemonic.clear();
+            clean
+        };
         let file = DATA_DIR.join("settings.json");
         let tmp = file.with_extension("json.tmp");
         std::fs::create_dir_all(&*DATA_DIR).map_err(|err| err.to_string())?;
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(|err| err.to_string())?).map_err(|err| err.to_string())?;
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&to_write).map_err(|err| err.to_string())?)
+            .map_err(|err| err.to_string())?;
         std::fs::rename(&tmp, &file).map_err(|err| err.to_string())
     }
 

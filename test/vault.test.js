@@ -189,10 +189,15 @@ test('node vault lifecycle: scrubs identity.json, stays unlocked on suspend/resu
     assert.equal(setup.status.configured, true)
     assert.equal(setup.status.locked, false)
 
-    // Plaintext mnemonic must be scrubbed from identity.json on disk.
+    // Plaintext masterSeed and mnemonic must NEVER appear in identity.json on disk once vaulted.
     const idJson = JSON.parse(readFileSync(join(dir, 'identity.json'), 'utf8'))
-    assert.equal(idJson.mnemonic, '')
+    assert.equal(idJson.masterSeed, '')
+    assert.equal(idJson.mnemonic, undefined)
     assert.equal(idJson.founded, initialChannel)
+    // Even while unlocked, identity() must never reveal the 12-word recovery phrase.
+    const unlockedIdent = await node.identity({ revealMnemonic: true })
+    assert.equal(unlockedIdent.mnemonic, undefined)
+    assert.equal(unlockedIdent.mnemonicSet, true)
 
     // Suspend/resume keeps vault unlocked across brief backgrounding while parking storage/sockets.
     let lockEvents = 0
@@ -204,7 +209,8 @@ test('node vault lifecycle: scrubs identity.json, stays unlocked on suspend/resu
     assert.equal(lockEvents, 0)
     assert.equal(node.vaultStatus().locked, false)
     const resumedIdent = await node.identity({ revealMnemonic: true })
-    assert.equal(resumedIdent.mnemonic, PHRASE)
+    assert.equal(resumedIdent.mnemonic, undefined)
+    assert.equal(resumedIdent.mnemonicSet, true)
     assert.equal(resumedIdent.vaultLocked, false)
 
     // Explicit lockVault() locks vault and zeroes keys in RAM.

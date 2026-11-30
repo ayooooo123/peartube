@@ -223,43 +223,31 @@ function normalizeTombstones (tombstones) {
 }
 
 export function groupAccountRecords (decrypted, tombstones = null) {
-  const sources = []
-  const watchHistory = {}
-  let musicState = null
-  const discoverCreators = []
-  const accessKeys = {}
-  let soulseek = null
-  const visitedShelves = []
-  let networkPrefs = null
-  const raw = {}
+  const out = {
+    sources: [], metaSources: [], watchHistory: {}, musicState: null, discoverCreators: [],
+    accessKeys: {}, soulseek: null, visitedShelves: [], networkPrefs: null, externalConfig: null,
+    albumArt: {}, tombstones: normalizeTombstones(tombstones), raw: {}
+  }
   const entries = decrypted instanceof Map ? decrypted.entries() : Object.entries(decrypted || {})
 
   for (const [rawKey, item] of entries) {
     let canon
     try { canon = canonicalizeAccountWrite(rawKey, item?.value, item?.ts || 0) } catch { continue }
     const { key, value } = canon
-    raw[key] = { ...item, value }
-    if (key.startsWith('source:')) sources.push(value)
-    else if (key.startsWith('watch:')) watchHistory[key.slice(6)] = value
-    else if (key === 'music:state') musicState = value
-    else if (key.startsWith('discover:')) discoverCreators.push(value)
-    else if (key.startsWith('access:')) accessKeys[key.slice(7)] = value
-    else if (key === 'soulseek:config') soulseek = value
-    else if (key.startsWith('shelf:')) visitedShelves.push(value)
-    else if (key === 'prefs:network') networkPrefs = value
+    out.raw[key] = { ...item, value }
+    if (key.startsWith('source:')) out.sources.push(value)
+    else if (key.startsWith('meta:')) out.metaSources.push(value)
+    else if (key.startsWith('watch:')) out.watchHistory[key.slice(6)] = value
+    else if (key === 'music:state') out.musicState = value
+    else if (key.startsWith('discover:')) out.discoverCreators.push(value)
+    else if (key.startsWith('access:')) out.accessKeys[key.slice(7)] = value
+    else if (key === 'soulseek:config') out.soulseek = value
+    else if (key.startsWith('shelf:')) out.visitedShelves.push(value)
+    else if (key === 'prefs:network') out.networkPrefs = value
+    else if (key === 'external:config') out.externalConfig = value
+    else if (key.startsWith('art:')) out.albumArt[key.slice(4)] = value
   }
-  return {
-    sources,
-    watchHistory,
-    musicState,
-    discoverCreators,
-    accessKeys,
-    soulseek,
-    visitedShelves,
-    networkPrefs,
-    tombstones: normalizeTombstones(tombstones),
-    raw
-  }
+  return out
 }
 
 function planSources (local, remote, tombstones) {
@@ -517,12 +505,15 @@ export function accountMergePlan (localSnapshot = {}, remoteState = {}) {
   const tombstones = normalizeTombstones(remote.tombstones)
   return {
     sources: planSources(local, remote, tombstones),
+    metaSources: Array.isArray(remote.metaSources) ? remote.metaSources : [],
     watchHistory: planWatchHistory(local, remote, tombstones),
     musicState: planMusicState(local, remote, tombstones),
     discoverCreators: planDiscoverCreators(local, remote, tombstones),
     accessKeys: planAccessKeys(local, remote, tombstones),
     soulseek: planSoulseek(local, remote, tombstones),
     visitedShelves: planVisitedShelves(local, remote, tombstones),
-    networkPrefs: planNetworkPrefs(local, remote, tombstones)
+    networkPrefs: planNetworkPrefs(local, remote, tombstones),
+    externalConfig: isPlainObj(remote.externalConfig) ? remote.externalConfig : null,
+    albumArt: isPlainObj(remote.albumArt) ? remote.albumArt : {}
   }
 }

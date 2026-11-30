@@ -1,6 +1,7 @@
 import Hyperblobs from 'hyperblobs'
 import Hyperbee from 'hyperbee2'
 import hypercoreCrypto from 'hypercore-crypto'
+import sodium from 'sodium-native'
 import { createBlobRangeServer } from '../blob-server.js'
 import b4a from 'b4a'
 import { createHash } from 'node:crypto'
@@ -14,11 +15,8 @@ const coreByteLen = c => c.byteLength || 0
 
 // libsodium's sha256 state is 104 bytes and exportable, so a resumed import can carry the hash an earlier process
 // started instead of reading the whole film back. Runtimes without the addon fall back to a read-back.
-let hashApi
 async function sha256StateApi () {
-  if (hashApi !== undefined) return hashApi
-  try { hashApi = (await import('sodium-native')).default } catch { hashApi = null }
-  return hashApi
+  return typeof sodium?.crypto_hash_sha256_init === 'function' ? sodium : null
 }
 // How often the running state is checkpointed to the job: the gap re-read on resume is at most this plus one write batch.
 const HASH_CHECKPOINT = 64 * 1024 * 1024
@@ -155,6 +153,26 @@ export async function createBlobs (ctx) {
   const slotSet = new Set(blobSlots.map(s => s.key))
   const isOwnedBlob = hex => ownedBlobs.has(hex) || slotSet.has(hex)
   const blobsKey = blobSlots[0].key
+
+  async function adoptOwned (op) {
+    if (!op?.blobs || !HEX64.test(op.blobs)) return false
+    const hex = op.blobs.toLowerCase()
+    ctx.replication.registerKey(hex, `channel:${ctx.channel.primaryKey}`)
+    if (op.wrappedKey) resolveVideoKey(op, ctx.channel.primaryKey)
+    if (ownedBlobs.has(hex) || slotSet.has(hex)) return true
+    const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
+    try {
+      await c.ready()
+      if (c.writable && c.length > 0) {
+        registerOwned(hex, { length: c.length, byteLength: c.byteLength })
+        ctx.net?.announceContent?.(hex)
+        return true
+      }
+      return false
+    } finally {
+      await c.close().catch(() => {})
+    }
+  }
 
   async function hydrateOwned () {
     const candidates = new Set()
@@ -416,6 +434,7 @@ export async function createBlobs (ctx) {
   }
 
   async function entryCachedBytes (core, entry) {
+    if (!entry?.blob) return 0
     const { blockOffset, blockLength } = entry.blob
     if (blockLength <= 0) return 0
     if (core?.opened) {
@@ -730,7 +749,7 @@ export async function createBlobs (ctx) {
   async function clearCache (key = null, { keepBlobsHex = null } = {}) {
     if (key) {
       const entry = await ctx.catalog.findEntry(key)
-      if (!entry || isOwnedBlob(entry.blobs)) return { clearedBytes: 0, reclaimedBytes: 0 }
+      if (!entry?.blobs || !entry?.blob || isOwnedBlob(entry.blobs)) return { clearedBytes: 0, reclaimedBytes: 0 }
       await server.abortStreams(entry.blobs)
       const tag = `${entry.blobs}:${entry.blob.blockOffset}`
       if (warmRanges.has(tag)) {
@@ -922,7 +941,7 @@ export async function createBlobs (ctx) {
       }
       const keyHex = b4a.toString(core.key, 'hex')
       // A resumed stream only reports its tail; one video per core always starts at block 0.
-      const blob = !writer || (resumed && !writer.id.blockMap)
+      const blob = !writer || !writer.id || (resumed && !writer.id.blockMap)
         ? { blockOffset: 0, byteOffset: 0, blockLength: core.length, byteLength: core.byteLength }
         : writer.id
       registerOwned(keyHex, { length: core.length, byteLength: core.byteLength })
@@ -1244,11 +1263,12 @@ export async function createBlobs (ctx) {
   // while it lists (`setAlternates`), keyed by `blobs:blockOffset`; only public files have them. The sha256 is only
   // a publisher's claim (`decodeOp` checks its shape, nothing more), so it only nominates; `sameBytes` decides.
   const alternates = new Map() // tag -> group (including self, capped at 8)
-  const tagOf = (hex, blob) => `${hex}:${blob.blockOffset}`
+  const tagOf = (hex, blob) => (hex && blob && Number.isSafeInteger(blob.blockOffset) ? `${hex}:${blob.blockOffset}` : '')
   function setAlternates (group) {
     const capped = group.slice(0, 8)
     for (const a of capped) {
       const tag = tagOf(a.blobs, a.blob)
+      if (!tag) continue
       if (!alternates.has(tag) && alternates.size >= 4096) alternates.delete(alternates.keys().next().value)
       alternates.set(tag, capped)
     }
@@ -1333,6 +1353,19 @@ export async function createBlobs (ctx) {
   // with every block) is read the way `status()` reads `inflight`, and nothing decides on it. When another copy is
   // serving (`usingOtherCopy`), the numbers are that copy's. On a legacy shared slot they count the whole slot.
   function entryHealth (entry) {
+    if (!entry?.blobs || !entry?.blob) {
+      return {
+        open: false,
+        shared: false,
+        otherCopies: 0,
+        usingOtherCopy: false,
+        peers: 0,
+        wholePeers: 0,
+        lanPeers: 0,
+        rateBps: 0,
+        sources: 0
+      }
+    }
     const tag = tagOf(entry.blobs, entry.blob)
     const serving = failovers.get(tag)?.blobs || entry.blobs
     const core = blobCores.get(serving) || weakOwned.get(serving) || httpOwned.get(serving)?.core || blobSlots.find(s => s.key === serving)?.core
@@ -1397,6 +1430,7 @@ export async function createBlobs (ctx) {
     blobsKey,
     lastHttpViewAt: () => lastHttpViewAt,
     isOwnedBlob,
+    adoptOwned,
     resolveVideoKey,
     hydrateOwned,
     get server () { return server },

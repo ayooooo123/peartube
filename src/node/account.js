@@ -77,8 +77,7 @@ export async function createAccountSync (ctx) {
     if (!authPeers.has(conn)) {
       authPeers.add(conn)
       conn.once('close', () => { authPeers.delete(conn) })
-      const stream = accountStore.replicate(conn)
-      accountWakeup.addStream(stream)
+      ctx.replication.attachSecondaryStore(conn, accountStore, accountWakeup)
     }
     if (accountBee) {
       for (const session of accountWakeup.getSessions(accountBee.key, { discoveryKey: accountBee.discoveryKey })) {
@@ -133,11 +132,12 @@ export async function createAccountSync (ctx) {
   }
 
   async function initiateAuthOnConn (conn, force = false) {
-    const authKey = authKeyForSession()
-    if (!authKey || !accountStore || conn.destroyed || authPeers.has(conn) || !conn.remotePublicKey) return
+    const rawAuthKey = authKeyForSession()
+    if (!rawAuthKey || !accountStore || conn.destroyed || authPeers.has(conn) || !conn.remotePublicKey) return
+    const authKey = b4a.from(rawAuthKey)
     const localPub = ctx.net.swarm.keyPair.publicKey
     const remotePub = conn.remotePublicKey
-    if (!force && b4a.compare(localPub, remotePub) <= 0) return
+    if (!force && b4a.compare(localPub, remotePub) <= 0) { b4a.fill(authKey, 0); return }
     let ctrl = null
     try {
       ctrl = await openChannel(conn, {
@@ -168,6 +168,7 @@ export async function createAccountSync (ctx) {
       if (ack?.ok) attachReplicatedConn(conn)
     // ast-grep-ignore: js-no-empty-catch -- non-owner peers refuse or time out account auth
     } catch {} finally {
+      b4a.fill(authKey, 0)
       ctrl?.close()
     }
   }
@@ -228,6 +229,7 @@ export async function createAccountSync (ctx) {
     accountStore = null
     currentAccountKey = ''
     blindMirror = false
+    ctx.replication.detachSecondaryStore(st, wk)
     if (wk) wk.destroy()
     if (bee) await bee.close().catch(() => {})
     if (st) await st.close().catch(() => {})
@@ -247,17 +249,9 @@ export async function createAccountSync (ctx) {
 
     const storageOpts = isWorklet
       ? {
-          writeBufferSize: 4 * 1024 * 1024,
-          maxOpenFiles: 16,
-          maxBackgroundJobs: 2,
-          maxFileOpeningThreads: 2,
-          blockCache: false,
-          tableCacheIndexAndFilterBlocks: false,
-          topLevelIndexPinningTier: 0,
-          partitionPinningTier: 0,
-          unpartitionedPinningTier: 0,
-          optimizeFiltersForMemory: true,
-          treeCache: { maxSize: 128 }
+          writeBufferSize: 4 * 1024 * 1024, maxOpenFiles: 16, maxBackgroundJobs: 2, maxFileOpeningThreads: 2,
+          blockCache: false, tableCacheIndexAndFilterBlocks: false, topLevelIndexPinningTier: 0,
+          partitionPinningTier: 0, unpartitionedPinningTier: 0, optimizeFiltersForMemory: true, treeCache: { maxSize: 128 }
         }
       : undefined
     const coreStorage = new CoreStorage(accDir, storageOpts)
@@ -267,14 +261,35 @@ export async function createAccountSync (ctx) {
     currentAccountKey = targetAccKey
     blindMirror = canBlind
 
-    const ns = accountStore.namespace('account')
-    const probeLocal = ns.get({ name: 'local', active: false })
+    const legacyNs = accountStore.namespace('account')
+    const probeLocal = legacyNs.get({ name: 'local', active: false })
     await probeLocal.ready()
-    const localHex = b4a.toString(probeLocal.key, 'hex')
-    const hasLocal = probeLocal.length > 0
+    let localHex = b4a.toString(probeLocal.key, 'hex')
+    let hasLocal = probeLocal.length > 0
+    const legacyRef = await probeLocal.getUserData('referrer')
     await probeLocal.close()
+    const refHex = legacyRef ? b4a.toString(legacyRef, 'hex') : ''
 
     const founded = ctx.identity.foundedKey() || meta?.founded || ''
+    let ns = legacyNs
+    const legacyHasOtherFounder = Boolean(founded && idVault && founded !== idVault.channelKey)
+    let matchesLegacy = (!hasLocal && !refHex && !legacyHasOtherFounder) || refHex === targetAccKey || localHex === targetAccKey
+    if (!matchesLegacy && hasLocal && !refHex) {
+      const tb = legacyNs.get({ key: b4a.from(targetAccKey, 'hex'), active: false })
+      await tb.ready()
+      matchesLegacy = Boolean((await tb.getUserData('autobee/local')) || (await tb.getUserData('autobase/local')))
+      await tb.close()
+    }
+    if (!matchesLegacy) {
+      await legacyNs.close()
+      ns = accountStore.namespace(`account:${targetAccKey}`)
+      const probeNs = ns.get({ name: 'local', active: false })
+      await probeNs.ready()
+      localHex = b4a.toString(probeNs.key, 'hex')
+      hasLocal = probeNs.length > 0
+      await probeNs.close()
+    }
+
     const isExistingFounder = hasLocal && localHex === targetAccKey
     const isNewFounder = !hasLocal && !joinOpt && !ctx.opts.tracker && (!founded || founded === idVault.channelKey)
     const useFounder = Boolean(!canBlind && idVault && (isExistingFounder || isNewFounder))
@@ -324,6 +339,17 @@ export async function createAccountSync (ctx) {
       await bee.update()
     }
     await syncWriterCores()
+    if (accountWakeup && accountBee) {
+      const hint = [{ key: accountBee.local.key, length: accountBee.local.length }]
+      for (const session of accountWakeup.getSessions(accountBee.key, { discoveryKey: accountBee.discoveryKey })) {
+        for (const peer of session.peers) {
+          // ast-grep-ignore: js-no-empty-catch -- wakeup announce is best-effort
+          try { session.announce(peer, hint) } catch {}
+        }
+        // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
+        try { session.broadcastLookup() } catch {}
+      }
+    }
     notifyChange()
   }
 
@@ -442,23 +468,12 @@ export async function createAccountSync (ctx) {
     if (bee) {
       await applied(bee).catch(() => {})
       if (bee === accountBee) {
-        try {
-          for await (const _ of bee.view.createReadStream({ gte: b4a.from('a/'), lt: b4a.from('a/\xff') })) {
-            recordCount++
-          }
-        } catch {
-          recordCount = 0
-        }
+        try { for await (const _ of bee.view.createReadStream({ gte: b4a.from('a/'), lt: b4a.from('a/\xff') })) recordCount++ } catch { recordCount = 0 }
       }
     }
     return {
-      open: Boolean(accountBee),
-      writable: Boolean(accountBee && !blindMirror && (accountBee.writable || ctx.identity.idVault)),
-      blindMirror,
-      accountKey: currentAccountKey,
-      authenticatedPeers: authPeers.size,
-      recordCount,
-      lastSyncAt
+      open: Boolean(accountBee), writable: Boolean(accountBee && !blindMirror && (accountBee.writable || ctx.identity.idVault)),
+      blindMirror, accountKey: currentAccountKey, authenticatedPeers: authPeers.size, recordCount, lastSyncAt
     }
   }
 
@@ -470,21 +485,15 @@ export async function createAccountSync (ctx) {
     for (const item of pending) {
       if (!canFlush()) break
       const rec = item?.record
-      if (!rec || typeof rec !== 'object') {
-        if (item?.line) consumed.push(item.line)
-        continue
-      }
+      if (!rec || typeof rec !== 'object') { if (item?.line) consumed.push(item.line); continue }
       try {
         if (rec.type === 'put' && typeof rec.key === 'string') await put(rec.key, rec.value)
         else if (rec.type === 'del' && typeof rec.key === 'string') await del(rec.key)
         else if ((rec.type === 'watchProgress' || rec.type === 'history') && typeof (rec.entryKey || rec.key || rec.id) === 'string') {
           const entryKey = rec.entryKey || rec.key || rec.id
           await put(`watch:${entryKey}`, {
-            key: entryKey,
-            id: rec.id || entryKey,
-            positionMs: Number(rec.positionMs ?? rec.posMs) || 0,
-            durationMs: Number(rec.durationMs) || 0,
-            updatedAt: Number(rec.updatedAt || item.ts) || Date.now()
+            key: entryKey, id: rec.id || entryKey, positionMs: Number(rec.positionMs ?? rec.posMs) || 0,
+            durationMs: Number(rec.durationMs) || 0, updatedAt: Number(rec.updatedAt || item.ts) || Date.now()
           })
         }
         if (item?.line) consumed.push(item.line)
@@ -493,10 +502,7 @@ export async function createAccountSync (ctx) {
         if (err) continue
       }
     }
-    if (consumed.length > 0 && typeof clearSealedPending === 'function') {
-      clearSealedPending(consumed)
-      ctx.update()
-    }
+    if (consumed.length > 0 && typeof clearSealedPending === 'function') { clearSealedPending(consumed); ctx.update() }
   }
 
   function scheduleFlush () {
@@ -522,17 +528,8 @@ export async function createAccountSync (ctx) {
     open: () => serial(() => openUnlocked()),
     suspend: () => serial(() => closeUnlocked()),
     resume: () => serial(() => openUnlocked({ resuming: true })).then(() => (canFlush() ? scheduleFlush() : undefined)),
-    close: () => {
-      ctx.net.connListeners.delete(onPeerConnection)
-      return serial(() => closeUnlocked())
-    },
-    put,
-    del,
-    get,
-    mergePlan,
-    claimDevice,
-    state,
-    status,
+    close: () => { ctx.net.connListeners.delete(onPeerConnection); return serial(() => closeUnlocked()) },
+    put, del, get, mergePlan, claimDevice, state, status,
     onChange: fn => { changeListeners.add(fn); return () => changeListeners.delete(fn) }
   }
 }

@@ -7,28 +7,35 @@
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::api::{
     ALL_SOURCES, AcquireJob, CreatorSuggestion, DISCOVER_SOURCES, DISCOVER_TOPICS, DiscoverCreator,
-    DiscoverFeedError, DiscoverFollowRequest, DiscoverItem, MUSIC_DISCOVER_MOODS, SuggestedAlbum,
-    SuggestedArtist, SuggestedSong, format_duration, group_soulseek_candidates, is_web_url,
-    unwrap_peartube_add,
+    DiscoverFeedError, DiscoverFollowRequest, DiscoverItem, MUSIC_DISCOVER_MOODS, RumbleCandidate,
+    SoulseekAlbumGroup, SoundcloudCandidate, SuggestedAlbum, SuggestedArtist, SuggestedSong,
+    YoutubeCandidate, detect_direct_video_url, discover_source_label, format_duration,
+    group_soulseek_candidates, is_web_url, unwrap_peartube_add,
 };
 use crate::app::{DetailView, DiscoverItemStatus, DiscoverTab, PearTube};
 use crate::catalog::{AlbumTile, TrackRow, VideoTile, monogram, plural, sleeve_hash};
+use crate::external_api::{ExternalCandidate, ExternalSearchResult};
+use crate::external_ui::{
+    PearTubeSourceItem, collect_peartube_source_rows, format_candidate_detail_line,
+    format_counts_summary, format_search_warnings, is_p2p_magnet_candidate,
+    render_candidate_badges,
+};
 use crate::list::{column, format_bytes};
 use crate::music::TrackItem;
-use crate::sleeves::{album_sleeve, video_art, video_art_with_poster};
+use crate::sleeves::{album_sleeve, album_sleeve_with_cover, video_art, video_art_with_poster};
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BG, GLASS_BORDER, INK,
-    LINE, PEARL,
+    LINE, PEARL, WARN,
 };
 
 const CINEMA_TOPICS: &[&str] = &["Documentary", "Cinema", "Science", "History", "Tech"];
-const CINEMA_SEARCH_CHIPS: &[&str] = &["Documentary", "Sci-Fi", "Film Noir", "4K", "Classic", "Anime"];
 
 fn looks_like_peartube_link_or_key(s: &str) -> bool {
     let trimmed = s.trim();
@@ -76,7 +83,7 @@ impl PearTube {
                 .py_6()
                 .gap_7()
                 .child(self.render_discover_header(cx))
-                .child(self.render_discover_cinema_hero(cx))
+                .child(self.render_cinema_catalog(cx))
                 .child(self.render_network_channels_section(cx))
                 .child(self.render_discover_topics(CINEMA_TOPICS, cx))
                 .when(self.discover_active_topic.is_some(), |col| {
@@ -109,7 +116,7 @@ impl PearTube {
 
         let subtitle = match active {
             DiscoverTab::All => "Explore creators, live music previews, and PearTube channels across the swarm.",
-            DiscoverTab::Cinema => "Find films, series, and long-form cinema across other relays and local channels.",
+            DiscoverTab::Cinema => "Browse movies & series and play instantly via PearTube or configured streaming providers.",
             DiscoverTab::Videos => "Follow creators on YouTube, SoundCloud, and Rumble and save videos in one click.",
             DiscoverTab::Music => "Preview 30-second tracks, explore artists by mood, and fetch lossless copies in Search.",
         };
@@ -191,6 +198,9 @@ impl PearTube {
         let suggest_busy = self.discover_suggest_busy;
         let suggestions = self.discover_suggestions.clone();
         let show_dropdown = suggest_busy || !suggestions.is_empty();
+        let input_raw = self.discover_follow_input.read(cx).value().trim().to_string();
+        let direct_video = detect_direct_video_url(&input_raw).map(|src| (src, input_raw.clone()));
+        let direct_video_banner = direct_video.clone();
 
         v_flex()
             .gap_2p5()
@@ -208,13 +218,13 @@ impl PearTube {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(PEARL))
-                            .child("Find & follow a creator or channel"),
+                            .child("Find & follow a creator, or paste a video link"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("YouTube @handles · PearTube channels · SoundCloud · Rumble"),
+                            .child("YouTube · Rumble · Odysee · PeerTube · SoundCloud · PearTube"),
                     ),
             )
             .child(
@@ -231,17 +241,49 @@ impl PearTube {
                                     .cleanable(true),
                             ),
                     )
-                    .child(
-                        Button::new("disc-follow-submit")
-                            .primary()
+                    .when_some(direct_video, |row, (src, url)| {
+                        row.child(
+                            Button::new("disc-follow-watch-video")
+                                .primary()
+                                .icon(Icon::new(Lucide::Play))
+                                .label("Watch video")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.clear_creator_suggestions(cx);
+                                    this.discover_follow_input
+                                        .update(cx, |inp, cx| inp.set_value("", window, cx));
+                                    this.open_external_video(
+                                        url.clone(),
+                                        Some(src.to_string()),
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+                    .child({
+                        let has_video = direct_video_banner.is_some();
+                        let btn = Button::new("disc-follow-submit")
                             .disabled(busy)
                             .icon(Icon::new(Lucide::Plus))
-                            .label(if busy { "Following…" } else { "Follow" })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_discover_follow_input(window, cx);
-                            })),
-                    ),
+                            .label(if busy { "Following…" } else { "Follow" });
+                        let btn = if has_video { btn.ghost() } else { btn.primary() };
+                        btn.on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_discover_follow_input(window, cx);
+                        }))
+                    }),
             )
+            .when_some(direct_video_banner, |col, (src, _)| {
+                col.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(BRAND_HOVER))
+                        .child(format!(
+                            "{} video link detected — click Watch video to open player & chapters.",
+                            discover_source_label(src)
+                        )),
+                )
+            })
             // Elevated glass typeahead suggestion dropdown
             .when(show_dropdown, |this| {
                 this.child(self.render_creator_suggestions_dropdown(suggestions, suggest_busy, cx))
@@ -311,6 +353,10 @@ impl PearTube {
                     && self.is_discover_creator_followed(&sug.source, &sug.url, &sug.name);
                 let badge_label = if is_pt { "PearTube" } else { "YouTube" };
                 let sug_click = sug.clone();
+                let open_src = sug.source.clone();
+                let open_url = sug.url.clone();
+                let open_name = sug.name.clone();
+                let can_open_channel = !is_pt && !open_url.trim().is_empty();
                 let avatar_el: AnyElement = match self.discover_thumbs.get(&sug.avatar_url).cloned() {
                     Some(image) => div()
                         .flex_none()
@@ -352,10 +398,23 @@ impl PearTube {
                     .hover(|s| s.bg(hsla(0., 0., 1., 0.04)))
                     .child(
                         h_flex()
+                            .id(SharedString::from(format!("disc-sug-open-{idx}")))
                             .flex_1()
                             .min_w_0()
                             .items_center()
                             .gap_3()
+                            .when(can_open_channel, |el| {
+                                el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                    this.clear_creator_suggestions(cx);
+                                    this.open_creator_channel(
+                                        open_src.clone(),
+                                        open_url.clone(),
+                                        open_name.clone(),
+                                        None,
+                                        cx,
+                                    );
+                                }))
+                            })
                             .child(avatar_el)
                             .child(
                                 v_flex()
@@ -468,81 +527,6 @@ impl PearTube {
                                 }
                             }))
                             .child(topic)
-                    })),
-            )
-    }
-
-    // ---- DiscoverTab::Cinema hero ----
-
-    fn render_discover_cinema_hero(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .p_5()
-            .gap_4()
-            .rounded(px(18.))
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(GLASS_BORDER)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_start()
-                    .flex_wrap()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(Icon::new(Lucide::Film).with_size(px(16.)).text_color(rgb(BRAND_HOVER)))
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(PEARL))
-                                            .child("Find movies & shows on other relays"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(DIM))
-                                    .child("Search titles, IMDb IDs, or genres across connected PearTube relays without leaving the app."),
-                            ),
-                    )
-                    .child(
-                        Button::new("cinema-open-search")
-                            .primary()
-                            .small()
-                            .icon(Icon::new(Lucide::Search))
-                            .label("Search relays")
-                            .on_click(cx.listener(|this, _, window, cx| this.focus_search(window, cx))),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .children(CINEMA_SEARCH_CHIPS.iter().enumerate().map(|(idx, &chip)| {
-                        let q = chip.to_string();
-                        div()
-                            .id(SharedString::from(format!("cinema-chip-{idx}")))
-                            .px_3()
-                            .py_1()
-                            .rounded(px(99.))
-                            .bg(rgb(CARD_ELEVATED))
-                            .border_1()
-                            .border_color(GLASS_BORDER)
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(INK))
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(rgb(BRAND)).text_color(rgb(PEARL)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.search_for_artist(q.clone(), window, cx);
-                            }))
-                            .child(chip)
                     })),
             )
     }
@@ -1181,12 +1165,17 @@ impl PearTube {
         let is_active = !in_browse && active_creator == Some(creator.id.as_str());
         let select_id = creator.id.clone();
         let remove_id = creator.id.clone();
+        let ch_source = creator.source.clone();
+        let ch_url = creator.url.clone();
+        let ch_id = creator.id.clone();
         let label = creator.display_name().to_string();
+        let ch_name = label.clone();
+        let avatar_img = self.discover_thumbs.get(&creator.avatar).cloned();
         h_flex()
             .id(SharedString::from(format!("disc-creator-pill-{idx}")))
             .items_center()
-            .gap_1()
-            .pl_3()
+            .gap_1p5()
+            .pl_2()
             .pr_1p5()
             .py_1()
             .rounded(px(99.))
@@ -1194,17 +1183,52 @@ impl PearTube {
             .border_1()
             .border_color(if is_active { rgb(BRAND) } else { rgb(LINE) })
             .child(
+                h_flex()
+                    .id(SharedString::from(format!("disc-creator-open-{idx}")))
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(BRAND_HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_creator_channel(
+                            ch_source.clone(),
+                            ch_url.clone(),
+                            ch_name.clone(),
+                            Some(ch_id.clone()),
+                            cx,
+                        );
+                    }))
+                    .when_some(avatar_img, |row, image| {
+                        row.child(
+                            div()
+                                .size(px(18.))
+                                .rounded(px(99.))
+                                .overflow_hidden()
+                                .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                            .text_color(if is_active { rgb(INK) } else { rgb(PEARL) })
+                            .child(label),
+                    ),
+            )
+            .child(
                 div()
                     .id(SharedString::from(format!("disc-creator-sel-{idx}")))
+                    .px_1()
+                    .rounded(px(99.))
                     .text_xs()
-                    .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                    .text_color(if is_active { rgb(INK) } else { rgb(DIM) })
+                    .text_color(if is_active { rgb(BRAND) } else { rgb(DIM) })
                     .cursor_pointer()
                     .hover(|s| s.text_color(rgb(INK)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_discover_creator_filter(Some(select_id.clone()), cx);
+                        let next = if is_active { None } else { Some(select_id.clone()) };
+                        this.set_discover_creator_filter(next, cx);
                     }))
-                    .child(label),
+                    .child(Icon::new(Lucide::SlidersHorizontal).size(px(11.))),
             )
             .child(
                 div()
@@ -1301,7 +1325,7 @@ impl PearTube {
 
         let empty_msg: Option<&'static str> = if loading && items.is_empty() {
             Some(if in_browse {
-                "Browsing YouTube, SoundCloud, and Rumble…"
+                "Browsing YouTube, SoundCloud, Rumble, Odysee, and PeerTube…"
             } else {
                 "Loading your creator feed…"
             })
@@ -1309,7 +1333,7 @@ impl PearTube {
             if in_browse {
                 Some("No items found for this topic and source filter.")
             } else if self.discover_creators.is_empty() {
-                Some("Follow a YouTube, SoundCloud, or Rumble creator above — or pick a topic chip to browse.")
+                Some("Follow a YouTube, SoundCloud, Rumble, Odysee, or PeerTube creator above — or pick a topic chip to browse.")
             } else {
                 Some("No recent items from the selected creators.")
             }
@@ -1381,37 +1405,140 @@ impl PearTube {
         creators: Vec<DiscoverCreator>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        h_flex()
+        v_flex()
             .gap_2()
-            .flex_wrap()
-            .children(creators.into_iter().take(8).enumerate().map(|(idx, creator)| {
-                let followed = creator.followed == Some(true)
-                    || self.is_discover_creator_followed(&creator.source, &creator.url, &creator.name);
-                let req = DiscoverFollowRequest::from_creator(&creator);
-                let label = creator.display_name().to_string();
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(DIM))
+                    .child("CHANNELS"),
+            )
+            .child(
                 h_flex()
-                    .id(SharedString::from(format!("disc-sugg-{idx}")))
+                    .gap_3()
+                    .flex_wrap()
+                    .children(creators.into_iter().take(12).enumerate().map(|(idx, creator)| {
+                        self.render_suggested_creator_card(idx, creator, cx)
+                    })),
+            )
+    }
+
+    fn render_suggested_creator_card(
+        &self,
+        idx: usize,
+        creator: DiscoverCreator,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let followed = creator.followed == Some(true)
+            || self.is_discover_creator_followed(&creator.source, &creator.url, &creator.name);
+        let req = DiscoverFollowRequest::from_creator(&creator);
+        let label = creator.display_name().to_string();
+        let src_label = creator.source_label();
+        let ch_src = creator.source.clone();
+        let ch_url = creator.url.clone();
+        let ch_name = label.clone();
+        let ch_id = (!creator.id.is_empty()).then(|| creator.id.clone());
+        let can_open = !ch_url.is_empty() || ch_id.is_some();
+        let mut sub_parts = vec![src_label.to_string()];
+        if let Some(subs) = creator.subscriber_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sub_parts.push(subs.to_string());
+        } else if !creator.handle.trim().is_empty() {
+            sub_parts.push(creator.handle.trim().to_string());
+        }
+        let subtitle = sub_parts.join(" · ");
+
+        let avatar_el: AnyElement = match self.discover_thumbs.get(&creator.avatar).cloned() {
+            Some(image) => img(image)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(BG))
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(PEARL))
+                .child(monogram(&label))
+                .into_any_element(),
+        };
+
+        h_flex()
+            .id(SharedString::from(format!("disc-sugg-{idx}")))
+            .w(px(300.))
+            .items_center()
+            .justify_between()
+            .gap_2p5()
+            .p_2p5()
+            .rounded(px(14.))
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(rgb(LINE))
+            .hover(|s| if can_open { s.border_color(rgb(BRAND)) } else { s })
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("disc-sugg-open-{idx}")))
+                    .flex_1()
+                    .min_w_0()
                     .items_center()
-                    .gap_2()
-                    .pl_3()
-                    .pr_1p5()
-                    .py_1()
-                    .rounded(px(99.))
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(label))
+                    .gap_2p5()
+                    .when(can_open, |el| {
+                        el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_creator_channel(
+                                ch_src.clone(),
+                                ch_url.clone(),
+                                ch_name.clone(),
+                                ch_id.clone(),
+                                cx,
+                            );
+                        }))
+                    })
                     .child(
-                        Button::new(SharedString::from(format!("disc-sugg-follow-{idx}")))
-                            .ghost()
-                            .small()
-                            .disabled(followed || self.discover_follow_busy)
-                            .label(if followed { "Following" } else { "Follow" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.follow_discover_creator(req.clone(), false, cx);
-                            })),
+                        div()
+                            .flex_none()
+                            .size(px(38.))
+                            .rounded(px(99.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .child(avatar_el),
                     )
-            }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(INK))
+                                    .truncate()
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(
+                Button::new(SharedString::from(format!("disc-sugg-follow-{idx}")))
+                    .ghost()
+                    .small()
+                    .disabled(followed || self.discover_follow_busy)
+                    .label(if followed { "Following" } else { "Follow" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.follow_discover_creator(req.clone(), false, cx);
+                    })),
+            )
     }
 
     fn render_discover_card_thumb(&self, item: &DiscoverItem, width: f32, height: f32) -> Div {
@@ -1482,6 +1609,24 @@ impl PearTube {
         let card_width = 452.0_f32;
         let thumb_height = 184.0_f32;
 
+        let thumb_url = item.url.clone();
+        let thumb_src = Some(item.source.clone());
+        let title_url = item.url.clone();
+        let title_src = Some(item.source.clone());
+        let watch_url = item.url.clone();
+        let watch_src = Some(item.source.clone());
+        let ch_source = item.source.clone();
+        let ch_url = if !item.creator_url.trim().is_empty() {
+            item.creator_url.clone()
+        } else if item.source.eq_ignore_ascii_case("youtube") {
+            item.url.clone()
+        } else {
+            String::new()
+        };
+        let ch_name = item.creator_name.clone();
+        let ch_id = (!item.creator_id.trim().is_empty()).then(|| item.creator_id.clone());
+        let can_open_creator = !ch_url.trim().is_empty() || ch_id.is_some();
+
         v_flex()
             .id(SharedString::from(format!("disc-card-{idx}-{}", item.id)))
             .w(px(card_width))
@@ -1490,7 +1635,15 @@ impl PearTube {
             .border_1()
             .border_color(rgb(LINE))
             .overflow_hidden()
-            .child(self.render_discover_card_thumb(&item, card_width, thumb_height))
+            .child(
+                div()
+                    .id(SharedString::from(format!("disc-card-thumb-{idx}")))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_external_video(thumb_url.clone(), thumb_src.clone(), false, window, cx);
+                    }))
+                    .child(self.render_discover_card_thumb(&item, card_width, thumb_height)),
+            )
             .child(
                 v_flex()
                     .p_3p5()
@@ -1502,12 +1655,26 @@ impl PearTube {
                             .gap_2()
                             .child(
                                 div()
+                                    .id(SharedString::from(format!("disc-card-creator-{idx}")))
                                     .flex_1()
                                     .min_w_0()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(DIM))
                                     .truncate()
+                                    .when(can_open_creator, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.text_color(rgb(BRAND)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_creator_channel(
+                                                    ch_source.clone(),
+                                                    ch_url.clone(),
+                                                    ch_name.clone(),
+                                                    ch_id.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                    })
                                     .child(item.creator_name.clone()),
                             )
                             .when(can_follow_creator, |row| {
@@ -1525,10 +1692,16 @@ impl PearTube {
                     )
                     .child(
                         div()
+                            .id(SharedString::from(format!("disc-card-title-{idx}")))
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(INK))
                             .truncate()
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(BRAND_HOVER)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_external_video(title_url.clone(), title_src.clone(), false, window, cx);
+                            }))
                             .child(item.title.clone()),
                     )
                     .child(
@@ -1536,6 +1709,22 @@ impl PearTube {
                             .items_center()
                             .gap_2()
                             .pt_1()
+                            .child(
+                                Button::new(SharedString::from(format!("disc-watch-{idx}")))
+                                    .primary()
+                                    .small()
+                                    .icon(Icon::new(Lucide::Play))
+                                    .label("Watch")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_external_video(
+                                            watch_url.clone(),
+                                            watch_src.clone(),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
                             .child(match status {
                                 DiscoverItemStatus::InLibrary => Button::new(SharedString::from(format!("disc-add-{idx}")))
                                     .ghost()
@@ -1544,11 +1733,12 @@ impl PearTube {
                                     .icon(Icon::new(Lucide::Check).text_color(rgb(ACCENT)))
                                     .label("In library"),
                                 DiscoverItemStatus::Adding => Button::new(SharedString::from(format!("disc-add-{idx}")))
+                                    .ghost()
                                     .small()
                                     .disabled(true)
                                     .label("Adding…"),
                                 DiscoverItemStatus::Available => Button::new(SharedString::from(format!("disc-add-{idx}")))
-                                    .primary()
+                                    .ghost()
                                     .small()
                                     .icon(Icon::new(Lucide::Plus))
                                     .label("Add to PearTube")
@@ -1706,118 +1896,586 @@ impl PearTube {
         let query = trimmed.to_lowercase();
 
         if trimmed.is_empty() {
-            let sample_artists: Vec<String> = self
-                .catalog
-                .artists
-                .iter()
-                .filter(|a| !a.name.is_empty() && a.name != "Unknown artist")
-                .take(8)
-                .map(|a| a.name.clone())
-                .collect();
-
-            return column()
-                .py_8()
-                .gap_4()
-                .child(div().text_lg().font_weight(FontWeight::BOLD).child("Search your library, sources, and other relays"))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(DIM))
-                        .child("Type in the search bar to filter your library, or press Enter to ask your sources and other relays."),
-                )
-                .when(!sample_artists.is_empty(), |this| {
-                    this.child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .children(sample_artists.into_iter().enumerate().map(|(idx, name)| {
-                                let q = name.clone();
-                                div()
-                                    .id(SharedString::from(format!("search-hint-chip-{idx}")))
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded(px(99.))
-                                    .bg(rgb(CARD))
-                                    .border_1()
-                                    .border_color(rgb(LINE))
-                                    .text_sm()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(CARD_ELEVATED)))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.search_for_artist(q.clone(), window, cx);
-                                    }))
-                                    .child(name)
-                            })),
-                    )
-                })
-                .into_any_element();
+            return self.render_search_empty(cx);
         }
 
         let web_link = looks_like_web_link(trimmed);
         let is_pt_link = looks_like_peartube_link_or_key(trimmed);
         let is_any_link = web_link.is_some() || is_pt_link;
-        let link_str = trimmed.to_string();
+        let ask_query = trimmed.to_string();
 
-        let matched_albums: Vec<&AlbumTile> = self
+        // Collect ranked matches across Library, Movies & TV Catalog, and External Videos
+        let (matched_albums, matched_tracks, matched_ms, matched_clips) =
+            self.rank_library_matches(trimmed);
+        let ranked_catalog = self.rank_catalog_matches(trimmed);
+        let ranked_videos = self.rank_search_videos(trimmed);
+
+        let did_you_mean = if is_any_link {
+            None
+        } else {
+            let mut pool: Vec<String> = Vec::with_capacity(48);
+            for v in matched_ms.iter().take(6) {
+                pool.push(v.title.clone());
+            }
+            for a in matched_albums.iter().take(6) {
+                pool.push(a.album.clone());
+                if !a.artist.is_empty() {
+                    pool.push(a.artist.clone());
+                }
+            }
+            for c in ranked_catalog.iter().take(10) {
+                pool.push(c.0.title.clone());
+            }
+            for v in ranked_videos.iter().take(8) {
+                if !v.0.creator_name.is_empty() {
+                    pool.push(v.0.creator_name.clone());
+                }
+            }
+            crate::search_rank::did_you_mean(trimmed, &pool)
+        };
+
+        let top_result = if is_any_link {
+            None
+        } else {
+            self.select_desktop_top_result(trimmed, &matched_ms, &matched_albums, &ranked_catalog, &ranked_videos)
+        };
+
+        // Score primary sections so the strongest matching category leads on Desktop too
+        let lib_score = matched_ms
+            .first()
+            .map(|v| crate::search_rank::text_relevance(trimmed, &v.title, "") + 18.0)
+            .unwrap_or(0.0)
+            .max(
+                matched_albums
+                    .first()
+                    .map(|a| crate::search_rank::text_relevance(trimmed, &a.album, &a.artist) + 16.0)
+                    .unwrap_or(0.0),
+            )
+            .max(
+                matched_tracks
+                    .first()
+                    .map(|t| crate::search_rank::text_relevance(trimmed, &t.track_name, &t.artist) + 14.0)
+                    .unwrap_or(0.0),
+            )
+            .max(
+                matched_clips
+                    .first()
+                    .map(|v| crate::search_rank::text_relevance(trimmed, &v.title, "") + 14.0)
+                    .unwrap_or(0.0),
+            );
+        let cat_score = ranked_catalog.first().map(|(_, s)| *s).unwrap_or(0.0);
+        let vid_score = ranked_videos.first().map(|(_, s)| *s).unwrap_or(0.0);
+        let mut section_order: [(&'static str, f64); 3] = [
+            ("library", lib_score),
+            ("catalog", cat_score),
+            ("videos", vid_score),
+        ];
+        section_order.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let ranked_vid_items: Vec<DiscoverItem> = ranked_videos.into_iter().map(|(v, _)| v).collect();
+
+        let mut col = column()
+            .py_6()
+            .gap_6()
+            .child(self.render_search_link_cards(web_link, is_pt_link, trimmed, cx));
+
+        if let Some(suggestion) = did_you_mean {
+            col = col.child(self.render_search_did_you_mean(suggestion, cx));
+        }
+        if let Some(hero) = top_result {
+            col = col.child(self.render_search_top_result(hero, cx));
+        }
+
+        if is_any_link {
+            return col
+                .child(self.render_search_library_ranked(
+                    trimmed,
+                    &matched_albums,
+                    &matched_tracks,
+                    &matched_ms,
+                    &matched_clips,
+                    cx,
+                ))
+                .into_any_element();
+        }
+
+        for (kind, _) in section_order {
+            match kind {
+                "library" => {
+                    col = col.child(self.render_search_library_ranked(
+                        trimmed,
+                        &matched_albums,
+                        &matched_tracks,
+                        &matched_ms,
+                        &matched_clips,
+                        cx,
+                    ));
+                }
+                "catalog" => {
+                    col = col.child(self.render_catalog_search_section(trimmed, cx));
+                }
+                "videos" => {
+                    if !ranked_vid_items.is_empty() {
+                        col = col.child(self.render_search_top_videos_section(&ranked_vid_items, cx));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let _ = query;
+        col.child(self.render_unified_streams_section(trimmed, cx))
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap_6()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.render_sources_section(trimmed, ask_query.clone(), cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.render_other_relays_section(trimmed, ask_query, cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn rank_library_matches(
+        &self,
+        trimmed: &str,
+    ) -> (Vec<&AlbumTile>, Vec<&TrackRow>, Vec<&VideoTile>, Vec<&VideoTile>) {
+        let mut albums: Vec<(&AlbumTile, f64)> = self
             .catalog
             .albums
             .iter()
-            .filter(|a| {
-                a.album.to_lowercase().contains(&query)
-                    || a.artist.to_lowercase().contains(&query)
-                    || a.title.to_lowercase().contains(&query)
+            .filter_map(|a| {
+                let s1 = crate::search_rank::text_relevance(trimmed, &a.album, &a.artist);
+                let s2 = crate::search_rank::text_relevance(trimmed, &a.artist, &a.album) * 0.92;
+                let s3 = crate::search_rank::text_relevance(trimmed, &a.title, &a.artist);
+                let score = s1.max(s2).max(s3);
+                (score >= 28.0).then_some((a, score))
             })
-            .take(12)
             .collect();
+        albums.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        let matched_tracks: Vec<&TrackRow> = self
+        let mut tracks: Vec<(&TrackRow, f64)> = self
             .catalog
             .tracks
             .iter()
-            .filter(|t| {
-                t.track_name.to_lowercase().contains(&query)
-                    || t.artist.to_lowercase().contains(&query)
-                    || t.album_title.to_lowercase().contains(&query)
+            .filter_map(|t| {
+                let sec = format!("{} {}", t.artist, t.album_title);
+                let score = crate::search_rank::text_relevance(trimmed, &t.track_name, &sec);
+                (score >= 30.0).then_some((t, score))
             })
-            .take(24)
             .collect();
-        let track_items: std::sync::Arc<[TrackItem]> = matched_tracks
-            .iter()
-            .map(|r| TrackItem::from_track_row(r))
-            .collect::<Vec<_>>()
-            .into();
+        tracks.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        let matched_ms: Vec<&VideoTile> = self
+        let q_low = trimmed.to_lowercase();
+        let mut ms: Vec<(&VideoTile, f64)> = self
             .catalog
             .movies
             .iter()
             .chain(self.catalog.series.iter())
-            .filter(|v| {
-                v.title.to_lowercase().contains(&query)
-                    || v.imdb.as_deref().is_some_and(|i| i.to_lowercase().contains(&query))
+            .filter_map(|v| {
+                let imdb_hit = v
+                    .imdb
+                    .as_deref()
+                    .is_some_and(|i| i.to_lowercase().contains(&q_low));
+                let score = if imdb_hit {
+                    110.0
+                } else {
+                    crate::search_rank::text_relevance(trimmed, &v.title, "")
+                };
+                (score >= 28.0).then_some((v, score))
             })
-            .take(12)
             .collect();
+        ms.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        let matched_clips: Vec<&VideoTile> = self
+        let mut clips: Vec<(&VideoTile, f64)> = self
             .catalog
             .clips
             .iter()
-            .filter(|v| v.title.to_lowercase().contains(&query))
-            .take(12)
+            .filter_map(|v| {
+                let score = crate::search_rank::text_relevance(trimmed, &v.title, "");
+                (score >= 28.0).then_some((v, score))
+            })
+            .collect();
+        clips.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        (
+            albums.into_iter().take(12).map(|(a, _)| a).collect(),
+            tracks.into_iter().take(24).map(|(t, _)| t).collect(),
+            ms.into_iter().take(12).map(|(v, _)| v).collect(),
+            clips.into_iter().take(12).map(|(v, _)| v).collect(),
+        )
+    }
+
+    fn rank_catalog_matches(&self, trimmed: &str) -> Vec<(&crate::external_api::CatalogBrowseItem, f64)> {
+        let cat = &self.external_catalog;
+        if !cat.search_query.eq_ignore_ascii_case(trimmed) {
+            return Vec::new();
+        }
+        let mut scored: Vec<(&crate::external_api::CatalogBrowseItem, f64)> = cat
+            .search_movies
+            .iter()
+            .chain(cat.search_series.iter())
+            .enumerate()
+            .map(|(idx, item)| {
+                let yr = item.year.map(|y| y.to_string()).unwrap_or_default();
+                let rel = crate::search_rank::text_relevance(trimmed, &item.title, &yr);
+                let base_rel = if rel > 0.0 {
+                    rel
+                } else {
+                    (30.0 - (idx as f64) * 2.0).max(14.0)
+                };
+                let pop = crate::search_rank::catalog_popularity_bonus(
+                    (!item.rating.is_empty()).then_some(item.rating.as_str()),
+                    !item.poster.is_empty(),
+                    !item.backdrop.is_empty(),
+                    item.year,
+                    item.in_library,
+                    item.saved_locally,
+                );
+                (item, base_rel + pop - (idx as f64) * 0.45)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored
+    }
+
+    fn rank_search_videos(&self, trimmed: &str) -> Vec<(DiscoverItem, f64)> {
+        if self.search_video_browse_query != trimmed {
+            return Vec::new();
+        }
+        let Some(browse) = self.search_video_browse.as_ref() else {
+            return Vec::new();
+        };
+        let mut scored: Vec<(DiscoverItem, f64)> = browse
+            .items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let rel = crate::search_rank::text_relevance(trimmed, &item.title, &item.creator_name);
+                let base_rel = if rel > 0.0 {
+                    rel
+                } else {
+                    (32.0 - (idx as f64) * 1.5).max(16.0)
+                };
+                let mut bonus = 0.0;
+                if !item.thumbnail.is_empty() {
+                    bonus += 4.0;
+                }
+                if item.duration.unwrap_or(0) >= 60 {
+                    bonus += 3.0;
+                }
+                if item.in_library {
+                    bonus += 8.0;
+                }
+                (item.clone(), base_rel + bonus - (idx as f64) * 0.35)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored
+    }
+
+    fn select_desktop_top_result(
+        &self,
+        trimmed: &str,
+        matched_ms: &[&VideoTile],
+        matched_albums: &[&AlbumTile],
+        ranked_catalog: &[(&crate::external_api::CatalogBrowseItem, f64)],
+        ranked_videos: &[(DiscoverItem, f64)],
+    ) -> Option<DesktopTopResult> {
+        let mut best: Option<(f64, DesktopTopResult)> = None;
+        let mut consider = |score: f64, cand: DesktopTopResult| {
+            if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                best = Some((score, cand));
+            }
+        };
+
+        if let Some(tile) = matched_ms.first() {
+            let rel = crate::search_rank::text_relevance(trimmed, &tile.title, "");
+            if rel >= 45.0 {
+                consider(rel + 18.0, DesktopTopResult::LibraryVideo((*tile).clone()));
+            }
+        }
+        if let Some(alb) = matched_albums.first() {
+            let rel = crate::search_rank::text_relevance(trimmed, &alb.album, &alb.artist);
+            if rel >= 45.0 {
+                consider(rel + 16.0, DesktopTopResult::LibraryAlbum((*alb).clone()));
+            }
+        }
+        if let Some((cat, score)) = ranked_catalog.first() {
+            let yr = cat.year.map(|y| y.to_string()).unwrap_or_default();
+            let rel = crate::search_rank::text_relevance(trimmed, &cat.title, &yr);
+            if rel >= 40.0 {
+                consider(*score, DesktopTopResult::Catalog((*cat).clone()));
+            }
+        }
+        if let Some((vid, score)) = ranked_videos.first() {
+            let rel = crate::search_rank::text_relevance(trimmed, &vid.title, &vid.creator_name);
+            if rel >= 45.0 {
+                consider(*score, DesktopTopResult::Video(vid.clone()));
+            }
+        }
+        best.map(|(_, r)| r)
+    }
+
+    fn render_search_did_you_mean(&self, suggestion: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let apply_q = suggestion.clone();
+        h_flex()
+            .id("search-did-you-mean")
+            .items_center()
+            .gap_2()
+            .px_3p5()
+            .py_2()
+            .rounded(px(99.))
+            .bg(rgb(CARD_ELEVATED))
+            .border_1()
+            .border_color(rgb(BRAND))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(CARD)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.search_for_artist(apply_q.clone(), window, cx);
+            }))
+            .child(Icon::new(Lucide::Search).small().text_color(rgb(BRAND)))
+            .child(div().text_sm().text_color(rgb(DIM)).child("Did you mean"))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(BRAND))
+                    .child(suggestion),
+            )
+            .child(Icon::new(Lucide::ChevronRight).small().text_color(rgb(BRAND)))
+    }
+
+    fn render_search_top_result(&self, hero: DesktopTopResult, cx: &mut Context<Self>) -> Div {
+        let (badge, title, subtitle, action_label) = match &hero {
+            DesktopTopResult::LibraryVideo(tile) => {
+                let kind = match tile.kind {
+                    crate::catalog::VideoKind::Series => "In Your Library · TV",
+                    crate::catalog::VideoKind::Movie => "In Your Library · Movie",
+                    crate::catalog::VideoKind::Clip => "In Your Library · Clip",
+                };
+                (kind.to_string(), tile.title.clone(), tile.subtitle_line(format_bytes), "Open")
+            }
+            DesktopTopResult::LibraryAlbum(alb) => (
+                "In Your Library · Album".to_string(),
+                alb.album.clone(),
+                alb.artist.clone(),
+                "Open",
+            ),
+            DesktopTopResult::Catalog(cat) => {
+                let kind = if cat.media_type == "series" { "TV Show" } else { "Movie" };
+                let badge = if !cat.rating.is_empty() {
+                    format!("{kind} · ★ {}", cat.rating)
+                } else {
+                    kind.to_string()
+                };
+                let sub = cat
+                    .year
+                    .map(|y| format!("{y} · {kind}"))
+                    .unwrap_or_else(|| kind.to_string());
+                let action = if cat.media_type == "series" { "Episodes" } else { "Open" };
+                (badge, cat.title.clone(), sub, action)
+            }
+            DesktopTopResult::Video(vid) => {
+                let badge = vid.source_label().to_string();
+                let dur = vid.duration.filter(|&d| d > 0).map(format_duration);
+                let sub = match (!vid.creator_name.is_empty(), dur) {
+                    (true, Some(d)) => format!("{} · {d}", vid.creator_name),
+                    (true, None) => vid.creator_name.clone(),
+                    (false, Some(d)) => d,
+                    (false, None) => String::new(),
+                };
+                (badge, vid.title.clone(), sub, "Watch")
+            }
+        };
+
+        let hero_click = hero.clone();
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(BRAND))
+                    .child("TOP RESULT"),
+            )
+            .child(
+                h_flex()
+                    .id("search-top-result-hero")
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .p_4()
+                    .rounded(px(14.))
+                    .bg(rgb(CARD_ELEVATED))
+                    .border_1()
+                    .border_color(rgb(BRAND))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| match &hero_click {
+                        DesktopTopResult::LibraryVideo(tile) => {
+                            this.open_detail(DetailView::Title(tile.key.clone()), cx);
+                        }
+                        DesktopTopResult::LibraryAlbum(alb) => {
+                            this.open_detail(DetailView::Album(alb.key.clone()), cx);
+                        }
+                        DesktopTopResult::Catalog(cat) => {
+                            this.open_catalog_title(cat.imdb_id.clone(), cat.media_type.clone(), cx);
+                        }
+                        DesktopTopResult::Video(vid) => {
+                            this.open_external_video(
+                                vid.url.clone(),
+                                Some(vid.source.clone()),
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ACCENT))
+                                    .child(badge),
+                            )
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .when(!subtitle.is_empty(), |col| {
+                                col.child(div().text_sm().text_color(rgb(DIM)).truncate().child(subtitle))
+                            }),
+                    )
+                    .child(
+                        Button::new("search-top-result-cta")
+                            .primary()
+                            .small()
+                            .label(action_label)
+                            .on_click(cx.listener(move |this, _, window, cx| match &hero {
+                                DesktopTopResult::LibraryVideo(tile) => {
+                                    this.open_detail(DetailView::Title(tile.key.clone()), cx);
+                                }
+                                DesktopTopResult::LibraryAlbum(alb) => {
+                                    this.open_detail(DetailView::Album(alb.key.clone()), cx);
+                                }
+                                DesktopTopResult::Catalog(cat) => {
+                                    this.open_catalog_title(cat.imdb_id.clone(), cat.media_type.clone(), cx);
+                                }
+                                DesktopTopResult::Video(vid) => {
+                                    this.open_external_video(
+                                        vid.url.clone(),
+                                        Some(vid.source.clone()),
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
+            )
+    }
+
+    fn render_search_top_videos_section(&self, rows: &[DiscoverItem], cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_3()
+            .pt_4()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("Videos ({})", rows.len())),
+            )
+            .child(self.render_odysee_peertube_results(rows.iter().take(6).cloned().collect(), cx))
+    }
+
+    fn render_search_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+        let sample_artists: Vec<String> = self
+            .catalog
+            .artists
+            .iter()
+            .filter(|a| !a.name.is_empty() && a.name != "Unknown artist")
+            .take(8)
+            .map(|a| a.name.clone())
             .collect();
 
-        let any_local = !matched_albums.is_empty()
-            || !matched_tracks.is_empty()
-            || !matched_ms.is_empty()
-            || !matched_clips.is_empty();
-
-        let ask_query = trimmed.to_string();
-
         column()
-            .py_6()
-            .gap_6()
+            .py_8()
+            .gap_4()
+            .child(div().text_lg().font_weight(FontWeight::BOLD).child("Search your library, streams, magnets, and relays"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(DIM))
+                    .child("Type a title, episode (e.g. Breaking Bad S01E02), or IMDb ID and press Enter to search PearTube P2P, magnet index, and external sources."),
+            )
+            .when(!sample_artists.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .children(sample_artists.into_iter().enumerate().map(|(idx, name)| {
+                            let q = name.clone();
+                            div()
+                                .id(SharedString::from(format!("search-hint-chip-{idx}")))
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(99.))
+                                .bg(rgb(CARD))
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .text_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(CARD_ELEVATED)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.search_for_artist(q.clone(), window, cx);
+                                }))
+                                .child(name)
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_search_link_cards(
+        &self,
+        web_link: Option<String>,
+        is_pt_link: bool,
+        trimmed: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let link_str = trimmed.to_string();
+        v_flex()
+            .gap_3()
             .when_some(web_link, |this, target| {
+                let detected_source = detect_direct_video_url(&target);
+                let heading = match detected_source {
+                    Some(src) => format!("{} video link", discover_source_label(src)),
+                    None => "Web or media link".to_string(),
+                };
+                let watch_source = detected_source.map(str::to_string);
+                let target_watch = target.clone();
                 let target_click = target.clone();
                 this.child(
                     h_flex()
@@ -1834,18 +2492,40 @@ impl PearTube {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_0p5()
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Web or media link"))
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(heading))
                                 .child(div().text_xs().text_color(rgb(DIM)).truncate().child(target)),
                         )
                         .child(
-                            Button::new("search-identify-web-link")
-                                .primary()
-                                .small()
-                                .label("Identify & save")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.search.update(cx, |inp, cx| inp.set_value("", window, cx));
-                                    this.open_add_modal_with_url(target_click.clone(), window, cx);
-                                })),
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("search-watch-web-link")
+                                        .primary()
+                                        .small()
+                                        .icon(Icon::new(Lucide::Play))
+                                        .label("Watch video")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_external_video(
+                                                target_watch.clone(),
+                                                watch_source.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("search-identify-web-link")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(Lucide::Plus))
+                                        .label("Add to library")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.search.update(cx, |inp, cx| inp.set_value("", window, cx));
+                                            this.open_add_modal_with_url(target_click.clone(), window, cx);
+                                        })),
+                                ),
                         ),
                 )
             })
@@ -1866,7 +2546,7 @@ impl PearTube {
                                 .min_w_0()
                                 .gap_0p5()
                                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("PearTube link or channel key"))
-                                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(link_str.clone())),
+                                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(link_str)),
                         )
                         .child(
                             Button::new("search-open-link")
@@ -1880,172 +2560,489 @@ impl PearTube {
                         ),
                 )
             })
+    }
+
+    fn render_search_library_ranked(
+        &self,
+        trimmed: &str,
+        matched_albums: &[&AlbumTile],
+        matched_tracks: &[&TrackRow],
+        matched_ms: &[&VideoTile],
+        matched_clips: &[&VideoTile],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let any_local = !matched_albums.is_empty()
+            || !matched_tracks.is_empty()
+            || !matched_ms.is_empty()
+            || !matched_clips.is_empty();
+
+        v_flex()
+            .gap_4()
+            .child(div().text_lg().font_weight(FontWeight::BOLD).child("In your library"))
+            .when(!any_local, |this| {
+                this.child(div().text_sm().text_color(rgb(DIM)).child("Nothing in your library matches that search."))
+            })
+            .when(!matched_albums.is_empty(), |this| {
+                this.child(self.render_search_library_albums(matched_albums, cx))
+            })
+            .when(!matched_tracks.is_empty(), |this| {
+                this.child(self.render_search_library_tracks(trimmed, matched_tracks, cx))
+            })
+            .when(!matched_ms.is_empty(), |this| {
+                this.child(self.render_search_library_videos("Movies and series", "srch-ms", matched_ms, false, cx))
+            })
+            .when(!matched_clips.is_empty(), |this| {
+                this.child(self.render_search_library_videos("Clips", "srch-clip", matched_clips, true, cx))
+            })
+    }
+
+    fn render_search_library_albums(&self, albums: &[&AlbumTile], cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_2()
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("Albums"))
+            .child(
+                h_flex()
+                    .gap_4()
+                    .flex_wrap()
+                    .children(albums.iter().map(|alb| {
+                        let ak = alb.key.clone();
+                        v_flex()
+                            .id(SharedString::from(format!("srch-alb-{}", alb.key)))
+                            .w(px(136.))
+                            .gap_1p5()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_detail(DetailView::Album(ak.clone()), cx);
+                            }))
+                            .child(album_sleeve_with_cover(
+                                alb.hue,
+                                alb.seed,
+                                &alb.monogram,
+                                self.album_cover(&alb.artist, &alb.album),
+                                136.,
+                            ))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(alb.album.clone()))
+                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(alb.artist.clone()))
+                    })),
+            )
+    }
+
+    fn render_search_library_tracks(&self, trimmed: &str, tracks: &[&TrackRow], cx: &mut Context<Self>) -> Div {
+        let track_items: std::sync::Arc<[TrackItem]> = tracks
+            .iter()
+            .map(|r| TrackItem::from_track_row(r))
+            .collect::<Vec<_>>()
+            .into();
+        let search_src = format!("Search: {trimmed}");
+        v_flex()
+            .gap_2()
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("Tracks"))
             .child(
                 v_flex()
-                    .gap_4()
-                    .child(div().text_lg().font_weight(FontWeight::BOLD).child("In your library"))
-                    .when(!any_local, |this| {
-                        this.child(div().text_sm().text_color(rgb(DIM)).child("Nothing in your library matches that search."))
-                    })
-                    .when(!matched_albums.is_empty(), |this| {
-                        this.child(
-                            v_flex()
-                                .gap_2()
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("Albums"))
-                                .child(
-                                    h_flex()
-                                        .gap_4()
-                                        .flex_wrap()
-                                        .children(matched_albums.into_iter().map(|alb| {
-                                            let ak = alb.key.clone();
-                                            v_flex()
-                                                .id(SharedString::from(format!("srch-alb-{}", alb.key)))
-                                                .w(px(136.))
-                                                .gap_1p5()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_detail(DetailView::Album(ak.clone()), cx);
-                                                }))
-                                                .child(album_sleeve(alb.hue, alb.seed, &alb.monogram, 136.))
-                                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(alb.album.clone()))
-                                                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(alb.artist.clone()))
-                                        })),
-                                ),
-                        )
-                    })
-                    .when(!matched_tracks.is_empty(), |this| {
-                        let search_src = format!("Search: {trimmed}");
-                        this.child(
-                            v_flex()
-                                .gap_2()
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("Tracks"))
-                                .child(
-                                    v_flex()
-                                        .border_t_1()
-                                        .border_color(rgb(LINE))
-                                        .children(matched_tracks.into_iter().enumerate().map(|(idx, row)| {
-                                            let list = std::sync::Arc::clone(&track_items);
-                                            let src = search_src.clone();
-                                            h_flex()
-                                                .id(SharedString::from(format!("srch-trk-{idx}-{}", row.entry.key)))
-                                                .items_center()
-                                                .gap_3()
-                                                .px_2()
-                                                .py_2()
-                                                .border_b_1()
-                                                .border_color(hsla(0., 0., 1., 0.05))
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(hsla(0., 0., 1., 0.03)))
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.play_music_list(list.to_vec(), idx, src.clone(), None, window, cx);
-                                                }))
-                                                .child(album_sleeve(row.hue, row.seed, &row.monogram, 34.))
-                                                .child(
-                                                    v_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(row.track_name.clone()))
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(rgb(DIM))
-                                                                .truncate()
-                                                                .child(format!("{} · {}", row.artist, row.album_title)),
-                                                        ),
-                                                )
-                                                .child(div().text_xs().text_color(rgb(DIM)).child(format_bytes(row.entry.size)))
-                                        })),
-                                ),
-                        )
-                    })
-                    .when(!matched_ms.is_empty(), |this| {
-                        this.child(
-                            v_flex()
-                                .gap_2()
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("Movies and series"))
-                                .child(
-                                    h_flex()
-                                        .gap_4()
-                                        .flex_wrap()
-                                        .children(matched_ms.into_iter().map(|tile| {
-                                            let tk = tile.key.clone();
-                                            let sub = tile.subtitle_line(format_bytes);
-                                            v_flex()
-                                                .id(SharedString::from(format!("srch-ms-{}", tile.key)))
-                                                .w(px(136.))
-                                                .gap_1p5()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_detail(DetailView::Title(tk.clone()), cx);
-                                                }))
-                                                .child(video_art_with_poster(
-                                                    &tile.title,
-                                                    Some(match tile.kind {
-                                                        crate::catalog::VideoKind::Series => "Series",
-                                                        crate::catalog::VideoKind::Movie => "Film",
-                                                        crate::catalog::VideoKind::Clip => "Clip",
-                                                    }),
-                                                    self.video_poster_image(tile),
-                                                    136.,
-                                                    200.,
-                                                ))
-                                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(tile.title.clone()))
-                                                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub))
-                                        })),
-                                ),
-                        )
-                    })
-                    .when(!matched_clips.is_empty(), |this| {
-                        this.child(
-                            v_flex()
-                                .gap_2()
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("Clips"))
-                                .child(
-                                    h_flex()
-                                        .gap_4()
-                                        .flex_wrap()
-                                        .children(matched_clips.into_iter().map(|tile| {
-                                            let tk = tile.key.clone();
-                                            let sub = tile.subtitle_line(format_bytes);
-                                            v_flex()
-                                                .id(SharedString::from(format!("srch-clip-{}", tile.key)))
-                                                .w(px(200.))
-                                                .gap_1p5()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_detail(DetailView::Title(tk.clone()), cx);
-                                                }))
-                                                .child(video_art(&tile.title, Some("Clip"), 200., 112.))
-                                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(tile.title.clone()))
-                                                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub))
-                                        })),
-                                ),
-                        )
-                    }),
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .children(tracks.iter().enumerate().map(|(idx, row)| {
+                        let list = std::sync::Arc::clone(&track_items);
+                        let src = search_src.clone();
+                        h_flex()
+                            .id(SharedString::from(format!("srch-trk-{idx}-{}", row.entry.key)))
+                            .items_center()
+                            .gap_3()
+                            .px_2()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(hsla(0., 0., 1., 0.05))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(0., 0., 1., 0.03)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.play_music_list(list.to_vec(), idx, src.clone(), None, window, cx);
+                            }))
+                            .child(album_sleeve_with_cover(
+                                row.hue,
+                                row.seed,
+                                &row.monogram,
+                                self.album_cover(&row.artist, &row.album_title),
+                                34.,
+                            ))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(row.track_name.clone()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(DIM))
+                                            .truncate()
+                                            .child(format!("{} · {}", row.artist, row.album_title)),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(rgb(DIM)).child(format_bytes(row.entry.size)))
+                    })),
             )
-            .when(!is_any_link, |this| {
-                this.child(
+    }
+
+    fn render_search_library_videos(
+        &self,
+        heading: &'static str,
+        prefix: &'static str,
+        tiles: &[&VideoTile],
+        is_clip: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let card_w = if is_clip { 200. } else { 136. };
+        v_flex()
+            .gap_2()
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child(heading))
+            .child(
+                h_flex()
+                    .gap_4()
+                    .flex_wrap()
+                    .children(tiles.iter().map(|tile| {
+                        let tk = tile.key.clone();
+                        let sub = tile.subtitle_line(format_bytes);
+                        let art = if is_clip {
+                            video_art(&tile.title, Some("Clip"), 200., 112.).into_any_element()
+                        } else {
+                            video_art_with_poster(
+                                &tile.title,
+                                Some(match tile.kind {
+                                    crate::catalog::VideoKind::Series => "Series",
+                                    crate::catalog::VideoKind::Movie => "Film",
+                                    crate::catalog::VideoKind::Clip => "Clip",
+                                }),
+                                self.video_poster_image(tile),
+                                136.,
+                                200.,
+                            )
+                            .into_any_element()
+                        };
+                        v_flex()
+                            .id(SharedString::from(format!("{prefix}-{}", tile.key)))
+                            .w(px(card_w))
+                            .gap_1p5()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_detail(DetailView::Title(tk.clone()), cx);
+                            }))
+                            .child(art)
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(tile.title.clone()))
+                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub))
+                    })),
+            )
+    }
+
+    fn render_unified_streams_section(&self, typed: &str, cx: &mut Context<Self>) -> Div {
+        let u = &self.unified_search;
+        let asked = u.query == typed;
+        let q_click = typed.to_string();
+
+        v_flex()
+            .gap_3()
+            .pt_4()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(div().text_base().font_weight(FontWeight::BOLD).child("Streams & Magnets"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .child("PearTube P2P streams, P2P magnet index, and configured indexers."),
+                            ),
+                    )
+                    .child(
+                        Button::new("search-unified-ask")
+                            .small()
+                            .ghost()
+                            .disabled(u.busy && asked)
+                            .label(if u.busy && asked { "Searching…" } else { "Search streams" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.search_unified_external(q_click.clone(), cx);
+                            })),
+                    ),
+            )
+            .when(asked && u.busy && u.result.is_none(), |col| {
+                col.child(
                     h_flex()
-                        .items_start()
-                        .gap_6()
-                        .pt_4()
-                        .border_t_1()
-                        .border_color(rgb(LINE))
+                        .items_center()
+                        .gap_2()
+                        .py_2()
+                        .child(Spinner::new().small().color(rgb(BRAND).into()))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.render_sources_section(trimmed, ask_query.clone(), cx)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.render_other_relays_section(trimmed, ask_query, cx)),
+                                .text_xs()
+                                .text_color(rgb(DIM))
+                                .child("Searching PearTube, P2P magnet index, and configured indexers…"),
                         ),
                 )
             })
-            .into_any_element()
+            .when(asked, |col| {
+                col.when_some(u.error.clone(), |c, err| {
+                    c.child(div().text_xs().text_color(rgb(DANGER)).child(err))
+                })
+                .when_some(u.notice.clone(), |c, msg| {
+                    c.child(div().text_xs().text_color(rgb(ACCENT)).child(msg))
+                })
+            })
+            .when_some(asked.then_some(u.result.as_ref()).flatten(), |col, res| {
+                self.render_unified_streams_results(col, res, cx)
+            })
+    }
+
+    fn render_unified_streams_results(
+        &self,
+        col: Div,
+        res: &ExternalSearchResult,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pt_rows = collect_peartube_source_rows(res);
+        let any_pt = !pt_rows.is_empty();
+        let any_ext = !res.candidates.is_empty();
+        let counts_line = format_counts_summary(&res.counts);
+        let warn_line = format_search_warnings(res);
+
+        col.when_some(counts_line, |c, line| {
+            c.child(div().text_xs().text_color(rgb(DIM)).child(line))
+        })
+        .when_some(warn_line, |c, msg| {
+            c.child(div().text_xs().text_color(rgb(WARN)).child(format!("Warnings: {msg}")))
+        })
+        .when(any_pt, |c| {
+            c.child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(ACCENT)).child("PEARTUBE NETWORK"))
+                    .children(pt_rows.iter().enumerate().map(|(i, item)| self.render_unified_peartube_row(i, item, cx))),
+            )
+        })
+        .when(any_ext, |c| {
+            c.child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child("STREAMS & MAGNETS"))
+                    .children(res.candidates.iter().take(24).enumerate().map(|(i, cand)| {
+                        self.render_unified_candidate_row(i, cand, res.home_relay_configured, cx)
+                    })),
+            )
+        })
+        .when(!any_pt && !any_ext, |c| {
+            c.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child("No streams or magnets matched yet. PearTube's P2P magnet index and embedded BitTorrent engine are built in — add an indexer in Settings for more releases."),
+            )
+        })
+    }
+
+    fn render_unified_peartube_row(
+        &self,
+        idx: usize,
+        item: &PearTubeSourceItem,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match item {
+            PearTubeSourceItem::Library(lib) => {
+                let lib_clone = (**lib).clone();
+                let meta = format!(
+                    "{} · {}",
+                    format_bytes(lib.size),
+                    if lib.local { "Saved locally" } else { "Followed channel" }
+                );
+                h_flex()
+                    .id(SharedString::from(format!("uni-pt-lib-{idx}")))
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded(px(12.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(lib.title.clone()))
+                            .child(div().text_xs().text_color(rgb(DIM)).child(meta)),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("uni-pt-lib-play-{idx}")))
+                            .primary()
+                            .small()
+                            .icon(Icon::new(Lucide::Play))
+                            .label("Play")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(client) = this.api_client() {
+                                    let entry = lib_clone.clone().into_entry(&client);
+                                    this.activate_entry(entry, None, window, cx);
+                                }
+                            })),
+                    )
+                    .into_any_element()
+            }
+            PearTubeSourceItem::Global(hit) => {
+                let uri = hit.magnet_url.clone();
+                let meta = format!(
+                    "{} · {}",
+                    format_bytes(hit.size),
+                    plural(hit.relays as usize, "relay", "relays")
+                );
+                h_flex()
+                    .id(SharedString::from(format!("uni-pt-glob-{idx}")))
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded(px(12.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(hit.title.clone()))
+                            .child(div().text_xs().text_color(rgb(DIM)).child(meta)),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("uni-pt-glob-play-{idx}")))
+                            .primary()
+                            .small()
+                            .label("Play P2P")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_uri_or_key(uri.clone(), cx);
+                            })),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_unified_candidate_row(
+        &self,
+        idx: usize,
+        cand: &ExternalCandidate,
+        home_relay_configured: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let detail_line = format_candidate_detail_line(cand);
+        let unplayable = !cand.is_playable();
+        let border_col = if cand.cached && !unplayable {
+            hsla(150. / 360., 0.65, 0.45, 0.35)
+        } else if is_p2p_magnet_candidate(cand) && !unplayable {
+            hsla(256. / 360., 0.8, 0.65, 0.30)
+        } else {
+            rgb(LINE).into()
+        };
+
+        v_flex()
+            .id(SharedString::from(format!("uni-cand-{idx}")))
+            .gap_2()
+            .p_3()
+            .rounded(px(12.))
+            .bg(if unplayable { rgb(BG) } else { rgb(CARD) })
+            .border_1()
+            .border_color(border_col)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if unplayable { rgb(DIM) } else { rgb(INK) })
+                                    .truncate()
+                                    .child(cand.title.clone()),
+                            )
+                            .child(render_candidate_badges(cand))
+                            .when(!detail_line.is_empty(), |col| {
+                                col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(detail_line))
+                            }),
+                    )
+                    .child(self.render_unified_candidate_actions(idx, cand, home_relay_configured, cx)),
+            )
+    }
+
+    fn render_unified_candidate_actions(
+        &self,
+        idx: usize,
+        cand: &ExternalCandidate,
+        home_relay_configured: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let u = &self.unified_search;
+        let is_resolving = u.resolving_id.as_deref() == Some(cand.id.as_str());
+        let is_saving = u.saving_id.as_deref() == Some(cand.id.as_str());
+        let any_resolving = u.resolving_id.is_some();
+        let any_saving = u.saving_id.is_some();
+        let allow_local = u.local_fallback_id.as_deref() == Some(cand.id.as_str());
+        let unplayable = !cand.is_playable();
+        let cand_play = cand.clone();
+        let cand_save = cand.clone();
+        let cand_local = cand.clone();
+        let target = if home_relay_configured { "relay" } else { "local" };
+
+        h_flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                Button::new(SharedString::from(format!("uni-cand-play-{idx}")))
+                    .primary()
+                    .small()
+                    .disabled(any_resolving || unplayable)
+                    .icon(Icon::new(Lucide::Play))
+                    .label(if is_resolving { "Opening…" } else { "Play" })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.play_unified_candidate(cand_play.clone(), window, cx);
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("uni-cand-save-{idx}")))
+                    .ghost()
+                    .small()
+                    .disabled(is_saving || any_saving || unplayable)
+                    .icon(Icon::new(Lucide::Download))
+                    .label(if is_saving {
+                        "Saving…"
+                    } else if home_relay_configured {
+                        "Save to Home Relay"
+                    } else {
+                        "Save to PearTube"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.save_unified_candidate(cand_save.clone(), target, cx);
+                    })),
+            )
+            .when(allow_local, |btns| {
+                btns.child(
+                    Button::new(SharedString::from(format!("uni-cand-local-{idx}")))
+                        .primary()
+                        .small()
+                        .disabled(is_saving || any_saving)
+                        .label("Save locally")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_unified_candidate(cand_local.clone(), "local", cx);
+                        })),
+                )
+            })
     }
 
     fn render_sources_section(&self, typed: &str, ask_query: String, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2070,6 +3067,15 @@ impl PearTube {
             .filter(|_| s.enabled.contains("rumble"))
             .map(|r| r.rumble.clone())
             .unwrap_or_default();
+        let browse_matched = self.search_video_browse_query == typed;
+        let odysee_peertube_rows: Vec<DiscoverItem> = if browse_matched {
+            self.search_video_browse
+                .as_ref()
+                .map(|b| b.items.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let source_errors: Vec<(String, String)> = result
             .map(|r| {
                 ALL_SOURCES
@@ -2086,15 +3092,17 @@ impl PearTube {
         let any_hits = !soulseek_groups.is_empty()
             || !youtube_rows.is_empty()
             || !soundcloud_rows.is_empty()
-            || !rumble_rows.is_empty();
+            || !rumble_rows.is_empty()
+            || !odysee_peertube_rows.is_empty();
+        let still_busy = s.busy || (browse_matched && self.search_video_browse_loading);
 
-        let note: Option<String> = if !asked {
-            Some("Press Enter or choose Ask your sources to search Soulseek, YouTube, SoundCloud, and Rumble.".into())
+        let note: Option<String> = if !asked && !browse_matched {
+            Some("Press Enter or choose Ask your sources to search Soulseek, YouTube, SoundCloud, Rumble, Odysee, and PeerTube.".into())
         } else if let Some(err) = &s.error {
             Some(err.to_string())
-        } else if s.busy && !any_hits {
+        } else if still_busy && !any_hits {
             Some("Asking your sources…".into())
-        } else if !s.busy && !any_hits && source_errors.is_empty() {
+        } else if !still_busy && !any_hits && source_errors.is_empty() {
             Some("No matches found on the selected sources.".into())
         } else {
             None
@@ -2115,326 +3123,665 @@ impl PearTube {
                         Button::new("search-ask-sources")
                             .small()
                             .primary()
-                            .disabled(s.busy && asked)
-                            .label(if s.busy && asked { "Asking…" } else { "Ask your sources" })
+                            .disabled(still_busy && (asked || browse_matched))
+                            .label(if still_busy && (asked || browse_matched) { "Asking…" } else { "Ask your sources" })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.search_global(ask_both.clone(), cx);
                                 this.search_sources(ask_both.clone(), cx);
+                                this.search_discover_videos(ask_both.clone(), cx);
+                                this.search_external_catalog(ask_both.clone(), cx);
+                                this.search_unified_external(ask_both.clone(), cx);
                             })),
                     ),
             )
-            // Toggleable source chips
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .flex_wrap()
-                    .children(ALL_SOURCES.iter().map(|(id, label)| {
-                        let on = s.enabled.contains(*id);
-                        let count = result.map(|r| r.count_for(id)).unwrap_or(0);
-                        let chip_text = if asked && count > 0 {
-                            format!("{label} ({count})")
-                        } else {
-                            (*label).to_string()
-                        };
-                        let toggle_id = (*id).to_string();
-                        div()
-                            .id(SharedString::from(format!("source-chip-{id}")))
-                            .px_2p5()
-                            .py_1()
-                            .rounded(px(99.))
-                            .bg(if on { rgb(CARD_ELEVATED) } else { rgb(CARD) })
-                            .border_1()
-                            .border_color(if on { rgb(BRAND) } else { rgb(LINE) })
-                            .text_xs()
-                            .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                            .text_color(if on { rgb(INK) } else { rgb(DIM) })
-                            .cursor_pointer()
-                            .hover(|st| st.bg(rgb(CARD_ELEVATED)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_source_chip(toggle_id.clone(), cx);
-                            }))
-                            .child(chip_text)
-                    })),
-            )
+            .child(self.render_source_chips(asked, result, cx))
             .when_some(note, |this, n| this.child(div().text_sm().text_color(rgb(DIM)).child(n)))
-            // Per-source error notes (e.g. Soulseek not configured)
             .when(!source_errors.is_empty(), |this| {
-                this.child(
-                    v_flex()
-                        .gap_1p5()
-                        .children(source_errors.into_iter().enumerate().map(|(idx, (src, msg))| {
-                            let is_slsk_unconfigured =
-                                src == "Soulseek" && msg.to_ascii_lowercase().contains("not configured");
-                            h_flex()
-                                .id(SharedString::from(format!("source-err-{idx}")))
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(10.))
-                                .bg(rgb(CARD))
-                                .border_1()
-                                .border_color(rgb(LINE))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(rgb(DIM))
-                                        .child(format!("{src}: {msg}")),
-                                )
-                                .when(is_slsk_unconfigured, |row| {
-                                    row.child(
-                                        Button::new("source-err-open-settings")
-                                            .ghost()
-                                            .small()
-                                            .label("Settings")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_settings(window, cx);
-                                            })),
-                                    )
-                                })
-                        })),
-                )
+                this.child(self.render_source_errors(source_errors, cx))
             })
-            // Soulseek results (grouped by peer + album folder)
             .when(!soulseek_groups.is_empty(), |this| {
-                this.child(
-                    v_flex()
-                        .gap_2()
-                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("SOULSEEK"))
-                        .children(soulseek_groups.into_iter().take(20).enumerate().map(|(idx, grp)| {
-                            let peer_save = grp.peer.clone();
-                            let peer_browse = grp.peer.clone();
-                            let files = grp.files.clone();
-                            let save_title = grp.title.clone();
-                            let (btn_label, btn_disabled) =
-                                soulseek_save_button_state(self.matching_soulseek_job(&grp.peer, &grp.title));
-                            let readiness = if grp.slots && grp.queue == 0 {
-                                "Ready".to_string()
-                            } else if grp.queue > 0 {
-                                format!("Queue {}", grp.queue)
-                            } else {
-                                "Busy".to_string()
-                            };
-                            let meta = format!(
-                                "{} · {} · {} · {} · {readiness}",
-                                grp.peer,
-                                plural(grp.files.len(), "track", "tracks"),
-                                format_bytes(grp.total_size),
-                                grp.format_label
-                            );
-                            h_flex()
-                                .id(SharedString::from(format!("slsk-grp-{idx}-{}", grp.peer)))
-                                .justify_between()
-                                .items_center()
-                                .gap_3()
-                                .p_3()
-                                .rounded(px(12.))
-                                .bg(rgb(CARD))
-                                .border_1()
-                                .border_color(rgb(LINE))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_0p5()
-                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(grp.title.clone()))
-                                        .child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .child(
-                                            Button::new(SharedString::from(format!("slsk-shelf-{idx}")))
-                                                .ghost()
-                                                .small()
-                                                .label("Browse shelf")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_shelf(peer_browse.clone(), false, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!("slsk-save-{idx}")))
-                                                .primary()
-                                                .small()
-                                                .disabled(btn_disabled)
-                                                .label(btn_label)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.mirror_soulseek_files(
-                                                        peer_save.clone(),
-                                                        files.clone(),
-                                                        Some(save_title.clone()),
-                                                        cx,
-                                                    );
-                                                })),
-                                        ),
-                                )
-                        })),
-                )
+                this.child(self.render_soulseek_results(soulseek_groups, cx))
             })
-            // YouTube results
             .when(!youtube_rows.is_empty(), |this| {
-                this.child(
-                    v_flex()
-                        .gap_2()
-                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("YOUTUBE"))
-                        .children(youtube_rows.into_iter().take(15).enumerate().map(|(idx, cand)| {
-                            let save_cand = cand.clone();
-                            let mut parts: Vec<String> = Vec::new();
-                            if let Some(ch) = &cand.channel {
-                                parts.push(ch.clone());
-                            }
-                            if let Some(len) = cand.length {
-                                parts.push(format_duration(len));
-                            }
-                            if let Some(br) = cand.bitrate {
-                                parts.push(format!("AAC {br}k"));
-                            }
-                            let meta = parts.join(" · ");
-                            h_flex()
-                                .id(SharedString::from(format!("yt-row-{idx}-{}", cand.video_id)))
-                                .justify_between()
-                                .items_center()
-                                .gap_3()
-                                .p_3()
-                                .rounded(px(12.))
-                                .bg(rgb(CARD))
-                                .border_1()
-                                .border_color(rgb(LINE))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_0p5()
-                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(cand.title.clone()))
-                                        .when(!meta.is_empty(), |col| {
-                                            col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta))
-                                        }),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("yt-save-{idx}")))
-                                        .primary()
-                                        .small()
-                                        .label("Save track")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.mirror_youtube_candidate(save_cand.clone(), cx);
-                                        })),
-                                )
-                        })),
-                )
+                this.child(self.render_youtube_results(youtube_rows, cx))
             })
-            // SoundCloud results
             .when(!soundcloud_rows.is_empty(), |this| {
-                this.child(
-                    v_flex()
-                        .gap_2()
-                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("SOUNDCLOUD"))
-                        .children(soundcloud_rows.into_iter().take(15).enumerate().map(|(idx, cand)| {
-                            let save_cand = cand.clone();
-                            let mut parts: Vec<String> = Vec::new();
-                            if let Some(artist) = &cand.artist {
-                                parts.push(artist.clone());
-                            }
-                            if let Some(len) = cand.length {
-                                parts.push(format_duration(len));
-                            }
-                            let meta = parts.join(" · ");
-                            h_flex()
-                                .id(SharedString::from(format!("sc-row-{idx}")))
-                                .justify_between()
-                                .items_center()
-                                .gap_3()
-                                .p_3()
-                                .rounded(px(12.))
-                                .bg(rgb(CARD))
-                                .border_1()
-                                .border_color(rgb(LINE))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_0p5()
-                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(cand.title.clone()))
-                                        .when(!meta.is_empty(), |col| {
-                                            col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta))
-                                        }),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("sc-save-{idx}")))
-                                        .primary()
-                                        .small()
-                                        .label("Save track")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.mirror_soundcloud_candidate(save_cand.clone(), cx);
-                                        })),
-                                )
-                        })),
-                )
+                this.child(self.render_soundcloud_results(soundcloud_rows, cx))
             })
-            // Rumble results
             .when(!rumble_rows.is_empty(), |this| {
-                this.child(
-                    v_flex()
-                        .gap_2()
-                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("RUMBLE"))
-                        .children(rumble_rows.into_iter().take(15).enumerate().map(|(idx, cand)| {
-                            let save_vid = cand.clone();
-                            let save_aud = cand.clone();
-                            let mut parts: Vec<String> = Vec::new();
-                            if let Some(ch) = &cand.channel {
-                                parts.push(ch.clone());
-                            }
-                            if let Some(len) = cand.length {
-                                parts.push(format_duration(len));
-                            }
-                            let meta = parts.join(" · ");
-                            h_flex()
-                                .id(SharedString::from(format!("rm-row-{idx}")))
-                                .justify_between()
-                                .items_center()
-                                .gap_3()
-                                .p_3()
-                                .rounded(px(12.))
-                                .bg(rgb(CARD))
-                                .border_1()
-                                .border_color(rgb(LINE))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
+                this.child(self.render_rumble_results(rumble_rows, cx))
+            })
+            .when(!odysee_peertube_rows.is_empty(), |this| {
+                this.child(self.render_odysee_peertube_results(odysee_peertube_rows, cx))
+            })
+    }
+
+    fn render_source_chips(
+        &self,
+        asked: bool,
+        result: Option<&crate::api::SourceSearchResult>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let s = &self.source_search;
+        h_flex()
+            .gap_1p5()
+            .flex_wrap()
+            .children(ALL_SOURCES.iter().map(|(id, label)| {
+                let on = s.enabled.contains(*id);
+                let count = result.map(|r| r.count_for(id)).unwrap_or(0);
+                let chip_text = if asked && count > 0 {
+                    format!("{label} ({count})")
+                } else {
+                    (*label).to_string()
+                };
+                let toggle_id = (*id).to_string();
+                div()
+                    .id(SharedString::from(format!("source-chip-{id}")))
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(99.))
+                    .bg(if on { rgb(CARD_ELEVATED) } else { rgb(CARD) })
+                    .border_1()
+                    .border_color(if on { rgb(BRAND) } else { rgb(LINE) })
+                    .text_xs()
+                    .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                    .text_color(if on { rgb(INK) } else { rgb(DIM) })
+                    .cursor_pointer()
+                    .hover(|st| st.bg(rgb(CARD_ELEVATED)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_source_chip(toggle_id.clone(), cx);
+                    }))
+                    .child(chip_text)
+            }))
+    }
+
+    fn render_source_errors(&self, source_errors: Vec<(String, String)>, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_1p5()
+            .children(source_errors.into_iter().enumerate().map(|(idx, (src, msg))| {
+                let is_slsk_unconfigured =
+                    src == "Soulseek" && msg.to_ascii_lowercase().contains("not configured");
+                h_flex()
+                    .id(SharedString::from(format!("source-err-{idx}")))
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(10.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(format!("{src}: {msg}")),
+                    )
+                    .when(is_slsk_unconfigured, |row| {
+                        row.child(
+                            Button::new("source-err-open-settings")
+                                .ghost()
+                                .small()
+                                .label("Settings")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings(window, cx);
+                                })),
+                        )
+                    })
+            }))
+    }
+
+    fn render_soulseek_results(&self, soulseek_groups: Vec<SoulseekAlbumGroup>, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_2()
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("SOULSEEK"))
+            .children(soulseek_groups.into_iter().take(20).enumerate().map(|(idx, grp)| {
+                let peer_save = grp.peer.clone();
+                let peer_browse = grp.peer.clone();
+                let files = grp.files.clone();
+                let save_title = grp.title.clone();
+                let (btn_label, btn_disabled) =
+                    soulseek_save_button_state(self.matching_soulseek_job(&grp.peer, &grp.title));
+                let readiness = if grp.slots && grp.queue == 0 {
+                    "Ready".to_string()
+                } else if grp.queue > 0 {
+                    format!("Queue {}", grp.queue)
+                } else {
+                    "Busy".to_string()
+                };
+                let meta = format!(
+                    "{} · {} · {} · {} · {readiness}",
+                    grp.peer,
+                    plural(grp.files.len(), "track", "tracks"),
+                    format_bytes(grp.total_size),
+                    grp.format_label
+                );
+                h_flex()
+                    .id(SharedString::from(format!("slsk-grp-{idx}-{}", grp.peer)))
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded(px(12.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(grp.title.clone()))
+                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new(SharedString::from(format!("slsk-shelf-{idx}")))
+                                    .ghost()
+                                    .small()
+                                    .label("Browse shelf")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_shelf(peer_browse.clone(), false, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("slsk-save-{idx}")))
+                                    .primary()
+                                    .small()
+                                    .disabled(btn_disabled)
+                                    .label(btn_label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mirror_soulseek_files(
+                                            peer_save.clone(),
+                                            files.clone(),
+                                            Some(save_title.clone()),
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+            }))
+    }
+
+    fn render_youtube_results(&self, youtube_rows: Vec<YoutubeCandidate>, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_2()
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("YOUTUBE"))
+            .children(youtube_rows.into_iter().take(15).enumerate().map(|(idx, cand)| {
+                let save_cand = cand.clone();
+                let watch_url = if !cand.url.trim().is_empty() {
+                    cand.url.clone()
+                } else {
+                    format!("https://www.youtube.com/watch?v={}", cand.video_id)
+                };
+                let title_url = watch_url.clone();
+                let ch_name = cand.channel.clone().filter(|s| !s.trim().is_empty());
+                let ch_url = cand
+                    .channel_url
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        cand.channel_id
+                            .as_deref()
+                            .filter(|s| s.starts_with("UC"))
+                            .map(|id| format!("https://www.youtube.com/channel/{id}"))
+                    })
+                    .unwrap_or_else(|| watch_url.clone());
+                let ch_id = cand.channel_id.clone().filter(|s| !s.trim().is_empty());
+                let mut detail_parts: Vec<String> = Vec::new();
+                if let Some(len) = cand.length {
+                    detail_parts.push(format_duration(len));
+                }
+                if let Some(br) = cand.bitrate {
+                    detail_parts.push(format!("AAC {br}k"));
+                }
+                let detail_meta = detail_parts.join(" · ");
+                h_flex()
+                    .id(SharedString::from(format!("yt-row-{idx}-{}", cand.video_id)))
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded(px(12.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        v_flex()
+                            .id(SharedString::from(format!("yt-open-{idx}")))
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_external_video(
+                                    title_url.clone(),
+                                    Some("youtube".to_string()),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .hover(|s| s.text_color(rgb(BRAND_HOVER)))
+                                    .child(cand.title.clone()),
+                            )
+                            .when(ch_name.is_some() || !detail_meta.is_empty(), |col| {
+                                col.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
                                         .min_w_0()
-                                        .gap_0p5()
-                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(cand.title.clone()))
-                                        .when(!meta.is_empty(), |col| {
-                                            col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta))
+                                        .when_some(ch_name, |row, creator| {
+                                            let open_name = creator.clone();
+                                            let open_url = ch_url.clone();
+                                            let open_cid = ch_id.clone();
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("yt-ch-{idx}")))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(DIM))
+                                                    .truncate()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(rgb(BRAND)))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_creator_channel(
+                                                            "youtube".to_string(),
+                                                            open_url.clone(),
+                                                            open_name.clone(),
+                                                            open_cid.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(creator),
+                                            )
+                                        })
+                                        .when(!detail_meta.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(DIM))
+                                                    .truncate()
+                                                    .child(format!("· {detail_meta}")),
+                                            )
                                         }),
                                 )
-                                .child(
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new(SharedString::from(format!("yt-watch-{idx}")))
+                                    .primary()
+                                    .small()
+                                    .icon(Icon::new(Lucide::Play))
+                                    .label("Watch")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_external_video(
+                                            watch_url.clone(),
+                                            Some("youtube".to_string()),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("yt-save-{idx}")))
+                                    .ghost()
+                                    .small()
+                                    .label("Save")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mirror_youtube_candidate(save_cand.clone(), cx);
+                                    })),
+                            ),
+                    )
+            }))
+    }
+
+    fn render_soundcloud_results(&self, soundcloud_rows: Vec<SoundcloudCandidate>, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_2()
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("SOUNDCLOUD"))
+            .children(soundcloud_rows.into_iter().take(15).enumerate().map(|(idx, cand)| {
+                let save_cand = cand.clone();
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(artist) = &cand.artist {
+                    parts.push(artist.clone());
+                }
+                if let Some(len) = cand.length {
+                    parts.push(format_duration(len));
+                }
+                let meta = parts.join(" · ");
+                h_flex()
+                    .id(SharedString::from(format!("sc-row-{idx}")))
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded(px(12.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(cand.title.clone()))
+                            .when(!meta.is_empty(), |col| {
+                                col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta))
+                            }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("sc-save-{idx}")))
+                            .primary()
+                            .small()
+                            .label("Save track")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mirror_soundcloud_candidate(save_cand.clone(), cx);
+                            })),
+                    )
+            }))
+    }
+
+    fn render_rumble_results(&self, rumble_rows: Vec<RumbleCandidate>, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_2()
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("RUMBLE"))
+            .children(rumble_rows.into_iter().take(15).enumerate().map(|(idx, cand)| {
+                let save_vid = cand.clone();
+                let save_aud = cand.clone();
+                let watch_url = cand.url.clone();
+                let title_url = cand.url.clone();
+                let ch_name = cand.channel.clone().filter(|s| !s.trim().is_empty());
+                let ch_url = cand
+                    .channel_url
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        ch_name.as_deref().and_then(|name| {
+                            let slug: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                            (!slug.is_empty()).then(|| format!("https://rumble.com/c/{slug}"))
+                        })
+                    });
+                let ch_id = cand.channel_id.clone().filter(|s| !s.trim().is_empty());
+                let dur_meta = cand.length.map(format_duration);
+                h_flex()
+                    .id(SharedString::from(format!("rm-row-{idx}")))
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded(px(12.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        v_flex()
+                            .id(SharedString::from(format!("rm-open-{idx}")))
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_external_video(
+                                    title_url.clone(),
+                                    Some("rumble".to_string()),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .hover(|s| s.text_color(rgb(BRAND_HOVER)))
+                                    .child(cand.title.clone()),
+                            )
+                            .when(ch_name.is_some() || dur_meta.is_some(), |col| {
+                                col.child(
                                     h_flex()
+                                        .items_center()
                                         .gap_1p5()
-                                        .child(
-                                            Button::new(SharedString::from(format!("rm-save-aud-{idx}")))
-                                                .ghost()
-                                                .small()
-                                                .label("Save audio")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.mirror_rumble_candidate(save_aud.clone(), true, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!("rm-save-vid-{idx}")))
-                                                .primary()
-                                                .small()
-                                                .label("Save video")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.mirror_rumble_candidate(save_vid.clone(), false, cx);
-                                                })),
-                                        ),
+                                        .min_w_0()
+                                        .when_some(ch_name, |row, creator| {
+                                            let open_name = creator.clone();
+                                            let open_url = ch_url.clone();
+                                            let open_cid = ch_id.clone();
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("rm-ch-{idx}")))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(DIM))
+                                                    .truncate()
+                                                    .when_some(open_url, |el, url| {
+                                                        el.cursor_pointer()
+                                                            .hover(|s| s.text_color(rgb(BRAND)))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_creator_channel(
+                                                                    "rumble".to_string(),
+                                                                    url.clone(),
+                                                                    open_name.clone(),
+                                                                    open_cid.clone(),
+                                                                    cx,
+                                                                );
+                                                            }))
+                                                    })
+                                                    .child(creator),
+                                            )
+                                        })
+                                        .when_some(dur_meta, |row, dur| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(DIM))
+                                                    .child(format!("· {dur}")),
+                                            )
+                                        }),
                                 )
-                        })),
-                )
-            })
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new(SharedString::from(format!("rm-watch-{idx}")))
+                                    .primary()
+                                    .small()
+                                    .icon(Icon::new(Lucide::Play))
+                                    .label("Watch")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_external_video(
+                                            watch_url.clone(),
+                                            Some("rumble".to_string()),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("rm-save-vid-{idx}")))
+                                    .ghost()
+                                    .small()
+                                    .label("Save")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mirror_rumble_candidate(save_vid.clone(), false, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("rm-save-aud-{idx}")))
+                                    .ghost()
+                                    .small()
+                                    .label("Audio")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mirror_rumble_candidate(save_aud.clone(), true, cx);
+                                    })),
+                            ),
+                    )
+            }))
+    }
+
+    fn render_odysee_peertube_results(&self, rows: Vec<DiscoverItem>, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(DIM))
+                    .child("VIDEOS"),
+            )
+            .children(rows.into_iter().take(15).enumerate().map(|(idx, item)| {
+                let watch_url = item.url.clone();
+                let watch_src = Some(item.source.clone());
+                let title_url = item.url.clone();
+                let title_src = Some(item.source.clone());
+                let save_item = item.clone();
+                let status = self.discover_item_status(&item);
+                let src_label = item.source_label();
+                let ch_source = item.source.clone();
+                let ch_url = item.creator_url.clone();
+                let ch_id = (!item.creator_id.trim().is_empty()).then(|| item.creator_id.clone());
+                let ch_name = (!item.creator_name.trim().is_empty()).then(|| item.creator_name.clone());
+                let can_open_creator = !ch_url.trim().is_empty() || ch_id.is_some();
+                let dur_meta = item.duration.filter(|&d| d > 0).map(format_duration);
+                h_flex()
+                    .id(SharedString::from(format!("op-row-{idx}-{}", item.id)))
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded(px(12.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        v_flex()
+                            .id(SharedString::from(format!("op-open-{idx}")))
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_external_video(
+                                    title_url.clone(),
+                                    title_src.clone(),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .hover(|s| s.text_color(rgb(BRAND_HOVER)))
+                                    .child(item.title.clone()),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(div().text_xs().text_color(rgb(DIM)).child(src_label))
+                                    .when_some(ch_name, |row, creator| {
+                                        let open_name = creator.clone();
+                                        row.child(div().text_xs().text_color(rgb(DIM)).child("·"))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("op-ch-{idx}")))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(DIM))
+                                                    .truncate()
+                                                    .when(can_open_creator, |el| {
+                                                        el.cursor_pointer()
+                                                            .hover(|s| s.text_color(rgb(BRAND)))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_creator_channel(
+                                                                    ch_source.clone(),
+                                                                    ch_url.clone(),
+                                                                    open_name.clone(),
+                                                                    ch_id.clone(),
+                                                                    cx,
+                                                                );
+                                                            }))
+                                                    })
+                                                    .child(creator),
+                                            )
+                                    })
+                                    .when_some(dur_meta, |row, dur| {
+                                        row.child(div().text_xs().text_color(rgb(DIM)).child(format!("· {dur}")))
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new(SharedString::from(format!("op-watch-{idx}")))
+                                    .primary()
+                                    .small()
+                                    .icon(Icon::new(Lucide::Play))
+                                    .label("Watch")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_external_video(
+                                            watch_url.clone(),
+                                            watch_src.clone(),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(match status {
+                                DiscoverItemStatus::InLibrary => {
+                                    Button::new(SharedString::from(format!("op-save-{idx}")))
+                                        .ghost()
+                                        .small()
+                                        .disabled(true)
+                                        .icon(Icon::new(Lucide::Check).text_color(rgb(ACCENT)))
+                                        .label("In library")
+                                }
+                                DiscoverItemStatus::Adding => {
+                                    Button::new(SharedString::from(format!("op-save-{idx}")))
+                                        .ghost()
+                                        .small()
+                                        .disabled(true)
+                                        .label("Saving…")
+                                }
+                                DiscoverItemStatus::Available => {
+                                    Button::new(SharedString::from(format!("op-save-{idx}")))
+                                        .ghost()
+                                        .small()
+                                        .label("Save")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.add_discover_item_to_library(save_item.clone(), None, cx);
+                                        }))
+                                }
+                            }),
+                    )
+            }))
     }
 
     fn render_other_relays_section(&self, typed: &str, ask_query: String, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2757,4 +4104,12 @@ fn soulseek_save_button_state(job: Option<&AcquireJob>) -> (String, bool) {
     } else {
         ("Save album".into(), false)
     }
+}
+
+#[derive(Clone)]
+enum DesktopTopResult {
+    LibraryVideo(VideoTile),
+    LibraryAlbum(AlbumTile),
+    Catalog(crate::external_api::CatalogBrowseItem),
+    Video(DiscoverItem),
 }

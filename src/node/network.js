@@ -4,6 +4,7 @@ import b4a from 'b4a'
 import { tuneUdxSocket } from '../lan.js'
 import { createPrivateSwarm } from '../private-overlay.js'
 import { SEARCH_TOPIC } from '../search.js'
+import { MAGNET_INDEX_TOPIC } from '../magnet-index.js'
 import { HEX64, str } from '../protocol.js'
 
 // How many videos a node announces at once, and how often one past that cap gets its turn on the DHT.
@@ -56,6 +57,7 @@ export async function createNetwork (ctx) {
   const peerInfos = new Map() // conn -> peerInfo (for topic updates on already-open connections)
   const connListeners = new Set()
   ctx.replication.registerTopic(SEARCH_TOPIC, 'search')
+  ctx.replication.registerTopic(MAGNET_INDEX_TOPIC, 'magnet-index')
   // Single-Corestore scoped replication: only attaches Hypercores and ProtomuxWakeup sessions
   // belonging to scopes this connection shares, preventing cross-channel/search discoveryKey leaks.
   const trackConn = (conn, path, peerInfo = null) => {
@@ -479,7 +481,9 @@ export async function createNetwork (ctx) {
     ctx.undo.push(() => lan?.destroy())
   }
 
-  let inflightRange = ctx.storage.isMobileWorklet ? [6, 8] : (isWorklet ? [16, 48] : [12, 32])
+  let inflightRange = [12, 32]
+  if (ctx.storage.isMobileWorklet) inflightRange = [6, 8]
+  else if (isWorklet) inflightRange = [16, 48]
   function recommendedInflightRange (tier) {
     if (ctx.storage.isMobileWorklet) return [6, 8]
     if (swarm.recommendedInflightRange) return swarm.recommendedInflightRange(tier)

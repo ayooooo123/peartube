@@ -46,33 +46,53 @@ export function validateMnemonic (phrase) {
   return bits.slice(entBits) === expected
 }
 
-// Derives the deterministic genesis keypair, detached owner-claim signer, paid-epoch vault root,
-// private account sync keys, and write-only sealed-box keypair from a validated 12/24-word phrase.
-export function deriveIdentity (phrase) {
+// One-way 32-byte master seed derived from a validated 12/24-word BIP-39 recovery phrase.
+// After initial show-once backup, devices keep only this derived seed (inside Keychain-wrapped vault.enc)
+// and discard the 12 English words forever.
+export function mnemonicToMasterSeed (phrase) {
   const mnemonic = normalizeMnemonic(phrase)
   if (!validateMnemonic(mnemonic)) throw new Error('Invalid 12- or 24-word recovery phrase')
-  const seed = sha256('peartube:mnemonic:v1:', mnemonic)
-  const genesisKeyPair = hypercoreCrypto.keyPair(sha256('peartube:genesis:v1:', seed))
+  return sha256('peartube:mnemonic:v1:', mnemonic)
+}
+
+// Derives the deterministic genesis keypair, detached owner-claim signer, paid-epoch vault root,
+// private account sync keys, and write-only sealed-box keypair from a 32-byte master seed (Buffer or 64-hex).
+export function deriveIdentityFromSeed (seedInput) {
+  let seedBuf = null
+  if (typeof seedInput === 'string') {
+    const clean = seedInput.trim().toLowerCase()
+    if (!HEX64.test(clean)) throw new Error('Master seed must be 64 hex characters')
+    seedBuf = b4a.from(clean, 'hex')
+  } else if (seedInput && seedInput.byteLength === 32) {
+    seedBuf = b4a.from(seedInput)
+  } else {
+    throw new Error('Master seed must be 32 bytes')
+  }
+  const masterSeed = b4a.from(seedBuf)
+  const genesisKeyPair = hypercoreCrypto.keyPair(sha256('peartube:genesis:v1:', masterSeed))
   const channelKeyBuf = Hypercore.key({ version: 1, signers: [{ publicKey: genesisKeyPair.publicKey }] })
   const channelKey = b4a.toString(channelKeyBuf, 'hex')
-  const ownerKeyPair = hypercoreCrypto.keyPair(sha256('peartube:owner:v1:', seed))
+  const ownerKeyPair = hypercoreCrypto.keyPair(sha256('peartube:owner:v1:', masterSeed))
   const ownerPublicKey = b4a.toString(ownerKeyPair.publicKey, 'hex')
-  const epochRootKey = sha256('peartube:vault:v1:', seed)
-  const accountKeyPair = hypercoreCrypto.keyPair(sha256('peartube:account-genesis:v1:', seed))
+  const epochRootKey = sha256('peartube:vault:v1:', masterSeed)
+  const accountKeyPair = hypercoreCrypto.keyPair(sha256('peartube:account-genesis:v1:', masterSeed))
   const accountKeyBuf = Hypercore.key({ version: 1, signers: [{ publicKey: accountKeyPair.publicKey }] })
   const accountKey = b4a.toString(accountKeyBuf, 'hex')
-  const accountEncryptionKey = sha256('peartube:account-enc:v1:', seed)
-  const accountAuthKey = sha256('peartube:account-auth:v1:', seed)
-  const sealSeed = sha256('peartube:seal:v1:', seed)
+  const accountEncryptionKey = sha256('peartube:account-enc:v1:', masterSeed)
+  const accountAuthKey = sha256('peartube:account-auth:v1:', masterSeed)
+  const sealSeed = sha256('peartube:seal:v1:', masterSeed)
   const sealPub = b4a.alloc(sodium.crypto_box_PUBLICKEYBYTES)
   const sealSec = b4a.alloc(sodium.crypto_box_SECRETKEYBYTES)
   sodium.crypto_box_seed_keypair(sealPub, sealSec, sealSeed)
   sodium.sodium_memzero(sealSeed)
-  sodium.sodium_memzero(seed)
+  sodium.sodium_memzero(seedBuf)
   const sealKeyPair = { publicKey: sealPub, secretKey: sealSec }
   const sealPublicKey = b4a.toString(sealPub, 'hex')
   return {
-    mnemonic,
+    masterSeed,
+    masterSeedHex () {
+      return b4a.toString(masterSeed, 'hex')
+    },
     genesisKeyPair,
     channelKey,
     ownerPublicKey,
@@ -93,6 +113,7 @@ export function deriveIdentity (phrase) {
     },
     zeroize () {
       for (const buf of [
+        masterSeed,
         epochRootKey,
         accountEncryptionKey,
         accountAuthKey,
@@ -105,6 +126,25 @@ export function deriveIdentity (phrase) {
       }
     }
   }
+}
+
+// Derives identity deterministically from a validated 12/24-word recovery phrase without retaining the words.
+export function deriveIdentity (phrase) {
+  const seed = mnemonicToMasterSeed(phrase)
+  try {
+    return deriveIdentityFromSeed(seed)
+  } finally {
+    sodium.sodium_memzero(seed)
+  }
+}
+
+export function generateRecoveryPhrase (wordCount = 12) {
+  const mnemonic = generateMnemonic(wordCount)
+  const derived = deriveIdentity(mnemonic)
+  const channelKey = derived.channelKey
+  const accountKey = derived.accountKey
+  derived.zeroize()
+  return { mnemonic, channelKey, accountKey }
 }
 
 export function sealForPublicKey (plaintext, sealPublicKeyHex) {

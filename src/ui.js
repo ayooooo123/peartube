@@ -1147,6 +1147,16 @@ export const page = `<!doctype html>
         <div class="msg" id="globalMsg" role="status"></div>
         <div class="list" id="globalResults"></div>
       </div>
+      <div id="extCatalogWrap" hidden>
+        <h3 class="src-head" id="extCatalogHead" tabindex="-1">Movies and shows</h3>
+        <div class="msg" id="extCatalogMsg" role="status"></div>
+        <div class="list" id="extCatalogResults"></div>
+      </div>
+      <div id="extUnifiedWrap" hidden>
+        <h3 class="src-head" id="extUnifiedHead" tabindex="-1">Streams and magnets</h3>
+        <div class="msg" id="extUnifiedMsg" role="status"></div>
+        <div class="list" id="extUnifiedResults"></div>
+      </div>
       <div class="yt-pick" id="ytPick" role="region" aria-label="Selected videos" hidden>
         <span class="grow" id="ytPickText"></span>
         <button class="btn primary" type="button" id="ytPickSave">Save track</button>
@@ -1179,6 +1189,17 @@ export const page = `<!doctype html>
     <div id="discBrowseCreators" class="disc-browse-creators" hidden></div>
     <div id="discErrors" class="disc-errs" role="status" hidden></div>
     <div id="discFeedGrid"></div>
+    <section aria-labelledby="extBrowseHead">
+      <div class="row" style="align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <h2 id="extBrowseHead">Movies and shows</h2>
+        <div class="row" style="gap:6px">
+          <button class="chip" type="button" id="extBrowseMovies">Popular movies</button>
+          <button class="chip" type="button" id="extBrowseSeries">Popular shows</button>
+        </div>
+      </div>
+      <div class="msg" id="extBrowseMsg" role="status"></div>
+      <div class="list" id="extBrowseList"></div>
+    </section>
     <section aria-labelledby="discShelvesHead"><h2 id="discShelvesHead">Shelves you visited</h2><div class="people" id="discShelves"></div></section>
     <section aria-labelledby="discArtistsHead"><h2 id="discArtistsHead">More from artists you have</h2><div class="chips" id="discArtists" role="group" aria-labelledby="discArtistsHead"></div></section>
   </section>
@@ -1280,13 +1301,12 @@ export const page = `<!doctype html>
       </form>
       <form id="recoverForm" class="card" style="margin-top:12px">
         <div class="field">
-          <label for="recoverInput">Link with 12-word recovery phrase</label>
+          <label for="recoverInput">Restore from 12-word recovery phrase</label>
           <input id="recoverInput" type="text" spellcheck="false" placeholder="abandon ability able about above absent absorb abstract absurd abuse access accident">
-          <span class="hint">Links this relay to an existing recovery phrase.</span>
+          <span class="hint">Disaster recovery: links this relay from a written 12-word phrase, then discards the words and keeps only the derived vault seed. Recovery phrases are never stored or shown again.</span>
         </div>
         <div class="row">
-          <button class="btn primary" type="submit">Link channel</button>
-          <button class="btn quiet" type="button" id="revealPhraseBtn">Copy my 12-word phrase</button>
+          <button class="btn primary" type="submit">Restore channel</button>
         </div>
         <div class="msg" id="recoverMsg" role="status"></div>
       </form>
@@ -1419,6 +1439,26 @@ export const page = `<!doctype html>
     <div id="coverBody"></div>
   </div>
 </dialog>
+<dialog id="extSourcesDlg" class="sheet" aria-labelledby="extSourcesTitle">
+  <div class="sheet-body">
+    <h3 id="extSourcesTitle" tabindex="-1">Choose a stream</h3>
+    <button class="btn quiet sheet-close" id="extSourcesClose" type="button" data-close>Close</button>
+    <div class="msg" id="extSourcesMsg" role="status"></div>
+    <div class="list" id="extSourcesList"></div>
+  </div>
+</dialog>
+<dialog id="videoQueueDlg" class="sheet" aria-labelledby="videoQueueTitle">
+  <div class="sheet-body">
+    <h3 id="videoQueueTitle" tabindex="-1">Up next</h3>
+    <button class="btn quiet sheet-close" id="videoQueueClose" type="button" data-close>Close</button>
+    <div class="row" style="gap:8px;margin-bottom:10px;flex-wrap:wrap">
+      <button class="btn" id="vqShuffleBtn" type="button">Shuffle upcoming</button>
+      <button class="btn quiet" id="vqClearBtn" type="button">Clear queue</button>
+    </div>
+    <div class="msg" id="videoQueueMsg" role="status"></div>
+    <div class="list" id="videoQueueList"></div>
+  </div>
+</dialog>
 <div id="castBar" hidden></div>
 <div class="np" id="np" role="region" aria-label="Music player" hidden>
   <div class="np-progress"><input type="range" id="npSeek" min="0" max="0" step="any" value="0" aria-label="Seek" title="Nothing is playing." disabled></div>
@@ -1438,6 +1478,7 @@ export const page = `<!doctype html>
     </div>
     <div class="row">
       <button class="btn icon-btn" id="pCastBtn" type="button" aria-haspopup="dialog" aria-label="Play on a TV" title="Play on a TV" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V6a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-6M3 13a6 6 0 0 1 6 6M3 17a2 2 0 0 1 2 2"/></svg></button>
+      <button class="btn primary" id="pSavePtBtn" type="button" hidden>Save to PearTube</button>
       <a class="btn" id="pRawLink" target="_blank" rel="noopener">Open file</a>
       <button class="btn" id="pMiniBtn" type="button" aria-label="Minimize player">Mini player</button>
       <button class="btn" id="pMiniRestore" type="button" aria-label="Expand player">Expand</button>
@@ -1461,6 +1502,8 @@ export const page = `<!doctype html>
         <button class="btn" id="pBackBtn" type="button" aria-label="Back 10 seconds">↶ 10</button>
         <button class="btn primary" id="pPlayBtn" type="button">Pause</button>
         <button class="btn" id="pFwdBtn" type="button" aria-label="Forward 10 seconds">10 ↷</button>
+        <button class="btn" id="pNextBtn" type="button" aria-label="Next in queue" hidden>Next ⏭</button>
+        <button class="btn quiet" id="pQueueBtn" type="button" aria-haspopup="dialog" hidden>Up next</button>
         <span class="clock" id="pClock">0:00 / 0:00</span>
       </div>
       <div class="row">
@@ -1907,14 +1950,15 @@ async function refresh () {
   try {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
     const asked = Date.now()
-    const [st, src, ent, jb, pl, set, ident, vlt, pr] = await Promise.all([
+    const [st, src, ent, jb, pl, set, ident, vlt, pr, ext] = await Promise.all([
       api('/v1/status'), api('/v1/sources'), api('/v1/entries'), api('/v1/jobs'),
       api('/v1/plugins').catch(() => ({ plugins: [] })),
       // Another tab, a reopen or the relay itself can change settings; reload them once this page may see them.
       S.settings ? api('/v1/settings').catch(() => S.settings) : null,
       S.settings ? api('/v1/identity').catch(() => S.identity) : null,
       S.settings ? api('/v1/vault/status').catch(() => S.vault) : null,
-      S.settings ? api('/v1/pair/status').catch(() => S.pair) : null
+      S.settings ? api('/v1/pair/status').catch(() => S.pair) : null,
+      S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
     ])
     Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false })
     if (typeof recordNetSample === 'function') recordNetSample(st)
@@ -1922,6 +1966,12 @@ async function refresh () {
     if (ident) S.identity = ident
     if (vlt) S.vault = vlt
     if (pr) S.pair = pr
+    if (ext) {
+      extCfg = ext
+      extCfgLoaded = true
+      const card = $('externalSettingsCard')
+      if (tab === 'settings' && card && !card.contains(document.activeElement)) paintExternalSettings()
+    }
     noticeJobs(!S.loaded)
     S.loaded = true
     restoreMusic()
@@ -1943,9 +1993,10 @@ function refreshSettingsView () {
 }
 let settingsLoaded = false
 async function loadSettings () {
-  try { S.settings = await api('/v1/settings') } catch { S.settings = null }
-  try { S.identity = S.settings ? await api('/v1/identity') : null } catch { S.identity = null }
-  try { S.vault = S.settings ? await api('/v1/vault/status') : null } catch { S.vault = null }
+  try { S.settings = await api('/v1/settings') } catch (err) { void err; S.settings = null }
+  try { S.identity = S.settings ? await api('/v1/identity') : null } catch (err) { void err; S.identity = null }
+  try { S.vault = S.settings ? await api('/v1/vault/status') : null } catch (err) { void err; S.vault = null }
+  if (S.settings && !needsToken) loadExternalConfig()
   settingsLoaded = true
   if (tab === 'settings') renderSettings()
   render()
@@ -3438,6 +3489,7 @@ function searchRelays (words) {
   globalAsk = null
   $('globalWrap').hidden = !on
   $('globalResults').replaceChildren()
+  if (typeof searchExternalCatalog === 'function') searchExternalCatalog(words)
   if (!on) return
   // The relays match whole words of two characters or more.
   if (!fold(words).split(' ').some(w => w.length >= 2)) { say('globalMsg', 'Type at least 2 letters.'); return }
@@ -3744,14 +3796,18 @@ function srcFlush () {
 function srcAnchor (skip) {
   const box = $('srcGroups')
   const rows = [...box.querySelectorAll('.src-head, .src-note, .msg, .meta, .item')].filter(el => !skip.some(s => s.contains(el)))
+  const tail = ['globalWrap', 'extCatalogWrap', 'extUnifiedWrap'].flatMap(id => {
+    const w = $(id)
+    return w && !w.hidden ? [...w.querySelectorAll('.src-head, .item')] : []
+  })
   let el = null
   if (srcPointer) {
     const at = document.elementFromPoint(srcPointer[0], srcPointer[1])
     if (at && !box.contains(at) && $('srcForm').contains(at) && (at.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING)) return null
-    el = at ? rows.find(r => r.contains(at)) || null : null
+    el = at ? rows.find(r => r.contains(at)) || tail.find(r => r.contains(at)) || null : null
   }
   const seen = r => { const b = r.getBoundingClientRect(); return b.height && b.bottom > 0 && b.top < innerHeight }
-  if (!el) el = rows.find(r => r.classList.contains('item') && seen(r)) || rows.find(seen) || null
+  if (!el) el = rows.find(r => r.classList.contains('item') && seen(r)) || rows.find(seen) || tail.find(r => r.classList.contains('item') && seen(r)) || tail.find(seen) || null
   return el && { el, top: el.getBoundingClientRect().top }
 }
 // said: [run, line, bad] for the status line, written inside the same measured update as the groups.
@@ -5514,7 +5570,7 @@ function albumDeleteBtn (t) {
   return [b, ask]
 }
 // ---- end Delete
-function fileRow (label, e, withHealth, labelText) {
+function fileRow (label, e, withHealth, labelText, onPlayOverride) {
   const text = labelText || (typeof label === 'string' ? label : '')
   const from = sourceName(e.source)
   const dlName = /^S\\d+E\\d+$/i.test(text) && e.title && !/s\\d+e\\d+/i.test(e.title) ? e.title + ' ' + text : (e.title || text)
@@ -5523,7 +5579,9 @@ function fileRow (label, e, withHealth, labelText) {
   return h('div', null, h('div', { class: 'row-item' },
     h('div', { class: 'grow' }, h('div', { class: 'label' }, label, withHealth ? healthTag(e) : null), h('div', { class: 'meta' }, [size(e.size), where(e), accessNote, from && 'from ' + from].filter(Boolean).join(' · '))),
     h('div', { class: 'acts' },
-      !playable(e) ? null : h('button', { class: 'btn primary', 'data-play': true, onclick: () => play(e) }, 'Play'),
+      !playable(e) ? null : h('button', { class: 'btn primary', 'data-play': true, onclick: ev => (onPlayOverride ? onPlayOverride() : playOrCascade(e, null, ev.currentTarget)) }, 'Play'),
+      !playable(e) ? null : h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: text ? (e.title || text) : (e.title || e.id), sub: text || '', id: e.id }) }, 'Queue'),
+      entrySourcesTarget(e) ? h('button', { class: 'btn quiet', onclick: ev => openExternalSources(entrySourcesTarget(e), ev.currentTarget) }, 'Sources') : null,
       e.locked ? null : castButton(e),
       e.locked ? null : downloadBtn(e, true, dlName),
       h('button', { class: 'btn quiet', onclick: () => copyText(e.magnetUrl) }, 'Copy link'),
@@ -6453,6 +6511,30 @@ function nextUp (t) {
   if (t.kind === 'show' && done >= 0 && done + 1 < t.items.length) return { i: t.items[done + 1], w: null, verb: 'Next episode' }
   return { i: t.items[0], w: null, verb: 'Play' }
 }
+function entrySourcesTarget (e, t) {
+  if (!e) return null
+  const isMovieOrShow = (t && (t.kind === 'movie' || t.kind === 'show')) || /^imdb:tt\\d+/i.test(e.id || '') || (e.season != null && e.episode != null)
+  if (!isMovieOrShow) return null
+  const m = /^imdb:(tt\\d+)/i.exec(e.id || '')
+  const imdbId = (t && t.imdb) || (m ? m[1].toLowerCase() : '')
+  const isShow = (t && t.kind === 'show') || (e.season != null && e.episode != null)
+  const title = (t && t.title) || e.baseTitle || e.title || imdbId
+  const year = (t && t.year) || e.year || null
+  const season = isShow ? (e.season != null ? e.season : 1) : null
+  const episode = isShow ? (e.episode != null ? e.episode : 1) : null
+  const id = imdbId ? ('imdb:' + imdbId + (season != null && episode != null ? ':s' + String(season).padStart(2, '0') + 'e' + String(episode).padStart(2, '0') : '')) : (e.id || '')
+  return { id, imdbId, type: isShow ? 'series' : 'movie', title, year: year ? Number(String(year).slice(0, 4)) || null : null, season, episode }
+}
+async function playOrCascade (e, t, btn, at) {
+  if (!e) return
+  const held = Boolean(e.local || (e.size > 0 && e.cachedBytes >= e.size))
+  if (held) return play(e, at)
+  const target = entrySourcesTarget(e, t)
+  if (target && extCfg && extCfg.capabilities && extCfg.capabilities.ready) {
+    return playExternalTitle(target, btn)
+  }
+  return play(e, at)
+}
 function renderTitlePage (box, t) {
   $('placeName').textContent = t.title
   const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip'
@@ -6460,6 +6542,7 @@ function renderTitlePage (box, t) {
   const e = up.i.e
   const from = sourceName(t.items[0].e.source)
   const accessNote = e.locked ? 'Subscriber pass needed' : (e.private ? 'Subscribers only' : '')
+  const srcTarget = entrySourcesTarget(e, t)
   box.replaceChildren(h('div', { class: 'page title-page' },
     h('div', { class: 'page-art' }, posterBox(t.imdb ? '/v1/poster/' + t.imdb : null, t.title, '', t.kind)),
     h('div', { class: 'page-head' },
@@ -6469,8 +6552,17 @@ function renderTitlePage (box, t) {
     h('div', { class: 'page-acts' },
       !playable(e)
         ? h('span', { class: 'tag warn' }, e.locked ? 'Subscriber pass needed' : 'No playable file')
-        : h('button', { class: 'btn primary', 'data-play': true, onclick: () => play(e) }, playIcon(),
+        : h('button', { class: 'btn primary', 'data-play': true, onclick: ev => (t.kind === 'show' ? startShowQueue(t, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
           h('span', null, up.verb + (t.kind === 'show' ? ' ' + epWords(up.i) : ''))),
+      t.kind === 'show' && t.items.filter(i => playable(i.e)).length > 1
+        ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(t, null, true) }, heroIcon('shuffle'), 'Shuffle')
+        : null,
+      playable(e) && t.kind !== 'show'
+        ? h('button', { class: 'btn', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: t.title, sub: kindWord, id: e.id }) }, 'Add to queue')
+        : null,
+      srcTarget
+        ? h('button', { class: 'btn', onclick: ev => openExternalSources(srcTarget, ev.currentTarget) }, 'Sources')
+        : null,
       up.w ? h('span', { class: 'facts quiet' }, timeLeft(up.w.dur - up.w.at)) : null,
       e.locked ? null : castButton(e),
       e.locked ? null : downloadBtn(e),
@@ -6491,7 +6583,7 @@ function titleBody (t) {
         : null,
       h('h3', { class: 'sec-head' }, plural(t.items.filter(i => i.season === detailSeason).length, 'episode', 'episodes')),
       h('div', { class: 'rows' }, t.items.filter(i => i.season === detailSeason)
-        .map(i => fileRow(epLabel(i, t), i.e, false, epCode(i))))]
+        .map(i => fileRow(epLabel(i, t), i.e, false, epCode(i), () => startShowQueue(t, i, false))))]
   }
   if (t.items.length > 1) {
     // A film's versions are few, so each row shows its verdict; a show's episodes check only under File info.
@@ -6557,15 +6649,10 @@ $('recoverForm').onsubmit = async ev => {
   await act(ev.submitter, async () => {
     S.identity = await api('/v1/identity/recover', { body: { mnemonic } })
     $('recoverInput').value = ''
-    say('recoverMsg', 'Channel linked.')
+    say('recoverMsg', 'Channel restored. The 12 words were discarded after deriving your vault key.')
     refresh()
   }, 'recoverMsg')
 }
-$('revealPhraseBtn').onclick = ev => act(ev.currentTarget, async () => {
-  const ident = await api('/v1/identity?reveal=1')
-  if (!ident.mnemonic) throw new Error('No recovery phrase saved on this relay')
-  copyText(ident.mnemonic)
-}, 'recoverMsg')
 
 function hexToBytes (hex) {
   const out = new Uint8Array(hex.length / 2)
@@ -7648,6 +7735,767 @@ function metaSettingsCard () {
     addMsg)
 }
 
+// ==== External Streaming Providers, Indexers & Unified Play Cascade ====
+let extCfg = null
+let extCfgLoaded = false
+let extCfgPromise = null
+const DEBRID_LABELS = {
+  realdebrid: 'Real-Debrid',
+  torbox: 'TorBox',
+  alldebrid: 'AllDebrid',
+  premiumize: 'Premiumize',
+  debridlink: 'Debrid-Link',
+  torrin: 'Torrin'
+}
+const INDEXER_LABELS = {
+  stremio: 'Stremio addon (Torrentio / Comet / AIOStreams)',
+  torznab: 'Torznab (Prowlarr / Jackett)',
+  newznab: 'Newznab (Usenet indexer)',
+  zilean: 'Zilean',
+  nyaa: 'Nyaa'
+}
+
+function normalizePlayReply (r) {
+  const isPeartube = Boolean(r && (r.mode === 'peartube' || r.kind === 'peartube') && r.entry)
+  const token = (r && (r.token || r.streamToken)) || ''
+  let canSave = false
+  if (r && typeof r.canSaveToPearTube === 'boolean') canSave = r.canSaveToPearTube
+  else if (r && typeof r.canSave === 'boolean') canSave = r.canSave
+  return { isPeartube, token, canSave }
+}
+
+async function loadExternalConfig () {
+  if (!S.settings || needsToken || S.status.settingsOpen === false) return extCfg
+  if (extCfgPromise) return extCfgPromise
+  extCfgPromise = api('/v1/external/config').then(cfg => {
+    extCfg = cfg
+    extCfgLoaded = true
+    const card = $('externalSettingsCard')
+    if (card && !card.contains(document.activeElement)) paintExternalSettings()
+    return extCfg
+  }).catch(err => {
+    void err
+    extCfgLoaded = true
+    return extCfg
+  }).finally(() => {
+    extCfgPromise = null
+  })
+  return extCfgPromise
+}
+
+async function ensureExternalConfig () {
+  if (extCfgLoaded || needsToken || S.status.settingsOpen === false) return extCfg
+  if (!S.settings) {
+    try { S.settings = await api('/v1/settings') } catch (err) { void err; return extCfg }
+  }
+  return loadExternalConfig()
+}
+
+async function playExternalTitle (item, btn) {
+  const run = async () => {
+    toast('Finding best stream…')
+    const r = await api('/v1/external/play', {
+      body: {
+        id: item.id,
+        imdbId: item.imdbId,
+        type: item.type || 'movie',
+        title: item.title,
+        year: item.year || null,
+        season: item.season ?? null,
+        episode: item.episode ?? null
+      }
+    })
+    const norm = normalizePlayReply(r)
+    if (norm.isPeartube) {
+      openPlayer(r.entry, 0)
+      return
+    }
+    const extEntry = {
+      key: 'ext:' + norm.token,
+      id: item.id || ('imdb:' + (item.imdbId || '')),
+      title: item.title + (r.provider ? ' · ' + r.provider : ''),
+      streamUrl: r.streamUrl,
+      externalToken: norm.token,
+      canSaveToPearTube: norm.canSave,
+      homeRelayConfigured: Boolean(r.homeRelayConfigured),
+      year: item.year || null,
+      season: item.season ?? null,
+      episode: item.episode ?? null
+    }
+    openPlayer(extEntry, 0)
+  }
+  if (btn) return act(btn, run)
+  return run().catch(err => toast(err.message))
+}
+
+async function saveExternalStream (payload, btn) {
+  const run = async () => {
+    const r = await api('/v1/external/save', { body: payload })
+    toast(r.target === 'relay' ? 'Queued on Home Relay: ' + r.title : 'Saving to PearTube: ' + r.title)
+    refresh()
+  }
+  if (btn) return act(btn, run)
+  return run().catch(err => toast(err.message))
+}
+
+function collectPearTubeSourceRows (r) {
+  const seen = new Set()
+  const out = []
+  const rawList = Array.isArray(r.peartubeHits) && r.peartubeHits.length
+    ? r.peartubeHits
+    : [
+        ...((r.peartube && r.peartube.library) || []).map(e => ({ ...e, sourceKind: 'peartube-library' })),
+        ...((r.peartube && r.peartube.global) || []).map(e => ({ ...e, sourceKind: 'peartube-global' }))
+      ]
+  for (const e of rawList) {
+    const isGlobal = e.sourceKind === 'peartube-global' || (!e.streamUrl && Boolean(e.magnetUrl))
+    const k = (isGlobal ? 'g:' : 'l:') + (e.key || e.id || e.magnetUrl || '')
+    if (seen.has(k)) continue
+    seen.add(k)
+    out.push({ entry: e, isGlobal })
+  }
+  return out
+}
+
+function externalCandidateRow (c, meta, homeRelayConfigured, msgId, onPlayResolve) {
+  let kindLabel = 'Magnet'
+  if (c.cached) kindLabel = 'Cached'
+  else if (c.kind === 'nzb') kindLabel = 'Usenet'
+  else if (c.sourceKind === 'p2p-magnet') kindLabel = 'P2P Magnet'
+  const metaBits = [
+    kindLabel,
+    ...(c.badges || []),
+    size(c.sizeBytes),
+    c.seeders ? c.seeders + ' peers' : '',
+    c.relays ? plural(c.relays, 'relay', 'relays') : '',
+    (c.indexers || []).join(', ')
+  ].filter(Boolean)
+  const itemTitle = meta.title || c.title || 'Stream'
+  const itemId = meta.id || (c.imdbId ? ('imdb:' + c.imdbId) : '')
+  return h('div', { class: 'item' },
+    h('div', { class: 'info' },
+      h('div', { class: 'name' }, c.title),
+      h('div', { class: 'meta' }, metaBits.join(' · ') + (c.rejectedReason ? ' (' + c.rejectedReason + ')' : ''))),
+    h('div', { class: 'acts' },
+      h('button', { class: 'btn primary', onclick: ev => act(ev.currentTarget, async () => {
+        const res = await api('/v1/external/resolve', { body: { candidateId: c.id } })
+        const norm = normalizePlayReply(res)
+        if (onPlayResolve) await onPlayResolve()
+        openPlayer({
+          key: 'ext:' + norm.token,
+          id: itemId,
+          title: itemTitle + (res.provider ? ' · ' + res.provider : ''),
+          streamUrl: res.streamUrl,
+          externalToken: norm.token,
+          canSaveToPearTube: norm.canSave,
+          homeRelayConfigured: Boolean(res.homeRelayConfigured),
+          year: meta.year || null,
+          season: meta.season ?? null,
+          episode: meta.episode ?? null
+        }, 0)
+      }, msgId) }, 'Play'),
+      h('button', { class: 'btn', onclick: ev => saveExternalStream({
+        candidateId: c.id,
+        id: itemId,
+        title: itemTitle,
+        year: meta.year || null,
+        season: meta.season ?? null,
+        episode: meta.episode ?? null
+      }, ev.currentTarget) }, homeRelayConfigured ? 'Save to Relay' : 'Save to PearTube')))
+}
+
+function pearTubeSourceRow ({ entry: e, isGlobal }, msgId, onPlayResolve) {
+  const meta = isGlobal
+    ? ['PearTube P2P', e.relays ? plural(e.relays, 'relay', 'relays') : ''].filter(Boolean).join(' · ')
+    : 'PearTube Library' + ((e.local || (e.size > 0 && e.cachedBytes >= e.size)) ? ' · Saved here' : ' · P2P')
+  return h('div', { class: 'item' },
+    h('div', { class: 'info' },
+      h('div', { class: 'name' }, e.title || e.id),
+      h('div', { class: 'meta' }, meta)),
+    h('div', { class: 'acts' },
+      h('button', { class: 'btn primary', onclick: ev => {
+        if (!isGlobal && e.streamUrl) {
+          return act(ev.currentTarget, async () => {
+            if (onPlayResolve) await onPlayResolve()
+            play(e, 0)
+          }, msgId)
+        }
+        return act(ev.currentTarget, async () => {
+          if (e.streamUrl) {
+            if (onPlayResolve) await onPlayResolve()
+            play(e, 0)
+            return
+          }
+          const o = await api('/v1/open', { body: { uri: e.magnetUrl } })
+          refresh()
+          if (onPlayResolve) await onPlayResolve()
+          play(o.entry, 0)
+        }, msgId)
+      } }, 'Play')))
+}
+
+async function openExternalSources (item, trigger) {
+  const dlg = $('extSourcesDlg')
+  if (!dlg) return
+  $('extSourcesTitle').textContent = (item.title || item.imdbId || 'Title') + ' — Sources'
+  say('extSourcesMsg', 'Searching PearTube and configured indexers…')
+  $('extSourcesList').replaceChildren()
+  openOverlay(dlg, trigger)
+  try {
+    const r = await api('/v1/external/search', {
+      body: {
+        id: item.id,
+        imdbId: item.imdbId,
+        type: item.type || 'movie',
+        title: item.title,
+        year: item.year || null,
+        season: item.season ?? null,
+        episode: item.episode ?? null
+      }
+    })
+    const rows = []
+    for (const hit of collectPearTubeSourceRows(r)) {
+      rows.push(pearTubeSourceRow(hit, 'extSourcesMsg', () => closeOverlay('ui')))
+    }
+    for (const c of r.candidates || []) {
+      rows.push(externalCandidateRow(c, item, r.homeRelayConfigured, 'extSourcesMsg', () => closeOverlay('ui')))
+    }
+    if (!rows.length) {
+      let emptyMsg = 'No sources found. Configure indexers in Settings.'
+      if (r.errors && r.errors.length) emptyMsg = r.errors.map(x => x.indexer + ': ' + x.error).join('; ')
+      else if (r.warnings && r.warnings.length) emptyMsg = r.warnings.join('; ')
+      say('extSourcesMsg', emptyMsg)
+      return
+    }
+    say('extSourcesMsg', plural(rows.length, 'source', 'sources') + ' found.')
+    $('extSourcesList').replaceChildren(...rows)
+  } catch (err) {
+    say('extSourcesMsg', err.message, true)
+  }
+}
+
+function renderCatalogItemRow (item) {
+  const sub = [item.year ? String(item.year) : '', item.type === 'series' ? 'Series' : 'Movie', item.rating ? 'IMDb ' + item.rating : '', item.inLibrary ? 'In PearTube' : ''].filter(Boolean).join(' · ')
+  return h('div', { class: 'item' },
+    h('div', { class: 'info' },
+      h('div', { class: 'name' }, item.title),
+      h('div', { class: 'meta' }, sub)),
+    h('div', { class: 'acts' },
+      item.type === 'series'
+        ? [
+            h('button', { class: 'btn primary', onclick: ev => startCatalogSeriesQueue(item, false, ev.currentTarget) }, 'Play'),
+            h('button', { class: 'btn', onclick: ev => startCatalogSeriesQueue(item, true, ev.currentTarget) }, 'Shuffle'),
+            h('button', { class: 'btn quiet', onclick: ev => openExternalSources({ ...item, season: 1, episode: 1, id: item.id + ':s01e01' }, ev.currentTarget) }, 'Sources S1E1')
+          ]
+        : [
+            h('button', { class: 'btn primary', onclick: ev => playExternalTitle(item, ev.currentTarget) }, 'Play'),
+            h('button', { class: 'btn', onclick: ev => enqueueVideo({ kind: 'external', item, title: item.title, sub: item.year ? String(item.year) : 'Movie', id: item.id }) }, 'Queue'),
+            h('button', { class: 'btn quiet', onclick: ev => openExternalSources(item, ev.currentTarget) }, 'Sources')
+          ]))
+}
+
+// ==== Unified Video Playback Queue (Sequential, Shuffle & Manual Up Next) ====
+let videoQueue = []
+let videoQueueIdx = -1
+let videoQueueShuffle = false
+let videoQueueLabel = ''
+let videoAutoTimer = 0
+
+function cancelVideoAutoAdvance () {
+  if (videoAutoTimer) { clearTimeout(videoAutoTimer); videoAutoTimer = 0 }
+}
+
+function updateVideoQueueControls () {
+  const nextBtn = $('pNextBtn')
+  const qBtn = $('pQueueBtn')
+  const hasNext = videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length
+  if (nextBtn) {
+    nextBtn.hidden = !hasNext
+    if (hasNext) nextBtn.title = 'Next: ' + (videoQueue[videoQueueIdx + 1].title || '')
+  }
+  if (qBtn) {
+    qBtn.hidden = videoQueue.length < 2
+    const rem = Math.max(0, videoQueue.length - Math.max(0, videoQueueIdx) - 1)
+    qBtn.textContent = (videoQueueShuffle ? 'Shuffle · ' : '') + 'Up next (' + rem + ')'
+  }
+  if ($('videoQueueDlg')?.open) renderVideoQueueDialog()
+}
+
+function prewarmNextVideo () {
+  if (videoQueueIdx < 0 || videoQueueIdx + 1 >= videoQueue.length) return
+  const next = videoQueue[videoQueueIdx + 1]
+  if (next && next.kind === 'external' && next.item) {
+    api('/v1/external/prewarm', { body: next.item }).catch(() => {})
+  }
+}
+
+async function playVideoQueueAt (idx, at = null) {
+  cancelVideoAutoAdvance()
+  if (idx < 0 || idx >= videoQueue.length) return
+  videoQueueIdx = idx
+  const q = videoQueue[idx]
+  updateVideoQueueControls()
+  prewarmNextVideo()
+  if (q.kind === 'entry' && q.entry) {
+    await playOrCascade(q.entry, null, null, at)
+    updateVideoQueueControls()
+    return
+  }
+  if (q.kind === 'external' && q.item) {
+    await playExternalTitle(q.item, null)
+    updateVideoQueueControls()
+  }
+}
+
+function startVideoQueue (items, startIdx = 0, opts = {}) {
+  const list = (items || []).filter(Boolean)
+  if (!list.length) return
+  videoQueue = list
+  videoQueueShuffle = Boolean(opts.shuffle)
+  videoQueueLabel = opts.label || ''
+  playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at == null ? null : opts.at)
+}
+
+function startShowQueue (t, startItem, doShuffle) {
+  const ordered = t.items.filter(i => playable(i.e)).map(i => ({
+    kind: 'entry',
+    entry: i.e,
+    title: t.title + ' · ' + epCode(i),
+    sub: epWords(i),
+    id: i.e.id
+  }))
+  if (!ordered.length) return toast('No playable episodes yet.')
+  if (doShuffle) {
+    startVideoQueue(shuffled(ordered), 0, { shuffle: true, label: t.title, at: 0 })
+    return
+  }
+  const idx = startItem ? Math.max(0, ordered.findIndex(x => x.entry.key === startItem.e.key)) : 0
+  startVideoQueue(ordered, idx, { shuffle: false, label: t.title })
+}
+
+async function startCatalogSeriesQueue (item, doShuffle, btn) {
+  const run = async () => {
+    const det = await api('/v1/catalog/title/' + encodeURIComponent(item.imdbId) + '?type=series')
+    const eps = (det && det.episodes) || []
+    if (!eps.length) {
+      await playExternalTitle({ ...item, season: 1, episode: 1, id: item.id + ':s01e01' }, null)
+      return
+    }
+    const items = eps.map(ep => {
+      const code = 'S' + String(ep.season).padStart(2, '0') + 'E' + String(ep.episode).padStart(2, '0')
+      return {
+        kind: 'external',
+        item: { id: ep.id, imdbId: item.imdbId, type: 'series', title: item.title + ' ' + code, year: item.year || null, season: ep.season, episode: ep.episode },
+        title: item.title + ' · ' + code + (ep.title ? ' — ' + ep.title : ''),
+        sub: code,
+        id: ep.id
+      }
+    })
+    startVideoQueue(doShuffle ? shuffled(items) : items, 0, { shuffle: doShuffle, label: item.title, at: 0 })
+  }
+  if (btn) return act(btn, run)
+  return run().catch(err => toast(err.message))
+}
+
+function enqueueVideo (item, playNext = false) {
+  if (!item) return
+  if (!player || videoQueueIdx < 0 || !videoQueue.length) {
+    if (player && playerEntry) {
+      videoQueue = [{ kind: 'entry', entry: playerEntry, title: playerEntry.title || playerEntry.id, sub: 'Now playing', id: playerEntry.id }, item]
+      videoQueueIdx = 0
+      updateVideoQueueControls()
+      prewarmNextVideo()
+      toast('Queued: ' + (item.title || item.id))
+      return
+    }
+    startVideoQueue([item], 0, { shuffle: false })
+    return
+  }
+  if (playNext) videoQueue.splice(videoQueueIdx + 1, 0, item)
+  else videoQueue.push(item)
+  updateVideoQueueControls()
+  prewarmNextVideo()
+  toast((playNext ? 'Playing next: ' : 'Queued: ') + (item.title || item.id))
+}
+
+function playNextQueuedVideo () {
+  if (videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
+    playVideoQueueAt(videoQueueIdx + 1, 0)
+  }
+}
+
+function shuffleUpcomingVideos () {
+  if (videoQueueIdx < 0 || videoQueueIdx + 2 >= videoQueue.length) return
+  const head = videoQueue.slice(0, videoQueueIdx + 1)
+  const tail = shuffled(videoQueue.slice(videoQueueIdx + 1))
+  videoQueue = [...head, ...tail]
+  videoQueueShuffle = true
+  updateVideoQueueControls()
+  prewarmNextVideo()
+  toast('Shuffled upcoming queue')
+}
+
+function renderVideoQueueDialog () {
+  const list = $('videoQueueList')
+  if (!list) return
+  const modeLabel = videoQueueShuffle ? 'Shuffle queue' : 'Up next'
+  $('videoQueueTitle').textContent = videoQueueLabel ? (videoQueueLabel + ' — ' + modeLabel) : modeLabel
+  say('videoQueueMsg', videoQueue.length ? plural(Math.max(0, videoQueue.length - Math.max(0, videoQueueIdx) - 1), 'video', 'videos') + ' remaining.' : 'Queue is empty.')
+  const rows = videoQueue.map((item, i) => {
+    const isNow = i === videoQueueIdx
+    return h('div', { class: 'item' + (isNow ? ' active' : '') },
+      h('div', { class: 'info' },
+        h('div', { class: 'name' }, (isNow ? '▶ ' : '') + (item.title || item.id)),
+        h('div', { class: 'meta' }, isNow ? 'Now playing' : (item.sub || (item.kind === 'external' ? 'External / PearTube' : 'Library')))),
+      h('div', { class: 'acts' },
+        !isNow ? h('button', { class: 'btn primary', onclick: () => { closeOverlay('ui'); playVideoQueueAt(i, 0) } }, 'Play') : null,
+        !isNow ? h('button', { class: 'btn quiet', onclick: () => {
+          videoQueue.splice(i, 1)
+          if (i < videoQueueIdx) videoQueueIdx -= 1
+          updateVideoQueueControls()
+        } }, 'Remove') : null))
+  })
+  list.replaceChildren(...rows)
+}
+
+if ($('pNextBtn')) $('pNextBtn').onclick = () => playNextQueuedVideo()
+if ($('pQueueBtn')) $('pQueueBtn').onclick = ev => { renderVideoQueueDialog(); openOverlay($('videoQueueDlg'), ev.currentTarget) }
+if ($('vqShuffleBtn')) $('vqShuffleBtn').onclick = () => shuffleUpcomingVideos()
+if ($('vqClearBtn')) $('vqClearBtn').onclick = () => {
+  if (videoQueueIdx >= 0 && videoQueue[videoQueueIdx]) {
+    videoQueue = [videoQueue[videoQueueIdx]]
+    videoQueueIdx = 0
+  } else {
+    videoQueue = []
+    videoQueueIdx = -1
+  }
+  updateVideoQueueControls()
+}
+
+async function loadExtBrowse (type, btn) {
+  say('extBrowseMsg', 'Loading catalog…')
+  $('extBrowseList').replaceChildren()
+  try {
+    const r = await api('/v1/catalog/browse?type=' + encodeURIComponent(type) + '&list=top')
+    const items = (r && r.items) || []
+    if (!items.length) { say('extBrowseMsg', r && r.note ? r.note : 'No catalog titles returned.'); return }
+    say('extBrowseMsg', '')
+    $('extBrowseList').replaceChildren(...items.slice(0, 24).map(renderCatalogItemRow))
+  } catch (err) {
+    say('extBrowseMsg', err.message, true)
+  }
+  if (btn) btn.blur()
+}
+
+function parseUnifiedFindQuery (words) {
+  const trimmed = String(words || '').trim()
+  const imdbMatch = /^(?:imdb:)?(tt\\d{5,10})(?::s(\\d{1,2})e(\\d{1,3})|:(\\d{1,2}):(\\d{1,3}))?$/i.exec(trimmed)
+  if (imdbMatch) {
+    const imdbId = imdbMatch[1].toLowerCase()
+    const season = imdbMatch[2] || imdbMatch[4]
+    const episode = imdbMatch[3] || imdbMatch[5]
+    if (season && episode) {
+      return {
+        id: 'imdb:' + imdbId + ':s' + String(Number(season)).padStart(2, '0') + 'e' + String(Number(episode)).padStart(2, '0'),
+        imdbId,
+        type: 'series',
+        season: Number(season),
+        episode: Number(episode),
+        title: imdbId,
+        query: trimmed
+      }
+    }
+    return { id: 'imdb:' + imdbId, imdbId, title: imdbId, query: trimmed }
+  }
+  const ep = /\\bS(\\d{1,2})E(\\d{1,3})\\b/i.exec(trimmed)
+  if (ep) {
+    return { query: trimmed, title: trimmed, type: 'series', season: Number(ep[1]), episode: Number(ep[2]) }
+  }
+  return { query: trimmed, title: trimmed }
+}
+
+let unifiedSearchSeq = 0
+async function searchUnifiedStreams (words) {
+  const wrap = $('extUnifiedWrap')
+  const list = $('extUnifiedResults')
+  if (!wrap || !list) return
+  const seq = ++unifiedSearchSeq
+  const hasWord = fold(words).split(' ').some(w => w.length >= 2)
+  const parsed = parseUnifiedFindQuery(words)
+  if (!words || !extCfg || !extCfg.capabilities || !extCfg.capabilities.ready || (!hasWord && !parsed.imdbId)) {
+    wrap.hidden = true
+    list.replaceChildren()
+    return
+  }
+  wrap.hidden = false
+  say('extUnifiedMsg', 'Searching streams and magnets…')
+  list.replaceChildren()
+  try {
+    const r = await api('/v1/external/search', { body: parsed })
+    if (seq !== unifiedSearchSeq) return
+    const rows = []
+    for (const hit of collectPearTubeSourceRows(r)) {
+      rows.push(pearTubeSourceRow(hit, 'extUnifiedMsg', null))
+    }
+    for (const c of r.candidates || []) {
+      rows.push(externalCandidateRow(c, parsed, r.homeRelayConfigured, 'extUnifiedMsg', null))
+    }
+    if (!rows.length) {
+      wrap.hidden = true
+      list.replaceChildren()
+      return
+    }
+    say('extUnifiedMsg', plural(rows.length, 'stream', 'streams') + ' found.')
+    list.replaceChildren(...rows.slice(0, 24))
+  } catch (err) {
+    if (seq !== unifiedSearchSeq) return
+    say('extUnifiedMsg', err.message, true)
+  }
+}
+
+async function searchExternalCatalog (words) {
+  const wrap = $('extCatalogWrap')
+  const list = $('extCatalogResults')
+  if (!wrap || !list) return
+  await ensureExternalConfig()
+  if (!words || !extCfg || !extCfg.capabilities || !extCfg.capabilities.ready) {
+    wrap.hidden = true
+    list.replaceChildren()
+    const uWrap = $('extUnifiedWrap')
+    if (uWrap) uWrap.hidden = true
+    return
+  }
+  searchUnifiedStreams(words)
+  wrap.hidden = false
+  say('extCatalogMsg', 'Searching movies and shows…')
+  list.replaceChildren()
+  try {
+    const parsed = parseUnifiedFindQuery(words)
+    const [m, s, detail] = await Promise.all([
+      api('/v1/catalog/browse?type=movie&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
+      api('/v1/catalog/browse?type=series&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
+      parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId)).catch(() => null) : Promise.resolve(null)
+    ])
+    const items = [...(m.items || []).slice(0, 6), ...(s.items || []).slice(0, 6)]
+    if (detail && detail.imdbId && !items.some(i => i.imdbId === detail.imdbId)) {
+      items.unshift(detail)
+    }
+    if (!items.length) { say('extCatalogMsg', 'No matching movies or shows.'); return }
+    say('extCatalogMsg', '')
+    list.replaceChildren(...items.map(renderCatalogItemRow))
+  } catch (err) {
+    say('extCatalogMsg', err.message, true)
+  }
+}
+
+function torrentEngineLabel (t) {
+  const mode = t && t.mode ? t.mode : ''
+  if (mode === 'embedded' || (t && t.available && mode !== 'http-engine')) return 'Embedded BitTorrent engine ready'
+  if (mode === 'http-engine') return 'HTTP BitTorrent engine ready'
+  if (mode === 'disabled') return 'BitTorrent disabled'
+  return 'BitTorrent unavailable'
+}
+
+function paintExternalSettings () {
+  const host = $('extSettingsDyn')
+  if (!host) return
+  if (!extCfgLoaded) { host.replaceChildren(h('div', { class: 'hint' }, 'Loading providers…')); return }
+  if (!extCfg) { host.replaceChildren(h('div', { class: 'hint' }, 'External providers unavailable.')); return }
+  const parts = []
+  const caps = extCfg.capabilities || {}
+  const tCap = caps.torrent || {}
+  const tCfg = extCfg.torrent || {}
+  const priv = Boolean(S.status.privateRouting)
+
+  const btStats = [
+    torrentEngineLabel(tCap),
+    tCap.activeTorrents ? plural(tCap.activeTorrents, 'active torrent', 'active torrents') : '0 active torrents',
+    tCap.cacheMaxBytes ? (size(tCap.cacheBytes || 0) + ' / ' + size(tCap.cacheMaxBytes) + ' cache') : '',
+    'P2P magnet index: ' + (caps.p2pMagnetIndex ? 'active' : (priv ? 'Off with private routing' : 'off'))
+  ].filter(Boolean).join(' · ')
+
+  parts.push(h('div', { class: 'panel', style: 'margin-bottom:8px' },
+    h('div', { class: 'row', style: 'align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap' },
+      h('div', { class: 'info' },
+        h('div', { class: 'name' }, 'BitTorrent & P2P Magnet Index'),
+        h('div', { class: 'meta' }, btStats)),
+      h('button', { class: 'btn', type: 'button', onclick: ev => act(ev.currentTarget, async () => {
+        const res = await api('/v1/external/test', { body: { kind: 'torrent' } })
+        toast(res.detail || 'Embedded BitTorrent ready')
+      }, 'extCfgMsg') }, 'Test BitTorrent'))))
+
+  const btEnabled = h('input', { id: 'extTorrentEnabled', type: 'checkbox', role: 'switch', name: 'torrentEnabled', checked: tCfg.enabled !== false })
+  const btCacheMb = h('input', { id: 'extTorrentCacheMb', type: 'number', min: '64', max: '32768', name: 'cacheMaxMb', value: String(tCfg.cacheMaxMb || 2048) })
+  const btSeeding = h('input', { id: 'extTorrentSeeding', type: 'checkbox', role: 'switch', name: 'seedingEnabled', checked: Boolean(tCfg.seedingEnabled) })
+  const btUploadKbps = h('input', { id: 'extTorrentUploadKbps', type: 'number', min: '0', max: '1000000', name: 'maxUploadKbps', value: String(tCfg.maxUploadKbps || 0) })
+  const btRatio = h('input', { id: 'extTorrentRatio', type: 'number', min: '0', max: '100', step: '0.1', name: 'seedRatioLimit', value: String(tCfg.seedRatioLimit ?? 1.0) })
+  const btDht = h('input', { id: 'extTorrentDht', type: 'checkbox', role: 'switch', name: 'dhtEnabled', checked: !priv && tCfg.dhtEnabled !== false, disabled: priv })
+  const shareMagnet = h('input', { id: 'extShareMagnetIndex', type: 'checkbox', role: 'switch', name: 'shareMagnetIndex', checked: !priv && extCfg.shareMagnetIndex !== false, disabled: priv })
+  const allowClearnet = priv ? h('input', { id: 'extAllowClearnet', type: 'checkbox', role: 'switch', name: 'allowExternalOverClearnet', checked: Boolean(extCfg.allowExternalOverClearnet) }) : null
+
+  const btForm = h('form', { id: 'extTorrentForm', class: 'panel', style: 'margin-bottom:8px' },
+    h('label', { class: 'row', style: 'justify-content:space-between;align-items:center' }, h('span', null, 'Enable embedded BitTorrent engine'), btEnabled),
+    h('div', { class: 'field' }, h('label', { for: 'extTorrentCacheMb' }, 'BitTorrent cache limit (MB)'), btCacheMb),
+    h('label', { class: 'row', style: 'justify-content:space-between;align-items:center' }, h('span', null, 'Seed downloaded torrent pieces'), btSeeding),
+    h('div', { class: 'field' }, h('label', { for: 'extTorrentUploadKbps' }, 'Max upload speed (KB/s, 0 = unlimited)'), btUploadKbps),
+    h('div', { class: 'field' }, h('label', { for: 'extTorrentRatio' }, 'Seed ratio limit'), btRatio),
+    h('label', { class: 'row', style: 'justify-content:space-between;align-items:center' }, h('span', null, 'Enable BitTorrent DHT' + (priv ? ' (off with private routing)' : '')), btDht),
+    h('label', { class: 'row', style: 'justify-content:space-between;align-items:center' }, h('span', null, 'Share P2P magnet index with PearTube peers' + (priv ? ' (off with private routing)' : '')), shareMagnet),
+    allowClearnet ? h('label', { class: 'row', style: 'justify-content:space-between;align-items:center' }, h('span', null, 'Allow external providers while private routing is on'), allowClearnet) : null,
+    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save BitTorrent & P2P settings')))
+  btForm.onsubmit = ev => {
+    ev.preventDefault()
+    act(btForm.querySelector('button[type=submit]'), async () => {
+      const torrentPatch = {
+        enabled: btEnabled.checked,
+        cacheMaxMb: Number(btCacheMb.value) || 2048,
+        seedingEnabled: btSeeding.checked,
+        maxUploadKbps: Number(btUploadKbps.value) || 0,
+        seedRatioLimit: Number(btRatio.value) || 0
+      }
+      if (!priv) torrentPatch.dhtEnabled = btDht.checked
+      const patch = { torrent: torrentPatch }
+      if (!priv) patch.shareMagnetIndex = shareMagnet.checked
+      if (allowClearnet) patch.allowExternalOverClearnet = allowClearnet.checked
+      extCfg = await api('/v1/external/config', { method: 'PUT', body: patch })
+      paintExternalSettings()
+      say('extCfgMsg', 'BitTorrent & P2P settings saved.')
+    }, 'extCfgMsg')
+  }
+  parts.push(btForm)
+
+  const debridRows = (extCfg.debrid || []).map(d => h('div', { class: 'item' },
+    h('div', { class: 'info' },
+      h('div', { class: 'name' }, d.name + ' (' + (DEBRID_LABELS[d.type] || d.type) + ')'),
+      h('div', { class: 'meta' }, d.hasApiKey ? 'Key ' + d.apiKeyPreview : 'No API key')),
+    h('div', { class: 'acts' },
+      h('button', { class: 'btn', onclick: ev => act(ev.currentTarget, async () => {
+        const res = await api('/v1/external/test', { body: { kind: 'debrid', id: d.id } })
+        toast(res.detail || 'Connected')
+      }, 'extCfgMsg') }, 'Test'),
+      h('button', { class: 'btn quiet', onclick: ev => act(ev.currentTarget, async () => {
+        extCfg = await api('/v1/external/config', { method: 'PUT', body: { debrid: extCfg.debrid.filter(x => x.id !== d.id) } })
+        paintExternalSettings()
+      }, 'extCfgMsg') }, 'Remove'))))
+  parts.push(h('div', { class: 'field' }, h('label', null, 'Debrid providers'),
+    debridRows.length ? h('div', { class: 'list' }, debridRows) : h('div', { class: 'hint' }, 'None configured yet.')))
+
+  const ixRows = (extCfg.indexers || []).map(ix => h('div', { class: 'item' },
+    h('div', { class: 'info' },
+      h('div', { class: 'name' }, ix.name + ' (' + ix.type + ')'),
+      h('div', { class: 'meta' }, ix.url)),
+    h('div', { class: 'acts' },
+      h('button', { class: 'btn', onclick: ev => act(ev.currentTarget, async () => {
+        const res = await api('/v1/external/test', { body: { kind: 'indexer', id: ix.id } })
+        toast(res.detail || 'Indexer reachable')
+      }, 'extCfgMsg') }, 'Test'),
+      h('button', { class: 'btn quiet', onclick: ev => act(ev.currentTarget, async () => {
+        extCfg = await api('/v1/external/config', { method: 'PUT', body: { indexers: extCfg.indexers.filter(x => x.id !== ix.id) } })
+        paintExternalSettings()
+      }, 'extCfgMsg') }, 'Remove'))))
+  parts.push(h('div', { class: 'field' }, h('label', null, 'Magnet & NZB indexers'),
+    ixRows.length ? h('div', { class: 'list' }, ixRows) : h('div', { class: 'hint' }, 'None configured yet.')))
+
+  const summary = [
+    plural(caps.debridCount || 0, 'debrid', 'debrid'),
+    plural(caps.indexerCount || 0, 'indexer', 'indexers'),
+    caps.usenetReady ? 'Usenet ready' : '',
+    caps.homeRelayConfigured ? 'Home relay linked' : ''
+  ].filter(Boolean).join(' · ')
+  parts.push(h('div', { class: 'meta', style: 'margin-bottom:8px' }, summary || 'Not configured'))
+  host.replaceChildren(...parts)
+}
+
+function externalSettingsCard () {
+  const dyn = h('div', { id: 'extSettingsDyn' })
+  const msg = h('div', { class: 'msg', id: 'extCfgMsg', role: 'status' })
+
+  const dType = h('select', { id: 'extDebridType' },
+    ...Object.entries(DEBRID_LABELS).map(([k, v]) => h('option', { value: k }, v)))
+  const dKey = h('input', { id: 'extDebridKey', type: 'password', autocomplete: 'off', placeholder: 'e.g. rd_api_token_1234' })
+  const addDebridForm = h('form', { class: 'panel', style: 'margin-top:8px' },
+    h('div', { class: 'field' }, h('label', { for: 'extDebridType' }, 'Add debrid provider'), dType),
+    h('div', { class: 'field' }, h('label', { for: 'extDebridKey' }, 'Debrid API key'),
+      h('div', { class: 'row' }, dKey, h('button', { class: 'btn primary', type: 'submit' }, 'Add'))))
+  addDebridForm.onsubmit = ev => {
+    ev.preventDefault()
+    const key = dKey.value.trim()
+    if (!key) { say('extCfgMsg', 'Paste an API key first.', true); return }
+    act(addDebridForm.querySelector('button[type=submit]'), async () => {
+      const next = [...((extCfg && extCfg.debrid) || []), { type: dType.value, name: DEBRID_LABELS[dType.value] || dType.value, apiKey: key }]
+      extCfg = await api('/v1/external/config', { method: 'PUT', body: { debrid: next } })
+      dKey.value = ''
+      paintExternalSettings()
+      say('extCfgMsg', 'Debrid provider saved.')
+    }, 'extCfgMsg')
+  }
+
+  const iType = h('select', { id: 'extIxType' },
+    ...Object.entries(INDEXER_LABELS).map(([k, v]) => h('option', { value: k }, v)))
+  const iUrl = h('input', { id: 'extIxUrl', type: 'url', spellcheck: 'false', placeholder: 'https://torrentio.strem.fun' })
+  const iKey = h('input', { id: 'extIxKey', type: 'password', autocomplete: 'off', placeholder: 'Optional API key for Torznab/Newznab' })
+  const addIxForm = h('form', { class: 'panel', style: 'margin-top:8px' },
+    h('div', { class: 'field' }, h('label', { for: 'extIxType' }, 'Add indexer'), iType),
+    h('div', { class: 'field' }, h('label', { for: 'extIxUrl' }, 'Indexer URL'), iUrl),
+    h('div', { class: 'field' }, h('label', { for: 'extIxKey' }, 'Indexer API key'),
+      h('div', { class: 'row' }, iKey, h('button', { class: 'btn primary', type: 'submit' }, 'Add'))))
+  addIxForm.onsubmit = ev => {
+    ev.preventDefault()
+    const url = iUrl.value.trim()
+    if (!url) { say('extCfgMsg', 'Enter an indexer URL first.', true); return }
+    act(addIxForm.querySelector('button[type=submit]'), async () => {
+      const next = [...((extCfg && extCfg.indexers) || []), { type: iType.value, name: iType.value, url, apiKey: iKey.value.trim() }]
+      extCfg = await api('/v1/external/config', { method: 'PUT', body: { indexers: next } })
+      iUrl.value = ''
+      iKey.value = ''
+      paintExternalSettings()
+      say('extCfgMsg', 'Indexer saved.')
+    }, 'extCfgMsg')
+  }
+
+  const hrUrl = h('input', { id: 'extHomeRelayUrl', type: 'url', spellcheck: 'false', placeholder: 'http://192.168.1.50:8174', value: (extCfg && extCfg.homeRelay && extCfg.homeRelay.url) || '' })
+  const hrTok = h('input', { id: 'extHomeRelayToken', type: 'password', autocomplete: 'off', placeholder: 'Optional relay access token' })
+  const hrForm = h('form', { class: 'panel', style: 'margin-top:8px' },
+    h('div', { class: 'field' }, h('label', { for: 'extHomeRelayUrl' }, 'Home relay for Save to PearTube'), hrUrl),
+    h('div', { class: 'field' }, h('label', { for: 'extHomeRelayToken' }, 'Home relay token'),
+      h('div', { class: 'row' }, hrTok, h('button', { class: 'btn', type: 'submit' }, 'Save relay'))))
+  hrForm.onsubmit = ev => {
+    ev.preventDefault()
+    const url = hrUrl.value.trim()
+    act(hrForm.querySelector('button[type=submit]'), async () => {
+      extCfg = await api('/v1/external/config', { method: 'PUT', body: { homeRelay: { enabled: Boolean(url), url, apiToken: hrTok.value.trim() } } })
+      hrTok.value = ''
+      paintExternalSettings()
+      say('extCfgMsg', url ? 'Home relay saved.' : 'Home relay cleared.')
+    }, 'extCfgMsg')
+  }
+
+  return h('div', { class: 'card', id: 'externalSettingsCard' },
+    h('h3', null, 'Streaming providers & indexers'),
+    h('div', { class: 'hint', style: 'margin:-2px 0 6px' }, 'Play titles not yet seeded on PearTube, then save if desired.'),
+    dyn,
+    addDebridForm,
+    addIxForm,
+    hrForm,
+    msg)
+}
+
+if ($('extBrowseMovies')) $('extBrowseMovies').onclick = ev => loadExtBrowse('movie', ev.currentTarget)
+if ($('extBrowseSeries')) $('extBrowseSeries').onclick = ev => loadExtBrowse('series', ev.currentTarget)
+if ($('pSavePtBtn')) {
+  $('pSavePtBtn').onclick = ev => {
+    if (!playerEntry || !playerEntry.externalToken) return
+    saveExternalStream({
+      token: playerEntry.externalToken,
+      id: playerEntry.id,
+      title: String(playerEntry.title || '').split(' · ')[0],
+      year: playerEntry.year || null,
+      season: playerEntry.season ?? null,
+      episode: playerEntry.episode ?? null
+    }, ev.currentTarget)
+  }
+}
+
 function renderSettings (force) {
   const body = $('settingsBody')
   if (!S.settings) {
@@ -7671,6 +8519,8 @@ function renderSettings (force) {
   for (const g of GROUPS) blocks.push(settingsCard(g))
   blocks.push(metaSettingsCard())
   loadMetaSources()
+  blocks.push(externalSettingsCard())
+  loadExternalConfig()
   const rechunk = plugin('blob-rechunk')
   if (rechunk.running || rechunk.remaining > 0) {
     const done = (rechunk.migrated || 0) + (rechunk.deduped || 0)
@@ -7699,9 +8549,11 @@ $('authForm').onsubmit = async ev => {
     $('authForm').hidden = true
     $('tokenInput').value = ''
     say('authMsg', '')
+    loadExternalConfig()
     renderSettings(true)
     refresh()
-  } catch {
+  } catch (err) {
+    void err
     token = prev
     say('authMsg', 'That token did not work.', true)
   }
@@ -7968,6 +8820,14 @@ function openPlayer (entry, at = 0) {
   $('pBadge').textContent = workerWarm ? 'Opening…' : 'Loading player…'
   $('pRawLink').href = streamUrl
   $('pCastBtn').hidden = !S.cast || entry.locked
+  const saveBtn = $('pSavePtBtn')
+  if (saveBtn) {
+    saveBtn.hidden = !(entry.externalToken && entry.canSaveToPearTube)
+    saveBtn.disabled = false
+    saveBtn.textContent = entry.homeRelayConfigured ? 'Save to Home Relay' : 'Save to PearTube'
+  }
+  cancelVideoAutoAdvance()
+  updateVideoQueueControls()
   showStatus(workerWarm ? 'Opening stream…' : 'Loading player…')
   const imdbId = (entry.id && (entry.id.match(/^imdb:(tt[0-9]+)/) || [])[1]) || null
   const cachedArt = imdbId ? [...document.querySelectorAll('#detail img.poster, #entries img.poster')].find(i => i.complete && i.naturalWidth > 0 && i.src.includes(imdbId)) : null
@@ -8834,6 +9694,15 @@ function openPlayer (entry, at = 0) {
         syncWorkerClock(now, false)
         $('pPlayBtn').textContent = 'Replay'
         $('pMiniPlay').textContent = 'Replay'
+        if (videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
+          const nextTitle = videoQueue[videoQueueIdx + 1].title || 'Next episode'
+          showStatus('Up next: ' + nextTitle)
+          cancelVideoAutoAdvance()
+          videoAutoTimer = setTimeout(() => {
+            videoAutoTimer = 0
+            if (player === p && p.ended) playNextQueuedVideo()
+          }, 2500)
+        }
       }
     }
 

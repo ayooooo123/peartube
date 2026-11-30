@@ -8,19 +8,25 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import android.os.PowerManager
+import android.system.Os
+import android.util.Log
+import com.peartube.app.Settings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
 
 /**
- * Dedicated Dumb TV Receiver application (`com.peartube.receiver`):
- * holds strong references to Wi-Fi multicast, low-latency radio, and CPU partial wake locks
- * so Kotlin GC never drops them while waiting for or playing an incoming cast.
+ * TV application (`com.peartube.receiver`):
+ * owns the background Cast Receiver worklet, process-scoped [TvModel], and wake/multicast locks
+ * so Kotlin GC never drops them while waiting for or playing an incoming cast or local stream.
  */
 class ReceiverApp : Application() {
     lateinit var worker: ReceiverWorker
+        private set
+    lateinit var model: TvModel
         private set
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -31,7 +37,14 @@ class ReceiverApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Native Rust/Bare addons (including peartube-ubit-bare audio_config) read $TMPDIR
+        // via std::env::temp_dir(); without it Android falls back to /data/local/tmp (EACCES).
+        runCatching {
+            val tmpDir = File(cacheDir, "tmp").apply { mkdirs() }
+            Os.setenv("TMPDIR", tmpDir.absolutePath, true)
+        }
         worker = ReceiverWorker(this)
+        model = TvModel(this, worker)
         ensureRunning()
     }
 
@@ -43,12 +56,29 @@ class ReceiverApp : Application() {
         if (running) return
         running = true
         val tvName = Build.MODEL?.takeIf { it.isNotBlank() }?.let { "PearTube TV · $it" } ?: "PearTube TV"
+        val castDir = File(noBackupFilesDir, "cast")
         appScope.launch {
-            runCatching { worker.ensureStarted(tvName, openAuth = true) }
+            val savedSettings = Settings.scrubMnemonic(castDir)
+            runCatching { worker.ensureStarted(tvName, openAuth = true, settings = savedSettings) }
+                .onFailure { err ->
+                    Log.e("PearTubeTV", "Receiver ensureStarted failed", err)
+                    if (worker.apiUrl.value.isNullOrBlank()) {
+                        model.reportStartupError(err.message ?: err.toString())
+                    }
+                }
             // Catch USB 3.0 SSDs that finish vold mounting a few seconds after Android TV boot.
             for (waitMs in listOf(5_000L, 15_000L)) {
                 delay(waitMs)
-                runCatching { worker.ensureStarted(tvName, openAuth = true, forceRefreshStorage = true) }
+                runCatching {
+                    worker.ensureStarted(
+                        tvName,
+                        openAuth = true,
+                        settings = savedSettings,
+                        forceRefreshStorage = true,
+                    )
+                }.onFailure { err ->
+                    Log.e("PearTubeTV", "Receiver refresh ensureStarted failed", err)
+                }
             }
         }
         val mediaFilter = IntentFilter().apply {
@@ -61,7 +91,15 @@ class ReceiverApp : Application() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 appScope.launch {
                     delay(1200)
-                    runCatching { worker.ensureStarted(tvName, openAuth = true, forceRefreshStorage = true) }
+                    val savedSettings = Settings.scrubMnemonic(castDir)
+                    runCatching {
+                        worker.ensureStarted(
+                            tvName,
+                            openAuth = true,
+                            settings = savedSettings,
+                            forceRefreshStorage = true,
+                        )
+                    }
                 }
             }
         }

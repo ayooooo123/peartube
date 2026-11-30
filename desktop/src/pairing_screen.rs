@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -194,6 +195,7 @@ impl PearTube {
     pub fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.welcome_mode {
             WelcomeMode::Choice => self.render_welcome_choice(cx),
+            WelcomeMode::ShowRecoveryPhrase => self.render_welcome_show_phrase(cx),
             WelcomeMode::LinkDevice => self.render_welcome_link_device(cx),
             WelcomeMode::RecoveryPhrase => self.render_welcome_recovery_phrase(cx),
         };
@@ -276,10 +278,15 @@ impl PearTube {
                         h_flex().child(
                             Button::new("welcome-start-new")
                                 .primary()
+                                .disabled(self.pair_busy)
                                 .icon(Icon::new(Lucide::Sparkles))
-                                .label("Start a new channel")
+                                .label(if self.pair_busy {
+                                    "Generating recovery phrase…"
+                                } else {
+                                    "Start a new channel"
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_new_channel(cx);
+                                    this.begin_new_channel_onboarding(cx);
                                 })),
                         ),
                     ),
@@ -338,6 +345,258 @@ impl PearTube {
             )
     }
 
+    fn render_welcome_show_phrase(&self, cx: &mut Context<Self>) -> Div {
+        let words: Vec<String> = self
+            .onboarding_phrase
+            .as_ref()
+            .map(|d| d.mnemonic.split_whitespace().map(String::from).collect())
+            .unwrap_or_default();
+        let copy_phrase = self
+            .onboarding_phrase
+            .as_ref()
+            .map(|d| d.mnemonic.clone())
+            .unwrap_or_default();
+        let confirmed = self.onboarding_phrase_confirmed;
+        let busy = self.pair_busy || self.vault_busy;
+
+        v_flex()
+            .gap_3p5()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Button::new("welcome-show-phrase-back")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(Lucide::ChevronLeft))
+                            .label("Back")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_new_channel_onboarding(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(WARN))
+                            .child("SHOWN ONCE ONLY"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(INK))
+                            .child("Write down your 12-word recovery phrase"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child("This phrase is shown once now and never stored by PearTube. Only its derived key is saved in your encrypted macOS Keychain vault. If you lose all your devices, these 12 words are the only way to recover your channel."),
+                    ),
+            )
+            .when_some(self.pair_error.clone(), |t, err| {
+                t.child(div().text_xs().text_color(rgb(DANGER)).child(err))
+            })
+            .child(
+                v_flex()
+                    .gap_2()
+                    .p_3p5()
+                    .rounded(px(14.))
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .children(words.chunks(3).enumerate().map(|(row_idx, chunk)| {
+                        h_flex().gap_2().children(chunk.iter().enumerate().map(|(col_idx, word)| {
+                            let n = row_idx * 3 + col_idx + 1;
+                            h_flex()
+                                .flex_1()
+                                .gap_1p5()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(8.))
+                                .bg(rgb(CARD))
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .child(div().text_xs().text_color(rgb(DIM)).child(format!("{n}.")))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(INK))
+                                        .child(word.clone()),
+                                )
+                        }))
+                    })),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("welcome-copy-once-phrase")
+                            .ghost()
+                            .small()
+                            .disabled(copy_phrase.is_empty() || busy)
+                            .icon(Icon::new(Lucide::Copy))
+                            .label("Copy phrase")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_phrase.clone()));
+                                this.show_notice("Copied 12-word recovery phrase — save it offline now.".into(), cx);
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("welcome-confirm-saved-phrase")
+                            .checked(confirmed)
+                            .disabled(busy)
+                            .label("I wrote down these 12 words")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.onboarding_phrase_confirmed = *checked;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("welcome-confirm-create-channel")
+                        .primary()
+                        .disabled(!confirmed || busy || words.len() < 12)
+                        .label(if busy {
+                            "Creating & securing vault…"
+                        } else {
+                            "Create Channel & Enable Touch ID"
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_new_channel_phrase(window, cx);
+                        })),
+                ),
+            )
+    }
+
+    /// Full-screen opaque lock gate covering the entire app whenever the Keychain vault is locked.
+    /// Background audio / cast playback continues smoothly behind this surface.
+    pub fn render_vault_lock_gate(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.vault_busy;
+        let pending = self.vault.pending_count;
+        let playing_music = self.music_queue.current().is_some() && self.music_is_playing();
+        let casting = self.cast.session.is_some();
+
+        v_flex()
+            .id("vault-lock-gate")
+            .size_full()
+            .bg(rgb(BG))
+            .text_color(rgb(INK))
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(440.))
+                    .p_7()
+                    .gap_5()
+                    .items_center()
+                    .rounded(px(22.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .h(px(56.))
+                            .rounded(px(16.))
+                            .bg(rgb(CARD_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(Lucide::Lock).size(px(24.)).text_color(rgb(BRAND))),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(INK))
+                                    .child("PearTube is locked"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(DIM))
+                                    .text_center()
+                                    .child("Your master account key and encrypted Private Account Sync are cleared from memory."),
+                            ),
+                    )
+                    .when(pending > 0, |card| {
+                        card.child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(10.))
+                                .bg(rgb(BG))
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .text_xs()
+                                .text_color(rgb(ACCENT))
+                                .child(format!(
+                                    "{pending} sealed update{} queued — will apply on unlock",
+                                    if pending == 1 { "" } else { "s" }
+                                )),
+                        )
+                    })
+                    .when(playing_music || casting, |card| {
+                        let note = if playing_music && casting {
+                            "Background audio & TV cast continue while locked."
+                        } else if playing_music {
+                            "Background audio continues while locked."
+                        } else {
+                            "TV cast continues while locked."
+                        };
+                        card.child(div().text_xs().text_color(rgb(DIM)).child(note))
+                    })
+                    .when_some(self.vault_error.clone(), |card, err| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(10.))
+                                .bg(rgb(0x2d1216))
+                                .border_1()
+                                .border_color(rgb(0x6b1d26))
+                                .text_xs()
+                                .text_color(rgb(0xfca5a5))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        Button::new("vault-gate-unlock")
+                            .primary()
+                            .disabled(busy)
+                            .icon(Icon::new(Lucide::LockOpen))
+                            .label(if busy {
+                                "Waiting for Touch ID / Password…"
+                            } else {
+                                "Unlock with Touch ID / Password"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.unlock_keychain_vault(cx);
+                            })),
+                    ),
+            )
+    }
+
     fn render_welcome_link_device(&self, cx: &mut Context<Self>) -> Div {
         let joining = self.pair_status.joining.clone();
         v_flex()
@@ -353,6 +612,8 @@ impl PearTube {
                             .icon(Icon::new(Lucide::ChevronLeft))
                             .label("Back")
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.pair_busy = false;
+                                this.pair_status.joining = None;
                                 this.welcome_mode = WelcomeMode::Choice;
                                 this.pair_error = None;
                                 cx.notify();
@@ -420,6 +681,7 @@ impl PearTube {
                             .icon(Icon::new(Lucide::ChevronLeft))
                             .label("Back to Invite Code")
                             .on_click(cx.listener(|this, _, window, cx| {
+                                this.pair_busy = false;
                                 this.welcome_mode = WelcomeMode::LinkDevice;
                                 this.pair_error = None;
                                 window.focus(&this.pair_code_input.read(cx).focus_handle(cx), cx);
@@ -545,24 +807,45 @@ impl PearTube {
             .when_some(self.pair_error.clone(), |card, err| {
                 card.child(div().text_xs().text_color(rgb(DANGER)).child(err))
             })
-            // Linked devices list
+            // Linked devices list (deduplicated by key, Keet-style human labels)
             .when(!writers.is_empty(), |card| {
-                let ch_hex = channel.clone();
-                let rows: Vec<_> = writers
+                let ch_hex = channel.to_lowercase();
+                let mut deduped: Vec<peartube::worker::WriterInfo> = Vec::with_capacity(writers.len());
+                for w in writers {
+                    let key_low = w.key.to_lowercase();
+                    if let Some(existing) = deduped.iter_mut().find(|e| e.key.to_lowercase() == key_low) {
+                        if existing.alias.is_empty() || existing.alias.eq_ignore_ascii_case("primary") {
+                            if !w.alias.is_empty() {
+                                existing.alias = w.alias;
+                            }
+                        }
+                        if w.role.eq_ignore_ascii_case("owner") {
+                            existing.role = w.role;
+                        }
+                        existing.self_device = existing.self_device || w.self_device;
+                    } else {
+                        deduped.push(w);
+                    }
+                }
+                let rows: Vec<_> = deduped
                     .into_iter()
                     .map(|w| {
-                        let name = if !w.alias.is_empty() {
-                            w.alias.clone()
-                        } else {
-                            short_hex(&w.key)
+                        let is_primary = w.key.to_lowercase() == ch_hex;
+                        let custom_alias = (!w.alias.is_empty() && !w.alias.eq_ignore_ascii_case("primary"))
+                            .then_some(w.alias.as_str());
+                        let name = match custom_alias {
+                            Some(a) => a.to_string(),
+                            None if w.self_device => "This Mac".to_string(),
+                            None if is_primary => "Primary device".to_string(),
+                            None => format!("Linked device ({})", &w.key[..w.key.len().min(6)]),
                         };
-                        let role_txt = if w.role.is_empty() { "owner".to_string() } else { w.role.clone() };
-                        let subtitle = if w.self_device {
-                            format!("{role_txt} · this Mac · {}", short_hex(&w.key))
-                        } else {
-                            format!("{role_txt} · {}", short_hex(&w.key))
+                        let subtitle = match (w.self_device, is_primary) {
+                            (true, true) => "This Mac · Primary".to_string(),
+                            (true, false) => "This Mac · Linked".to_string(),
+                            (false, true) => "Primary device".to_string(),
+                            (false, false) => "Linked device".to_string(),
                         };
-                        let can_revoke = w.key != ch_hex && !w.self_device;
+                        let can_revoke = !is_primary && !w.self_device;
                         let wk = w.key.clone();
                         h_flex()
                             .justify_between()
@@ -584,7 +867,7 @@ impl PearTube {
                                     Button::new(SharedString::from(format!("settings-revoke-writer-{}", w.key)))
                                         .ghost()
                                         .small()
-                                        .label("Revoke")
+                                        .label("Remove")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.revoke_linked_writer(wk.clone(), cx);
                                         })),
@@ -600,7 +883,7 @@ impl PearTube {
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(DIM))
-                                .child("Linked Devices"),
+                                .child("Devices"),
                         )
                         .children(rows),
                 )
@@ -621,7 +904,7 @@ impl PearTube {
                             } else if self.pair_busy {
                                 "Starting…"
                             } else {
-                                "Add a device"
+                                "Link a new device"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.start_device_pairing(cx);
@@ -632,9 +915,9 @@ impl PearTube {
                             .small()
                             .ghost()
                             .label(if self.settings_link_open {
-                                "Hide Link Form"
+                                "Cancel"
                             } else {
-                                "Link to another device"
+                                "Join another device…"
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.settings_link_open = !this.settings_link_open;

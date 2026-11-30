@@ -1,8 +1,6 @@
 //! Pure-Rust ThumbHash decoder (Evan Wallace's compact image placeholder format)
 //! with zero external dependencies and `#![forbid(unsafe_code)]`.
 
-#![forbid(unsafe_code)]
-
 use std::f32::consts::PI;
 
 /// Decodes a binary ThumbHash into `(width, height, rgba_bytes)` where
@@ -178,8 +176,8 @@ fn decode_channel(
 fn eval_channel(ac: &[f32], nx: usize, ny: usize, fx: &[f32], fy: &[f32]) -> f32 {
     let mut acc = 0.0f32;
     let mut j = 0usize;
-    for cy in 0..ny {
-        let fy2 = fy[cy] * 2.0;
+    for (cy, &fy_val) in fy.iter().enumerate().take(ny) {
+        let fy2 = fy_val * 2.0;
         let mut cx = if cy > 0 { 0 } else { 1 };
         while cx * ny < nx * (ny - cy) {
             acc += ac[j] * fx[cx] * fy2;
@@ -194,11 +192,11 @@ fn eval_chroma(p_ac: &[f32], q_ac: &[f32], fx: &[f32], fy: &[f32]) -> (f32, f32)
     let mut p = 0.0f32;
     let mut q = 0.0f32;
     let mut j = 0usize;
-    for cy in 0..3 {
-        let fy2 = fy[cy] * 2.0;
+    for (cy, &fy_val) in fy.iter().enumerate().take(3) {
+        let fy2 = fy_val * 2.0;
         let cx_start = if cy > 0 { 0 } else { 1 };
-        for cx in cx_start..(3 - cy) {
-            let f = fx[cx] * fy2;
+        for &fx_val in fx.iter().take(3 - cy).skip(cx_start) {
+            let f = fx_val * fy2;
             p += p_ac[j] * f;
             q += q_ac[j] * f;
             j += 1;
@@ -210,11 +208,11 @@ fn eval_chroma(p_ac: &[f32], q_ac: &[f32], fx: &[f32], fy: &[f32]) -> (f32, f32)
 fn eval_square(ac: &[f32], n: usize, fx: &[f32], fy: &[f32]) -> f32 {
     let mut acc = 0.0f32;
     let mut j = 0usize;
-    for cy in 0..n {
-        let fy2 = fy[cy] * 2.0;
+    for (cy, &fy_val) in fy.iter().enumerate().take(n) {
+        let fy2 = fy_val * 2.0;
         let cx_start = if cy > 0 { 0 } else { 1 };
-        for cx in cx_start..(n - cy) {
-            acc += ac[j] * fx[cx] * fy2;
+        for &fx_val in fx.iter().take(n - cy).skip(cx_start) {
+            acc += ac[j] * fx_val * fy2;
             j += 1;
         }
     }

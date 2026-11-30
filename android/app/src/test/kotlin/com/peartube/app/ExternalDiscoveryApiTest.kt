@@ -824,4 +824,110 @@ class ExternalDiscoveryApiTest {
         assertEquals(streamArt, ExternalDiscoveryApi.cachedAlbumArtUrl("Frank Ocean & Friends", "Blonde"))
         assertEquals(streamArt, ExternalDiscoveryApi.cachedAlbumArtUrl("Frank Ocean", "Blonde"))
     }
+
+    @Test
+    fun parseItunesTrackAlbumMetaPrefersStudioAlbumOverCompilation() {
+        val body = JSONObject().put(
+            "results",
+            JSONArray()
+                .put(
+                    JSONObject()
+                        .put("artistName", "Serj Tankian")
+                        .put("collectionArtistName", "Various Artists")
+                        .put("collectionName", "X Games: After Party")
+                        .put("trackName", "Empty Walls")
+                        .put("trackCount", 16)
+                        .put("releaseDate", "2008-07-01T07:00:00Z")
+                        .put("artworkUrl100", "https://is1-ssl.mzstatic.com/image/thumb/xgames/100x100bb.jpg"),
+                )
+                .put(
+                    JSONObject()
+                        .put("artistName", "Serj Tankian")
+                        .put("collectionArtistName", "Serj Tankian")
+                        .put("collectionName", "Elect the Dead")
+                        .put("trackName", "Empty Walls")
+                        .put("trackCount", 12)
+                        .put("releaseDate", "2007-10-23T07:00:00Z")
+                        .put("artworkUrl100", "https://is1-ssl.mzstatic.com/image/thumb/elect/100x100bb.jpg"),
+                ),
+        ).toString()
+
+        val meta = ExternalDiscoveryApi.parseItunesTrackAlbumMeta(body, "Serj Tankian", "Empty Walls")
+        assertEquals("Elect the Dead", meta?.album)
+        assertEquals("2007", meta?.year)
+        assertEquals("https://is1-ssl.mzstatic.com/image/thumb/elect/600x600bb.jpg", meta?.artUrl)
+    }
+
+    @Test
+    fun parseMusicBrainzAndDeezerReturnCanonicalStudioAlbumIds() {
+        val mbBody = JSONObject().put(
+            "recordings",
+            JSONArray().put(
+                JSONObject()
+                    .put("score", 100)
+                    .put("title", "Empty Walls")
+                    .put("first-release-date", "2007-10-23")
+                    .put("artist-credit", JSONArray().put(JSONObject().put("name", "Serj Tankian")))
+                    .put(
+                        "releases",
+                        JSONArray()
+                            .put(
+                                JSONObject()
+                                    .put("id", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+                                    .put("title", "X Games: After Party")
+                                    .put("status", "Official")
+                                    .put("date", "2008-07-01")
+                                    .put(
+                                        "release-group",
+                                        JSONObject()
+                                            .put("id", "99999999-8888-7777-6666-555555555555")
+                                            .put("primary-type", "Album")
+                                            .put("secondary-types", JSONArray().put("Compilation")),
+                                    ),
+                            )
+                            .put(
+                                JSONObject()
+                                    .put("id", "5a2b3c4d-1111-2222-3333-444455556666")
+                                    .put("title", "Elect the Dead")
+                                    .put("status", "Official")
+                                    .put("date", "2007-10-23")
+                                    .put(
+                                        "release-group",
+                                        JSONObject()
+                                            .put("id", "12345678-aaaa-bbbb-cccc-1234567890ab")
+                                            .put("primary-type", "Album"),
+                                    ),
+                            ),
+                    ),
+            ),
+        ).toString()
+
+        val mbMeta = ExternalDiscoveryApi.parseMusicBrainzTrackAlbumMeta(mbBody, "Serj Tankian", "Empty Walls")
+        assertEquals("Elect the Dead", mbMeta?.album)
+        assertEquals("2007", mbMeta?.year)
+        assertEquals("5a2b3c4d111122223333444455556666", mbMeta?.mbid)
+        assertEquals(
+            "https://coverartarchive.org/release-group/12345678-aaaa-bbbb-cccc-1234567890ab/front-500",
+            mbMeta?.artUrl,
+        )
+
+        val dzBody = JSONObject().put(
+            "data",
+            JSONArray().put(
+                JSONObject()
+                    .put("title", "Empty Walls")
+                    .put("artist", JSONObject().put("name", "Serj Tankian"))
+                    .put(
+                        "album",
+                        JSONObject()
+                            .put("id", 344309437L)
+                            .put("title", "Elect the Dead")
+                            .put("cover_big", "https://cdn-images.dzcdn.net/images/cover/d43943b9f22dea62278c06d0cea64763/500x500-000000-80-0-0.jpg"),
+                    ),
+            ),
+        ).toString()
+        val dzMeta = ExternalDiscoveryApi.parseDeezerTrackAlbumMeta(dzBody, "Serj Tankian", "Empty Walls")
+        assertEquals("Elect the Dead", dzMeta?.album)
+        assertEquals("344309437", dzMeta?.dzAlbum)
+    }
 }

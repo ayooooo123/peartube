@@ -88,13 +88,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
 import com.peartube.app.CINEMA_GENRES
+import com.peartube.app.CatalogBrowseItem
+import com.peartube.app.CatalogEpisode
+import com.peartube.app.CatalogTitleDetail
 import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.CinemaTitleMeta
+import com.peartube.app.LibraryKind
+import com.peartube.app.SearchRanking
+import com.peartube.app.TopSectionKind
+import com.peartube.app.UnifiedTopResult
+import com.peartube.app.YtmAlbumSummary
+import com.peartube.app.YtmArtistSummary
+import com.peartube.app.YtmSongItem
 import com.peartube.app.CreatorSuggestion
+import com.peartube.app.getCatalogTitle
 import com.peartube.app.DiscoverCreator
 import com.peartube.app.DiscoverFeedError
 import com.peartube.app.DiscoverItem
 import com.peartube.app.DiscoverTab
+import com.peartube.app.ExternalCandidate
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.ExternalVideoPick
@@ -116,6 +128,7 @@ import com.peartube.app.SuggestedAlbum
 import com.peartube.app.SuggestedArtist
 import com.peartube.app.SuggestedSong
 import com.peartube.app.TrackRow
+import com.peartube.app.VideoQueueItem
 import com.peartube.app.YouTubeCandidate
 import com.peartube.app.findIn
 import com.peartube.app.fold
@@ -145,6 +158,8 @@ private val DISCOVER_SOURCE_FILTERS = listOf(
     "youtube" to "YouTube",
     "soundcloud" to "SoundCloud",
     "rumble" to "Rumble",
+    "odysee" to "Odysee",
+    "peertube" to "PeerTube",
 )
 
 private object LoopbackThumbCache {
@@ -187,21 +202,44 @@ private suspend fun fetchLoopbackBitmap(url: String): ImageBitmap? = withContext
     }
 }
 
-private fun sourceAccentColor(source: String): Color = when (source.lowercase(Locale.ROOT)) {
+internal fun sourceAccentColor(source: String): Color = when (source.lowercase(Locale.ROOT)) {
     "youtube" -> SourceYoutube
     "soundcloud" -> SourceSoundCloud
     "rumble" -> SourceRumble
+    "odysee" -> SourceOdysee
+    "peertube" -> SourcePeerTube
     else -> Brand
 }
 
-private fun sourceDisplayLabel(source: String): String = when (source.lowercase(Locale.ROOT)) {
+internal fun sourceDisplayLabel(source: String): String = when (source.lowercase(Locale.ROOT)) {
     "youtube" -> "YouTube"
     "soundcloud" -> "SoundCloud"
     "rumble" -> "Rumble"
+    "odysee" -> "Odysee"
+    "peertube" -> "PeerTube"
     else -> source.replaceFirstChar { it.uppercase(Locale.ROOT) }.ifBlank { "Source" }
 }
 
-private fun formatRelativePublished(publishedAtMs: Long): String {
+private fun detectDirectVideoSource(rawUrl: String): Pair<String, String>? {
+    val clean = rawUrl.trim()
+    if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) {
+        return null
+    }
+    val low = clean.lowercase(Locale.ROOT)
+    return when {
+        "youtube.com/watch" in low || "youtu.be/" in low || "youtube.com/shorts/" in low || "youtube.com/live/" in low ->
+            "youtube" to "YouTube"
+        "rumble.com/v" in low || "rumble.com/embed/" in low ->
+            "rumble" to "Rumble"
+        "odysee.com/" in low || "lbry.tv/" in low ->
+            "odysee" to "Odysee"
+        "/w/" in low || "/videos/watch/" in low ->
+            "peertube" to "PeerTube"
+        else -> "" to "Web Video"
+    }
+}
+
+internal fun formatRelativePublished(publishedAtMs: Long): String {
     if (publishedAtMs <= 0L) return ""
     val diffMs = (System.currentTimeMillis() - publishedAtMs).coerceAtLeast(0L)
     val mins = diffMs / 60_000L
@@ -217,7 +255,7 @@ private fun formatRelativePublished(publishedAtMs: Long): String {
 }
 
 @Composable
-private fun LoopbackThumbnail(
+internal fun LoopbackThumbnail(
     apiUrl: String?,
     path: String,
     source: String,
@@ -264,7 +302,7 @@ private fun LoopbackThumbnail(
 }
 
 @Composable
-private fun LoopbackAvatar(
+internal fun LoopbackAvatar(
     apiUrl: String?,
     path: String,
     name: String,
@@ -1098,7 +1136,26 @@ fun DiscoverScreen(
                                     creator = creator,
                                     apiUrl = apiUrl,
                                     selected = selected,
-                                    onSelect = { model.setDiscoverCreatorFilter(creator.id) },
+                                    onSelect = {
+                                        if (selected) {
+                                            model.openCreatorChannel(
+                                                url = creator.url,
+                                                source = creator.source,
+                                                name = creator.displayName,
+                                                creatorId = creator.id,
+                                            )
+                                        } else {
+                                            model.setDiscoverCreatorFilter(creator.id)
+                                        }
+                                    },
+                                    onOpenChannel = {
+                                        model.openCreatorChannel(
+                                            url = creator.url,
+                                            source = creator.source,
+                                            name = creator.displayName,
+                                            creatorId = creator.id,
+                                        )
+                                    },
                                     onUnfollow = { model.unfollowDiscoverCreator(creator.id) },
                                 )
                             }
@@ -1122,6 +1179,14 @@ fun DiscoverScreen(
                                 FeaturedCreatorCard(
                                     creator = creator,
                                     busy = followBusy,
+                                    onOpen = {
+                                        model.openCreatorChannel(
+                                            url = creator.url,
+                                            source = creator.source,
+                                            name = creator.name,
+                                            creatorId = creator.id,
+                                        )
+                                    },
                                     onFollow = {
                                         model.followDiscoverCreator(
                                             input = creator.url,
@@ -1168,6 +1233,11 @@ fun DiscoverScreen(
             }
 
             if (browsing || (creators.isNotEmpty() && shownItems.isNotEmpty())) {
+                val filteredCreator = if (!browsing && creatorFilter.isNotEmpty()) {
+                    creators.firstOrNull { it.id == creatorFilter }
+                } else {
+                    null
+                }
                 item(key = "discover-all-feed-head") {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
@@ -1175,17 +1245,48 @@ fun DiscoverScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = if (browsing) "${activeTopic ?: ""} Videos" else "Latest from creators",
+                            text = when {
+                                browsing -> "${activeTopic ?: ""} Videos"
+                                filteredCreator != null -> filteredCreator.displayName
+                                else -> "Latest from creators"
+                            },
                             color = Ink,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.SemiBold,
                             letterSpacing = (-0.2).sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
                         if (loading || (browsing && shownItems.isEmpty() && externalVideosLoading)) {
                             CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
                         }
-                        if (browsing) {
+                        if (filteredCreator != null) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(PillShape)
+                                    .background(Brand.copy(alpha = 0.16f))
+                                    .border(0.75.dp, Brand.copy(alpha = 0.45f), PillShape)
+                                    .clickable {
+                                        model.openCreatorChannel(
+                                            url = filteredCreator.url,
+                                            source = filteredCreator.source,
+                                            name = filteredCreator.displayName,
+                                            creatorId = filteredCreator.id,
+                                        )
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Open channel →",
+                                    color = BrandHover,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        } else if (browsing) {
                             TextButton(
                                 onClick = { model.clearDiscoverBrowse() },
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
@@ -1198,6 +1299,54 @@ fun DiscoverScreen(
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                             ) {
                                 Text("Videos →", color = Dim, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+                }
+
+                if (browsing) {
+                    val browseCreators = browse?.creators.orEmpty().filter {
+                        sourceFilter.isEmpty() || it.source == sourceFilter
+                    }
+                    if (browseCreators.isNotEmpty()) {
+                        item(key = "discover-all-browse-creators") {
+                            LazyRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentPadding = PaddingValues(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                items(browseCreators, key = { "all-bc-${it.id}-${it.url}" }) { bc ->
+                                    val matchedFollowed = findFollowedCreator(
+                                        creators = creators,
+                                        id = bc.id,
+                                        url = bc.url,
+                                        handle = bc.handle,
+                                        source = bc.source,
+                                        name = bc.displayName,
+                                    )
+                                    val alreadyFollowed = bc.followed || matchedFollowed != null
+                                    DiscoverBrowseCreatorCard(
+                                        creator = bc,
+                                        apiUrl = apiUrl,
+                                        followed = alreadyFollowed,
+                                        followBusy = followBusy,
+                                        onOpen = {
+                                            model.openCreatorChannel(
+                                                url = bc.url,
+                                                source = bc.source,
+                                                name = bc.displayName,
+                                                creatorId = bc.id,
+                                            )
+                                        },
+                                        onFollow = {
+                                            model.followDiscoverCreator(
+                                                input = bc.url,
+                                                name = bc.displayName,
+                                            )
+                                        },
+                                        onUnfollow = matchedFollowed?.let { f -> { model.unfollowDiscoverCreator(f.id) } },
+                                    )
+                                }
                             }
                         }
                     }
@@ -1220,6 +1369,25 @@ fun DiscoverScreen(
                             isAdding = isAdding,
                             showFollowCreator = browsing && item.creatorUrl.isNotBlank() && !creatorAlreadyFollowed,
                             followBusy = followBusy,
+                            onWatch = {
+                                model.openExternalVideo(
+                                    url = item.url,
+                                    source = item.source,
+                                    title = item.title,
+                                )
+                            },
+                            onOpenCreator = if (item.creatorUrl.isNotBlank() || item.creatorId.isNotBlank()) {
+                                {
+                                    model.openCreatorChannel(
+                                        url = item.creatorUrl,
+                                        source = item.source,
+                                        name = item.creatorName,
+                                        creatorId = item.creatorId,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
                             onAdd = { model.addDiscoverItemToLibrary(item) },
                             onAddAudio = { model.addDiscoverItemToLibrary(item, audioOverride = true) },
                             onFollowCreator = {
@@ -1238,6 +1406,24 @@ fun DiscoverScreen(
                             video = video,
                             inLibrary = acquireKey in libraryIds,
                             isAdding = "yt:${video.videoId}" in submittingIds || acquireKey in activeAcquireIds,
+                            onWatch = {
+                                model.openExternalVideo(
+                                    url = video.watchUrl,
+                                    source = "youtube",
+                                    title = video.title,
+                                )
+                            },
+                            onOpenCreator = if (video.channelName.isNotBlank()) {
+                                {
+                                    model.openCreatorChannel(
+                                        url = video.channelUrl.ifBlank { video.watchUrl },
+                                        source = "youtube",
+                                        name = video.channelName,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
                             onAdd = { model.addExternalVideoToLibrary(video, audioOnly = false) },
                             onAddAudio = { model.addExternalVideoToLibrary(video, audioOnly = true) },
                             onLongClick = {
@@ -1350,7 +1536,26 @@ fun DiscoverScreen(
                                 creator = creator,
                                 apiUrl = apiUrl,
                                 selected = selected,
-                                onSelect = { model.setDiscoverCreatorFilter(creator.id) },
+                                onSelect = {
+                                    if (selected) {
+                                        model.openCreatorChannel(
+                                            url = creator.url,
+                                            source = creator.source,
+                                            name = creator.displayName,
+                                            creatorId = creator.id,
+                                        )
+                                    } else {
+                                        model.setDiscoverCreatorFilter(creator.id)
+                                    }
+                                },
+                                onOpenChannel = {
+                                    model.openCreatorChannel(
+                                        url = creator.url,
+                                        source = creator.source,
+                                        name = creator.displayName,
+                                        creatorId = creator.id,
+                                    )
+                                },
                                 onUnfollow = { model.unfollowDiscoverCreator(creator.id) },
                             )
                         }
@@ -1373,6 +1578,14 @@ fun DiscoverScreen(
                             FeaturedCreatorCard(
                                 creator = creator,
                                 busy = followBusy,
+                                onOpen = {
+                                    model.openCreatorChannel(
+                                        url = creator.url,
+                                        source = creator.source,
+                                        name = creator.name,
+                                        creatorId = creator.id,
+                                    )
+                                },
                                 onFollow = {
                                     model.followDiscoverCreator(
                                         input = creator.url,
@@ -1472,16 +1685,21 @@ fun DiscoverScreen(
 
         val showLocalFeed = shownItems.isNotEmpty() || (loading && (browsing || creators.isNotEmpty()) && externalVideos.isEmpty())
         if (showLocalFeed) {
+            val filteredCreator = if (!browsing && creatorFilter.isNotEmpty()) {
+                creators.firstOrNull { it.id == creatorFilter }
+            } else {
+                null
+            }
             item(key = "discover-feed-head") {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    val heading = if (browsing) {
-                        "${activeTopic ?: ""} Videos"
-                    } else {
-                        "Latest from creators"
+                    val heading = when {
+                        browsing -> "${activeTopic ?: ""} Videos"
+                        filteredCreator != null -> filteredCreator.displayName
+                        else -> "Latest from creators"
                     }
                     Text(
                         text = heading,
@@ -1489,6 +1707,8 @@ fun DiscoverScreen(
                         fontSize = 18.sp,
                         fontWeight = FontWeight.SemiBold,
                         letterSpacing = (-0.2).sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     if (loading) {
@@ -1498,7 +1718,32 @@ fun DiscoverScreen(
                             modifier = Modifier.size(16.dp),
                         )
                     }
-                    if (browsing) {
+                    if (filteredCreator != null) {
+                        Row(
+                            modifier = Modifier
+                                .clip(PillShape)
+                                .background(Brand.copy(alpha = 0.16f))
+                                .border(0.75.dp, Brand.copy(alpha = 0.45f), PillShape)
+                                .clickable {
+                                    model.openCreatorChannel(
+                                        url = filteredCreator.url,
+                                        source = filteredCreator.source,
+                                        name = filteredCreator.displayName,
+                                        creatorId = filteredCreator.id,
+                                    )
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Open channel →",
+                                color = BrandHover,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
+                    } else if (browsing) {
                         TextButton(
                             onClick = { model.clearDiscoverBrowse() },
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
@@ -1535,6 +1780,14 @@ fun DiscoverScreen(
                                     apiUrl = apiUrl,
                                     followed = alreadyFollowed,
                                     followBusy = followBusy,
+                                    onOpen = {
+                                        model.openCreatorChannel(
+                                            url = bc.url,
+                                            source = bc.source,
+                                            name = bc.displayName,
+                                            creatorId = bc.id,
+                                        )
+                                    },
                                     onFollow = {
                                         model.followDiscoverCreator(
                                             input = bc.url,
@@ -1582,6 +1835,25 @@ fun DiscoverScreen(
                         isAdding = isAdding,
                         showFollowCreator = browsing && item.creatorUrl.isNotBlank() && !creatorAlreadyFollowed,
                         followBusy = followBusy,
+                        onWatch = {
+                            model.openExternalVideo(
+                                url = item.url,
+                                source = item.source,
+                                title = item.title,
+                            )
+                        },
+                        onOpenCreator = if (item.creatorUrl.isNotBlank() || item.creatorId.isNotBlank()) {
+                            {
+                                model.openCreatorChannel(
+                                    url = item.creatorUrl,
+                                    source = item.source,
+                                    name = item.creatorName,
+                                    creatorId = item.creatorId,
+                                )
+                            }
+                        } else {
+                            null
+                        },
                         onAdd = { model.addDiscoverItemToLibrary(item) },
                         onAddAudio = { model.addDiscoverItemToLibrary(item, audioOverride = true) },
                         onFollowCreator = {
@@ -1652,6 +1924,24 @@ fun DiscoverScreen(
                         video = video,
                         inLibrary = acquireKey in libraryIds,
                         isAdding = "yt:${video.videoId}" in submittingIds || acquireKey in activeAcquireIds,
+                        onWatch = {
+                            model.openExternalVideo(
+                                url = video.watchUrl,
+                                source = "youtube",
+                                title = video.title,
+                            )
+                        },
+                        onOpenCreator = if (video.channelName.isNotBlank()) {
+                            {
+                                model.openCreatorChannel(
+                                    url = video.channelUrl.ifBlank { video.watchUrl },
+                                    source = "youtube",
+                                    name = video.channelName,
+                                )
+                            }
+                        } else {
+                            null
+                        },
                         onAdd = { model.addExternalVideoToLibrary(video, audioOnly = false) },
                         onAddAudio = { model.addExternalVideoToLibrary(video, audioOnly = true) },
                         onLongClick = {
@@ -1684,6 +1974,7 @@ fun DiscoverScreen(
 
     selectedCinemaItem?.let { item ->
         DiscoverCinemaSheet(
+            model = model,
             item = item,
             inLibraryTile = libraryTilesByImdb[item.imdbId],
             onDismiss = { selectedCinemaItem = null },
@@ -1715,6 +2006,15 @@ fun DiscoverScreen(
                 creators = creators,
                 apiUrl = apiUrl,
                 onDismiss = { showManageFollowing = false },
+                onOpenCreator = { creator ->
+                    showManageFollowing = false
+                    model.openCreatorChannel(
+                        url = creator.url,
+                        source = creator.source,
+                        name = creator.displayName,
+                        creatorId = creator.id,
+                    )
+                },
                 onUnfollow = { creator -> model.unfollowDiscoverCreator(creator.id) },
             )
         }
@@ -1918,6 +2218,7 @@ private fun DiscoverCinemaPosterCard(
 private fun FeaturedCreatorCard(
     creator: CreatorSuggestion,
     busy: Boolean,
+    onOpen: (() -> Unit)? = null,
     onFollow: () -> Unit,
 ) {
     Column(
@@ -1926,6 +2227,7 @@ private fun FeaturedCreatorCard(
             .clip(CardShape)
             .background(CardBg)
             .border(0.75.dp, GlassBorder, CardShape)
+            .then(if (onOpen != null) Modifier.clickable(onClick = onOpen) else Modifier)
             .padding(horizontal = 10.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1978,6 +2280,7 @@ private fun FeaturedCreatorCard(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun DiscoverCinemaSheet(
+    model: AppModel,
     item: CinemaDiscoverItem,
     inLibraryTile: LibraryTile?,
     onDismiss: () -> Unit,
@@ -1987,7 +2290,15 @@ private fun DiscoverCinemaSheet(
     onSearchCast: (String) -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
+    val playBusy by model.externalPlayBusy.collectAsState()
     val isSeries = item.kind == "series"
+    val catalogDetail by produceState<CatalogTitleDetail?>(
+        initialValue = null,
+        key1 = item.imdbId,
+        key2 = isSeries,
+    ) {
+        value = model.loopbackApi.getCatalogTitle(item.imdbId, type = item.kind).getOrNull()
+    }
     val fullMeta by produceState<CinemaTitleMeta?>(
         initialValue = ExternalDiscoveryApi.cachedTitleMeta(item.imdbId, isSeries = isSeries),
         key1 = item.imdbId,
@@ -1996,10 +2307,12 @@ private fun DiscoverCinemaSheet(
         value = ExternalDiscoveryApi.loadTitleMeta(item.imdbId, isSeries = isSeries)
     }
 
-    val backdropUrl = fullMeta?.backdropUrl?.takeIf { it.isNotBlank() }
+    val backdropUrl = catalogDetail?.backdrop?.takeIf { it.isNotBlank() }
+        ?: fullMeta?.backdropUrl?.takeIf { it.isNotBlank() }
         ?: item.backdropUrl.takeIf { it.isNotBlank() }
         ?: imdbBackdropUrl(item.imdbId)
-    val posterUrl = fullMeta?.posterUrl?.takeIf { it.isNotBlank() }
+    val posterUrl = catalogDetail?.poster?.takeIf { it.isNotBlank() }
+        ?: fullMeta?.posterUrl?.takeIf { it.isNotBlank() }
         ?: item.posterUrl.takeIf { it.isNotBlank() }
         ?: imdbPosterUrl(item.imdbId)
     val backdropBitmap by produceState<ImageBitmap?>(
@@ -2016,12 +2329,56 @@ private fun DiscoverCinemaSheet(
         }
     }
 
-    val year = fullMeta?.year?.takeIf { it.isNotBlank() } ?: item.year
-    val runtime = fullMeta?.runtime?.takeIf { it.isNotBlank() } ?: item.runtime
-    val rating = fullMeta?.rating?.takeIf { it.isNotBlank() } ?: item.rating
-    val genres = fullMeta?.genres?.takeIf { it.isNotEmpty() } ?: item.genres
-    val description = fullMeta?.description?.takeIf { it.isNotBlank() } ?: item.description
-    val cast = fullMeta?.cast?.takeIf { it.isNotEmpty() } ?: item.cast
+    val year = catalogDetail?.year?.toString()?.takeIf { it.isNotBlank() }
+        ?: fullMeta?.year?.takeIf { it.isNotBlank() }
+        ?: item.year
+    val yearInt = remember(year) { year.take(4).toIntOrNull() }
+    val runtime = catalogDetail?.runtime?.takeIf { it.isNotBlank() }
+        ?: fullMeta?.runtime?.takeIf { it.isNotBlank() }
+        ?: item.runtime
+    val rating = catalogDetail?.rating?.takeIf { it.isNotBlank() }
+        ?: fullMeta?.rating?.takeIf { it.isNotBlank() }
+        ?: item.rating
+    val genres = catalogDetail?.genres?.takeIf { it.isNotEmpty() }
+        ?: fullMeta?.genres?.takeIf { it.isNotEmpty() }
+        ?: item.genres
+    val description = catalogDetail?.description?.takeIf { it.isNotBlank() }
+        ?: fullMeta?.description?.takeIf { it.isNotBlank() }
+        ?: item.description
+    val cast = catalogDetail?.cast?.takeIf { it.isNotEmpty() }
+        ?: fullMeta?.cast?.takeIf { it.isNotEmpty() }
+        ?: item.cast
+
+    val allEpisodes = remember(catalogDetail, fullMeta, item.imdbId) {
+        val fromApi = catalogDetail?.episodes.orEmpty()
+        if (fromApi.isNotEmpty()) {
+            fromApi
+        } else {
+            fullMeta?.episodes?.values.orEmpty()
+                .sortedWith(compareBy({ it.season }, { it.episode }))
+                .map { ep ->
+                    CatalogEpisode(
+                        id = "imdb:${item.imdbId}:s%02de%02d".format(Locale.ROOT, ep.season, ep.episode),
+                        season = ep.season,
+                        episode = ep.episode,
+                        title = ep.name.ifBlank { "Episode ${ep.episode}" },
+                        overview = ep.overview,
+                        thumbnail = ep.thumbnailUrl,
+                        inLibrary = false,
+                    )
+                }
+        }
+    }
+    val seasons = remember(allEpisodes) {
+        allEpisodes.map { it.season }.distinct().sortedWith(compareBy<Int> { if (it <= 0) Int.MAX_VALUE else it })
+    }
+    var selectedSeason by remember(item.imdbId, seasons) {
+        mutableStateOf(seasons.firstOrNull { it > 0 } ?: seasons.firstOrNull() ?: 1)
+    }
+    val seasonEpisodes = remember(allEpisodes, selectedSeason) {
+        allEpisodes.filter { it.season == selectedSeason }
+    }
+    val defaultEpisode = seasonEpisodes.firstOrNull() ?: allEpisodes.firstOrNull()
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -2110,6 +2467,10 @@ private fun DiscoverCinemaSheet(
                         Text("·", color = Dim, fontSize = 13.sp)
                         Text("★ $rating", color = Warn, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
+                    if (inLibraryTile != null || catalogDetail?.inLibrary == true) {
+                        Text("·", color = Dim, fontSize = 13.sp)
+                        Text("In Library", color = Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
 
                 if (genres.isNotEmpty()) {
@@ -2186,28 +2547,281 @@ private fun DiscoverCinemaSheet(
 
                 Spacer(Modifier.height(4.dp))
 
-                if (inLibraryTile != null) {
+                // Unified PearTube-first Play Cascade, TV Show Shuffle, Queue & Sources Picker
+                val primaryPlayLabel = when {
+                    playBusy -> "Finding stream…"
+                    isSeries && defaultEpisode != null -> "Play ${defaultEpisode.codeLabel}"
+                    isSeries -> "Play S01E01"
+                    else -> "Play"
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     HeroPrimaryButton(
-                        text = "Open in Library",
+                        text = primaryPlayLabel,
                         icon = PlayIcon,
+                        enabled = !playBusy,
                         shape = PillShape,
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onOpenInLibrary(inLibraryTile)
+                            onDismiss()
+                            if (isSeries) {
+                                model.startCatalogSeriesQueue(
+                                    imdbId = item.imdbId,
+                                    title = item.title,
+                                    year = yearInt,
+                                    posterUrl = posterUrl.orEmpty(),
+                                    episodes = allEpisodes,
+                                    startSeason = defaultEpisode?.season ?: 1,
+                                    startEpisode = defaultEpisode?.episode ?: 1,
+                                    shuffle = false,
+                                )
+                            } else {
+                                model.playAnyTitle(
+                                    id = "imdb:${item.imdbId}",
+                                    imdbId = item.imdbId,
+                                    type = "movie",
+                                    title = item.title,
+                                    year = yearInt,
+                                )
+                            }
                         },
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        modifier = Modifier.weight(1f).height(46.dp),
                     )
-                } else {
-                    HeroPrimaryButton(
-                        text = "Find on PearTube",
-                        icon = SearchIcon,
+                    if (isSeries) {
+                        HeroGlassButton(
+                            text = "Shuffle",
+                            icon = ShuffleIcon,
+                            enabled = !playBusy,
+                            shape = PillShape,
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onDismiss()
+                                model.startCatalogSeriesQueue(
+                                    imdbId = item.imdbId,
+                                    title = item.title,
+                                    year = yearInt,
+                                    posterUrl = posterUrl.orEmpty(),
+                                    episodes = allEpisodes,
+                                    shuffle = true,
+                                )
+                            },
+                            modifier = Modifier.height(46.dp),
+                        )
+                    } else {
+                        HeroGlassButton(
+                            text = "Queue",
+                            icon = QueueMusicIcon,
+                            shape = PillShape,
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                model.enqueueVideo(
+                                    VideoQueueItem.fromCatalogMovie(
+                                        imdbId = item.imdbId,
+                                        title = item.title,
+                                        year = yearInt,
+                                        posterUrl = posterUrl.orEmpty(),
+                                    ),
+                                )
+                            },
+                            modifier = Modifier.height(46.dp),
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    HeroGlassButton(
+                        text = "Sources",
+                        icon = GlobeIcon,
                         shape = PillShape,
                         onClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onFindOnPearTube()
+                            val epSeason = if (isSeries) (defaultEpisode?.season ?: 1) else null
+                            val epNumber = if (isSeries) (defaultEpisode?.episode ?: 1) else null
+                            val targetId = if (isSeries && epSeason != null && epNumber != null) {
+                                "imdb:${item.imdbId}:s%02de%02d".format(Locale.ROOT, epSeason, epNumber)
+                            } else {
+                                "imdb:${item.imdbId}"
+                            }
+                            onDismiss()
+                            model.openSourcesPicker(
+                                id = targetId,
+                                imdbId = item.imdbId,
+                                type = if (isSeries) "series" else "movie",
+                                title = item.title,
+                                year = yearInt,
+                                season = epSeason,
+                                episode = epNumber,
+                            )
                         },
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        modifier = Modifier.height(40.dp),
                     )
+                    Spacer(Modifier.weight(1f))
+                    if (inLibraryTile != null) {
+                        TextButton(onClick = { onOpenInLibrary(inLibraryTile) }) {
+                            Text("Open in Library →", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        TextButton(onClick = onFindOnPearTube) {
+                            Text("Search PearTube relays →", color = Dim, fontSize = 12.5.sp)
+                        }
+                    }
+                }
+
+                // Series Seasons & Episodes with per-episode Play, Queue & Sources buttons
+                if (isSeries && seasons.isNotEmpty()) {
+                    HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                    Text(
+                        text = "Episodes",
+                        color = Ink,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(seasons, key = { "cseason-$it" }) { seasonNum ->
+                            val selected = selectedSeason == seasonNum
+                            Box(
+                                modifier = Modifier
+                                    .clip(PillShape)
+                                    .background(if (selected) Pearl else GlassBg)
+                                    .then(
+                                        if (selected) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
+                                    )
+                                    .clickable { selectedSeason = seasonNum }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (seasonNum == 0) "Specials" else "Season $seasonNum",
+                                    color = if (selected) PearlInk else Dim,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        seasonEpisodes.forEach { ep ->
+                            val epQueueItem = VideoQueueItem.fromCatalogEpisode(
+                                imdbId = item.imdbId,
+                                showTitle = item.title,
+                                year = yearInt,
+                                ep = ep,
+                                posterUrl = posterUrl.orEmpty(),
+                            )
+                            val startFromEpisode: () -> Unit = {
+                                onDismiss()
+                                model.startCatalogSeriesQueue(
+                                    imdbId = item.imdbId,
+                                    title = item.title,
+                                    year = yearInt,
+                                    posterUrl = posterUrl.orEmpty(),
+                                    episodes = allEpisodes,
+                                    startSeason = ep.season,
+                                    startEpisode = ep.episode,
+                                    shuffle = false,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(ControlShape)
+                                    .background(CardElevated)
+                                    .border(0.5.dp, GlassBorder, ControlShape)
+                                    .clickable(onClick = startFromEpisode)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = ep.codeLabel,
+                                            color = BrandRing,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        if (ep.inLibrary) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(6.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Accent),
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = ep.title,
+                                        color = Ink,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .background(GlassBg)
+                                        .border(0.75.dp, GlassBorder, CircleShape)
+                                        .semantics { contentDescription = "Queue ${ep.codeLabel}" }
+                                        .clickable {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            model.enqueueVideo(epQueueItem)
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(QueueMusicIcon, null, tint = Ink, modifier = Modifier.size(16.dp))
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(PillShape)
+                                        .background(GlassBg)
+                                        .border(0.75.dp, GlassBorder, PillShape)
+                                        .clickable {
+                                            onDismiss()
+                                            model.openSourcesPicker(
+                                                id = ep.id,
+                                                imdbId = item.imdbId,
+                                                type = "series",
+                                                title = item.title,
+                                                year = yearInt,
+                                                season = ep.season,
+                                                episode = ep.episode,
+                                            )
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text("Sources", color = Ink, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .background(Pearl)
+                                        .semantics { contentDescription = "Play ${ep.codeLabel}" }
+                                        .clickable(onClick = startFromEpisode),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(PlayIcon, null, tint = PearlInk, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2269,14 +2883,21 @@ private fun CreatorSuggestionRow(
     followed: Boolean,
     busy: Boolean,
     primary: Boolean = false,
+    onOpen: (() -> Unit)? = null,
     onFollow: () -> Unit,
     onUnfollow: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = !busy && (!followed || onUnfollow != null)) {
-                if (followed) onUnfollow?.invoke() else onFollow()
+            .clickable(enabled = onOpen != null || (!busy && (!followed || onUnfollow != null))) {
+                if (onOpen != null) {
+                    onOpen()
+                } else if (followed) {
+                    onUnfollow?.invoke()
+                } else {
+                    onFollow()
+                }
             }
             .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -2599,6 +3220,7 @@ private fun DiscoverCreatorChip(
     apiUrl: String?,
     selected: Boolean,
     onSelect: () -> Unit,
+    onOpenChannel: () -> Unit,
     onUnfollow: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
@@ -2658,6 +3280,13 @@ private fun DiscoverCreatorChip(
             containerColor = CardElevated,
         ) {
             DropdownMenuItem(
+                text = { Text("Open ${creator.displayName}'s channel", color = BrandHover) },
+                onClick = {
+                    menuOpen = false
+                    onOpenChannel()
+                },
+            )
+            DropdownMenuItem(
                 text = { Text("Filter feed by ${creator.displayName}", color = Ink) },
                 onClick = {
                     menuOpen = false
@@ -2681,6 +3310,7 @@ private fun ManageFollowingSheet(
     creators: List<DiscoverCreator>,
     apiUrl: String?,
     onDismiss: () -> Unit,
+    onOpenCreator: (DiscoverCreator) -> Unit = {},
     onUnfollow: (DiscoverCreator) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -2732,6 +3362,7 @@ private fun ManageFollowingSheet(
                             .clip(CardShape)
                             .background(CardElevated)
                             .border(0.75.dp, GlassBorder, CardShape)
+                            .clickable { onOpenCreator(creator) }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -2796,9 +3427,15 @@ private fun DiscoverBrowseCreatorCard(
     apiUrl: String?,
     followed: Boolean,
     followBusy: Boolean,
+    onOpen: () -> Unit,
     onFollow: () -> Unit,
     onUnfollow: (() -> Unit)? = null,
 ) {
+    val subLine = listOfNotNull(
+        creator.handle.takeIf { it.isNotBlank() && !it.equals(creator.displayName, ignoreCase = true) },
+        creator.subscriberText.takeIf { it.isNotBlank() },
+        sourceDisplayLabel(creator.source),
+    ).take(2).joinToString(" · ")
     Row(
         modifier = Modifier
             .clip(CardShape)
@@ -2808,26 +3445,43 @@ private fun DiscoverBrowseCreatorCard(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        LoopbackAvatar(
-            apiUrl = apiUrl,
-            path = creator.avatar,
-            name = creator.displayName,
-            source = creator.source,
-            modifier = Modifier.size(30.dp),
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(
-                text = creator.displayName,
-                color = Ink,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        Row(
+            modifier = Modifier
+                .clip(ControlShape)
+                .clickable(onClick = onOpen)
+                .padding(end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            LoopbackAvatar(
+                apiUrl = apiUrl,
+                path = creator.avatar,
+                name = creator.displayName,
+                source = creator.source,
+                modifier = Modifier.size(32.dp),
             )
-            Text(
-                text = sourceDisplayLabel(creator.source),
-                color = Dim,
-                fontSize = 11.sp,
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = creator.displayName,
+                    color = Ink,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subLine,
+                    color = Dim,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = ChevronRightIcon,
+                contentDescription = "Open ${creator.displayName}",
+                tint = Dim,
+                modifier = Modifier.size(16.dp),
             )
         }
         if (followed) {
@@ -2907,6 +3561,8 @@ private fun ExternalVideoCard(
     video: ExternalVideoPick,
     inLibrary: Boolean,
     isAdding: Boolean,
+    onWatch: (() -> Unit)? = null,
+    onOpenCreator: (() -> Unit)? = null,
     onAdd: () -> Unit,
     onAddAudio: () -> Unit,
     onLongClick: (() -> Unit)? = null,
@@ -2923,11 +3579,11 @@ private fun ExternalVideoCard(
         modifier = modifier
             .fillMaxWidth()
             .then(
-                if (onLongClick != null) {
+                if (onLongClick != null || onWatch != null) {
                     Modifier.combinedClickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
-                        onClick = {},
+                        onClick = { onWatch?.invoke() },
                         onLongClick = onLongClick,
                     )
                 } else {
@@ -2942,7 +3598,8 @@ private fun ExternalVideoCard(
                 .aspectRatio(16f / 9f)
                 .clip(CardShape)
                 .background(CardElevated)
-                .border(0.5.dp, GlassBorder, CardShape),
+                .border(0.5.dp, GlassBorder, CardShape)
+                .then(if (onWatch != null) Modifier.clickable(onClick = onWatch) else Modifier),
             contentAlignment = Alignment.Center,
         ) {
             val loaded = thumbBitmap
@@ -3004,26 +3661,85 @@ private fun ExternalVideoCard(
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
+                modifier = if (onWatch != null) Modifier.clickable(onClick = onWatch) else Modifier,
             )
 
-            val meta = listOfNotNull(
-                video.channelName.takeIf { it.isNotBlank() },
-                video.publishedText.takeIf { it.isNotBlank() },
-            ).joinToString(" · ")
-            if (meta.isNotEmpty()) {
-                Text(
-                    text = meta,
-                    color = Dim,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            val creatorLabel = video.channelName.takeIf { it.isNotBlank() }
+            val pubText = video.publishedText.takeIf { it.isNotBlank() }
+            if (creatorLabel != null || pubText != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (creatorLabel != null) {
+                        Row(
+                            modifier = if (onOpenCreator != null) {
+                                Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onOpenCreator)
+                                    .padding(vertical = 1.dp)
+                            } else {
+                                Modifier
+                            },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = creatorLabel,
+                                color = if (onOpenCreator != null) Pearl else Dim,
+                                fontSize = 12.sp,
+                                fontWeight = if (onOpenCreator != null) FontWeight.Medium else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (onOpenCreator != null) {
+                                Text(
+                                    text = "→",
+                                    color = BrandHover,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                        if (pubText != null) {
+                            Text(
+                                text = "· $pubText",
+                                color = Dim,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else if (pubText != null) {
+                        Text(
+                            text = pubText,
+                            color = Dim,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (onWatch != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(PillShape)
+                            .background(Pearl)
+                            .clickable(onClick = onWatch)
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(PlayIcon, null, tint = PearlInk, modifier = Modifier.size(15.dp))
+                        Text("Watch", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
                 when {
                     inLibrary -> {
                         Row(
@@ -3050,21 +3766,29 @@ private fun ExternalVideoCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
-                            Text("Adding…", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text("Saving…", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         }
                     }
                     else -> {
                         Row(
                             modifier = Modifier
                                 .clip(PillShape)
-                                .background(Pearl)
+                                .background(if (onWatch != null) GlassBg else Pearl)
+                                .then(
+                                    if (onWatch != null) Modifier.border(0.75.dp, GlassBorder, PillShape) else Modifier,
+                                )
                                 .clickable(onClick = onAdd)
-                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                                .padding(horizontal = 13.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            Icon(AddIcon, null, tint = PearlInk, modifier = Modifier.size(15.dp))
-                            Text("Add", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Icon(AddIcon, null, tint = if (onWatch != null) Ink else PearlInk, modifier = Modifier.size(15.dp))
+                            Text(
+                                text = "Save",
+                                color = if (onWatch != null) Ink else PearlInk,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
                     }
                 }
@@ -3097,12 +3821,15 @@ private fun DiscoverItemCard(
     isAdding: Boolean,
     showFollowCreator: Boolean,
     followBusy: Boolean,
+    onWatch: () -> Unit,
+    onOpenCreator: (() -> Unit)? = null,
     onAdd: () -> Unit,
     onAddAudio: () -> Unit,
     onFollowCreator: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val sourceColor = sourceAccentColor(item.source)
+    val canWatch = !item.audioOnly && item.url.isNotBlank()
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -3111,7 +3838,8 @@ private fun DiscoverItemCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(CardShape),
+                .clip(CardShape)
+                .then(if (canWatch) Modifier.clickable(onClick = onWatch) else Modifier),
         ) {
             LoopbackThumbnail(
                 apiUrl = apiUrl,
@@ -3164,26 +3892,49 @@ private fun DiscoverItemCard(
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
+                modifier = if (canWatch) Modifier.clickable(onClick = onWatch) else Modifier,
             )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 val relDate = remember(item.publishedAt) { formatRelativePublished(item.publishedAt) }
-                val meta = listOfNotNull(
-                    item.creatorName.takeIf { it.isNotBlank() },
-                    relDate.takeIf { it.isNotBlank() },
-                ).joinToString(" · ")
-                Text(
-                    text = meta.ifBlank { sourceDisplayLabel(item.source) },
-                    color = Dim,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                val creatorLabel = item.creatorName.takeIf { it.isNotBlank() }
+                Row(
                     modifier = Modifier.weight(1f),
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (creatorLabel != null) {
+                        Text(
+                            text = creatorLabel,
+                            color = if (onOpenCreator != null) Pearl else Dim,
+                            fontSize = 12.sp,
+                            fontWeight = if (onOpenCreator != null) FontWeight.Medium else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = if (onOpenCreator != null) Modifier.clickable(onClick = onOpenCreator) else Modifier,
+                        )
+                        if (relDate.isNotBlank()) {
+                            Text(
+                                text = "· $relDate",
+                                color = Dim,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = relDate.ifBlank { sourceDisplayLabel(item.source) },
+                            color = Dim,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
                 if (showFollowCreator) {
                     TextButton(
                         enabled = !followBusy,
@@ -3199,6 +3950,21 @@ private fun DiscoverItemCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (canWatch) {
+                    Row(
+                        modifier = Modifier
+                            .clip(PillShape)
+                            .background(Pearl)
+                            .clickable(onClick = onWatch)
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(PlayIcon, null, tint = PearlInk, modifier = Modifier.size(15.dp))
+                        Text("Watch", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
                 when {
                     inLibrary -> {
                         Row(
@@ -3225,21 +3991,29 @@ private fun DiscoverItemCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
-                            Text("Adding…", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text("Saving…", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         }
                     }
                     else -> {
                         Row(
                             modifier = Modifier
                                 .clip(PillShape)
-                                .background(Pearl)
+                                .background(if (canWatch) GlassBg else Pearl)
+                                .then(
+                                    if (canWatch) Modifier.border(0.75.dp, GlassBorder, PillShape) else Modifier,
+                                )
                                 .clickable(onClick = onAdd)
-                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                                .padding(horizontal = 13.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            Icon(AddIcon, null, tint = PearlInk, modifier = Modifier.size(15.dp))
-                            Text("Add", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Icon(AddIcon, null, tint = if (canWatch) Ink else PearlInk, modifier = Modifier.size(15.dp))
+                            Text(
+                                text = "Save",
+                                color = if (canWatch) Ink else PearlInk,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
                     }
                 }
@@ -3284,14 +4058,36 @@ fun SearchScreen(
     val plugins by model.plugins.collectAsState()
     val autoFocus by model.searchAutoFocus.collectAsState()
     val musicState by model.musicState.collectAsState()
-    val ytmSearch by model.ytmSearch.collectAsState()
+    val rawYtmSearch by model.ytmSearch.collectAsState()
     val ytmSearchBusy by model.ytmSearchBusy.collectAsState()
-    val creatorSuggestions by model.creatorSuggestions.collectAsState()
+    val rawCreatorSuggestions by model.creatorSuggestions.collectAsState()
     val creatorSuggestBusy by model.creatorSuggestBusy.collectAsState()
     val creators by model.discoverCreators.collectAsState()
     val followBusy by model.discoverFollowBusy.collectAsState()
+    val catalogSearch by model.catalogSearch.collectAsState()
+    val unifiedExternal by model.unifiedExternalSearch.collectAsState()
+    val externalConfig by model.externalConfig.collectAsState()
+    val rawSearchExternalVideos by model.searchExternalVideos.collectAsState()
+    val status by model.status.collectAsState()
+    val entries by model.entries.collectAsState()
+    val acquireJobs by model.acquireJobs.collectAsState()
+    val submittingIds by model.discoverSubmittingIds.collectAsState()
+    val apiUrl = status?.apiUrl
+    val libraryIds = remember(entries) {
+        entries.map { it.id.lowercase(Locale.ROOT) }.toSet()
+    }
+    val activeAcquireIds = remember(acquireJobs) {
+        acquireJobs.filter { it.isActive }.map { it.id.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
+    }
     var scanner by remember { mutableStateOf(false) }
     var pendingYouTubeSave by remember { mutableStateOf<YouTubeCandidate?>(null) }
+    var selectedCatalogCinema by remember { mutableStateOf<CinemaDiscoverItem?>(null) }
+    val libraryTilesByImdb = remember(catalog.videos) {
+        catalog.videos.mapNotNull { t -> t.imdb?.let { it to t } }.toMap()
+    }
+    val libraryImdbIds = remember(libraryTilesByImdb) {
+        libraryTilesByImdb.keys.map { it.lowercase(Locale.ROOT) }.toSet()
+    }
 
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
@@ -3307,37 +4103,62 @@ fun SearchScreen(
     val trimmed = query.trim()
     val isLink = isSearchLink(trimmed)
 
-    // Live debounced Music catalog + @handle / Creator typeahead inside Search
+    // Live debounced Music + Movies & TV + Creators + Videos (YouTube/Rumble/Odysee/PeerTube) typeahead
     LaunchedEffect(trimmed, isLink) {
         if (isLink || trimmed.length < 2) {
             model.clearCreatorSuggestions()
             model.searchMusicCatalog("")
+            model.searchExternalCatalog("")
+            model.searchUnifiedExternal("")
+            model.clearSearchExternalVideos()
         } else {
             model.searchMusicCatalog(trimmed)
+            model.searchExternalCatalog(trimmed)
             delay(300L)
             model.searchCreatorSuggestions(trimmed)
+            if (trimmed.startsWith("tt", ignoreCase = true) || trimmed.startsWith("imdb:", ignoreCase = true)) {
+                model.searchUnifiedExternal(trimmed)
+            } else if (trimmed.length >= 3 && !trimmed.startsWith("@")) {
+                delay(150L)
+                model.searchExternalVideoSources(trimmed)
+            }
         }
     }
 
     val followedCreatorIds = remember(creators) { creators.map { it.id }.toSet() }
     val followedCreatorUrls = remember(creators) { creators.map { it.url.lowercase(Locale.ROOT) }.toSet() }
 
-    val matcher = remember(trimmed) { findIn(trimmed) }
-    val matchedAlbums = remember(catalog.albums, matcher, isLink) {
-        if (isLink || matcher.isEmpty) emptyList()
-        else catalog.albums.filter { matcher.matches(it.title) || matcher.matches(it.album) || matcher.matches(it.artist) }
+    // Typo-tolerant, phonetic & popularity-aware local library search
+    val matchedAlbums = remember(catalog.albums, trimmed, isLink) {
+        if (isLink || trimmed.length < 2) emptyList()
+        else catalog.albums.mapNotNull { alb ->
+            val score = maxOf(
+                SearchRanking.textRelevance(trimmed, alb.album.ifBlank { alb.title }, alb.artist),
+                SearchRanking.textRelevance(trimmed, alb.artist, alb.album.ifBlank { alb.title }) * 0.92,
+            )
+            if (score >= 28.0) alb to score else null
+        }.sortedByDescending { it.second }.map { it.first }
     }
-    val matchedTracks = remember(catalog.allTracks, matcher, isLink) {
-        if (isLink || matcher.isEmpty) emptyList()
-        else catalog.allTracks.filter { matcher.matchesTrack(it.name, "${it.album.title} ${it.artist}") }
+    val matchedTracks = remember(catalog.allTracks, trimmed, isLink) {
+        if (isLink || trimmed.length < 2) emptyList()
+        else catalog.allTracks.mapNotNull { tr ->
+            val score = SearchRanking.textRelevance(trimmed, tr.name, "${tr.artist} ${tr.albumName}")
+            if (score >= 30.0) tr to score else null
+        }.sortedByDescending { it.second }.map { it.first }
     }
-    val matchedFilms = remember(catalog.movies, catalog.series, matcher, isLink) {
-        if (isLink || matcher.isEmpty) emptyList()
-        else (catalog.movies + catalog.series).filter { matcher.matches(it.title) }
+    val matchedFilms = remember(catalog.movies, catalog.series, trimmed, isLink) {
+        if (isLink || trimmed.length < 2) emptyList()
+        else (catalog.movies + catalog.series).mapNotNull { tile ->
+            val score = SearchRanking.textRelevance(trimmed, tile.title, tile.year.orEmpty())
+            if (score >= 28.0) tile to score else null
+        }.sortedByDescending { it.second }.map { it.first }
     }
-    val matchedClips = remember(catalog.clips, matcher, isLink) {
-        if (isLink || matcher.isEmpty) emptyList()
-        else catalog.clips.filter { matcher.matches(it.title) }
+    val matchedClips = remember(catalog.clips, trimmed, isLink) {
+        if (isLink || trimmed.length < 2) emptyList()
+        else catalog.clips.mapNotNull { tile ->
+            val score = SearchRanking.textRelevance(trimmed, tile.title)
+            if (score >= 28.0) tile to score else null
+        }.sortedByDescending { it.second }.map { it.first }
     }
 
     val libraryCount = matchedFilms.size + matchedAlbums.size + matchedTracks.size + matchedClips.size
@@ -3345,24 +4166,133 @@ fun SearchScreen(
     val ownedTrackSignatures = remember(catalog.allTracks) {
         catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
     }
-    val musicCatalogMatch = ytmSearch.query.equals(trimmed, ignoreCase = true)
-    val musicResult = if (musicCatalogMatch) ytmSearch else com.peartube.app.YtmSearchResult(trimmed)
+    val musicCatalogMatch = rawYtmSearch.query.equals(trimmed, ignoreCase = true)
+    val musicResult = remember(rawYtmSearch, musicCatalogMatch, trimmed) {
+        if (musicCatalogMatch) SearchRanking.rankMusicResult(trimmed, rawYtmSearch)
+        else com.peartube.app.YtmSearchResult(trimmed)
+    }
     val musicCount = musicResult.totalCount
     val musicBusy = trimmed.length >= 2 && !trimmed.startsWith("@") && !isLink && ytmSearchBusy
+    val creatorSuggestions = remember(rawCreatorSuggestions, trimmed, followedCreatorIds, followedCreatorUrls) {
+        SearchRanking.rankCreators(trimmed, rawCreatorSuggestions, followedCreatorIds, followedCreatorUrls)
+    }
     val creatorCount = creatorSuggestions.size
+    val searchExternalVideos = remember(rawSearchExternalVideos, trimmed) {
+        SearchRanking.rankVideos(trimmed, rawSearchExternalVideos)
+    }
+    val catalogMatch = catalogSearch.query.equals(trimmed, ignoreCase = true)
+    val rankedCatalogItems = remember(catalogSearch, catalogMatch, trimmed, libraryImdbIds) {
+        if (catalogMatch) SearchRanking.rankCatalogItems(trimmed, catalogSearch.allItems, libraryImdbIds)
+        else emptyList()
+    }
+    val catalogBusy = catalogMatch && catalogSearch.busy
+    val topResult = remember(
+        trimmed,
+        matchedFilms,
+        matchedAlbums,
+        rankedCatalogItems,
+        musicResult,
+        creatorSuggestions,
+        searchExternalVideos,
+        libraryImdbIds,
+        followedCreatorIds,
+        followedCreatorUrls,
+    ) {
+        if (isLink || trimmed.length < 2) null
+        else SearchRanking.selectTopResult(
+            query = trimmed,
+            matchedFilms = matchedFilms,
+            matchedAlbums = matchedAlbums,
+            catalogItems = rankedCatalogItems,
+            musicResult = musicResult,
+            creators = creatorSuggestions,
+            videos = searchExternalVideos,
+            libraryImdbIds = libraryImdbIds,
+            followedIds = followedCreatorIds,
+            followedUrls = followedCreatorUrls,
+        )
+    }
+    val didYouMean = remember(
+        trimmed,
+        matchedFilms,
+        matchedAlbums,
+        rankedCatalogItems,
+        musicResult,
+        creatorSuggestions,
+        searchExternalVideos,
+    ) {
+        if (isLink || trimmed.length < 4 || trimmed.startsWith("@")) null
+        else {
+            val pool = buildList {
+                matchedFilms.take(8).forEach { add(it.title) }
+                matchedAlbums.take(8).forEach {
+                    add(it.album.ifBlank { it.title })
+                    if (it.artist.isNotBlank()) add(it.artist)
+                }
+                rankedCatalogItems.take(10).forEach { add(it.title) }
+                musicResult.artists.take(6).forEach { add(it.name) }
+                musicResult.songs.take(6).forEach { add(it.title) }
+                musicResult.albums.take(6).forEach { add(it.title) }
+                creatorSuggestions.take(8).forEach { add(it.name) }
+                searchExternalVideos.take(8).forEach {
+                    if (it.creatorName.isNotBlank()) add(it.creatorName)
+                }
+            }
+            SearchRanking.didYouMean(trimmed, pool)
+        }
+    }
+    val orderedTopSections = remember(
+        trimmed,
+        matchedFilms,
+        matchedAlbums,
+        matchedTracks,
+        matchedClips,
+        rankedCatalogItems,
+        musicResult,
+        creatorSuggestions,
+        searchExternalVideos,
+        libraryImdbIds,
+        followedCreatorIds,
+        followedCreatorUrls,
+    ) {
+        SearchRanking.rankTopSections(
+            query = trimmed,
+            matchedFilms = matchedFilms,
+            matchedAlbums = matchedAlbums,
+            matchedTracks = matchedTracks,
+            matchedClips = matchedClips,
+            catalogItems = rankedCatalogItems,
+            musicResult = musicResult,
+            creators = creatorSuggestions,
+            videos = searchExternalVideos,
+            libraryImdbIds = libraryImdbIds,
+            followedIds = followedCreatorIds,
+            followedUrls = followedCreatorUrls,
+        )
+    }
     val askedSources = trimmed.length >= 2 && sourceSearch.query == trimmed
     val sourcesCount = if (askedSources) {
         sourceSearch.result.soulseek.size +
             sourceSearch.result.youtube.size +
             sourceSearch.result.soundcloud.size +
-            sourceSearch.result.rumble.size
+            sourceSearch.result.rumble.size +
+            searchExternalVideos.size
     } else {
-        0
+        searchExternalVideos.size
     }
     val sourcesBusy = askedSources && sourceSearch.busy
     val askedRelays = trimmed.length >= 2 && global.query == trimmed
-    val relaysCount = if (askedRelays) global.rows.size else 0
-    val relaysBusy = askedRelays && global.busy
+    val askedUnified = trimmed.length >= 2 && unifiedExternal.query.equals(trimmed, ignoreCase = true)
+    val unifiedResult = if (askedUnified) unifiedExternal.result else null
+    val unifiedPlayable = remember(unifiedResult) {
+        unifiedResult?.candidates.orEmpty().filterNot { it.rejected }
+    }
+    val unifiedPearTubeCount = (unifiedResult?.peartube?.totalCount ?: 0)
+    val unifiedTotalCount = unifiedPearTubeCount + unifiedPlayable.size
+    val unifiedBusy = askedUnified && unifiedExternal.busy
+    val debridCount = externalConfig?.capabilities?.debridCount ?: 0
+    val relaysCount = (if (askedRelays) global.rows.size else 0) + unifiedTotalCount
+    val relaysBusy = (askedRelays && global.busy) || unifiedBusy
 
     val soulseekPlugin = remember(plugins) { plugins.firstOrNull { it.name.equals("soulseek", ignoreCase = true) } }
     val soulseekConfigured = soulseekSettings.isConfigured || (soulseekPlugin?.configured == true)
@@ -3408,8 +4338,9 @@ fun SearchScreen(
         focusManager.clearFocus()
         if (target == SearchScope.Sources && trimmed.length >= 2 && sourceSearch.query != trimmed) {
             model.searchSources(trimmed)
-        } else if (target == SearchScope.Relays && trimmed.length >= 2 && global.query != trimmed) {
-            model.searchGlobal(trimmed)
+        } else if (target == SearchScope.Relays && trimmed.length >= 2) {
+            if (global.query != trimmed) model.searchGlobal(trimmed)
+            if (!unifiedExternal.query.equals(trimmed, ignoreCase = true)) model.searchUnifiedExternal(trimmed)
         }
     }
 
@@ -3498,6 +4429,8 @@ fun SearchScreen(
 
         when {
             isLink -> {
+                val directVideo = detectDirectVideoSource(trimmed)
+                val linkAccent = directVideo?.first?.takeIf { it.isNotBlank() }?.let(::sourceAccentColor) ?: Brand
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -3509,17 +4442,52 @@ fun SearchScreen(
                             .fillMaxWidth()
                             .clip(CardShape)
                             .background(CardElevated)
-                            .border(0.75.dp, GlassBorder, CardShape)
+                            .border(
+                                width = 0.75.dp,
+                                color = if (directVideo != null) linkAccent.copy(alpha = 0.50f) else GlassBorder,
+                                shape = CardShape,
+                            )
+                            .then(
+                                if (directVideo != null) {
+                                    Modifier.clickable {
+                                        focusManager.clearFocus()
+                                        model.openExternalVideo(url = trimmed, source = directVideo.first)
+                                    }
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = "Link detected",
-                                color = Ink,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = if (directVideo != null) "Direct video link" else "Link detected",
+                                    color = Ink,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                if (directVideo != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(PillShape)
+                                            .background(linkAccent.copy(alpha = 0.18f))
+                                            .border(0.75.dp, linkAccent.copy(alpha = 0.55f), PillShape)
+                                            .padding(horizontal = 9.dp, vertical = 3.dp),
+                                    ) {
+                                        Text(
+                                            text = directVideo.second,
+                                            color = Ink,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                            }
                             Text(
                                 text = trimmed,
                                 color = Dim,
@@ -3528,12 +4496,35 @@ fun SearchScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        HeroPrimaryButton(
-                            text = "Add to library",
-                            icon = AddIcon,
-                            shape = PillShape,
-                            onClick = submit,
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (directVideo != null) {
+                                HeroPrimaryButton(
+                                    text = "Watch video now",
+                                    icon = PlayIcon,
+                                    shape = PillShape,
+                                    onClick = {
+                                        focusManager.clearFocus()
+                                        model.openExternalVideo(url = trimmed, source = directVideo.first)
+                                    },
+                                )
+                                HeroGlassButton(
+                                    text = "Add to library",
+                                    icon = AddIcon,
+                                    shape = PillShape,
+                                    onClick = submit,
+                                )
+                            } else {
+                                HeroPrimaryButton(
+                                    text = "Add to library",
+                                    icon = AddIcon,
+                                    shape = PillShape,
+                                    onClick = submit,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -3733,310 +4724,548 @@ fun SearchScreen(
                             contentPadding = PaddingValues(top = 6.dp, bottom = bottomPadding),
                             verticalArrangement = Arrangement.spacedBy(18.dp),
                         ) {
-                            // RiPlay-style instant Music results (Artists, Top Songs, Albums)
-                            val showMusicPreview = trimmed.length >= 2 && !trimmed.startsWith("@") && (musicCount > 0 || musicBusy)
-                            if (showMusicPreview) {
-                                item(key = "top-music-head") {
-                                    SectionHeader(
-                                        title = "Music",
-                                        actionLabel = if (musicCount > 0) "All music →" else null,
-                                        onAction = { openScope(SearchScope.Music) },
-                                    )
-                                }
-                                if (musicBusy && musicCount == 0) {
-                                    item(key = "top-music-loading") {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 20.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        ) {
-                                            CircularProgressIndicator(
-                                                color = Brand,
-                                                strokeWidth = 2.dp,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                            Text("Finding artists, songs & albums…", color = Dim, fontSize = 13.sp)
-                                        }
-                                    }
-                                }
-                                if (musicResult.artists.isNotEmpty()) {
-                                    item(key = "top-music-artists") {
-                                        LazyRow(
-                                            contentPadding = PaddingValues(horizontal = 20.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                        ) {
-                                            items(musicResult.artists.take(6), key = { "top-ytm-art-${it.browseId}" }) { artist ->
-                                                YtmArtistChipCard(
-                                                    artist = artist,
-                                                    onClick = {
-                                                        focusManager.clearFocus()
-                                                        model.openExternalArtist(artist.browseId, artist.name, artist.artUrl)
-                                                    },
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                                if (musicResult.songs.isNotEmpty()) {
-                                    item(key = "top-music-songs") {
-                                        Column(
-                                            modifier = Modifier.padding(horizontal = 20.dp),
-                                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            val previewSongs = musicResult.songs.take(4)
-                                            previewSongs.forEachIndexed { idx, song ->
-                                                val inLib = "${fold(song.artist)}|${fold(song.title)}" in ownedTrackSignatures
-                                                val isActive = musicState.currentTrack?.let {
-                                                    it.externalVideoId == song.videoId ||
-                                                        (fold(it.title) == fold(song.title) && fold(it.artist) == fold(song.artist))
-                                                } == true
-                                                YtmSongListRow(
-                                                    song = song,
-                                                    indexLabel = null,
-                                                    inLibrary = inLib,
-                                                    isActive = isActive,
-                                                    isBuffering = isActive && musicState.buffering && musicState.playing,
-                                                    isPlaying = isActive && musicState.playing,
-                                                    onPlay = {
-                                                        focusManager.clearFocus()
-                                                        model.playYtmSongList(previewSongs, startIndex = idx, sourceLabel = trimmed, shuffleOn = false)
-                                                    },
-                                                    onSave = { model.saveYtmSongToLibrary(song) },
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                                if (musicResult.albums.isNotEmpty()) {
-                                    item(key = "top-music-albums") {
-                                        LazyRow(
-                                            contentPadding = PaddingValues(horizontal = 20.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                        ) {
-                                            items(musicResult.albums.take(6), key = { "top-ytm-alb-${it.browseId}" }) { alb ->
-                                                YtmAlbumCard(
-                                                    album = alb,
-                                                    onClick = {
-                                                        focusManager.clearFocus()
-                                                        model.openExternalAlbum(alb.browseId, alb.title, alb.artist, alb.artUrl)
-                                                    },
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
+                            // Pin item 0 from frame 0 so async Top Result / Videos / Creators loading
+                            // above Movies & TV never leaves the viewport scrolled below TOP RESULT.
+                            item(key = "top-anchor") {
+                                Spacer(Modifier.height(0.dp))
                             }
-                            // Top 3 Creators preview
+                            val catalogItems = rankedCatalogItems
+                            val showCatalogPreview = trimmed.length >= 2 && !trimmed.startsWith("@") && (catalogItems.isNotEmpty() || catalogBusy)
+                            val showMusicPreview = trimmed.length >= 2 && !trimmed.startsWith("@") && (musicCount > 0 || musicBusy)
                             val showCreatorsPreview = trimmed.length >= 2 && (
                                 trimmed.startsWith("@") ||
                                     creatorSuggestions.isNotEmpty() ||
                                     (creatorSuggestBusy && !hasLibraryHits)
                                 )
-                            if (showCreatorsPreview) {
-                                item(key = "top-creators") {
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        SectionHeader(
-                                            title = "Creators",
-                                            actionLabel = if (creatorSuggestions.isNotEmpty()) "All creators →" else null,
-                                            onAction = { openScope(SearchScope.Creators) },
-                                        )
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 20.dp)
-                                                .clip(CardShape)
-                                                .background(CardElevated)
-                                                .border(0.75.dp, GlassBorder, CardShape)
-                                                .padding(vertical = 4.dp),
-                                        ) {
-                                            if (creatorSuggestBusy && creatorSuggestions.isEmpty()) {
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                ) {
-                                                    CircularProgressIndicator(
-                                                        color = Brand,
-                                                        strokeWidth = 2.dp,
-                                                        modifier = Modifier.size(16.dp),
-                                                    )
-                                                    Text("Finding creators…", color = Dim, fontSize = 13.sp)
-                                                }
-                                            } else if (creatorSuggestions.isEmpty()) {
-                                                Text(
-                                                    text = "No creators match \"$trimmed\".",
-                                                    color = Dim,
-                                                    fontSize = 13.sp,
-                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                                                )
-                                            } else {
-                                                creatorSuggestions.take(3).forEachIndexed { idx, suggestion ->
-                                                    if (idx > 0) {
-                                                        HorizontalDivider(color = Line.copy(alpha = 0.45f))
-                                                    }
-                                                    val matchedFollowed = findFollowedCreator(
-                                                        creators = creators,
-                                                        id = suggestion.id,
-                                                        url = suggestion.url,
-                                                        handle = suggestion.handle,
-                                                        source = suggestion.source,
-                                                        name = suggestion.name,
-                                                    )
-                                                    val alreadyFollowed = matchedFollowed != null ||
-                                                        suggestion.id in followedCreatorIds ||
-                                                        suggestion.url.lowercase(Locale.ROOT) in followedCreatorUrls
-                                                    CreatorSuggestionRow(
-                                                        suggestion = suggestion,
-                                                        followed = alreadyFollowed,
-                                                        busy = followBusy,
-                                                        primary = idx == 0,
-                                                        onFollow = { followSuggestion(suggestion) },
-                                                        onUnfollow = matchedFollowed?.let { f -> { model.unfollowDiscoverCreator(f.id) } },
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
+
+                            // Clickable "Did you mean …?" spelling correction pill
+                            if (didYouMean != null) {
+                                item(key = "top-did-you-mean") {
+                                    SearchDidYouMeanBanner(
+                                        suggestion = didYouMean,
+                                        onApply = {
+                                            focusManager.clearFocus()
+                                            model.query.value = didYouMean
+                                            model.searchAll(didYouMean)
+                                        },
+                                    )
                                 }
                             }
 
-                            // Top Library hits preview
-                            if (hasLibraryHits) {
-                                item(key = "top-library-head") {
-                                    SectionHeader(
-                                        title = "In your library",
-                                        actionLabel = "All library →",
-                                        onAction = { openScope(SearchScope.Library) },
+                            // Unified cross-category Top Result hero card
+                            if (topResult != null) {
+                                item(key = "top-result-hero") {
+                                    TopResultHeroCard(
+                                        result = topResult,
+                                        apiUrl = apiUrl,
+                                        onOpenTitle = { key ->
+                                            focusManager.clearFocus()
+                                            onOpenTitle(key)
+                                        },
+                                        onOpenAlbum = { key ->
+                                            focusManager.clearFocus()
+                                            onOpenAlbum(key)
+                                        },
+                                        onOpenCatalog = { item ->
+                                            focusManager.clearFocus()
+                                            selectedCatalogCinema = item.toCinemaDiscoverItem()
+                                        },
+                                        onPlayCatalog = { item ->
+                                            focusManager.clearFocus()
+                                            if (item.isSeries) {
+                                                selectedCatalogCinema = item.toCinemaDiscoverItem()
+                                            } else {
+                                                model.playAnyTitle(
+                                                    id = item.id,
+                                                    imdbId = item.imdbId,
+                                                    type = item.type,
+                                                    title = item.title,
+                                                    year = item.year,
+                                                )
+                                            }
+                                        },
+                                        onOpenMusicArtist = { art ->
+                                            focusManager.clearFocus()
+                                            model.openExternalArtist(art.browseId, art.name, art.artUrl)
+                                        },
+                                        onPlayMusicSong = { song ->
+                                            focusManager.clearFocus()
+                                            model.playYtmSongList(listOf(song), startIndex = 0, sourceLabel = trimmed, shuffleOn = false)
+                                        },
+                                        onOpenMusicAlbum = { alb ->
+                                            focusManager.clearFocus()
+                                            model.openExternalAlbum(alb.browseId, alb.title, alb.artist, alb.artUrl)
+                                        },
+                                        onOpenCreator = { suggestion ->
+                                            focusManager.clearFocus()
+                                            if (suggestion.peartubeChannel == null && suggestion.url.isNotBlank()) {
+                                                model.openCreatorChannel(
+                                                    url = suggestion.url,
+                                                    source = suggestion.source,
+                                                    name = suggestion.name,
+                                                    creatorId = suggestion.id,
+                                                )
+                                            } else {
+                                                followSuggestion(suggestion)
+                                            }
+                                        },
+                                        onWatchVideo = { item ->
+                                            focusManager.clearFocus()
+                                            model.openExternalVideo(
+                                                url = item.url,
+                                                source = item.source,
+                                                title = item.title,
+                                            )
+                                        },
                                     )
                                 }
+                            }
 
-                                if (matchedFilms.isNotEmpty()) {
-                                    item(key = "top-films") {
-                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Text(
-                                                text = "Movies & TV",
-                                                color = Dim,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.padding(horizontal = 20.dp),
-                                            )
-                                            LazyRow(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                contentPadding = PaddingValues(horizontal = 20.dp),
-                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                            ) {
-                                                items(matchedFilms.take(4), key = { "top-film-${it.key}" }) { tile ->
-                                                    LibraryPosterGridCard(
-                                                        tile = tile,
-                                                        onOpen = { onOpenTitle(tile.key) },
-                                                        onLongClick = {
-                                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                            model.openPeek(PeekTarget.LibraryTitle(tile))
-                                                        },
-                                                        modifier = Modifier.width(116.dp),
-                                                    )
+                            // Dynamically ordered sections by query relevance + popularity
+                            orderedTopSections.forEach { section ->
+                                when (section) {
+                                    TopSectionKind.Catalog -> {
+                                        if (showCatalogPreview) {
+                                            item(key = "top-catalog-head") {
+                                                SectionHeader(
+                                                    title = if (catalogItems.isNotEmpty()) "Movies & TV (${catalogItems.size})" else "Movies & TV",
+                                                )
+                                            }
+                                            if (catalogBusy && catalogItems.isEmpty()) {
+                                                item(key = "top-catalog-loading") {
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(horizontal = 20.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    ) {
+                                                        CircularProgressIndicator(
+                                                            color = Brand,
+                                                            strokeWidth = 2.dp,
+                                                            modifier = Modifier.size(16.dp),
+                                                        )
+                                                        Text("Searching movies & TV…", color = Dim, fontSize = 13.sp)
+                                                    }
+                                                }
+                                            }
+                                            if (catalogItems.isNotEmpty()) {
+                                                item(key = "top-catalog-items") {
+                                                    Column(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(horizontal = 20.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                    ) {
+                                                        catalogItems.take(6).forEach { catItem ->
+                                                            SearchCatalogTitleRow(
+                                                                item = catItem,
+                                                                onOpen = {
+                                                                    focusManager.clearFocus()
+                                                                    selectedCatalogCinema = catItem.toCinemaDiscoverItem()
+                                                                },
+                                                                onPlay = {
+                                                                    focusManager.clearFocus()
+                                                                    if (catItem.isSeries) {
+                                                                        selectedCatalogCinema = catItem.toCinemaDiscoverItem()
+                                                                    } else {
+                                                                        model.playAnyTitle(
+                                                                            id = catItem.id,
+                                                                            imdbId = catItem.imdbId,
+                                                                            type = catItem.type,
+                                                                            title = catItem.title,
+                                                                            year = catItem.year,
+                                                                        )
+                                                                    }
+                                                                },
+                                                                onSources = {
+                                                                    focusManager.clearFocus()
+                                                                    if (catItem.isSeries) {
+                                                                        selectedCatalogCinema = catItem.toCinemaDiscoverItem()
+                                                                    } else {
+                                                                        model.openSourcesPicker(
+                                                                            id = catItem.id,
+                                                                            imdbId = catItem.imdbId,
+                                                                            type = catItem.type,
+                                                                            title = catItem.title,
+                                                                            year = catItem.year,
+                                                                        )
+                                                                    }
+                                                                },
+                                                            )
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
 
-                                if (matchedAlbums.isNotEmpty()) {
-                                    item(key = "top-albums") {
-                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Text(
-                                                text = "Albums",
-                                                color = Dim,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.padding(horizontal = 20.dp),
-                                            )
-                                            LazyRow(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                contentPadding = PaddingValues(horizontal = 20.dp),
-                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                            ) {
-                                                items(matchedAlbums.take(4), key = { "top-alb-${it.key}" }) { album ->
-                                                    AlbumShelfCard(
-                                                        album = album,
-                                                        onOpen = { onOpenAlbum(album.key) },
-                                                        onPlay = {
-                                                            val list = album.toTrackItems()
-                                                            if (list.isNotEmpty()) {
-                                                                model.music.playTrackList(
-                                                                    list,
-                                                                    0,
-                                                                    album.album.ifBlank { album.title },
-                                                                    shuffleOn = false,
+                                    TopSectionKind.Music -> {
+                                        if (showMusicPreview) {
+                                            item(key = "top-music-head") {
+                                                SectionHeader(
+                                                    title = "Music",
+                                                    actionLabel = if (musicCount > 0) "All music →" else null,
+                                                    onAction = { openScope(SearchScope.Music) },
+                                                )
+                                            }
+                                            if (musicBusy && musicCount == 0) {
+                                                item(key = "top-music-loading") {
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(horizontal = 20.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    ) {
+                                                        CircularProgressIndicator(
+                                                            color = Brand,
+                                                            strokeWidth = 2.dp,
+                                                            modifier = Modifier.size(16.dp),
+                                                        )
+                                                        Text("Finding artists, songs & albums…", color = Dim, fontSize = 13.sp)
+                                                    }
+                                                }
+                                            }
+                                            if (musicResult.artists.isNotEmpty()) {
+                                                item(key = "top-music-artists") {
+                                                    LazyRow(
+                                                        contentPadding = PaddingValues(horizontal = 20.dp),
+                                                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                                    ) {
+                                                        items(musicResult.artists.take(6), key = { "top-ytm-art-${it.browseId}" }) { artist ->
+                                                            YtmArtistChipCard(
+                                                                artist = artist,
+                                                                onClick = {
+                                                                    focusManager.clearFocus()
+                                                                    model.openExternalArtist(artist.browseId, artist.name, artist.artUrl)
+                                                                },
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (musicResult.songs.isNotEmpty()) {
+                                                item(key = "top-music-songs") {
+                                                    Column(
+                                                        modifier = Modifier.padding(horizontal = 20.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                    ) {
+                                                        val previewSongs = musicResult.songs.take(4)
+                                                        previewSongs.forEachIndexed { idx, song ->
+                                                            val inLib = "${fold(song.artist)}|${fold(song.title)}" in ownedTrackSignatures
+                                                            val isActive = musicState.currentTrack?.let {
+                                                                it.externalVideoId == song.videoId ||
+                                                                    (fold(it.title) == fold(song.title) && fold(it.artist) == fold(song.artist))
+                                                            } == true
+                                                            YtmSongListRow(
+                                                                song = song,
+                                                                indexLabel = null,
+                                                                inLibrary = inLib,
+                                                                isActive = isActive,
+                                                                isBuffering = isActive && musicState.buffering && musicState.playing,
+                                                                isPlaying = isActive && musicState.playing,
+                                                                onPlay = {
+                                                                    focusManager.clearFocus()
+                                                                    model.playYtmSongList(previewSongs, startIndex = idx, sourceLabel = trimmed, shuffleOn = false)
+                                                                },
+                                                                onSave = { model.saveYtmSongToLibrary(song) },
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (musicResult.albums.isNotEmpty()) {
+                                                item(key = "top-music-albums") {
+                                                    LazyRow(
+                                                        contentPadding = PaddingValues(horizontal = 20.dp),
+                                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                                    ) {
+                                                        items(musicResult.albums.take(6), key = { "top-ytm-alb-${it.browseId}" }) { alb ->
+                                                            YtmAlbumCard(
+                                                                album = alb,
+                                                                onClick = {
+                                                                    focusManager.clearFocus()
+                                                                    model.openExternalAlbum(alb.browseId, alb.title, alb.artist, alb.artUrl)
+                                                                },
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    TopSectionKind.Creators -> {
+                                        if (showCreatorsPreview) {
+                                            item(key = "top-creators") {
+                                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    SectionHeader(
+                                                        title = "Creators",
+                                                        actionLabel = if (creatorSuggestions.isNotEmpty()) "All creators →" else null,
+                                                        onAction = { openScope(SearchScope.Creators) },
+                                                    )
+                                                    Column(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(horizontal = 20.dp)
+                                                            .clip(CardShape)
+                                                            .background(CardElevated)
+                                                            .border(0.75.dp, GlassBorder, CardShape)
+                                                            .padding(vertical = 4.dp),
+                                                    ) {
+                                                        if (creatorSuggestBusy && creatorSuggestions.isEmpty()) {
+                                                            Row(
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                            ) {
+                                                                CircularProgressIndicator(
+                                                                    color = Brand,
+                                                                    strokeWidth = 2.dp,
+                                                                    modifier = Modifier.size(16.dp),
+                                                                )
+                                                                Text("Finding creators…", color = Dim, fontSize = 13.sp)
+                                                            }
+                                                        } else if (creatorSuggestions.isEmpty()) {
+                                                            Text(
+                                                                text = "No creators match \"$trimmed\".",
+                                                                color = Dim,
+                                                                fontSize = 13.sp,
+                                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                                            )
+                                                        } else {
+                                                            creatorSuggestions.take(3).forEachIndexed { idx, suggestion ->
+                                                                if (idx > 0) {
+                                                                    HorizontalDivider(color = Line.copy(alpha = 0.45f))
+                                                                }
+                                                                val matchedFollowed = findFollowedCreator(
+                                                                    creators = creators,
+                                                                    id = suggestion.id,
+                                                                    url = suggestion.url,
+                                                                    handle = suggestion.handle,
+                                                                    source = suggestion.source,
+                                                                    name = suggestion.name,
+                                                                )
+                                                                val alreadyFollowed = matchedFollowed != null ||
+                                                                    suggestion.id in followedCreatorIds ||
+                                                                    suggestion.url.lowercase(Locale.ROOT) in followedCreatorUrls
+                                                                CreatorSuggestionRow(
+                                                                    suggestion = suggestion,
+                                                                    followed = alreadyFollowed,
+                                                                    busy = followBusy,
+                                                                    primary = idx == 0,
+                                                                    onOpen = if (suggestion.peartubeChannel == null && suggestion.url.isNotBlank()) {
+                                                                        {
+                                                                            focusManager.clearFocus()
+                                                                            model.openCreatorChannel(
+                                                                                url = suggestion.url,
+                                                                                source = suggestion.source,
+                                                                                name = suggestion.name,
+                                                                                creatorId = suggestion.id,
+                                                                            )
+                                                                        }
+                                                                    } else {
+                                                                        null
+                                                                    },
+                                                                    onFollow = { followSuggestion(suggestion) },
+                                                                    onUnfollow = matchedFollowed?.let { f -> { model.unfollowDiscoverCreator(f.id) } },
                                                                 )
                                                             }
-                                                        },
-                                                        onLongClick = {
-                                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                            model.openPeek(PeekTarget.LibraryAlbum(album))
-                                                        },
-                                                        modifier = Modifier.width(126.dp),
-                                                    )
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
 
-                                if (matchedTracks.isNotEmpty()) {
-                                    val previewTracks = matchedTracks.take(4)
-                                    item(key = "top-tracks") {
-                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Text(
-                                                text = "Tracks",
-                                                color = Dim,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
-                                            )
-                                            previewTracks.forEachIndexed { idx, row ->
-                                                SearchTrackRow(
-                                                    row = row,
-                                                    active = row.entry.key == activeKey,
-                                                    showDivider = idx < previewTracks.lastIndex,
-                                                    onClick = {
-                                                        model.music.playTrackList(
-                                                            previewTracks.map { it.toTrackItem() },
-                                                            idx,
-                                                            "Search · $trimmed",
-                                                        )
-                                                    },
+                                    TopSectionKind.Library -> {
+                                        if (hasLibraryHits) {
+                                            item(key = "top-library-head") {
+                                                SectionHeader(
+                                                    title = "In your library",
+                                                    actionLabel = "All library →",
+                                                    onAction = { openScope(SearchScope.Library) },
                                                 )
+                                            }
+
+                                            if (matchedFilms.isNotEmpty()) {
+                                                item(key = "top-films") {
+                                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                        Text(
+                                                            text = "Movies & TV",
+                                                            color = Dim,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            modifier = Modifier.padding(horizontal = 20.dp),
+                                                        )
+                                                        LazyRow(
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            contentPadding = PaddingValues(horizontal = 20.dp),
+                                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                                        ) {
+                                                            items(matchedFilms.take(4), key = { "top-film-${it.key}" }) { tile ->
+                                                                LibraryPosterGridCard(
+                                                                    tile = tile,
+                                                                    onOpen = { onOpenTitle(tile.key) },
+                                                                    onLongClick = {
+                                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                        model.openPeek(PeekTarget.LibraryTitle(tile))
+                                                                    },
+                                                                    modifier = Modifier.width(116.dp),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            if (matchedAlbums.isNotEmpty()) {
+                                                item(key = "top-albums") {
+                                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                        Text(
+                                                            text = "Albums",
+                                                            color = Dim,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            modifier = Modifier.padding(horizontal = 20.dp),
+                                                        )
+                                                        LazyRow(
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            contentPadding = PaddingValues(horizontal = 20.dp),
+                                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                                        ) {
+                                                            items(matchedAlbums.take(4), key = { "top-alb-${it.key}" }) { album ->
+                                                                AlbumShelfCard(
+                                                                    album = album,
+                                                                    onOpen = { onOpenAlbum(album.key) },
+                                                                    onPlay = {
+                                                                        val list = album.toTrackItems()
+                                                                        if (list.isNotEmpty()) {
+                                                                            model.music.playTrackList(
+                                                                                list,
+                                                                                0,
+                                                                                album.album.ifBlank { album.title },
+                                                                                shuffleOn = false,
+                                                                            )
+                                                                        }
+                                                                    },
+                                                                    onLongClick = {
+                                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                        model.openPeek(PeekTarget.LibraryAlbum(album))
+                                                                    },
+                                                                    modifier = Modifier.width(126.dp),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            if (matchedTracks.isNotEmpty()) {
+                                                val previewTracks = matchedTracks.take(4)
+                                                item(key = "top-tracks") {
+                                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                        Text(
+                                                            text = "Tracks",
+                                                            color = Dim,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                                                        )
+                                                        previewTracks.forEachIndexed { idx, row ->
+                                                            SearchTrackRow(
+                                                                row = row,
+                                                                active = row.entry.key == activeKey,
+                                                                showDivider = idx < previewTracks.lastIndex,
+                                                                onClick = {
+                                                                    model.music.playTrackList(
+                                                                        previewTracks.map { it.toTrackItem() },
+                                                                        idx,
+                                                                        "Search · $trimmed",
+                                                                    )
+                                                                },
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            if (matchedClips.isNotEmpty()) {
+                                                item(key = "top-clips") {
+                                                    Column(
+                                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = "Videos",
+                                                            color = Dim,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        )
+                                                        matchedClips.take(4).forEach { tile ->
+                                                            SearchClipRow(
+                                                                tile = tile,
+                                                                onOpen = { onOpenTitle(tile.key) },
+                                                                onLongClick = {
+                                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                    model.openPeek(PeekTarget.LibraryTitle(tile))
+                                                                },
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
-                                }
 
-                                if (matchedClips.isNotEmpty()) {
-                                    item(key = "top-clips") {
-                                        Column(
-                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            Text(
-                                                text = "Videos",
-                                                color = Dim,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                            )
-                                            matchedClips.take(4).forEach { tile ->
-                                                SearchClipRow(
-                                                    tile = tile,
-                                                    onOpen = { onOpenTitle(tile.key) },
-                                                    onLongClick = {
-                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        model.openPeek(PeekTarget.LibraryTitle(tile))
-                                                    },
+                                    TopSectionKind.Videos -> {
+                                        if (searchExternalVideos.isNotEmpty()) {
+                                            item(key = "top-extvid-head") {
+                                                SectionHeader(
+                                                    title = "Videos (${searchExternalVideos.size})",
+                                                    actionLabel = "See all in Sources →",
+                                                    onAction = { openScope(SearchScope.Sources) },
                                                 )
+                                            }
+                                            itemsIndexed(
+                                                searchExternalVideos.take(6),
+                                                key = { idx, item -> "top-extvid-${item.id}-$idx" },
+                                            ) { _, item ->
+                                                val inLib = item.inLibrary ||
+                                                    (item.acquireId.isNotBlank() && item.acquireId.lowercase(Locale.ROOT) in libraryIds)
+                                                val isAdding = item.id in submittingIds ||
+                                                    (item.acquireId.isNotBlank() && item.acquireId.lowercase(Locale.ROOT) in activeAcquireIds)
+                                                Box(Modifier.padding(horizontal = 20.dp)) {
+                                                    SearchExternalVideoCard(
+                                                        item = item,
+                                                        apiUrl = apiUrl,
+                                                        inLibrary = inLib,
+                                                        isAdding = isAdding,
+                                                        onWatch = {
+                                                            model.openExternalVideo(
+                                                                url = item.url,
+                                                                source = item.source,
+                                                                title = item.title,
+                                                            )
+                                                        },
+                                                        onSave = { model.addDiscoverItemToLibrary(item) },
+                                                        onOpenCreator = if (item.creatorUrl.isNotBlank() || item.creatorId.isNotBlank()) {
+                                                            {
+                                                                model.openCreatorChannel(
+                                                                    url = item.creatorUrl,
+                                                                    source = item.source,
+                                                                    name = item.creatorName,
+                                                                    creatorId = item.creatorId,
+                                                                )
+                                                            }
+                                                        } else {
+                                                            null
+                                                        },
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -4107,16 +5336,118 @@ fun SearchScreen(
                                 }
                             }
 
+                            // Unified Streams & Magnets (/v1/external/search: PearTube P2P + magnets + indexers)
+                            if (askedUnified && (unifiedTotalCount > 0 || unifiedBusy || unifiedExternal.error != null)) {
+                                item(key = "top-unified-head") {
+                                    SectionHeader(
+                                        title = if (unifiedTotalCount > 0) "Streams & Magnets ($unifiedTotalCount)" else "Streams & Magnets",
+                                        actionLabel = "All releases →",
+                                        onAction = { openScope(SearchScope.Relays) },
+                                    )
+                                }
+                                if (unifiedBusy && unifiedTotalCount == 0) {
+                                    item(key = "top-unified-loading") {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            CircularProgressIndicator(
+                                                color = Brand,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                            Text("Searching PearTube P2P & magnet index…", color = Dim, fontSize = 13.sp)
+                                        }
+                                    }
+                                } else {
+                                    unifiedExternal.error?.takeIf { it.isNotBlank() && unifiedTotalCount == 0 }?.let { err ->
+                                        item(key = "top-unified-error") {
+                                            Text(
+                                                text = err,
+                                                color = Danger,
+                                                fontSize = 12.5.sp,
+                                                modifier = Modifier.padding(horizontal = 20.dp),
+                                            )
+                                        }
+                                    }
+                                    if (unifiedResult != null && unifiedTotalCount > 0) {
+                                        item(key = "top-unified-list") {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 20.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                unifiedResult.peartube.library.take(3).forEach { entry ->
+                                                    PearTubeLibrarySourceRow(
+                                                        entry = entry,
+                                                        onPlay = {
+                                                            focusManager.clearFocus()
+                                                            model.playEntry(entry)
+                                                        },
+                                                    )
+                                                }
+                                                unifiedResult.peartube.global.take(3).forEach { hit ->
+                                                    PearTubeGlobalSourceRow(
+                                                        hit = hit,
+                                                        onPlay = {
+                                                            focusManager.clearFocus()
+                                                            model.playExternalGlobalHit(hit, usePickerTarget = false)
+                                                        },
+                                                    )
+                                                }
+                                                unifiedPlayable.take(5).forEach { candidate ->
+                                                    val localTorrentOnly = candidate.kind.equals("magnet", ignoreCase = true) &&
+                                                        !candidate.cached &&
+                                                        debridCount == 0
+                                                    val canSaveRelay = unifiedResult.homeRelayConfigured && !localTorrentOnly
+                                                    ExternalCandidateRow(
+                                                        candidate = candidate,
+                                                        homeRelayConfigured = canSaveRelay,
+                                                        resolving = unifiedExternal.resolvingCandidateId == candidate.id,
+                                                        saving = unifiedExternal.savingCandidateId == candidate.id,
+                                                        anyBusy = unifiedExternal.resolvingCandidateId != null || unifiedExternal.savingCandidateId != null,
+                                                        onPlay = {
+                                                            focusManager.clearFocus()
+                                                            model.playExternalCandidate(candidate, usePickerTarget = false)
+                                                        },
+                                                        onSaveDefault = {
+                                                            model.saveExternalCandidate(
+                                                                candidate = candidate,
+                                                                target = if (canSaveRelay) "relay" else "local",
+                                                                usePickerTarget = false,
+                                                            )
+                                                        },
+                                                        onSaveLocal = if (canSaveRelay) {
+                                                            {
+                                                                model.saveExternalCandidate(
+                                                                    candidate = candidate,
+                                                                    target = "local",
+                                                                    usePickerTarget = false,
+                                                                )
+                                                            }
+                                                        } else {
+                                                            null
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             // Compact Relays preview when results already exist or are loading
-                            if (askedRelays && (relaysCount > 0 || relaysBusy)) {
+                            if (askedRelays && (global.rows.isNotEmpty() || (global.busy && !askedUnified))) {
                                 item(key = "top-relays-preview") {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         SectionHeader(
-                                            title = if (relaysCount > 0) "Relays ($relaysCount)" else "Relays",
+                                            title = if (global.rows.isNotEmpty()) "Relays (${global.rows.size})" else "Relays",
                                             actionLabel = "See all on Relays →",
                                             onAction = { openScope(SearchScope.Relays) },
                                         )
-                                        if (relaysBusy && relaysCount == 0) {
+                                        if (global.busy && global.rows.isEmpty()) {
                                             Row(
                                                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
@@ -4147,7 +5478,7 @@ fun SearchScreen(
                             }
 
                             // Quiet obsidian external search prompt when no external search has run yet
-                            if (!askedSources && !askedRelays && trimmed.length >= 2) {
+                            if (!askedUnified && !askedSources && !askedRelays && trimmed.length >= 2) {
                                 if (!hasLibraryHits && creatorSuggestions.isEmpty() && !creatorSuggestBusy) {
                                     item(key = "top-no-local") {
                                         Text(
@@ -4178,6 +5509,10 @@ fun SearchScreen(
                                             modifier = Modifier.weight(1f),
                                         )
                                         SearchCompactActionPill(
+                                            label = "Streams",
+                                            onClick = { model.searchUnifiedExternal(trimmed) },
+                                        )
+                                        SearchCompactActionPill(
                                             label = "Sources",
                                             onClick = { openScope(SearchScope.Sources) },
                                         )
@@ -4189,12 +5524,16 @@ fun SearchScreen(
                                 }
                             } else if (
                                 !hasLibraryHits &&
+                                catalogItems.isEmpty() &&
+                                !catalogBusy &&
                                 creatorSuggestions.isEmpty() &&
                                 !creatorSuggestBusy &&
                                 sourcesCount == 0 &&
                                 relaysCount == 0 &&
+                                unifiedTotalCount == 0 &&
                                 !sourcesBusy &&
-                                !relaysBusy
+                                !relaysBusy &&
+                                !unifiedBusy
                             ) {
                                 item(key = "top-empty-all") {
                                     Text(
@@ -4521,6 +5860,19 @@ fun SearchScreen(
                                                     followed = alreadyFollowed,
                                                     busy = followBusy,
                                                     primary = idx == 0,
+                                                    onOpen = if (suggestion.peartubeChannel == null && suggestion.url.isNotBlank()) {
+                                                        {
+                                                            focusManager.clearFocus()
+                                                            model.openCreatorChannel(
+                                                                url = suggestion.url,
+                                                                source = suggestion.source,
+                                                                name = suggestion.name,
+                                                                creatorId = suggestion.id,
+                                                            )
+                                                        }
+                                                    } else {
+                                                        null
+                                                    },
                                                     onFollow = { followSuggestion(suggestion) },
                                                     onUnfollow = matchedFollowed?.let { f -> { model.unfollowDiscoverCreator(f.id) } },
                                                 )
@@ -4620,7 +5972,7 @@ fun SearchScreen(
                                             color = Danger,
                                             fontSize = 13.sp,
                                         )
-                                        sourceSearch.result.isEmpty && sourceSearch.result.errors.isEmpty() -> Text(
+                                        sourceSearch.result.isEmpty && searchExternalVideos.isEmpty() && sourceSearch.result.errors.isEmpty() -> Text(
                                             "No results from the selected sources for \"$trimmed\".",
                                             color = Dim,
                                             fontSize = 13.sp,
@@ -4638,7 +5990,7 @@ fun SearchScreen(
                                 }
                             }
 
-                            if (askedSources && sourceSearch.result.soulseek.isNotEmpty()) {
+                            if (askedSources && SearchSource.Soulseek in selectedSources && sourceSearch.result.soulseek.isNotEmpty()) {
                                 item(key = "src-slsk-head") {
                                     SectionHeader("Soulseek (${sourceSearch.result.soulseek.size})")
                                 }
@@ -4656,7 +6008,7 @@ fun SearchScreen(
                                 }
                             }
 
-                            if (askedSources && sourceSearch.result.youtube.isNotEmpty()) {
+                            if (askedSources && SearchSource.YouTube in selectedSources && sourceSearch.result.youtube.isNotEmpty()) {
                                 item(key = "src-yt-head") {
                                     SectionHeader("YouTube (${sourceSearch.result.youtube.size})")
                                 }
@@ -4671,6 +6023,13 @@ fun SearchScreen(
                                         YouTubeResultCard(
                                             item = item,
                                             musicState = musicState,
+                                            onWatch = {
+                                                model.openExternalVideo(
+                                                    url = item.url,
+                                                    source = "youtube",
+                                                    title = item.title,
+                                                )
+                                            },
                                             onStream = {
                                                 model.streamFullSong(
                                                     id = "yt:${item.videoId}",
@@ -4695,7 +6054,7 @@ fun SearchScreen(
                                 }
                             }
 
-                            if (askedSources && sourceSearch.result.soundcloud.isNotEmpty()) {
+                            if (askedSources && SearchSource.SoundCloud in selectedSources && sourceSearch.result.soundcloud.isNotEmpty()) {
                                 item(key = "src-sc-head") {
                                     SectionHeader("SoundCloud (${sourceSearch.result.soundcloud.size})")
                                 }
@@ -4712,7 +6071,7 @@ fun SearchScreen(
                                 }
                             }
 
-                            if (askedSources && sourceSearch.result.rumble.isNotEmpty()) {
+                            if (askedSources && SearchSource.Rumble in selectedSources && sourceSearch.result.rumble.isNotEmpty()) {
                                 item(key = "src-rmb-head") {
                                     SectionHeader("Rumble (${sourceSearch.result.rumble.size})")
                                 }
@@ -4723,8 +6082,59 @@ fun SearchScreen(
                                     Box(Modifier.padding(horizontal = 20.dp)) {
                                         RumbleResultCard(
                                             item = item,
+                                            apiUrl = apiUrl,
+                                            onWatch = {
+                                                model.openExternalVideo(
+                                                    url = item.url,
+                                                    source = "rumble",
+                                                    title = item.title,
+                                                )
+                                            },
                                             onSaveVideo = { model.saveRumbleItem(item, audioOnly = false) },
                                             onSaveAudio = { model.saveRumbleItem(item, audioOnly = true) },
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (searchExternalVideos.isNotEmpty()) {
+                                item(key = "src-extvid-head") {
+                                    SectionHeader("Odysee & PeerTube (${searchExternalVideos.size})")
+                                }
+                                itemsIndexed(
+                                    searchExternalVideos.take(20),
+                                    key = { idx, item -> "extvid-${item.id}-$idx" },
+                                ) { _, item ->
+                                    val inLib = item.inLibrary ||
+                                        (item.acquireId.isNotBlank() && item.acquireId.lowercase(Locale.ROOT) in libraryIds)
+                                    val isAdding = item.id in submittingIds ||
+                                        (item.acquireId.isNotBlank() && item.acquireId.lowercase(Locale.ROOT) in activeAcquireIds)
+                                    Box(Modifier.padding(horizontal = 20.dp)) {
+                                        SearchExternalVideoCard(
+                                            item = item,
+                                            apiUrl = apiUrl,
+                                            inLibrary = inLib,
+                                            isAdding = isAdding,
+                                            onWatch = {
+                                                model.openExternalVideo(
+                                                    url = item.url,
+                                                    source = item.source,
+                                                    title = item.title,
+                                                )
+                                            },
+                                            onSave = { model.addDiscoverItemToLibrary(item) },
+                                            onOpenCreator = if (item.creatorUrl.isNotBlank() || item.creatorId.isNotBlank()) {
+                                                {
+                                                    model.openCreatorChannel(
+                                                        url = item.creatorUrl,
+                                                        source = item.source,
+                                                        name = item.creatorName,
+                                                        creatorId = item.creatorId,
+                                                    )
+                                                }
+                                            } else {
+                                                null
+                                            },
                                         )
                                     }
                                 }
@@ -4745,7 +6155,7 @@ fun SearchScreen(
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     Text(
-                                        text = if (relaysCount > 0) "Other relays ($relaysCount)" else "Other relays",
+                                        text = if (relaysCount > 0) "Relays & Magnets ($relaysCount)" else "Relays & Magnets",
                                         color = Ink,
                                         fontSize = 17.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -4754,8 +6164,11 @@ fun SearchScreen(
                                     )
                                     if (trimmed.length >= 2 && !relaysBusy) {
                                         SearchCompactActionPill(
-                                            label = if (askedRelays) "Ask again" else "Ask relays",
-                                            onClick = { model.searchGlobal(trimmed) },
+                                            label = if (askedRelays || askedUnified) "Ask again" else "Ask relays",
+                                            onClick = {
+                                                model.searchGlobal(trimmed)
+                                                model.searchUnifiedExternal(trimmed)
+                                            },
                                         )
                                     }
                                 }
@@ -4763,13 +6176,14 @@ fun SearchScreen(
 
                             val statusNote = when {
                                 trimmed.length < 2 -> "Type at least two characters to ask other relays."
-                                !askedRelays -> "Ask other relays in the swarm for \"$trimmed\"."
-                                global.error != null -> global.error
-                                global.rows.isEmpty() && !global.busy -> "No relay has it yet. Answers can take a few seconds."
+                                !askedRelays && !askedUnified -> "Ask other relays and the P2P magnet index for \"$trimmed\"."
+                                global.error != null && unifiedTotalCount == 0 -> global.error
+                                unifiedExternal.error != null && global.rows.isEmpty() && unifiedTotalCount == 0 -> unifiedExternal.error
+                                global.rows.isEmpty() && unifiedTotalCount == 0 && !relaysBusy -> "No relay or magnet hits yet. Answers can take a few seconds."
                                 else -> null
                             }
 
-                            if (relaysBusy) {
+                            if (relaysBusy && global.rows.isEmpty() && unifiedTotalCount == 0) {
                                 item(key = "relays-busy") {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 20.dp),
@@ -4781,21 +6195,95 @@ fun SearchScreen(
                                             strokeWidth = 2.dp,
                                             modifier = Modifier.size(16.dp),
                                         )
-                                        Text("Searching relays…", color = Dim, fontSize = 13.sp)
+                                        Text("Searching relays & magnet index…", color = Dim, fontSize = 13.sp)
                                     }
                                 }
                             } else if (statusNote != null) {
                                 item(key = "relays-note") {
                                     Text(
                                         text = statusNote,
-                                        color = if (global.error != null) Danger else Dim,
+                                        color = if (global.error != null || unifiedExternal.error != null) Danger else Dim,
                                         fontSize = 13.sp,
                                         modifier = Modifier.padding(horizontal = 20.dp),
                                     )
                                 }
                             }
 
+                            if (unifiedResult != null && unifiedPearTubeCount > 0) {
+                                item(key = "relays-unified-pt-head") {
+                                    SectionHeader("PearTube P2P ($unifiedPearTubeCount)")
+                                }
+                                itemsIndexed(
+                                    unifiedResult.peartube.library,
+                                    key = { idx, e -> "rel-pt-lib-${e.key}-$idx" },
+                                ) { _, entry ->
+                                    Box(Modifier.padding(horizontal = 20.dp)) {
+                                        PearTubeLibrarySourceRow(
+                                            entry = entry,
+                                            onPlay = { model.playEntry(entry) },
+                                        )
+                                    }
+                                }
+                                itemsIndexed(
+                                    unifiedResult.peartube.global,
+                                    key = { idx, hit -> "rel-pt-glob-${hit.id}-${hit.key}-$idx" },
+                                ) { _, hit ->
+                                    Box(Modifier.padding(horizontal = 20.dp)) {
+                                        PearTubeGlobalSourceRow(
+                                            hit = hit,
+                                            onPlay = { model.playExternalGlobalHit(hit, usePickerTarget = false) },
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (unifiedResult != null && unifiedPlayable.isNotEmpty()) {
+                                item(key = "relays-unified-cand-head") {
+                                    SectionHeader("Streams & Magnets (${unifiedPlayable.size})")
+                                }
+                                itemsIndexed(
+                                    unifiedPlayable,
+                                    key = { idx, cand -> "rel-cand-${cand.id}-$idx" },
+                                ) { _, candidate ->
+                                    val localTorrentOnly = candidate.kind.equals("magnet", ignoreCase = true) &&
+                                        !candidate.cached &&
+                                        debridCount == 0
+                                    val canSaveRelay = unifiedResult.homeRelayConfigured && !localTorrentOnly
+                                    Box(Modifier.padding(horizontal = 20.dp)) {
+                                        ExternalCandidateRow(
+                                            candidate = candidate,
+                                            homeRelayConfigured = canSaveRelay,
+                                            resolving = unifiedExternal.resolvingCandidateId == candidate.id,
+                                            saving = unifiedExternal.savingCandidateId == candidate.id,
+                                            anyBusy = unifiedExternal.resolvingCandidateId != null || unifiedExternal.savingCandidateId != null,
+                                            onPlay = { model.playExternalCandidate(candidate, usePickerTarget = false) },
+                                            onSaveDefault = {
+                                                model.saveExternalCandidate(
+                                                    candidate = candidate,
+                                                    target = if (canSaveRelay) "relay" else "local",
+                                                    usePickerTarget = false,
+                                                )
+                                            },
+                                            onSaveLocal = if (canSaveRelay) {
+                                                {
+                                                    model.saveExternalCandidate(
+                                                        candidate = candidate,
+                                                        target = "local",
+                                                        usePickerTarget = false,
+                                                    )
+                                                }
+                                            } else {
+                                                null
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+
                             if (askedRelays && global.rows.isNotEmpty()) {
+                                item(key = "relays-global-head") {
+                                    SectionHeader("Relay Network (${global.rows.size})")
+                                }
                                 itemsIndexed(
                                     global.rows,
                                     key = { idx, row -> "relay-${row.magnetUrl}-$idx" },
@@ -4813,6 +6301,33 @@ fun SearchScreen(
                 }
             }
         }
+    }
+
+    selectedCatalogCinema?.let { cinemaItem ->
+        DiscoverCinemaSheet(
+            model = model,
+            item = cinemaItem,
+            inLibraryTile = libraryTilesByImdb[cinemaItem.imdbId],
+            onDismiss = { selectedCatalogCinema = null },
+            onOpenInLibrary = { tile ->
+                selectedCatalogCinema = null
+                onOpenTitle(tile.key)
+            },
+            onFindOnPearTube = {
+                selectedCatalogCinema = null
+                model.openSearchFor(cinemaItem.title, askRelays = true)
+            },
+            onSelectGenre = { genre ->
+                selectedCatalogCinema = null
+                model.setDiscoverTab(DiscoverTab.Cinema)
+                model.loadCinemaDiscover(genre)
+                model.selectRoom(Room.Discover)
+            },
+            onSearchCast = { actor ->
+                selectedCatalogCinema = null
+                model.openSearchFor(actor, askRelays = true)
+            },
+        )
     }
 
     pendingYouTubeSave?.let { yt ->
@@ -4838,6 +6353,96 @@ fun SearchScreen(
             },
             onClose = { scanner = false },
         )
+    }
+}
+
+@Composable
+private fun SearchCatalogTitleRow(
+    item: CatalogBrowseItem,
+    onOpen: () -> Unit,
+    onPlay: () -> Unit,
+    onSources: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(CardShape)
+            .background(CardElevated)
+            .border(0.75.dp, GlassBorder, CardShape)
+            .clickable(onClick = onOpen)
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        PosterArt(
+            title = item.title,
+            year = item.year?.toString().orEmpty(),
+            seed = sleeveHash(item.title),
+            kindLabel = if (item.isSeries) "TV Show" else "Movie",
+            imdb = item.imdbId,
+            posterUrlOverride = item.poster.takeIf { it.isNotBlank() },
+            cornerRadius = 8.dp,
+            borderless = true,
+            modifier = Modifier.width(44.dp),
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                text = item.title,
+                color = Ink,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val metaText = listOfNotNull(
+                    item.year?.toString(),
+                    if (item.isSeries) "TV Show" else "Movie",
+                ).joinToString(" · ")
+                Text(metaText, color = Dim, fontSize = 11.5.sp, maxLines = 1)
+                if (item.rating.isNotBlank()) {
+                    Text("★ ${item.rating}", color = Warn, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                }
+                if (item.inLibrary) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(Accent),
+                    )
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .clip(PillShape)
+                .background(GlassBg)
+                .border(0.75.dp, GlassBorder, PillShape)
+                .clickable(onClick = onSources)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = if (item.isSeries) "Episodes" else "Sources",
+                color = Ink,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(Pearl)
+                .semantics { contentDescription = "Play ${item.title}" }
+                .clickable(onClick = onPlay),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(PlayIcon, null, tint = PearlInk, modifier = Modifier.size(16.dp))
+        }
     }
 }
 
@@ -5369,6 +6974,7 @@ private fun ShelfFolderCard(
 private fun YouTubeResultCard(
     item: YouTubeCandidate,
     musicState: MusicState,
+    onWatch: () -> Unit,
     onStream: () -> Unit,
     onSave: () -> Unit,
     onEdit: () -> Unit,
@@ -5430,13 +7036,14 @@ private fun YouTubeResultCard(
                     )
                     else -> Icon(
                         imageVector = PlayIcon,
-                        contentDescription = "Stream",
+                        contentDescription = "Stream audio",
                         tint = if (isThis) Color.White else PearlInk,
                         modifier = Modifier.size(18.dp),
                     )
                 }
             }
-            PrimaryLightButton(text = "Save", onClick = onSave)
+            PrimaryLightButton(text = "Watch", icon = WatchIcon, onClick = onWatch)
+            QuietActionButton(text = "Save", onClick = onSave)
             QuietActionButton(text = "Edit", onClick = onEdit)
         }
     }
@@ -5476,6 +7083,8 @@ private fun SoundCloudResultCard(
 @Composable
 private fun RumbleResultCard(
     item: RumbleCandidate,
+    apiUrl: String?,
+    onWatch: () -> Unit,
     onSaveVideo: () -> Unit,
     onSaveAudio: () -> Unit,
 ) {
@@ -5485,23 +7094,229 @@ private fun RumbleResultCard(
             .clip(CardShape)
             .background(CardBg)
             .border(1.dp, Line, CardShape)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .clickable(onClick = onWatch)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(item.title, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SourceBadge(text = "Rumble", highlight = false)
-            val meta = listOfNotNull(
-                item.channel.takeIf { it.isNotBlank() },
-                item.durationSec?.let { clock(it * 1000L) },
-            ).joinToString(" · ")
-            if (meta.isNotBlank()) {
-                Text(meta, color = Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(126.dp)
+                    .aspectRatio(16f / 9f)
+                    .clip(ControlShape),
+            ) {
+                LoopbackThumbnail(
+                    apiUrl = apiUrl,
+                    path = item.thumbnail,
+                    source = "rumble",
+                    audioOnly = false,
+                    contentDescription = item.title,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                item.durationSec?.takeIf { it > 0L }?.let { dur ->
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(5.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color.Black.copy(alpha = 0.78f))
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = clock(dur * 1000L),
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    item.title,
+                    color = Ink,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SourceBadge(text = "Rumble", highlight = false)
+                    if (item.channel.isNotBlank()) {
+                        Text(
+                            item.channel,
+                            color = Dim,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PrimaryLightButton(text = "Save video", onClick = onSaveVideo)
-            QuietActionButton(text = "Save audio", onClick = onSaveAudio)
+            PrimaryLightButton(text = "Watch", icon = PlayIcon, onClick = onWatch)
+            QuietActionButton(text = "Save", onClick = onSaveVideo)
+            QuietActionButton(text = "Audio", onClick = onSaveAudio)
+        }
+    }
+}
+
+@Composable
+private fun SearchExternalVideoCard(
+    item: DiscoverItem,
+    apiUrl: String?,
+    inLibrary: Boolean,
+    isAdding: Boolean,
+    onWatch: () -> Unit,
+    onSave: () -> Unit,
+    onOpenCreator: (() -> Unit)? = null,
+) {
+    val accent = sourceAccentColor(item.source)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(CardShape)
+            .background(CardBg)
+            .border(1.dp, Line, CardShape)
+            .clickable(onClick = onWatch)
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(126.dp)
+                .aspectRatio(16f / 9f)
+                .clip(ControlShape),
+        ) {
+            LoopbackThumbnail(
+                apiUrl = apiUrl,
+                path = item.thumbnail,
+                source = item.source,
+                audioOnly = item.audioOnly,
+                contentDescription = item.title,
+                modifier = Modifier.fillMaxSize(),
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(5.dp)
+                    .clip(PillShape)
+                    .background(Bg.copy(alpha = 0.80f))
+                    .border(0.75.dp, accent.copy(alpha = 0.55f), PillShape)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = sourceDisplayLabel(item.source),
+                    color = Ink,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            item.durationSec?.let { dur ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(5.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Bg.copy(alpha = 0.86f))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = clock(dur * 1000L),
+                        color = Ink,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Text(
+                text = item.title,
+                color = Ink,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (item.creatorName.isNotBlank()) {
+                Text(
+                    text = item.creatorName,
+                    color = if (onOpenCreator != null) Pearl else Dim,
+                    fontSize = 11.5.sp,
+                    fontWeight = if (onOpenCreator != null) FontWeight.Medium else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = if (onOpenCreator != null) Modifier.clickable(onClick = onOpenCreator) else Modifier,
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(Pearl)
+                        .clickable(onClick = onWatch)
+                        .padding(horizontal = 11.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(PlayIcon, null, tint = PearlInk, modifier = Modifier.size(13.dp))
+                    Text("Watch", color = PearlInk, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                }
+                when {
+                    inLibrary -> {
+                        Row(
+                            modifier = Modifier
+                                .clip(PillShape)
+                                .background(Accent.copy(alpha = 0.16f))
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(CheckIcon, null, tint = Accent, modifier = Modifier.size(13.dp))
+                            Text("Saved", color = Accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    isAdding -> {
+                        CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
+                    }
+                    else -> {
+                        Row(
+                            modifier = Modifier
+                                .clip(PillShape)
+                                .background(GlassBg)
+                                .border(0.75.dp, GlassBorder, PillShape)
+                                .clickable(onClick = onSave)
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(AddIcon, null, tint = Ink, modifier = Modifier.size(13.dp))
+                            Text("Save", color = Ink, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -5587,4 +7402,345 @@ private fun YouTubeSaveDialog(
             }
         },
     )
+}
+
+@Composable
+private fun SearchDidYouMeanBanner(
+    suggestion: String,
+    onApply: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .clip(PillShape)
+            .background(CardElevated)
+            .border(0.75.dp, Brand.copy(alpha = 0.40f), PillShape)
+            .clickable(onClick = onApply)
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = SearchIcon,
+            contentDescription = null,
+            tint = Brand,
+            modifier = Modifier.size(15.dp),
+        )
+        Text(
+            text = "Did you mean",
+            color = Dim,
+            fontSize = 13.sp,
+        )
+        Text(
+            text = suggestion,
+            color = Brand,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Icon(
+            imageVector = ChevronRightIcon,
+            contentDescription = null,
+            tint = Brand,
+            modifier = Modifier.size(16.dp),
+        )
+    }
+}
+
+@Composable
+private fun TopResultHeroCard(
+    result: UnifiedTopResult,
+    apiUrl: String?,
+    onOpenTitle: (String) -> Unit,
+    onOpenAlbum: (String) -> Unit,
+    onOpenCatalog: (CatalogBrowseItem) -> Unit,
+    onPlayCatalog: (CatalogBrowseItem) -> Unit,
+    onOpenMusicArtist: (YtmArtistSummary) -> Unit,
+    onPlayMusicSong: (YtmSongItem) -> Unit,
+    onOpenMusicAlbum: (YtmAlbumSummary) -> Unit,
+    onOpenCreator: (CreatorSuggestion) -> Unit,
+    onWatchVideo: (DiscoverItem) -> Unit,
+) {
+    val badgeText: String
+    val badgeAccent: Color
+    val titleText: String
+    val subtitleText: String
+    val actionLabel: String
+    val onCardClick: () -> Unit
+    val onPrimaryClick: () -> Unit
+
+    when (result) {
+        is UnifiedTopResult.LibraryTitle -> {
+            badgeText = if (result.tile.kind == LibraryKind.Series) "In Your Library · TV" else "In Your Library · Movie"
+            badgeAccent = Accent
+            titleText = result.tile.title
+            subtitleText = tileFactsLine(result.tile)
+            actionLabel = "Open"
+            onCardClick = { onOpenTitle(result.tile.key) }
+            onPrimaryClick = { onOpenTitle(result.tile.key) }
+        }
+        is UnifiedTopResult.LibraryAlbum -> {
+            badgeText = "In Your Library · Album"
+            badgeAccent = Accent
+            titleText = result.album.album.ifBlank { result.album.title }
+            subtitleText = listOfNotNull(
+                result.album.artist.takeIf { it.isNotBlank() },
+                result.album.year,
+            ).joinToString(" · ")
+            actionLabel = "Open"
+            onCardClick = { onOpenAlbum(result.album.key) }
+            onPrimaryClick = { onOpenAlbum(result.album.key) }
+        }
+        is UnifiedTopResult.CatalogMovie -> {
+            val kind = if (result.item.isSeries) "TV Show" else "Movie"
+            val rating = result.item.rating.takeIf { it.isNotBlank() }?.let { "★ $it" }
+            badgeText = listOfNotNull(
+                if (result.inLibrary) "In Your Library" else kind,
+                rating,
+            ).joinToString(" · ")
+            badgeAccent = if (result.inLibrary) Accent else Brand
+            titleText = result.item.title
+            subtitleText = listOfNotNull(
+                result.item.year?.toString(),
+                kind,
+            ).joinToString(" · ")
+            actionLabel = if (result.item.isSeries) "Episodes" else "Play"
+            onCardClick = { onOpenCatalog(result.item) }
+            onPrimaryClick = { onPlayCatalog(result.item) }
+        }
+        is UnifiedTopResult.MusicArtist -> {
+            badgeText = "Artist"
+            badgeAccent = Brand
+            titleText = result.artist.name
+            subtitleText = result.artist.subscribers.ifBlank { "Music artist" }
+            actionLabel = "Open"
+            onCardClick = { onOpenMusicArtist(result.artist) }
+            onPrimaryClick = { onOpenMusicArtist(result.artist) }
+        }
+        is UnifiedTopResult.MusicSong -> {
+            badgeText = "Song"
+            badgeAccent = Brand
+            titleText = result.song.title
+            subtitleText = listOfNotNull(
+                result.song.artist.takeIf { it.isNotBlank() },
+                result.song.playsText.takeIf { it.isNotBlank() },
+                result.song.durationText.takeIf { it.isNotBlank() },
+            ).joinToString(" · ")
+            actionLabel = "Play"
+            onCardClick = { onPlayMusicSong(result.song) }
+            onPrimaryClick = { onPlayMusicSong(result.song) }
+        }
+        is UnifiedTopResult.MusicAlbum -> {
+            badgeText = "Album"
+            badgeAccent = Brand
+            titleText = result.album.title
+            subtitleText = listOfNotNull(
+                result.album.artist.takeIf { it.isNotBlank() },
+                result.album.year.takeIf { it.isNotBlank() },
+            ).joinToString(" · ")
+            actionLabel = "Open"
+            onCardClick = { onOpenMusicAlbum(result.album) }
+            onPrimaryClick = { onOpenMusicAlbum(result.album) }
+        }
+        is UnifiedTopResult.Creator -> {
+            badgeText = "Creator · ${sourceDisplayLabel(result.suggestion.source)}"
+            badgeAccent = if (result.suggestion.source == "peartube") Accent else sourceAccentColor(result.suggestion.source)
+            titleText = result.suggestion.name
+            subtitleText = listOfNotNull(
+                result.suggestion.handle.takeIf { it.isNotBlank() },
+                result.suggestion.subscribers.takeIf { it.isNotBlank() },
+            ).joinToString(" · ")
+            actionLabel = if (result.suggestion.peartubeChannel == null && result.suggestion.url.isNotBlank()) {
+                "Channel"
+            } else if (result.followed) {
+                "Following"
+            } else {
+                "Follow"
+            }
+            onCardClick = { onOpenCreator(result.suggestion) }
+            onPrimaryClick = { onOpenCreator(result.suggestion) }
+        }
+        is UnifiedTopResult.Video -> {
+            badgeText = sourceDisplayLabel(result.item.source)
+            badgeAccent = sourceAccentColor(result.item.source)
+            titleText = result.item.title
+            subtitleText = listOfNotNull(
+                result.item.creatorName.takeIf { it.isNotBlank() },
+                result.item.durationSec?.let { clock(it * 1000L) },
+            ).joinToString(" · ")
+            actionLabel = "Watch"
+            onCardClick = { onWatchVideo(result.item) }
+            onPrimaryClick = { onWatchVideo(result.item) }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "TOP RESULT",
+            color = Brand,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.8.sp,
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(CardShape)
+                .background(CardElevated)
+                .border(1.dp, badgeAccent.copy(alpha = 0.42f), CardShape)
+                .clickable(onClick = onCardClick)
+                .padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            when (result) {
+                is UnifiedTopResult.LibraryTitle -> {
+                    PosterArt(
+                        title = result.tile.title,
+                        year = result.tile.year.orEmpty(),
+                        seed = result.tile.seed,
+                        kindLabel = if (result.tile.kind == LibraryKind.Series) "TV Show" else "Movie",
+                        imdb = result.tile.imdb,
+                        cornerRadius = 8.dp,
+                        borderless = true,
+                        modifier = Modifier.width(56.dp),
+                    )
+                }
+                is UnifiedTopResult.LibraryAlbum -> {
+                    AlbumSleeve(
+                        hue = result.album.hue,
+                        seed = result.album.seed,
+                        monogramText = result.album.monogramText,
+                        artist = result.album.artist,
+                        albumName = result.album.album.ifBlank { result.album.title },
+                        cornerRadius = 10.dp,
+                        fontSize = 16.sp,
+                        modifier = Modifier.size(64.dp),
+                    )
+                }
+                is UnifiedTopResult.CatalogMovie -> {
+                    PosterArt(
+                        title = result.item.title,
+                        year = result.item.year?.toString().orEmpty(),
+                        seed = sleeveHash(result.item.title),
+                        kindLabel = if (result.item.isSeries) "TV Show" else "Movie",
+                        imdb = result.item.imdbId,
+                        posterUrlOverride = result.item.poster.takeIf { it.isNotBlank() },
+                        cornerRadius = 8.dp,
+                        borderless = true,
+                        modifier = Modifier.width(56.dp),
+                    )
+                }
+                is UnifiedTopResult.MusicArtist -> {
+                    ExternalAvatar(
+                        url = result.artist.artUrl,
+                        name = result.artist.name,
+                        accent = Brand,
+                        modifier = Modifier.size(60.dp),
+                    )
+                }
+                is UnifiedTopResult.MusicSong -> {
+                    ExternalArtwork(
+                        url = result.song.artUrl,
+                        title = result.song.title,
+                        cornerRadius = 10.dp,
+                        modifier = Modifier.size(60.dp),
+                    )
+                }
+                is UnifiedTopResult.MusicAlbum -> {
+                    ExternalArtwork(
+                        url = result.album.artUrl,
+                        title = result.album.title,
+                        cornerRadius = 10.dp,
+                        modifier = Modifier.size(60.dp),
+                    )
+                }
+                is UnifiedTopResult.Creator -> {
+                    ExternalAvatar(
+                        url = result.suggestion.avatarUrl,
+                        name = result.suggestion.name,
+                        accent = badgeAccent,
+                        modifier = Modifier.size(58.dp),
+                    )
+                }
+                is UnifiedTopResult.Video -> {
+                    LoopbackThumbnail(
+                        apiUrl = apiUrl,
+                        path = result.item.thumbnail,
+                        source = result.item.source,
+                        audioOnly = result.item.audioOnly,
+                        contentDescription = result.item.title,
+                        modifier = Modifier
+                            .width(104.dp)
+                            .aspectRatio(16f / 9f)
+                            .clip(ControlShape),
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(badgeAccent.copy(alpha = 0.16f))
+                        .border(0.75.dp, badgeAccent.copy(alpha = 0.45f), PillShape)
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = Ink,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = titleText,
+                    color = Ink,
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitleText.isNotBlank()) {
+                    Text(
+                        text = subtitleText,
+                        color = Dim,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(PillShape)
+                    .background(Pearl)
+                    .clickable(onClick = onPrimaryClick)
+                    .padding(horizontal = 13.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = actionLabel,
+                    color = PearlInk,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
 }

@@ -307,6 +307,9 @@ export function createCatalog (ctx) {
     if (parsed.sourceKey) {
       ctx.net.joinEphemeralSource(parsed.sourceKey)
     }
+    if (parsed.action !== 'watch' || !parsed.entry?.blobs || !parsed.entry?.blob) {
+      throw new Error('Unsupported or invalid watch link')
+    }
     const { entry } = parsed
     ctx.replication.registerKey(entry.blobs, `watch:${entry.blobs}`)
     if (parsed.sourceKey) ctx.replication.registerKey(entry.blobs, `channel:${parsed.sourceKey}`)

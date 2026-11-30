@@ -84,19 +84,29 @@ class Worker(context: Context) {
         }
     }
 
-    suspend fun start(settings: Settings): Status {
-        val legacyPreSynced = settings.tracker.isEmpty() && settings.mnemonic.isEmpty() && settings.sources.size == 1 &&
+    suspend fun start(
+        settings: Settings,
+        masterSeed: String? = null,
+        vaultKey: String? = null,
+        found: Boolean = false,
+    ): Status {
+        val hasSeed = !masterSeed.isNullOrBlank()
+        val legacyPreSynced = settings.tracker.isEmpty() && settings.mnemonic.isEmpty() && !hasSeed && settings.sources.size == 1 &&
             File(storeDir, "trackers/${settings.sources[0].key}").isDirectory
         // The source stays listed so the node's own channel keeps its name.
         val effectiveSettings = if (legacyPreSynced) settings.copy(tracker = settings.sources[0].key) else settings
-        if (effectiveSettings.tracker.isEmpty() && effectiveSettings.mnemonic.isEmpty()) {
+        if (effectiveSettings.tracker.isEmpty() && effectiveSettings.mnemonic.isEmpty() && !hasSeed) {
             runCatching { File(storeDir, "trackers/default").deleteRecursively() }
             runCatching { File(storeDir, "trackers/channels").deleteRecursively() }
         }
+        val settingsJson = effectiveSettings.toJson()
+        if (found) settingsJson.put("found", true)
         val params = JSONObject()
             .put("trackersDir", File(storeDir, "trackers").path)
             .put("defaultFolder", "channels-v2")
-            .put("settings", effectiveSettings.toJson())
+            .put("settings", settingsJson)
+        if (!masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)
+        if (!vaultKey.isNullOrBlank()) params.put("vaultKey", vaultKey)
         return Status.from(call("start", params) as JSONObject)
     }
 
@@ -220,15 +230,27 @@ class Worker(context: Context) {
         return PairJoinResult.from(call("pairJoin", params) as? JSONObject)
     }
 
-    suspend fun claimDevice(mnemonic: String, alias: String = ""): ClaimDeviceResult =
-        ClaimDeviceResult.from(
-            call(
-                "claimDevice",
-                JSONObject()
-                    .put("mnemonic", mnemonic)
-                    .put("alias", alias),
-            ) as? JSONObject,
+    suspend fun generateRecoveryPhrase(wordCount: Int = 12): RecoveryPhraseDraft =
+        RecoveryPhraseDraft.from(
+            call("generateRecoveryPhrase", JSONObject().put("wordCount", wordCount)) as? JSONObject,
         )
+
+    suspend fun claimDevice(
+        masterSeed: String = "",
+        mnemonic: String = "",
+        alias: String = "",
+    ): ClaimDeviceResult {
+        val params = JSONObject().put("alias", alias)
+        if (masterSeed.isNotBlank()) {
+            params.put("masterSeed", masterSeed)
+        } else if (mnemonic.isNotBlank()) {
+            params.put("mnemonic", mnemonic)
+        }
+        return ClaimDeviceResult.from(call("claimDevice", params) as? JSONObject)
+    }
+
+    suspend fun migrateLocalLibrary(): JSONObject =
+        (call("migrateLocalLibrary", JSONObject()) as? JSONObject) ?: JSONObject()
 
     suspend fun revokeWriter(writer: String, purgeEntries: Boolean = false) {
         call("revokeWriter", JSONObject().put("writer", writer).put("purgeEntries", purgeEntries))
@@ -254,7 +276,16 @@ class Worker(context: Context) {
     suspend fun castRemove(id: String): CastStatus =
         CastStatus.from(call("castRemove", JSONObject().put("id", id)) as? JSONObject)
 
-    suspend fun castPlay(receiverId: String, key: String, preferMode: String = "auto", startPositionMs: Long = 0L): CastStatus =
+    suspend fun castPlay(
+        receiverId: String,
+        key: String,
+        preferMode: String = "auto",
+        startPositionMs: Long = 0L,
+        streamUrl: String = "",
+        title: String = "",
+        id: String = "",
+        size: Long = 0L,
+    ): CastStatus =
         CastStatus.from(
             call(
                 "castPlay",
@@ -262,7 +293,15 @@ class Worker(context: Context) {
                     .put("receiverId", receiverId)
                     .put("key", key)
                     .put("preferMode", preferMode)
-                    .put("startPositionMs", startPositionMs),
+                    .put("startPositionMs", startPositionMs)
+                    .apply {
+                        if (streamUrl.isNotBlank()) {
+                            put("streamUrl", streamUrl)
+                            if (title.isNotBlank()) put("title", title)
+                            if (id.isNotBlank()) put("id", id)
+                            if (size > 0L) put("size", size)
+                        }
+                    },
             ) as? JSONObject,
         )
 

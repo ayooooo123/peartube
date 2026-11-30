@@ -410,6 +410,7 @@ export function createVaultManager (storage) {
     addSlot,
     removeSlot,
     lock,
+    exportVmkHex: () => (vmk ? b4a.toString(vmk, 'hex') : null),
     sealPending,
     readSealedPending,
     clearSealedPending,

@@ -1,0 +1,20 @@
+{
+  "name": "peartube-torrent-bare",
+  "version": "0.1.0",
+  "description": "In-process Bare and Node native addon wrapping peartube-torrent",
+  "license": "MIT",
+  "addon": true,
+  "exports": {
+    "./package": "./package.json",
+    ".": "./js/index.js"
+  },
+  "dependencies": {
+    "require-addon": "^1.1.0"
+  },
+  "devDependencies": {
+    "cmake-bare": "^1.16.0"
+  },
+  "engines": {
+    "bare": ">=1.16.0"
+  }
+}

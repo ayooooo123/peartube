@@ -29,6 +29,20 @@
             buildForAnalyzing = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "6D989A7FFEAB681262569901"
+               BuildableName = "PearTubeTests.xctest"
+               BlueprintName = "PearTubeTests"
+               ReferencedContainer = "container:PearTube.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "NO"
+            buildForProfiling = "NO"
+            buildForArchiving = "NO"
+            buildForAnalyzing = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "3880DF3DF2171E208785922F"
                BuildableName = "PearTubeUITests.xctest"
                BlueprintName = "PearTubeUITests"
@@ -53,6 +67,17 @@
          </BuildableReference>
       </MacroExpansion>
       <Testables>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "6D989A7FFEAB681262569901"
+               BuildableName = "PearTubeTests.xctest"
+               BlueprintName = "PearTubeTests"
+               ReferencedContainer = "container:PearTube.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
          <TestableReference
             skipped = "NO"
             parallelizable = "NO">

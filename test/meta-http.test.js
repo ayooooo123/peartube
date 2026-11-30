@@ -547,3 +547,70 @@ test('real createNode + createApi end-to-end metadata HTTP integration (no mocks
   assert.equal((await fetch(`${base}/v1/poster/tt9999999`, { redirect: 'manual' })).status, 302)
   assert.deepEqual(clearnetHits, ['poster:tt9999999'], 'toggling p2pOnlyMetadata back off re-enables clearnet fallback')
 })
+
+test('legacy /v1/poster/:tt serves data: image URIs inline with 200 instead of 302', async t => {
+  const png = b4a.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360f8ffff3f0005fe02fea7d6a4a40000000049454e44ae426082', 'hex')
+  const { base } = await startServer(t, {
+    posterUrl: async () => `data:image/png;base64,${b4a.toString(png, 'base64')}`
+  })
+  const res = await fetch(`${base}/v1/poster/tt9999999`, { redirect: 'manual' })
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('content-type'), 'image/png')
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff')
+  assert.deepEqual(b4a.from(await res.arrayBuffer()), png)
+})
+
+test('legacy /v1/poster/:tt rejects active MIME, empty base64, and non-http schemes while setting nosniff on /v1/art', async t => {
+  const webp = b4a.from('RIFF\x00\x00\x00\x00WEBPVP8 ')
+  const cases = {
+    tt0000001: 'ééé',
+    tt0000002: 'ab🦀def',
+    tt0000003: 'data:é/png;base64,QQ==',
+    tt0000004: 'data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==',
+    tt0000005: 'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9ImFsZXJ0KDEpIi8+',
+    tt0000006: 'data:application/octet-stream;base64,AAAA',
+    tt0000007: 'data:image/png;base64,====',
+    tt0000008: 'data:image/png;base64,A',
+    tt0000009: 'data:image/png;base64,\n',
+    tt0000010: 'data:image/png;base64,QQ===',
+    tt0000011: `DATA:Image/WEBP;charset=utf-8;Base64,${b4a.toString(webp, 'base64')}`,
+    tt0000012: 'https://images.metahub.space/poster/small/tt0000012/img',
+    tt0000013: 'javascript:alert(1)',
+    tt0000014: 'https://example.com/é.jpg',
+    tt0000015: 'https://example.com/a\tb.jpg',
+    tt0000016: 'https://example.com/a🦀b.jpg',
+    tt0000017: 'https://example.com/a b.jpg'
+  }
+  const { base } = await startServer(t, {
+    posterUrl: async tt => cases[tt] ?? null
+  })
+  const artRes = await fetch(`${base}/v1/art/${POSTER_HASH}`)
+  assert.equal(artRes.status, 200)
+  assert.equal(artRes.headers.get('x-content-type-options'), 'nosniff')
+
+  for (const tt of ['tt0000001', 'tt0000002', 'tt0000003', 'tt0000004', 'tt0000005', 'tt0000006', 'tt0000007', 'tt0000008', 'tt0000009', 'tt0000010', 'tt0000013']) {
+    const res = await fetch(`${base}/v1/poster/${tt}`, { redirect: 'manual' })
+    assert.equal(res.status, 404, `${tt} must return 404`)
+    assert.equal(res.headers.get('location'), null, `${tt} must not redirect`)
+  }
+
+  const okRes = await fetch(`${base}/v1/poster/tt0000011`, { redirect: 'manual' })
+  assert.equal(okRes.status, 200)
+  assert.equal(okRes.headers.get('content-type'), 'image/webp')
+  assert.equal(okRes.headers.get('x-content-type-options'), 'nosniff')
+  assert.deepEqual(b4a.from(await okRes.arrayBuffer()), webp)
+
+  const redirRes = await fetch(`${base}/v1/poster/tt0000012`, { redirect: 'manual' })
+  assert.equal(redirRes.status, 302)
+  assert.equal(redirRes.headers.get('location'), 'https://images.metahub.space/poster/small/tt0000012/img')
+
+  for (const tt of ['tt0000014', 'tt0000015', 'tt0000016']) {
+    const res = await fetch(`${base}/v1/poster/${tt}`, { redirect: 'manual' })
+    assert.equal(res.status, 404, `${tt} must return 404`)
+    assert.equal(res.headers.get('location'), null, `${tt} must not redirect`)
+  }
+
+  const spaceRedirRes = await fetch(`${base}/v1/poster/tt0000017`, { redirect: 'manual' })
+  assert.equal(spaceRedirRes.status, 302)
+  assert.equal(spaceRedirRes.headers.get('location'), 'https://example.com/a b.jpg')
+})

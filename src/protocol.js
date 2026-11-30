@@ -109,6 +109,12 @@ export function cleanMusic (music) {
     const v = musicField(music[key])
     if (v) out[key] = v
   }
+  const mbid = typeof music.mbid === 'string' ? music.mbid.trim().toLowerCase().replace(/-/g, '') : ''
+  if (/^[0-9a-f]{32}$/.test(mbid)) out.mbid = mbid
+  const dzAlbum = typeof music.dzAlbum === 'string' || typeof music.dzAlbum === 'number'
+    ? String(music.dzAlbum).trim()
+    : ''
+  if (/^\d{1,15}$/.test(dzAlbum)) out.dzAlbum = dzAlbum
   return Object.keys(out).length > 0 ? out : null
 }
 function parseQuery (raw) {

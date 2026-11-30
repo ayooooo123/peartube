@@ -244,6 +244,7 @@ object SearchRanking {
         when {
             pNorm == qNorm || (qStrip.length >= 3 && pStrip == qStrip) -> base = 100.0
             qCompact.length >= 4 && pCompact == qCompact -> base = 94.0
+            qCompact.length >= 6 && pCompact.length >= 6 && damerauLevenshtein(qCompact, pCompact, 1) <= 1 -> base = 92.0
             pNorm.startsWith("$qNorm ") || pStrip.startsWith("$qStrip ") -> base = 88.0
             pNorm.startsWith(qNorm) || (qStrip.length >= 3 && pStrip.startsWith(qStrip)) -> base = 82.0
             qNorm.length >= 4 && pNorm.contains(qNorm) -> base = 74.0
@@ -319,13 +320,122 @@ object SearchRanking {
         return (num * mult).toLong().coerceAtLeast(0L)
     }
 
-    /** Popularity bonus for a movie/TV catalog item in [-16.0, 34.0]. */
+    /** Detects explicit category intent from lightweight structural query cues. */
+    fun detectQueryIntent(query: String): QueryIntent {
+        val trimmed = query.trim()
+        if (trimmed.startsWith("@")) return QueryIntent.Creator
+        val tokens = tokenize(trimmed)
+        if (tokens.isEmpty()) return QueryIntent.General
+        if (tokens.any {
+                it in setOf("channel", "creator", "streamer", "podcast", "rumble", "youtube", "odysee", "peertube")
+            }
+        ) {
+            return QueryIntent.Creator
+        }
+        if (tokens.any { tok ->
+                tok in setOf("movie", "film", "series", "show", "season", "episode", "episodes", "trailer") ||
+                    (tok.length == 4 && tok.all { it.isDigit() } && (tok.toIntOrNull() ?: 0) in 1950..2028) ||
+                    (tok.length >= 3 && tok.startsWith("s") && tok[1].isDigit() && tok[2].isDigit() && (tok.length == 3 || tok[3] == 'e'))
+            }
+        ) {
+            return QueryIntent.MovieOrTv
+        }
+        if (tokens.any {
+                it in setOf("song", "album", "track", "lyrics", "ost", "soundtrack", "score", "remix", "discography", "flac", "mp3")
+            }
+        ) {
+            return QueryIntent.Music
+        }
+        return QueryIntent.General
+    }
+
+    /** True for auto-generated YouTube "- Topic" stub channels (e.g. "Nick Fuentes - Topic"). */
+    fun isAutoTopicChannel(name: String): Boolean {
+        val low = name.trim().lowercase(Locale.ROOT)
+        return low.endsWith(" - topic") || low.endsWith(" \u2013 topic") || low.endsWith(" \u2014 topic")
+    }
+
+    /** True for secondary fan, clip, updates, archive, or reaction channels unless the query asked for it. */
+    fun isSecondaryFanChannel(query: String, name: String, handle: String): Boolean {
+        val qLow = normalize(query)
+        val combined = "${normalize(name)} ${normalize(handle)}"
+        val markers = listOf(
+            "updates",
+            "clips",
+            "archive",
+            "archives",
+            "fan page",
+            "fanpage",
+            "reactions",
+            "highlights",
+            "best of",
+            "reupload",
+            "reuploads",
+            "mirror",
+            "unofficial",
+        )
+        return markers.any { m -> m in combined && m !in qLow }
+    }
+
+    /** Demotes movie/game soundtrack tracks ("Stay (From 'Interstellar')", "Main Theme", "OST") unless Music intent. */
+    fun soundtrackPenalty(query: String, title: String, subtitle: String = ""): Double {
+        if (detectQueryIntent(query) == QueryIntent.Music) return 0.0
+        val low = "${title.lowercase(Locale.ROOT)} ${subtitle.lowercase(Locale.ROOT)}"
+        return if ("(from " in low ||
+            "soundtrack" in low ||
+            "main theme" in low ||
+            "original motion picture" in low ||
+            " ost" in low ||
+            low.endsWith(" ost")
+        ) {
+            -18.0
+        } else {
+            0.0
+        }
+    }
+
+    /**
+     * True when [candidate] from autocomplete/spellcheck is a genuine typo correction of [rawQuery]
+     * (e.g. "nivk fuentes" -> "nick fuentes", "interstelar" -> "interstellar"), and NOT merely a
+     * longer query completion ("nick fuentes" -> "nick fuentes debate").
+     */
+    fun isSpellingCorrection(rawQuery: String, candidate: String): Boolean {
+        val qNorm = normalize(rawQuery)
+        val cNorm = normalize(candidate)
+        if (qNorm.length < 4 || cNorm.length < 4 || qNorm == cNorm) return false
+        if (cNorm.startsWith("$qNorm ") || qNorm.startsWith("$cNorm ")) return false
+        val qToks = tokenize(qNorm)
+        val cToks = tokenize(cNorm)
+        if (qToks.isEmpty() || cToks.isEmpty() || abs(qToks.size - cToks.size) > 1) return false
+        val maxEdits = if (qNorm.length <= 7) 1 else 2
+        if (damerauLevenshtein(qNorm, cNorm, maxEdits) <= maxEdits) return true
+        if (qToks.size == cToks.size) {
+            var totalEdits = 0
+            for (i in qToks.indices) {
+                val qt = qToks[i]
+                val ct = cToks[i]
+                if (qt == ct) continue
+                val d = damerauLevenshtein(qt, ct, 2)
+                val phon = qt.length >= 4 && phoneticKey(qt) == phoneticKey(ct)
+                if (d > 2 && !phon) return false
+                totalEdits += min(d, 2)
+            }
+            return totalEdits in 1..3
+        }
+        return false
+    }
+
+    /** Popularity & authority bonus for a movie/TV catalog item in [-16.0, 46.0]. */
     fun catalogPopularityBonus(item: CatalogBrowseItem, inLibrary: Boolean): Double {
         var bonus = 0.0
         val rating = item.rating.trim().toDoubleOrNull() ?: 0.0
         if (rating > 0.0) {
             // Reward well-rated mainstream titles (e.g. 8.5 -> +18, 7.0 -> +12, 5.0 -> +4)
             bonus += ((rating - 4.0).coerceAtLeast(0.0) * 4.0).coerceAtMost(20.0)
+            if (rating >= 6.0 && item.poster.isNotBlank()) {
+                // Mainstream Movie/TV authority over soundtrack songs and random video clips
+                bonus += 12.0
+            }
         } else if (!inLibrary && !item.inLibrary) {
             // Penalize unrated stub catalog entries so they don't bury real creators & videos
             bonus -= if (item.poster.isBlank()) 16.0 else 6.0
@@ -333,7 +443,7 @@ object SearchRanking {
         if (item.poster.isNotBlank()) bonus += 5.0
         if (item.backdrop.isNotBlank()) bonus += 2.0
         val yr = item.year ?: 0
-        if (yr in 1970..2027) bonus += 2.0
+        if (yr in 1970..2028) bonus += 2.0
         if (inLibrary || item.inLibrary) bonus += 10.0
         if (item.savedLocally) bonus += 4.0
         return bonus
@@ -362,25 +472,56 @@ object SearchRanking {
         }
     }
 
-    /** Popularity bonus for a creator suggestion in [0.0, 28.0]. */
-    fun creatorPopularityBonus(suggestion: CreatorSuggestion, followed: Boolean): Double {
+    /**
+     * Popularity & authority bonus for a creator suggestion in [-46.0, 56.0].
+     * Demotes YouTube auto-generated "- Topic" channels and secondary clip/updates/fan pages,
+     * and gives verified / well-followed official creator channels authority over commentary videos.
+     */
+    fun creatorPopularityBonus(suggestion: CreatorSuggestion, followed: Boolean, query: String = ""): Double {
         var bonus = 0.0
+        val isTopic = isAutoTopicChannel(suggestion.name)
+        val isFan = query.isNotBlank() && isSecondaryFanChannel(query, suggestion.name, suggestion.handle)
         val subs = parseCompactCount(suggestion.subscribers)
-        if (subs > 0L) {
-            bonus += (ln(subs.toDouble() + 1.0) * 1.4).coerceAtMost(20.0)
+
+        if (isTopic) bonus -= 34.0
+        if (isFan) bonus -= 16.0
+
+        if (subs >= 1_000L) {
+            bonus += (ln(subs.toDouble() / 1_000.0 + 1.0) * 3.0).coerceAtMost(20.0)
+        } else if (subs > 0L) {
+            bonus -= 16.0
+        } else if (!suggestion.verified && !followed) {
+            bonus -= 6.0
+        }
+
+        if (suggestion.verified) bonus += 12.0
+        if (!isTopic && !isFan) {
+            if (suggestion.verified || subs >= 50_000L) {
+                bonus += 18.0
+            } else if (subs >= 10_000L) {
+                bonus += 10.0
+            }
         }
         if (suggestion.avatarUrl.isNotBlank()) bonus += 3.0
         if (followed) bonus += 8.0
+        if (query.isNotBlank() && detectQueryIntent(query) == QueryIntent.Creator) bonus += 16.0
         return bonus
     }
 
-    /** Popularity/quality bonus for a music item, penalizing karaoke/tribute/cover noise. */
-    fun musicQualityBonus(title: String, subtitle: String = "", hasArt: Boolean = true, inLibrary: Boolean = false): Double {
+    /** Popularity/quality bonus for a music item, penalizing karaoke/tribute/cover/soundtrack noise. */
+    fun musicQualityBonus(
+        title: String,
+        subtitle: String = "",
+        hasArt: Boolean = true,
+        inLibrary: Boolean = false,
+        query: String = "",
+    ): Double {
         val low = "${title.lowercase(Locale.ROOT)} ${subtitle.lowercase(Locale.ROOT)}"
         var bonus = if (hasArt) 4.0 else 0.0
         if (inLibrary) bonus += 10.0
         if ("karaoke" in low || "tribute" in low || "8-bit" in low || "ringtone" in low) bonus -= 25.0
         if ("lullaby" in low || "instrumental cover" in low) bonus -= 18.0
+        if (query.isNotBlank()) bonus += soundtrackPenalty(query, title, subtitle)
         return bonus
     }
 
@@ -408,7 +549,7 @@ object SearchRanking {
         return filtered.sortedByDescending { it.third }.map { it.first }
     }
 
-    /** Ranks creators by query relevance + subscriber popularity + follow status. */
+    /** Ranks creators by query relevance + verified/follower authority + follow status. */
     fun rankCreators(
         query: String,
         creators: List<CreatorSuggestion>,
@@ -423,7 +564,7 @@ object SearchRanking {
             )
             val baseRel = if (rel > 0.0) rel else max(14.0, 28.0 - idx * 2.0)
             val followed = c.id in followedIds || c.url.lowercase(Locale.ROOT) in followedUrls
-            c to (baseRel + creatorPopularityBonus(c, followed) - idx * 0.4)
+            c to (baseRel + creatorPopularityBonus(c, followed, query) - idx * 0.4)
         }.sortedByDescending { it.second }.map { it.first }
     }
 
@@ -433,7 +574,7 @@ object SearchRanking {
         return items.mapIndexed { idx, item ->
             val rel = textRelevance(query, item.title, item.creatorName)
             val baseRel = if (rel > 0.0) rel else max(16.0, 32.0 - idx * 1.5)
-            var bonus = 0.0
+            var bonus = soundtrackPenalty(query, item.title, item.creatorName)
             if (item.thumbnail.isNotBlank()) bonus += 4.0
             if ((item.durationSec ?: 0L) >= 60L) bonus += 3.0
             if (item.inLibrary) bonus += 8.0
@@ -441,7 +582,7 @@ object SearchRanking {
         }.sortedByDescending { it.second }.map { it.first }
     }
 
-    /** Ranks YTM Music search results by relevance + plays/subscribers + demoting karaoke/tribute noise. */
+    /** Ranks YTM Music search results by relevance + plays/subscribers + demoting karaoke/tribute/soundtrack noise. */
     fun rankMusicResult(query: String, result: YtmSearchResult): YtmSearchResult {
         if (result.isEmpty) return result
         val rankedArtists = if (result.artists.size <= 1) {
@@ -451,7 +592,7 @@ object SearchRanking {
                 val rel = textRelevance(query, a.name, a.subscribers)
                 val baseRel = if (rel > 0.0) rel else max(16.0, 32.0 - idx * 2.0)
                 val pop = musicArtistPopularityBonus(a.subscribers)
-                val qual = musicQualityBonus(a.name, hasArt = a.artUrl.isNotBlank())
+                val qual = musicQualityBonus(a.name, hasArt = a.artUrl.isNotBlank(), query = query)
                 a to (baseRel + pop + qual - idx * 0.4)
             }.sortedByDescending { it.second }.map { it.first }
         }
@@ -462,7 +603,7 @@ object SearchRanking {
                 val rel = textRelevance(query, s.title, "${s.artist} ${s.album}")
                 val baseRel = if (rel > 0.0) rel else max(16.0, 32.0 - idx * 1.5)
                 val pop = musicSongPopularityBonus(s.playsText)
-                val qual = musicQualityBonus(s.title, s.artist, hasArt = s.artUrl.isNotBlank())
+                val qual = musicQualityBonus(s.title, s.artist, hasArt = s.artUrl.isNotBlank(), query = query)
                 s to (baseRel + pop + qual - idx * 0.35)
             }.sortedByDescending { it.second }.map { it.first }
         }
@@ -472,14 +613,14 @@ object SearchRanking {
             result.albums.mapIndexed { idx, alb ->
                 val rel = textRelevance(query, alb.title, alb.artist)
                 val baseRel = if (rel > 0.0) rel else max(16.0, 32.0 - idx * 1.5)
-                val qual = musicQualityBonus(alb.title, alb.artist, hasArt = alb.artUrl.isNotBlank())
+                val qual = musicQualityBonus(alb.title, alb.artist, hasArt = alb.artUrl.isNotBlank(), query = query)
                 alb to (baseRel + qual - idx * 0.35)
             }.sortedByDescending { it.second }.map { it.first }
         }
         return result.copy(artists = rankedArtists, songs = rankedSongs, albums = rankedAlbums)
     }
 
-    /** Computes section scores so the Top tab dynamically shows the most relevant category first. */
+    /** Computes section scores so the All tab dynamically shows the most relevant category first. */
     fun rankTopSections(
         query: String,
         matchedFilms: List<LibraryTile>,
@@ -495,6 +636,7 @@ object SearchRanking {
         followedUrls: Set<String>,
     ): List<TopSectionKind> {
         val scores = linkedMapOf<TopSectionKind, Double>()
+        val intent = detectQueryIntent(query)
         val isHandle = query.trim().startsWith("@")
 
         val libBest = maxOf(
@@ -508,24 +650,26 @@ object SearchRanking {
         val catBest = catalogItems.firstOrNull()?.let { cat ->
             val rel = textRelevance(query, cat.title, cat.year?.toString().orEmpty())
             val inLib = cat.inLibrary || cat.imdbId.lowercase(Locale.ROOT) in libraryImdbIds
-            if (rel > 0.0) rel + catalogPopularityBonus(cat, inLib) else 12.0 + catalogPopularityBonus(cat, inLib) * 0.4
+            val intentBoost = if (intent == QueryIntent.MovieOrTv) 18.0 else 0.0
+            if (rel > 0.0) rel + catalogPopularityBonus(cat, inLib) + intentBoost else 12.0 + catalogPopularityBonus(cat, inLib) * 0.4
         } ?: 0.0
         scores[TopSectionKind.Catalog] = if (isHandle) catBest * 0.2 else catBest
 
+        val musicIntentBoost = if (intent == QueryIntent.Music) 18.0 else 0.0
         val musicBest = maxOf(
             musicResult.artists.firstOrNull()?.let { art ->
                 val rel = textRelevance(query, art.name, art.subscribers)
                 val pop = musicArtistPopularityBonus(art.subscribers)
-                if (rel > 0.0) (rel + pop).coerceAtLeast(0.0) else 12.0
+                if (rel > 0.0) (rel + pop + musicIntentBoost).coerceAtLeast(0.0) else 12.0
             } ?: 0.0,
             musicResult.songs.firstOrNull()?.let { s ->
                 val rel = textRelevance(query, s.title, s.artist)
                 val pop = musicSongPopularityBonus(s.playsText)
-                if (rel > 0.0) (rel + pop + musicQualityBonus(s.title, s.artist)).coerceAtLeast(0.0) else 12.0
+                if (rel > 0.0) (rel + pop + musicQualityBonus(s.title, s.artist, query = query) + musicIntentBoost).coerceAtLeast(0.0) else 12.0
             } ?: 0.0,
             musicResult.albums.firstOrNull()?.let { alb ->
                 val rel = textRelevance(query, alb.title, alb.artist)
-                if (rel > 0.0) (rel + musicQualityBonus(alb.title, alb.artist)).coerceAtLeast(0.0) else 10.0
+                if (rel > 0.0) (rel + musicQualityBonus(alb.title, alb.artist, query = query) + musicIntentBoost).coerceAtLeast(0.0) else 10.0
             } ?: 0.0,
         )
         scores[TopSectionKind.Music] = if (isHandle) musicBest * 0.2 else musicBest
@@ -537,7 +681,7 @@ object SearchRanking {
             )
             val followed = c.id in followedIds || c.url.lowercase(Locale.ROOT) in followedUrls
             val base = if (rel > 0.0) rel else 16.0
-            base + creatorPopularityBonus(c, followed) + (if (isHandle) 35.0 else 0.0)
+            base + creatorPopularityBonus(c, followed, query) + (if (isHandle) 35.0 else 0.0)
         } ?: 0.0
         scores[TopSectionKind.Creators] = creatorBest
 
@@ -551,7 +695,7 @@ object SearchRanking {
         return TopSectionKind.entries.sortedByDescending { scores[it] ?: 0.0 }
     }
 
-    /** Picks the single strongest cross-category Top Result hero card for [query]. */
+    /** Picks the single strongest cross-category Best Match hero card for [query]. */
     fun selectTopResult(
         query: String,
         matchedFilms: List<LibraryTile>,
@@ -564,6 +708,7 @@ object SearchRanking {
         followedIds: Set<String>,
         followedUrls: Set<String>,
     ): UnifiedTopResult? {
+        val intent = detectQueryIntent(query)
         val candidates = ArrayList<UnifiedTopResult>(8)
         matchedFilms.firstOrNull()?.let { tile ->
             val rel = textRelevance(query, tile.title)
@@ -576,14 +721,16 @@ object SearchRanking {
         catalogItems.firstOrNull()?.let { cat ->
             val rel = textRelevance(query, cat.title, cat.year?.toString().orEmpty())
             val inLib = cat.inLibrary || cat.imdbId.lowercase(Locale.ROOT) in libraryImdbIds
+            val intentBoost = if (intent == QueryIntent.MovieOrTv) 18.0 else 0.0
             if (rel >= 40.0) {
-                candidates += UnifiedTopResult.CatalogMovie(cat, inLib, rel + catalogPopularityBonus(cat, inLib))
+                candidates += UnifiedTopResult.CatalogMovie(cat, inLib, rel + catalogPopularityBonus(cat, inLib) + intentBoost)
             }
         }
+        val musicIntentBoost = if (intent == QueryIntent.Music) 18.0 else 0.0
         musicResult.artists.firstOrNull()?.let { art ->
             val rel = textRelevance(query, art.name, art.subscribers)
             if (rel >= 55.0) {
-                candidates += UnifiedTopResult.MusicArtist(art, rel + musicArtistPopularityBonus(art.subscribers))
+                candidates += UnifiedTopResult.MusicArtist(art, rel + musicArtistPopularityBonus(art.subscribers) + musicIntentBoost)
             }
         }
         musicResult.songs.firstOrNull()?.let { song ->
@@ -591,14 +738,14 @@ object SearchRanking {
             if (rel >= 55.0) {
                 candidates += UnifiedTopResult.MusicSong(
                     song,
-                    rel + musicSongPopularityBonus(song.playsText) + musicQualityBonus(song.title, song.artist),
+                    rel + musicSongPopularityBonus(song.playsText) + musicQualityBonus(song.title, song.artist, query = query) + musicIntentBoost,
                 )
             }
         }
         musicResult.albums.firstOrNull()?.let { alb ->
             val rel = textRelevance(query, alb.title, alb.artist)
             if (rel >= 55.0) {
-                candidates += UnifiedTopResult.MusicAlbum(alb, rel + musicQualityBonus(alb.title, alb.artist))
+                candidates += UnifiedTopResult.MusicAlbum(alb, rel + musicQualityBonus(alb.title, alb.artist, query = query) + musicIntentBoost)
             }
         }
         creators.firstOrNull()?.let { c ->
@@ -606,15 +753,18 @@ object SearchRanking {
                 textRelevance(query, c.name, c.handle),
                 textRelevance(query, c.handle.removePrefix("@"), c.name),
             )
-            if (rel >= 50.0) {
+            if (rel >= 45.0) {
                 val followed = c.id in followedIds || c.url.lowercase(Locale.ROOT) in followedUrls
-                candidates += UnifiedTopResult.Creator(c, followed, rel + creatorPopularityBonus(c, followed))
+                candidates += UnifiedTopResult.Creator(c, followed, rel + creatorPopularityBonus(c, followed, query))
             }
         }
         videos.firstOrNull()?.let { v ->
             val rel = textRelevance(query, v.title, v.creatorName)
             if (rel >= 45.0) {
-                candidates += UnifiedTopResult.Video(v, rel + (if (v.thumbnail.isNotBlank()) 6.0 else 0.0))
+                candidates += UnifiedTopResult.Video(
+                    v,
+                    rel + (if (v.thumbnail.isNotBlank()) 6.0 else 0.0) + soundtrackPenalty(query, v.title, v.creatorName),
+                )
             }
         }
         return candidates.maxByOrNull { it.score }
@@ -647,6 +797,13 @@ object SearchRanking {
     }
 }
 
+enum class QueryIntent {
+    General,
+    Creator,
+    MovieOrTv,
+    Music,
+}
+
 enum class TopSectionKind {
     Library,
     Catalog,
@@ -665,4 +822,14 @@ sealed class UnifiedTopResult(val score: Double) {
     class MusicAlbum(val album: YtmAlbumSummary, score: Double) : UnifiedTopResult(score)
     class Creator(val suggestion: CreatorSuggestion, val followed: Boolean, score: Double) : UnifiedTopResult(score)
     class Video(val item: DiscoverItem, score: Double) : UnifiedTopResult(score)
+}
+
+private val SEARCH_LINK_HEX_KEY_RE = Regex("^[0-9a-fA-F]{64}$")
+
+internal fun isSearchLink(raw: String): Boolean {
+    val trimmed = raw.trim()
+    return trimmed.startsWith("peartube://", ignoreCase = true) ||
+        trimmed.startsWith("http://", ignoreCase = true) ||
+        trimmed.startsWith("https://", ignoreCase = true) ||
+        SEARCH_LINK_HEX_KEY_RE.matches(trimmed)
 }

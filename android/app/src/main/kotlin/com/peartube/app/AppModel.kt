@@ -70,12 +70,20 @@ enum class LibrarySubTab(val label: String) {
 }
 
 enum class SearchScope(val label: String) {
-    Top("Top"),
+    Top("All"),
+    MoviesTv("Movies & TV"),
+    Videos("Videos"),
     Music("Music"),
-    Library("Library"),
     Creators("Creators"),
+    Library("Library"),
     Sources("Sources"),
     Relays("Relays"),
+    ;
+
+    companion object {
+        /** Clean human tabs shown in the primary search strip (raw Sources & Relays live under "Explore more"). */
+        val primaryTabs: List<SearchScope> = listOf(Top, MoviesTv, Videos, Music, Creators, Library)
+    }
 }
 
 enum class StreamSaveState {
@@ -227,14 +235,6 @@ internal fun normalizeAcquireId(
         "${artist.trim().lowercase(Locale.ROOT)}|${title.trim().lowercase(Locale.ROOT)}|${url.trim()}",
     ).take(20)
     return "album:$hash:s01e01"
-}
-
-internal fun isSearchLink(raw: String): Boolean {
-    val trimmed = raw.trim()
-    return trimmed.startsWith("peartube://", ignoreCase = true) ||
-        trimmed.startsWith("http://", ignoreCase = true) ||
-        trimmed.startsWith("https://", ignoreCase = true) ||
-        RECENT_SEARCH_HEX_KEY_RE.matches(trimmed)
 }
 
 internal fun addRecentSearchTerm(
@@ -877,11 +877,19 @@ class AppModel(private val app: Application) {
     val creatorChannel: StateFlow<DiscoverChannelResult?> = _creatorChannel.asStateFlow()
     private val _creatorChannelLoading = MutableStateFlow(false)
     val creatorChannelLoading: StateFlow<Boolean> = _creatorChannelLoading.asStateFlow()
+    private val _creatorChannelLoadingMore = MutableStateFlow(false)
+    val creatorChannelLoadingMore: StateFlow<Boolean> = _creatorChannelLoadingMore.asStateFlow()
+    private val _creatorChannelTab = MutableStateFlow("videos")
+    val creatorChannelTab: StateFlow<String> = _creatorChannelTab.asStateFlow()
     private val _creatorChannelError = MutableStateFlow<String?>(null)
     val creatorChannelError: StateFlow<String?> = _creatorChannelError.asStateFlow()
 
     private val _searchExternalVideos = MutableStateFlow<List<DiscoverItem>>(emptyList())
     val searchExternalVideos: StateFlow<List<DiscoverItem>> = _searchExternalVideos.asStateFlow()
+    private val _searchExternalCreators = MutableStateFlow<List<CreatorSuggestion>>(emptyList())
+    val searchExternalCreators: StateFlow<List<CreatorSuggestion>> = _searchExternalCreators.asStateFlow()
+    private val _searchExternalVideosBusy = MutableStateFlow(false)
+    val searchExternalVideosBusy: StateFlow<Boolean> = _searchExternalVideosBusy.asStateFlow()
 
     // Embedded MediaStorm & External Streaming (/v1/external/* and /v1/catalog/*)
     val externalConfig = MutableStateFlow<ExternalStreamingConfig?>(null)
@@ -994,7 +1002,7 @@ class AppModel(private val app: Application) {
         val savedName = readUiPrefsJson()?.optString("room").orEmpty()
         val saved = Room.entries.firstOrNull { it.name.equals(savedName, ignoreCase = true) } ?: Room.Home
         return when (saved) {
-            Room.Listen, Room.Watch -> Room.Library
+            Room.Library, Room.Discover -> Room.Watch
             else -> saved
         }
     }
@@ -1138,8 +1146,9 @@ class AppModel(private val app: Application) {
 
     fun selectLibraryTab(tab: LibrarySubTab) {
         libraryTab.value = tab
-        if (currentRoom.value != Room.Library) {
-            selectRoom(Room.Library)
+        val target = if (tab == LibrarySubTab.Music) Room.Listen else Room.Watch
+        if (currentRoom.value != target) {
+            selectRoom(target)
         }
     }
 
@@ -1153,22 +1162,10 @@ class AppModel(private val app: Application) {
 
     fun selectRoom(room: Room, focusSearch: Boolean = false) {
         val resolvedRoom = when (room) {
-            Room.Listen -> {
-                libraryTab.value = LibrarySubTab.Music
-                Room.Library
-            }
-            Room.Watch -> {
-                val cat = catalog.value
-                libraryTab.value = if (cat.movies.isEmpty() && cat.series.isNotEmpty()) {
-                    LibrarySubTab.Series
-                } else {
-                    LibrarySubTab.Movies
-                }
-                Room.Library
-            }
+            Room.Library, Room.Discover -> Room.Watch
             else -> room
         }
-        if (resolvedRoom != Room.Discover) {
+        if (resolvedRoom != Room.Listen && resolvedRoom != Room.Search) {
             previewPlayer.stop()
         }
         if (resolvedRoom != Room.Search) {
@@ -1179,18 +1176,25 @@ class AppModel(private val app: Application) {
         saveUiPrefs(room = resolvedRoom)
         if (focusSearch) searchAutoFocus.value = true
         navStack.value = listOf(Screen.Main)
-        if (resolvedRoom == Room.Discover) {
-            loadDiscoverCreators(autoLoadFeed = discoverActiveTopic.value == null)
-            if (musicDiscoverData.value == null && !musicDiscoverLoading.value) {
-                loadMusicDiscover(musicDiscoverMood.value, musicDiscoverQuery.value)
+        when (resolvedRoom) {
+            Room.Home -> {
+                if (!settings.value.privateRouting && cinemaDiscoverData.value == null && !cinemaDiscoverLoading.value) {
+                    loadCinemaDiscover(cinemaDiscoverGenre.value)
+                }
             }
-            if (cinemaDiscoverData.value == null && !cinemaDiscoverLoading.value) {
-                loadCinemaDiscover(cinemaDiscoverGenre.value)
+            Room.Watch -> {
+                loadDiscoverCreators(autoLoadFeed = discoverActiveTopic.value == null)
+                if (!settings.value.privateRouting && cinemaDiscoverData.value == null && !cinemaDiscoverLoading.value) {
+                    loadCinemaDiscover(cinemaDiscoverGenre.value)
+                }
+                loadFeaturedCreatorsIfNeeded()
             }
-            if (externalVideos.value.isEmpty() && !externalVideosLoading.value) {
-                loadExternalVideos(externalVideosTopic.value)
+            Room.Listen -> {
+                if (!settings.value.privateRouting && musicDiscoverData.value == null && !musicDiscoverLoading.value) {
+                    loadMusicDiscover(musicDiscoverMood.value, musicDiscoverQuery.value)
+                }
             }
-            loadFeaturedCreatorsIfNeeded()
+            else -> {}
         }
     }
 
@@ -4618,24 +4622,61 @@ class AppModel(private val app: Application) {
     fun searchExternalVideoSources(rawQuery: String) {
         val q = rawQuery.trim()
         searchExternalVideosJob?.cancel()
-        if (q.length < 2 || isSearchLink(q) || q.startsWith("@")) {
+        if (q.length < 2 || isSearchLink(q)) {
             searchExternalVideosQuery = ""
             _searchExternalVideos.value = emptyList()
+            _searchExternalCreators.value = emptyList()
+            _searchExternalVideosBusy.value = false
             return
         }
-        if (searchExternalVideosQuery != q) {
+        val browseQuery = q.removePrefix("@").trim()
+        if (browseQuery.length < 2) {
+            searchExternalVideosQuery = ""
             _searchExternalVideos.value = emptyList()
+            _searchExternalCreators.value = emptyList()
+            _searchExternalVideosBusy.value = false
+            return
         }
-        searchExternalVideosQuery = q
+        if (searchExternalVideosQuery != browseQuery) {
+            _searchExternalVideos.value = emptyList()
+            _searchExternalCreators.value = emptyList()
+        }
+        searchExternalVideosQuery = browseQuery
+        _searchExternalVideosBusy.value = true
         searchExternalVideosJob = scope.launch {
-            val res = loopbackApi.browseDiscover(
-                query = q,
-                sources = listOf("youtube", "rumble", "odysee", "peertube"),
-                limit = 16,
-            )
-            if (searchExternalVideosQuery != q) return@launch
-            res.onSuccess { parsed ->
-                _searchExternalVideos.value = parsed.items
+            try {
+                val res = loopbackApi.browseDiscover(
+                    query = browseQuery,
+                    sources = listOf("youtube", "rumble", "odysee", "peertube"),
+                    limit = 16,
+                )
+                if (searchExternalVideosQuery != browseQuery) return@launch
+                res.onSuccess { parsed ->
+                    val base = status.value?.apiUrl?.trimEnd('/').orEmpty()
+                    _searchExternalVideos.value = parsed.items
+                    _searchExternalCreators.value = parsed.creators.map { c ->
+                        val avatar = when {
+                            c.avatar.startsWith("http://", ignoreCase = true) ||
+                                c.avatar.startsWith("https://", ignoreCase = true) -> c.avatar
+                            c.avatar.startsWith("/") && base.isNotEmpty() -> "$base${c.avatar}"
+                            else -> ""
+                        }
+                        CreatorSuggestion(
+                            id = c.id.ifBlank { "${c.source}:${c.url.lowercase(Locale.ROOT)}" },
+                            name = c.displayName,
+                            handle = c.handle,
+                            subscribers = c.subscriberText,
+                            avatarUrl = avatar,
+                            url = c.url,
+                            source = c.source.ifBlank { "youtube" },
+                            verified = c.verified,
+                        )
+                    }
+                }
+            } finally {
+                if (searchExternalVideosQuery == browseQuery) {
+                    _searchExternalVideosBusy.value = false
+                }
             }
         }
     }
@@ -4644,6 +4685,8 @@ class AppModel(private val app: Application) {
         searchExternalVideosJob?.cancel()
         searchExternalVideosQuery = ""
         _searchExternalVideos.value = emptyList()
+        _searchExternalCreators.value = emptyList()
+        _searchExternalVideosBusy.value = false
     }
 
     fun saveSoulseekAlbum(candidate: SoulseekAlbumCandidate) {
@@ -5533,6 +5576,7 @@ class AppModel(private val app: Application) {
         if (cleanUrl.isEmpty() && cleanId.isEmpty()) return
         val cleanSource = source.trim().lowercase(Locale.ROOT)
         val cleanName = name.trim()
+        _creatorChannelTab.value = "videos"
         pushScreen(
             Screen.CreatorChannel(
                 url = cleanUrl,
@@ -5541,42 +5585,102 @@ class AppModel(private val app: Application) {
                 creatorId = cleanId,
             ),
         )
-        loadCreatorChannel(url = cleanUrl, source = cleanSource, creatorId = cleanId)
+        loadCreatorChannel(url = cleanUrl, source = cleanSource, creatorId = cleanId, tab = "videos")
+    }
+
+    fun switchCreatorChannelTab(tab: String) {
+        val cleanTab = tab.trim().lowercase(Locale.ROOT)
+        if (cleanTab.isEmpty() || _creatorChannelTab.value == cleanTab) return
+        val current = _creatorChannel.value ?: return
+        _creatorChannelTab.value = cleanTab
+        loadCreatorChannel(
+            url = current.creator.url,
+            source = current.creator.source,
+            creatorId = current.creator.id,
+            tab = cleanTab,
+        )
+    }
+
+    fun loadMoreCreatorChannel() {
+        if (_creatorChannelLoading.value || _creatorChannelLoadingMore.value) return
+        val current = _creatorChannel.value ?: return
+        val cursor = current.nextCursor?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        loadCreatorChannel(
+            url = current.creator.url,
+            source = current.creator.source,
+            creatorId = current.creator.id,
+            tab = _creatorChannelTab.value,
+            cursor = cursor,
+            append = true,
+        )
     }
 
     fun loadCreatorChannel(
         url: String = "",
         source: String = "",
         creatorId: String = "",
+        tab: String = _creatorChannelTab.value,
+        cursor: String = "",
+        append: Boolean = false,
     ) {
         val cleanUrl = url.trim()
         val cleanSource = source.trim().lowercase(Locale.ROOT)
         val cleanId = creatorId.trim()
+        val cleanTab = tab.trim().lowercase(Locale.ROOT).ifBlank { "videos" }
+        val cleanCursor = cursor.trim()
         if (cleanUrl.isEmpty() && cleanId.isEmpty()) return
-        val key = "$cleanSource|$cleanId|$cleanUrl"
+        val key = "$cleanSource|$cleanId|$cleanUrl|$cleanTab"
         creatorChannelJob?.cancel()
-        if (creatorChannelRequestKey != key) {
-            _creatorChannel.value = null
+        if (append) {
+            _creatorChannelLoadingMore.value = true
+        } else {
+            if (creatorChannelRequestKey != key) {
+                _creatorChannel.value = null
+            }
+            _creatorChannelLoading.value = true
+            _creatorChannelLoadingMore.value = false
         }
         creatorChannelRequestKey = key
-        _creatorChannelLoading.value = true
+        _creatorChannelTab.value = cleanTab
         _creatorChannelError.value = null
         creatorChannelJob = scope.launch {
             loopbackApi.discoverChannel(
                 url = cleanUrl,
                 source = cleanSource,
                 creatorId = cleanId,
+                tab = cleanTab,
+                cursor = cleanCursor,
             ).fold(
                 onSuccess = { parsed ->
                     if (creatorChannelRequestKey != key) return@fold
-                    _creatorChannel.value = parsed
+                    if (append) {
+                        val prev = _creatorChannel.value
+                        if (prev != null) {
+                            val seen = prev.items.mapTo(HashSet()) { it.id.ifBlank { it.url } }
+                            val merged = prev.items + parsed.items.filter { seen.add(it.id.ifBlank { it.url }) }
+                            _creatorChannel.value = prev.copy(
+                                items = merged,
+                                nextCursor = parsed.nextCursor,
+                                hasMore = parsed.hasMore,
+                                totalItems = parsed.totalItems ?: prev.totalItems,
+                                tabs = parsed.tabs.ifEmpty { prev.tabs },
+                                errors = parsed.errors.ifEmpty { prev.errors },
+                            )
+                        } else {
+                            _creatorChannel.value = parsed
+                        }
+                    } else {
+                        _creatorChannel.value = parsed
+                    }
                     _creatorChannelLoading.value = false
+                    _creatorChannelLoadingMore.value = false
                     _creatorChannelError.value = null
                     syncExternalFollowState(discoverCreators.value)
                 },
                 onFailure = { err ->
                     if (creatorChannelRequestKey != key) return@fold
                     _creatorChannelLoading.value = false
+                    _creatorChannelLoadingMore.value = false
                     _creatorChannelError.value = err.message ?: "Could not load creator channel."
                 },
             )

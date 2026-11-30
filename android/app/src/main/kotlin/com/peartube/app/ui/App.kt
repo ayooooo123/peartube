@@ -43,8 +43,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,8 +65,11 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -89,6 +94,8 @@ fun App(model: AppModel, player: PlayerHost) {
     val screen by model.screen.collectAsState()
     val room by model.currentRoom.collectAsState()
     val catalog by model.catalog.collectAsState()
+    val settings by model.settings.collectAsState()
+    val cinemaDiscover by model.cinemaDiscoverData.collectAsState()
     val status by model.status.collectAsState()
     val cast by model.cast.collectAsState()
     val castReconnecting by model.castReconnecting.collectAsState()
@@ -150,6 +157,9 @@ fun App(model: AppModel, player: PlayerHost) {
     }
 
     var showHood by remember { mutableStateOf(false) }
+    var showMenu by remember { mutableStateOf(false) }
+    var measuredBottomChromePx by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
     var miniCutoutRect by remember { mutableStateOf<MiniCutoutRect?>(null) }
     val musicSheetOpenFraction = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
 
@@ -170,7 +180,7 @@ fun App(model: AppModel, player: PlayerHost) {
 
     BackHandler(
         enabled = !videoFullscreen && !videoPip && !showMusicPlayer &&
-            (showAddDevice || showLinkDevice || externalSearchState.target != null || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
+            (showAddDevice || showLinkDevice || externalSearchState.target != null || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || showMenu || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
     ) {
         when {
             showAddDevice -> model.closeAddDeviceSheet()
@@ -179,10 +189,10 @@ fun App(model: AppModel, player: PlayerHost) {
             peekTarget != null -> model.closePeek()
             showTonightsPick -> model.showTonightsPick.value = false
             showTvs -> model.cancelCast()
+            showMenu -> showMenu = false
             showHood -> showHood = false
             showAdd -> model.closeAddSheet()
             screen != Screen.Main -> model.popScreen()
-            room == Room.Search -> model.toggleSearchRoom()
             room != Room.Home -> model.selectRoom(Room.Home)
         }
     }
@@ -214,9 +224,13 @@ fun App(model: AppModel, player: PlayerHost) {
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val floatingTopInset = statusBarTop + 58.dp
-    val floatingBottomInset = navBarBottom + 92.dp +
-        (if (musicState.hasQueue) 68.dp else 0.dp) +
-        (if (hasCastRemote) 56.dp else 0.dp)
+    val fallbackBottomInset = navBarBottom + 92.dp +
+        (if (musicState.hasQueue || hasCastRemote) 68.dp else 0.dp)
+    val floatingBottomInset by remember(fallbackBottomInset) {
+        derivedStateOf {
+            if (measuredBottomChromePx > 0) with(density) { measuredBottomChromePx.toDp() } else fallbackBottomInset
+        }
+    }
 
     Box(Modifier.fillMaxSize()) {
         // Layer 1: Normal browsing UI (punches transparent rounded cutout when floating video Mini is active,
@@ -273,7 +287,9 @@ fun App(model: AppModel, player: PlayerHost) {
                                     // Content fills full viewport & scrolls smoothly underneath floating transparent bars!
                                     Box(Modifier.fillMaxSize()) {
                                         val effectiveTop = if (!hasTopBanner) floatingTopInset else 58.dp
-                                        val homeHasHero = catalog.albums.isNotEmpty() || catalog.videos.isNotEmpty()
+                                        val discoverHasHero = !settings.privateRouting &&
+                                            (cinemaDiscover?.movies?.isNotEmpty() == true || cinemaDiscover?.series?.isNotEmpty() == true)
+                                        val homeHasHero = catalog.albums.isNotEmpty() || catalog.videos.isNotEmpty() || discoverHasHero
                                         val homeTopPadding = if (homeHasHero && !hasTopBanner) 0.dp else effectiveTop
                                         val homeHeroTopInset = if (!hasTopBanner) statusBarTop + 52.dp else 52.dp
                                         when (room) {
@@ -287,19 +303,20 @@ fun App(model: AppModel, player: PlayerHost) {
                                                 heroTopInset = homeHeroTopInset,
                                                 bottomPadding = floatingBottomInset,
                                             )
-                                            Room.Discover -> DiscoverScreen(
+                                            Room.Watch, Room.Library, Room.Discover -> WatchScreen(
                                                 model = model,
                                                 catalog = catalog,
                                                 onOpenTitle = { model.pushScreen(Screen.TitleDetail(it)) },
+                                                embedded = false,
                                                 topPadding = effectiveTop,
                                                 bottomPadding = floatingBottomInset,
                                             )
-                                            Room.Library, Room.Listen, Room.Watch -> LibraryScreen(
+                                            Room.Listen -> ListenScreen(
                                                 model = model,
                                                 catalog = catalog,
                                                 onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
                                                 onOpenArtist = { model.pushScreen(Screen.ArtistDetail(it)) },
-                                                onOpenTitle = { model.pushScreen(Screen.TitleDetail(it)) },
+                                                embedded = false,
                                                 topPadding = effectiveTop,
                                                 bottomPadding = floatingBottomInset,
                                             )
@@ -329,11 +346,16 @@ fun App(model: AppModel, player: PlayerHost) {
                                             modifier = Modifier.align(Alignment.TopCenter),
                                         )
 
-                                    // Floating Bottom Stack: Auto-Acquire banner + Cast bar + MiniPlayerDock + 3-Tab Spatial Capsule
+                                    // Floating Bottom Stack: measured dynamically with onSizeChanged before navigationBarsPadding
                                     Column(
                                         modifier = Modifier
                                             .align(Alignment.BottomCenter)
                                             .fillMaxWidth()
+                                            .onSizeChanged { size ->
+                                                if (measuredBottomChromePx != size.height) {
+                                                    measuredBottomChromePx = size.height
+                                                }
+                                            }
                                             .background(
                                                 Brush.verticalGradient(
                                                     0.0f to Color.Transparent,
@@ -344,14 +366,19 @@ fun App(model: AppModel, player: PlayerHost) {
                                             .navigationBarsPadding(),
                                     ) {
                                         AutoAcquireToastBar(model)
-                                        CastRemoteBar(model)
-                                        MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                        if (musicState.hasQueue) {
+                                            MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                        } else {
+                                            CastRemoteBar(model)
+                                        }
                                         BottomRoomsBar(
                                             current = room,
+                                            menuBadgeActive = hasCastRemote || activeTransferCount > 0,
                                             onSelect = { model.selectRoom(it) },
+                                            onOpenMenu = { showMenu = true },
                                             onLongPressHome = { showHood = true },
                                             onLongPressDiscover = { model.selectRoom(Room.Search, focusSearch = true) },
-                                            onLongPressLibrary = { model.showTonightsPick.value = true },
+                                            onLongPressLibrary = { model.openAddSheet() },
                                         )
                                     }
                                 }
@@ -368,9 +395,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
                                         )
                                     }
-                                    AutoAcquireToastBar(model)
-                                    CastRemoteBar(model)
-                                    MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
                                 }
                             }
                             is Screen.ArtistDetail -> {
@@ -383,9 +408,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
                                         )
                                     }
-                                    AutoAcquireToastBar(model)
-                                    CastRemoteBar(model)
-                                    MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
                                 }
                             }
                             is Screen.ExternalArtistDetail -> {
@@ -407,9 +430,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             },
                                         )
                                     }
-                                    AutoAcquireToastBar(model)
-                                    CastRemoteBar(model)
-                                    MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
                                 }
                             }
                             is Screen.ExternalAlbumDetail -> {
@@ -428,9 +449,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             },
                                         )
                                     }
-                                    AutoAcquireToastBar(model)
-                                    CastRemoteBar(model)
-                                    MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
                                 }
                             }
                             is Screen.TitleDetail -> {
@@ -442,9 +461,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onBack = { model.popScreen() },
                                         )
                                     }
-                                    AutoAcquireToastBar(model)
-                                    CastRemoteBar(model)
-                                    MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
                                 }
                             }
                             is Screen.ShelfDetail -> {
@@ -456,9 +473,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onBack = { model.popScreen() },
                                         )
                                     }
-                                    AutoAcquireToastBar(model)
-                                    CastRemoteBar(model)
-                                    MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
                                 }
                             }
                             is Screen.ExternalVideo -> {
@@ -472,9 +487,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onBack = { model.popScreen() },
                                         )
                                     }
-                                    AutoAcquireToastBar(model)
-                                    CastRemoteBar(model)
-                                    MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
                                 }
                             }
                             is Screen.CreatorChannel -> {
@@ -489,9 +502,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onBack = { model.popScreen() },
                                         )
                                     }
-                                    AutoAcquireToastBar(model)
-                                    CastRemoteBar(model)
-                                    MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
                                 }
                             }
                             Screen.MusicPlayerFull -> Box(Modifier.fillMaxSize().background(Bg))
@@ -503,9 +514,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onBack = { model.popScreen() },
                                         )
                                     }
-                                    AutoAcquireToastBar(model)
-                                    CastRemoteBar(model)
-                                    MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
                                 }
                             }
                             Screen.Settings -> SettingsScreen(model)
@@ -573,6 +582,38 @@ fun App(model: AppModel, player: PlayerHost) {
     }
 
     if (!videoPip) {
+        if (showMenu) {
+            CinemaMenuOverlay(
+                hasCast = hasCastRemote,
+                activeTransfers = activeTransferCount,
+                peerCount = (status?.peers ?: 0L).toInt(),
+                onDismiss = { showMenu = false },
+                onSearch = {
+                    showMenu = false
+                    model.selectRoom(Room.Search, focusSearch = true)
+                },
+                onAddLink = {
+                    showMenu = false
+                    model.openAddSheet()
+                },
+                onCast = {
+                    showMenu = false
+                    model.openCastSheet()
+                },
+                onDevices = {
+                    showMenu = false
+                    model.openAddDeviceSheet()
+                },
+                onHood = {
+                    showMenu = false
+                    showHood = true
+                },
+                onSettings = {
+                    showMenu = false
+                    model.pushScreen(Screen.Settings)
+                },
+            )
+        }
         if (showHood) {
             UnderTheHoodSheet(
                 model = model,
@@ -823,11 +864,6 @@ private fun RoomTopBar(
                             onClick = onLockVault,
                         )
                     }
-                    TopCircleButton(
-                        icon = SearchIcon,
-                        description = "Search",
-                        onClick = onToggleSearch,
-                    )
                     TopStatusPill(
                         label = pillLabel,
                         dotColor = statusDotColor,
@@ -836,9 +872,9 @@ private fun RoomTopBar(
                         onClick = onOpenHood,
                     )
                 }
-                Room.Discover -> {
+                Room.Watch, Room.Library, Room.Discover -> {
                     Text(
-                        text = "Discover",
+                        text = "Watch",
                         color = Ink,
                         fontSize = 28.sp,
                         fontWeight = FontWeight.Bold,
@@ -853,12 +889,7 @@ private fun RoomTopBar(
                             onClick = onLockVault,
                         )
                     }
-                    TopCircleButton(
-                        icon = SearchIcon,
-                        description = "Search",
-                        onClick = onToggleSearch,
-                    )
-                    TopStatusPill(
+                    TopStatusDotCircle(
                         label = pillLabel,
                         dotColor = statusDotColor,
                         dotAlpha = dotAlpha,
@@ -866,9 +897,9 @@ private fun RoomTopBar(
                         onClick = onOpenHood,
                     )
                 }
-                Room.Library, Room.Listen, Room.Watch -> {
+                Room.Listen -> {
                     Text(
-                        text = "Library",
+                        text = "Listen",
                         color = Ink,
                         fontSize = 28.sp,
                         fontWeight = FontWeight.Bold,
@@ -883,16 +914,6 @@ private fun RoomTopBar(
                             onClick = onLockVault,
                         )
                     }
-                    TopCircleButton(
-                        icon = AddIcon,
-                        description = "Add to library",
-                        onClick = onOpenAdd,
-                    )
-                    TopCircleButton(
-                        icon = SearchIcon,
-                        description = "Search",
-                        onClick = onToggleSearch,
-                    )
                     TopStatusDotCircle(
                         label = pillLabel,
                         dotColor = statusDotColor,
@@ -902,20 +923,22 @@ private fun RoomTopBar(
                     )
                 }
                 Room.Search -> {
-                    TopCircleButton(
-                        icon = BackIcon,
-                        description = "Back from search",
-                        onClick = onToggleSearch,
-                    )
                     Text(
-                        text = "Search",
+                        text = "Find",
                         color = Ink,
-                        fontSize = 24.sp,
+                        fontSize = 28.sp,
                         fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.6).sp,
+                        letterSpacing = (-0.7).sp,
                         maxLines = 1,
-                        modifier = Modifier.weight(1f).padding(start = 4.dp),
+                        modifier = Modifier.weight(1f),
                     )
+                    if (showLockButton) {
+                        TopCircleButton(
+                            icon = LockIcon,
+                            description = "Lock vault",
+                            onClick = onLockVault,
+                        )
+                    }
                     TopStatusDotCircle(
                         label = pillLabel,
                         dotColor = statusDotColor,
@@ -925,6 +948,22 @@ private fun RoomTopBar(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun FloatingStatusStack(
+    model: AppModel,
+    hasMusicQueue: Boolean,
+    onOpenFull: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        AutoAcquireToastBar(model)
+        if (hasMusicQueue) {
+            MiniPlayerDock(model, onOpenFull = onOpenFull)
+        } else {
+            CastRemoteBar(model)
         }
     }
 }
@@ -1035,35 +1074,38 @@ private data class DockRoomTab(
 
 private val DOCK_TABS = listOf(
     DockRoomTab(Room.Home, "Home", HomeIcon),
-    DockRoomTab(Room.Discover, "Discover", DiscoverIcon),
-    DockRoomTab(Room.Library, "Library", LibraryIcon),
+    DockRoomTab(Room.Watch, "Watch", WatchIcon),
+    DockRoomTab(Room.Listen, "Listen", ListenIcon),
+    DockRoomTab(Room.Search, "Find", SearchIcon),
 )
 
 /**
- * Floating 3-tab spatial full-capsule bottom dock matching LUMEN mobile demos:
- * Home | Discover | Library
- * Long-pressing each tab triggers its thumb-zone shortcut:
- * Home -> Swarm / Node sheet, Discover -> Instant Search, Library -> Tonight's Pick.
+ * Floating 4-tab spatial full-capsule bottom dock matching iOS LUMEN v2:
+ * Home | Watch | Listen | Find + detached Menu circle
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BottomRoomsBar(
     current: Room,
+    menuBadgeActive: Boolean,
     onSelect: (Room) -> Unit,
+    onOpenMenu: () -> Unit,
     onLongPressHome: () -> Unit,
     onLongPressDiscover: () -> Unit,
     onLongPressLibrary: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
-    Box(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 28.dp)
+            .padding(horizontal = 18.dp)
             .padding(bottom = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
             modifier = Modifier
-                .fillMaxWidth()
+                .weight(1f)
                 .height(56.dp)
                 .shadow(20.dp, PillShape)
                 .clip(PillShape)
@@ -1071,11 +1113,11 @@ private fun BottomRoomsBar(
                 .border(1.dp, FloatingDockBorder, PillShape)
                 .padding(horizontal = 5.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             DOCK_TABS.forEach { tab ->
                 val isSelected = when (tab.room) {
-                    Room.Library -> current == Room.Library || current == Room.Listen || current == Room.Watch
+                    Room.Watch -> current == Room.Watch || current == Room.Library || current == Room.Discover
                     else -> current == tab.room
                 }
                 val tint = if (isSelected) Pearl else Dim
@@ -1100,8 +1142,8 @@ private fun BottomRoomsBar(
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 when (tab.room) {
                                     Room.Home -> onLongPressHome()
-                                    Room.Discover -> onLongPressDiscover()
-                                    Room.Library -> onLongPressLibrary()
+                                    Room.Search -> onLongPressDiscover()
+                                    Room.Watch -> onLongPressLibrary()
                                     else -> {}
                                 }
                             },
@@ -1128,6 +1170,131 @@ private fun BottomRoomsBar(
                 }
             }
         }
+
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .shadow(20.dp, CircleShape)
+                .clip(CircleShape)
+                .background(FloatingDockBg)
+                .border(1.dp, FloatingDockBorder, CircleShape)
+                .testTag(ContractIds.navMenu)
+                .semantics { contentDescription = "Menu" }
+                .clickable(onClick = onOpenMenu),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = MenuIcon,
+                contentDescription = "Menu",
+                tint = Ink,
+                modifier = Modifier.size(22.dp),
+            )
+            if (menuBadgeActive) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 12.dp, end = 12.dp)
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(Accent),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CinemaMenuOverlay(
+    hasCast: Boolean,
+    activeTransfers: Int,
+    peerCount: Int,
+    onDismiss: () -> Unit,
+    onSearch: () -> Unit,
+    onAddLink: () -> Unit,
+    onCast: () -> Unit,
+    onDevices: () -> Unit,
+    onHood: () -> Unit,
+    onSettings: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Bg.copy(alpha = 0.68f))
+            .clickable(onClick = onDismiss),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(PanelShape)
+                .background(OverlayPanelBg)
+                .border(1.dp, FloatingDockBorder, PanelShape)
+                .clickable(enabled = false) {}
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Menu", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                CinemaIcon(CloseIcon, "Close menu", Dim, onClick = onDismiss)
+            }
+            CinemaMenuRow(SearchIcon, "Search & Find", "Library, movies, Soulseek, YouTube, relays", BrandHover, onSearch)
+            CinemaMenuRow(
+                AddIcon,
+                "Add Link",
+                if (activeTransfers > 0) "$activeTransfers active transfer(s)" else "Paste a channel, magnet, or page link",
+                Pearl,
+                onAddLink,
+            )
+            CinemaMenuRow(
+                TvIcon,
+                "TVs & Cast",
+                if (hasCast) "Connected to TV receiver" else "Find or pair a nearby TV",
+                if (hasCast) Accent else Ink,
+                onCast,
+            )
+            CinemaMenuRow(QrCodeIcon, "Devices & Pairing", "Link a phone, Mac, or TV via QR", Ink, onDevices)
+            CinemaMenuRow(InfoIcon, "Under the Hood", "$peerCount peer(s) connected", if (peerCount > 0) Accent else Dim, onHood)
+            CinemaMenuRow(SettingsIcon, "Settings & Vault", "Sources, privacy, relay mode & storage", Ink, onSettings)
+        }
+    }
+}
+
+@Composable
+private fun CinemaMenuRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    tint: Color,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(CardShape)
+            .background(CardBg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(ControlShape)
+                .background(CardElevated),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(19.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Ink, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+            Text(subtitle, color = Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Icon(ChevronRightIcon, contentDescription = null, tint = Dim, modifier = Modifier.size(18.dp))
     }
 }
 

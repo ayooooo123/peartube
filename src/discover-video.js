@@ -397,19 +397,13 @@ export function createDiscoverVideo ({
     const src = explicitSource || existing?.source || detected?.source || (isPeertubeChannelUrl(targetUrl) ? 'peertube' : '')
     if (src === 'youtube' && typeof fetchBytes === 'function') {
       try {
-        const yt = await fetchYoutubeChannelPage(existing?.channelId || targetUrl, fetchBytes, registerThumb, { apiBase: youtubeApiBase })
-        if (yt?.creator && yt.items.length) {
-          const entries = await Promise.resolve(getEntries()).catch(() => [])
-          const inLib = buildLibraryMatcher(entries)
+        const yt = await fetchYoutubeChannelPage(existing?.channelId || targetUrl, fetchBytes, registerThumb, { apiBase: youtubeApiBase, tab: payload.tab || '', cursor: payload.cursor || '' })
+        if (yt?.creator && (yt.items.length || payload.cursor || payload.tab)) {
+          const inLib = buildLibraryMatcher(await Promise.resolve(getEntries()).catch(() => []))
           return {
-            creator: {
-              ...yt.creator,
-              avatar: yt.creator.avatarUrl ? registerThumb(yt.creator.avatarUrl) : '',
-              banner: yt.creator.bannerUrl ? registerThumb(yt.creator.bannerUrl) : '',
-              followed: isFollowed('youtube', yt.creator.url, yt.creator.id)
-            },
+            creator: { ...yt.creator, avatar: yt.creator.avatarUrl ? registerThumb(yt.creator.avatarUrl) : '', banner: yt.creator.bannerUrl ? registerThumb(yt.creator.bannerUrl) : '', followed: isFollowed('youtube', yt.creator.url, yt.creator.id) },
             items: yt.items.map(it => ({ ...it, inLibrary: inLib(it) })),
-            errors: []
+            nextCursor: yt.nextCursor || null, hasMore: Boolean(yt.hasMore), totalItems: null, tabs: yt.tabs || ['videos'], errors: []
           }
         }
       } catch (err) { void err }

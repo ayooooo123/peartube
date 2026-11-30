@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -38,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +74,8 @@ import com.peartube.app.Screen
 import com.peartube.app.TrackRow
 import com.peartube.app.TrackSort
 import com.peartube.app.buildArtists
+import com.peartube.app.MUSIC_MOODS
+import com.peartube.app.SuggestedSong
 import com.peartube.app.buildTrackRows
 import com.peartube.app.fold
 import com.peartube.app.isSaved
@@ -91,12 +95,64 @@ private enum class ListenTab(val label: String) {
 }
 
 @Composable
+private fun ListenDiscoverSongRow(
+    song: SuggestedSong,
+    onPlay: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(CardShape)
+            .background(CardBg)
+            .clickable(onClick = onPlay)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        ExternalArtwork(
+            url = song.artUrl,
+            title = song.title,
+            cornerRadius = 8.dp,
+            modifier = Modifier.size(46.dp),
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = song.title,
+                color = Ink,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = listOf(song.artist, song.album).filter { it.isNotBlank() }.joinToString(" · "),
+                color = Dim,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(Pearl),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(PlayIcon, contentDescription = "Play ${song.title}", tint = PearlInk, modifier = Modifier.size(16.dp))
+        }
+    }
+}
+
+@Composable
 fun ListenScreen(
     model: AppModel,
     catalog: LibraryCatalog,
     onOpenAlbum: (String) -> Unit,
     onOpenArtist: (String) -> Unit,
     embedded: Boolean = false,
+    topPadding: Dp = 0.dp,
     bottomPadding: Dp = 24.dp,
 ) {
     var tab by rememberSaveable { mutableStateOf(ListenTab.Albums) }
@@ -107,6 +163,16 @@ fun ListenScreen(
     var sortMenu by remember { mutableStateOf(false) }
 
     val musicState by model.musicState.collectAsState()
+    val settings by model.settings.collectAsState()
+    val musicMood by model.musicDiscoverMood.collectAsState()
+    val musicDiscover by model.musicDiscoverData.collectAsState()
+    val musicDiscoverLoading by model.musicDiscoverLoading.collectAsState()
+
+    LaunchedEffect(settings.privateRouting, musicDiscover) {
+        if (!settings.privateRouting && musicDiscover == null && !musicDiscoverLoading) {
+            model.loadMusicDiscover()
+        }
+    }
     val filteredAlbums = remember(catalog.albums, savedOnly) {
         if (savedOnly) catalog.albums.filter { it.allSaved } else catalog.albums
     }
@@ -122,6 +188,72 @@ fun ListenScreen(
     }
 
     if (catalog.albums.isEmpty() || catalog.allTracks.isEmpty()) {
+        val songs = musicDiscover?.songs.orEmpty()
+        if (!settings.privateRouting && (songs.isNotEmpty() || musicDiscoverLoading)) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(top = topPadding + 8.dp, bottom = bottomPadding),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item(key = "listen-discover-head") {
+                    SectionHeader("Discover Music")
+                }
+                item(key = "listen-discover-moods") {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(MUSIC_MOODS, key = { it.id }) { mood ->
+                            val active = mood.id == musicMood
+                            Box(
+                                modifier = Modifier
+                                    .clip(PillShape)
+                                    .background(if (active) Pearl else CardBg)
+                                    .clickable { model.loadMusicDiscover(mood = mood.id, query = "") }
+                                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                            ) {
+                                Text(
+                                    text = mood.label,
+                                    color = if (active) PearlInk else Dim,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+                if (musicDiscoverLoading && songs.isEmpty()) {
+                    item(key = "listen-discover-loading") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                            Text("Loading music picks…", color = Dim, fontSize = 14.sp)
+                        }
+                    }
+                } else {
+                    items(songs.take(15), key = { it.id }) { song ->
+                        ListenDiscoverSongRow(
+                            song = song,
+                            onPlay = {
+                                model.streamFullSong(
+                                    id = "song:${song.id}",
+                                    title = song.title,
+                                    artist = song.artist,
+                                    album = song.album,
+                                    artUrl = song.artUrl,
+                                    sourceLabel = "Discover",
+                                )
+                            },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                    }
+                }
+            }
+            return
+        }
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(
@@ -153,34 +285,8 @@ fun ListenScreen(
     val actionItems = if (tab == ListenTab.Tracks) visibleTrackItems else allFilteredItems
     val actionLabel = if (tab == ListenTab.Tracks) "Tracks" else "Library"
 
-    Column(Modifier.fillMaxSize()) {
-        if (!embedded) {
-            // Listen display header + count
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    text = "Listen",
-                    color = Ink,
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = (-0.5).sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = countLabel,
-                    color = Dim,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-        }
-
-        if (embedded) {
+    Column(Modifier.fillMaxSize().padding(top = topPadding)) {
+        if (embedded || topPadding > 0.dp) {
             // Single compact LUMEN row: ▶ Play (Pearl) + ⇄ Shuffle (glass) + quiet Albums/Artists/Songs when multi-album
             LazyRow(
                 modifier = Modifier

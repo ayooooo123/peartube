@@ -1,25 +1,45 @@
 import SwiftUI
 
-/// Design tokens from `design/tokens.json` (dark theme, violet brand).
+/// LUMEN Cinema v2 design tokens generated from `design/tokens.json`.
 enum PTColor {
-    static let bg = Color(hex: 0x08090C)
-    static let surface = Color(hex: 0x101218)
-    static let raised = Color(hex: 0x171A22)
-    static let line = Color(hex: 0x232733)
-    static let ink = Color(hex: 0xF2F4F8)
-    static let dim = Color(hex: 0x98A0B3)
-    static let brand = Color(hex: 0x9147FF)
-    static let brandHover = Color(hex: 0xA866FF)
-    static let brandRing = Color(hex: 0xB98BFF)
-    static let ok = Color(hex: 0x45D08A)
-    static let warn = Color(hex: 0xE8B45C)
-    static let bad = Color(hex: 0xFF7D7D)
+    static let bg = Color(hex: PTGeneratedTokens.bgHex)
+    static let surface = Color(hex: PTGeneratedTokens.surfaceHex)
+    static let raised = Color(hex: PTGeneratedTokens.raisedHex)
+    static let line = Color(hex: PTGeneratedTokens.lineHex)
+    static let ink = Color(hex: PTGeneratedTokens.inkHex)
+    static let dim = Color(hex: PTGeneratedTokens.dimHex)
+    static let pearl = Color(hex: PTGeneratedTokens.pearlHex)
+    static let pearlInk = Color(hex: PTGeneratedTokens.pearlInkHex)
+    static let brand = Color(hex: PTGeneratedTokens.brandHex)
+    static let brandHover = Color(hex: PTGeneratedTokens.brandHoverHex)
+    static let brandRing = Color(hex: PTGeneratedTokens.brandRingHex)
+    static let ok = Color(hex: PTGeneratedTokens.okHex)
+    static let warn = Color(hex: PTGeneratedTokens.warnHex)
+    static let bad = Color(hex: PTGeneratedTokens.badHex)
+
+    static let sourceYoutube = Color(hex: PTGeneratedTokens.sourceYoutubeHex)
+    static let sourceSoundCloud = Color(hex: PTGeneratedTokens.sourceSoundCloudHex)
+    static let sourceRumble = Color(hex: PTGeneratedTokens.sourceRumbleHex)
+    static let sourceOdysee = Color(hex: PTGeneratedTokens.sourceOdyseeHex)
+    static let sourcePeerTube = Color(hex: PTGeneratedTokens.sourcePeerTubeHex)
+
+    static var heroBottomScrim: LinearGradient {
+        LinearGradient(
+            stops: PTGeneratedTokens.heroBottomScrimCurve.map { stop, alpha in
+                Gradient.Stop(color: bg.opacity(alpha), location: stop)
+            },
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
 }
 
 enum PTRadius {
-    static let control: CGFloat = 10
-    static let card: CGFloat = 14
-    static let panel: CGFloat = 18
+    static let control: CGFloat = PTGeneratedTokens.radiusControl
+    static let heroButton: CGFloat = PTGeneratedTokens.radiusHeroButton
+    static let card: CGFloat = PTGeneratedTokens.radiusCard
+    static let panel: CGFloat = PTGeneratedTokens.radiusPanel
+    static let hero: CGFloat = PTGeneratedTokens.radiusHero
 }
 
 extension Color {
@@ -49,18 +69,18 @@ extension Color {
     }
 }
 
-/// High-contrast white primary button inside atmospheric hero panels.
+/// High-contrast warm pearl primary button inside atmospheric hero panels.
 struct PTHeroPrimaryButtonStyle: ButtonStyle {
     var compact = false
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(compact ? .subheadline.weight(.bold) : .callout.weight(.bold))
-            .foregroundStyle(Color(hex: 0x111111))
-            .padding(.horizontal, compact ? 14 : 18)
-            .padding(.vertical, compact ? 9 : 11)
+            .foregroundStyle(PTColor.pearlInk)
+            .padding(.horizontal, compact ? 15 : 18)
+            .padding(.vertical, compact ? 10 : 12)
             .background(
-                Color.white.opacity(configuration.isPressed ? 0.84 : 1.0),
-                in: RoundedRectangle(cornerRadius: compact ? PTRadius.control : 12)
+                PTColor.pearl.opacity(configuration.isPressed ? 0.84 : 1.0),
+                in: RoundedRectangle(cornerRadius: compact ? PTRadius.control : PTRadius.heroButton)
             )
     }
 }

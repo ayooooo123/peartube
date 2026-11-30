@@ -59,8 +59,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.LoopbackApi
 import com.peartube.app.MainActivity
 import com.peartube.app.PodcastImportFormat
+import com.peartube.app.RelayPeerSettings
 import com.peartube.app.ShareImportMode
 import com.peartube.app.findFragmentActivity
 import com.peartube.shared.formatBytes
@@ -85,6 +87,21 @@ fun SettingsScreen(model: AppModel) {
     var problem by remember { mutableStateOf<String?>(null) }
     var editChannels by rememberSaveable { mutableStateOf(false) }
     var advanced by rememberSaveable { mutableStateOf(false) }
+    var showRelayAdvanced by rememberSaveable { mutableStateOf(false) }
+    var relayDraft by remember { mutableStateOf(RelayPeerSettings()) }
+    var relayBusy by remember { mutableStateOf(false) }
+    var relayMessage by remember { mutableStateOf<String?>(null) }
+    val relayScope = rememberCoroutineScope()
+    val apiBase = status?.apiUrl?.trim().orEmpty()
+
+    LaunchedEffect(showRelayAdvanced, apiBase) {
+        if (!showRelayAdvanced || apiBase.isEmpty()) return@LaunchedEffect
+        relayBusy = true
+        LoopbackApi { apiBase }.getRelaySettings()
+            .onSuccess { relayDraft = it }
+            .onFailure { relayMessage = it.message }
+        relayBusy = false
+    }
 
     val bankSelected by model.soundFontSelected.collectAsState()
     val bankBusy by model.soundFontBusy.collectAsState()
@@ -1049,8 +1066,125 @@ fun SettingsScreen(model: AppModel) {
                 }
             }
 
+            // Card 6 — Full Relay & Advanced Mode (progressive disclosure)
+            SettingsGroupCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(ControlShape)
+                        .clickable { showRelayAdvanced = !showRelayAdvanced }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Relay & Advanced Mode",
+                            color = Ink,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "Global search, channel replication, feeds, P2P metadata seeding",
+                            color = Dim,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    Icon(
+                        imageVector = if (showRelayAdvanced) ChevronDownIcon else ChevronRightIcon,
+                        contentDescription = null,
+                        tint = Dim,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                AnimatedVisibility(showRelayAdvanced) {
+                    Column(
+                        modifier = Modifier.padding(top = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Hint("Every PearTube device runs the same core node. Turn on only the relay features you want this device to serve.")
+                        RelayToggleItem(
+                            title = "Answer global searches",
+                            hint = "Offer locally verified media when other PearTube peers search.",
+                            checked = relayDraft.globalSearch,
+                            onChange = { relayDraft = relayDraft.copy(globalSearch = it) },
+                        )
+                        RelayToggleItem(
+                            title = "List followed channels in directory",
+                            hint = "Publish followed channels to the shared directory.",
+                            checked = relayDraft.directory,
+                            onChange = { relayDraft = relayDraft.copy(directory = it) },
+                        )
+                        RelayToggleItem(
+                            title = "Mirror & replicate channels",
+                            hint = "Background-seed followed libraries (${relayDraft.replicateMbps} Mbps cap, ${relayDraft.replicateFreeGb} GB min free).",
+                            checked = relayDraft.replicate,
+                            onChange = { relayDraft = relayDraft.copy(replicate = it) },
+                        )
+                        RelayToggleItem(
+                            title = "Auto-rechunk legacy blobs",
+                            hint = "Migrate older shared blob slots to uniform 512 KiB cores.",
+                            checked = relayDraft.rechunk,
+                            onChange = { relayDraft = relayDraft.copy(rechunk = it) },
+                        )
+                        relayMessage?.let { msg ->
+                            Text(msg, color = Accent, fontSize = 12.5.sp)
+                        }
+                        HeroGlassButton(
+                            text = if (relayBusy) "Applying…" else "Apply Relay Settings",
+                            enabled = !relayBusy && apiBase.isNotEmpty(),
+                            shape = PillShape,
+                            onClick = {
+                                relayScope.launch {
+                                    relayBusy = true
+                                    relayMessage = null
+                                    val payload = JSONObject()
+                                        .put("globalSearch", relayDraft.globalSearch)
+                                        .put("directory", relayDraft.directory)
+                                        .put("replicate", relayDraft.replicate)
+                                        .put("rechunk", relayDraft.rechunk)
+                                    LoopbackApi { apiBase }.updateRelaySettings(payload)
+                                        .onSuccess { updated ->
+                                            relayDraft = updated
+                                            relayMessage = if (updated.restartNeeded.isEmpty()) {
+                                                "Relay settings applied live."
+                                            } else {
+                                                "Saved. Reconnect required for: ${updated.restartNeeded.joinToString(", ")}"
+                                            }
+                                        }
+                                        .onFailure { err ->
+                                            relayMessage = err.message ?: "Could not update relay settings."
+                                        }
+                                    relayBusy = false
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+
             Spacer(Modifier.height(16.dp))
         }
+    }
+}
+
+@Composable
+private fun RelayToggleItem(
+    title: String,
+    hint: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .toggleable(value = checked, role = Role.Switch, onValueChange = onChange),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(title, color = Ink, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            Switch(checked = checked, onCheckedChange = null, colors = SwitchDefaults.colors(checkedTrackColor = Brand))
+        }
+        Hint(hint)
     }
 }
 

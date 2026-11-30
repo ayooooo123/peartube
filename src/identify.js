@@ -7,7 +7,7 @@ import { send } from './art.js'
 import { MEDIA_FILE, cleanMusic } from './protocol.js'
 import { getRegisteredUbitAddon, registerUbitAddon as registerSharedUbitAddon } from './ubit-addon.js'
 
-export { posterUrl, backdropUrl } from './art.js'
+export { posterUrl, backdropUrl, logoUrl } from './art.js'
 
 // Licks a link before acquiring it so Master knows what is inside: a direct media file (parsed from its name) or a
 // web page cracked open by `ubit` (YouTube, Vimeo, and 30+ extractors). Movie and episode names get Cinemeta

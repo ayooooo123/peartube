@@ -6,6 +6,7 @@ enum AppRoute: Hashable {
     case title(String)
     case shelf(String)
     case catalogTitle(String, String)
+    case creatorChannel(url: String, source: String, name: String, creatorId: String)
 }
 
 extension Dictionary where Key == String, Value == Any {
@@ -17,14 +18,19 @@ struct MainShellView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var music: MusicController
     @State private var path = NavigationPath()
+    @State private var showMenu = false
+
+    private let primaryTabs: [Room] = [.home, .watch, .listen, .search]
 
     var body: some View {
         NavigationStack(path: $path) {
-            VStack(spacing: 0) {
-                topBar
-                PTDivider()
+            ZStack(alignment: .top) {
                 roomContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if model.room == .home {
+                    floatingTopHeader
+                }
             }
             .background(PTColor.bg)
             .toolbar(.hidden, for: .navigationBar)
@@ -40,140 +46,98 @@ struct MainShellView: View {
                     ShelfScreen(peer: peer, model: model)
                 case .catalogTitle(let imdbId, let type):
                     CatalogTitleDetailScreen(imdbId: imdbId, mediaType: type, model: model)
+                case .creatorChannel(let url, let source, let name, let creatorId):
+                    CreatorChannelScreen(
+                        channelURL: url,
+                        source: source,
+                        initialName: name,
+                        creatorId: creatorId,
+                        model: model
+                    )
                 }
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                if !model.session.isEmpty {
-                    RemoteBar(model: model)
-                }
-                if music.hasQueue {
-                    MusicDockBar(model: model, music: music)
-                }
-                PTDivider()
-                bottomTabBar
+            VStack(spacing: 8) {
+                FloatingStatusPill(model: model, music: music)
+                floatingBottomBar
             }
-            .background(PTColor.surface.ignoresSafeArea(edges: .bottom))
+            .padding(.horizontal, 14)
+            .padding(.bottom, 6)
+            .background(
+                LinearGradient(
+                    stops: [
+                        .init(color: PTColor.bg.opacity(0.0), location: 0.0),
+                        .init(color: PTColor.bg.opacity(0.72), location: 0.55),
+                        .init(color: PTColor.bg.opacity(0.95), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea(edges: .bottom)
+                .allowsHitTesting(false)
+            )
+        }
+        .sheet(isPresented: $showMenu) {
+            CinemaMenuSheet(model: model)
         }
         .onChange(of: model.room) { _, _ in
             if !path.isEmpty { path = NavigationPath() }
         }
     }
 
-    private var topBar: some View {
-        HStack(spacing: 4) {
+    private var floatingTopHeader: some View {
+        let snap = model.networkSnapshot
+        return HStack(spacing: 10) {
             Button { model.showDiagnostics = true } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 7) {
                     Text("PearTube")
-                        .font(.title3.weight(.bold))
+                        .font(.headline.weight(.bold))
+                        .tracking(-0.3)
                         .foregroundStyle(PTColor.ink)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.82)
+                    Circle()
+                        .fill(snap.totalPeers > 0 ? PTColor.ok : PTColor.dim.opacity(0.5))
+                        .frame(width: 6, height: 6)
                     if model.busy {
                         ProgressView()
                             .controlSize(.mini)
-                            .tint(PTColor.brand)
+                            .tint(PTColor.brandHover)
                     }
                 }
-                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .adaptiveGlass(in: Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("PearTube status")
-            .accessibilityIdentifier("library.hood")
+            .accessibilityLabel("PearTube status, \(plural(snap.totalPeers, "peer", "peers"))")
+            .accessibilityIdentifier(PTContractID.libraryHood)
 
-            Spacer(minLength: 4)
-
-            liveNetworkPill
+            Spacer(minLength: 8)
 
             if model.hasActiveJobs {
-                Button {
-                    model.showAdd = true
-                } label: {
-                    HStack(spacing: 5) {
+                Button { model.showAdd = true } label: {
+                    HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.mini)
                             .tint(PTColor.brandRing)
                         Text(model.activeJobs.count > 1 ? "Adding \(model.activeJobs.count)…" : "Adding…")
-                            .font(.caption.weight(.medium))
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(PTColor.ink)
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(PTColor.surface, in: Capsule())
-                    .overlay(Capsule().strokeBorder(PTColor.brand.opacity(0.6), lineWidth: 1))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .adaptiveGlass(in: Capsule(), tint: PTColor.brand.opacity(0.25))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Adding to library")
                 .accessibilityIdentifier("library.adding")
             }
-
-            IconButton(title: "Add to library", icon: "plus", identifier: "library.add") {
-                model.showAdd = true
-            }
-            .foregroundStyle(PTColor.ink)
-
-            Button { model.chooseCast() } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "tv")
-                        .font(.title3)
-                        .foregroundStyle(PTColor.ink)
-                        .frame(minWidth: 40, minHeight: 44)
-                    if !model.session.isEmpty {
-                        Circle()
-                            .fill(PTColor.ok)
-                            .frame(width: 8, height: 8)
-                            .offset(x: -5, y: 9)
-                    }
-                }
-            }
-            .accessibilityLabel("TVs")
-            .accessibilityIdentifier("library.cast")
-
-            IconButton(title: "Settings", icon: "gearshape", identifier: "library.settings") {
-                model.showSettings = true
-            }
-            .foregroundStyle(PTColor.ink)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 2)
-        .background(PTColor.bg)
-    }
-
-    private var liveNetworkPill: some View {
-        let snap = model.networkSnapshot
-        let totalRate = snap.downBps + snap.upBps
-        let labelText: String = {
-            if model.hasActiveJobs {
-                return "\(snap.totalPeers)"
-            }
-            if totalRate >= 1024 {
-                return "\(snap.totalPeers) · \(rateText(totalRate))"
-            }
-            return plural(snap.totalPeers, "peer", "peers")
-        }()
-
-        return Button {
-            model.showDiagnostics = true
-        } label: {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(snap.totalPeers > 0 ? PTColor.ok : PTColor.dim.opacity(0.6))
-                    .frame(width: 6, height: 6)
-                Text(labelText)
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .foregroundStyle(snap.totalPeers > 0 ? PTColor.ink : PTColor.dim)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(PTColor.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(PTColor.line, lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Network: \(plural(snap.totalPeers, "peer", "peers"))")
-        .accessibilityIdentifier("library.network")
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
     }
 
     @ViewBuilder
@@ -192,44 +156,70 @@ struct MainShellView: View {
         }
     }
 
-    private var bottomTabBar: some View {
-        HStack(spacing: 0) {
-            ForEach(Room.allCases, id: \.self) { room in
-                let selected = model.room == room
-                Button {
-                    if model.room == room {
-                        if !path.isEmpty { path = NavigationPath() }
-                    } else {
-                        model.room = room
+    private var floatingBottomBar: some View {
+        let menuBadgeActive = !model.session.isEmpty || model.hasActiveJobs
+        return AdaptiveGlassContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                HStack(spacing: 2) {
+                    ForEach(primaryTabs, id: \.self) { room in
+                        let selected = model.room == room || (room == .search && model.room == .discover)
+                        Button {
+                            if model.room == room {
+                                if !path.isEmpty { path = NavigationPath() }
+                            } else {
+                                model.room = room
+                            }
+                        } label: {
+                            VStack(spacing: 3) {
+                                Image(systemName: selected ? room.activeIcon : room.icon)
+                                    .font(.system(size: 17, weight: selected ? .semibold : .regular))
+                                Text(room == .search ? "Find" : room.label)
+                                    .font(.caption2.weight(selected ? .semibold : .medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(selected ? PTColor.pearl : PTColor.dim)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 48)
+                            .background {
+                                if selected {
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.13))
+                                }
+                            }
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(room == .search ? "Find" : room.label)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityIdentifier("nav.\(room.rawValue)")
                     }
-                } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: selected ? room.activeIcon : room.icon)
-                            .font(.system(size: 19, weight: selected ? .semibold : .regular))
-                        Text(room.label)
-                            .font(.caption2.weight(selected ? .semibold : .regular))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(selected ? PTColor.brand : PTColor.dim)
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 9)
-                    .padding(.bottom, 6)
-                    .overlay(alignment: .top) {
-                        if selected {
-                            Rectangle()
-                                .fill(PTColor.brand)
-                                .frame(height: 2)
-                                .padding(.horizontal, 14)
+                }
+                .padding(4)
+                .frame(height: 56)
+                .adaptiveGlass(in: Capsule(), interactive: true)
+                .shadow(color: .black.opacity(0.42), radius: 16, y: 8)
+
+                Button { showMenu = true } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(PTColor.ink)
+                            .frame(width: 56, height: 56)
+                        if menuBadgeActive {
+                            Circle()
+                                .fill(!model.session.isEmpty ? PTColor.ok : PTColor.brandHover)
+                                .frame(width: 8, height: 8)
+                                .offset(x: -11, y: 12)
                         }
                     }
-                    .contentShape(Rectangle())
+                    .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(room.label)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("nav.\(room.rawValue)")
+                .adaptiveGlass(in: Circle(), interactive: true)
+                .shadow(color: .black.opacity(0.42), radius: 16, y: 8)
+                .accessibilityLabel("Menu")
+                .accessibilityIdentifier(PTContractID.navMenu)
             }
         }
-        .background(PTColor.surface)
     }
 }

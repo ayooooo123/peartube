@@ -12,6 +12,7 @@ struct SettingsScreen: View {
     @State private var bootstrap: String
     @State private var lan: Bool
     @State private var privateRouting: Bool
+    @State private var cacheMaxGb: Int
     @State private var slskUser: String
     @State private var slskPassword = ""
     @State private var slskShare: Bool
@@ -19,6 +20,8 @@ struct SettingsScreen: View {
     @State private var scanner = false
     @State private var showAddDeviceSheet = false
     @State private var showLinkDeviceSheet = false
+    @State private var showChannelKeys: Bool
+    @State private var showAdvancedNetwork: Bool
     @State private var link = ""
     @State private var share: String?
     init(model: AppModel) {
@@ -29,8 +32,11 @@ struct SettingsScreen: View {
         _bootstrap = State(initialValue: model.settings.bootstrap.joined(separator: "\n"))
         _lan = State(initialValue: model.settings.lanDiscovery)
         _privateRouting = State(initialValue: model.settings.privateRouting)
+        _cacheMaxGb = State(initialValue: model.settings.cacheMaxGb)
         _slskUser = State(initialValue: model.soulseekSettings.user)
         _slskShare = State(initialValue: model.soulseekSettings.share)
+        _showChannelKeys = State(initialValue: !model.settings.tracker.isEmpty || !model.settings.sources.isEmpty)
+        _showAdvancedNetwork = State(initialValue: !model.settings.relayThrough.isEmpty || !model.settings.bootstrap.isEmpty)
     }
     var body: some View {
         NavigationStack {
@@ -128,12 +134,14 @@ struct SettingsScreen: View {
                     }
                 }
                 Section {
-                    TextField("Primary channel key or URI", text: $tracker, axis: .vertical).lineLimit(1...3).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.tracker")
-                    TextField("Channels, one per line", text: $sources, axis: .vertical).lineLimit(3...8).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.sources")
-                    Text("Recovery phrases are shown once when creating a channel and are never stored on this device. To restore an account from a 12-word phrase, use Account & Devices → Link Existing Device.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("settings.mnemonicNote")
+                    DisclosureGroup("Channel Keys & Manual Entry", isExpanded: $showChannelKeys) {
+                        TextField("Primary channel key or URI", text: $tracker, axis: .vertical).lineLimit(1...3).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.tracker")
+                        TextField("Channels, one per line", text: $sources, axis: .vertical).lineLimit(3...8).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.sources")
+                        Text("Recovery phrases are shown once when creating a channel and are never stored on this device. To restore an account from a 12-word phrase, use Account & Devices → Link Existing Device.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("settings.mnemonicNote")
+                    }
                 } header: { Text("Channels & Account") } footer: { Text("Use 64-hex channel keys or peartube://channel/<key>?name=Alias links.") }
                 Section {
                     if !model.vault.configured {
@@ -215,10 +223,12 @@ struct SettingsScreen: View {
                     }
                 }
                 Section {
-                    TextField("Blind relay public keys", text: $relay, axis: .vertical).lineLimit(2...5).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.relay")
-                    TextField("Bootstrap host:port, one per line", text: $bootstrap, axis: .vertical).lineLimit(2...5).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.bootstrap")
                     Toggle("LAN Discovery", isOn: $lan).accessibilityIdentifier("settings.lan")
                     Toggle("Private Routing", isOn: $privateRouting).accessibilityIdentifier("settings.private")
+                    DisclosureGroup("Advanced Network (Relays & Bootstrap)", isExpanded: $showAdvancedNetwork) {
+                        TextField("Blind relay public keys", text: $relay, axis: .vertical).lineLimit(2...5).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.relay")
+                        TextField("Bootstrap host:port, one per line", text: $bootstrap, axis: .vertical).lineLimit(2...5).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("settings.bootstrap")
+                    }
                 } header: { Text("Network") } footer: { Text("Empty relay and bootstrap lists use the normal network defaults. Private routing uses the core's private path; route-by-route traffic is shown under Under the Hood.") }
                 Section {
                     TextField("Username", text: $slskUser)
@@ -260,10 +270,47 @@ struct SettingsScreen: View {
                     if model.soundfontPresent { Button("Remove SoundFont", role: .destructive) { model.removeSoundfont() }.accessibilityIdentifier("settings.soundfont.remove") }
                     Text("Files must have a complete RIFF/sfbk header and matching length, and be no larger than 256 MiB. Banks stay private on this device.").font(.caption).foregroundStyle(.secondary)
                 }
-                Section("Storage & History") {
+                Section {
                     LabeledContent("Cached Media", value: bytes(model.status.number("cachedBytes")))
+                    Stepper(
+                        cacheMaxGb == 0 ? "Cache Limit: Unlimited (Relay)" : "Cache Limit: \(cacheMaxGb) GB",
+                        value: $cacheMaxGb,
+                        in: 0...500,
+                        step: 5
+                    )
+                    .accessibilityIdentifier("settings.cacheMaxGb")
                     Button("Clear Downloaded Cache", role: .destructive) { Task { await model.clearCache() } }.accessibilityIdentifier("settings.cache.clear")
                     Button("Clear Watch History", role: .destructive) { model.clearHistory() }.accessibilityIdentifier("settings.history.clear")
+                } header: {
+                    Text("Storage & History")
+                } footer: {
+                    Text("Set Cache Limit to 0 GB for unlimited relay seeding, or cap it to protect phone storage.")
+                }
+
+                Section {
+                    NavigationLink {
+                        RelaySettingsScreen(model: model)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "server.rack")
+                                .foregroundStyle(PTColor.brandHover)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Relay & Advanced Mode")
+                                    .font(.body.weight(.semibold))
+                                Text("Global search, channel replication, feeds, metadata mesh, HiveRelay")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .accessibilityIdentifier("settings.relayMode")
+                } header: {
+                    Text("Advanced")
+                } footer: {
+                    Text("Optional relay capabilities. Turn on only what you want this device to serve or mirror.")
                 }
                 Section {
                     Button {
@@ -276,8 +323,7 @@ struct SettingsScreen: View {
                                     "bootstrap": bootstrap,
                                     "lanDiscovery": lan,
                                     "privateRouting": privateRouting,
-                                    // No control for it here: keep what is saved.
-                                    "cacheMaxGb": model.settings.cacheMaxGb
+                                    "cacheMaxGb": cacheMaxGb
                                 ]
                                 var next = try await model.normalizeSettings(raw)
                                 next.configured = true
@@ -381,31 +427,15 @@ struct DiagnosticsScreen: View {
                     LabeledContent("Ratio", value: String(format: "%.3f", r.number("ratio")))
                     LabeledContent("Inflight Maximum", value: String(Int(r.number("inflightMax"))))
                 }
-                Section("Channels & Sources") {
-                    ForEach(model.sources, id: \.selfKey) { source in SourceRow(source: source, canRemove: !source.flag("writable") || source.flag("primary"), share: { share = "peartube://channel/\(source.string("key"))" }, remove: { Task { await model.removeSource(source.string("key")) } }) }
-                    ForEach(model.discovered, id: \.selfKey) { source in
-                        HStack {
-                            VStack(alignment: .leading) { Text(source.string("title")); Text(source.string("via")).font(.caption).foregroundStyle(.secondary) }
-                            Spacer()
-                            Button("Follow") { Task { await model.addSource(SourceSpec(key: source.string("key"), kind: source.string("kind"), alias: source.string("title"))) } }.accessibilityIdentifier("sources.follow.\(source.string("key"))")
-                        }
-                    }
+                Section("Channel & Device Keys") {
                     if !model.status.string("channel").isEmpty { Button("Share My Channel") { share = "peartube://channel/\(model.status.string("channel"))" }.accessibilityIdentifier("hood.shareChannel") }
                     if !model.status.string("writer").isEmpty { Button("Copy Device Key") { UIPasteboard.general.string = model.status.string("writer"); model.notice = "Copied device key" }.accessibilityIdentifier("hood.copyWriter") }
                     if !model.identity.string("accessUri").isEmpty {
                         Button("Copy Subscriber Pass (Epoch \(Int(model.identity.number("epoch"))))") { UIPasteboard.general.string = model.identity.string("accessUri"); model.notice = "Copied subscriber pass" }.accessibilityIdentifier("hood.copyPass")
                         Button("Rotate Subscriber Pass") { Task { await model.rotateSubscriberPass() } }.accessibilityIdentifier("hood.rotatePass")
                     }
-                    ForEach(model.identity.objects("writers").filter { $0.string("key") != model.status.string("channel") }, id: \.selfKey) { w in
-                        HStack {
-                            Text("\(w.string("alias").isEmpty ? String(w.string("key").prefix(8)) : w.string("alias")) · \(w.string("role"))").font(.caption)
-                            Spacer()
-                            Button("Remove", role: .destructive) { Task { await model.revokeLinkedWriter(w.string("key")) } }
-                        }
-                    }
-                    Button("Add Channel or Link") { dismiss(); model.showSettings = true }.accessibilityIdentifier("hood.addSource")
+                    Button("Manage Channels & Cache in Settings") { dismiss(); model.showSettings = true }.accessibilityIdentifier("hood.addSource")
                 }
-                Section("Storage") { Button("Clear Downloaded Cache", role: .destructive) { Task { await model.clearCache() } }.accessibilityIdentifier("hood.cache.clear") }
                 Section("Engine Room · Actual Worker State") { Text(jsonText(model.status)).font(.caption.monospaced()).textSelection(.enabled).accessibilityIdentifier("hood.rawState") }
             }.navigationTitle("Under the Hood").toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Refresh") { Task { await model.refresh() } }.accessibilityIdentifier("hood.refresh") }

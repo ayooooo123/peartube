@@ -108,4 +108,116 @@ class SearchRankingTest {
         )
         assertTrue("Expected real Creator to beat 22-sub artist, got $top", top is UnifiedTopResult.Creator)
     }
+
+    @Test
+    fun officialRumbleCreatorCrushesYouTubeTopicUpdatesAndReactionVideos() {
+        val ytTopic = CreatorSuggestion(
+            id = "youtube:UCtopic",
+            source = "youtube",
+            name = "Nick Fuentes - Topic",
+            handle = "",
+            url = "https://www.youtube.com/channel/UCtopic",
+            avatarUrl = "https://yt.example/topic.jpg",
+            subscribers = "120 subscribers",
+            verified = false,
+        )
+        val rumbleUpdates = CreatorSuggestion(
+            id = "rumble:c/NickFuentesUpdates",
+            source = "rumble",
+            name = "Nick Fuentes Updates",
+            handle = "@NickFuentesUpdates",
+            url = "https://rumble.com/c/NickFuentesUpdates",
+            avatarUrl = "https://rumble.example/updates.jpg",
+            subscribers = "187,563 followers",
+            verified = true,
+        )
+        val rumbleOfficial = CreatorSuggestion(
+            id = "rumble:c/nickjfuentes",
+            source = "rumble",
+            name = "Nicholas J. Fuentes",
+            handle = "@nickjfuentes",
+            url = "https://rumble.com/c/nickjfuentes",
+            avatarUrl = "https://rumble.example/official.png",
+            subscribers = "733,409 followers",
+            verified = true,
+        )
+        val reactionVideo = DiscoverItem(
+            id = "youtube:abc12345678",
+            source = "youtube",
+            title = "Nick Fuentes EXPLODES On Tucker Carlson...",
+            creatorName = "Bless God Studios",
+            url = "https://www.youtube.com/watch?v=abc12345678",
+            thumbnail = "/v1/discover/thumb/abc",
+            durationSec = 860L,
+        )
+
+        val rankedCreators = SearchRanking.rankCreators(
+            query = "nick fuentes",
+            creators = listOf(ytTopic, rumbleUpdates, rumbleOfficial),
+            followedIds = emptySet(),
+            followedUrls = emptySet(),
+        )
+        assertEquals("rumble:c/nickjfuentes", rankedCreators.first().id)
+        assertEquals("youtube:UCtopic", rankedCreators.last().id)
+
+        val top = SearchRanking.selectTopResult(
+            query = "nick fuentes",
+            matchedFilms = emptyList(),
+            matchedAlbums = emptyList(),
+            catalogItems = emptyList(),
+            musicResult = YtmSearchResult("nick fuentes"),
+            creators = rankedCreators,
+            videos = listOf(reactionVideo),
+            libraryImdbIds = emptySet(),
+            followedIds = emptySet(),
+            followedUrls = emptySet(),
+        )
+        assertTrue("Expected official Rumble creator hero, got $top", top is UnifiedTopResult.Creator)
+        assertEquals("rumble:c/nickjfuentes", (top as UnifiedTopResult.Creator).suggestion.id)
+    }
+
+    @Test
+    fun interstellarMovieBeatsSoundtrackTrack() {
+        val movie = CatalogBrowseItem(
+            imdbId = "tt0816692",
+            id = "imdb:tt0816692",
+            type = "movie",
+            title = "Interstellar",
+            year = 2014,
+            poster = "https://images.metahub.space/poster/small/tt0816692/img",
+            rating = "8.7",
+        )
+        val soundtrackSong = YtmSongItem(
+            videoId = "ost12345678",
+            title = "Stay (From \"Interstellar\")",
+            artist = "Hans Zimmer",
+            album = "Interstellar (Original Motion Picture Soundtrack)",
+            durationText = "6:52",
+            playsText = "120M plays",
+            artUrl = "https://yt.example/ost.jpg",
+        )
+        val top = SearchRanking.selectTopResult(
+            query = "interstellar",
+            matchedFilms = emptyList(),
+            matchedAlbums = emptyList(),
+            catalogItems = listOf(movie),
+            musicResult = YtmSearchResult("interstellar", songs = listOf(soundtrackSong)),
+            creators = emptyList(),
+            videos = emptyList(),
+            libraryImdbIds = emptySet(),
+            followedIds = emptySet(),
+            followedUrls = emptySet(),
+        )
+        assertTrue("Expected Movie hero, got $top", top is UnifiedTopResult.CatalogMovie)
+    }
+
+    @Test
+    fun preflightSpellingCorrectionValidatesTyposOnly() {
+        assertTrue(SearchRanking.isSpellingCorrection("nivk fuentes", "nick fuentes"))
+        assertTrue(SearchRanking.isSpellingCorrection("interstelar", "interstellar"))
+        assertTrue(SearchRanking.isSpellingCorrection("radiohed", "radiohead"))
+        assertFalse(SearchRanking.isSpellingCorrection("nick fuentes", "nick fuentes"))
+        assertFalse(SearchRanking.isSpellingCorrection("nick fuentes", "nick fuentes debate"))
+        assertFalse(SearchRanking.isSpellingCorrection("batman", "batman begins"))
+    }
 }

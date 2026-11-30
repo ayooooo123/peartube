@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -40,6 +41,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,15 +55,39 @@ import com.peartube.app.VideoChapter
 import com.peartube.shared.clock
 import java.util.Locale
 
+private fun formatCompactCount(count: Long): String = when {
+    count >= 1_000_000_000L -> String.format(Locale.ROOT, "%.1fB", count / 1_000_000_000.0)
+    count >= 1_000_000L -> String.format(Locale.ROOT, "%.1fM", count / 1_000_000.0)
+    count >= 1_000L -> String.format(Locale.ROOT, "%.1fK", count / 1_000.0)
+    else -> count.toString()
+}
+
 private fun formatViewCount(views: Long?): String? {
     if (views == null || views < 0L) return null
+    return if (views == 1L) "1 view" else "${formatCompactCount(views)} views"
+}
+
+private fun formatResolutionTag(height: Int?): String? {
+    val h = height?.takeIf { it >= 360 } ?: return null
     return when {
-        views >= 1_000_000_000L -> String.format(Locale.ROOT, "%.1fB views", views / 1_000_000_000.0)
-        views >= 1_000_000L -> String.format(Locale.ROOT, "%.1fM views", views / 1_000_000.0)
-        views >= 1_000L -> String.format(Locale.ROOT, "%.1fK views", views / 1_000.0)
-        views == 1L -> "1 view"
-        else -> "$views views"
+        h >= 2160 -> "4K"
+        h >= 1440 -> "1440p"
+        h >= 1080 -> "1080p"
+        h >= 720 -> "720p"
+        else -> "${h}p"
     }
+}
+
+private fun channelTabLabel(tab: String): String = when (tab.lowercase(Locale.ROOT)) {
+    "streams", "live", "livestreams" -> "Live"
+    "shorts" -> "Shorts"
+    else -> "Videos"
+}
+
+private enum class ChannelSortOption(val label: String) {
+    Newest("Newest"),
+    MostViewed("Most Viewed"),
+    Longest("Longest"),
 }
 
 @Composable
@@ -84,14 +111,23 @@ fun ExternalVideoWatchScreen(
 
     val apiUrl = status?.apiUrl
 
+    fun matchesRequestedVideo(candidate: DiscoverWatchResult?, targetUrl: String): Boolean {
+        if (candidate == null) return false
+        val cleanTarget = targetUrl.trim()
+        if (cleanTarget.isEmpty()) return true
+        if (candidate.webpageUrl.trim().equals(cleanTarget, ignoreCase = true)) return true
+        val cid = candidate.id.substringAfter(':', "").trim()
+        return cid.length >= 6 && cleanTarget.contains(cid, ignoreCase = true)
+    }
+
     LaunchedEffect(url, source) {
-        val current = watch
-        val alreadyLoaded = current != null &&
-            (current.webpageUrl.equals(url, ignoreCase = true) || url.contains(current.id.substringAfter(':')))
+        val alreadyLoaded = matchesRequestedVideo(watch, url)
         if (!alreadyLoaded && !loading) {
             model.loadExternalVideo(url = url, source = source)
         }
     }
+
+    val matchingWatch = watch?.takeIf { matchesRequestedVideo(it, url) }
 
     val libraryIds = remember(entries) {
         entries.map { it.id.lowercase(Locale.ROOT) }.toSet()
@@ -102,7 +138,7 @@ fun ExternalVideoWatchScreen(
 
     var descriptionExpanded by remember(url) { mutableStateOf(false) }
 
-    val effectiveSource = watch?.source?.ifBlank { source } ?: source
+    val effectiveSource = matchingWatch?.source?.ifBlank { source } ?: source
     val accent = sourceAccentColor(effectiveSource)
 
     Column(
@@ -122,7 +158,7 @@ fun ExternalVideoWatchScreen(
             CinemaIcon(BackIcon, "Back", Ink, onClick = onBack)
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = watch?.title?.ifBlank { initialTitle }?.ifBlank { "External Video" }
+                    text = matchingWatch?.title?.ifBlank { initialTitle }?.ifBlank { "External Video" }
                         ?: initialTitle.ifBlank { "External Video" },
                     color = Ink,
                     fontSize = 15.sp,
@@ -148,7 +184,7 @@ fun ExternalVideoWatchScreen(
         }
 
         when {
-            loading && watch == null -> {
+            (loading && matchingWatch == null) || (matchingWatch == null && error == null) -> {
                 ExternalVideoLoadingBody(
                     initialTitle = initialTitle,
                     source = effectiveSource,
@@ -156,7 +192,7 @@ fun ExternalVideoWatchScreen(
                 )
             }
 
-            error != null && watch == null -> {
+            error != null && matchingWatch == null -> {
                 ExternalVideoErrorBody(
                     message = error ?: "Could not resolve this video.",
                     url = url,
@@ -166,8 +202,8 @@ fun ExternalVideoWatchScreen(
                 )
             }
 
-            watch != null -> {
-                val data = watch ?: return@Column
+            matchingWatch != null -> {
+                val data = matchingWatch
                 val activeQualityId = selectedQuality?.takeIf { it.isNotBlank() }
                     ?: data.selectedQuality.ifBlank { data.qualities.firstOrNull()?.id.orEmpty() }
                 val activeQualityOption = data.qualities.firstOrNull {
@@ -686,6 +722,8 @@ fun CreatorChannelScreen(
 ) {
     val channel by model.creatorChannel.collectAsState()
     val loading by model.creatorChannelLoading.collectAsState()
+    val loadingMore by model.creatorChannelLoadingMore.collectAsState()
+    val activeTab by model.creatorChannelTab.collectAsState()
     val error by model.creatorChannelError.collectAsState()
     val status by model.status.collectAsState()
     val entries by model.entries.collectAsState()
@@ -715,6 +753,8 @@ fun CreatorChannelScreen(
     }
 
     var descExpanded by remember(url, creatorId) { mutableStateOf(false) }
+    var filterQuery by remember(url, creatorId, activeTab) { mutableStateOf("") }
+    var sortOption by remember(url, creatorId) { mutableStateOf(ChannelSortOption.Newest) }
 
     val effectiveSource = channel?.creator?.source?.ifBlank { source } ?: source
     val accent = sourceAccentColor(effectiveSource)
@@ -834,6 +874,22 @@ fun CreatorChannelScreen(
                     }
                 }
                 val isFollowed = matchedFollowed != null || profile.followed
+                val filteredItems = remember(data.items, filterQuery, sortOption) {
+                    val q = filterQuery.trim().lowercase(Locale.ROOT)
+                    val base = if (q.isEmpty()) {
+                        data.items
+                    } else {
+                        data.items.filter {
+                            it.title.lowercase(Locale.ROOT).contains(q) ||
+                                it.description.lowercase(Locale.ROOT).contains(q)
+                        }
+                    }
+                    when (sortOption) {
+                        ChannelSortOption.Newest -> base
+                        ChannelSortOption.MostViewed -> base.sortedByDescending { it.viewCount ?: 0L }
+                        ChannelSortOption.Longest -> base.sortedByDescending { it.durationSec ?: 0L }
+                    }
+                }
 
                 LazyColumn(
                     modifier = Modifier
@@ -880,17 +936,44 @@ fun CreatorChannelScreen(
                                     modifier = Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(3.dp),
                                 ) {
-                                    Text(
-                                        text = profile.displayName.ifBlank { initialName }.ifBlank { "Creator" },
-                                        color = Ink,
-                                        fontSize = 19.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = profile.displayName.ifBlank { initialName }.ifBlank { "Creator" },
+                                            color = Ink,
+                                            fontSize = 19.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        if (profile.verified) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(Accent.copy(alpha = 0.22f))
+                                                    .border(0.75.dp, Accent, CircleShape)
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                                            ) {
+                                                Text(
+                                                    text = "✓",
+                                                    color = Accent,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    val totalText = data.totalItems?.takeIf { it > 0L }?.let { total ->
+                                        val prefix = if (data.hasMore && profile.source.equals("rumble", ignoreCase = true)) "~" else ""
+                                        "$prefix${formatCompactCount(total)} videos"
+                                    }
                                     val subLine = listOfNotNull(
                                         profile.handle.takeIf { it.isNotBlank() },
                                         profile.subscriberText.takeIf { it.isNotBlank() },
+                                        totalText,
                                     ).joinToString(" · ")
                                     if (subLine.isNotBlank()) {
                                         Text(
@@ -991,24 +1074,143 @@ fun CreatorChannelScreen(
                         }
                     }
 
+                    if (data.tabs.size > 1) {
+                        item(key = "channel-tabs") {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                items(data.tabs, key = { "ch-tab-$it" }) { tabKey ->
+                                    val selected = activeTab.equals(tabKey, ignoreCase = true)
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(PillShape)
+                                            .background(if (selected) Brand else CardBg)
+                                            .border(
+                                                0.75.dp,
+                                                if (selected) Brand else Line,
+                                                PillShape,
+                                            )
+                                            .clickable { model.switchCreatorChannelTab(tabKey) }
+                                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                                    ) {
+                                        Text(
+                                            text = channelTabLabel(tabKey),
+                                            color = if (selected) Color.White else Ink,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "channel-filter-sort") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(PillShape)
+                                    .background(CardBg)
+                                    .border(0.75.dp, Line, PillShape)
+                                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(modifier = Modifier.weight(1f)) {
+                                    if (filterQuery.isEmpty()) {
+                                        Text(
+                                            text = "Filter ${channelTabLabel(activeTab).lowercase(Locale.ROOT)}…",
+                                            color = Dim,
+                                            fontSize = 13.sp,
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = filterQuery,
+                                        onValueChange = { filterQuery = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(color = Ink, fontSize = 13.sp),
+                                        cursorBrush = SolidColor(Brand),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                if (filterQuery.isNotEmpty()) {
+                                    Text(
+                                        text = "Clear",
+                                        color = Brand,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.clickable { filterQuery = "" },
+                                    )
+                                }
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                ChannelSortOption.entries.forEach { opt ->
+                                    val selected = sortOption == opt
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(PillShape)
+                                            .background(if (selected) CardElevated else CardBg)
+                                            .border(
+                                                0.75.dp,
+                                                if (selected) Brand else Line,
+                                                PillShape,
+                                            )
+                                            .clickable { sortOption = opt }
+                                            .padding(horizontal = 11.dp, vertical = 5.dp),
+                                    ) {
+                                        Text(
+                                            text = opt.label,
+                                            color = if (selected) Ink else Dim,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     item(key = "channel-videos-head") {
+                        val headerTitle = when {
+                            filterQuery.isNotBlank() -> "${filteredItems.size} matching of ${data.items.size} loaded"
+                            data.totalItems != null && data.totalItems > data.items.size -> {
+                                val prefix = if (data.hasMore && profile.source.equals("rumble", ignoreCase = true)) "~" else ""
+                                "${channelTabLabel(activeTab)} (${data.items.size} of $prefix${formatCompactCount(data.totalItems)})"
+                            }
+                            data.items.isNotEmpty() -> "${channelTabLabel(activeTab)} (${data.items.size})"
+                            else -> channelTabLabel(activeTab)
+                        }
                         SectionHeader(
-                            title = if (data.items.isNotEmpty()) "Recent Videos (${data.items.size})" else "Recent Videos",
+                            title = headerTitle,
                             horizontalPadding = 16.dp,
                         )
                     }
 
-                    if (data.items.isEmpty()) {
+                    if (filteredItems.isEmpty()) {
                         item(key = "channel-empty") {
                             Text(
-                                text = "No recent videos were returned for this channel yet.",
+                                text = if (filterQuery.isNotBlank()) {
+                                    "No loaded videos match that filter. Load more pages to search older uploads."
+                                } else {
+                                    "No videos were returned for this tab yet."
+                                },
                                 color = Dim,
                                 fontSize = 13.sp,
                                 modifier = Modifier.padding(horizontal = 16.dp),
                             )
                         }
                     } else {
-                        items(data.items, key = { "ch-item-${it.id}-${it.url}" }) { item ->
+                        items(filteredItems, key = { "ch-item-${it.id}-${it.url}" }) { item ->
                             val inLib = item.inLibrary ||
                                 (item.acquireId.isNotBlank() && item.acquireId.lowercase(Locale.ROOT) in libraryIds)
                             val isAdding = item.id in submittingIds ||
@@ -1028,6 +1230,47 @@ fun CreatorChannelScreen(
                                 onSave = { model.addDiscoverItemToLibrary(item) },
                                 modifier = Modifier.padding(horizontal = 16.dp),
                             )
+                        }
+                    }
+
+                    if (data.hasMore && !data.nextCursor.isNullOrBlank()) {
+                        item(key = "channel-load-more-${data.nextCursor}") {
+                            LaunchedEffect(data.nextCursor, filterQuery) {
+                                if (filterQuery.isBlank() && !loadingMore) {
+                                    model.loadMoreCreatorChannel()
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (loadingMore) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier.padding(vertical = 8.dp),
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = Brand,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = "Loading more videos…",
+                                            color = Dim,
+                                            fontSize = 13.sp,
+                                        )
+                                    }
+                                } else {
+                                    QuietActionButton(
+                                        text = "Load more videos",
+                                        icon = ReplayIcon,
+                                        onClick = { model.loadMoreCreatorChannel() },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1359,27 +1602,62 @@ private fun ChannelVideoCard(
                 contentDescription = item.title,
                 modifier = Modifier.fillMaxSize(),
             )
-            item.durationSec?.let { dur ->
+            formatResolutionTag(item.height)?.let { resTag ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Bg.copy(alpha = 0.82f))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = resTag,
+                        color = Pearl,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            if (item.isLive) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(5.dp)
                         .clip(RoundedCornerShape(4.dp))
-                        .background(Bg.copy(alpha = 0.86f))
-                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                        .background(Danger)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = clock(dur * 1000L),
-                        color = Ink,
+                        text = "LIVE",
+                        color = Color.White,
                         fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
+                        fontWeight = FontWeight.Bold,
                     )
+                }
+            } else {
+                item.durationSec?.let { dur ->
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(5.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Bg.copy(alpha = 0.86f))
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = clock(dur * 1000L),
+                            color = Ink,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
                 }
             }
         }
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Text(
                 text = item.title,
@@ -1389,13 +1667,49 @@ private fun ChannelVideoCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            val relDate = remember(item.publishedAt) { formatRelativePublished(item.publishedAt) }
-            if (relDate.isNotBlank()) {
+            val metaLine = remember(
+                item.isLive,
+                item.watchingNow,
+                item.viewsText,
+                item.viewCount,
+                item.publishedText,
+                item.publishedAt,
+            ) {
+                buildList {
+                    if (item.isLive) {
+                        val w = item.watchingNow?.takeIf { it > 0L }
+                        add(if (w != null) "${formatCompactCount(w)} watching" else "Live now")
+                    } else if (item.viewsText.isNotBlank()) {
+                        add(item.viewsText)
+                    } else {
+                        formatViewCount(item.viewCount)?.let { add(it) }
+                    }
+                    val dateStr = item.publishedText.ifBlank { formatRelativePublished(item.publishedAt) }
+                    if (dateStr.isNotBlank()) add(dateStr)
+                }.joinToString(" · ")
+            }
+            if (metaLine.isNotBlank()) {
                 Text(
-                    text = relDate,
-                    color = Dim,
+                    text = metaLine,
+                    color = Pearl,
                     fontSize = 11.5.sp,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            val engagementLine = remember(item.likeCount, item.commentCount) {
+                buildList {
+                    item.likeCount?.takeIf { it > 0L }?.let { add("${formatCompactCount(it)} likes") }
+                    item.commentCount?.takeIf { it > 0L }?.let { add("${formatCompactCount(it)} comments") }
+                }.joinToString(" · ")
+            }
+            if (engagementLine.isNotBlank()) {
+                Text(
+                    text = engagementLine,
+                    color = Dim,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Row(

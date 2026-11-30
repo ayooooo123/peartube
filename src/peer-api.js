@@ -18,7 +18,17 @@ import { privateUrlsAllowed } from './ssrf.js'
 
 const metahub = (kind, size) => async imdb => `https://images.metahub.space/${kind}/${size}/${imdb}/img`
 
-const SLSK_LIVE_KEYS = new Set(['slskUser', 'slskPass', 'slskServer'])
+const MIRROR_LIVE_KEYS = new Set([
+  'feeds',
+  'replicate',
+  'replicateSources',
+  'replicateFreeGb',
+  'replicateMbps',
+  'globalSearch',
+  'slskUser',
+  'slskPass',
+  'slskServer'
+])
 
 function listenLoopback (srv, preferredPort) {
   return new Promise(resolve => {
@@ -67,9 +77,39 @@ export async function openPeerApi ({
     onchange?.()
   }
 
+  const replicateValue = () => {
+    if (!cfg('replicate')) return false
+    const sources = cfg('replicateSources')
+    return sources.length ? sources : true
+  }
+  const mirrorConfig = () => ({
+    feeds: cfg('feeds'),
+    replicate: replicateValue(),
+    replicateMinFreeBytes: Math.max(0, Number(cfg('replicateFreeGb')) || 0) * 1024 * 1024 * 1024,
+    replicateMbps: Math.max(0, Number(cfg('replicateMbps')) || 0),
+    mediaCheck: Boolean(cfg('globalSearch')),
+    slskUser: cfg('slskUser'),
+    slskPass: cfg('slskPass'),
+    slskServer: cfg('slskServer')
+  })
+  const hiverelayOpt = () => {
+    const relays = cfg('hiverelays')
+    const discover = Boolean(cfg('hiverelayDiscover'))
+    if (!relays.length && !discover) return null
+    return {
+      relays: relays.join(','),
+      apiKey: cfg('hiverelayApiKey') || null,
+      discover,
+      replicas: Math.max(1, Number(cfg('hiverelayReplicas')) || 3),
+      includeCached: Boolean(replicateValue()),
+      uploadMbps: Math.max(0, Number(cfg('hiverelayUploadMbps')) || 0)
+    }
+  }
+  const searchServe = () => (cfg('globalSearch') ? { isMedia: key => Boolean(state.mirror?.isMedia(key)) } : null)
+
   const acquirer = createAcquirer(node, jobsFile, {
-    concurrency: 2,
-    defaultChannel: true,
+    concurrency: Math.max(1, Math.min(32, Number(cfg('acquireConcurrency')) || 2)),
+    defaultChannel: Boolean(cfg('publishChannel')),
     ubitConfigDir,
     allowPrivateUrls,
     openInternalStream: (u, h, c) => state.external?.openAcquireStream(u, h, c),
@@ -84,8 +124,9 @@ export async function openPeerApi ({
     discover: null,
     external: null,
     identify: link => identify(link, { cinemetaUrl: cfg('cinemetaUrl') || CINEMETA_URL, configDir: ubitConfigDir }),
-    posterUrl: metahub('poster', 'small'),
-    backdropUrl: metahub('background', 'medium'),
+    posterUrl: metahub('poster', 'medium'),
+    backdropUrl: metahub('background', 'large'),
+    logoUrl: metahub('logo', 'medium'),
     p2pOnlyMetadata: () => Boolean(node.meta?.isP2pOnly?.() || cfg('p2pOnlyMetadata')),
     get cast () { return getCast() },
     extraStatus: () => (extraStatus ? extraStatus(url) : {}),
@@ -94,23 +135,41 @@ export async function openPeerApi ({
       try { settings.update({ metaSources: list.map(s => s.key) }) } catch (err) { void err }
     },
     async applySettings (changed) {
-      if (changed.includes('p2pOnlyMetadata')) node.meta?.setP2pOnly?.(cfg('p2pOnlyMetadata'))
-      if (changed.includes('seedFullMetadata')) node.meta?.setSeedFull?.(cfg('seedFullMetadata'))
-      if (changed.includes('metaSources') && node.meta) {
+      const has = key => changed.includes(key)
+      if (has('allowedPeers')) {
+        const peers = cfg('allowedPeers')
+        node.setAllowedPeers?.(peers.length ? peers : null)
+      }
+      if (has('acquireConcurrency')) {
+        acquirer.setConcurrency?.(Math.max(1, Math.min(32, Number(cfg('acquireConcurrency')) || 2)))
+      }
+      if (has('cacheMaxGb')) {
+        node.setCacheMaxBytes?.(Math.max(0, Number(cfg('cacheMaxGb')) || 0) * 1e9)
+        state.external?.applyNodeState?.().catch(err => { void err })
+      }
+      if (has('globalSearch')) node.serveSearch?.(searchServe())
+      if (has('p2pOnlyMetadata')) node.meta?.setP2pOnly?.(Boolean(cfg('p2pOnlyMetadata')))
+      if (has('seedFullMetadata')) node.meta?.setSeedFull?.(Boolean(cfg('seedFullMetadata')))
+      if (has('metaSources') && node.meta) {
         const want = new Set(cfg('metaSources'))
         for (const s of node.meta.listSources()) {
           if (!want.has(s.key) && !s.writable) await node.meta.removeSource(s.key)
         }
         for (const key of want) await node.meta.addSource(key)
       }
-      if (!changed.some(k => SLSK_LIVE_KEYS.has(k))) return
-      state.mirror?.configure({
-        slskUser: cfg('slskUser'),
-        slskPass: cfg('slskPass'),
-        slskServer: cfg('slskServer')
-      })
+      if (has('rechunk') && cfg('rechunk')) {
+        await mirrorStarting
+        state.mirror?.run('blob-rechunk').catch(err => { void err })
+      }
+      if (changed.some(k => MIRROR_LIVE_KEYS.has(k))) {
+        await mirrorStarting
+        state.mirror?.configure(mirrorConfig())
+      }
     }
   }
+  const initialAllowed = cfg('allowedPeers')
+  if (initialAllowed.length) node.setAllowedPeers?.(initialAllowed)
+  if (cfg('globalSearch')) node.serveSearch?.(searchServe())
   if (cfg('p2pOnlyMetadata')) node.meta?.setP2pOnly?.(true)
   if (cfg('seedFullMetadata')) node.meta?.setSeedFull?.(true)
   for (const key of cfg('metaSources')) {
@@ -159,17 +218,12 @@ export async function openPeerApi ({
     node,
     storage,
     acquirer,
-    mirrorChannel: false,
-    rechunk: false,
+    mirrorChannel: Boolean(cfg('publishChannel')),
+    rechunk: Boolean(cfg('rechunk')),
     watchDir: null,
-    feeds: [],
-    replicate: false,
-    mediaCheck: false,
-    hiverelay: null,
-    slskUser: cfg('slskUser'),
-    slskPass: cfg('slskPass'),
-    slskServer: cfg('slskServer'),
-    slskListenPort: 0,
+    ...mirrorConfig(),
+    hiverelay: hiverelayOpt(),
+    slskListenPort: Number(cfg('slskListenPort')) || 0,
     slskShare: Boolean(cfg('slskShare')),
     slskShareMaxFiles: Number(cfg('slskShareMaxFiles')) || 2000,
     soulseekOpts: { persistJobs: true },

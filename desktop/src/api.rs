@@ -557,6 +557,16 @@ impl ApiClient {
         }
     }
 
+    pub fn get_relay_settings(&self) -> Result<RelaySettings, String> {
+        let val = self.get("/v1/settings")?;
+        Ok(RelaySettings::from_value(&val))
+    }
+
+    pub fn save_relay_settings(&self, patch: &Value) -> Result<RelaySettings, String> {
+        let val = self.put("/v1/settings", patch)?;
+        Ok(RelaySettings::from_value(&val))
+    }
+
     // ---- Discover v2 endpoints ----
 
     #[allow(dead_code)]
@@ -652,11 +662,28 @@ impl ApiClient {
         source: Option<&str>,
         creator_id: Option<&str>,
     ) -> Result<DiscoverChannelResult, String> {
-        let payload = json!({
+        self.get_discover_channel_page(url, source, creator_id, None, None)
+    }
+
+    pub fn get_discover_channel_page(
+        &self,
+        url: Option<&str>,
+        source: Option<&str>,
+        creator_id: Option<&str>,
+        tab: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<DiscoverChannelResult, String> {
+        let mut payload = json!({
             "url": url.unwrap_or("").trim(),
             "source": source.unwrap_or("").trim(),
             "creatorId": creator_id.unwrap_or("").trim(),
         });
+        if let Some(t) = tab.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["tab"] = json!(t);
+        }
+        if let Some(c) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["cursor"] = json!(c);
+        }
         let val = self.post("/v1/discover/channel", &payload, LONG_TIMEOUT)?;
         serde_json::from_value(val).map_err(|e| format!("Parse discover channel reply: {e}"))
     }
@@ -679,6 +706,17 @@ pub fn fetch_discover_channel(
     creator_id: Option<&str>,
 ) -> Result<DiscoverChannelResult, String> {
     ApiClient::new(api_url).get_discover_channel(url, source, creator_id)
+}
+
+pub fn fetch_discover_channel_page(
+    api_url: &str,
+    url: Option<&str>,
+    source: Option<&str>,
+    creator_id: Option<&str>,
+    tab: Option<&str>,
+    cursor: Option<&str>,
+) -> Result<DiscoverChannelResult, String> {
+    ApiClient::new(api_url).get_discover_channel_page(url, source, creator_id, tab, cursor)
 }
 
 // ---- HTTP/1.1 wire parser (pure, unit-tested) ----
@@ -1824,6 +1862,42 @@ impl SoulseekShelf {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RelaySettings {
+    pub global_search: bool,
+    pub directory: bool,
+    pub replicate: bool,
+    pub rechunk: bool,
+    pub auto_mirror_metadata: bool,
+    pub restart_needed: Vec<String>,
+}
+
+impl RelaySettings {
+    pub fn from_value(val: &Value) -> Self {
+        let map = val.get("settings").and_then(Value::as_object).or_else(|| val.as_object());
+        let get_bool = |key: &str| {
+            map.and_then(|m| read_setting_bool(m.get(key))).unwrap_or(false)
+        };
+        let restart_needed = val
+            .get("restartNeeded")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        RelaySettings {
+            global_search: get_bool("globalSearch"),
+            directory: get_bool("directory"),
+            replicate: get_bool("replicate"),
+            rechunk: get_bool("rechunk"),
+            auto_mirror_metadata: get_bool("autoMirrorMetadata"),
+            restart_needed,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SoulseekSettings {
     pub user: String,
@@ -2116,6 +2190,7 @@ pub struct DiscoverCreator {
     pub channel_id: String,
     pub avatar: String,
     pub subscriber_text: Option<String>,
+    pub verified: bool,
     pub followed_at: u64,
     pub followed: Option<bool>,
 }
@@ -2144,6 +2219,7 @@ pub struct DiscoverItem {
     pub kind: String,
     pub item_id: String,
     pub title: String,
+    pub description: String,
     pub creator_id: String,
     pub creator_name: String,
     pub creator_url: String,
@@ -2152,6 +2228,19 @@ pub struct DiscoverItem {
     #[serde(default, deserialize_with = "deserialize_opt_u64")]
     pub duration: Option<u64>,
     pub published_at: u64,
+    pub published_text: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    pub view_count: Option<u64>,
+    pub views_text: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    pub like_count: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    pub comment_count: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    pub height: Option<u64>,
+    pub is_live: bool,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    pub watching_now: Option<u64>,
     pub acquire_id: String,
     pub audio_only: bool,
     pub music: Option<MusicMeta>,
@@ -2325,6 +2414,7 @@ pub struct DiscoverChannelProfile {
     pub banner: String,
     pub description: String,
     pub subscriber_text: String,
+    pub verified: bool,
     pub followed: bool,
 }
 
@@ -2349,6 +2439,11 @@ impl DiscoverChannelProfile {
 pub struct DiscoverChannelResult {
     pub creator: DiscoverChannelProfile,
     pub items: Vec<DiscoverItem>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    pub total_items: Option<u64>,
+    pub tabs: Vec<String>,
     pub errors: Vec<DiscoverFeedError>,
 }
 
@@ -2464,6 +2559,18 @@ const ALLOWED_IMAGE_HOSTS: &[&str] = &[
     "fanart.tv",
     "thetvdb.com",
     "dzcdn.net",
+    "deezer.com",
+    "rumble.cloud",
+    "rumble.com",
+    "rmbl.ws",
+    "1a-1791.com",
+    "odycdn.com",
+    "spee.ch",
+    "bcbits.com",
+    "discogs.com",
+    "scdn.co",
+    "lastfm.freetls.fastly.net",
+    "musicbrainz.org",
 ];
 
 const ALLOWED_PREVIEW_HOSTS: &[&str] = &["mzstatic.com", "apple.com", "itunes.apple.com"];
@@ -2646,6 +2753,54 @@ fn fold_art_text(raw: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+pub(crate) fn strip_album_edition_tags(raw: &str) -> String {
+    let mut cur = raw.trim();
+    loop {
+        let trimmed = cur.trim_end();
+        let next = if let Some(inner_start) = trimmed.rfind('[')
+            && trimmed.ends_with(']')
+            && inner_start > 0
+        {
+            let tag = trimmed[inner_start + 1..trimmed.len() - 1].to_ascii_lowercase();
+            let is_noise = [
+                "soundcloud", "youtube", "rumble", "flac", "mp3", "aac", "opus", "24bit",
+                "remaster", "deluxe", "explicit", "clean", "bonus", "edition", "version",
+            ]
+            .iter()
+            .any(|k| tag.contains(k));
+            if is_noise {
+                Some(trimmed[..inner_start].trim_end())
+            } else {
+                None
+            }
+        } else if let Some(inner_start) = trimmed.rfind('(')
+            && trimmed.ends_with(')')
+            && inner_start > 0
+        {
+            let tag = trimmed[inner_start + 1..trimmed.len() - 1].to_ascii_lowercase();
+            let is_noise = [
+                "remaster", "deluxe", "expanded", "explicit", "clean", "bonus", "edition",
+                "anniversary", "special", "standard", "complete", "soundtrack", "original",
+                "soundcloud", "youtube", "rumble",
+            ]
+            .iter()
+            .any(|k| tag.contains(k));
+            if is_noise {
+                Some(trimmed[..inner_start].trim_end())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match next {
+            Some(s) if !s.is_empty() && s.len() < cur.len() => cur = s,
+            _ => break,
+        }
+    }
+    cur.to_string()
 }
 
 pub fn album_cover_key(artist: &str, album: &str) -> Option<String> {
@@ -3387,7 +3542,12 @@ pub fn resolve_album_art_with_ids(
     }
 
     let clean_artist = primary_artist(artist);
-    let clean_album = album.trim();
+    let clean_album_owned = strip_album_edition_tags(album);
+    let clean_album = if clean_album_owned.is_empty() {
+        album.trim()
+    } else {
+        clean_album_owned.as_str()
+    };
     let term = [clean_artist.as_str(), clean_album]
         .into_iter()
         .filter(|s| !s.is_empty())
@@ -3530,6 +3690,70 @@ pub fn resolve_album_art_with_ids(
                 && let Some(art_url) = pick_best_itunes_album_art_with_year(&val, &clean_artist, clean_album, year)
             {
                 out.cover_urls.push(art_url);
+                return out;
+            }
+        }
+        // MusicBrainz release-group -> Cover Art Archive fallback for indie/underground/archive releases.
+        if out.cover_urls.is_empty() && !clean_album.is_empty() {
+            let mb_query = if clean_artist.is_empty() {
+                format!("releasegroup:\"{clean_album}\"")
+            } else {
+                format!("releasegroup:\"{clean_album}\" AND artist:\"{clean_artist}\"")
+            };
+            let mb_enc = percent_encode_component(&mb_query);
+            let mb_url = format!(
+                "https://musicbrainz.org/ws/2/release-group/?query={mb_enc}&fmt=json&limit=5"
+            );
+            if let Ok(bytes) = curl_get(
+                &mb_url,
+                6,
+                &[
+                    "Accept: application/json",
+                    "User-Agent: PearTube/0.5 (https://github.com/ayooooo123/peartube)",
+                ],
+                1024 * 1024,
+            ) && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(rgs) = val.get("release-groups").and_then(Value::as_array)
+            {
+                let target_alb = fold_art_text(clean_album);
+                let target_art = fold_art_text(&clean_artist);
+                for rg in rgs {
+                    let score = rg.get("score").and_then(Value::as_u64).unwrap_or(0);
+                    if score < 70 {
+                        continue;
+                    }
+                    let rg_id = rg.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                    if rg_id.len() != 36 {
+                        continue;
+                    }
+                    let rg_title = fold_art_text(rg.get("title").and_then(Value::as_str).unwrap_or(""));
+                    if !target_alb.is_empty()
+                        && rg_title != target_alb
+                        && !rg_title.contains(&target_alb)
+                        && !target_alb.contains(&rg_title)
+                    {
+                        continue;
+                    }
+                    let rg_art = rg
+                        .get("artist-credit")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(|c| c.get("name"))
+                        .and_then(Value::as_str)
+                        .map(fold_art_text)
+                        .unwrap_or_default();
+                    if !target_art.is_empty()
+                        && !rg_art.is_empty()
+                        && rg_art != target_art
+                        && !rg_art.contains(&target_art)
+                        && !target_art.contains(&rg_art)
+                    {
+                        continue;
+                    }
+                    out.cover_urls
+                        .push(format!("https://coverartarchive.org/release-group/{rg_id}/front-500"));
+                    break;
+                }
             }
         }
     }
@@ -3611,6 +3835,34 @@ pub fn is_allowed_preview_url(url: &str) -> bool {
     url_host_matches(url, ALLOWED_PREVIEW_HOSTS)
 }
 
+/// Fast pre-flight spelling correction via public YouTube/Google Suggest autocomplete.
+/// Returns `Some(corrected)` only when the top suggestion is a genuine typo fix
+/// (e.g. `"nivk fuentes"` -> `"nick fuentes"`), never a longer query completion.
+pub fn fetch_spelling_correction(raw_query: &str) -> Option<String> {
+    let trimmed = raw_query.trim();
+    if trimmed.len() < 4
+        || trimmed.len() > 80
+        || trimmed.starts_with('@')
+        || trimmed.contains("://")
+    {
+        return None;
+    }
+    let encoded = percent_encode_component(trimmed);
+    let url = format!(
+        "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q={encoded}"
+    );
+    let bytes = curl_get(&url, 1, &["Accept: application/json"], 64 * 1024).ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    let suggestions = val.get(1)?.as_array()?;
+    for cand in suggestions.iter().take(4).filter_map(Value::as_str) {
+        let clean = cand.trim();
+        if crate::search_rank::is_spelling_correction(trimmed, clean) {
+            return Some(clean.to_string());
+        }
+    }
+    None
+}
+
 fn curl_get(url: &str, max_time_secs: u32, extra_headers: &[&str], max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.arg("-fsSL")
@@ -3649,7 +3901,12 @@ pub fn fetch_external_image_bytes(url: &str) -> Result<Vec<u8>, String> {
     if !is_allowed_image_url(&clean) {
         return Err("Image host not in allowlist".into());
     }
-    let bytes = curl_get(&clean, 10, &[], 4 * 1024 * 1024)?;
+    let bytes = curl_get(
+        &clean,
+        10,
+        &["Accept: image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8"],
+        4 * 1024 * 1024,
+    )?;
     if bytes.is_empty() {
         return Err("Empty image response".into());
     }
@@ -4273,9 +4530,77 @@ fn fetch_itunes_search(term: &str, artist_term: bool, limit: usize) -> Result<Ve
     let url = format!(
         "https://itunes.apple.com/search?term={encoded}&media=music&entity=song{attr}&limit={limit}"
     );
-    let bytes = curl_get(&url, 5, &["Accept: application/json"], 4 * 1024 * 1024)?;
-    let val: Value = serde_json::from_slice(&bytes).map_err(|e| format!("Parse iTunes response: {e}"))?;
-    Ok(parse_itunes_rows(&val))
+    match curl_get(&url, 5, &["Accept: application/json"], 4 * 1024 * 1024)
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("Parse iTunes response: {e}")))
+        .map(|val| parse_itunes_rows(&val))
+    {
+        Ok(rows) if !rows.is_empty() => Ok(rows),
+        other => {
+            if let Ok(dz_rows) = fetch_deezer_discover_search(term, limit)
+                && !dz_rows.is_empty()
+            {
+                return Ok(dz_rows);
+            }
+            other
+        }
+    }
+}
+
+fn fetch_deezer_discover_search(term: &str, limit: usize) -> Result<Vec<ItunesTrackRow>, String> {
+    let encoded = percent_encode_component(term);
+    let url = format!("https://api.deezer.com/search/track?q={encoded}&limit={limit}");
+    let bytes = curl_get(&url, 6, &["Accept: application/json"], 2 * 1024 * 1024)?;
+    let val: Value = serde_json::from_slice(&bytes).map_err(|e| format!("Parse Deezer response: {e}"))?;
+    let Some(arr) = val.get("data").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut rows = Vec::with_capacity(arr.len());
+    for item in arr {
+        let title = item.get("title").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let artist = item
+            .pointer("/artist/name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() || artist.is_empty() {
+            continue;
+        }
+        let album = item
+            .pointer("/album/title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let raw_cover = item
+            .pointer("/album/cover_big")
+            .or_else(|| item.pointer("/album/cover_xl"))
+            .or_else(|| item.pointer("/album/cover_medium"))
+            .or_else(|| item.pointer("/artist/picture_big"))
+            .and_then(Value::as_str)
+            .map(normalize_https_url)
+            .filter(|u| is_allowed_image_url(u))
+            .unwrap_or_default();
+        let id = item
+            .get("id")
+            .and_then(Value::as_u64)
+            .map(|n| format!("dz:{n}"))
+            .unwrap_or_else(|| format!("{artist}-{title}"));
+        let duration_secs = item.get("duration").and_then(Value::as_u64).unwrap_or(0);
+        rows.push(ItunesTrackRow {
+            id,
+            title,
+            primary_artist: primary_artist(&artist),
+            artist,
+            album,
+            genre: "Music".to_string(),
+            year: String::new(),
+            duration_secs,
+            art_url: raw_cover,
+            preview_url: String::new(),
+        });
+    }
+    Ok(rows)
 }
 
 fn music_discover_from_p2p(
@@ -5868,6 +6193,14 @@ mod tests {
         assert!(is_allowed_image_url("https://m.media-amazon.com/images/M/abc.jpg"));
         assert!(is_allowed_image_url("https://assets.fanart.tv/fanart/movies/1/abc.jpg"));
         assert!(is_allowed_image_url("https://artworks.thetvdb.com/banners/posters/1.jpg"));
+        assert!(is_allowed_image_url("https://hugh.cdn.rumble.cloud/video/z8/a.png"));
+        assert!(is_allowed_image_url("https://sp.rmbl.ws/s8/1/a.jpg"));
+        assert!(is_allowed_image_url("https://thumbnails.odycdn.com/optimize/s:390:0/a.webp"));
+        assert!(is_allowed_image_url("https://f4.bcbits.com/img/a12345_10.jpg"));
+        assert!(is_allowed_image_url("https://e-cdns-images.dzcdn.net/images/cover/abc/500x500.jpg"));
+        assert_eq!(strip_album_edition_tags("Toxicity [SoundCloud]"), "Toxicity");
+        assert_eq!(strip_album_edition_tags("Kind of Blue (Deluxe Edition) [FLAC]"), "Kind of Blue");
+        assert_eq!(strip_album_edition_tags("Mezmerize (Explicit)"), "Mezmerize");
 
         // Mock server: 302 /v1/poster/tt0103359 -> /v1/art/local (succeeds even in p2p_only),
         // and 302 /v1/poster/tt9999999 -> https://images.metahub.space/... (blocked in p2p_only).

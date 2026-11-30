@@ -14,7 +14,7 @@ use gpui_kit::*;
 use peartube::worker::{Entry, Status};
 
 use crate::api::{AcquireJob, IdentifyResult, extract_shared_url, format_duration, is_web_url};
-use crate::app::{DetailView, ListenTab, NetworkTab, PearTube, Room, WatchKind, WatchViewMode};
+use crate::app::{DetailView, ListenTab, NetworkTab, PearTube, Room, WatchKind};
 use crate::qr::qr_card;
 use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BORDER, INK, LINE, PEARL};
 
@@ -105,7 +105,7 @@ pub fn p2p_summary(status: Option<&Status>) -> Option<String> {
 }
 
 pub fn column() -> Div {
-    v_flex().w_full().max_w(px(1080.)).mx_auto().px_6()
+    v_flex().w_full().max_w(px(1440.)).mx_auto().px_6()
 }
 
 pub fn grid_columns(window: &Window, card_width: f32, gap: f32) -> usize {
@@ -218,11 +218,10 @@ impl PearTube {
 
         let self_scrolling = self.detail.is_none()
             && (matches!(self.room, Room::Listen(_))
-                || (self.watch_view == WatchViewMode::Rows
-                    && matches!(
-                        self.room,
-                        Room::Watch(WatchKind::Movies | WatchKind::Series | WatchKind::Clips)
-                    )));
+                || matches!(
+                    self.room,
+                    Room::Watch(WatchKind::Movies | WatchKind::Series | WatchKind::Clips)
+                ));
         let body: AnyElement = match &self.detail {
             Some(DetailView::Album(key)) => self.render_album_detail(key, cx).into_any_element(),
             Some(DetailView::Artist(key)) => self.render_artist_detail(key, cx).into_any_element(),

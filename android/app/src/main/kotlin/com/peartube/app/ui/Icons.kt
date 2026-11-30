@@ -31,6 +31,7 @@ val SettingsIcon = icon("Settings", "M19.43 12.98c.04-.32.07-.65.07-.98s-.03-.66
 val SearchIcon = icon("Search", "M9.5 3a6.5 6.5 0 1 0 3.98 11.64L19.84 21 21 19.84l-6.36-6.36A6.5 6.5 0 0 0 9.5 3zm0 2a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z")
 val CloseIcon = icon("Close", "M18.3 5.71 12 12l6.3 6.29-1.41 1.42L10.59 13.4 4.3 19.71l-1.42-1.42L9.18 12l-6.3-6.29L4.3 4.29l6.29 6.3 6.3-6.3z")
 val MoreVertIcon = icon("More", "M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z")
+val MenuIcon = icon("Menu", "M3 6h18v2H3V6zm0 5h18v2H3v-2zm0 5h18v2H3v-2z")
 val ChevronRightIcon = icon("Expand", "M9.29 6.71 14.59 12l-5.3 5.29L10.71 18.7 17.41 12l-6.7-6.71z")
 val ChevronDownIcon = ExpandIcon
 val FlashOnIcon = icon("Torch on", "M7 2v11h3v9l7-12h-4l4-8z")

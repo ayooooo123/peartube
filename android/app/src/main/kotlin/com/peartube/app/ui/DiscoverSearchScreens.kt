@@ -163,7 +163,7 @@ private val DISCOVER_SOURCE_FILTERS = listOf(
 )
 
 private object LoopbackThumbCache {
-    private val cache = object : LruCache<String, ImageBitmap>(64) {}
+    private val cache = object : LruCache<String, ImageBitmap>(192) {}
 
     fun get(url: String): ImageBitmap? = synchronized(cache) { cache.get(url) }
 
@@ -4068,6 +4068,8 @@ fun SearchScreen(
     val unifiedExternal by model.unifiedExternalSearch.collectAsState()
     val externalConfig by model.externalConfig.collectAsState()
     val rawSearchExternalVideos by model.searchExternalVideos.collectAsState()
+    val rawSearchExternalCreators by model.searchExternalCreators.collectAsState()
+    val searchExternalVideosBusy by model.searchExternalVideosBusy.collectAsState()
     val status by model.status.collectAsState()
     val entries by model.entries.collectAsState()
     val acquireJobs by model.acquireJobs.collectAsState()
@@ -4102,61 +4104,83 @@ fun SearchScreen(
 
     val trimmed = query.trim()
     val isLink = isSearchLink(trimmed)
+    var effectiveQuery by remember { mutableStateOf("") }
+    var correctedFrom by remember { mutableStateOf<String?>(null) }
+    var skipSpellCheckQuery by remember { mutableStateOf<String?>(null) }
 
-    // Live debounced Music + Movies & TV + Creators + Videos (YouTube/Rumble/Odysee/PeerTube) typeahead
-    LaunchedEffect(trimmed, isLink) {
+    // Live debounced pre-flight spellcheck + Music + Movies & TV + Creators + Videos (YouTube/Rumble/Odysee/PeerTube)
+    LaunchedEffect(trimmed, isLink, skipSpellCheckQuery) {
         if (isLink || trimmed.length < 2) {
+            effectiveQuery = trimmed
+            correctedFrom = null
             model.clearCreatorSuggestions()
             model.searchMusicCatalog("")
             model.searchExternalCatalog("")
             model.searchUnifiedExternal("")
             model.clearSearchExternalVideos()
         } else {
-            model.searchMusicCatalog(trimmed)
-            model.searchExternalCatalog(trimmed)
-            delay(300L)
-            model.searchCreatorSuggestions(trimmed)
-            if (trimmed.startsWith("tt", ignoreCase = true) || trimmed.startsWith("imdb:", ignoreCase = true)) {
-                model.searchUnifiedExternal(trimmed)
-            } else if (trimmed.length >= 3 && !trimmed.startsWith("@")) {
-                delay(150L)
-                model.searchExternalVideoSources(trimmed)
+            delay(260L)
+            val allowAutoCorrect = trimmed.length >= 4 &&
+                !trimmed.startsWith("@") &&
+                !trimmed.equals(skipSpellCheckQuery, ignoreCase = true)
+            val fixed = if (allowAutoCorrect) {
+                ExternalDiscoveryApi.fetchSpellingCorrection(trimmed)
+            } else {
+                null
+            }
+            val activeQ = fixed ?: trimmed
+            effectiveQuery = activeQ
+            correctedFrom = if (fixed != null) trimmed else null
+
+            model.searchMusicCatalog(activeQ)
+            model.searchExternalCatalog(activeQ)
+            model.searchCreatorSuggestions(activeQ)
+            if (activeQ.startsWith("tt", ignoreCase = true) || activeQ.startsWith("imdb:", ignoreCase = true)) {
+                model.searchUnifiedExternal(activeQ)
+            } else if (activeQ.length >= 2) {
+                model.searchExternalVideoSources(activeQ)
             }
         }
+    }
+
+    val activeQuery = if (effectiveQuery.isNotBlank() && (correctedFrom == null || correctedFrom.equals(trimmed, ignoreCase = true))) {
+        effectiveQuery
+    } else {
+        trimmed
     }
 
     val followedCreatorIds = remember(creators) { creators.map { it.id }.toSet() }
     val followedCreatorUrls = remember(creators) { creators.map { it.url.lowercase(Locale.ROOT) }.toSet() }
 
     // Typo-tolerant, phonetic & popularity-aware local library search
-    val matchedAlbums = remember(catalog.albums, trimmed, isLink) {
-        if (isLink || trimmed.length < 2) emptyList()
+    val matchedAlbums = remember(catalog.albums, activeQuery, isLink) {
+        if (isLink || activeQuery.length < 2) emptyList()
         else catalog.albums.mapNotNull { alb ->
             val score = maxOf(
-                SearchRanking.textRelevance(trimmed, alb.album.ifBlank { alb.title }, alb.artist),
-                SearchRanking.textRelevance(trimmed, alb.artist, alb.album.ifBlank { alb.title }) * 0.92,
+                SearchRanking.textRelevance(activeQuery, alb.album.ifBlank { alb.title }, alb.artist),
+                SearchRanking.textRelevance(activeQuery, alb.artist, alb.album.ifBlank { alb.title }) * 0.92,
             )
             if (score >= 28.0) alb to score else null
         }.sortedByDescending { it.second }.map { it.first }
     }
-    val matchedTracks = remember(catalog.allTracks, trimmed, isLink) {
-        if (isLink || trimmed.length < 2) emptyList()
+    val matchedTracks = remember(catalog.allTracks, activeQuery, isLink) {
+        if (isLink || activeQuery.length < 2) emptyList()
         else catalog.allTracks.mapNotNull { tr ->
-            val score = SearchRanking.textRelevance(trimmed, tr.name, "${tr.artist} ${tr.albumName}")
+            val score = SearchRanking.textRelevance(activeQuery, tr.name, "${tr.artist} ${tr.albumName}")
             if (score >= 30.0) tr to score else null
         }.sortedByDescending { it.second }.map { it.first }
     }
-    val matchedFilms = remember(catalog.movies, catalog.series, trimmed, isLink) {
-        if (isLink || trimmed.length < 2) emptyList()
+    val matchedFilms = remember(catalog.movies, catalog.series, activeQuery, isLink) {
+        if (isLink || activeQuery.length < 2) emptyList()
         else (catalog.movies + catalog.series).mapNotNull { tile ->
-            val score = SearchRanking.textRelevance(trimmed, tile.title, tile.year.orEmpty())
+            val score = SearchRanking.textRelevance(activeQuery, tile.title, tile.year.orEmpty())
             if (score >= 28.0) tile to score else null
         }.sortedByDescending { it.second }.map { it.first }
     }
-    val matchedClips = remember(catalog.clips, trimmed, isLink) {
-        if (isLink || trimmed.length < 2) emptyList()
+    val matchedClips = remember(catalog.clips, activeQuery, isLink) {
+        if (isLink || activeQuery.length < 2) emptyList()
         else catalog.clips.mapNotNull { tile ->
-            val score = SearchRanking.textRelevance(trimmed, tile.title)
+            val score = SearchRanking.textRelevance(activeQuery, tile.title)
             if (score >= 28.0) tile to score else null
         }.sortedByDescending { it.second }.map { it.first }
     }
@@ -4166,28 +4190,46 @@ fun SearchScreen(
     val ownedTrackSignatures = remember(catalog.allTracks) {
         catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
     }
-    val musicCatalogMatch = rawYtmSearch.query.equals(trimmed, ignoreCase = true)
-    val musicResult = remember(rawYtmSearch, musicCatalogMatch, trimmed) {
-        if (musicCatalogMatch) SearchRanking.rankMusicResult(trimmed, rawYtmSearch)
-        else com.peartube.app.YtmSearchResult(trimmed)
+    val musicCatalogMatch = rawYtmSearch.query.equals(activeQuery, ignoreCase = true)
+    val musicResult = remember(rawYtmSearch, musicCatalogMatch, activeQuery) {
+        if (musicCatalogMatch) SearchRanking.rankMusicResult(activeQuery, rawYtmSearch)
+        else com.peartube.app.YtmSearchResult(activeQuery)
     }
     val musicCount = musicResult.totalCount
-    val musicBusy = trimmed.length >= 2 && !trimmed.startsWith("@") && !isLink && ytmSearchBusy
-    val creatorSuggestions = remember(rawCreatorSuggestions, trimmed, followedCreatorIds, followedCreatorUrls) {
-        SearchRanking.rankCreators(trimmed, rawCreatorSuggestions, followedCreatorIds, followedCreatorUrls)
+    val musicBusy = activeQuery.length >= 2 && !activeQuery.startsWith("@") && !isLink && ytmSearchBusy
+
+    // Merge multi-platform creators (Rumble, Odysee, PeerTube, YouTube from /v1/discover/browse)
+    // with YouTube typeahead & local swarm channels so official Rumble/Odysee/PeerTube creators rank natively.
+    val mergedCreators = remember(rawSearchExternalCreators, rawCreatorSuggestions) {
+        val out = ArrayList<CreatorSuggestion>(rawSearchExternalCreators.size + rawCreatorSuggestions.size)
+        val seen = HashSet<String>()
+        fun addUnique(c: CreatorSuggestion) {
+            val urlKey = c.url.trim().lowercase(Locale.ROOT)
+            val idKey = c.id.trim().lowercase(Locale.ROOT)
+            val dedupKey = urlKey.ifBlank { idKey }
+            if (dedupKey.isNotEmpty() && seen.add(dedupKey)) {
+                out.add(c)
+            }
+        }
+        rawSearchExternalCreators.forEach(::addUnique)
+        rawCreatorSuggestions.forEach(::addUnique)
+        out
+    }
+    val creatorSuggestions = remember(mergedCreators, activeQuery, followedCreatorIds, followedCreatorUrls) {
+        SearchRanking.rankCreators(activeQuery, mergedCreators, followedCreatorIds, followedCreatorUrls)
     }
     val creatorCount = creatorSuggestions.size
-    val searchExternalVideos = remember(rawSearchExternalVideos, trimmed) {
-        SearchRanking.rankVideos(trimmed, rawSearchExternalVideos)
+    val searchExternalVideos = remember(rawSearchExternalVideos, activeQuery) {
+        SearchRanking.rankVideos(activeQuery, rawSearchExternalVideos)
     }
-    val catalogMatch = catalogSearch.query.equals(trimmed, ignoreCase = true)
-    val rankedCatalogItems = remember(catalogSearch, catalogMatch, trimmed, libraryImdbIds) {
-        if (catalogMatch) SearchRanking.rankCatalogItems(trimmed, catalogSearch.allItems, libraryImdbIds)
+    val catalogMatch = catalogSearch.query.equals(activeQuery, ignoreCase = true)
+    val rankedCatalogItems = remember(catalogSearch, catalogMatch, activeQuery, libraryImdbIds) {
+        if (catalogMatch) SearchRanking.rankCatalogItems(activeQuery, catalogSearch.allItems, libraryImdbIds)
         else emptyList()
     }
     val catalogBusy = catalogMatch && catalogSearch.busy
     val topResult = remember(
-        trimmed,
+        activeQuery,
         matchedFilms,
         matchedAlbums,
         rankedCatalogItems,
@@ -4198,9 +4240,9 @@ fun SearchScreen(
         followedCreatorIds,
         followedCreatorUrls,
     ) {
-        if (isLink || trimmed.length < 2) null
+        if (isLink || activeQuery.length < 2) null
         else SearchRanking.selectTopResult(
-            query = trimmed,
+            query = activeQuery,
             matchedFilms = matchedFilms,
             matchedAlbums = matchedAlbums,
             catalogItems = rankedCatalogItems,
@@ -4213,7 +4255,8 @@ fun SearchScreen(
         )
     }
     val didYouMean = remember(
-        trimmed,
+        activeQuery,
+        correctedFrom,
         matchedFilms,
         matchedAlbums,
         rankedCatalogItems,
@@ -4221,7 +4264,7 @@ fun SearchScreen(
         creatorSuggestions,
         searchExternalVideos,
     ) {
-        if (isLink || trimmed.length < 4 || trimmed.startsWith("@")) null
+        if (isLink || correctedFrom != null || activeQuery.length < 4 || activeQuery.startsWith("@")) null
         else {
             val pool = buildList {
                 matchedFilms.take(8).forEach { add(it.title) }
@@ -4238,11 +4281,11 @@ fun SearchScreen(
                     if (it.creatorName.isNotBlank()) add(it.creatorName)
                 }
             }
-            SearchRanking.didYouMean(trimmed, pool)
+            SearchRanking.didYouMean(activeQuery, pool)
         }
     }
     val orderedTopSections = remember(
-        trimmed,
+        activeQuery,
         matchedFilms,
         matchedAlbums,
         matchedTracks,
@@ -4256,7 +4299,7 @@ fun SearchScreen(
         followedCreatorUrls,
     ) {
         SearchRanking.rankTopSections(
-            query = trimmed,
+            query = activeQuery,
             matchedFilms = matchedFilms,
             matchedAlbums = matchedAlbums,
             matchedTracks = matchedTracks,
@@ -4270,7 +4313,7 @@ fun SearchScreen(
             followedUrls = followedCreatorUrls,
         )
     }
-    val askedSources = trimmed.length >= 2 && sourceSearch.query == trimmed
+    val askedSources = activeQuery.length >= 2 && sourceSearch.query == activeQuery
     val sourcesCount = if (askedSources) {
         sourceSearch.result.soulseek.size +
             sourceSearch.result.youtube.size +
@@ -4281,8 +4324,8 @@ fun SearchScreen(
         searchExternalVideos.size
     }
     val sourcesBusy = askedSources && sourceSearch.busy
-    val askedRelays = trimmed.length >= 2 && global.query == trimmed
-    val askedUnified = trimmed.length >= 2 && unifiedExternal.query.equals(trimmed, ignoreCase = true)
+    val askedRelays = activeQuery.length >= 2 && global.query == activeQuery
+    val askedUnified = activeQuery.length >= 2 && unifiedExternal.query.equals(activeQuery, ignoreCase = true)
     val unifiedResult = if (askedUnified) unifiedExternal.result else null
     val unifiedPlayable = remember(unifiedResult) {
         unifiedResult?.candidates.orEmpty().filterNot { it.rejected }
@@ -4302,8 +4345,8 @@ fun SearchScreen(
             model.handleSharedText(trimmed)
             model.query.value = ""
             model.searchScope.value = SearchScope.Top
-        } else if (trimmed.length >= 2) {
-            model.searchAll(trimmed)
+        } else if (activeQuery.length >= 2) {
+            model.searchAll(activeQuery)
         }
         focusManager.clearFocus()
     }
@@ -4336,11 +4379,11 @@ fun SearchScreen(
     val openScope: (SearchScope) -> Unit = { target ->
         model.searchScope.value = target
         focusManager.clearFocus()
-        if (target == SearchScope.Sources && trimmed.length >= 2 && sourceSearch.query != trimmed) {
-            model.searchSources(trimmed)
-        } else if (target == SearchScope.Relays && trimmed.length >= 2) {
-            if (global.query != trimmed) model.searchGlobal(trimmed)
-            if (!unifiedExternal.query.equals(trimmed, ignoreCase = true)) model.searchUnifiedExternal(trimmed)
+        if (target == SearchScope.Sources && activeQuery.length >= 2 && sourceSearch.query != activeQuery) {
+            model.searchSources(activeQuery)
+        } else if (target == SearchScope.Relays && activeQuery.length >= 2) {
+            if (global.query != activeQuery) model.searchGlobal(activeQuery)
+            if (!unifiedExternal.query.equals(activeQuery, ignoreCase = true)) model.searchUnifiedExternal(activeQuery)
         }
     }
 
@@ -4682,7 +4725,12 @@ fun SearchScreen(
             }
 
             else -> {
-                // Single edge-to-edge Scope Pill Strip right below the search bar
+                // Clean human Scope Pill Strip right below the search bar
+                val visibleTabs = if (searchScope == SearchScope.Sources || searchScope == SearchScope.Relays) {
+                    SearchScope.primaryTabs + searchScope
+                } else {
+                    SearchScope.primaryTabs
+                }
                 LazyRow(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -4690,9 +4738,11 @@ fun SearchScreen(
                     contentPadding = PaddingValues(horizontal = 20.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(SearchScope.entries, key = { "scope-${it.name}" }) { scope ->
+                    items(visibleTabs, key = { "scope-${it.name}" }) { scope ->
                         val label = when (scope) {
                             SearchScope.Top -> scope.label
+                            SearchScope.MoviesTv -> if (rankedCatalogItems.isNotEmpty()) "${scope.label} · ${rankedCatalogItems.size}" else scope.label
+                            SearchScope.Videos -> if (searchExternalVideos.isNotEmpty()) "${scope.label} · ${searchExternalVideos.size}" else scope.label
                             SearchScope.Music -> if (musicCount > 0) "${scope.label} · $musicCount" else scope.label
                             SearchScope.Library -> if (libraryCount > 0) "${scope.label} · $libraryCount" else scope.label
                             SearchScope.Creators -> if (creatorCount > 0) "${scope.label} · $creatorCount" else scope.label
@@ -4700,8 +4750,10 @@ fun SearchScreen(
                             SearchScope.Relays -> if (relaysCount > 0) "${scope.label} · $relaysCount" else scope.label
                         }
                         val busy = when (scope) {
+                            SearchScope.MoviesTv -> catalogBusy && rankedCatalogItems.isEmpty()
+                            SearchScope.Videos -> searchExternalVideosBusy && searchExternalVideos.isEmpty()
                             SearchScope.Music -> musicBusy && musicCount == 0
-                            SearchScope.Creators -> creatorSuggestBusy && creatorCount == 0
+                            SearchScope.Creators -> (creatorSuggestBusy || searchExternalVideosBusy) && creatorCount == 0
                             SearchScope.Sources -> sourcesBusy
                             SearchScope.Relays -> relaysBusy
                             else -> false
@@ -4724,27 +4776,64 @@ fun SearchScreen(
                             contentPadding = PaddingValues(top = 6.dp, bottom = bottomPadding),
                             verticalArrangement = Arrangement.spacedBy(18.dp),
                         ) {
-                            // Pin item 0 from frame 0 so async Top Result / Videos / Creators loading
-                            // above Movies & TV never leaves the viewport scrolled below TOP RESULT.
+                            // Pin item 0 from frame 0 so async Best Match / Videos / Creators loading
+                            // above Movies & TV never leaves the viewport scrolled below BEST MATCH.
                             item(key = "top-anchor") {
                                 Spacer(Modifier.height(0.dp))
                             }
                             val catalogItems = rankedCatalogItems
-                            val showCatalogPreview = trimmed.length >= 2 && !trimmed.startsWith("@") && (catalogItems.isNotEmpty() || catalogBusy)
-                            val showMusicPreview = trimmed.length >= 2 && !trimmed.startsWith("@") && (musicCount > 0 || musicBusy)
-                            val showCreatorsPreview = trimmed.length >= 2 && (
-                                trimmed.startsWith("@") ||
+                            val showCatalogPreview = activeQuery.length >= 2 && !activeQuery.startsWith("@") && (catalogItems.isNotEmpty() || catalogBusy)
+                            val showMusicPreview = activeQuery.length >= 2 && !activeQuery.startsWith("@") && (musicCount > 0 || musicBusy)
+                            val showCreatorsPreview = activeQuery.length >= 2 && (
+                                activeQuery.startsWith("@") ||
                                     creatorSuggestions.isNotEmpty() ||
-                                    (creatorSuggestBusy && !hasLibraryHits)
+                                    ((creatorSuggestBusy || searchExternalVideosBusy) && !hasLibraryHits)
                                 )
 
-                            // Clickable "Did you mean …?" spelling correction pill
-                            if (didYouMean != null) {
+                            // Calm 1-line spell-correction notice when auto-corrected
+                            val rawTypedForBanner = correctedFrom
+                            if (rawTypedForBanner != null && !activeQuery.equals(rawTypedForBanner, ignoreCase = true)) {
+                                item(key = "top-spell-corrected") {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 20.dp)
+                                            .clip(CardShape)
+                                            .background(CardElevated)
+                                            .border(0.75.dp, GlassBorder, CardShape)
+                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = "Showing results for $activeQuery",
+                                            color = Ink,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text = "Search \"$rawTypedForBanner\"",
+                                            color = Brand,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            modifier = Modifier.clickable {
+                                                focusManager.clearFocus()
+                                                skipSpellCheckQuery = rawTypedForBanner
+                                            },
+                                        )
+                                    }
+                                }
+                            } else if (didYouMean != null) {
                                 item(key = "top-did-you-mean") {
                                     SearchDidYouMeanBanner(
                                         suggestion = didYouMean,
                                         onApply = {
                                             focusManager.clearFocus()
+                                            skipSpellCheckQuery = null
                                             model.query.value = didYouMean
                                             model.searchAll(didYouMean)
                                         },
@@ -4829,6 +4918,8 @@ fun SearchScreen(
                                             item(key = "top-catalog-head") {
                                                 SectionHeader(
                                                     title = if (catalogItems.isNotEmpty()) "Movies & TV (${catalogItems.size})" else "Movies & TV",
+                                                    actionLabel = if (catalogItems.size > 3) "See all ›" else null,
+                                                    onAction = { openScope(SearchScope.MoviesTv) },
                                                 )
                                             }
                                             if (catalogBusy && catalogItems.isEmpty()) {
@@ -4857,7 +4948,7 @@ fun SearchScreen(
                                                             .padding(horizontal = 20.dp),
                                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                                     ) {
-                                                        catalogItems.take(6).forEach { catItem ->
+                                                        catalogItems.take(3).forEach { catItem ->
                                                             SearchCatalogTitleRow(
                                                                 item = catItem,
                                                                 onOpen = {
@@ -5221,19 +5312,19 @@ fun SearchScreen(
                                         }
                                     }
 
-                                    TopSectionKind.Videos -> {
-                                        if (searchExternalVideos.isNotEmpty()) {
-                                            item(key = "top-extvid-head") {
-                                                SectionHeader(
-                                                    title = "Videos (${searchExternalVideos.size})",
-                                                    actionLabel = "See all in Sources →",
-                                                    onAction = { openScope(SearchScope.Sources) },
-                                                )
-                                            }
-                                            itemsIndexed(
-                                                searchExternalVideos.take(6),
-                                                key = { idx, item -> "top-extvid-${item.id}-$idx" },
-                                            ) { _, item ->
+                                     TopSectionKind.Videos -> {
+                                         if (searchExternalVideos.isNotEmpty()) {
+                                             item(key = "top-extvid-head") {
+                                                 SectionHeader(
+                                                     title = "Videos (${searchExternalVideos.size})",
+                                                     actionLabel = if (searchExternalVideos.size > 3) "See all ›" else null,
+                                                     onAction = { openScope(SearchScope.Videos) },
+                                                 )
+                                             }
+                                             itemsIndexed(
+                                                 searchExternalVideos.take(3),
+                                                 key = { idx, item -> "top-extvid-${item.id}-$idx" },
+                                             ) { _, item ->
                                                 val inLib = item.inLibrary ||
                                                     (item.acquireId.isNotBlank() && item.acquireId.lowercase(Locale.ROOT) in libraryIds)
                                                 val isAdding = item.id in submittingIds ||
@@ -5272,224 +5363,9 @@ fun SearchScreen(
                                 }
                             }
 
-                            // Compact Sources preview when results already exist or are loading
-                            if (askedSources && (sourcesCount > 0 || sourcesBusy)) {
-                                item(key = "top-sources-preview") {
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        SectionHeader(
-                                            title = if (sourcesCount > 0) "Sources ($sourcesCount)" else "Sources",
-                                            actionLabel = "See all in Sources →",
-                                            onAction = { openScope(SearchScope.Sources) },
-                                        )
-                                        if (sourcesBusy && sourcesCount == 0) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            ) {
-                                                CircularProgressIndicator(
-                                                    color = Brand,
-                                                    strokeWidth = 2.dp,
-                                                    modifier = Modifier.size(15.dp),
-                                                )
-                                                Text("Searching sources…", color = Dim, fontSize = 13.sp)
-                                            }
-                                        } else {
-                                            Column(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = 20.dp)
-                                                    .clip(CardShape)
-                                                    .background(CardBg)
-                                                    .border(0.75.dp, GlassBorder, CardShape),
-                                            ) {
-                                                val previews = buildTopSourcePreviews(sourceSearch.result).take(3)
-                                                previews.forEachIndexed { idx, preview ->
-                                                    if (idx > 0) {
-                                                        HorizontalDivider(color = Line.copy(alpha = 0.4f))
-                                                    }
-                                                    TopSourcePreviewRow(
-                                                        preview = preview,
-                                                        onAction = {
-                                                            when (preview) {
-                                                                is TopSourcePreview.Soulseek -> model.saveSoulseekAlbum(preview.item)
-                                                                is TopSourcePreview.YouTube -> {
-                                                                    val plan = smartParseYouTubeCandidate(preview.item)
-                                                                    model.saveYouTubeTrack(
-                                                                        candidate = preview.item,
-                                                                        artist = plan.artist,
-                                                                        album = plan.album.ifBlank { plan.title },
-                                                                    )
-                                                                }
-                                                                is TopSourcePreview.SoundCloud -> model.saveSoundCloudTrack(preview.item)
-                                                                is TopSourcePreview.Rumble -> model.saveRumbleItem(preview.item, audioOnly = false)
-                                                            }
-                                                        },
-                                                        onLongClick = (preview as? TopSourcePreview.YouTube)?.let { yt ->
-                                                            { pendingYouTubeSave = yt.item }
-                                                        },
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Unified Streams & Magnets (/v1/external/search: PearTube P2P + magnets + indexers)
-                            if (askedUnified && (unifiedTotalCount > 0 || unifiedBusy || unifiedExternal.error != null)) {
-                                item(key = "top-unified-head") {
-                                    SectionHeader(
-                                        title = if (unifiedTotalCount > 0) "Streams & Magnets ($unifiedTotalCount)" else "Streams & Magnets",
-                                        actionLabel = "All releases →",
-                                        onAction = { openScope(SearchScope.Relays) },
-                                    )
-                                }
-                                if (unifiedBusy && unifiedTotalCount == 0) {
-                                    item(key = "top-unified-loading") {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        ) {
-                                            CircularProgressIndicator(
-                                                color = Brand,
-                                                strokeWidth = 2.dp,
-                                                modifier = Modifier.size(15.dp),
-                                            )
-                                            Text("Searching PearTube P2P & magnet index…", color = Dim, fontSize = 13.sp)
-                                        }
-                                    }
-                                } else {
-                                    unifiedExternal.error?.takeIf { it.isNotBlank() && unifiedTotalCount == 0 }?.let { err ->
-                                        item(key = "top-unified-error") {
-                                            Text(
-                                                text = err,
-                                                color = Danger,
-                                                fontSize = 12.5.sp,
-                                                modifier = Modifier.padding(horizontal = 20.dp),
-                                            )
-                                        }
-                                    }
-                                    if (unifiedResult != null && unifiedTotalCount > 0) {
-                                        item(key = "top-unified-list") {
-                                            Column(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = 20.dp),
-                                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                unifiedResult.peartube.library.take(3).forEach { entry ->
-                                                    PearTubeLibrarySourceRow(
-                                                        entry = entry,
-                                                        onPlay = {
-                                                            focusManager.clearFocus()
-                                                            model.playEntry(entry)
-                                                        },
-                                                    )
-                                                }
-                                                unifiedResult.peartube.global.take(3).forEach { hit ->
-                                                    PearTubeGlobalSourceRow(
-                                                        hit = hit,
-                                                        onPlay = {
-                                                            focusManager.clearFocus()
-                                                            model.playExternalGlobalHit(hit, usePickerTarget = false)
-                                                        },
-                                                    )
-                                                }
-                                                unifiedPlayable.take(5).forEach { candidate ->
-                                                    val localTorrentOnly = candidate.kind.equals("magnet", ignoreCase = true) &&
-                                                        !candidate.cached &&
-                                                        debridCount == 0
-                                                    val canSaveRelay = unifiedResult.homeRelayConfigured && !localTorrentOnly
-                                                    ExternalCandidateRow(
-                                                        candidate = candidate,
-                                                        homeRelayConfigured = canSaveRelay,
-                                                        resolving = unifiedExternal.resolvingCandidateId == candidate.id,
-                                                        saving = unifiedExternal.savingCandidateId == candidate.id,
-                                                        anyBusy = unifiedExternal.resolvingCandidateId != null || unifiedExternal.savingCandidateId != null,
-                                                        onPlay = {
-                                                            focusManager.clearFocus()
-                                                            model.playExternalCandidate(candidate, usePickerTarget = false)
-                                                        },
-                                                        onSaveDefault = {
-                                                            model.saveExternalCandidate(
-                                                                candidate = candidate,
-                                                                target = if (canSaveRelay) "relay" else "local",
-                                                                usePickerTarget = false,
-                                                            )
-                                                        },
-                                                        onSaveLocal = if (canSaveRelay) {
-                                                            {
-                                                                model.saveExternalCandidate(
-                                                                    candidate = candidate,
-                                                                    target = "local",
-                                                                    usePickerTarget = false,
-                                                                )
-                                                            }
-                                                        } else {
-                                                            null
-                                                        },
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Compact Relays preview when results already exist or are loading
-                            if (askedRelays && (global.rows.isNotEmpty() || (global.busy && !askedUnified))) {
-                                item(key = "top-relays-preview") {
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        SectionHeader(
-                                            title = if (global.rows.isNotEmpty()) "Relays (${global.rows.size})" else "Relays",
-                                            actionLabel = "See all on Relays →",
-                                            onAction = { openScope(SearchScope.Relays) },
-                                        )
-                                        if (global.busy && global.rows.isEmpty()) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            ) {
-                                                CircularProgressIndicator(
-                                                    color = Brand,
-                                                    strokeWidth = 2.dp,
-                                                    modifier = Modifier.size(15.dp),
-                                                )
-                                                Text("Asking other relays…", color = Dim, fontSize = 13.sp)
-                                            }
-                                        } else {
-                                            Column(
-                                                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-                                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                global.rows.take(3).forEach { row ->
-                                                    RelayHitCard(
-                                                        row = row,
-                                                        onPlay = { model.openUriOrKey(row.magnetUrl) },
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Quiet obsidian external search prompt when no external search has run yet
-                            if (!askedUnified && !askedSources && !askedRelays && trimmed.length >= 2) {
-                                if (!hasLibraryHits && creatorSuggestions.isEmpty() && !creatorSuggestBusy) {
-                                    item(key = "top-no-local") {
-                                        Text(
-                                            text = "No matches in your library for \"$trimmed\".",
-                                            color = Dim,
-                                            fontSize = 13.sp,
-                                            modifier = Modifier.padding(horizontal = 20.dp),
-                                        )
-                                    }
-                                }
-                                item(key = "top-external-bar") {
+                            // Single quiet footer row for subtle power-user exploration (Streams, Soulseek & P2P relays)
+                            if (activeQuery.length >= 2) {
+                                item(key = "top-explore-more-row") {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -5497,21 +5373,29 @@ fun SearchScreen(
                                             .clip(CardShape)
                                             .background(CardElevated)
                                             .border(0.75.dp, GlassBorder, CardShape)
+                                            .clickable { openScope(SearchScope.Relays) }
                                             .padding(horizontal = 14.dp, vertical = 12.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        Text(
-                                            text = "Search outside your library",
-                                            color = Ink,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
+                                        Column(
                                             modifier = Modifier.weight(1f),
-                                        )
-                                        SearchCompactActionPill(
-                                            label = "Streams",
-                                            onClick = { model.searchUnifiedExternal(trimmed) },
-                                        )
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Text(
+                                                text = "Explore more",
+                                                color = Ink,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            Text(
+                                                text = "Streams, Soulseek & P2P relays",
+                                                color = Dim,
+                                                fontSize = 12.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                         SearchCompactActionPill(
                                             label = "Sources",
                                             onClick = { openScope(SearchScope.Sources) },
@@ -5522,30 +5406,167 @@ fun SearchScreen(
                                         )
                                     }
                                 }
-                            } else if (
+                            }
+                            if (
                                 !hasLibraryHits &&
                                 catalogItems.isEmpty() &&
                                 !catalogBusy &&
+                                musicCount == 0 &&
+                                !musicBusy &&
                                 creatorSuggestions.isEmpty() &&
                                 !creatorSuggestBusy &&
-                                sourcesCount == 0 &&
-                                relaysCount == 0 &&
-                                unifiedTotalCount == 0 &&
-                                !sourcesBusy &&
-                                !relaysBusy &&
-                                !unifiedBusy
+                                searchExternalVideos.isEmpty() &&
+                                !searchExternalVideosBusy
                             ) {
                                 item(key = "top-empty-all") {
                                     Text(
-                                        text = if (trimmed.length < 2) {
+                                        text = if (activeQuery.length < 2) {
                                             "Type at least two characters to search."
                                         } else {
-                                            "No results found for \"$trimmed\"."
+                                            "No results found for \"$activeQuery\"."
                                         },
                                         color = Dim,
                                         fontSize = 13.sp,
                                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                                     )
+                                }
+                            }
+                        }
+                    }
+
+                    SearchScope.MoviesTv -> {
+                        LazyColumn(
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            contentPadding = PaddingValues(top = 8.dp, bottom = bottomPadding),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            if (catalogBusy && rankedCatalogItems.isEmpty()) {
+                                item(key = "movietv-loading") {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                        Text("Searching movies & TV…", color = Dim, fontSize = 13.sp)
+                                    }
+                                }
+                            } else if (rankedCatalogItems.isEmpty()) {
+                                item(key = "movietv-empty") {
+                                    Text(
+                                        text = "No movies or shows match \"$activeQuery\".",
+                                        color = Dim,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                                    )
+                                }
+                            } else {
+                                items(rankedCatalogItems, key = { "movietv-${it.id}" }) { catItem ->
+                                    Box(Modifier.padding(horizontal = 20.dp)) {
+                                        SearchCatalogTitleRow(
+                                            item = catItem,
+                                            onOpen = {
+                                                focusManager.clearFocus()
+                                                selectedCatalogCinema = catItem.toCinemaDiscoverItem()
+                                            },
+                                            onPlay = {
+                                                focusManager.clearFocus()
+                                                if (catItem.isSeries) {
+                                                    selectedCatalogCinema = catItem.toCinemaDiscoverItem()
+                                                } else {
+                                                    model.playAnyTitle(
+                                                        id = catItem.id,
+                                                        imdbId = catItem.imdbId,
+                                                        type = catItem.type,
+                                                        title = catItem.title,
+                                                        year = catItem.year,
+                                                    )
+                                                }
+                                            },
+                                            onSources = {
+                                                focusManager.clearFocus()
+                                                if (catItem.isSeries) {
+                                                    selectedCatalogCinema = catItem.toCinemaDiscoverItem()
+                                                } else {
+                                                    model.openSourcesPicker(
+                                                        id = catItem.id,
+                                                        imdbId = catItem.imdbId,
+                                                        type = catItem.type,
+                                                        title = catItem.title,
+                                                        year = catItem.year,
+                                                    )
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    SearchScope.Videos -> {
+                        LazyColumn(
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            contentPadding = PaddingValues(top = 8.dp, bottom = bottomPadding),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            if (searchExternalVideosBusy && searchExternalVideos.isEmpty()) {
+                                item(key = "videos-loading") {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                        Text("Searching YouTube, Rumble, Odysee & PeerTube…", color = Dim, fontSize = 13.sp)
+                                    }
+                                }
+                            } else if (searchExternalVideos.isEmpty()) {
+                                item(key = "videos-empty") {
+                                    Text(
+                                        text = "No videos match \"$activeQuery\".",
+                                        color = Dim,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                                    )
+                                }
+                            } else {
+                                itemsIndexed(
+                                    searchExternalVideos,
+                                    key = { idx, item -> "tab-extvid-${item.id}-$idx" },
+                                ) { _, item ->
+                                    val inLib = item.inLibrary ||
+                                        (item.acquireId.isNotBlank() && item.acquireId.lowercase(Locale.ROOT) in libraryIds)
+                                    val isAdding = item.id in submittingIds ||
+                                        (item.acquireId.isNotBlank() && item.acquireId.lowercase(Locale.ROOT) in activeAcquireIds)
+                                    Box(Modifier.padding(horizontal = 20.dp)) {
+                                        SearchExternalVideoCard(
+                                            item = item,
+                                            apiUrl = apiUrl,
+                                            inLibrary = inLib,
+                                            isAdding = isAdding,
+                                            onWatch = {
+                                                model.openExternalVideo(
+                                                    url = item.url,
+                                                    source = item.source,
+                                                    title = item.title,
+                                                )
+                                            },
+                                            onSave = { model.addDiscoverItemToLibrary(item) },
+                                            onOpenCreator = if (item.creatorUrl.isNotBlank() || item.creatorId.isNotBlank()) {
+                                                {
+                                                    model.openCreatorChannel(
+                                                        url = item.creatorUrl,
+                                                        source = item.source,
+                                                        name = item.creatorName,
+                                                        creatorId = item.creatorId,
+                                                    )
+                                                }
+                                            } else {
+                                                null
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -7546,9 +7567,13 @@ private fun TopResultHeroCard(
             onPrimaryClick = { onOpenMusicAlbum(result.album) }
         }
         is UnifiedTopResult.Creator -> {
-            badgeText = "Creator · ${sourceDisplayLabel(result.suggestion.source)}"
+            badgeText = if (result.suggestion.verified) {
+                "${sourceDisplayLabel(result.suggestion.source)} · Verified Creator"
+            } else {
+                "${sourceDisplayLabel(result.suggestion.source)} · Creator"
+            }
             badgeAccent = if (result.suggestion.source == "peartube") Accent else sourceAccentColor(result.suggestion.source)
-            titleText = result.suggestion.name
+            titleText = if (result.suggestion.verified) "${result.suggestion.name} ✓" else result.suggestion.name
             subtitleText = listOfNotNull(
                 result.suggestion.handle.takeIf { it.isNotBlank() },
                 result.suggestion.subscribers.takeIf { it.isNotBlank() },

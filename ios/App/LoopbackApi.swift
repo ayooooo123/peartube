@@ -512,6 +512,26 @@ struct SourceCandidate: Identifiable, Decodable, Hashable {
     var channel: String?
     var thumbnail: String?
 
+    init(
+        source: String,
+        title: String,
+        url: String? = nil,
+        artist: String? = nil,
+        channel: String? = nil,
+        length: Double? = nil,
+        thumbnail: String? = nil
+    ) {
+        self.source = source
+        self.title = title
+        self.url = url
+        self.slots = false
+        self.queue = 0
+        self.length = length
+        self.artist = artist
+        self.channel = channel
+        self.thumbnail = thumbnail
+    }
+
     var id: String {
         if let videoId, !videoId.isEmpty { return "yt:\(videoId)" }
         if let trackId, !trackId.isEmpty { return "sc:\(trackId)" }
@@ -1045,6 +1065,10 @@ struct DiscoverCreator: Codable, Identifiable, Hashable {
     var url: String
     var channelId: String
     var avatar: String
+    var banner: String
+    var description: String
+    var subscriberText: String
+    var verified: Bool
     var followedAt: Double
     var followed: Bool?
 
@@ -1056,7 +1080,7 @@ struct DiscoverCreator: Codable, Identifiable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, source, handle, name, url, channelId, avatar, followedAt, followed
+        case id, source, handle, name, url, channelId, avatar, banner, description, subscriberText, verified, followedAt, followed
     }
 
     init(
@@ -1067,6 +1091,10 @@ struct DiscoverCreator: Codable, Identifiable, Hashable {
         url: String = "",
         channelId: String = "",
         avatar: String = "",
+        banner: String = "",
+        description: String = "",
+        subscriberText: String = "",
+        verified: Bool = false,
         followedAt: Double = 0,
         followed: Bool? = nil
     ) {
@@ -1077,6 +1105,10 @@ struct DiscoverCreator: Codable, Identifiable, Hashable {
         self.url = url
         self.channelId = channelId
         self.avatar = avatar
+        self.banner = banner
+        self.description = description
+        self.subscriberText = subscriberText
+        self.verified = verified
         self.followedAt = followedAt
         self.followed = followed
     }
@@ -1096,6 +1128,10 @@ struct DiscoverCreator: Codable, Identifiable, Hashable {
         self.url = rawUrl
         self.channelId = rawChannelId
         self.avatar = (try? c.decodeIfPresent(String.self, forKey: .avatar)) ?? ""
+        self.banner = (try? c.decodeIfPresent(String.self, forKey: .banner)) ?? ""
+        self.description = (try? c.decodeIfPresent(String.self, forKey: .description)) ?? ""
+        self.subscriberText = (try? c.decodeIfPresent(String.self, forKey: .subscriberText)) ?? ""
+        self.verified = (try? c.decodeIfPresent(Bool.self, forKey: .verified)) ?? false
         self.followedAt = (try? c.decodeIfPresent(FlexibleDouble.self, forKey: .followedAt))?.value ?? 0
         self.followed = try? c.decodeIfPresent(Bool.self, forKey: .followed)
     }
@@ -1336,6 +1372,45 @@ struct DiscoverUnfollowResponse: Codable, Hashable {
     }
 }
 
+struct CreatorChannelPage: Decodable {
+    var creator: DiscoverCreator?
+    var items: [DiscoverItem]
+    var nextCursor: String?
+    var hasMore: Bool
+    var tabs: [String]
+    var errors: [DiscoverFeedError]
+
+    enum CodingKeys: String, CodingKey {
+        case creator, items, nextCursor, hasMore, tabs, errors
+    }
+
+    init(
+        creator: DiscoverCreator? = nil,
+        items: [DiscoverItem] = [],
+        nextCursor: String? = nil,
+        hasMore: Bool = false,
+        tabs: [String] = ["videos"],
+        errors: [DiscoverFeedError] = []
+    ) {
+        self.creator = creator
+        self.items = items
+        self.nextCursor = nextCursor
+        self.hasMore = hasMore
+        self.tabs = tabs
+        self.errors = errors
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.creator = try? c.decodeIfPresent(DiscoverCreator.self, forKey: .creator)
+        self.items = (try? c.decodeIfPresent([DiscoverItem].self, forKey: .items)) ?? []
+        self.nextCursor = try? c.decodeIfPresent(String.self, forKey: .nextCursor)
+        self.hasMore = (try? c.decodeIfPresent(Bool.self, forKey: .hasMore)) ?? false
+        self.tabs = (try? c.decodeIfPresent([String].self, forKey: .tabs)) ?? ["videos"]
+        self.errors = (try? c.decodeIfPresent([DiscoverFeedError].self, forKey: .errors)) ?? []
+    }
+}
+
 private struct DiscoverCreatorsListResponse: Decodable {
     var creators: [DiscoverCreator]
 
@@ -1494,6 +1569,16 @@ struct LoopbackApi {
         return SoulseekSettings.decode(from: data)
     }
 
+    func getRelaySettings() async throws -> RelaySettingsSnapshot {
+        let data = try await requestRaw(method: "GET", path: "v1/settings", body: nil, timeout: 15)
+        return RelaySettingsSnapshot.decode(from: data)
+    }
+
+    func updateRelaySettings(_ payload: [String: Any]) async throws -> RelaySettingsSnapshot {
+        let data = try await requestRaw(method: "PUT", path: "v1/settings", body: payload, timeout: 20)
+        return RelaySettingsSnapshot.decode(from: data)
+    }
+
     // MARK: - Discover v2
 
     func listDiscoverCreators() async throws -> [DiscoverCreator] {
@@ -1548,6 +1633,21 @@ struct LoopbackApi {
         return try decode(DiscoverFeed.self, from: data)
     }
 
+    func creatorChannel(
+        url: String,
+        source: String? = nil,
+        creatorId: String? = nil,
+        tab: String? = nil,
+        cursor: String? = nil
+    ) async throws -> CreatorChannelPage {
+        var payload: [String: Any] = ["url": url]
+        if let source, !source.isEmpty { payload["source"] = source }
+        if let creatorId, !creatorId.isEmpty { payload["creatorId"] = creatorId }
+        if let tab, !tab.isEmpty { payload["tab"] = tab }
+        if let cursor, !cursor.isEmpty { payload["cursor"] = cursor }
+        return try await postJSON("v1/discover/channel", body: payload, timeout: 45)
+    }
+
     func browseDiscover(
         query: String,
         sources: [String] = ["youtube", "soundcloud", "rumble"],
@@ -1559,6 +1659,30 @@ struct LoopbackApi {
             "limit": limit
         ]
         return try await postJSON("v1/discover/browse", body: payload, timeout: 45)
+    }
+
+    func watchDiscover(
+        url: String,
+        source: String,
+        audioOnly: Bool = false
+    ) async throws -> (streamUrl: String, title: String) {
+        let payload: [String: Any] = [
+            "url": url,
+            "source": source,
+            "audioOnly": audioOnly
+        ]
+        let data = try await requestRaw(method: "POST", path: "v1/discover/watch", body: payload, timeout: 45)
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw AppFailure("Unexpected response from stream resolver.")
+        }
+        let rawStream = obj["streamUrl"] as? String ?? ""
+        let resolved = resolveStreamURL(rawStream)
+        guard !resolved.isEmpty else {
+            let errMsg = obj["error"] as? String ?? "No playable stream URL returned."
+            throw AppFailure(errMsg)
+        }
+        let title = obj["title"] as? String ?? ""
+        return (resolved, title)
     }
 
     // MARK: - Transport

@@ -87,15 +87,6 @@ pub enum WatchKind {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WatchViewMode {
-    #[default]
-    Rows,
-    Tonight,
-    Store,
-    Channels,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NetworkTab {
     #[default]
     Globe,
@@ -273,6 +264,14 @@ pub enum DiscoverItemStatus {
     InLibrary,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChannelSort {
+    #[default]
+    Newest,
+    MostViewed,
+    Longest,
+}
+
 pub struct PearTube {
     pub settings: Settings,
     pub status: Option<Status>,
@@ -308,10 +307,6 @@ pub struct PearTube {
     pub listen_saved_only: bool,
     pub watch_saved_only: bool,
     pub watch_source_filter: Option<String>,
-    pub watch_view: WatchViewMode,
-    pub watch_surprise_key: Option<String>,
-    pub watch_cover_key: Option<String>,
-    pub watch_az_letter: Option<char>,
     pub last_room_was_watch: bool,
     pub track_sort: (TrackSortCol, bool),
     pub track_durations: HashMap<String, u64>,
@@ -319,7 +314,6 @@ pub struct PearTube {
     pub net_down_hist: VecDeque<u64>,
     pub net_up_hist: VecDeque<u64>,
     pub net_phase: f32,
-    surprise_salt: u64,
     _net_poll: Task<()>,
     pub artist_show_all: HashSet<String>,
     pub add_modal: Option<AddModalForm>,
@@ -352,6 +346,8 @@ pub struct PearTube {
     pub discover_creator_filter: Option<String>,
     pub discover_active_topic: Option<String>,
     pub discover_thumbs: HashMap<String, Arc<Image>>,
+    discover_thumbs_touched: HashMap<String, u64>,
+    discover_thumbs_seq: u64,
     pub(crate) discover_thumbs_pending: HashSet<String>,
     pub(crate) discover_thumbs_failed: HashMap<String, Instant>,
     discover_clear_input: bool,
@@ -361,15 +357,25 @@ pub struct PearTube {
     pub ext_video_error: Option<SharedString>,
     pub ext_video_quality: Option<String>,
     pub ext_video_desc_expanded: bool,
+    pub ext_video_return_channel: Option<(String, String, String)>,
     pub(crate) ext_video_seq: u64,
     pub ext_channel: Option<DiscoverChannelResult>,
     pub ext_channel_loading: bool,
+    pub ext_channel_loading_more: bool,
     pub ext_channel_error: Option<SharedString>,
+    pub ext_channel_tab: String,
+    pub ext_channel_sort: ChannelSort,
+    pub ext_channel_filter: Entity<InputState>,
+    _ext_channel_filter: Subscription,
     pub(crate) ext_channel_seq: u64,
     pub search_video_browse_query: String,
     pub search_video_browse: Option<DiscoverBrowseResult>,
     pub search_video_browse_loading: bool,
     search_video_browse_seq: u64,
+    pub search_tab: DesktopSearchTab,
+    pub search_effective_query: String,
+    pub search_corrected_from: Option<String>,
+    search_spell_seq: u64,
     pub external_catalog: ExternalCatalogState,
     pub sources_picker: Option<SourcesPickerState>,
     pub external_play_busy: bool,
@@ -494,7 +500,69 @@ fn vault_enc_exists_on_disk(settings: &Settings) -> bool {
     folders.into_iter().any(|f| trackers.join(f).join("vault.enc").exists())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DesktopSearchTab {
+    #[default]
+    All,
+    MoviesTv,
+    Videos,
+    Creators,
+    Library,
+    More,
+}
+
 impl PearTube {
+    pub fn run_search_query(&mut self, raw: String, allow_autocorrect: bool, cx: &mut Context<Self>) {
+        let q = raw.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.detail = None;
+        self.room = Room::Search;
+        self.search_tab = DesktopSearchTab::All;
+        self.search_corrected_from = None;
+        self.search_effective_query = q.clone();
+        self.search_spell_seq = self.search_spell_seq.wrapping_add(1);
+        let seq = self.search_spell_seq;
+
+        let should_spellcheck =
+            allow_autocorrect && !self.is_p2p_only_metadata() && q.len() >= 4 && !q.starts_with('@');
+        if !should_spellcheck {
+            self.dispatch_search_backends(q, cx);
+            return;
+        }
+        cx.notify();
+        let probe_q = q.clone();
+        cx.spawn(async move |this, cx| {
+            let corrected = run_blocking(move || crate::api::fetch_spelling_correction(&probe_q))
+                .await
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |this, cx| {
+                if this.search_spell_seq != seq {
+                    return;
+                }
+                if let Some(fixed) = corrected {
+                    this.search_corrected_from = Some(q);
+                    this.search_effective_query = fixed.clone();
+                    this.dispatch_search_backends(fixed, cx);
+                } else {
+                    this.dispatch_search_backends(q, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn dispatch_search_backends(&mut self, q: String, cx: &mut Context<Self>) {
+        self.search_global(q.clone(), cx);
+        self.search_sources(q.clone(), cx);
+        self.search_discover_videos(q.clone(), cx);
+        self.search_external_catalog(q.clone(), cx);
+        self.search_unified_external(q, cx);
+        cx.notify();
+    }
+
     fn handle_search_enter(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
         let trimmed = raw.trim();
         if let Some(target) = unwrap_peartube_add(trimmed) {
@@ -515,14 +583,7 @@ impl PearTube {
                 self.search.update(cx, |inp, cx| inp.set_value("", window, cx));
                 self.open_uri_or_key(uri, cx);
             } else if !trimmed.is_empty() {
-                self.detail = None;
-                self.room = Room::Search;
-                let q = trimmed.to_string();
-                self.search_global(q.clone(), cx);
-                self.search_sources(q.clone(), cx);
-                self.search_discover_videos(q.clone(), cx);
-                self.search_external_catalog(q.clone(), cx);
-                self.search_unified_external(q, cx);
+                self.run_search_query(trimmed.to_string(), true, cx);
             }
         }
     }
@@ -533,6 +594,8 @@ struct AppInputs {
     search_sub: Subscription,
     track_filter: Entity<InputState>,
     track_filter_sub: Subscription,
+    ext_channel_filter: Entity<InputState>,
+    ext_channel_filter_sub: Subscription,
     discover_follow_input: Entity<InputState>,
     discover_follow_sub: Subscription,
     discover_music_input: Entity<InputState>,
@@ -570,6 +633,15 @@ impl PearTube {
                 cx.notify();
             }
         });
+
+        let ext_channel_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter channel videos…"));
+        let ext_channel_filter_sub =
+            cx.subscribe_in(&ext_channel_filter, window, |_this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
 
         let discover_follow_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -650,6 +722,8 @@ impl PearTube {
             search_sub,
             track_filter,
             track_filter_sub,
+            ext_channel_filter,
+            ext_channel_filter_sub,
             discover_follow_input,
             discover_follow_sub,
             discover_music_input,
@@ -714,10 +788,6 @@ impl PearTube {
             listen_saved_only: false,
             watch_saved_only: false,
             watch_source_filter: None,
-            watch_view: WatchViewMode::Rows,
-            watch_surprise_key: None,
-            watch_cover_key: None,
-            watch_az_letter: None,
             last_room_was_watch: false,
             track_sort: (TrackSortCol::Order, true),
             track_durations: HashMap::new(),
@@ -725,7 +795,6 @@ impl PearTube {
             net_down_hist: VecDeque::with_capacity(40),
             net_up_hist: VecDeque::with_capacity(40),
             net_phase: 0.6,
-            surprise_salt: 1,
             _net_poll: cx.spawn(async move |this, cx| poll_network_status(this, cx).await),
             artist_show_all: HashSet::new(),
             add_modal: None,
@@ -758,6 +827,8 @@ impl PearTube {
             discover_creator_filter: None,
             discover_active_topic: None,
             discover_thumbs: HashMap::new(),
+            discover_thumbs_touched: HashMap::new(),
+            discover_thumbs_seq: 0,
             discover_thumbs_pending: HashSet::new(),
             discover_thumbs_failed: HashMap::new(),
             discover_clear_input: false,
@@ -767,15 +838,25 @@ impl PearTube {
             ext_video_error: None,
             ext_video_quality: None,
             ext_video_desc_expanded: false,
+            ext_video_return_channel: None,
             ext_video_seq: 0,
             ext_channel: None,
             ext_channel_loading: false,
+            ext_channel_loading_more: false,
             ext_channel_error: None,
+            ext_channel_tab: "videos".to_string(),
+            ext_channel_sort: ChannelSort::Newest,
+            ext_channel_filter: inputs.ext_channel_filter,
+            _ext_channel_filter: inputs.ext_channel_filter_sub,
             ext_channel_seq: 0,
             search_video_browse_query: String::new(),
             search_video_browse: None,
             search_video_browse_loading: false,
             search_video_browse_seq: 0,
+            search_tab: DesktopSearchTab::All,
+            search_effective_query: String::new(),
+            search_corrected_from: None,
+            search_spell_seq: 0,
             external_catalog: ExternalCatalogState::default(),
             sources_picker: None,
             external_play_busy: false,
@@ -868,29 +949,97 @@ impl PearTube {
         self.discover_thumbs_failed.insert(key, Instant::now());
     }
 
+    fn active_pinned_thumbs(&self) -> HashSet<String> {
+        let mut pinned = HashSet::new();
+        let mut pin = |s: &str| {
+            if !s.is_empty() {
+                pinned.insert(s.to_string());
+            }
+        };
+        for c in &self.discover_creators {
+            pin(&c.avatar);
+        }
+        if let Some(b) = self.search_video_browse.as_ref() {
+            for c in &b.creators {
+                pin(&c.avatar);
+            }
+            for it in &b.items {
+                pin(&it.thumbnail);
+            }
+        }
+        if let Some(b) = self.discover_browse.as_ref() {
+            for c in &b.creators {
+                pin(&c.avatar);
+            }
+            for it in &b.items {
+                pin(&it.thumbnail);
+            }
+        }
+        if let Some(f) = self.discover_feed.as_ref() {
+            for c in &f.creators {
+                pin(&c.avatar);
+            }
+            for it in &f.items {
+                pin(&it.thumbnail);
+            }
+        }
+        if let Some(ch) = self.ext_channel.as_ref() {
+            pin(&ch.creator.avatar);
+            pin(&ch.creator.banner);
+            for it in &ch.items {
+                pin(&it.thumbnail);
+            }
+        }
+        if let Some(v) = self.ext_video.as_ref() {
+            pin(&v.thumbnail);
+            pin(&v.creator.avatar);
+            for it in &v.related {
+                pin(&it.thumbnail);
+            }
+        }
+        pinned
+    }
+
     pub(crate) fn store_thumb(&mut self, key: String, img: Arc<Image>) {
-        const MAX_THUMBS: usize = 1024;
+        const MAX_THUMBS: usize = 2048;
         self.discover_thumbs_failed.remove(&key);
         if self.discover_thumbs.len() >= MAX_THUMBS && !self.discover_thumbs.contains_key(&key) {
-            // Evict non-library thumbnails first so browsing Discover never wipes library posters or album covers.
-            let non_library: Vec<String> = self
+            let pinned = self.active_pinned_thumbs();
+            // Evict oldest unpinned non-library thumbnails first so active search/channel
+            // avatars never disappear while browsing or while library posters finish loading.
+            let mut non_library: Vec<(u64, String)> = self
                 .discover_thumbs
                 .keys()
-                .filter(|k| !k.starts_with("poster:") && !k.starts_with("backdrop:") && !k.starts_with("album:"))
-                .take(128)
-                .cloned()
+                .filter(|k| {
+                    !pinned.contains(k.as_str())
+                        && !k.starts_with("poster:")
+                        && !k.starts_with("backdrop:")
+                        && !k.starts_with("album:")
+                })
+                .map(|k| (self.discover_thumbs_touched.get(k).copied().unwrap_or(0), k.clone()))
                 .collect();
+            non_library.sort_by_key(|(seq, _)| *seq);
             if !non_library.is_empty() {
-                for k in non_library {
+                for (_, k) in non_library.into_iter().take(128) {
                     self.discover_thumbs.remove(&k);
+                    self.discover_thumbs_touched.remove(&k);
                 }
             } else {
-                let any: Vec<String> = self.discover_thumbs.keys().take(128).cloned().collect();
-                for k in any {
+                let mut unpinned: Vec<(u64, String)> = self
+                    .discover_thumbs
+                    .keys()
+                    .filter(|k| !pinned.contains(k.as_str()))
+                    .map(|k| (self.discover_thumbs_touched.get(k).copied().unwrap_or(0), k.clone()))
+                    .collect();
+                unpinned.sort_by_key(|(seq, _)| *seq);
+                for (_, k) in unpinned.into_iter().take(128) {
                     self.discover_thumbs.remove(&k);
+                    self.discover_thumbs_touched.remove(&k);
                 }
             }
         }
+        self.discover_thumbs_seq = self.discover_thumbs_seq.wrapping_add(1);
+        self.discover_thumbs_touched.insert(key.clone(), self.discover_thumbs_seq);
         self.discover_thumbs.insert(key, img);
     }
 
@@ -922,7 +1071,6 @@ impl PearTube {
             self.stop_music_preview(cx);
         }
         self.detail = None;
-        self.watch_cover_key = None;
         self.room = room;
         self.screen = Screen::List;
         if !(self.vault.configured && self.vault.locked) {
@@ -953,16 +1101,6 @@ impl PearTube {
         cx.notify();
     }
 
-    pub fn set_watch_view(&mut self, mode: WatchViewMode, cx: &mut Context<Self>) {
-        self.watch_view = mode;
-        self.watch_cover_key = None;
-        self.detail = None;
-        if !matches!(self.room, Room::Watch(_)) {
-            self.room = Room::Watch(WatchKind::All);
-        }
-        cx.notify();
-    }
-
     pub fn record_status_sample(&mut self, status: Status) {
         const MAX_SAMPLES: usize = 40;
         if self.net_down_hist.len() >= MAX_SAMPLES {
@@ -974,75 +1112,6 @@ impl PearTube {
         self.net_down_hist.push_back(status.down_bps);
         self.net_up_hist.push_back(status.up_bps);
         self.status = Some(status);
-    }
-
-    pub fn pick_surprise_video(&self, exclude_key: Option<&str>, salt: u64) -> Option<VideoTile> {
-        let all: Vec<&VideoTile> = self
-            .catalog
-            .movies
-            .iter()
-            .chain(self.catalog.series.iter())
-            .chain(self.catalog.clips.iter())
-            .collect();
-        if all.is_empty() {
-            return None;
-        }
-        let is_unwatched = |tile: &&VideoTile| -> bool {
-            !tile
-                .items
-                .iter()
-                .any(|i| watch_progress_for(&self.watch_history, &i.entry).is_some())
-        };
-        let not_excluded = |tile: &&VideoTile| -> bool {
-            exclude_key.is_none_or(|ex| tile.key != ex)
-        };
-        let mut pool: Vec<&VideoTile> = all
-            .iter()
-            .copied()
-            .filter(|t| t.saved > 0 && is_unwatched(t) && not_excluded(t))
-            .collect();
-        if pool.is_empty() {
-            pool = all
-                .iter()
-                .copied()
-                .filter(|t| is_unwatched(t) && not_excluded(t))
-                .collect();
-        }
-        if pool.is_empty() {
-            pool = all.iter().copied().filter(not_excluded).collect();
-        }
-        if pool.is_empty() {
-            pool = all;
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let mixed = nanos
-            .wrapping_add(salt.wrapping_mul(0x9e37_79b9_7f4a_7c15))
-            .wrapping_mul(0x2545_f491_4f6c_dd1d);
-        let idx = (mixed as usize) % pool.len();
-        pool.get(idx).map(|t| (*t).clone())
-    }
-
-    pub fn roll_surprise_video(&mut self, cx: &mut Context<Self>) {
-        self.surprise_salt = self.surprise_salt.wrapping_add(1);
-        let prev = self.watch_surprise_key.clone();
-        self.watch_surprise_key = self
-            .pick_surprise_video(prev.as_deref(), self.surprise_salt)
-            .map(|t| t.key);
-        cx.notify();
-    }
-
-    pub fn play_something(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.surprise_salt = self.surprise_salt.wrapping_add(1);
-        let picked = self.pick_surprise_video(None, self.surprise_salt);
-        if let Some(tile) = picked {
-            self.watch_surprise_key = Some(tile.key.clone());
-            if let Some(item) = tile.items.first() {
-                self.activate_entry(item.entry.clone(), None, window, cx);
-            }
-        }
     }
 
     pub fn open_detail(&mut self, detail: DetailView, cx: &mut Context<Self>) {
@@ -1068,14 +1137,8 @@ impl PearTube {
         if q.is_empty() {
             return;
         }
-        self.detail = None;
-        self.room = Room::Search;
         self.search.update(cx, |inp, cx| inp.set_value(q.clone(), window, cx));
-        self.search_global(q.clone(), cx);
-        self.search_sources(q.clone(), cx);
-        self.search_discover_videos(q.clone(), cx);
-        self.search_external_catalog(q, cx);
-        cx.notify();
+        self.run_search_query(q, true, cx);
     }
 
     pub fn open_add_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3204,7 +3267,7 @@ impl PearTube {
             }
             self.discover_thumbs_pending.insert(path.clone());
             to_fetch.push(path);
-            if to_fetch.len() >= 48 {
+            if to_fetch.len() >= 120 {
                 break;
             }
         }
@@ -3212,34 +3275,57 @@ impl PearTube {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let fetched = run_blocking(move || {
-                let mut results = Vec::with_capacity(to_fetch.len());
-                for path in to_fetch {
-                    let img = client.get_bytes(&path).ok().and_then(|bytes| {
-                        let fmt = detect_image_format(&bytes)?;
-                        Some(Arc::new(Image::from_bytes(fmt, bytes)))
+            for chunk in to_fetch.chunks(6) {
+                let batch = chunk.to_vec();
+                let client_chunk = client.clone();
+                let fetched = run_blocking(move || {
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = batch
+                            .iter()
+                            .map(|path| {
+                                let p = path.clone();
+                                let c = client_chunk.clone();
+                                s.spawn(move || {
+                                    let img = c.get_bytes(&p).ok().and_then(|bytes| {
+                                        let fmt = detect_image_format(&bytes)?;
+                                        Some(Arc::new(Image::from_bytes(fmt, bytes)))
+                                    });
+                                    (p, img)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .await;
+                let Ok(results) = fetched else {
+                    let _ = this.update(cx, |this, _| {
+                        for p in &to_fetch {
+                            this.discover_thumbs_pending.remove(p);
+                        }
                     });
-                    results.push((path, img));
-                }
-                results
-            })
-            .await;
-            let Ok(results) = fetched else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                let mut changed = false;
-                for (path, maybe_img) in results {
-                    this.discover_thumbs_pending.remove(&path);
-                    if let Some(img) = maybe_img {
-                        this.store_thumb(path, img);
-                        changed = true;
+                    break;
+                };
+                let updated = this.update(cx, |this, cx| {
+                    let mut changed = false;
+                    for (path, maybe_img) in results {
+                        this.discover_thumbs_pending.remove(&path);
+                        if let Some(img) = maybe_img {
+                            this.store_thumb(path, img);
+                            changed = true;
+                        }
                     }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
                 }
-                if changed {
-                    cx.notify();
-                }
-            });
+            }
         })
         .detach();
     }
@@ -4087,6 +4173,11 @@ impl PearTube {
                 })
                 .await;
                 let Ok(results) = fetched else {
+                    let _ = this.update(cx, |this, _| {
+                        for p in &to_fetch {
+                            this.discover_thumbs_pending.remove(p);
+                        }
+                    });
                     break;
                 };
                 let updated = this.update(cx, |this, cx| {
@@ -4197,7 +4288,6 @@ impl PearTube {
         self.add_modal = None;
         self.cast_modal = None;
         self.hood_open = false;
-        self.watch_cover_key = None;
         self.reset_video_queue_state();
     }
 
@@ -5985,7 +6075,7 @@ impl PearTube {
             .is_some_and(|idx| idx + 1 < self.video_queue.len())
     }
 
-    fn reset_video_queue_state(&mut self) {
+    pub(crate) fn reset_video_queue_state(&mut self) {
         self.video_queue.clear();
         self.video_queue_index = None;
         self.video_queue_shuffle = false;
@@ -6564,7 +6654,6 @@ impl PearTube {
         self.cast_modal = None;
         self.add_modal = None;
         self.sources_picker = None;
-        self.watch_cover_key = None;
         self.last_room_was_watch = true;
 
         if self.music_queue.has_list() && (self.music_is_playing() || self.music_audio.is_open()) {
@@ -7588,15 +7677,17 @@ fn stream_entry_to_downloads(
 }
 
 fn collect_discover_thumbs(creators: &[DiscoverCreator], items: &[DiscoverItem]) -> Vec<String> {
+    let mut seen = HashSet::new();
     let mut paths = Vec::new();
-    for item in items {
-        if item.thumbnail.starts_with("/v1/") {
-            paths.push(item.thumbnail.clone());
+    // Queue creator avatars first so channel profile images appear in the very first chunk.
+    for creator in creators {
+        if creator.avatar.starts_with("/v1/") && seen.insert(creator.avatar.clone()) {
+            paths.push(creator.avatar.clone());
         }
     }
-    for creator in creators {
-        if creator.avatar.starts_with("/v1/") {
-            paths.push(creator.avatar.clone());
+    for item in items {
+        if item.thumbnail.starts_with("/v1/") && seen.insert(item.thumbnail.clone()) {
+            paths.push(item.thumbnail.clone());
         }
     }
     paths
@@ -7662,10 +7753,6 @@ impl Render for PearTube {
             .sources_picker
             .as_ref()
             .map(|picker| self.render_sources_picker_modal(picker, cx).into_any_element());
-        let cover_popup = self
-            .watch_cover_key
-            .as_deref()
-            .and_then(|key| self.render_watch_cover_modal(key, cx).map(IntoElement::into_any_element));
         let migration_popup = self
             .pending_local_migration
             .as_ref()
@@ -7719,9 +7806,6 @@ impl Render for PearTube {
                         this.close_add_modal(cx);
                     } else if this.sources_picker.is_some() {
                         this.close_sources_picker(cx);
-                    } else if this.watch_cover_key.is_some() {
-                        this.watch_cover_key = None;
-                        cx.notify();
                     } else if matches!(this.screen, Screen::Welcome) {
                         match this.welcome_mode {
                             WelcomeMode::ShowRecoveryPhrase => this.cancel_new_channel_onboarding(cx),
@@ -7826,7 +7910,6 @@ impl Render for PearTube {
                     .min_h_0()
                     .when(!is_video, |d| d.bg(rgb(BG)))
                     .child(screen)
-                    .when_some(cover_popup, |this, popup| this.child(popup))
                     .when_some(add_popup, |this, popup| this.child(popup))
                     .when_some(sources_popup, |this, popup| this.child(popup))
                     .when_some(cast_popup, |this, popup| this.child(popup))

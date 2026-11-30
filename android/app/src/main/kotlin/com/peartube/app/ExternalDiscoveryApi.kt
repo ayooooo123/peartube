@@ -44,6 +44,7 @@ data class CreatorSuggestion(
     val avatarUrl: String,
     val url: String,
     val source: String = "youtube",
+    val verified: Boolean = false,
     val peartubeChannel: DiscoveredSource? = null,
 )
 
@@ -440,6 +441,23 @@ fun imdbBackdropUrl(imdb: String?): String? {
     return "https://images.metahub.space/background/medium/$tt/img"
 }
 
+fun imdbHeroBackdropUrl(imdb: String?): String? {
+    val tt = extractImdbId(imdb) ?: return null
+    ExternalDiscoveryApi.cachedImdbBackdropUrl(tt)?.let { return it }
+    if (ExternalDiscoveryApi.isFailClosed()) {
+        return ExternalDiscoveryApi.localLegacyArtUrl(tt, isBackdrop = true)
+    }
+    return "https://images.metahub.space/background/large/$tt/img"
+}
+
+fun imdbLogoUrl(imdb: String?): String? {
+    val tt = extractImdbId(imdb) ?: return null
+    if (ExternalDiscoveryApi.isFailClosed()) {
+        return ExternalDiscoveryApi.localLegacyArtUrl(tt, kind = "logo")
+    }
+    return "https://images.metahub.space/logo/medium/$tt/img"
+}
+
 /**
  * 2-tier (in-memory LRU + persistent disk) cache and allowlisted HTTPS bitmap fetcher for
  * movie/series posters, backdrops, creator avatars, and album covers.
@@ -466,7 +484,21 @@ object ExternalImageCache {
         "tmdb.org",
         "image.tmdb.org",
         "media-amazon.com",
+        "fanart.tv",
+        "thetvdb.com",
         "dzcdn.net",
+        "deezer.com",
+        "rumble.cloud",
+        "rumble.com",
+        "rmbl.ws",
+        "1a-1791.com",
+        "odycdn.com",
+        "spee.ch",
+        "bcbits.com",
+        "discogs.com",
+        "scdn.co",
+        "lastfm.freetls.fastly.net",
+        "musicbrainz.org",
     )
 
     fun init(context: Context) {
@@ -567,12 +599,16 @@ object ExternalImageCache {
                     connectTimeout = 5_000
                     readTimeout = 8_000
                     instanceFollowRedirects = false
-                    setRequestProperty("Accept", "image/*")
+                    setRequestProperty(
+                        "User-Agent",
+                        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+                    )
+                    setRequestProperty("Accept", "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8")
                 }
                 val code = conn.responseCode
                 if (code in 300..399) {
                     val location = conn.getHeaderField("Location")?.trim().orEmpty()
-                    if (location.isEmpty() || redirects >= 3) {
+                    if (location.isEmpty() || redirects >= 5) {
                         failedUrls[url] = System.currentTimeMillis()
                         return@withContext null
                     }
@@ -772,9 +808,11 @@ object ExternalDiscoveryApi {
 
     fun cachedImdbBackdropUrl(tt: String): String? = imdbBackdropUrlCache[tt]?.takeIf { it.isNotEmpty() }
 
-    internal fun localLegacyArtUrl(tt: String, isBackdrop: Boolean): String? {
+    internal fun localLegacyArtUrl(tt: String, isBackdrop: Boolean): String? =
+        localLegacyArtUrl(tt, kind = if (isBackdrop) "backdrop" else "poster")
+
+    internal fun localLegacyArtUrl(tt: String, kind: String): String? {
         val base = localApiBaseUrl ?: return null
-        val kind = if (isBackdrop) "backdrop" else "poster"
         return "$base/v1/$kind/$tt"
     }
 
@@ -3073,7 +3111,7 @@ object ExternalDiscoveryApi {
         }
 
         val cleanArtist = extractPrimaryArtist(artist)
-        val cleanAlbum = album.trim()
+        val cleanAlbum = stripAlbumEditionTags(album).ifBlank { album.trim() }
         val term = listOf(cleanArtist, cleanAlbum).filter { it.isNotBlank() }.joinToString(" ")
         if (term.length < 2) return@withContext null
 
@@ -3140,6 +3178,32 @@ object ExternalDiscoveryApi {
             resolved = dzBody?.let { pickBestDeezerAlbumArt(it, cleanArtist, cleanAlbum) }.orEmpty()
         }
 
+        // Fall back to Deezer track search for singles / EPs / SoundCloud-sourced tracks.
+        if (resolved.isEmpty()) {
+            val dzTrackBody = httpGetText(
+                url = "https://api.deezer.com/search/track?q=$encoded&limit=6",
+                headers = mapOf("Accept" to "application/json"),
+            )
+            resolved = dzTrackBody?.let { parseDeezerTrackAlbumMeta(it, cleanArtist, cleanAlbum)?.artUrl }.orEmpty()
+        }
+
+        // Fall back to MusicBrainz release-group -> Cover Art Archive for indie/archive releases.
+        if (resolved.isEmpty() && cleanAlbum.isNotEmpty()) {
+            val mbQ = if (cleanArtist.isEmpty()) {
+                "releasegroup:\"$cleanAlbum\""
+            } else {
+                "releasegroup:\"$cleanAlbum\" AND artist:\"$cleanArtist\""
+            }
+            val mbBody = httpGetText(
+                url = "https://musicbrainz.org/ws/2/release-group/?query=${URLEncoder.encode(mbQ, "UTF-8")}&fmt=json&limit=5",
+                headers = mapOf(
+                    "Accept" to "application/json",
+                    "User-Agent" to "PearTube/0.5 (https://github.com/ayooooo123/peartube)",
+                ),
+            )
+            resolved = mbBody?.let { pickBestMusicBrainzReleaseGroupCover(it, cleanArtist, cleanAlbum) }.orEmpty()
+        }
+
         // Fall back to YouTube Music album/song search when iTunes & Deezer miss.
         if (resolved.isEmpty()) {
             val ytm = searchYouTubeMusic(term)
@@ -3177,6 +3241,75 @@ object ExternalDiscoveryApi {
         }
         albumArtNegativeCache[key] = System.currentTimeMillis()
         null
+    }
+
+    internal fun stripAlbumEditionTags(raw: String): String {
+        var cur = raw.trim()
+        val noiseKeys = listOf(
+            "soundcloud", "youtube", "rumble", "flac", "mp3", "aac", "opus", "24bit",
+            "remaster", "deluxe", "expanded", "explicit", "clean", "bonus", "edition",
+            "anniversary", "special", "standard", "complete", "soundtrack", "original", "version",
+        )
+        while (true) {
+            val trimmed = cur.trimEnd()
+            val next = when {
+                trimmed.endsWith("]") && trimmed.lastIndexOf('[') > 0 -> {
+                    val idx = trimmed.lastIndexOf('[')
+                    val tag = trimmed.substring(idx + 1, trimmed.length - 1).lowercase(Locale.ROOT)
+                    if (noiseKeys.any { tag.contains(it) }) trimmed.substring(0, idx).trimEnd() else null
+                }
+                trimmed.endsWith(")") && trimmed.lastIndexOf('(') > 0 -> {
+                    val idx = trimmed.lastIndexOf('(')
+                    val tag = trimmed.substring(idx + 1, trimmed.length - 1).lowercase(Locale.ROOT)
+                    if (noiseKeys.any { tag.contains(it) }) trimmed.substring(0, idx).trimEnd() else null
+                }
+                else -> null
+            }
+            if (next != null && next.isNotEmpty() && next.length < cur.length) {
+                cur = next
+            } else {
+                break
+            }
+        }
+        return cur
+    }
+
+    internal fun pickBestMusicBrainzReleaseGroupCover(body: String, artist: String, album: String): String? {
+        return try {
+            val root = JSONObject(body)
+            val rgs = root.optJSONArray("release-groups") ?: return null
+            val targetAlbum = fold(album)
+            val targetArtist = fold(artist)
+            for (i in 0 until rgs.length()) {
+                val rg = rgs.optJSONObject(i) ?: continue
+                if (rg.optInt("score", 0) < 70) continue
+                val rgId = rg.optString("id").trim()
+                if (rgId.length != 36) continue
+                val rgTitle = fold(rg.optString("title"))
+                if (targetAlbum.isNotEmpty() &&
+                    rgTitle != targetAlbum &&
+                    !rgTitle.contains(targetAlbum) &&
+                    !targetAlbum.contains(rgTitle)
+                ) {
+                    continue
+                }
+                val rgArtist = fold(rg.optJSONArray("artist-credit")?.optJSONObject(0)?.optString("name").orEmpty())
+                if (targetArtist.isNotEmpty() &&
+                    rgArtist.isNotEmpty() &&
+                    rgArtist != targetArtist &&
+                    !rgArtist.contains(targetArtist) &&
+                    !targetArtist.contains(rgArtist)
+                ) {
+                    continue
+                }
+                val candidate = "https://coverartarchive.org/release-group/$rgId/front-500"
+                if (ExternalImageCache.isAllowedUrl(candidate)) return candidate
+            }
+            null
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            null
+        }
     }
 
     internal fun pickBestDeezerAlbumArt(body: String, artist: String, album: String): String? {
@@ -3286,6 +3419,41 @@ object ExternalDiscoveryApi {
         val b = fold(album)
         if (b.isEmpty()) return null
         return "$a|$b"
+    }
+
+    /**
+     * Fast pre-flight spelling correction via YouTube/Google Suggest.
+     * Skipped when [failClosedMeta] (`p2pOnlyMetadata`) is active.
+     * Returns a corrected query only when [SearchRanking.isSpellingCorrection] validates it as
+     * a real typo fix (e.g. "nivk fuentes" -> "nick fuentes"), never a longer completion.
+     */
+    suspend fun fetchSpellingCorrection(rawQuery: String): String? = withContext(Dispatchers.IO) {
+        if (failClosedMeta) return@withContext null
+        val trimmed = rawQuery.trim()
+        if (trimmed.length < 4 || trimmed.length > 80 || trimmed.startsWith("@") || isSearchLink(trimmed)) {
+            return@withContext null
+        }
+        try {
+            val encoded = URLEncoder.encode(trimmed, "UTF-8")
+            val url = "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=$encoded"
+            val body = httpGetText(
+                url = url,
+                headers = mapOf("Accept" to "application/json"),
+            ) ?: return@withContext null
+            val arr = JSONArray(body)
+            val suggestions = arr.optJSONArray(1) ?: return@withContext null
+            val cap = minOf(suggestions.length(), 4)
+            for (i in 0 until cap) {
+                val cand = suggestions.optString(i).trim()
+                if (SearchRanking.isSpellingCorrection(trimmed, cand)) {
+                    return@withContext cand
+                }
+            }
+            null
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            null
+        }
     }
 
     suspend fun searchCreatorsTypeahead(query: String): List<CreatorSuggestion> = withContext(Dispatchers.IO) {
@@ -3960,6 +4128,20 @@ object ExternalDiscoveryApi {
         }
 
         val avatar = lastThumbnailUrl(r.optJSONObject("thumbnail")?.optJSONArray("thumbnails"))
+        val badges = r.optJSONArray("ownerBadges")
+        var verified = false
+        if (badges != null) {
+            for (i in 0 until badges.length()) {
+                val style = badges.optJSONObject(i)
+                    ?.optJSONObject("metadataBadgeRenderer")
+                    ?.optString("style")
+                    .orEmpty()
+                if (style.contains("VERIFIED", ignoreCase = true)) {
+                    verified = true
+                    break
+                }
+            }
+        }
         return CreatorSuggestion(
             id = if (channelId.isNotEmpty()) "youtube:$channelId" else "youtube:${url.lowercase(Locale.ROOT)}",
             name = name,
@@ -3967,6 +4149,7 @@ object ExternalDiscoveryApi {
             subscribers = subscribers,
             avatarUrl = normalizeThumb(avatar),
             url = url,
+            verified = verified,
             source = "youtube",
         )
     }

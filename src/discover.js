@@ -13,13 +13,14 @@ import {
   searchOdysee,
   searchPeertube
 } from './discover-platforms.js'
+import { searchOdyseeCreators, searchPeertubeCreators, searchRumbleCreatorsViaUbit } from './discover-creators.js'
 import { createDiscoverVideo } from './discover-video.js'
 import { fetchRumbleCreatorItems, resolveRumbleCreatorRecord, searchRumbleViaUbit } from './discover-rumble.js'
 import {
-  BROWSER_HEADERS, DISCOVER_SOURCES, DISCOVER_SOURCE_SET, acquireIdFor, asText,
+  BROWSER_HEADERS, DISCOVER_SOURCES, DISCOVER_SOURCE_SET, THUMB_HEADERS, acquireIdFor, asText,
   browseRowToItem, buildLibraryMatcher, detectSourceFromInput, extractClientId,
   extractScScripts, extractYoutubeChannelId, metaContent, normText,
-  parseYoutubeFeedXml, scArtwork, sha256Hex
+  parseYoutubeFeedXml, scArtwork, sha256Hex, sniffImageMime
 } from './discover-feeds.js'
 
 export { DISCOVER_SOURCES, parseYoutubeFeedXml }
@@ -27,11 +28,11 @@ export { DISCOVER_SOURCES, parseYoutubeFeedXml }
 const MAX_CREATORS = 200
 const FEED_TTL_MS = 10 * 60 * 1000
 const FETCH_TIMEOUT_MS = 12_000
-const THUMB_MAX_BYTES = 512 * 1024
-const THUMB_URLS_MAX = 512
-const THUMB_CACHE_MAX = 256
+const THUMB_MAX_BYTES = 4 * 1024 * 1024
+const THUMB_URLS_MAX = 2048
+const THUMB_CACHE_MAX = 512
 const THUMB_TOKEN = /^[0-9a-f]{20}$/
-const IMAGE_MIME = /^image\/(jpeg|png|webp|gif)\b/i
+const IMAGE_MIME = /^image\/(jpe?g|png|webp|gif)\b/i
 
 function loadSaved (file) {
   if (!existsSync(file)) return []
@@ -422,6 +423,9 @@ export function createDiscover ({
         errors.push({ source: 'rumble', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) })
         return []
       }))
+      tasks.push(searchRumbleCreatorsViaUbit({ query: q, siteOrigin: rumbleSiteOrigin, ubitInfo, registerThumb }).then(list => {
+        directCreators.push(...list); return []
+      }).catch(() => []))
     }
     if (mirrorSources.length && mirror && typeof mirror.searchSources === 'function') {
       tasks.push(mirror.searchSources({ query: q, sources: mirrorSources, limit: cap }).then(r => {
@@ -435,11 +439,17 @@ export function createDiscover ({
       tasks.push(searchOdysee(q, fetchBytes, registerThumb, { limit: cap, apiBase: odyseeApiBase }).catch(err => {
         errors.push({ source: 'odysee', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) }); return []
       }))
+      tasks.push(searchOdyseeCreators(q, fetchBytes, registerThumb, { limit: 6, apiBase: odyseeApiBase }).then(list => {
+        directCreators.push(...list); return []
+      }).catch(() => []))
     }
     if (activeSources.includes('peertube') && typeof fetchBytes === 'function') {
       tasks.push(searchPeertube(q, fetchBytes, registerThumb, { limit: cap }).catch(err => {
         errors.push({ source: 'peertube', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) }); return []
       }))
+      tasks.push(searchPeertubeCreators(q, fetchBytes, registerThumb, { limit: 6 }).then(list => {
+        directCreators.push(...list); return []
+      }).catch(() => []))
     }
     const batches = await Promise.all(tasks)
     const entries = typeof getEntries === 'function' ? await Promise.resolve(getEntries()).catch(() => []) : []
@@ -447,12 +457,15 @@ export function createDiscover ({
     const items = []
     const seenItems = new Set()
     const creatorMap = new Map()
+    const seenCreatorNames = new Set()
     const followedUrls = new Set(creators.map(c => c.url.toLowerCase()))
     const followedNames = new Set(creators.map(c => `${c.source}:${normText(c.name)}`))
     for (const ch of directCreators) {
-      const cKey = `${ch.source}:${normText(ch.name)}`
-      if (!creatorMap.has(cKey)) {
-        creatorMap.set(cKey, { ...ch, followed: followedUrls.has(ch.url.toLowerCase()) || followedNames.has(cKey) })
+      const nameKey = `${ch.source}:${normText(ch.name)}`
+      const dedupKey = ch.channelId ? `${ch.source}:${String(ch.channelId).toLowerCase()}` : nameKey
+      if (!creatorMap.has(dedupKey)) {
+        seenCreatorNames.add(nameKey)
+        creatorMap.set(dedupKey, { ...ch, followed: followedUrls.has(ch.url.toLowerCase()) || followedNames.has(nameKey) })
       }
     }
     for (const batch of batches) {
@@ -462,7 +475,8 @@ export function createDiscover ({
         seenItems.add(item.id)
         items.push(item)
         const cKey = `${item.source}:${normText(item.creatorName)}`
-        if (item.creatorUrl && !creatorMap.has(cKey) && !['YouTube', 'Rumble', 'Odysee', 'PeerTube'].includes(item.creatorName)) {
+        if (item.creatorUrl && !seenCreatorNames.has(cKey) && !['YouTube', 'Rumble', 'Odysee', 'PeerTube'].includes(item.creatorName)) {
+          seenCreatorNames.add(cKey)
           creatorMap.set(cKey, {
             id: item.creatorId, source: item.source, handle: '', name: item.creatorName, url: item.creatorUrl,
             channelId: '', avatar: item.thumbnail, followedAt: 0,
@@ -471,7 +485,7 @@ export function createDiscover ({
         }
       }
     }
-    return { query: q, sources: activeSources, creators: [...creatorMap.values()].slice(0, 12), items, errors }
+    return { query: q, sources: activeSources, creators: [...creatorMap.values()].slice(0, 24), items, errors }
   }
 
   async function thumb (token) {
@@ -481,11 +495,12 @@ export function createDiscover ({
     const url = thumbUrls.get(token)
     if (!url || typeof fetchBytes !== 'function') return null
     let res
-    try { res = await fetchBytes(url, { timeoutMs: 8000, maxBytes: THUMB_MAX_BYTES }) } catch { return null }
+    try { res = await fetchBytes(url, { timeoutMs: 8000, maxBytes: THUMB_MAX_BYTES, headers: THUMB_HEADERS }) } catch { return null }
     if (!res || res.status !== 200 || !res.body || res.body.byteLength === 0 || res.body.byteLength > THUMB_MAX_BYTES) return null
     const rawType = String(res.headers?.['content-type'] || '').split(';')[0].trim().toLowerCase()
-    if (!IMAGE_MIME.test(rawType)) return null
-    const entry = { type: rawType, bytes: res.body }
+    const mime = IMAGE_MIME.test(rawType) ? (rawType === 'image/jpg' ? 'image/jpeg' : rawType) : sniffImageMime(res.body)
+    if (!mime) return null
+    const entry = { type: mime, bytes: res.body }
     thumbCache.set(token, entry)
     while (thumbCache.size > THUMB_CACHE_MAX) thumbCache.delete(thumbCache.keys().next().value)
     return entry

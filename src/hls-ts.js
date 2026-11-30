@@ -5,7 +5,7 @@
 import b4a from 'b4a'
 import { openUpstreamStream } from './external/http-client.js'
 
-const MAX_PARTIAL_BYTES = 1024 * 1024
+const MAX_PARTIAL_BYTES = 4 * 1024 * 1024
 const RETRY_DELAYS_MS = [200, 600, 1400]
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 

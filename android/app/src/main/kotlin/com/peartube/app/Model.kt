@@ -1603,6 +1603,7 @@ data class DiscoverChannelProfile(
     val banner: String = "",
     val description: String = "",
     val subscriberText: String = "",
+    val verified: Boolean = false,
     val followed: Boolean = false,
 ) {
     val displayName: String get() = name.ifBlank { handle }.ifBlank { id }
@@ -1624,6 +1625,7 @@ data class DiscoverChannelProfile(
                 banner = json.cleanString("banner").ifBlank { json.cleanString("bannerUrl") },
                 description = json.cleanString("description"),
                 subscriberText = json.cleanString("subscriberText"),
+                verified = json.optBoolean("verified", false),
                 followed = json.optBoolean("followed", false),
             )
         }
@@ -1633,6 +1635,10 @@ data class DiscoverChannelProfile(
 data class DiscoverChannelResult(
     val creator: DiscoverChannelProfile = DiscoverChannelProfile(),
     val items: List<DiscoverItem> = emptyList(),
+    val nextCursor: String? = null,
+    val hasMore: Boolean = false,
+    val totalItems: Long? = null,
+    val tabs: List<String> = emptyList(),
     val errors: List<DiscoverFeedError> = emptyList(),
 ) {
     companion object {
@@ -1645,9 +1651,22 @@ data class DiscoverChannelResult(
                     itemsArr.optJSONObject(idx)?.let(DiscoverItem::from)
                 }
             }
+            val tabsArr = json.optJSONArray("tabs")
+            val tabs = if (tabsArr == null) {
+                emptyList()
+            } else {
+                (0 until tabsArr.length()).mapNotNull { idx ->
+                    tabsArr.optString(idx).trim().takeIf { it.isNotEmpty() }
+                }
+            }
+            val cursor = json.cleanString("nextCursor").takeIf { it.isNotEmpty() }
             return DiscoverChannelResult(
                 creator = DiscoverChannelProfile.from(json.optJSONObject("creator")),
                 items = items,
+                nextCursor = cursor,
+                hasMore = json.optBoolean("hasMore", cursor != null) && cursor != null,
+                totalItems = json.optNonNegativeLong("totalItems")?.takeIf { it > 0L },
+                tabs = tabs,
                 errors = DiscoverFeedError.listFrom(json),
             )
         }

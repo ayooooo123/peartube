@@ -2,22 +2,9 @@
 //! grounds, warm pearl highlights, luminous violet accent, and refined 12px radii.
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, hsla, px, rgb};
+use gpui_kit::{App, ColorSpace, Hsla, IntoElement, ParentElement, Styled, div, hsla, linear_color_stop, linear_gradient, px, relative, rgb};
 
-pub const BG: u32 = 0x06070a;
-pub const CARD: u32 = 0x0e1017;
-pub const CARD_ELEVATED: u32 = 0x161923;
-pub const LINE: u32 = 0x222634;
-pub const INK: u32 = 0xf4f5f7;
-pub const DIM: u32 = 0x959cb0;
-pub const PEARL: u32 = 0xeae6dd;
-pub const BRAND: u32 = 0x9b7bff;
-pub const BRAND_HOVER: u32 = 0xb096ff;
-pub const RING: u32 = 0xc2adff;
-pub const ACCENT: u32 = 0x45d08a;
-#[allow(dead_code)]
-pub const WARN: u32 = 0xe8b45c;
-pub const DANGER: u32 = 0xff7d7d;
+include!("tokens_gen.rs");
 
 /// Subtle translucent glass surface fill and hairline border for floating LUMEN pills & popovers.
 pub const GLASS_BG: Hsla = Hsla { h: 228.0 / 360.0, s: 0.24, l: 0.14, a: 0.72 };
@@ -26,6 +13,33 @@ pub const GLASS_BORDER: Hsla = Hsla { h: 0.0, s: 0.0, l: 1.0, a: 0.10 };
 #[allow(dead_code)]
 pub fn glass_pill_bg() -> Hsla {
     hsla(0., 0., 1., 0.06)
+}
+
+/// 4-band piecewise-cubic top-to-bottom scrim matching the Andreas Larsen curve
+/// within GPUI's 2-stop `linear_gradient` limit (180° = top to bottom).
+#[allow(dead_code)]
+pub fn cubic_scrim(base: Hsla, max_alpha: f32) -> impl IntoElement {
+    let stop = |a: f32| Hsla { a: a * max_alpha, ..base };
+    let bands: [(f32, f32, f32); 4] = [
+        (0.27, 0.000, 0.126),
+        (0.26, 0.126, 0.382),
+        (0.28, 0.382, 0.738),
+        (0.19, 0.738, 1.000),
+    ];
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .children(bands.into_iter().map(|(h_frac, a0, a1)| {
+            div().w_full().h(relative(h_frac)).bg(
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(stop(a0), 0.0),
+                    linear_color_stop(stop(a1), 1.0),
+                )
+                .color_space(ColorSpace::Srgb),
+            )
+        }))
 }
 
 pub fn apply(cx: &mut App) {

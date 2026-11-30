@@ -4,6 +4,7 @@ enum WatchKindFilter: String, CaseIterable {
     case all = "All"
     case movies = "Movies"
     case series = "Series"
+    case creators = "Creators"
     case clips = "Clips"
 
     var idSuffix: String {
@@ -11,28 +12,14 @@ enum WatchKindFilter: String, CaseIterable {
         case .all: return "all"
         case .movies: return "movies"
         case .series: return "series"
+        case .creators: return "creators"
         case .clips: return "clips"
         }
     }
 }
 
-enum WatchViewMode: String, CaseIterable, Identifiable {
-    case rows = "Rows"
-    case tonight = "Tonight"
-    case store = "Store"
-    case channels = "Channels"
-
-    var id: String { rawValue }
-}
-
 private func watchTitleHue(_ title: String) -> Int {
     Int(CatalogText.sleeveHash(title) % 360)
-}
-
-private func watchSavedColor(for tile: LibraryTile) -> Color {
-    if tile.isFullySaved { return PTColor.ok }
-    if tile.saved > 0 || tile.partial { return PTColor.warn }
-    return PTColor.dim.opacity(0.6)
 }
 
 @MainActor
@@ -40,11 +27,12 @@ struct WatchScreen: View {
     @ObservedObject var model: AppModel
     let onNavigate: (AppRoute) -> Void
 
-    @State private var viewMode: WatchViewMode = .rows
     @State private var kind: WatchKindFilter = .all
     @State private var savedOnly = false
-    @State private var coverTile: LibraryTile?
     @State private var showPendingQueue = false
+    @State private var showFollowSheet = false
+    @State private var followInput = ""
+    @State private var creatorSourceFilter = ""
 
     private func matchesSource(_ tile: LibraryTile) -> Bool {
         guard !model.sourceFilter.isEmpty else { return true }
@@ -80,166 +68,104 @@ struct WatchScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 10) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
                     Text("Watch")
                         .font(.title2.weight(.bold))
                         .foregroundStyle(PTColor.ink)
-                    if totalCount > 0 {
-                        Text(plural(totalCount, "title", "titles"))
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(PTColor.dim)
-                            .lineLimit(1)
-                    }
                     Spacer(minLength: 8)
                     if model.videoQueueIndex == nil && !model.videoQueue.isEmpty {
                         Button {
                             showPendingQueue = true
                         } label: {
-                            Label("Queue (\(model.videoQueue.count))", systemImage: "list.bullet")
+                            Label("\(model.videoQueue.count)", systemImage: "list.bullet")
                                 .font(.caption.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(PTColor.brandRing)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .background(PTColor.brand.opacity(0.18), in: Capsule())
-                                .overlay(Capsule().strokeBorder(PTColor.brand.opacity(0.6), lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Up Next Queue")
                         .accessibilityIdentifier("watch.queue")
                     }
-                    if !allFilteredVideos.isEmpty {
-                        Button {
-                            model.playRandomVideo(from: allFilteredVideos)
-                        } label: {
-                            Label("Play something", systemImage: "die.face.5")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(PTColor.ink)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(PTColor.raised, in: Capsule())
-                                .overlay(Capsule().strokeBorder(PTColor.line, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Play something")
-                        .accessibilityIdentifier("watch.playSomething")
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-
-                Picker("Watch view", selection: $viewMode) {
-                    ForEach(WatchViewMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("watch.modePicker")
-                .padding(.horizontal, 16)
-                .padding(.bottom, viewMode == .rows && (!model.catalog.allVideos.isEmpty || savedOnly || !model.sourceFilter.isEmpty) ? 0 : 10)
-
-                if viewMode == .rows && (!model.catalog.allVideos.isEmpty || savedOnly || !model.sourceFilter.isEmpty) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            PTChipButton(title: "All", count: totalCount, selected: kind == .all, identifier: "filters.all") { kind = .all }
-                            PTChipButton(title: "Movies", count: movies.count, selected: kind == .movies, identifier: "filters.movies") { kind = .movies }
-                            PTChipButton(title: "Series", count: series.count, selected: kind == .series, identifier: "filters.series") { kind = .series }
-                            PTChipButton(title: "Clips", count: clips.count, selected: kind == .clips, identifier: "filters.clips") { kind = .clips }
-                            PTChipButton(title: "Saved here", selected: savedOnly, identifier: "filters.device") { savedOnly.toggle() }
+                    if !model.catalog.allVideos.isEmpty || savedOnly || !model.sourceFilter.isEmpty {
+                        Menu {
+                            Toggle("Saved on this device", isOn: $savedOnly)
                             if model.sources.count > 1 {
-                                ForEach(model.sources, id: \.selfKey) { source in
-                                    let key = source.string("key")
-                                    PTChipButton(
-                                        title: SourceSpec(source).name,
-                                        selected: model.sourceFilter == key,
-                                        identifier: "filters.source.\(key)"
-                                    ) {
-                                        model.sourceFilter = model.sourceFilter == key ? "" : key
+                                Section("Channel") {
+                                    Button {
+                                        model.sourceFilter = ""
+                                    } label: {
+                                        if model.sourceFilter.isEmpty {
+                                            Label("All channels", systemImage: "checkmark")
+                                        } else {
+                                            Text("All channels")
+                                        }
+                                    }
+                                    ForEach(model.sources, id: \.selfKey) { source in
+                                        let key = source.string("key")
+                                        Button {
+                                            model.sourceFilter = model.sourceFilter == key ? "" : key
+                                        } label: {
+                                            if model.sourceFilter == key {
+                                                Label(SourceSpec(source).name, systemImage: "checkmark")
+                                            } else {
+                                                Text(SourceSpec(source).name)
+                                            }
+                                        }
                                     }
                                 }
                             }
+                        } label: {
+                            Image(systemName: (savedOnly || !model.sourceFilter.isEmpty) ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                                .font(.body)
+                                .foregroundStyle((savedOnly || !model.sourceFilter.isEmpty) ? PTColor.brandRing : PTColor.dim)
+                                .frame(width: 34, height: 34)
+                                .background(PTColor.surface, in: Circle())
+                                .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 10)
+                        .accessibilityLabel("Filter Watch library")
+                        .accessibilityIdentifier("filters.device")
                     }
+                    PTStatusDotButton(model: model)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        PTChipButton(title: "All", count: totalCount > 0 ? totalCount : nil, selected: kind == .all, identifier: "filters.all") { kind = .all }
+                        PTChipButton(title: "Movies", count: movies.count > 0 ? movies.count : nil, selected: kind == .movies, identifier: "filters.movies") { kind = .movies }
+                        PTChipButton(title: "TV Shows", count: series.count > 0 ? series.count : nil, selected: kind == .series, identifier: "filters.series") { kind = .series }
+                        if !model.settings.privateRouting {
+                            PTChipButton(
+                                title: "Creators",
+                                count: model.discoverCreators.isEmpty ? nil : model.discoverCreators.count,
+                                selected: kind == .creators,
+                                identifier: "filters.creators"
+                            ) { kind = .creators }
+                        }
+                        if !clips.isEmpty {
+                            PTChipButton(title: "Clips", count: clips.count, selected: kind == .clips, identifier: "filters.clips") { kind = .clips }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
                 }
             }
 
             PTDivider()
 
-            switch viewMode {
-            case .rows:
-                rowsContent
-            case .tonight:
-                if allFilteredVideos.isEmpty {
-                    ScrollView { emptyWatchState.padding(16) }
-                        .background(PTColor.bg)
-                        .refreshable { await model.refresh() }
-                } else {
-                    WatchTonightView(
-                        model: model,
-                        allVideos: allFilteredVideos,
-                        series: series,
-                        continueVideos: continueVideos,
-                        onNavigate: onNavigate
-                    )
-                }
-            case .store:
-                if allFilteredVideos.isEmpty {
-                    ScrollView { emptyWatchState.padding(16) }
-                        .background(PTColor.bg)
-                        .refreshable { await model.refresh() }
-                } else {
-                    WatchStoreView(
-                        model: model,
-                        series: series,
-                        movies: movies,
-                        clips: clips,
-                        onOpenCover: { coverTile = $0 }
-                    )
-                }
-            case .channels:
-                if allFilteredVideos.isEmpty {
-                    ScrollView { emptyWatchState.padding(16) }
-                        .background(PTColor.bg)
-                        .refreshable { await model.refresh() }
-                } else {
-                    WatchChannelsView(
-                        model: model,
-                        series: series,
-                        movies: movies,
-                        clips: clips,
-                        onOpenCover: { coverTile = $0 }
-                    )
-                }
-            }
+            rowsContent
         }
         .background(PTColor.bg)
-        .sheet(item: $coverTile) { tile in
-            VideoCoverSheet(
-                tile: tile,
-                model: model,
-                onPlay: { entry in
-                    coverTile = nil
-                    if tile.kind == .show {
-                        model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
-                    } else {
-                        model.play(entry)
-                    }
-                },
-                onShuffle: {
-                    coverTile = nil
-                    model.startShowQueue(for: tile, shuffle: true)
-                },
-                onDetails: { selected in
-                    coverTile = nil
-                    onNavigate(.title(selected.key))
-                }
-            )
-        }
         .sheet(isPresented: $showPendingQueue) {
             VideoQueueSheet(model: model)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showFollowSheet) {
+            followChannelSheet
         }
     }
 
@@ -264,6 +190,7 @@ struct WatchScreen: View {
             case .all: return moviesAndSeries + clips
             case .movies: return movies
             case .series: return series
+            case .creators: return []
             case .clips: return clips
             }
         }()
@@ -291,79 +218,34 @@ struct WatchScreen: View {
         isContinue: Bool
     ) -> some View {
         let hue = Double(watchTitleHue(tile.title))
-        return ZStack(alignment: .bottomLeading) {
-            PTHeroBackground(hue: hue, showOrb: true)
-
-            VStack(alignment: .leading, spacing: 10) {
-                Text(eyebrow)
-                    .font(.caption2.weight(.bold))
-                    .tracking(1.6)
-                    .textCase(.uppercase)
-                    .foregroundStyle(Color.white.opacity(0.80))
-
-                Text(tile.title)
-                    .font(.title.weight(.heavy))
-                    .tracking(-0.5)
-                    .textCase(.uppercase)
-                    .foregroundStyle(Color.white)
-                    .lineLimit(2)
-
-                Text(facts)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color.white.opacity(0.90))
-                    .lineLimit(1)
-
-                if let progress, progress > 0 {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color.white.opacity(0.30))
-                            Capsule()
-                                .fill(PTColor.brandHover)
-                                .frame(width: geo.size.width * max(0.03, min(1, progress)))
-                        }
-                    }
-                    .frame(height: 4)
-                    .frame(maxWidth: 360)
+        return CinemaBackdropHero(
+            eyebrow: eyebrow,
+            title: tile.title,
+            facts: facts,
+            backdropURL: model.backdropURL(imdb: tile.imdb),
+            posterURL: model.posterURL(imdb: tile.imdb),
+            logoURL: model.logoURL(imdb: tile.imdb),
+            fallbackHue: hue,
+            progress: progress,
+            height: 390
+        ) {
+            Button {
+                if tile.kind == .show {
+                    model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
+                } else {
+                    model.play(entry)
                 }
-
-                PTWrapLayout(spacing: 8, rowSpacing: 8) {
-                    Button {
-                        if tile.kind == .show {
-                            model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
-                        } else {
-                            model.play(entry)
-                        }
-                    } label: {
-                        Label(isContinue ? "Continue" : "Play", systemImage: "play.fill")
-                    }
-                    .buttonStyle(PTHeroPrimaryButtonStyle(compact: true))
-                    .accessibilityLabel(isContinue ? "Continue \(tile.title)" : "Play \(tile.title)")
-                    .accessibilityIdentifier("watch.hero.play")
-
-                    if allFilteredVideos.count > 1 {
-                        Button { model.playRandomVideo(from: allFilteredVideos) } label: {
-                            Label("Play something", systemImage: "die.face.5")
-                        }
-                        .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
-                        .accessibilityLabel("Play a random video")
-                        .accessibilityIdentifier("watch.hero.surprise")
-                    }
-
-                    Button("Details") { onNavigate(.title(tile.key)) }
-                        .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
-                        .accessibilityIdentifier("watch.hero.details")
-                }
-                .padding(.top, 4)
+            } label: {
+                Label(isContinue ? "Continue" : "Play", systemImage: "play.fill")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(20)
+            .buttonStyle(PTHeroPrimaryButtonStyle(compact: true))
+            .accessibilityLabel(isContinue ? "Continue \(tile.title)" : "Play \(tile.title)")
+            .accessibilityIdentifier("watch.hero.play")
+
+            Button("Details") { onNavigate(.title(tile.key)) }
+                .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
+                .accessibilityIdentifier("watch.hero.details")
         }
-        .frame(maxWidth: .infinity, minHeight: 224, alignment: .bottomLeading)
-        .clipShape(RoundedRectangle(cornerRadius: 20))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20)
-                .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
-        )
     }
 
     private var rowsContent: some View {
@@ -380,51 +262,49 @@ struct WatchScreen: View {
                     )
                 }
 
-                if kind == .all && !continueVideos.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        PTSectionHeader(title: "Keep watching")
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(alignment: .top, spacing: 12) {
-                                ForEach(continueVideos.prefix(10), id: \.entry.key) { item in
-                                    Button {
-                                        if item.tile.kind == .show {
-                                            model.startShowQueue(for: item.tile, startingAt: item.entry, shuffle: false)
-                                        } else {
-                                            model.play(item.entry)
+                VStack(alignment: .leading, spacing: 24) {
+                    if kind == .all && !continueVideos.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            PTSectionHeader(title: "Keep watching")
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(alignment: .top, spacing: 12) {
+                                    ForEach(continueVideos.prefix(10), id: \.entry.key) { item in
+                                        Button {
+                                            if item.tile.kind == .show {
+                                                model.startShowQueue(for: item.tile, startingAt: item.entry, shuffle: false)
+                                            } else {
+                                                model.play(item.entry)
+                                            }
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                WideArtView(
+                                                    title: item.tile.title,
+                                                    kind: item.tile.kind,
+                                                    backdropURL: model.backdropURL(imdb: item.tile.imdb),
+                                                    posterURL: model.posterURL(imdb: item.tile.imdb),
+                                                    progress: item.progress.fraction
+                                                )
+                                                .frame(width: 224)
+                                                Text(item.entry.episode.map { "\(item.tile.title) · \($0)" } ?? item.tile.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(PTColor.ink)
+                                                    .lineLimit(1)
+                                                Text(item.progress.durationMs > 0 ? timeLeftText(seconds: item.progress.remainingSeconds) : "Resume at \(clock(item.progress.positionMs))")
+                                                    .font(.caption)
+                                                    .foregroundStyle(PTColor.dim)
+                                            }
+                                            .frame(width: 224, alignment: .leading)
                                         }
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            WideArtView(
-                                                title: item.tile.title,
-                                                kind: item.tile.kind,
-                                                backdropURL: model.backdropURL(imdb: item.tile.imdb),
-                                                posterURL: model.posterURL(imdb: item.tile.imdb),
-                                                progress: item.progress.fraction
-                                            )
-                                            .frame(width: 224)
-                                            Text(item.entry.episode.map { "\(item.tile.title) · \($0)" } ?? item.tile.title)
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(PTColor.ink)
-                                                .lineLimit(1)
-                                            Text(item.progress.durationMs > 0 ? timeLeftText(seconds: item.progress.remainingSeconds) : "Resume at \(clock(item.progress.positionMs))")
-                                                .font(.caption)
-                                                .foregroundStyle(PTColor.dim)
-                                        }
-                                        .frame(width: 224, alignment: .leading)
+                                        .buttonStyle(.plain)
+                                        .accessibilityIdentifier("library.continue.\(item.entry.key)")
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityIdentifier("library.continue.\(item.entry.key)")
                                 }
                             }
                         }
                     }
-                }
 
-                switch kind {
-                case .all:
-                    if moviesAndSeries.isEmpty && clips.isEmpty {
-                        emptyWatchState
-                    } else {
+                    switch kind {
+                    case .all:
                         if !moviesAndSeries.isEmpty {
                             VStack(alignment: .leading, spacing: 12) {
                                 PTSectionHeader(title: "Movies and series")
@@ -443,38 +323,446 @@ struct WatchScreen: View {
                                 }
                             }
                         }
-                    }
-                case .movies:
-                    if movies.isEmpty { emptyWatchState }
-                    else {
-                        LazyVGrid(columns: twoColumns, spacing: 18) {
-                            ForEach(movies) { tile in
-                                VideoPosterCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
+                        if moviesAndSeries.isEmpty && clips.isEmpty && !hasWatchDiscovery {
+                            emptyWatchState
+                        }
+                    case .movies:
+                        if !movies.isEmpty {
+                            LazyVGrid(columns: twoColumns, spacing: 18) {
+                                ForEach(movies) { tile in
+                                    VideoPosterCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
+                                }
                             }
+                        } else if model.catalogMovies.isEmpty {
+                            emptyWatchState
+                        }
+                    case .series:
+                        if !series.isEmpty {
+                            LazyVGrid(columns: twoColumns, spacing: 18) {
+                                ForEach(series) { tile in
+                                    VideoPosterCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
+                                }
+                            }
+                        } else if model.catalogSeries.isEmpty {
+                            emptyWatchState
+                        }
+                    case .creators:
+                        creatorsWatchSection
+                    case .clips:
+                        if !clips.isEmpty {
+                            ForEach(clips) { tile in
+                                ClipWideCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
+                            }
+                        } else if discoverCreatorVideos.isEmpty {
+                            emptyWatchState
                         }
                     }
-                case .series:
-                    if series.isEmpty { emptyWatchState }
-                    else {
-                        LazyVGrid(columns: twoColumns, spacing: 18) {
-                            ForEach(series) { tile in
-                                VideoPosterCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
-                            }
-                        }
+
+                    if kind != .creators {
+                        watchDiscoverySection
                     }
-                case .clips:
-                    if clips.isEmpty { emptyWatchState }
-                    else {
-                        ForEach(clips) { tile in
-                            ClipWideCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, kind == .all && featuredHeroSelection != nil ? 0 : 16)
+                .padding(.bottom, 120)
+            }
+        }
+        .background(PTColor.bg)
+        .task(id: model.apiBaseURL) {
+            guard model.apiBaseURL != nil else { return }
+            await model.loadCatalogShelves(force: false)
+            if model.discoverFeed == nil && !model.discoverLoading {
+                await model.loadDiscoverFeed(refresh: false)
+            }
+        }
+        .refreshable {
+            await model.refresh()
+            await model.loadCatalogShelves(force: true)
+        }
+    }
+
+    private var filteredCreatorFeed: [DiscoverItem] {
+        let items = discoverCreatorVideos
+        guard !creatorSourceFilter.isEmpty else { return items }
+        return items.filter { $0.source.lowercased() == creatorSourceFilter }
+    }
+
+    private var creatorsWatchSection: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            // Followed channels avatar rail + clean "+" button to follow any YouTube / Rumble / Odysee / PeerTube channel
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Channels")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(PTColor.ink)
+                    Spacer()
+                    Button {
+                        showFollowSheet = true
+                    } label: {
+                        Label("Follow", systemImage: "plus")
+                    }
+                    .buttonStyle(PTQuietButtonStyle(compact: true))
+                    .accessibilityIdentifier("watch.creators.follow")
+                }
+
+                if !model.discoverCreators.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(alignment: .top, spacing: 14) {
+                            ForEach(model.discoverCreators) { creator in
+                                Button {
+                                    onNavigate(.creatorChannel(
+                                        url: creator.url,
+                                        source: creator.source,
+                                        name: creator.displayName,
+                                        creatorId: creator.id
+                                    ))
+                                } label: {
+                                    VStack(spacing: 6) {
+                                        Group {
+                                            if let url = model.discoverImageURL(creator.avatar) {
+                                                AsyncImage(url: url) { phase in
+                                                    if case .success(let img) = phase {
+                                                        img.resizable().scaledToFill()
+                                                    } else {
+                                                        creatorInitialBadge(creator.displayName)
+                                                    }
+                                                }
+                                            } else {
+                                                creatorInitialBadge(creator.displayName)
+                                            }
+                                        }
+                                        .frame(width: 56, height: 56)
+                                        .clipShape(Circle())
+                                        .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
+
+                                        Text(creator.displayName)
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(PTColor.ink)
+                                            .lineLimit(1)
+                                            .frame(width: 68)
+                                        Text(creator.sourceBadge)
+                                            .font(.caption2)
+                                            .foregroundStyle(PTColor.dim)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("watch.creator.\(creator.id)")
+                            }
                         }
                     }
                 }
             }
-            .padding(16)
+
+            if !model.discoverCreators.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach([("", "All"), ("youtube", "YouTube"), ("rumble", "Rumble"), ("odysee", "Odysee"), ("peertube", "PeerTube")], id: \.0) { pair in
+                            PTChipButton(title: pair.1, selected: creatorSourceFilter == pair.0) {
+                                creatorSourceFilter = pair.0
+                            }
+                        }
+                    }
+                }
+            }
+
+            if model.discoverLoading && filteredCreatorFeed.isEmpty {
+                HStack(spacing: 10) {
+                    ProgressView().tint(PTColor.brandRing)
+                    Text("Loading channel uploads…")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                }
+                .padding(.vertical, 16)
+            } else if filteredCreatorFeed.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(model.discoverCreators.isEmpty ? "Follow YouTube & Rumble channels" : "No recent uploads")
+                        .font(.headline)
+                        .foregroundStyle(PTColor.ink)
+                    Text(model.discoverCreators.isEmpty
+                         ? "Follow any YouTube, Rumble, Odysee, or PeerTube channel to browse their uploads and stream directly without leaving PearTube."
+                         : "Pull down to refresh or tap a channel above to browse all uploads.")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                    HStack(spacing: 10) {
+                        Button("Follow channel") { showFollowSheet = true }
+                            .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                        Button("Search creators") {
+                            model.room = .search
+                            model.focusSearchTrigger += 1
+                        }
+                        .buttonStyle(PTQuietButtonStyle(compact: true))
+                    }
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+            } else {
+                LazyVStack(spacing: 0) {
+                    ForEach(filteredCreatorFeed.prefix(30)) { item in
+                        creatorFeedRow(item)
+                        PTDivider()
+                    }
+                }
+            }
         }
-        .background(PTColor.bg)
-        .refreshable { await model.refresh() }
+    }
+
+    private func creatorInitialBadge(_ name: String) -> some View {
+        ZStack {
+            PTColor.raised
+            Text(String(name.prefix(1)).uppercased())
+                .font(.headline.weight(.bold))
+                .foregroundStyle(PTColor.brandRing)
+        }
+    }
+
+    private func creatorFeedRow(_ item: DiscoverItem) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                Task { await model.playDiscoverItem(item) }
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack(alignment: .bottomTrailing) {
+                        if let url = model.discoverImageURL(item.thumbnail) {
+                            AsyncImage(url: url) { phase in
+                                if case .success(let img) = phase {
+                                    img.resizable().scaledToFill()
+                                } else {
+                                    PTColor.raised
+                                }
+                            }
+                        } else {
+                            PTColor.raised
+                        }
+                        if let dur = item.durationText {
+                            Text(dur)
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(PTColor.ink)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(PTColor.bg.opacity(0.84), in: RoundedRectangle(cornerRadius: 4))
+                                .padding(4)
+                        }
+                    }
+                    .frame(width: 96, height: 54)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Text("\(item.creatorName) · \(item.sourceBadge)")
+                            .font(.caption)
+                            .foregroundStyle(PTColor.dim)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.externalPlayBusy)
+
+            Menu {
+                Button("Play now", systemImage: "play.fill") {
+                    Task { await model.playDiscoverItem(item) }
+                }
+                if !item.creatorUrl.isEmpty {
+                    Button("Open channel", systemImage: "person.crop.circle") {
+                        onNavigate(.creatorChannel(
+                            url: item.creatorUrl,
+                            source: item.source,
+                            name: item.creatorName,
+                            creatorId: item.creatorId
+                        ))
+                    }
+                }
+                Button("Save to library", systemImage: "arrow.down.circle") {
+                    Task { await model.addDiscoverItem(item, audioOverride: false) }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .foregroundStyle(PTColor.dim)
+                    .frame(width: 34, height: 40)
+            }
+        }
+    }
+
+    private var followChannelSheet: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Paste a YouTube, Rumble, Odysee, or PeerTube channel link or @handle.")
+                    .font(.subheadline)
+                    .foregroundStyle(PTColor.dim)
+                TextField("@handle or channel URL", text: $followInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(12)
+                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
+                    .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                Button {
+                    let target = followInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !target.isEmpty else { return }
+                    Task {
+                        let ok = await model.followDiscoverCreator(url: target)
+                        if ok {
+                            followInput = ""
+                            showFollowSheet = false
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Spacer()
+                        if model.discoverFollowBusy { ProgressView().controlSize(.small) }
+                        Text("Follow Channel").bold()
+                        Spacer()
+                    }
+                }
+                .buttonStyle(PTPrimaryButtonStyle())
+                .disabled(followInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.discoverFollowBusy)
+
+                if let err = model.discoverError, !err.isEmpty {
+                    Text(err).font(.caption).foregroundStyle(PTColor.bad)
+                }
+                Spacer()
+            }
+            .padding(20)
+            .background(PTColor.bg)
+            .navigationTitle("Follow Channel")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { showFollowSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.height(270)])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var discoverCreatorVideos: [DiscoverItem] {
+        (model.discoverFeed?.items ?? []).filter { !$0.audioOnly }
+    }
+
+    private var hasWatchDiscovery: Bool {
+        !model.catalogMovies.isEmpty || !model.catalogSeries.isEmpty || !discoverCreatorVideos.isEmpty
+    }
+
+    @ViewBuilder
+    private var watchDiscoverySection: some View {
+        let showMovies = (kind == .all || kind == .movies) && !model.catalogMovies.isEmpty
+        let showSeries = (kind == .all || kind == .series) && !model.catalogSeries.isEmpty
+        let showCreators = (kind == .all || kind == .clips) && !discoverCreatorVideos.isEmpty
+
+        if showMovies || showSeries || showCreators {
+            VStack(alignment: .leading, spacing: 22) {
+                if showMovies {
+                    watchCatalogRail(title: "Trending Movies", items: model.catalogMovies)
+                }
+                if showSeries {
+                    watchCatalogRail(title: "Popular TV Shows", items: model.catalogSeries)
+                }
+                if showCreators {
+                    VStack(alignment: .leading, spacing: 12) {
+                        PTSectionHeader(title: "From Creators", actionTitle: "Browse") {
+                            model.room = .search
+                        }
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(alignment: .top, spacing: 12) {
+                                ForEach(discoverCreatorVideos.prefix(10)) { item in
+                                    Button {
+                                        Task { await model.playDiscoverItem(item) }
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            ZStack(alignment: .bottomTrailing) {
+                                                if let url = model.discoverImageURL(item.thumbnail) {
+                                                    AsyncImage(url: url) { phase in
+                                                        if case .success(let img) = phase {
+                                                            img.resizable().scaledToFill()
+                                                        } else {
+                                                            PTColor.raised
+                                                        }
+                                                    }
+                                                } else {
+                                                    PTColor.raised
+                                                }
+                                                if let dur = item.durationText {
+                                                    Text(dur)
+                                                        .font(.caption2.monospacedDigit().weight(.semibold))
+                                                        .foregroundStyle(PTColor.ink)
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 2)
+                                                        .background(PTColor.bg.opacity(0.84), in: RoundedRectangle(cornerRadius: 4))
+                                                        .padding(6)
+                                                }
+                                            }
+                                            .frame(width: 210, height: 118)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                                            Text(item.title)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(PTColor.ink)
+                                                .lineLimit(2)
+                                            Text("\(item.creatorName) · \(item.sourceBadge)")
+                                                .font(.caption2)
+                                                .foregroundStyle(PTColor.dim)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(width: 210, alignment: .leading)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func watchCatalogRail(title: String, items: [CatalogItem]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            PTSectionHeader(title: title, actionTitle: "Search") {
+                model.room = .search
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(items.prefix(16)) { item in
+                        Button {
+                            onNavigate(.catalogTitle(item.imdbId, item.type))
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                PosterView(
+                                    title: item.title,
+                                    year: item.year.map(String.init),
+                                    kind: item.isSeries ? .show : .movie,
+                                    url: model.discoverImageURL(item.poster),
+                                    cornerRadius: 10
+                                )
+                                .frame(width: 132)
+                                Text(item.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(PTColor.ink)
+                                    .lineLimit(1)
+                                if !item.subtitleText.isEmpty {
+                                    Text(item.subtitleText)
+                                        .font(.caption2)
+                                        .foregroundStyle(PTColor.dim)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(width: 132, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("watch.discover.\(item.imdbId)")
+                    }
+                }
+            }
+        }
     }
 
     private var emptyWatchState: some View {
@@ -497,844 +785,6 @@ struct WatchScreen: View {
     }
 }
 
-// MARK: - Watch: Tonight (Three choices + A–Z index)
-
-@MainActor
-private struct WatchTonightView: View {
-    @ObservedObject var model: AppModel
-    let allVideos: [LibraryTile]
-    let series: [LibraryTile]
-    let continueVideos: [(tile: LibraryTile, entry: MediaEntry, progress: WatchProgress)]
-    let onNavigate: (AppRoute) -> Void
-
-    @State private var surpriseKey: String?
-
-    private var continuePick: (tile: LibraryTile, entry: MediaEntry, progress: WatchProgress)? {
-        continueVideos.first
-    }
-
-    private var nextEpisodePick: (tile: LibraryTile, entry: MediaEntry, progress: WatchProgress?)? {
-        let excludeKey = continuePick?.tile.key
-        if let startedSeries = continueVideos.first(where: { $0.tile.key != excludeKey && $0.tile.kind == .show }) {
-            return (tile: startedSeries.tile, entry: startedSeries.entry, progress: startedSeries.progress)
-        }
-        for tile in series where tile.key != excludeKey {
-            let hasHistory = tile.items.contains { model.history[$0.entry.key] != nil }
-            if hasHistory, let next = model.seriesNext(tile.items.map(\.entry)), next.playable {
-                return (tile: tile, entry: next, progress: model.history[next.key])
-            }
-        }
-        return nil
-    }
-
-    private var surpriseTile: LibraryTile? {
-        if let key = surpriseKey, let found = allVideos.first(where: { $0.key == key }) {
-            return found
-        }
-        return model.pickSurpriseVideo(excluding: nil, from: allVideos)
-    }
-
-    private func sortKey(for title: String) -> String {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
-        for prefix in ["the ", "a ", "an "] {
-            if lower.hasPrefix(prefix) {
-                return String(trimmed.dropFirst(prefix.count))
-            }
-        }
-        return trimmed
-    }
-
-    private func letterGroup(for title: String) -> String {
-        let key = sortKey(for: title)
-        guard let first = key.uppercased().first, first.isASCII && first.isLetter else { return "#" }
-        return String(first)
-    }
-
-    private var alphabeticalSections: [(letter: String, tiles: [LibraryTile])] {
-        let sorted = allVideos.sorted {
-            sortKey(for: $0.title).localizedCaseInsensitiveCompare(sortKey(for: $1.title)) == .orderedAscending
-        }
-        var grouped: [String: [LibraryTile]] = [:]
-        var order: [String] = []
-        for tile in sorted {
-            let letter = letterGroup(for: tile.title)
-            if grouped[letter] == nil {
-                order.append(letter)
-            }
-            grouped[letter, default: []].append(tile)
-        }
-        return order.map { ($0, grouped[$0] ?? []) }
-    }
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    VStack(spacing: 12) {
-                        if let cont = continuePick {
-                            decisionCard(
-                                eyebrow: "Continue",
-                                tile: cont.tile,
-                                entry: cont.entry,
-                                subtitle: (cont.entry.episode.map { "\($0) · " } ?? "") + (cont.progress.durationMs > 0 ? timeLeftText(seconds: cont.progress.remainingSeconds) : "Resume at \(clock(cont.progress.positionMs))"),
-                                progress: cont.progress.fraction,
-                                primary: true,
-                                showAnother: false
-                            )
-                        }
-                        if let next = nextEpisodePick {
-                            let sub: String = {
-                                let ep = next.entry.episode ?? "Next episode"
-                                if let p = next.progress, p.partial, p.durationMs > 0 {
-                                    return "\(ep) · \(timeLeftText(seconds: p.remainingSeconds))"
-                                }
-                                return "\(ep) · \(next.tile.stateLabel)"
-                            }()
-                            decisionCard(
-                                eyebrow: "Next episode",
-                                tile: next.tile,
-                                entry: next.entry,
-                                subtitle: sub,
-                                progress: next.progress?.partial == true ? next.progress?.fraction : nil,
-                                primary: continuePick == nil,
-                                showAnother: false
-                            )
-                        }
-                        if let pick = surpriseTile, let entry = model.primaryEntry(for: pick) {
-                            decisionCard(
-                                eyebrow: "Surprise me",
-                                tile: pick,
-                                entry: entry,
-                                subtitle: "\(pick.lineText) · \(pick.stateLabel)",
-                                progress: nil,
-                                primary: continuePick == nil && nextEpisodePick == nil,
-                                showAnother: allVideos.count > 1
-                            )
-                        }
-                    }
-
-                    let sections = alphabeticalSections
-                    if !sections.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(sections, id: \.letter) { section in
-                                    Button(section.letter) {
-                                        withAnimation(.easeInOut(duration: 0.2)) {
-                                            proxy.scrollTo("az-\(section.letter)", anchor: .top)
-                                        }
-                                    }
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(PTColor.ink)
-                                    .frame(minWidth: 30, minHeight: 30)
-                                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 7))
-                                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(PTColor.line, lineWidth: 1))
-                                    .accessibilityLabel("Jump to \(section.letter)")
-                                }
-                            }
-                        }
-                        .padding(.top, 4)
-
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(sections, id: \.letter) { section in
-                                Text(section.letter)
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(PTColor.brandRing)
-                                    .padding(.top, 14)
-                                    .padding(.bottom, 6)
-                                    .id("az-\(section.letter)")
-
-                                ForEach(section.tiles) { tile in
-                                    let entry = model.primaryEntry(for: tile)
-                                    let prog = entry.flatMap { model.history[$0.key] }
-                                    Button { onNavigate(.title(tile.key)) } label: {
-                                        HStack(spacing: 10) {
-                                            RoundedRectangle(cornerRadius: 3)
-                                                .fill(Color.hsl(hue: Double(watchTitleHue(tile.title)), saturation: 0.55, lightness: 0.45))
-                                                .frame(width: 10, height: 18)
-                                            Text(tile.title)
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(PTColor.ink)
-                                                .lineLimit(1)
-                                            Spacer(minLength: 8)
-                                            Text(prog?.partial == true && (prog?.durationMs ?? 0) > 0
-                                                 ? timeLeftText(seconds: prog?.remainingSeconds ?? 0)
-                                                 : tile.lineText)
-                                                .font(.caption)
-                                                .foregroundStyle(PTColor.dim)
-                                                .lineLimit(1)
-                                            Circle()
-                                                .fill(watchSavedColor(for: tile))
-                                                .frame(width: 7, height: 7)
-                                        }
-                                        .padding(.vertical, 10)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    PTDivider()
-                                }
-                            }
-                        }
-                    }
-                }
-                .padding(16)
-            }
-            .background(PTColor.bg)
-            .refreshable { await model.refresh() }
-            .onAppear {
-                if surpriseKey == nil {
-                    surpriseKey = model.pickSurpriseVideo(excluding: nil, from: allVideos)?.key
-                }
-            }
-        }
-    }
-
-    private func decisionCard(
-        eyebrow: String,
-        tile: LibraryTile,
-        entry: MediaEntry,
-        subtitle: String,
-        progress: Double?,
-        primary: Bool,
-        showAnother: Bool
-    ) -> some View {
-        let hue = Double(watchTitleHue(tile.title))
-        return ZStack(alignment: .bottomLeading) {
-            PTHeroBackground(hue: hue, showOrb: true)
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(eyebrow)
-                        .font(.caption2.weight(.bold))
-                        .tracking(1.4)
-                        .foregroundStyle(Color.white.opacity(0.80))
-                        .textCase(.uppercase)
-                    Spacer()
-                    Circle()
-                        .fill(watchSavedColor(for: tile))
-                        .frame(width: 7, height: 7)
-                }
-
-                Text(tile.title)
-                    .font(.title3.weight(.heavy))
-                    .tracking(-0.4)
-                    .textCase(.uppercase)
-                    .foregroundStyle(Color.white)
-                    .lineLimit(2)
-
-                Text(subtitle)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color.white.opacity(0.88))
-                    .lineLimit(1)
-
-                if let progress, progress > 0 {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color.white.opacity(0.30))
-                            Capsule().fill(PTColor.brandHover).frame(width: geo.size.width * max(0.03, min(1, progress)))
-                        }
-                    }
-                    .frame(height: 4)
-                }
-
-                PTWrapLayout(spacing: 8, rowSpacing: 8) {
-                    if primary {
-                        Button { model.play(entry) } label: {
-                            Label("Play", systemImage: "play.fill")
-                        }
-                        .buttonStyle(PTHeroPrimaryButtonStyle(compact: true))
-                    } else {
-                        Button { model.play(entry) } label: {
-                            Label("Play", systemImage: "play.fill")
-                        }
-                        .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
-                    }
-
-                    if showAnother {
-                        Button {
-                            surpriseKey = model.pickSurpriseVideo(excluding: tile.key, from: allVideos)?.key
-                        } label: {
-                            Label("Another", systemImage: "die.face.5")
-                        }
-                        .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
-                        .accessibilityIdentifier("watch.tonight.another")
-                    }
-
-                    Button("Details") { onNavigate(.title(tile.key)) }
-                        .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
-                }
-                .padding(.top, 4)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
-        }
-        .frame(maxWidth: .infinity, minHeight: 168, alignment: .bottomLeading)
-        .clipShape(RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
-    }
-}
-
-// MARK: - Watch: Video Store (Spine shelves + Cover sheet)
-
-@MainActor
-private struct WatchStoreView: View {
-    @ObservedObject var model: AppModel
-    let series: [LibraryTile]
-    let movies: [LibraryTile]
-    let clips: [LibraryTile]
-    let onOpenCover: (LibraryTile) -> Void
-
-    var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 24) {
-                if !series.isEmpty {
-                    shelfSection(title: "Series", tiles: series)
-                }
-                if !movies.isEmpty {
-                    shelfSection(title: "Films", tiles: movies)
-                }
-                if !clips.isEmpty {
-                    shelfSection(title: "Clips", tiles: Array(clips.prefix(120)))
-                }
-            }
-            .padding(.vertical, 16)
-        }
-        .background(PTColor.bg)
-        .refreshable { await model.refresh() }
-    }
-
-    private func shelfSection(title: String, tiles: [LibraryTile]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title)
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(PTColor.ink)
-                Text("\(tiles.count)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(PTColor.dim)
-            }
-            .padding(.horizontal, 16)
-
-            VStack(spacing: 0) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .bottom, spacing: 5) {
-                        ForEach(tiles) { tile in
-                            spineButton(tile)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-                }
-                Rectangle()
-                    .fill(PTColor.line)
-                    .frame(height: 4)
-                    .padding(.horizontal, 12)
-            }
-        }
-    }
-
-    private func spineButton(_ tile: LibraryTile) -> some View {
-        let hue = watchTitleHue(tile.title)
-        let width: CGFloat = {
-            switch tile.kind {
-            case .show: return CGFloat(min(76, 40 + 8 * max(1, tile.seasonCount)))
-            case .movie: return 40
-            case .clip, .album: return 32
-            }
-        }()
-        let height: CGFloat = 158 + CGFloat((hue % 5) * 6)
-        let isStarted = tile.items.contains { model.history[$0.entry.key]?.partial == true }
-        let labelHeight = max(60, height - 52)
-
-        return Button { onOpenCover(tile) } label: {
-            VStack(spacing: 0) {
-                Rectangle()
-                    .fill(Color.hsl(hue: Double(hue), saturation: 0.65, lightness: 0.52))
-                    .frame(height: 5)
-
-                if tile.kind == .show {
-                    Text("×\(tile.items.count)")
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
-                        .foregroundStyle(Color.white.opacity(0.85))
-                        .padding(.top, 5)
-                }
-
-                Spacer(minLength: 4)
-
-                Text(tile.title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.white.opacity(0.92))
-                    .lineLimit(1)
-                    .frame(width: labelHeight, height: width - 6, alignment: .leading)
-                    .rotationEffect(.degrees(-90))
-                    .frame(width: width - 6, height: labelHeight)
-
-                Spacer(minLength: 4)
-
-                Circle()
-                    .fill(watchSavedColor(for: tile))
-                    .frame(width: 6, height: 6)
-                    .padding(.bottom, 7)
-            }
-            .frame(width: width, height: height)
-            .background(Color.hsl(hue: Double(hue), saturation: 0.46, lightness: 0.21))
-            .clipShape(RoundedRectangle(cornerRadius: 5))
-            .overlay(
-                RoundedRectangle(cornerRadius: 5)
-                    .strokeBorder(isStarted ? PTColor.brand : Color.white.opacity(0.12), lineWidth: isStarted ? 1.5 : 1)
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(tile.title), \(tile.lineText)")
-    }
-}
-
-@MainActor
-private struct VideoCoverSheet: View {
-    let tile: LibraryTile
-    @ObservedObject var model: AppModel
-    let onPlay: (MediaEntry) -> Void
-    let onShuffle: () -> Void
-    let onDetails: (LibraryTile) -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    private var primaryEntry: MediaEntry? { model.primaryEntry(for: tile) }
-    private var progress: WatchProgress? { primaryEntry.flatMap { model.history[$0.key] } }
-    private var showEpisodeCount: Int { tile.kind == .show ? model.showQueueItems(for: tile).count : 0 }
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if tile.kind == .clip {
-                        WideArtView(
-                            title: tile.title,
-                            kind: tile.kind,
-                            backdropURL: nil,
-                            posterURL: nil,
-                            progress: progress?.partial == true ? progress?.fraction : nil
-                        )
-                    } else {
-                        HStack(alignment: .top, spacing: 16) {
-                            PosterView(title: tile.title, year: tile.year, kind: tile.kind, url: model.posterURL(imdb: tile.imdb))
-                                .frame(width: 112)
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(tile.kind == .show ? "Series" : "Film")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(PTColor.dim)
-                                Text(tile.title)
-                                    .font(.title3.weight(.bold))
-                                    .foregroundStyle(PTColor.ink)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Text(tile.lineText)
-                                    .font(.caption)
-                                    .foregroundStyle(PTColor.dim)
-                                if tile.totalSize > 0 {
-                                    Text(bytes(tile.totalSize))
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(PTColor.dim)
-                                }
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(watchSavedColor(for: tile))
-                                        .frame(width: 7, height: 7)
-                                    Text(tile.stateLabel)
-                                        .font(.caption)
-                                        .foregroundStyle(tile.isFullySaved ? PTColor.ok : PTColor.dim)
-                                }
-                            }
-                        }
-                    }
-
-                    if tile.kind == .clip {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(tile.title)
-                                .font(.title3.weight(.bold))
-                                .foregroundStyle(PTColor.ink)
-                            Text("\(tile.lineText) · \(tile.stateLabel)")
-                                .font(.caption)
-                                .foregroundStyle(tile.isFullySaved ? PTColor.ok : PTColor.dim)
-                        }
-                    }
-
-                    if let p = progress, p.partial {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(p.durationMs > 0 ? timeLeftText(seconds: p.remainingSeconds) : "Resume at \(clock(p.positionMs))")
-                                .font(.caption)
-                                .foregroundStyle(PTColor.brandRing)
-                            if p.fraction > 0 {
-                                GeometryReader { geo in
-                                    ZStack(alignment: .leading) {
-                                        Capsule().fill(PTColor.line)
-                                        Capsule().fill(PTColor.brand).frame(width: geo.size.width * max(0.03, min(1, p.fraction)))
-                                    }
-                                }
-                                .frame(height: 4)
-                            }
-                        }
-                    }
-
-                    PTWrapLayout(spacing: 10, rowSpacing: 8) {
-                        if let entry = primaryEntry, !entry.locked {
-                            Button { onPlay(entry) } label: {
-                                Label(progress?.partial == true ? "Continue" : "Play", systemImage: "play.fill")
-                            }
-                            .buttonStyle(PTPrimaryButtonStyle())
-
-                            if showEpisodeCount > 1 {
-                                Button { onShuffle() } label: {
-                                    Label("Shuffle", systemImage: "shuffle")
-                                }
-                                .buttonStyle(PTQuietButtonStyle())
-                            } else {
-                                Button {
-                                    let poster = model.posterURL(imdb: tile.imdb)?.absoluteString
-                                    model.enqueueVideo(VideoQueueItem.fromEntry(entry, title: tile.title, posterUrl: poster), playNext: false)
-                                    dismiss()
-                                } label: {
-                                    Label("Add to Queue", systemImage: "text.append")
-                                }
-                                .buttonStyle(PTQuietButtonStyle())
-                            }
-
-                            if tile.kind == .movie || tile.kind == .show {
-                                Button {
-                                    dismiss()
-                                    model.openSourcesForEntry(entry, tile: tile)
-                                } label: {
-                                    Label("Sources", systemImage: "globe")
-                                }
-                                .buttonStyle(PTQuietButtonStyle())
-                            }
-                        }
-
-                        Button("Details") { onDetails(tile) }
-                            .buttonStyle(PTQuietButtonStyle())
-                    }
-                }
-                .padding(16)
-            }
-            .background(PTColor.bg)
-            .navigationTitle(tile.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-    }
-}
-
-// MARK: - Watch: Channels (Pseudo-live 3-channel guide)
-
-@MainActor
-private struct WatchChannelsView: View {
-    @ObservedObject var model: AppModel
-    let series: [LibraryTile]
-    let movies: [LibraryTile]
-    let clips: [LibraryTile]
-    let onOpenCover: (LibraryTile) -> Void
-
-    private struct ProgrammeItem {
-        let tile: LibraryTile
-        let entry: MediaEntry
-        let title: String
-        let sub: String?
-        let seconds: Int
-        let hasKnownDuration: Bool
-    }
-
-    private struct GuideBlock: Identifiable {
-        let id: String
-        let item: ProgrammeItem
-        let from: Int
-        let to: Int
-        let into: Int
-        let live: Bool
-    }
-
-    private struct ChannelSchedule: Identifiable {
-        let number: Int
-        let name: String
-        let blocks: [GuideBlock]
-        let liveBlock: GuideBlock
-
-        var id: Int { number }
-    }
-
-    private let minuteWidth: CGFloat = 4.0
-    private let channelColWidth: CGFloat = 84.0
-    private let guideSpanSeconds = 4 * 3600
-
-    private func programme(for kind: TileKind) -> [ProgrammeItem] {
-        switch kind {
-        case .show:
-            var out: [ProgrammeItem] = []
-            for tile in series {
-                for item in tile.items.prefix(6) where item.entry.playable {
-                    let known = model.history[item.entry.key]?.durationMs ?? 0
-                    let hasKnown = known >= 60_000
-                    let secs = hasKnown ? Int((known / 1000.0).rounded()) : 42 * 60
-                    let epLabel = item.entry.episode ?? (item.episode.map { "E\($0)" } ?? "E1")
-                    out.append(ProgrammeItem(
-                        tile: tile,
-                        entry: item.entry,
-                        title: tile.title,
-                        sub: epLabel,
-                        seconds: max(300, secs),
-                        hasKnownDuration: hasKnown
-                    ))
-                }
-            }
-            return out
-        case .movie:
-            return movies.compactMap { tile in
-                guard let entry = tile.firstEntry, entry.playable else { return nil }
-                let known = model.history[entry.key]?.durationMs ?? 0
-                let hasKnown = known >= 60_000
-                let secs = hasKnown ? Int((known / 1000.0).rounded()) : 100 * 60
-                return ProgrammeItem(tile: tile, entry: entry, title: tile.title, sub: nil, seconds: max(600, secs), hasKnownDuration: hasKnown)
-            }
-        case .clip:
-            return clips.compactMap { tile in
-                guard let entry = tile.firstEntry, entry.playable else { return nil }
-                let known = model.history[entry.key]?.durationMs ?? 0
-                let hasKnown = known >= 60_000
-                let secs = hasKnown ? Int((known / 1000.0).rounded()) : 20 * 60
-                return ProgrammeItem(tile: tile, entry: entry, title: tile.title, sub: nil, seconds: max(300, secs), hasKnownDuration: hasKnown)
-            }
-        case .album:
-            return []
-        }
-    }
-
-    private func buildSchedules(nowSeconds: Int) -> (start: Int, channels: [ChannelSchedule]) {
-        let start = (nowSeconds / 1800) * 1800
-        let specs: [(Int, String, [ProgrammeItem])] = [
-            (1, "Series", programme(for: .show)),
-            (2, "Films", programme(for: .movie)),
-            (3, "Clips", programme(for: .clip))
-        ]
-        let built: [ChannelSchedule] = specs.compactMap { number, name, list in
-            guard !list.isEmpty else { return nil }
-            let total = max(1, list.reduce(0) { $0 + $1.seconds })
-            var at = start % total
-            var idx = 0
-            while at >= list[idx].seconds {
-                at -= list[idx].seconds
-                idx = (idx + 1) % list.count
-            }
-            var blocks: [GuideBlock] = []
-            var cursor = start
-            var blockSeq = 0
-            while cursor < start + guideSpanSeconds {
-                let it = list[idx]
-                let from = cursor
-                let len = max(1, it.seconds - at)
-                let to = min(from + len, start + guideSpanSeconds)
-                let isLive = nowSeconds >= from && nowSeconds < from + len
-                blocks.append(GuideBlock(
-                    id: "\(number)-\(blockSeq)-\(it.entry.key)",
-                    item: it,
-                    from: from,
-                    to: to,
-                    into: at,
-                    live: isLive
-                ))
-                cursor = from + len
-                at = 0
-                idx = (idx + 1) % list.count
-                blockSeq += 1
-            }
-            guard let live = blocks.first(where: \.live) ?? blocks.first else { return nil }
-            return ChannelSchedule(number: number, name: name, blocks: blocks, liveBlock: live)
-        }
-        return (start, built)
-    }
-
-    private func hhmm(_ seconds: Int) -> String {
-        let wrapped = ((seconds % 86400) + 86400) % 86400
-        return String(format: "%02d:%02d", wrapped / 3600, (wrapped % 3600) / 60)
-    }
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { timeline in
-            let comps = Calendar.current.dateComponents([.hour, .minute, .second], from: timeline.date)
-            let nowSeconds = (comps.hour ?? 0) * 3600 + (comps.minute ?? 0) * 60 + (comps.second ?? 0)
-            let built = buildSchedules(nowSeconds: nowSeconds)
-
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    if built.channels.isEmpty {
-                        Text("No playable video channels yet.")
-                            .font(.callout)
-                            .foregroundStyle(PTColor.dim)
-                            .padding(.vertical, 24)
-                    } else {
-                        VStack(spacing: 12) {
-                            ForEach(built.channels) { ch in
-                                onNowCard(channel: ch, nowSeconds: nowSeconds)
-                            }
-                        }
-
-                        PTSectionHeader(title: "4-hour guide")
-                            .padding(.top, 4)
-
-                        guideGrid(start: built.start, nowSeconds: nowSeconds, channels: built.channels)
-                    }
-                }
-                .padding(16)
-            }
-            .background(PTColor.bg)
-            .refreshable { await model.refresh() }
-        }
-    }
-
-    private func onNowCard(channel: ChannelSchedule, nowSeconds: Int) -> some View {
-        let block = channel.liveBlock
-        let into = max(0, min(block.item.seconds, block.into + (nowSeconds - block.from)))
-        let remaining = max(60, block.item.seconds - into)
-        let frac = block.item.seconds > 0 ? Double(into) / Double(block.item.seconds) : 0
-        let hue = Double(watchTitleHue(block.item.title))
-        let facts = [block.item.sub, timeLeftText(seconds: Double(remaining))].compactMap { $0 }.joined(separator: " · ")
-
-        return ZStack(alignment: .bottomLeading) {
-            PTHeroBackground(hue: hue, showOrb: true)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("CH \(channel.number) · \(channel.name) · on now")
-                    .font(.caption2.weight(.bold))
-                    .tracking(1.4)
-                    .foregroundStyle(Color.white.opacity(0.82))
-                    .textCase(.uppercase)
-
-                Text(block.item.title)
-                    .font(.title3.weight(.heavy))
-                    .tracking(-0.4)
-                    .textCase(.uppercase)
-                    .foregroundStyle(Color.white)
-                    .lineLimit(2)
-
-                Text(facts)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color.white.opacity(0.88))
-                    .lineLimit(1)
-
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.white.opacity(0.30))
-                        Capsule().fill(PTColor.brandHover).frame(width: geo.size.width * max(0.03, min(1, frac)))
-                    }
-                }
-                .frame(height: 4)
-
-                PTWrapLayout(spacing: 8, rowSpacing: 8) {
-                    Button {
-                        let seekMs: Double? = block.item.hasKnownDuration ? Double(into) * 1000.0 : nil
-                        model.play(block.item.entry, at: seekMs)
-                    } label: {
-                        Label("Watch", systemImage: "play.fill")
-                    }
-                    .buttonStyle(PTHeroPrimaryButtonStyle(compact: true))
-                    .accessibilityLabel("Watch channel \(channel.number): \(block.item.title)")
-
-                    Button("Details") { onOpenCover(block.item.tile) }
-                        .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
-                }
-                .padding(.top, 4)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
-        }
-        .frame(maxWidth: .infinity, minHeight: 168, alignment: .bottomLeading)
-        .clipShape(RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
-    }
-
-    private func guideGrid(start: Int, nowSeconds: Int, channels: [ChannelSchedule]) -> some View {
-        let slots = guideSpanSeconds / 1800
-        let nowOffset = channelColWidth + CGFloat(max(0, nowSeconds - start)) / 60.0 * minuteWidth
-
-        return ScrollView(.horizontal, showsIndicators: true) {
-            ZStack(alignment: .topLeading) {
-                VStack(alignment: .leading, spacing: 6) {
-                    // Time axis
-                    HStack(spacing: 0) {
-                        Text("Today")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(PTColor.dim)
-                            .frame(width: channelColWidth, alignment: .leading)
-                        ForEach(0..<slots, id: \.self) { slot in
-                            Text(hhmm(start + slot * 1800))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(PTColor.dim)
-                                .frame(width: 30.0 * minuteWidth, alignment: .leading)
-                        }
-                    }
-                    .padding(.bottom, 2)
-
-                    // Channel rows
-                    ForEach(channels) { ch in
-                        HStack(spacing: 4) {
-                            HStack(spacing: 5) {
-                                Text("\(ch.number)")
-                                    .font(.caption.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(PTColor.dim)
-                                Text(ch.name)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(PTColor.ink)
-                                    .lineLimit(1)
-                            }
-                            .frame(width: channelColWidth - 4, alignment: .leading)
-
-                            ForEach(ch.blocks) { block in
-                                let width = max(56, CGFloat(block.to - block.from) / 60.0 * minuteWidth - 4)
-                                let hue = Double(watchTitleHue(block.item.title))
-                                Button { onOpenCover(block.item.tile) } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(block.item.title)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(PTColor.ink)
-                                            .lineLimit(1)
-                                        Text([block.item.sub, hhmm(block.from)].compactMap { $0 }.joined(separator: " · "))
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(PTColor.dim)
-                                            .lineLimit(1)
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 7)
-                                    .frame(width: width, alignment: .leading)
-                                    .background(
-                                        Color.hsl(hue: hue, saturation: 0.36, lightness: block.live ? 0.22 : 0.14),
-                                        in: RoundedRectangle(cornerRadius: 8)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8)
-                                            .strokeBorder(block.live ? PTColor.brand : PTColor.line, lineWidth: block.live ? 1.5 : 1)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-                .padding(10)
-
-                Rectangle()
-                    .fill(PTColor.brand)
-                    .frame(width: 2)
-                    .offset(x: nowOffset + 10, y: 24)
-                    .allowsHitTesting(false)
-            }
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-            .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
-        }
-    }
-}
-
 /// Poster card for a Movie or Series.
 /// Poster/title opens TitleScreen; quick play button plays directly (carrying `library.entry.<key>` for movies).
 @MainActor
@@ -1352,14 +802,29 @@ struct VideoPosterCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            ZStack(alignment: .bottomTrailing) {
+        VStack(alignment: .leading, spacing: 8) {
+            Button { onNavigate(.title(tile.key)) } label: {
+                PosterView(title: tile.title, year: tile.year, kind: tile.kind, url: model.posterURL(imdb: tile.imdb))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(tile.title)
+            .accessibilityIdentifier("library.title.\(tile.key)")
+
+            HStack(alignment: .center, spacing: 6) {
                 Button { onNavigate(.title(tile.key)) } label: {
-                    PosterView(title: tile.title, year: tile.year, kind: tile.kind, url: model.posterURL(imdb: tile.imdb))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tile.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(1)
+                        Text(tile.lineText)
+                            .font(.caption)
+                            .foregroundStyle(PTColor.dim)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(tile.title)
-                .accessibilityIdentifier("library.title.\(tile.key)")
 
                 if let entry = primaryEntry, !entry.locked {
                     Button {
@@ -1370,35 +835,16 @@ struct VideoPosterCard: View {
                         }
                     } label: {
                         Image(systemName: "play.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(PTColor.bg)
-                            .frame(width: 34, height: 34)
-                            .background(PTColor.ink, in: Circle())
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(PTColor.pearl)
+                            .frame(width: 28, height: 28)
+                            .background(PTColor.raised, in: Circle())
                     }
-                    .padding(8)
+                    .buttonStyle(.plain)
                     .accessibilityLabel("Play \(tile.title)")
                     .accessibilityIdentifier(tile.kind == .show ? "library.seriesResume.\(entry.groupKey)" : "library.entry.\(entry.key)")
                 }
             }
-
-            Button { onNavigate(.title(tile.key)) } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(tile.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(PTColor.ink)
-                        .lineLimit(1)
-                    Text(tile.lineText)
-                        .font(.caption)
-                        .foregroundStyle(PTColor.dim)
-                        .lineLimit(1)
-                    Text(tile.stateLabel)
-                        .font(.caption2)
-                        .foregroundStyle(tile.isFullySaved ? PTColor.ok : PTColor.dim)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.plain)
         }
         .frame(width: width, alignment: .leading)
         .contextMenu {
@@ -1521,67 +967,56 @@ struct TitleScreen: View {
             if let tile {
                 VStack(alignment: .leading, spacing: 20) {
                     header(tile)
-                    PTDivider()
-                    switch tile.kind {
-                    case .show:
-                        seriesBody(tile)
-                    case .movie, .clip, .album:
-                        versionsBody(tile)
+                    VStack(alignment: .leading, spacing: 20) {
+                        PTDivider()
+                        switch tile.kind {
+                        case .show:
+                            seriesBody(tile)
+                        case .movie, .clip, .album:
+                            versionsBody(tile)
+                        }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 28)
                 }
-                .padding(16)
             } else {
                 Text("This title is no longer in your library.")
                     .foregroundStyle(PTColor.dim)
                     .padding(24)
             }
         }
+        .ignoresSafeArea(edges: tile != nil ? .top : [])
         .background(PTColor.bg)
         .navigationTitle(tile?.title ?? "Title")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.hidden, for: .navigationBar)
     }
 
     @ViewBuilder
     private func header(_ tile: LibraryTile) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if tile.kind == .clip {
-                WideArtView(title: tile.title, kind: tile.kind, backdropURL: nil, posterURL: nil)
-            } else {
-                HStack(alignment: .top, spacing: 16) {
-                    PosterView(title: tile.title, year: tile.year, kind: tile.kind, url: model.posterURL(imdb: tile.imdb))
-                        .frame(width: 112)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(tile.kind == .show ? "Series" : "Movie")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(PTColor.dim)
-                        Text(tile.title)
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(PTColor.ink)
-                        if let year = tile.year, !year.isEmpty {
-                            Text(year).font(.subheadline).foregroundStyle(PTColor.dim)
-                        }
-                        Text("\(tile.lineText) · \(tile.stateLabel)")
-                            .font(.caption)
-                            .foregroundStyle(tile.isFullySaved ? PTColor.ok : PTColor.dim)
-                    }
-                }
-            }
+        let primaryEntry = tile.kind == .show ? model.seriesNext(tile.items.map(\.entry)) : tile.firstEntry
+        let showQueue = tile.kind == .show ? model.showQueueItems(for: tile) : []
+        let facts = [tile.year, tile.lineText, tile.stateLabel]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
 
-            if tile.kind == .clip {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(tile.title).font(.title3.weight(.bold)).foregroundStyle(PTColor.ink)
-                    Text("\(tile.lineText) · \(tile.stateLabel)")
-                        .font(.caption)
-                        .foregroundStyle(tile.isFullySaved ? PTColor.ok : PTColor.dim)
-                }
-            }
-
-            // Primary actions
-            let primaryEntry = tile.kind == .show ? model.seriesNext(tile.items.map(\.entry)) : tile.firstEntry
-            let showQueue = tile.kind == .show ? model.showQueueItems(for: tile) : []
-            if let entry = primaryEntry {
-                let dl = model.downloads[entry.key]
-                PTWrapLayout(spacing: 10, rowSpacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
+            CinemaBackdropHero(
+                eyebrow: tile.kind == .show ? "Series" : (tile.kind == .clip ? "Clip" : "Film"),
+                title: tile.title,
+                facts: facts,
+                backdropURL: model.backdropURL(imdb: tile.imdb),
+                posterURL: model.posterURL(imdb: tile.imdb),
+                logoURL: model.logoURL(imdb: tile.imdb),
+                fallbackHue: Double(watchTitleHue(tile.title)),
+                progress: primaryEntry.flatMap { model.history[$0.key] }?.partial == true
+                    ? primaryEntry.flatMap { model.history[$0.key]?.fraction }
+                    : nil,
+                height: 410
+            ) {
+                if let entry = primaryEntry {
+                    let dl = model.downloads[entry.key]
                     Button {
                         if tile.kind == .show {
                             model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
@@ -1592,13 +1027,13 @@ struct TitleScreen: View {
                         let label: String = {
                             if tile.kind == .show {
                                 let ep = entry.episode ?? ""
-                                return model.history[entry.key]?.partial == true ? "Resume \(ep)" : "Next episode · \(ep)"
+                                return model.history[entry.key]?.partial == true ? "Resume \(ep)" : "Play \(ep)"
                             }
                             return model.history[entry.key]?.partial == true ? "Resume" : "Play"
                         }()
                         Label(label, systemImage: "play.fill")
                     }
-                    .buttonStyle(PTPrimaryButtonStyle())
+                    .buttonStyle(PTHeroPrimaryButtonStyle(compact: true))
                     .disabled(entry.locked)
                     .accessibilityIdentifier("title.play.\(entry.key)")
 
@@ -1608,7 +1043,7 @@ struct TitleScreen: View {
                         } label: {
                             Label("Shuffle", systemImage: "shuffle")
                         }
-                        .buttonStyle(PTQuietButtonStyle())
+                        .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
                         .accessibilityIdentifier("title.shuffle.\(tile.key)")
                     }
 
@@ -1618,15 +1053,15 @@ struct TitleScreen: View {
                         } label: {
                             Label("Sources", systemImage: "globe")
                         }
-                        .buttonStyle(PTQuietButtonStyle())
+                        .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
                         .accessibilityIdentifier("title.sources.\(tile.key)")
                     }
 
                     if !entry.locked {
                         Button { model.chooseCast(entry) } label: {
-                            Label("Play on a TV", systemImage: "tv")
+                            Label("TV", systemImage: "tv")
                         }
-                        .buttonStyle(PTQuietButtonStyle())
+                        .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
                         .accessibilityIdentifier("title.cast.\(entry.key)")
                     }
 
@@ -1660,18 +1095,18 @@ struct TitleScreen: View {
                         }
                     } label: {
                         Image(systemName: "ellipsis")
-                            .foregroundStyle(PTColor.ink)
-                            .frame(width: 42, height: 42)
-                            .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                            .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                            .foregroundStyle(Color.white)
+                            .frame(width: 40, height: 38)
+                            .adaptiveGlass(in: RoundedRectangle(cornerRadius: PTRadius.control))
                     }
                     .accessibilityLabel("More")
                 }
+            }
 
-                if let dl, entry.size > 0 {
-                    ProgressView(value: min(1, max(0.02, dl / entry.size)))
-                        .tint(PTColor.brand)
-                }
+            if let entry = primaryEntry, let dl = model.downloads[entry.key], entry.size > 0 {
+                ProgressView(value: min(1, max(0.02, dl / entry.size)))
+                    .tint(PTColor.brand)
+                    .padding(.horizontal, 16)
             }
         }
     }
@@ -1868,6 +1303,301 @@ struct TitleScreen: View {
                 }
                 Button("Play on a TV", systemImage: "tv") { model.chooseCast(entry) }
             }
+        }
+    }
+}
+
+// MARK: - Creator Channel Browser (YouTube / Rumble / Odysee / PeerTube)
+
+@MainActor
+struct CreatorChannelScreen: View {
+    let channelURL: String
+    let source: String
+    let initialName: String
+    let creatorId: String
+    @ObservedObject var model: AppModel
+
+    @State private var page: CreatorChannelPage?
+    @State private var activeTab = "videos"
+    @State private var loading = true
+    @State private var loadingMore = false
+    @State private var error: String?
+
+    private var displayCreator: DiscoverCreator? { page?.creator }
+    private var displayName: String {
+        let n = displayCreator?.displayName ?? ""
+        return n.isEmpty ? (initialName.isEmpty ? "Channel" : initialName) : n
+    }
+    private var isFollowed: Bool {
+        if let f = displayCreator?.followed { return f }
+        let target = (displayCreator?.url ?? channelURL).lowercased()
+        return model.discoverCreators.contains { $0.url.lowercased() == target || (!creatorId.isEmpty && $0.id == creatorId) }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 18) {
+                channelHeader
+
+                if let tabs = page?.tabs, tabs.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(tabs, id: \.self) { tab in
+                                PTChipButton(
+                                    title: tab.capitalized,
+                                    selected: activeTab == tab,
+                                    identifier: "channel.tab.\(tab)"
+                                ) {
+                                    guard activeTab != tab else { return }
+                                    activeTab = tab
+                                    Task { await loadChannel(tab: tab, cursor: nil) }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                }
+
+                if loading && (page?.items.isEmpty ?? true) {
+                    HStack(spacing: 10) {
+                        ProgressView().tint(PTColor.brandRing)
+                        Text("Loading uploads…")
+                            .font(.subheadline)
+                            .foregroundStyle(PTColor.dim)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 24)
+                } else if let error, (page?.items.isEmpty ?? true) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(error)
+                            .font(.subheadline)
+                            .foregroundStyle(PTColor.bad)
+                        Button("Retry") { Task { await loadChannel(tab: activeTab, cursor: nil) } }
+                            .buttonStyle(PTQuietButtonStyle(compact: true))
+                    }
+                    .padding(.horizontal, 16)
+                } else if let items = page?.items {
+                    LazyVStack(spacing: 0) {
+                        ForEach(items) { item in
+                            channelVideoRow(item)
+                            PTDivider()
+                        }
+                    }
+                    .padding(.horizontal, 16)
+
+                    if page?.hasMore == true, let cursor = page?.nextCursor, !cursor.isEmpty {
+                        Button {
+                            Task { await loadChannel(tab: activeTab, cursor: cursor) }
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if loadingMore { ProgressView().controlSize(.small) }
+                                Text(loadingMore ? "Loading…" : "Load more")
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(PTQuietButtonStyle())
+                        .disabled(loadingMore)
+                        .padding(.horizontal, 16)
+                    }
+                }
+            }
+            .padding(.bottom, 120)
+        }
+        .background(PTColor.bg)
+        .navigationTitle(displayName)
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: channelURL) {
+            await loadChannel(tab: activeTab, cursor: nil)
+        }
+    }
+
+    private var channelHeader: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let banner = displayCreator?.banner, !banner.isEmpty, let url = model.discoverImageURL(banner) {
+                AsyncImage(url: url) { phase in
+                    if case .success(let img) = phase {
+                        img.resizable().scaledToFill()
+                    } else {
+                        PTColor.surface
+                    }
+                }
+                .frame(height: 110)
+                .frame(maxWidth: .infinity)
+                .clipped()
+            }
+
+            HStack(spacing: 14) {
+                Group {
+                    if let av = displayCreator?.avatar, !av.isEmpty, let url = model.discoverImageURL(av) {
+                        AsyncImage(url: url) { phase in
+                            if case .success(let img) = phase {
+                                img.resizable().scaledToFill()
+                            } else {
+                                avatarFallback
+                            }
+                        }
+                    } else {
+                        avatarFallback
+                    }
+                }
+                .frame(width: 60, height: 60)
+                .clipShape(Circle())
+                .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Text(displayName)
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(1)
+                        if displayCreator?.verified == true {
+                            Image(systemName: "checkmark.seal.fill")
+                                .font(.caption)
+                                .foregroundStyle(PTColor.ok)
+                        }
+                    }
+                    let meta = [
+                        discoverSourceLabel(displayCreator?.source ?? source),
+                        displayCreator?.handle.isEmpty == false ? displayCreator?.handle : nil,
+                        displayCreator?.subscriberText.isEmpty == false ? displayCreator?.subscriberText : nil
+                    ].compactMap { $0 }.joined(separator: " · ")
+                    Text(meta)
+                        .font(.caption)
+                        .foregroundStyle(PTColor.dim)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+
+                Button(isFollowed ? "Following" : "Follow") {
+                    Task {
+                        let targetURL = displayCreator?.url ?? channelURL
+                        let targetID = displayCreator?.id ?? creatorId
+                        if isFollowed {
+                            await model.unfollowDiscoverCreator(id: targetID)
+                            page?.creator?.followed = false
+                        } else {
+                            let ok = await model.followDiscoverCreator(url: targetURL, name: displayName)
+                            if ok { page?.creator?.followed = true }
+                        }
+                    }
+                }
+                .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                .disabled(model.discoverFollowBusy)
+                .accessibilityIdentifier("channel.follow")
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, displayCreator?.banner.isEmpty == false ? 0 : 12)
+        }
+    }
+
+    private var avatarFallback: some View {
+        ZStack {
+            PTColor.raised
+            Text(String(displayName.prefix(1)).uppercased())
+                .font(.title3.weight(.bold))
+                .foregroundStyle(PTColor.brandRing)
+        }
+    }
+
+    private func channelVideoRow(_ item: DiscoverItem) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                Task { await model.playDiscoverItem(item) }
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack(alignment: .bottomTrailing) {
+                        if let url = model.discoverImageURL(item.thumbnail) {
+                            AsyncImage(url: url) { phase in
+                                if case .success(let img) = phase {
+                                    img.resizable().scaledToFill()
+                                } else {
+                                    PTColor.raised
+                                }
+                            }
+                        } else {
+                            PTColor.raised
+                        }
+                        if let dur = item.durationText {
+                            Text(dur)
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(PTColor.ink)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(PTColor.bg.opacity(0.84), in: RoundedRectangle(cornerRadius: 4))
+                                .padding(4)
+                        }
+                    }
+                    .frame(width: 104, height: 58)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Text(item.inLibrary ? "In your library" : item.sourceBadge)
+                            .font(.caption)
+                            .foregroundStyle(item.inLibrary ? PTColor.ok : PTColor.dim)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.externalPlayBusy)
+
+            Menu {
+                Button("Play now", systemImage: "play.fill") {
+                    Task { await model.playDiscoverItem(item) }
+                }
+                Button("Save video", systemImage: "film") {
+                    Task { await model.addDiscoverItem(item, audioOverride: false) }
+                }
+                Button("Save audio", systemImage: "music.note") {
+                    Task { await model.addDiscoverItem(item, audioOverride: true) }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .foregroundStyle(PTColor.dim)
+                    .frame(width: 34, height: 40)
+            }
+        }
+    }
+
+    private func loadChannel(tab: String, cursor: String?) async {
+        if cursor == nil {
+            loading = true
+            error = nil
+        } else {
+            loadingMore = true
+        }
+        defer {
+            loading = false
+            loadingMore = false
+        }
+        do {
+            let next = try await model.loadCreatorChannel(
+                url: channelURL,
+                source: source.isEmpty ? nil : source,
+                creatorId: creatorId.isEmpty ? nil : creatorId,
+                tab: tab,
+                cursor: cursor
+            )
+            if cursor != nil, var existing = page {
+                let seen = Set(existing.items.map(\.id))
+                existing.items.append(contentsOf: next.items.filter { !seen.contains($0.id) })
+                existing.nextCursor = next.nextCursor
+                existing.hasMore = next.hasMore
+                page = existing
+            } else {
+                page = next
+            }
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 }

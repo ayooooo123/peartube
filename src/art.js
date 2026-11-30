@@ -100,6 +100,7 @@ async function metaFor (base, imdb) {
 
 const artOf = (meta, field) => (meta && typeof meta[field] === 'string' && meta[field]) || null
 export async function posterUrl (base, imdb) { return artOf(await metaFor(base, imdb), 'poster') }
+export async function logoUrl (base, imdb) { return artOf(await metaFor(base, imdb), 'logo') }
 // A wide still for heroes and rails; the poster is the honest fallback when Cinemeta has none.
 export async function backdropUrl (base, imdb) {
   const meta = await metaFor(base, imdb)

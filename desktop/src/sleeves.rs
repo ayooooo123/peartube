@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::catalog::sleeve_hash;
-use crate::theme::{ACCENT, BRAND_HOVER, CARD_ELEVATED, LINE, PEARL};
+use crate::theme::{ACCENT, BG, BRAND_HOVER, CARD_ELEVATED, LINE, PEARL, PEARL_INK, cubic_scrim};
 
 /// Square drawn sleeve derived deterministically from an album's `hue`, `seed`,
 /// and `monogram`, mirroring `albumArt` in `src/ui.js`.
@@ -373,11 +373,6 @@ pub fn hero_surface_with_backdrop(hue_deg: u32, show_orb: bool, backdrop: Option
         linear_color_stop(hsla(0., 0., 0., if backdrop.is_some() { 0.84 } else { 0.52 }), 0.0),
         linear_color_stop(hsla(0., 0., 0., if backdrop.is_some() { 0.20 } else { 0.0 }), 0.78),
     );
-    let bottom_scrim = linear_gradient(
-        0.,
-        linear_color_stop(hsla(0., 0., 0., 0.72), 0.0),
-        linear_color_stop(hsla(0., 0., 0., 0.0), 0.65),
-    );
     let has_backdrop = backdrop.is_some();
 
     v_flex()
@@ -386,7 +381,7 @@ pub fn hero_surface_with_backdrop(hue_deg: u32, show_orb: bool, backdrop: Option
         .overflow_hidden()
         .bg(base_grad)
         .border_1()
-        .border_color(hsla(0., 0., 1., 0.12))
+        .border_color(hsla(0., 0., 1., 0.10))
         .when_some(backdrop, |el, image| {
             el.child(
                 div()
@@ -407,7 +402,9 @@ pub fn hero_surface_with_backdrop(hue_deg: u32, show_orb: bool, backdrop: Option
             )
         })
         .child(div().absolute().inset_0().bg(left_scrim))
-        .when(has_backdrop, |el| el.child(div().absolute().inset_0().bg(bottom_scrim)))
+        .when(has_backdrop, |el| {
+            el.child(div().absolute().inset_0().child(cubic_scrim(rgb(BG).into(), 0.94)))
+        })
 }
 
 /// Crisp pearl primary action button for LUMEN hero cards (`#eae6dd` bg, `#0b0c10` ink).
@@ -423,10 +420,10 @@ pub fn hero_primary_btn(id: impl Into<ElementId>, icon: Option<Lucide>, label: i
         .bg(rgb(PEARL))
         .text_sm()
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(0x0b0c10))
+        .text_color(rgb(PEARL_INK))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0xffffff)))
-        .when_some(icon, |row, ic| row.child(Icon::new(ic).text_color(rgb(0x0b0c10))))
+        .when_some(icon, |row, ic| row.child(Icon::new(ic).text_color(rgb(PEARL_INK))))
         .child(label.into())
 }
 

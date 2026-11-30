@@ -7,10 +7,10 @@ import org.junit.Test
 
 class SearchScopeTest {
     @Test
-    fun searchScopeHasExpectedSixTabs() {
+    fun searchScopeHasExpectedPrimaryHumanTabs() {
         assertEquals(
-            listOf("Top", "Music", "Library", "Creators", "Sources", "Relays"),
-            SearchScope.entries.map { it.label },
+            listOf("All", "Movies & TV", "Videos", "Music", "Creators", "Library"),
+            SearchScope.primaryTabs.map { it.label },
         )
     }
 

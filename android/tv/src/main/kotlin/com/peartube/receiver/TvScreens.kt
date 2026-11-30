@@ -42,7 +42,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
@@ -96,6 +98,9 @@ fun TvRootScreen(model: TvModel) {
     val view = LocalView.current
     val tabFocusRequesters = remember { TvTab.entries.associateWith { FocusRequester() } }
 
+    val contentFocusRequester = remember { FocusRequester() }
+    var lastOverlay by remember { mutableStateOf(navState.overlay) }
+
     LaunchedEffect(Unit) {
         view.requestFocus()
         delay(80)
@@ -103,11 +108,15 @@ fun TvRootScreen(model: TvModel) {
     }
 
     LaunchedEffect(navState.overlay, navState.currentRoute) {
+        val overlayJustClosed = lastOverlay != TvOverlay.None && navState.overlay == TvOverlay.None
+        lastOverlay = navState.overlay
         if (navState.overlay == TvOverlay.None) {
             delay(80)
             view.requestFocus()
-            if (navState.currentRoute == TvRoute.Main) {
+            if (navState.currentRoute == TvRoute.Main && !overlayJustClosed) {
                 runCatching { tabFocusRequesters[navState.activeTab]?.requestFocus() }
+            } else {
+                runCatching { contentFocusRequester.requestFocus() }
             }
         }
     }
@@ -125,19 +134,28 @@ fun TvRootScreen(model: TvModel) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .focusRequester(contentFocusRequester)
+                .focusGroup()
+                .focusProperties {
+                    onEnter = {
+                        if (navState.overlay != TvOverlay.None) cancelFocusChange()
+                    }
+                }
                 .padding(horizontal = 28.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            TvTopHomeBar(
-                activeTab = navState.activeTab,
-                tabFocusRequesters = tabFocusRequesters,
-                receiverInfo = info,
-                peerCount = status?.peers ?: info?.p2pPeers ?: 0L,
-                queuedCount = videoQueue.remainingCount,
-                onSelectTab = model::selectTab,
-                onOpenQueue = model::openVideoQueueOverlay,
-                onOpenCastQr = model::openCastQrOverlay,
-            )
+            if (navState.currentRoute == TvRoute.Main) {
+                TvTopHomeBar(
+                    activeTab = navState.activeTab,
+                    tabFocusRequesters = tabFocusRequesters,
+                    receiverInfo = info,
+                    peerCount = status?.peers ?: info?.p2pPeers ?: 0L,
+                    queuedCount = videoQueue.remainingCount,
+                    onSelectTab = model::selectTab,
+                    onOpenQueue = model::openVideoQueueOverlay,
+                    onOpenCastQr = model::openCastQrOverlay,
+                )
+            }
 
             errorBanner?.let { err ->
                 TvBanner(text = err, isError = true, onDismiss = model::clearErrorBanner)
@@ -290,37 +308,17 @@ private fun TvHomeScreen(model: TvModel) {
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
         item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(20.dp))
-                    .padding(22.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("PEARTUBE TV", color = TvAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
-                    Text(
-                        text = if (catalog.tiles.isEmpty()) "Stream anything from Discover, or cast from your phone"
-                        else "${plural(catalog.videos.size, "video", "videos")} · ${plural(catalog.albums.size, "album", "albums")} ready",
-                        color = TvInk,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        "Background Cast Receiver is active. Browse your library, discover movies & shows, or pair your account.",
-                        color = TvDim,
-                        fontSize = 14.sp,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvFocusButton("Discover", onClick = { model.selectTab(TvTab.Discover) }, primary = true)
-                    TvFocusButton("Search", onClick = { model.selectTab(TvTab.Search) })
-                    TvFocusButton("Providers", onClick = { model.selectTab(TvTab.Providers) })
-                }
-            }
+            TvHomeCinemaHero(
+                resumeItem = resumeItems.firstOrNull(),
+                discoverItem = discoverMovies.firstOrNull() ?: discoverSeries.firstOrNull(),
+                libraryTile = catalog.videos.firstOrNull(),
+                videoCount = catalog.videos.size,
+                albumCount = catalog.albums.size,
+                apiUrl = apiUrl,
+                failClosed = failClosed,
+                watchHistory = watchHistory,
+                model = model,
+            )
         }
 
         if (resumeItems.isNotEmpty()) {
@@ -432,6 +430,172 @@ private fun TvHomeScreen(model: TvModel) {
                             },
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvHomeCinemaHero(
+    resumeItem: VideoResumeInfo?,
+    discoverItem: CatalogBrowseItem?,
+    libraryTile: LibraryTile?,
+    videoCount: Int,
+    albumCount: Int,
+    apiUrl: String?,
+    failClosed: Boolean,
+    watchHistory: Map<String, com.peartube.app.WatchProgress>,
+    model: TvModel,
+) {
+    val eyebrow: String
+    val title: String
+    val subtitle: String
+    val backdropUrl: String
+    val logoUrl: String
+    val seed: Long
+    val primaryLabel: String
+    val onPrimary: () -> Unit
+    val onDetails: (() -> Unit)?
+
+    when {
+        resumeItem != null -> {
+            eyebrow = "CONTINUE WATCHING"
+            title = resumeItem.tile.title
+            val ep = resumeItem.entry.episodeLabel.takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
+            subtitle = "${ep}Resume at ${clock(resumeItem.progress.positionMs)}"
+            backdropUrl = TvImageCache.resolveBackdropUrl(null, resumeItem.tile.imdb, apiUrl, failClosed)
+            logoUrl = TvImageCache.resolveLogoUrl(resumeItem.tile.imdb, apiUrl, failClosed)
+            seed = resumeItem.tile.key.hashCode().toLong()
+            primaryLabel = "Continue"
+            onPrimary = {
+                if (resumeItem.tile.kind == LibraryKind.Series) {
+                    model.startLibrarySeriesQueue(resumeItem.tile, startEntry = resumeItem.entry, shuffle = false)
+                } else {
+                    model.playLibraryEntry(resumeItem.entry, resumeItem.tile.title)
+                }
+            }
+            onDetails = { model.openLibraryTile(resumeItem.tile) }
+        }
+        discoverItem != null -> {
+            eyebrow = if (discoverItem.type == "series") "TRENDING SERIES" else "FEATURED FILM"
+            title = discoverItem.title
+            subtitle = listOfNotNull(
+                discoverItem.year?.takeIf { it > 0 }?.toString(),
+                discoverItem.rating?.takeIf { it.isNotBlank() }?.let { "IMDb $it" },
+                discoverItem.genres.take(2).joinToString(" · ").takeIf { it.isNotBlank() },
+            ).joinToString(" · ").ifBlank { "Ready to stream on your TV" }
+            backdropUrl = TvImageCache.resolveBackdropUrl(discoverItem.backdrop.ifBlank { discoverItem.poster }, discoverItem.imdbId, apiUrl, failClosed)
+            logoUrl = TvImageCache.resolveLogoUrl(discoverItem.imdbId, apiUrl, failClosed)
+            seed = discoverItem.imdbId.hashCode().toLong()
+            primaryLabel = if (discoverItem.type == "series") "Episodes" else "Play"
+            val openDetail = {
+                model.openTitleDetail(
+                    imdbId = discoverItem.imdbId,
+                    type = discoverItem.type,
+                    fallbackTitle = discoverItem.title,
+                    year = discoverItem.year,
+                    posterUrl = discoverItem.poster,
+                    backdropUrl = discoverItem.backdrop,
+                )
+            }
+            onPrimary = if (discoverItem.type == "series") {
+                openDetail
+            } else {
+                {
+                    model.playCatalogOrImdb(
+                        id = discoverItem.id,
+                        imdbId = discoverItem.imdbId,
+                        type = discoverItem.type,
+                        title = discoverItem.title,
+                        year = discoverItem.year,
+                    )
+                }
+            }
+            onDetails = openDetail
+        }
+        libraryTile != null -> {
+            eyebrow = "IN YOUR LIBRARY"
+            title = libraryTile.title
+            subtitle = tileFactsLine(libraryTile).ifBlank {
+                "${plural(videoCount, "video", "videos")} · ${plural(albumCount, "album", "albums")} ready"
+            }
+            backdropUrl = TvImageCache.resolveBackdropUrl(null, libraryTile.imdb, apiUrl, failClosed)
+            logoUrl = TvImageCache.resolveLogoUrl(libraryTile.imdb, apiUrl, failClosed)
+            seed = libraryTile.key.hashCode().toLong()
+            primaryLabel = "Play"
+            onPrimary = {
+                val entry = primaryEntryForVideo(libraryTile, watchHistory)
+                if (entry != null) {
+                    if (libraryTile.kind == LibraryKind.Series) {
+                        model.startLibrarySeriesQueue(libraryTile, startEntry = entry, shuffle = false)
+                    } else {
+                        model.playLibraryEntry(entry, libraryTile.title)
+                    }
+                } else {
+                    model.openLibraryTile(libraryTile)
+                }
+            }
+            onDetails = { model.openLibraryTile(libraryTile) }
+        }
+        else -> {
+            eyebrow = "PEARTUBE CINEMA"
+            title = "Your decentralized living-room cinema"
+            subtitle = "Browse Discover, pair your phone, or cast directly from any device on Wi-Fi."
+            backdropUrl = ""
+            logoUrl = ""
+            seed = 7L
+            primaryLabel = "Browse Discover"
+            onPrimary = { model.selectTab(TvTab.Discover) }
+            onDetails = null
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(328.dp)
+            .clip(RoundedCornerShape(22.dp))
+            .background(TvSurface),
+    ) {
+        TvPosterImage(
+            url = backdropUrl,
+            fallbackTitle = title,
+            monogram = "",
+            seed = seed,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+        Box(Modifier.fillMaxSize().background(TvHeroScrim))
+        Box(Modifier.fillMaxSize().ditheredCubicScrim(TvBg, maxAlpha = 0.96f))
+
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth(0.68f)
+                .padding(horizontal = 28.dp, vertical = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = eyebrow,
+                color = TvPearl.copy(alpha = 0.84f),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.6.sp,
+            )
+            TvClearLogo(logoUrl = logoUrl, fallbackTitle = title)
+            Text(
+                text = subtitle,
+                color = TvInk.copy(alpha = 0.84f),
+                fontSize = 15.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TvFocusButton(primaryLabel, onClick = onPrimary, primary = true)
+                if (onDetails != null && onDetails !== onPrimary) {
+                    TvFocusButton("Details", onClick = onDetails)
                 }
             }
         }
@@ -934,7 +1098,7 @@ private fun TvTitleDetailScreen(model: TvModel, route: TvRoute.TitleDetail) {
     val failClosed = settings.privateRouting || settings.p2pOnlyMetadata
 
     val detail = detailState.detail
-    val title = detail?.title ?: route.fallbackTitle.ifBlank { route.imdbId }
+    val title = detail?.title ?: route.fallbackTitle.ifBlank { "Loading title…" }
     val year = detail?.year ?: route.year
     val type = detail?.type ?: route.type
     val isSeries = type.equals("series", ignoreCase = true)
@@ -1701,7 +1865,7 @@ private fun TvLibraryPosterCard(
             .scale(if (focused) 1.04f else 1f)
             .clip(RoundedCornerShape(16.dp))
             .background(if (focused) TvCardElevated else TvCard)
-            .border(if (focused) 3.dp else 1.dp, if (focused) TvAccent else TvLine, RoundedCornerShape(16.dp))
+            .then(if (focused) Modifier.border(2.5.dp, TvBrandRing, RoundedCornerShape(16.dp)) else Modifier)
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,
@@ -1755,7 +1919,7 @@ private fun TvCatalogPosterCard(
             .scale(if (focused) 1.04f else 1f)
             .clip(RoundedCornerShape(16.dp))
             .background(if (focused) TvCardElevated else TvCard)
-            .border(if (focused) 3.dp else 1.dp, if (focused) TvAccent else TvLine, RoundedCornerShape(16.dp))
+            .then(if (focused) Modifier.border(2.5.dp, TvBrandRing, RoundedCornerShape(16.dp)) else Modifier)
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,

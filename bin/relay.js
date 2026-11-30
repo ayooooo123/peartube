@@ -17,7 +17,7 @@ import { createDiscover } from '../src/discover.js'
 import { createExternalStreaming } from '../src/external/manager.js'
 import { createMetaMirror } from '../src/meta-mirror.js'
 import { send as fetchArt } from '../src/art.js'
-import { identify, posterUrl, backdropUrl, ubitInfo, downloadPage } from '../src/identify.js'
+import { identify, posterUrl, backdropUrl, logoUrl, ubitInfo, downloadPage } from '../src/identify.js'
 import { API_PORT, HEX64 } from '../src/protocol.js'
 import { readRelayEnvVmk } from '../src/vault.js'
 
@@ -115,6 +115,7 @@ const state = {
   identify: link => identify(link, { cinemetaUrl: cfg('cinemetaUrl'), configDir: ubitConfigDir }),
   posterUrl: imdb => posterUrl(cfg('cinemetaUrl'), imdb),
   backdropUrl: imdb => backdropUrl(cfg('cinemetaUrl'), imdb),
+  logoUrl: imdb => logoUrl(cfg('cinemetaUrl'), imdb),
   p2pOnlyMetadata: () => cfg('p2pOnlyMetadata'),
   onSourcesChanged: saveSources,
   onMetaSourcesChanged: list => {

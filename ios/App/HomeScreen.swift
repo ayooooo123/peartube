@@ -38,56 +38,273 @@ struct HomeScreen: View {
 
     private var hasAlbums: Bool { !model.catalog.albums.isEmpty }
     private var hasVideos: Bool { !model.catalog.allVideos.isEmpty }
+    private var hasDiscoverCatalog: Bool { !model.catalogMovies.isEmpty || !model.catalogSeries.isEmpty }
+    private var hasTopHero: Bool { (hasVideos && !model.entries.isEmpty) || (model.entries.isEmpty && hasDiscoverCatalog) }
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 26) {
                 if model.entries.isEmpty {
-                    emptyLibrary
+                    if hasDiscoverCatalog {
+                        discoverCinemaHero
+                        let remainingMovies = model.catalogMovies.count > 1
+                            ? Array(model.catalogMovies.dropFirst())
+                            : model.catalogMovies
+                        VStack(alignment: .leading, spacing: 26) {
+                            if !remainingMovies.isEmpty {
+                                discoverCatalogRail(title: "Trending Movies", items: remainingMovies)
+                            }
+                            if !model.catalogSeries.isEmpty {
+                                discoverCatalogRail(title: "Popular TV Shows", items: model.catalogSeries)
+                            }
+                            compactLibraryStarterCard
+                        }
+                        .padding(.horizontal, 16)
+                    } else if model.catalogBusy || model.apiBaseURL == nil {
+                        VStack(spacing: 14) {
+                            ProgressView()
+                                .controlSize(.regular)
+                                .tint(PTColor.brandRing)
+                            Text("Loading cinema…")
+                                .font(.subheadline)
+                                .foregroundStyle(PTColor.dim)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 180)
+                    } else {
+                        emptyLibrary
+                            .padding(.horizontal, 20)
+                            .padding(.top, 68)
+                    }
                 } else {
-                    if hasAlbums || hasVideos {
-                        heroPairSection
+                    if hasVideos {
+                        cinemaWatchHero
                     }
-                    if !continueItems.isEmpty {
-                        keepPlayingSection
+                    VStack(alignment: .leading, spacing: 26) {
+                        if hasAlbums {
+                            listenHeroCard
+                                .frame(maxWidth: .infinity)
+                        }
+                        if !continueItems.isEmpty {
+                            keepPlayingSection
+                        }
+                        if !model.catalog.albums.isEmpty {
+                            albumsRail
+                        }
+                        if !model.catalog.moviesAndSeries.isEmpty {
+                            moviesAndSeriesRail
+                        } else if !model.catalog.clips.isEmpty {
+                            clipsRail
+                        }
+                        if !model.catalogMovies.isEmpty {
+                            discoverCatalogRail(title: "Trending Movies", items: model.catalogMovies)
+                        }
                     }
-                    if !model.catalog.albums.isEmpty {
-                        albumsRail
-                    }
-                    if !model.catalog.moviesAndSeries.isEmpty {
-                        moviesAndSeriesRail
-                    } else if !model.catalog.clips.isEmpty {
-                        clipsRail
-                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, hasVideos ? 0 : 68)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 28)
+            .padding(.bottom, 120)
         }
+        .ignoresSafeArea(edges: hasTopHero ? .top : [])
         .background(PTColor.bg)
-        .refreshable { await model.refresh() }
+        .task(id: model.apiBaseURL) {
+            guard model.apiBaseURL != nil else { return }
+            await model.loadCatalogShelves(force: false)
+        }
+        .refreshable {
+            await model.refresh()
+            await model.loadCatalogShelves(force: true)
+        }
     }
 
     @ViewBuilder
-    private var heroPairSection: some View {
-        if sizeClass == .regular && hasAlbums && hasVideos {
-            HStack(alignment: .top, spacing: 14) {
-                listenHeroCard
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                watchHeroCard
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .fixedSize(horizontal: false, vertical: true)
-        } else {
-            VStack(spacing: 14) {
-                if hasAlbums {
-                    listenHeroCard
-                        .frame(maxWidth: .infinity)
+    private var discoverCinemaHero: some View {
+        if let item = model.catalogMovies.first ?? model.catalogSeries.first {
+            let heroHue = Double(CatalogText.sleeveHash(item.title) % 360)
+            let kindText = item.isSeries ? "Trending Series" : "Featured Film"
+            let facts = item.subtitleText.isEmpty ? "Ready to stream" : item.subtitleText
+            CinemaBackdropHero(
+                eyebrow: kindText,
+                title: item.title,
+                facts: facts,
+                backdropURL: model.backdropURL(imdb: item.imdbId) ?? model.discoverImageURL(item.backdrop),
+                posterURL: model.discoverImageURL(item.poster),
+                logoURL: model.logoURL(imdb: item.imdbId),
+                fallbackHue: heroHue,
+                progress: nil,
+                height: 430
+            ) {
+                if item.isSeries {
+                    heroActionButton(
+                        title: "Episodes",
+                        icon: "tv",
+                        primary: true,
+                        accessibilityLabel: "Episodes for \(item.title)",
+                        identifier: "home.hero.discover.play"
+                    ) {
+                        onNavigate(.catalogTitle(item.imdbId, item.type))
+                    }
+                } else {
+                    heroActionButton(
+                        title: "Play",
+                        icon: "play.fill",
+                        primary: true,
+                        accessibilityLabel: "Play \(item.title)",
+                        identifier: "home.hero.discover.play"
+                    ) {
+                        Task {
+                            await model.playAnyTitle(
+                                id: item.id,
+                                imdbId: item.imdbId,
+                                type: item.type,
+                                title: item.title,
+                                year: item.year
+                            )
+                        }
+                    }
                 }
-                if hasVideos {
-                    watchHeroCard
-                        .frame(maxWidth: .infinity)
+                heroActionButton(
+                    title: "Details",
+                    icon: "info.circle",
+                    primary: false,
+                    accessibilityLabel: "Details for \(item.title)",
+                    identifier: "home.hero.discover.details"
+                ) {
+                    onNavigate(.catalogTitle(item.imdbId, item.type))
+                }
+            }
+        }
+    }
+
+    private func discoverCatalogRail(title: String, items: [CatalogItem]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            PTSectionHeader(title: title, actionTitle: "Browse all") {
+                model.room = .search
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(items.prefix(16)) { item in
+                        Button {
+                            onNavigate(.catalogTitle(item.imdbId, item.type))
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                PosterView(
+                                    title: item.title,
+                                    year: item.year.map(String.init),
+                                    kind: item.isSeries ? .show : .movie,
+                                    url: model.discoverImageURL(item.poster),
+                                    cornerRadius: 10
+                                )
+                                .frame(width: 132)
+                                Text(item.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(PTColor.ink)
+                                    .lineLimit(1)
+                                if !item.subtitleText.isEmpty {
+                                    Text(item.subtitleText)
+                                        .font(.caption2)
+                                        .foregroundStyle(PTColor.dim)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(width: 132, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("home.discover.\(item.imdbId)")
+                    }
+                }
+            }
+        }
+    }
+
+    private var compactLibraryStarterCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Your private library")
+                .font(.headline)
+                .foregroundStyle(PTColor.ink)
+            Text("Save anything you stream, follow channels, or link another device to sync your library end-to-end.")
+                .font(.subheadline)
+                .foregroundStyle(PTColor.dim)
+            HStack(spacing: 10) {
+                Button("Add to library") { model.showAdd = true }
+                    .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                Button("Settings") { model.showSettings = true }
+                    .buttonStyle(PTQuietButtonStyle(compact: true))
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+    }
+
+    @ViewBuilder
+    private var cinemaWatchHero: some View {
+        let featured = model.continueVideos.first
+        let fallbackTile = model.catalog.moviesAndSeries.first ?? model.catalog.allVideos.first
+        let heroTile = featured?.tile ?? fallbackTile
+        let heroEntry = featured?.entry ?? heroTile.flatMap { model.primaryEntry(for: $0) }
+        let heroHue = heroTile.map { Double(CatalogText.sleeveHash($0.title) % 360) } ?? 258.0
+        let facts: String = {
+            if let f = featured {
+                let epPrefix = f.entry.episode.map { "\($0) · " } ?? ""
+                let remaining = f.progress.durationMs > 0
+                    ? timeLeftText(seconds: f.progress.remainingSeconds)
+                    : "Resume at \(clock(f.progress.positionMs))"
+                return epPrefix + remaining
+            }
+            if let tile = heroTile {
+                return tile.lineText
+            }
+            return "Films, series and clips"
+        }()
+
+        CinemaBackdropHero(
+            eyebrow: featured != nil ? "Continue watching" : "Featured in library",
+            title: heroTile?.title ?? plural(model.catalog.allVideos.count, "title", "titles"),
+            facts: facts,
+            backdropURL: model.backdropURL(imdb: heroTile?.imdb),
+            posterURL: model.posterURL(imdb: heroTile?.imdb),
+            logoURL: model.logoURL(imdb: heroTile?.imdb),
+            fallbackHue: heroHue,
+            progress: featured?.progress.fraction,
+            height: 410
+        ) {
+            if let f = featured {
+                heroActionButton(
+                    title: "Continue",
+                    icon: "play.fill",
+                    primary: true,
+                    accessibilityLabel: "Continue \(f.tile.title)",
+                    identifier: "home.hero.watch.continue"
+                ) {
+                    model.play(f.entry)
+                }
+            } else if let tile = heroTile, let entry = heroEntry, !entry.locked {
+                heroActionButton(
+                    title: "Play",
+                    icon: "play.fill",
+                    primary: true,
+                    accessibilityLabel: "Play \(tile.title)",
+                    identifier: "home.hero.watch.continue"
+                ) {
+                    if tile.kind == .show {
+                        model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
+                    } else {
+                        model.play(entry)
+                    }
+                }
+            }
+
+            if let tile = heroTile {
+                heroActionButton(
+                    title: "Details",
+                    icon: "info.circle",
+                    primary: false,
+                    accessibilityLabel: "Details for \(tile.title)",
+                    identifier: "home.hero.watch.details"
+                ) {
+                    onNavigate(.title(tile.key))
                 }
             }
         }
@@ -245,93 +462,6 @@ struct HomeScreen: View {
         }
     }
 
-    private var watchHeroCard: some View {
-        let featured = model.continueVideos.first
-        let hueSource = featured?.tile.title ?? model.catalog.allVideos.first?.title
-        let hue = hueSource.map { Double(CatalogText.sleeveHash($0) % 360) } ?? 20.0
-        let headline = featured?.tile.title ?? plural(model.catalog.allVideos.count, "title", "titles")
-        let facts: String = {
-            if let f = featured {
-                let epPrefix = f.entry.episode.map { "\($0) · " } ?? ""
-                let remaining = f.progress.durationMs > 0
-                    ? timeLeftText(seconds: f.progress.remainingSeconds)
-                    : "Resume at \(clock(f.progress.positionMs))"
-                return epPrefix + remaining
-            }
-            return "Films, series and clips"
-        }()
-
-        return ZStack(alignment: .bottomLeading) {
-            PTHeroBackground(hue: hue, showOrb: true)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text(featured != nil ? "Continue watching" : "Watch")
-                    .font(.caption2.weight(.bold))
-                    .tracking(1.4)
-                    .foregroundStyle(Color.white.opacity(0.80))
-                    .textCase(.uppercase)
-
-                Text(headline)
-                    .font(.title2.weight(.heavy))
-                    .tracking(-0.4)
-                    .textCase(.uppercase)
-                    .foregroundStyle(Color.white)
-                    .lineLimit(2)
-
-                Text(facts)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color.white.opacity(0.88))
-                    .lineLimit(1)
-
-                if let f = featured, f.progress.fraction > 0 {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color.white.opacity(0.30))
-                            Capsule()
-                                .fill(PTColor.brandHover)
-                                .frame(width: geo.size.width * max(0.03, min(1, f.progress.fraction)))
-                        }
-                    }
-                    .frame(height: 4)
-                    .frame(maxWidth: 320)
-                }
-
-                PTWrapLayout(spacing: 8, rowSpacing: 8) {
-                    if let f = featured {
-                        heroActionButton(
-                            title: "Continue",
-                            icon: "play.fill",
-                            primary: true,
-                            accessibilityLabel: "Continue \(f.tile.title)",
-                            identifier: "home.hero.watch.continue"
-                        ) {
-                            model.play(f.entry)
-                        }
-                    }
-
-                    heroActionButton(
-                        title: "Play something",
-                        icon: "die.face.5",
-                        primary: featured == nil,
-                        accessibilityLabel: "Play a random video",
-                        identifier: "home.hero.watch.surprise"
-                    ) {
-                        model.playRandomVideo()
-                    }
-                }
-                .padding(.top, 4)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(18)
-        }
-        .frame(maxWidth: .infinity, minHeight: 208, alignment: .bottomLeading)
-        .clipShape(RoundedRectangle(cornerRadius: 20))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20)
-                .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
-        )
-    }
-
     @ViewBuilder
     private func heroActionButton(
         title: String,
@@ -376,15 +506,22 @@ struct HomeScreen: View {
                  : "Follow a channel, open a link, or search other relays to start watching and listening.")
                 .font(.subheadline)
                 .foregroundStyle(PTColor.dim)
-            HStack(spacing: 10) {
-                Button("Add to library") { model.showSettings = true }
-                    .buttonStyle(PTPrimaryButtonStyle())
+            PTWrapLayout(spacing: 10, rowSpacing: 10) {
+                Button { model.room = .discover } label: {
+                    Label("Browse Discover", systemImage: "safari.fill")
+                }
+                .buttonStyle(PTHeroPrimaryButtonStyle(compact: false))
+                .accessibilityIdentifier("home.browseDiscover")
+
+                Button("Add to library") { model.showAdd = true }
+                    .buttonStyle(PTQuietButtonStyle())
                     .accessibilityIdentifier("library.addSource")
+
                 Button("Search other relays") { model.openSearch() }
                     .buttonStyle(PTQuietButtonStyle())
                     .accessibilityIdentifier("home.searchRelays")
             }
-            .padding(.top, 4)
+            .padding(.top, 6)
         }
         .padding(.vertical, 32)
     }

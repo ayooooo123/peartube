@@ -22,10 +22,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
@@ -48,6 +50,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
@@ -63,7 +66,11 @@ import com.peartube.app.VideoResumeInfo
 import com.peartube.app.WatchProgress
 import com.peartube.app.findStartedVideos
 import com.peartube.app.formatTimeLeft
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import com.peartube.app.imdbBackdropUrl
+import com.peartube.app.imdbHeroBackdropUrl
+import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
 import com.peartube.app.plural
 import com.peartube.app.primaryEntryForVideo
@@ -112,7 +119,15 @@ fun HomeScreen(
     val status by model.status.collectAsState()
     val history by model.watchHistory.collectAsState()
     val musicState by model.musicState.collectAsState()
+    val cinemaData by model.cinemaDiscoverData.collectAsState()
+    val cinemaLoading by model.cinemaDiscoverLoading.collectAsState()
     val haptics = LocalHapticFeedback.current
+
+    LaunchedEffect(settings.privateRouting, cinemaData) {
+        if (!settings.privateRouting && cinemaData == null && !cinemaLoading) {
+            model.loadCinemaDiscover()
+        }
+    }
 
     val keepItems = remember(catalog, history, musicState) {
         buildKeepPlaying(catalog, history, musicState, model, onOpenMusicPlayer)
@@ -156,6 +171,66 @@ fun HomeScreen(
     }
 
     if (catalog.tiles.isEmpty() && keepItems.isEmpty()) {
+        val discoverMovies = cinemaData?.movies.orEmpty()
+        val discoverSeries = cinemaData?.series.orEmpty()
+        val discoverHero = discoverMovies.firstOrNull() ?: discoverSeries.firstOrNull()
+        if (!settings.privateRouting && (discoverHero != null || cinemaLoading)) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(top = topPadding, bottom = bottomPadding),
+                verticalArrangement = Arrangement.spacedBy(26.dp),
+            ) {
+                if (discoverHero != null) {
+                    item(key = "home-discover-hero") {
+                        HomeDiscoverCinemaHero(
+                            item = discoverHero,
+                            heroTopInset = heroTopInset,
+                            fullBleed = topPadding == 0.dp,
+                            onSelect = { model.openPeek(PeekTarget.DiscoverCinema(discoverHero)) },
+                        )
+                    }
+                    val remainingMovies = discoverMovies.filter { it.imdbId != discoverHero.imdbId }
+                    if (remainingMovies.isNotEmpty()) {
+                        item(key = "home-discover-movies") {
+                            WatchDiscoverCinemaRail(
+                                title = "Trending Movies",
+                                items = remainingMovies,
+                                onSelect = { model.openPeek(PeekTarget.DiscoverCinema(it)) },
+                            )
+                        }
+                    }
+                    val remainingSeries = discoverSeries.filter { it.imdbId != discoverHero.imdbId }
+                    if (remainingSeries.isNotEmpty()) {
+                        item(key = "home-discover-series") {
+                            WatchDiscoverCinemaRail(
+                                title = "Popular TV Shows",
+                                items = remainingSeries,
+                                onSelect = { model.openPeek(PeekTarget.DiscoverCinema(it)) },
+                            )
+                        }
+                    }
+                } else {
+                    item(key = "home-discover-loading") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp, vertical = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            CircularProgressIndicator(
+                                color = BrandHover,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text("Loading cinema…", color = Dim, fontSize = 14.sp)
+                        }
+                    }
+                }
+            }
+            return
+        }
         Box(
             Modifier
                 .fillMaxSize()
@@ -179,7 +254,7 @@ fun HomeScreen(
                     text = if (settings.hasSources && status == null) {
                         "Connecting to your channels…"
                     } else {
-                        "Explore creators & music on Discover, or paste a link to add to your library."
+                        "Explore Watch, Listen, or Find, or paste a link to add to your library."
                     },
                     color = Dim,
                     fontSize = 14.sp,
@@ -191,10 +266,10 @@ fun HomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     HeroPrimaryButton(
-                        text = "Explore Discover",
-                        icon = DiscoverIcon,
+                        text = "Find media",
+                        icon = SearchIcon,
                         shape = PillShape,
-                        onClick = { model.selectRoom(Room.Discover) },
+                        onClick = { model.selectRoom(Room.Search, focusSearch = true) },
                     )
                     HeroGlassButton(
                         text = "Add link",
@@ -289,14 +364,7 @@ fun HomeScreen(
                     SectionHeader(
                         title = if (showingClipsOnly) "Videos" else "Movies & TV",
                         actionLabel = "See all",
-                        onAction = {
-                            val targetTab = when {
-                                showingClipsOnly -> LibrarySubTab.Videos
-                                catalog.movies.isNotEmpty() -> LibrarySubTab.Movies
-                                else -> LibrarySubTab.Series
-                            }
-                            model.selectLibraryTab(targetTab)
-                        },
+                        onAction = { model.selectRoom(Room.Watch) },
                     )
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 20.dp),
@@ -367,6 +435,134 @@ fun HomeScreen(
     }
 }
 
+@Composable
+private fun HomeDiscoverCinemaHero(
+    item: CinemaDiscoverItem,
+    heroTopInset: Dp,
+    fullBleed: Boolean,
+    onSelect: () -> Unit,
+) {
+    val backdropUrl = remember(item.imdbId, item.backdropUrl) {
+        item.backdropUrl.ifBlank { imdbHeroBackdropUrl(item.imdbId) ?: imdbBackdropUrl(item.imdbId) ?: item.posterUrl }
+    }
+    val logoUrl = remember(item.imdbId) { imdbLogoUrl(item.imdbId) }
+    val heroArt by produceState<ImageBitmap?>(
+        initialValue = backdropUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) },
+        key1 = backdropUrl,
+    ) {
+        value = if (backdropUrl.isNotBlank()) ExternalImageCache.load(backdropUrl) else null
+    }
+    val logoArt by produceState<ImageBitmap?>(
+        initialValue = logoUrl?.let { ExternalImageCache.get(it) },
+        key1 = logoUrl,
+    ) {
+        value = if (!logoUrl.isNullOrBlank()) ExternalImageCache.load(logoUrl) else null
+    }
+    val metaLine = remember(item) {
+        listOf(
+            if (item.kind == "series") "TV Series" else "Movie",
+            item.year,
+            item.rating.takeIf { it.isNotBlank() }?.let { "★ $it" }.orEmpty(),
+            item.runtime,
+        ).filter { it.isNotBlank() }.joinToString(" · ")
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(if (fullBleed) 430.dp else 360.dp)
+            .clickable(onClick = onSelect),
+    ) {
+        val resolvedHero = heroArt
+        if (resolvedHero != null) {
+            Image(
+                bitmap = resolvedHero,
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Box(Modifier.fillMaxSize().background(CardElevated))
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to Bg.copy(alpha = 0.52f),
+                        0.34f to Color.Transparent,
+                        0.68f to Bg.copy(alpha = 0.72f),
+                        1.0f to Bg,
+                    ),
+                ),
+        )
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(top = heroTopInset, start = 20.dp, end = 20.dp, bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = if (item.kind == "series") "POPULAR TV SHOW" else "TRENDING MOVIE",
+                color = Dim,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.2.sp,
+            )
+            val resolvedLogo = logoArt
+            if (resolvedLogo != null) {
+                Image(
+                    bitmap = resolvedLogo,
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Fit,
+                    alignment = Alignment.CenterStart,
+                    modifier = Modifier
+                        .heightIn(max = 64.dp)
+                        .widthIn(max = 260.dp),
+                )
+            } else {
+                Text(
+                    text = item.title,
+                    color = Ink,
+                    fontSize = 30.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.7).sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (metaLine.isNotBlank()) {
+                Text(
+                    text = metaLine,
+                    color = Dim,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                HeroPrimaryButton(
+                    text = "Watch",
+                    icon = PlayIcon,
+                    shape = PillShape,
+                    onClick = onSelect,
+                )
+                HeroGlassButton(
+                    text = "Details",
+                    icon = InfoIcon,
+                    shape = PillShape,
+                    onClick = onSelect,
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun HomeEditorialHero(
@@ -393,10 +589,17 @@ private fun HomeEditorialHero(
         is HomeSpotlight.FeaturedAlbum -> ((spotlight.album.hue % 360) + 360) % 360
     }
 
-    val backdropUrl = remember(imdb) { imdbBackdropUrl(imdb) }
+    val backdropUrl = remember(imdb) { imdbHeroBackdropUrl(imdb) ?: imdbBackdropUrl(imdb) }
     val posterFallbackUrl = remember(imdb) { imdbPosterUrl(imdb) }
+    val logoUrl = remember(imdb) { imdbLogoUrl(imdb) }
     val cachedAlbumUrl = remember(albumForArt) {
         albumForArt?.let { ExternalDiscoveryApi.cachedAlbumArtUrl(it.artist, it.album.ifBlank { it.title }) }
+    }
+    val logoArt by produceState<ImageBitmap?>(
+        initialValue = logoUrl?.let { ExternalImageCache.get(it) },
+        key1 = logoUrl,
+    ) {
+        value = if (!logoUrl.isNullOrBlank()) ExternalImageCache.load(logoUrl) else null
     }
     val heroArt by produceState<ImageBitmap?>(
         initialValue = backdropUrl?.let { ExternalImageCache.get(it) }
@@ -527,18 +730,26 @@ private fun HomeEditorialHero(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
-            // Soft obsidian scrim: gentle top veil for floating bar + seamless melt into Bg at bottom
-            Canvas(Modifier.fillMaxSize()) {
-                drawRect(
-                    Brush.verticalGradient(
-                        0.0f to Bg.copy(alpha = 0.28f),
-                        0.34f to Color.Transparent,
-                        0.62f to Bg.copy(alpha = 0.70f),
-                        0.86f to Bg.copy(alpha = 0.94f),
-                        1.0f to Bg,
+            // Gentle top veil + 13-stop dithered OLED cubic scrim into obsidian Bg
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(96.dp)
+                    .align(Alignment.TopCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Bg.copy(alpha = 0.42f),
+                            1.0f to Color.Transparent,
+                        ),
                     ),
-                )
-            }
+            )
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(heroHeight * 0.80f)
+                    .align(Alignment.BottomCenter)
+                    .ditheredCubicScrim(Bg),
+            )
         } else {
             val glowA = Color.hsl(hue.toFloat(), 0.50f, 0.24f)
             val glowB = Color.hsl(((hue + 48) % 360).toFloat(), 0.56f, 0.12f)
@@ -583,17 +794,28 @@ private fun HomeEditorialHero(
                 letterSpacing = 1.6.sp,
                 maxLines = 1,
             )
-            Text(
-                text = title,
-                color = Ink,
-                fontSize = 30.sp,
-                lineHeight = 34.sp,
-                fontFamily = FontFamily.SansSerif,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.8).sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            val loadedLogo = logoArt
+            if (loadedLogo != null) {
+                Image(
+                    bitmap = loadedLogo,
+                    contentDescription = title,
+                    contentScale = ContentScale.Fit,
+                    alignment = Alignment.BottomStart,
+                    modifier = Modifier.widthIn(max = 260.dp).heightIn(max = 76.dp),
+                )
+            } else {
+                Text(
+                    text = title,
+                    color = Ink,
+                    fontSize = 30.sp,
+                    lineHeight = 34.sp,
+                    fontFamily = FontFamily.SansSerif,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.8).sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (metadata.isNotBlank()) {
                 Text(
                     text = metadata,

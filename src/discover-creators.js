@@ -20,10 +20,12 @@ export async function searchRumbleCreatorsViaUbit ({ query, siteOrigin, ubitInfo
     const url = String(e?.url || '').trim()
     if (!cid || !url) continue
     const slug = String(e?.author || '').trim() || cid.split('/')[1] || cid
+    let handle = ''
+    if (slug) handle = slug.startsWith('@') ? slug : `@${slug}`
     out.push({
       id: `rumble:${cid}`,
       source: 'rumble',
-      handle: slug ? (slug.startsWith('@') ? slug : `@${slug}`) : '',
+      handle,
       name: String(e?.title || slug).trim().slice(0, 120),
       url,
       channelId: cid,

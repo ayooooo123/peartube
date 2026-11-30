@@ -498,7 +498,8 @@ export function createDiscover ({
     try { res = await fetchBytes(url, { timeoutMs: 8000, maxBytes: THUMB_MAX_BYTES, headers: THUMB_HEADERS }) } catch { return null }
     if (!res || res.status !== 200 || !res.body || res.body.byteLength === 0 || res.body.byteLength > THUMB_MAX_BYTES) return null
     const rawType = String(res.headers?.['content-type'] || '').split(';')[0].trim().toLowerCase()
-    const mime = IMAGE_MIME.test(rawType) ? (rawType === 'image/jpg' ? 'image/jpeg' : rawType) : sniffImageMime(res.body)
+    const normalized = rawType === 'image/jpg' ? 'image/jpeg' : rawType
+    const mime = IMAGE_MIME.test(normalized) ? normalized : sniffImageMime(res.body)
     if (!mime) return null
     const entry = { type: mime, bytes: res.body }
     thumbCache.set(token, entry)

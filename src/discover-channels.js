@@ -212,9 +212,9 @@ function extractPageHeaderMeta (data) {
 export async function fetchYoutubeChannelPage (rawInput, fetchBytes, registerThumb, { limit = 30, apiBase = 'https://www.youtube.com', tab = '', cursor = '' } = {}) {
   const channelId = await resolveYoutubeChannelIdInnerTube(rawInput, fetchBytes, { apiBase })
   const tabKey = String(tab || '').trim().toLowerCase()
-  const params = tabKey === 'streams' || tabKey === 'live' || tabKey === 'livestreams'
-    ? YT_STREAMS_TAB_PARAMS
-    : (tabKey === 'shorts' ? YT_SHORTS_TAB_PARAMS : YT_VIDEOS_TAB_PARAMS)
+  let params = YT_VIDEOS_TAB_PARAMS
+  if (tabKey === 'streams' || tabKey === 'live' || tabKey === 'livestreams') params = YT_STREAMS_TAB_PARAMS
+  else if (tabKey === 'shorts') params = YT_SHORTS_TAB_PARAMS
   const reqBody = String(cursor || '').trim() ? { continuation: String(cursor).trim() } : { browseId: channelId, params }
   const data = await ytPost('browse', reqBody, fetchBytes, apiBase)
   const meta = data?.metadata?.channelMetadataRenderer || {}

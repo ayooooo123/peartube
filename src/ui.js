@@ -1005,43 +1005,37 @@ export const page = `<!doctype html>
   .guide-block small { opacity: .82; font-size: 11px; }
   .guide-now { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--bad); pointer-events: none; z-index: 3; }
   .net-wrap { margin-bottom: 24px; }
-  .net-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
-  .net-head h2 { margin: 0; font-size: 28px; line-height: 1.1; letter-spacing: -.025em; font-weight: 800; }
+  .net-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+  .net-head h2 { margin: 0; font-size: 32px; line-height: 1.08; letter-spacing: -.025em; font-weight: 800; }
+  .net-head-right { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .net-sub { margin-top: 3px; font-size: 13px; color: var(--dim); font-weight: 500; }
   .net-peers-badge { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: var(--r-pill); border: 1px solid var(--line); background: var(--surface); font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
   .net-peers-badge .state-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
   .net-peers-badge[data-peers='0'] .state-dot { background: var(--dim); }
-  .p2p-panel { border: 1px solid var(--line); border-radius: var(--r-panel); background: var(--surface); overflow: hidden; }
+  .p2p-panel { margin-bottom: 18px; border: 1px solid var(--line); border-radius: var(--r-panel); background: var(--surface); overflow: hidden; }
   .p2p-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .p2p-kpi { padding: 16px 18px; min-width: 0; }
+  .p2p-kpi { padding: 14px 18px; min-width: 0; }
   .p2p-kpi + .p2p-kpi { border-left: 1px solid var(--line); }
   .p2p-k { font-size: 12px; font-weight: 650; color: var(--dim); letter-spacing: .01em; }
   .p2p-v { font-size: 24px; font-weight: 800; letter-spacing: -.02em; font-variant-numeric: tabular-nums; margin: 4px 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .p2p-note { font-size: 12.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
   .p2p-mid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); border-top: 1px solid var(--line); }
-  .p2p-block { padding: 16px 18px; min-width: 0; }
+  .p2p-block { padding: 14px 18px; min-width: 0; }
   .p2p-block + .p2p-block { border-left: 1px solid var(--line); }
   .p2p-row-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; font-size: 12.5px; font-weight: 700; color: var(--dim); }
   .p2p-legends { display: inline-flex; align-items: center; gap: 12px; font-weight: 600; }
   .p2p-leg { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dim); }
   .p2p-leg i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; }
-  .p2p-spark { width: 100%; height: 64px; display: block; overflow: visible; }
+  .p2p-spark { width: 100%; height: 60px; display: block; overflow: visible; }
   .p2p-spark .grid { stroke: var(--line); stroke-width: 1; }
   .p2p-spark .grid.mid { stroke-dasharray: 3 4; }
   .p2p-spark path.line { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .p2p-spark path.area { stroke: none; opacity: .14; }
   .p2p-foot { display: flex; justify-content: space-between; gap: 10px; margin-top: 8px; font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
   .p2p-ratio { font-size: 12px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; padding: 2px 8px; border-radius: var(--r-pill); background: var(--raised); }
-  .c-down { color: var(--brand-hover); }
-  .c-up { color: var(--ok); }
-  .net-say { font-size: 15px; font-weight: 700; letter-spacing: -.01em; margin-bottom: 12px; }
-  .net-meter { display: flex; height: 12px; border-radius: var(--r-pill); overflow: hidden; background: var(--raised); }
-  .net-meter .give { background: var(--ok); }
-  .net-meter .take { background: var(--brand-hover); }
-  .net-meter-key { display: flex; justify-content: space-between; gap: 10px; margin-top: 10px; font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
   .p2p-bands { padding: 14px 18px 16px; border-top: 1px solid var(--line); }
   .p2p-band-list { display: grid; gap: 8px; }
-  .p2p-band { display: grid; grid-template-columns: 10px 180px minmax(64px, 1fr) 70px 172px 156px; align-items: center; gap: 6px 12px; min-height: 32px; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+  .p2p-band { display: grid; grid-template-columns: 10px 180px minmax(64px, 1fr) 70px 172px 156px; align-items: center; gap: 6px 12px; min-height: 30px; font-size: 13.5px; font-variant-numeric: tabular-nums; }
   .p2p-band.off { color: var(--dim); }
   .p2p-band i.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex: none; }
   .p2p-band-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-weight: 600; }
@@ -1050,6 +1044,37 @@ export const page = `<!doctype html>
   .p2p-band-bar i { display: block; height: 100%; border-radius: var(--r-pill); }
   .p2p-band-peers { font-weight: 700; text-align: right; white-space: nowrap; }
   .p2p-band-rate, .p2p-band-bytes { font-size: 12.5px; color: var(--dim); text-align: right; white-space: nowrap; }
+  .net-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr); gap: 20px; align-items: start; }
+  .net-scene { position: relative; min-height: 360px; border: 1px solid var(--line); border-radius: 22px; background: radial-gradient(circle at 50% 42%, color-mix(in srgb, var(--brand) 16%, var(--surface)), var(--surface) 62%); overflow: hidden; }
+  .net-canvas, .net-flow { width: 100%; aspect-ratio: 4 / 3; min-height: 360px; display: block; }
+  .net-flow text { fill: var(--text); font-size: 14px; font-family: inherit; font-weight: 600; }
+  .net-flow text.lbl { fill: var(--dim); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+  .net-flow path.rib { fill: none; opacity: .8; stroke-linecap: butt; }
+  .net-flow path.dash { fill: none; stroke: rgba(255,255,255,.5); stroke-width: 2; stroke-dasharray: 3 16; animation: netFlow 1.2s linear infinite; }
+  @keyframes netFlow { from { stroke-dashoffset: 19; } to { stroke-dashoffset: 0; } }
+  .net-scene-key { position: absolute; left: 14px; top: 12px; display: grid; gap: 4px; font-size: 12px; font-weight: 650; color: var(--text); pointer-events: none; }
+  .net-scene-key span { display: inline-flex; align-items: center; gap: 7px; }
+  .net-scene-key i, .net-route i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .net-scene-cap { position: absolute; left: 0; right: 0; bottom: 14px; text-align: center; font-size: 13px; font-weight: 600; color: var(--dim); pointer-events: none; }
+  @media (min-width: 1101px) { .net-scene-key { display: none; } }
+  .net-cards { display: flex; flex-direction: column; gap: 14px; }
+  .net-cards .card { margin-bottom: 0; }
+  .net-nowpair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .net-big { font-size: 26px; font-weight: 800; letter-spacing: -.02em; font-variant-numeric: tabular-nums; margin: 2px 0 6px; white-space: nowrap; }
+  .net-spark { width: 100%; height: 34px; display: block; overflow: visible; }
+  .net-spark path { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .c-down { color: var(--brand-hover); }
+  .c-up { color: var(--ok); }
+  .net-say { font-size: 15px; font-weight: 700; letter-spacing: -.01em; margin-bottom: 10px; }
+  .net-meter { display: flex; height: 12px; border-radius: var(--r-pill); overflow: hidden; background: var(--raised); }
+  .net-meter .give { background: var(--ok); }
+  .net-meter .take { background: var(--brand-hover); }
+  .net-meter-key { display: flex; justify-content: space-between; gap: 10px; margin-top: 8px; font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .net-route { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto auto; align-items: center; gap: 4px 12px; min-height: 30px; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .net-route.off { color: var(--dim); opacity: .75; }
+  .net-route .rate { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
+  @media (prefers-reduced-motion: reduce) { .net-flow path.dash { animation: none; } }
+  @media (max-width: 1100px) { .net-grid { grid-template-columns: 1fr; } }
   @media (max-width: 820px) {
     .p2p-kpis, .p2p-mid { grid-template-columns: 1fr; }
     .p2p-kpi + .p2p-kpi, .p2p-block + .p2p-block { border-left: 0; border-top: 1px solid var(--line); }
@@ -1960,6 +1985,7 @@ function showTab () {
   else { clearInterval(infoTimer); infoTimer = 0; infoShown.clear(); infoWatched.clear() }
   if (tab === 'settings') renderSettings()
   if (tab === 'shelf') showShelf(place.arg)
+  if (tab !== 'sharing' && typeof stopNetScene === 'function') stopNetScene()
   render()
   paintBar()
   scrollBack(top)
@@ -7841,14 +7867,16 @@ function renderChannels () {
     h('div', { class: 'acts' }, h('button', { class: 'btn', onclick: e => act(e.currentTarget, async () => { await api('/v1/sources', { body: { key: d.key, kind: 'channel', alias: d.title } }); refresh() }) }, 'Follow')))))
 }
 
-// ---- P2P statistics v1 ("Connections, not locations") & Sharing
+// ---- Network visualizations (Globe, Swarm, Flow) & P2P statistics v1 ("Connections, not locations")
 const NET_ROUTES = [
-  ['lan', 'Home network', 'LAN', '--ok'],
-  ['public', 'Internet', 'Public', '--brand-hover'],
-  ['private', 'Private route', 'Private', '--warn']
+  ['lan', 'Home network', '--ok', 'LAN'],
+  ['public', 'Internet', '--brand-hover', 'Public'],
+  ['private', 'Private route', '--warn', 'Private']
 ]
+const NET_VIEWS = [['globe', 'Globe'], ['swarm', 'Swarm'], ['flow', 'Flow']]
 const NET_HIST_MAX = 75 // 75 samples * 4 s poll = ~5 min of client-side history
 const netHist = { down: [], up: [] }
+let netMode = 'globe'
 let netActive = null
 function normRoutes (st) {
   const r = (st && st.routes) || {}
@@ -7899,6 +7927,12 @@ function renderNetPill () {
   const d = list.map((v, i) => (i ? 'L' : 'M') + (i * (54 / Math.max(1, list.length - 1))).toFixed(1) + ' ' + (16 - (v / top) * 14).toFixed(1)).join('')
   $('netPillPath').setAttribute('d', d)
 }
+function stopNetScene () {
+  if (netActive) { netActive.stop(); netActive = null }
+}
+function netCss (name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+}
 function netSvg (tag, attrs, ...kids) {
   const el = document.createElementNS('http://www.w3.org/2000/svg', tag)
   for (const [k, v] of Object.entries(attrs || {})) if (v != null) el.setAttribute(k, String(v))
@@ -7908,15 +7942,20 @@ function netSvg (tag, attrs, ...kids) {
   }
   return el
 }
+function sparkPath (list) {
+  const pts = list.length ? list : [0, 0]
+  const top = Math.max(1, ...pts)
+  return pts.map((v, i) => (i ? 'L' : 'M') + (i * (200 / Math.max(1, pts.length - 1))).toFixed(1) + ' ' + (32 - (v / top) * 30).toFixed(1)).join('')
+}
 function speedPaths (list, top) {
   let pts = list
   if (pts.length === 0) pts = [0, 0]
   else if (pts.length === 1) pts = [pts[0], pts[0]]
   const cap = Math.max(1, top)
   const step = 320 / Math.max(1, pts.length - 1)
-  const coords = pts.map((v, i) => [+(i * step).toFixed(1), +(60 - (v / cap) * 52).toFixed(1)])
+  const coords = pts.map((v, i) => [+(i * step).toFixed(1), +(56 - (v / cap) * 48).toFixed(1)])
   const line = coords.map(([x, y], i) => (i ? 'L' : 'M') + x + ' ' + y).join('')
-  const area = line + 'L320 62L0 62Z'
+  const area = line + 'L320 58L0 58Z'
   return { line, area }
 }
 function balanceCopy (rx, tx, ratio) {
@@ -7934,16 +7973,175 @@ function peersSummaryNote (routes, totalPeers) {
   if (routes.private.peers) parts.push(routes.private.peers + ' private')
   return parts.length ? parts.join(' · ') : plural(totalPeers, 'connection', 'connections')
 }
-function buildP2pStatsPanel (box) {
-  const peersBadge = h('span', { class: 'net-peers-badge', id: 'p2pPeersBadge', 'data-peers': '0' },
-    h('span', { class: 'state-dot', 'aria-hidden': 'true' }),
-    h('span', { id: 'p2pPeersText' }, '0 peers connected'))
-  const head = h('div', { class: 'net-head' },
-    h('div', null,
-      h('h2', null, 'Network'),
-      h('div', { class: 'net-sub' }, 'Connections, not locations')),
-    peersBadge)
-
+function mountNetCanvas (kind, getStatus) {
+  const canvas = h('canvas', { class: 'net-canvas', role: 'img' })
+  const c = canvas.getContext('2d')
+  let W = 0, H = 0, raf = 0, then = 0, spin = 0.6
+  const turn = [0.3, 1.9, 4.1]
+  const pts = Array.from({ length: 380 }, (_, i) => {
+    const y = 1 - (i + 0.5) / 190
+    const r = Math.sqrt(Math.max(0, 1 - y * y))
+    const a = i * 2.399963
+    return [Math.cos(a) * r, y, Math.sin(a) * r]
+  })
+  const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches
+  const speedOf = r => 0.07 + 0.85 * Math.min(1, (r.downBps + r.upBps) / 4.2e6)
+  const fit = () => {
+    const box = canvas.getBoundingClientRect()
+    const dpr = Math.min(2, devicePixelRatio || 1)
+    W = Math.max(10, Math.round(box.width))
+    H = Math.max(10, Math.round(box.height))
+    canvas.width = W * dpr
+    canvas.height = H * dpr
+    if (c) c.setTransform(dpr, 0, 0, dpr, 0, 0)
+  }
+  const dot = (x, y, r, color, alpha) => { c.globalAlpha = alpha; c.fillStyle = color; c.beginPath(); c.arc(x, y, r, 0, 6.2832); c.fill() }
+  const paint = () => {
+    if (!c || !W) return
+    const routes = normRoutes(getStatus())
+    const col = { text: netCss('--text'), line: netCss('--line'), surface: netCss('--surface'), brand: netCss('--brand'), r: NET_ROUTES.map(x => netCss(x[2])) }
+    c.clearRect(0, 0, W, H)
+    if (kind === 'globe') {
+      const cx = W / 2, cy = H * 0.48, R = Math.min(W, H * 1.2) * 0.22
+      const squash = 0.36, roll = [-0.2, 0.13, -0.34], reach = [1.42, 1.86, 2.3]
+      const at = (k, a) => {
+        const x = Math.cos(a) * R * reach[k]
+        const y = Math.sin(a) * R * reach[k] * squash
+        const s = Math.sin(roll[k]), q = Math.cos(roll[k])
+        return [cx + x * q - y * s, cy + x * s + y * q, Math.sin(a) > 0]
+      }
+      const band = (k, front) => {
+        const rv = routes[NET_ROUTES[k][0]]
+        c.globalAlpha = front ? 0.5 : 0.22
+        c.strokeStyle = rv.peers ? col.r[k] : col.line
+        c.lineWidth = 1.2
+        c.beginPath()
+        for (let i = 0; i <= 40; i++) {
+          const [x, y] = at(k, (front ? 0 : Math.PI) + (i / 40) * Math.PI)
+          if (i) c.lineTo(x, y); else c.moveTo(x, y)
+        }
+        c.stroke()
+        const n = Math.min(rv.peers, 36)
+        const tail = speedOf(rv) * 0.55
+        for (let i = 0; i < n; i++) {
+          const a = turn[k] + (i / n) * 6.2832
+          const [x, y, near] = at(k, a)
+          if (near !== front) continue
+          for (let j = 1; j <= 6; j++) {
+            const [tx, ty, tn] = at(k, a - (tail * j) / 6)
+            if (tn === front) dot(tx, ty, (front ? 4.4 : 3.2) * (1 - j / 8), col.r[k], (front ? 0.5 : 0.22) * (1 - j / 7))
+          }
+          dot(x, y, front ? 5.4 : 3.8, col.r[k], front ? 1 : 0.45)
+        }
+      }
+      for (let k = 2; k >= 0; k--) band(k, false)
+      const g = c.createRadialGradient(cx - R * 0.35, cy - R * 0.4, R * 0.1, cx, cy, R * 1.05)
+      g.addColorStop(0, col.brand); g.addColorStop(1, col.surface)
+      c.globalAlpha = 0.94; c.fillStyle = col.surface; c.beginPath(); c.arc(cx, cy, R, 0, 6.2832); c.fill()
+      c.globalAlpha = 0.34; c.fillStyle = g; c.beginPath(); c.arc(cx, cy, R, 0, 6.2832); c.fill()
+      const s = Math.sin(spin), q = Math.cos(spin), tilt = 0.38, ts = Math.sin(tilt), tq = Math.cos(tilt)
+      for (const [px, py, pz] of pts) {
+        const x = px * q + pz * s
+        const z0 = -px * s + pz * q
+        const y = py * tq - z0 * ts
+        const z = py * ts + z0 * tq
+        if (z < -0.05) continue
+        dot(cx + x * R, cy - y * R, 0.7 + z * 0.9, col.text, 0.16 + z * 0.5)
+      }
+      for (let k = 0; k < 3; k++) band(k, true)
+    } else {
+      const cx = W / 2, cy = H * 0.5, top = Math.min(W, H) * 0.42
+      const rings = [0.42, 0.7, 0.98]
+      for (let k = 2; k >= 0; k--) {
+        const rv = routes[NET_ROUTES[k][0]]
+        const rad = top * rings[k]
+        c.globalAlpha = rv.peers ? 0.55 : 0.3
+        c.strokeStyle = rv.peers ? col.r[k] : col.line
+        c.lineWidth = rv.peers ? 1 + 5 * Math.min(1, (rv.downBps + rv.upBps) / 4.2e6) : 1
+        c.setLineDash(rv.peers ? [] : [4, 7])
+        c.beginPath(); c.arc(cx, cy, rad, 0, 6.2832); c.stroke(); c.setLineDash([])
+        const n = Math.min(rv.peers, 36)
+        for (let i = 0; i < n; i++) {
+          const a = turn[k] * 0.35 + (i / n) * 6.2832 + k
+          const x = cx + Math.cos(a) * rad, y = cy + Math.sin(a) * rad
+          c.globalAlpha = 0.22; c.strokeStyle = col.r[k]; c.lineWidth = 1; c.beginPath(); c.moveTo(cx, cy); c.lineTo(x, y); c.stroke()
+          const f = ((turn[k] * 0.9 + i * 0.37) % 1 + 1) % 1
+          if (rv.downBps + rv.upBps > 0) dot(x + (cx - x) * f, y + (cy - y) * f, 2.2, col.r[k], 0.75)
+          dot(x, y, 6.5, col.r[k], 1)
+        }
+      }
+      dot(cx, cy, 24, col.surface, 1); dot(cx, cy, 24, col.brand, 0.3); dot(cx, cy, 13, col.brand, 1); dot(cx, cy, 5, '#fff', 0.95)
+    }
+    c.globalAlpha = 1
+  }
+  const frame = now => {
+    raf = requestAnimationFrame(frame)
+    const dt = Math.min(0.1, (now - then) / 1000)
+    then = now
+    if (document.hidden) return
+    const routes = normRoutes(getStatus())
+    spin += dt * 0.11
+    for (let k = 0; k < 3; k++) turn[k] += dt * speedOf(routes[NET_ROUTES[k][0]])
+    paint()
+  }
+  const motion = matchMedia('(prefers-reduced-motion: reduce)')
+  const go = () => {
+    cancelAnimationFrame(raf); raf = 0
+    if (calm()) paint()
+    else { then = performance.now(); raf = requestAnimationFrame(frame) }
+  }
+  const ro = new ResizeObserver(() => { fit(); paint() })
+  return {
+    el: canvas,
+    start () { fit(); ro.observe(canvas); motion.addEventListener('change', go); paint(); go() },
+    update () { if (calm()) paint() },
+    stop () { cancelAnimationFrame(raf); raf = 0; motion.removeEventListener('change', go); ro.disconnect() }
+  }
+}
+function renderNetFlow (st) {
+  const routes = normRoutes(st)
+  const wide = v => v > 0 ? Math.max(3, Math.min(64, (v / 4.2e6) * 64)) : 0
+  const ys = [170, 300, 430]
+  const inW = NET_ROUTES.map(r => wide(routes[r[0]].downBps))
+  const outW = NET_ROUTES.map(r => wide(routes[r[0]].upBps))
+  const stack = ws => {
+    const total = ws.reduce((a, b) => a + b, 0) + 6 * (ws.length - 1)
+    let y = 300 - total / 2
+    return ws.map(w => { const mid = y + w / 2; y += w + 6; return mid })
+  }
+  const inY = stack(inW), outY = stack(outW)
+  const kids = [
+    netSvg('text', { class: 'lbl', x: 24, y: 70 }, 'Received'),
+    netSvg('text', { class: 'lbl', x: 776, y: 70, 'text-anchor': 'end' }, 'Shared')
+  ]
+  NET_ROUTES.forEach((r, k) => {
+    const v = routes[r[0]]
+    const color = 'var(' + r[2] + ')'
+    kids.push(
+      netSvg('text', { x: 24, y: ys[k] - 6, opacity: v.peers ? 1 : 0.5 }, r[1]),
+      netSvg('text', { class: 'lbl', x: 24, y: ys[k] + 14 }, v.peers ? rate(v.downBps) : 'no peers'),
+      netSvg('text', { x: 776, y: ys[k] - 6, 'text-anchor': 'end', opacity: v.peers ? 1 : 0.5 }, r[1]),
+      netSvg('text', { class: 'lbl', x: 776, y: ys[k] + 14, 'text-anchor': 'end' }, v.peers ? rate(v.upBps) : 'no peers'))
+    if (inW[k]) {
+      const d = 'M190 ' + ys[k] + ' C 270 ' + ys[k] + ', 270 ' + inY[k] + ', 340 ' + inY[k]
+      kids.push(netSvg('path', { class: 'rib', d, stroke: color, 'stroke-width': inW[k].toFixed(1) }), netSvg('path', { class: 'dash', d }))
+    }
+    if (outW[k]) {
+      const d = 'M460 ' + outY[k] + ' C 530 ' + outY[k] + ', 530 ' + ys[k] + ', 610 ' + ys[k]
+      kids.push(netSvg('path', { class: 'rib', d, stroke: color, 'stroke-width': outW[k].toFixed(1) }), netSvg('path', { class: 'dash', d }))
+    }
+  })
+  const cached = Number(st.cachedBytes) || 0
+  const maxB = Number(st.cacheMaxBytes) || 0
+  const full = maxB > 0 ? Math.min(1, cached / maxB) : (cached > 0 ? 0.45 : 0.08)
+  kids.push(
+    netSvg('rect', { x: 340, y: 210, width: 120, height: 180, rx: 18, fill: 'var(--raised)', stroke: 'var(--line)' }),
+    netSvg('rect', { x: 352, y: 222 + 156 * (1 - full), width: 96, height: 156 * full, rx: 10, fill: 'var(--brand)', opacity: 0.55 }),
+    netSvg('text', { x: 400, y: 296, 'text-anchor': 'middle', 'font-weight': 800 }, 'This relay'),
+    netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(cached) + ' kept'))
+  return netSvg('svg', { class: 'net-flow', viewBox: '0 0 800 600', role: 'img', 'aria-label': 'Network traffic flow' }, ...kids)
+}
+function createP2pStatsPanel () {
   const peersCountEl = h('div', { class: 'p2p-v', id: 'p2pPeersCount' }, '0')
   const peersNoteEl = h('div', { class: 'p2p-note', id: 'p2pPeersNote' })
   const downRateEl = h('div', { class: 'p2p-v c-down', id: 'p2pDownRate' }, '0 B/s')
@@ -7960,9 +8158,9 @@ function buildP2pStatsPanel (box) {
   const downLine = netSvg('path', { class: 'line', stroke: 'var(--brand-hover)' })
   const upArea = netSvg('path', { class: 'area', fill: 'var(--ok)' })
   const upLine = netSvg('path', { class: 'line', stroke: 'var(--ok)' })
-  const sparkSvg = netSvg('svg', { class: 'p2p-spark', id: 'p2pSpark', viewBox: '0 0 320 64', preserveAspectRatio: 'none', role: 'img', 'aria-label': 'Speed line over recent minutes' },
-    netSvg('line', { class: 'grid mid', x1: 0, y1: 32, x2: 320, y2: 32 }),
-    netSvg('line', { class: 'grid', x1: 0, y1: 62, x2: 320, y2: 62 }),
+  const sparkSvg = netSvg('svg', { class: 'p2p-spark', id: 'p2pSpark', viewBox: '0 0 320 60', preserveAspectRatio: 'none', role: 'img', 'aria-label': 'Speed line over recent minutes' },
+    netSvg('line', { class: 'grid mid', x1: 0, y1: 30, x2: 320, y2: 30 }),
+    netSvg('line', { class: 'grid', x1: 0, y1: 58, x2: 320, y2: 58 }),
     downArea, upArea, downLine, upLine)
   const peakEl = h('span', { id: 'p2pPeak' }, 'Peak 0 B/s')
   const speedBlock = h('div', { class: 'p2p-block', id: 'p2pSpeed' },
@@ -7991,28 +8189,16 @@ function buildP2pStatsPanel (box) {
     h('div', { class: 'p2p-row-head' }, h('span', null, 'Routes'), keptEl),
     bandListEl)
 
-  const panel = h('div', { class: 'p2p-panel', id: 'p2pStats', role: 'region', 'aria-label': 'P2P statistics' },
+  const el = h('div', { class: 'p2p-panel', id: 'p2pStats', role: 'region', 'aria-label': 'P2P statistics' },
     kpis,
     h('div', { class: 'p2p-mid' }, speedBlock, balanceBlock),
     bandsBlock)
-  box.replaceChildren(head, panel)
 
   return {
-    update: curSt => {
-      const routes = normRoutes(curSt)
-      const totalPeers = totalPeerCount(curSt, routes)
-      const rx = Number(curSt.rxBytes) || 0
-      const tx = Number(curSt.txBytes) || 0
+    el,
+    update: (curSt, routes, totalPeers, sayText, share, rx, tx, ratio) => {
       const down = Number(curSt.downBps) || 0
       const up = Number(curSt.upBps) || 0
-      const share = rx + tx > 0 ? tx / (rx + tx) : 0
-      let ratio = 0
-      if (curSt.reciprocity && typeof curSt.reciprocity.ratio === 'number') ratio = curSt.reciprocity.ratio
-      else if (rx > 0) ratio = tx / rx
-      else if (tx > 0) ratio = 1
-
-      peersBadge.dataset.peers = String(totalPeers)
-      $('p2pPeersText').textContent = plural(totalPeers, 'peer', 'peers') + ' connected'
       peersCountEl.textContent = String(totalPeers)
       peersNoteEl.textContent = peersSummaryNote(routes, totalPeers)
       downRateEl.textContent = rate(down)
@@ -8030,7 +8216,7 @@ function buildP2pStatsPanel (box) {
       peakEl.textContent = 'Peak ' + rate(peakBps)
 
       ratioEl.textContent = rx + tx > 0 ? ratio.toFixed(2) + 'x' : '—'
-      sayEl.textContent = balanceCopy(rx, tx, ratio)
+      sayEl.textContent = sayText
       giveEl.style.width = (share * 100).toFixed(1) + '%'
       takeEl.style.width = ((rx + tx > 0 ? 1 - share : 0) * 100).toFixed(1) + '%'
       meterKey.replaceChildren(
@@ -8038,7 +8224,7 @@ function buildP2pStatsPanel (box) {
         h('span', { class: 'c-down' }, 'Received ' + size(rx)))
 
       const denom = Math.max(1, totalPeers)
-      bandListEl.replaceChildren(...NET_ROUTES.map(([key, label, shortTag, token]) => {
+      bandListEl.replaceChildren(...NET_ROUTES.map(([key, label, token, shortTag]) => {
         const v = routes[key]
         const pct = v.peers > 0 ? Math.max(8, Math.round((v.peers / denom) * 100)) : 0
         const rateTxt = '↓ ' + rate(v.downBps) + ' · ↑ ' + rate(v.upBps)
@@ -8059,10 +8245,105 @@ function buildP2pStatsPanel (box) {
   }
 }
 function renderNetworkViz () {
+  if (placeArg === 'swarm' || placeArg === 'flow' || placeArg === 'globe') netMode = placeArg
+  const st = S.status || {}
+  const routes = normRoutes(st)
+  const totalPeers = totalPeerCount(st, routes)
+  const rx = Number(st.rxBytes) || 0
+  const tx = Number(st.txBytes) || 0
+  const share = rx + tx > 0 ? tx / (rx + tx) : 0
+  let ratio = 0
+  if (st.reciprocity && typeof st.reciprocity.ratio === 'number') ratio = st.reciprocity.ratio
+  else if (rx > 0) ratio = tx / rx
+  else if (tx > 0) ratio = 1
+  const sayText = balanceCopy(rx, tx, ratio)
   const box = $('netSection')
   if (!box) return
-  if (!netActive || !box.firstChild) netActive = buildP2pStatsPanel(box)
-  netActive.update(S.status || {})
+  if (!netActive || netActive.mode !== netMode || !box.firstChild) {
+    stopNetScene()
+    const peersBadge = h('span', { class: 'net-peers-badge', id: 'p2pPeersBadge', 'data-peers': '0' },
+      h('span', { class: 'state-dot', 'aria-hidden': 'true' }),
+      h('span', { id: 'p2pPeersText' }, '0 peers connected'))
+    const head = h('div', { class: 'net-head' },
+      h('div', null,
+        h('h2', { style: 'margin:0' }, 'Network'),
+        h('div', { class: 'net-sub' }, 'Connections, not locations')),
+      h('div', { class: 'net-head-right' },
+        peersBadge,
+        h('div', { class: 'seg', role: 'group', 'aria-label': 'Network view' }, NET_VIEWS.map(([id, label]) => h('button', {
+          type: 'button',
+          class: 'seg-btn',
+          'aria-pressed': String(netMode === id),
+          onclick: () => { netMode = id; renderNetworkViz() }
+        }, label)))))
+    const statsPanel = createP2pStatsPanel()
+    const sceneHost = h('div', { class: 'net-scene' })
+    const keyEl = h('div', { class: 'net-scene-key' })
+    const capEl = h('div', { class: 'net-scene-cap' })
+    let canvasCtrl = null
+    let flowSlot = null
+    if (netMode === 'flow') {
+      flowSlot = h('div', null, renderNetFlow(st))
+      sceneHost.append(flowSlot, keyEl, capEl)
+    } else {
+      canvasCtrl = mountNetCanvas(netMode, () => S.status || {})
+      sceneHost.append(canvasCtrl.el, keyEl, capEl)
+    }
+    const downSpark = netSvg('path', { stroke: 'currentColor' })
+    const upSpark = netSvg('path', { stroke: 'currentColor' })
+    const downNum = h('div', { class: 'net-big' })
+    const upNum = h('div', { class: 'net-big' })
+    const sayEl = h('div', { class: 'net-say' })
+    const giveEl = h('i', { class: 'give' })
+    const takeEl = h('i', { class: 'take' })
+    const meterKey = h('div', { class: 'net-meter-key' })
+    const routesEl = h('div')
+    const keptEl = h('div', { class: 'meta', style: 'margin-top:8px' })
+    const cards = h('div', { class: 'net-cards' },
+      h('div', { class: 'card' }, h('div', { class: 'net-nowpair' },
+        h('div', { class: 'c-down' }, h('div', { class: 'meta' }, 'Receiving'), downNum, netSvg('svg', { class: 'net-spark', viewBox: '0 0 200 34', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, downSpark)),
+        h('div', { class: 'c-up' }, h('div', { class: 'meta' }, 'Sharing'), upNum, netSvg('svg', { class: 'net-spark', viewBox: '0 0 200 34', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, upSpark)))),
+      h('div', { class: 'card' }, sayEl, h('div', { class: 'net-meter', 'aria-hidden': 'true' }, giveEl, takeEl), meterKey),
+      h('div', { class: 'card' }, h('div', { class: 'meta', style: 'margin-bottom:6px;font-weight:700' }, 'Routes'), routesEl, keptEl))
+    box.replaceChildren(head, statsPanel.el, h('div', { class: 'net-grid' }, sceneHost, cards))
+    if (canvasCtrl) canvasCtrl.start()
+    netActive = {
+      mode: netMode,
+      stop: () => { if (canvasCtrl) canvasCtrl.stop() },
+      update: (curSt, curRoutes, peers, curSay, curShare, curRx, curTx, curRatio) => {
+        peersBadge.dataset.peers = String(peers)
+        $('p2pPeersText').textContent = plural(peers, 'peer', 'peers') + ' connected'
+        statsPanel.update(curSt, curRoutes, peers, curSay, curShare, curRx, curTx, curRatio)
+        if (flowSlot) flowSlot.replaceChildren(renderNetFlow(curSt))
+        if (canvasCtrl) canvasCtrl.update()
+        keyEl.replaceChildren(...NET_ROUTES.map(r => h('span', { class: curRoutes[r[0]].peers ? '' : 'meta' }, h('i', { style: 'background:var(' + r[2] + ')' }), r[1] + ' · ' + curRoutes[r[0]].peers)))
+        let cap = 'Connections, not locations'
+        if (peers === 0) cap = 'No peers now. Your library still plays from this relay.'
+        else if (netMode === 'flow') cap = 'Width is speed.'
+        capEl.textContent = cap
+        downNum.textContent = rate(curSt.downBps)
+        upNum.textContent = rate(curSt.upBps)
+        downSpark.setAttribute('d', sparkPath(netHist.down))
+        upSpark.setAttribute('d', sparkPath(netHist.up))
+        sayEl.textContent = curSay
+        giveEl.style.width = (curShare * 100).toFixed(1) + '%'
+        takeEl.style.width = ((curRx + curTx > 0 ? 1 - curShare : 0) * 100).toFixed(1) + '%'
+        meterKey.replaceChildren(h('span', { class: 'c-up' }, 'Shared ' + size(curTx)), h('span', { class: 'c-down' }, 'Received ' + size(curRx)))
+        routesEl.replaceChildren(...NET_ROUTES.map(r => {
+          const v = curRoutes[r[0]]
+          return h('div', { class: 'net-route' + (v.peers ? '' : ' off') },
+            h('i', { style: 'background:var(' + r[2] + ')' }),
+            h('span', null, r[1]),
+            h('strong', null, String(v.peers)),
+            h('span', { class: 'rate' }, v.peers ? '↓ ' + rate(v.downBps) + '  ↑ ' + rate(v.upBps) : ''))
+        }))
+        const cached = Number(curSt.cachedBytes) || 0
+        const maxB = Number(curSt.cacheMaxBytes) || 0
+        keptEl.textContent = maxB > 0 ? 'Kept ' + size(cached) + ' of ' + size(maxB) : 'Kept ' + size(cached)
+      }
+    }
+  }
+  netActive.update(st, routes, totalPeers, sayText, share, rx, tx, ratio)
 }
 const stat = (v, k) => h('div', { class: 'stat' }, h('div', { class: 'v' }, v), h('div', { class: 'k' }, k))
 function renderSharing () {

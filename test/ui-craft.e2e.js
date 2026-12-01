@@ -416,20 +416,23 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     await waitFor(`!$('tab-search').hidden && $('findLib').textContent.includes('First Light')`, 'typing into middle-width #srcInput filters the library')
     await evaluate(`(() => { const el = $('srcInput'); el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); return true })()`)
 
-    // 6. Work item B: P2P statistics v1 ("Connections, not locations") panel on #sharing without globe
-    await send('Emulation.setDeviceMetricsOverride', { width: 1200, height: 820, deviceScaleFactor: 1, mobile: false })
+    // 6. Work item B: P2P statistics v1 ("Connections, not locations") alongside existing Globe/Swarm/Flow views on #sharing
+    await send('Emulation.setDeviceMetricsOverride', { width: 1200, height: 980, deviceScaleFactor: 1, mobile: false })
     await evaluate(`$('netPill').click(); true`)
-    await waitFor(`!$('tab-sharing').hidden && !!$('p2pStats')`, 'P2P statistics v1 panel rendered on #sharing')
+    await waitFor(`!$('tab-sharing').hidden && !!$('p2pStats') && !!document.querySelector('#netSection canvas.net-canvas')`, 'P2P statistics v1 panel and Globe view rendered on #sharing')
 
     const stats = await evaluate(`(() => {
       const panel = $('p2pStats')
       const section = $('netSection')
       const bands = [...panel.querySelectorAll('.p2p-band')].map(el => ({ route: el.dataset.route, text: el.textContent }))
+      const views = [...section.querySelectorAll('.net-head .seg-btn')].map(el => el.textContent.trim())
       const sparkLines = panel.querySelectorAll('#p2pSpark path.line').length
       const meter = $('p2pMeter')
       return {
         text: section.textContent,
-        canvases: section.querySelectorAll('canvas').length,
+        canvases: section.querySelectorAll('canvas.net-canvas').length,
+        hasNetCards: Boolean(section.querySelector('.net-cards')),
+        views,
         bands,
         sparkLines,
         hasMeter: Boolean(meter && meter.querySelector('.give') && meter.querySelector('.take')),
@@ -440,7 +443,9 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
         txTotal: $('p2pTxTotal')?.textContent || ''
       }
     })()`)
-    assert.equal(stats.canvases, 0, 'P2P statistics v1 must not render a globe canvas')
+    assert.equal(stats.canvases, 1, 'existing Globe canvas view remains rendered alongside P2P statistics v1')
+    assert.equal(stats.hasNetCards, true, 'existing Network sparkline/reciprocity/route cards remain intact')
+    assert.deepEqual(stats.views, ['Globe', 'Swarm', 'Flow'], 'Globe, Swarm, and Flow view switcher preserved')
     assert.ok(stats.text.includes('Connections, not locations'), 'panel shows Connections, not locations')
     assert.ok(stats.peersText.includes('peer'), 'panel shows connected peer count: ' + stats.peersText)
     assert.ok(stats.downRate.length > 0 && stats.upRate.length > 0, 'panel shows receive and share rates')

@@ -80,8 +80,8 @@ test('inline scripts parse cleanly and honor UI page invariants', async () => {
   // Work item A: top bar keeps the search field visible at middle widths (no 820 px collapse to icon button).
   assert.ok(!/@media\s*\(max-width:\s*820px\)\s*\{[^}]*\.find-box\s*\{\s*display:\s*none/.test(page), 'middle widths (701–1099 px) must not collapse .find-box to display: none')
 
-  // Work item B: P2P statistics v1 ("Connections, not locations") ships without the globe canvas.
+  // Work item B: P2P statistics v1 ("Connections, not locations") ships alongside the existing Globe/Swarm/Flow views.
   assert.ok(page.includes('Connections, not locations'), 'P2P statistics v1 panel includes the Connections, not locations header')
   assert.ok(page.includes('id: \'p2pStats\'') && page.includes('id: \'p2pSpark\'') && page.includes('id: \'p2pMeter\''), 'P2P statistics v1 panel defines stats, speed sparkline, and give-and-take meter')
-  assert.ok(!page.includes('mountNetCanvas'), 'P2P statistics v1 must not include the globe canvas')
+  assert.ok(page.includes('NET_VIEWS') && page.includes('mountNetCanvas') && page.includes('renderNetFlow'), 'existing Globe/Swarm/Flow network views remain intact')
 })

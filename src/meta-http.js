@@ -158,8 +158,9 @@ export async function handleLegacyArtRequest (req, res, url, state, cors) {
     res.end()
     return true
   }
+  const missingStatus = url.searchParams?.get('optional') === '1' ? 204 : 404
   if (isClearnetMetaBlocked(state)) {
-    res.writeHead(404, cors)
+    res.writeHead(missingStatus, cors)
     res.end()
     return true
   }
@@ -188,7 +189,7 @@ export async function handleLegacyArtRequest (req, res, url, state, cors) {
   }
   const canRedirect = typeof art === 'string' && /^https?:\/\//i.test(art) && !/[\x00-\x1f\x7f-\uffff]/.test(art)
   const headers = canRedirect ? { ...cors, location: art, 'cache-control': 'max-age=86400' } : cors
-  res.writeHead(canRedirect ? 302 : 404, headers)
+  res.writeHead(canRedirect ? 302 : missingStatus, headers)
   res.end()
   return true
 }

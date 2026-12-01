@@ -2783,7 +2783,7 @@ function heroTitleEl (imdb, title, isLong) {
   const heading = h('h2', { class: 'hero-title' + (isLong ? ' long' : '') }, title)
   if (!imdb) return heading
   const wrap = h('div', { class: 'hero-title-wrap' }, heading)
-  const logo = h('img', { class: 'hero-logo', alt: title, loading: 'eager', hidden: true, src: '/v1/logo/' + imdb })
+  const logo = h('img', { class: 'hero-logo', alt: title, loading: 'eager', hidden: true, src: '/v1/logo/' + imdb + '?optional=1' })
   logo.onload = () => { heading.hidden = true; logo.hidden = false }
   logo.onerror = () => logo.remove()
   wrap.appendChild(logo)

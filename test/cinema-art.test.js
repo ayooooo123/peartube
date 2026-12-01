@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { handleLegacyArtRequest } from '../src/meta-http.js'
 
@@ -110,7 +112,9 @@ test('GET /v1/logo/:tt returns 404 when privateRouting or p2pOnlyMetadata blocks
 })
 
 test('shared design tokens and UI contract stay synced across all surfaces', () => {
-  const out = execFileSync(process.execPath, ['scripts/gen-tokens.mjs', '--check'], {
+  const scriptPath = join(ROOT, 'scripts/gen-tokens.mjs')
+  assert.equal(existsSync(scriptPath), true, 'scripts/gen-tokens.mjs must exist')
+  const out = execFileSync(process.execPath, [scriptPath, '--check'], {
     cwd: ROOT,
     encoding: 'utf8'
   })

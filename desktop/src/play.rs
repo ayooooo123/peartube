@@ -141,6 +141,10 @@ impl PlayScreen {
         &self.entry
     }
 
+    pub fn episodes(&self) -> &[Entry] {
+        &self.episodes
+    }
+
     pub fn formats(&self) -> &[Entry] {
         &self.formats
     }
@@ -224,10 +228,6 @@ impl PlayScreen {
         }
     }
 
-    pub fn focus_player(&self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus, cx);
-    }
-
     pub fn place_mini(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
         if self.frame != Some(bounds) {
             self.frame = Some(bounds);
@@ -247,12 +247,10 @@ impl PlayScreen {
     }
 
     pub fn hide_mini_frame(&mut self) {
-        let zero = Bounds::default();
-        if self.frame != Some(zero) {
-            self.frame = Some(zero);
-            if let Some(video) = &self.video {
-                video.set_frame([0.0, 0.0, 0.0, 0.0]);
-            }
+        if self.frame.take().is_some()
+            && let Some(video) = &self.video
+        {
+            video.set_frame([0.0, 0.0, 0.0, 0.0]);
         }
     }
 

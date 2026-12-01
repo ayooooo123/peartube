@@ -2672,6 +2672,11 @@ pub fn imdb_backdrop_url(imdb: &str) -> Option<String> {
     Some(format!("https://images.metahub.space/background/medium/{tt}/img"))
 }
 
+pub fn imdb_logo_url(imdb: &str) -> Option<String> {
+    let (tt, _) = normalize_imdb_parts(imdb)?;
+    Some(format!("https://images.metahub.space/logo/medium/{tt}/img"))
+}
+
 /// Resolves video poster + backdrop URLs P2P-first through the local peer's `/v1/meta/card`
 /// (and `/v1/meta/detail` if backdrop is needed and only on detail), falling back to Metahub ONLY
 /// when `!p2p_only`. When `p2p_only` (or Private Routing) is enabled, fails closed with zero clearnet URLs.

@@ -12,8 +12,9 @@ use gpui_kit::*;
 use peartube::worker::{RouteTraffic, Status};
 
 use crate::app::{NetworkTab, PearTube, Room};
+use crate::catalog::{monogram, plural, sleeve_hash};
 use crate::list::{column, format_bytes, format_rate, total_peers};
-use crate::theme::{ACCENT, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DIM, INK, LINE, WARN};
+use crate::theme::{ACCENT, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DIM, INK, LINE, PEARL, WARN};
 
 const ROUTE_COLORS: [u32; 3] = [ACCENT, BRAND_HOVER, WARN];
 const ROUTE_NAMES: [&str; 3] = ["Home network", "Internet", "Private route"];
@@ -91,8 +92,12 @@ impl PearTube {
                     .child(seg("net-tab-flow", "Flow", NetworkTab::Flow, cx)),
             );
 
+        let followed_sources = st.sources.clone();
+        let discovered_sources = st.discovered_sources.clone();
+
         column()
-            .py_6()
+            .pt_6()
+            .pb_24()
             .gap_5()
             .child(header)
             .child(
@@ -103,6 +108,121 @@ impl PearTube {
                     .child(render_scene_card(tab, &st, self.net_phase))
                     .child(render_metrics_column(&st, down_hist, up_hist)),
             )
+            .when(!followed_sources.is_empty() || !discovered_sources.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .pt_2()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(PEARL))
+                                .child("Channels & Libraries"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .flex_wrap()
+                                .children(followed_sources.into_iter().enumerate().map(|(i, src)| {
+                                    let name = self.channel_display_name(&src.key);
+                                    let sk = src.key.clone();
+                                    let count = self
+                                        .entries
+                                        .iter()
+                                        .filter(|e| e.source.eq_ignore_ascii_case(&src.key))
+                                        .count();
+                                    let seed = sleeve_hash(&src.key);
+                                    let hue = (seed % 360) as f32 / 360.0;
+                                    h_flex()
+                                        .id(SharedString::from(format!("net-ch-{i}")))
+                                        .w(px(260.))
+                                        .items_center()
+                                        .gap_3()
+                                        .p_3p5()
+                                        .rounded(px(16.))
+                                        .bg(rgb(CARD))
+                                        .border_1()
+                                        .border_color(rgb(LINE))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(CARD_ELEVATED)).border_color(rgb(BRAND_HOVER)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_channel_library(sk.clone(), cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(40.))
+                                                .rounded(px(99.))
+                                                .bg(hsla(hue, 0.56, 0.34, 1.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(PEARL))
+                                                .child(monogram(&name)),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(PEARL)).truncate().child(name))
+                                                .child(div().text_xs().text_color(rgb(DIM)).child(format!("Explore library · {}", plural(count, "item", "items")))),
+                                        )
+                                }))
+                                .children(discovered_sources.into_iter().enumerate().map(|(i, disc)| {
+                                    let title = if disc.title.trim().is_empty() {
+                                        self.channel_display_name(&disc.key)
+                                    } else {
+                                        disc.title.clone()
+                                    };
+                                    let dk = disc.key.clone();
+                                    let seed = sleeve_hash(&disc.key);
+                                    let hue = (seed % 360) as f32 / 360.0;
+                                    h_flex()
+                                        .id(SharedString::from(format!("net-disc-ch-{i}")))
+                                        .w(px(260.))
+                                        .items_center()
+                                        .gap_3()
+                                        .p_3p5()
+                                        .rounded(px(16.))
+                                        .bg(rgb(CARD))
+                                        .border_1()
+                                        .border_color(hsla(156. / 360., 0.65, 0.45, 0.40))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(CARD_ELEVATED)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_uri_or_key(dk.clone(), cx);
+                                            this.open_channel_library(dk.clone(), cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(40.))
+                                                .rounded(px(99.))
+                                                .bg(hsla(hue, 0.56, 0.34, 1.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(PEARL))
+                                                .child(monogram(&title)),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(PEARL)).truncate().child(title))
+                                                .child(div().text_xs().text_color(rgb(ACCENT)).child("Nearby LAN · Follow & explore")),
+                                        )
+                                })),
+                        ),
+                )
+            })
     }
 }
 

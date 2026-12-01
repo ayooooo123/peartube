@@ -24,11 +24,11 @@ use crate::external_api::{
     ExternalSearchCounts, ExternalSearchRequest, ExternalSearchResult, PlayTargetMeta,
     parse_unified_search_query,
 };
-use crate::list::{column, format_bytes};
+use crate::list::{detail_column, floating_back_pill, format_bytes};
 use crate::sleeves::video_art_with_poster;
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BORDER, INK, LINE,
-    PEARL, WARN,
+    PEARL, WARN, cubic_scrim,
 };
 use crate::video_queue::{VideoQueueItem, build_catalog_series_queue};
 
@@ -50,6 +50,10 @@ pub struct ExternalCatalogState {
     pub detail_loading: bool,
     pub detail_error: Option<SharedString>,
     pub detail_season: u32,
+    pub home_movies: Vec<CatalogBrowseItem>,
+    pub home_series: Vec<CatalogBrowseItem>,
+    pub home_loading: bool,
+    pub home_loaded: bool,
 }
 
 impl Default for ExternalCatalogState {
@@ -71,6 +75,10 @@ impl Default for ExternalCatalogState {
             detail_loading: false,
             detail_error: None,
             detail_season: 1,
+            home_movies: Vec::new(),
+            home_series: Vec::new(),
+            home_loading: false,
+            home_loaded: false,
         }
     }
 }
@@ -565,6 +573,66 @@ impl PearTube {
         .detach();
     }
 
+    pub fn ensure_home_cinema_shelves(&mut self, cx: &mut Context<Self>) {
+        if self.is_p2p_only_metadata()
+            || self.external_catalog.home_loaded
+            || self.external_catalog.home_loading
+        {
+            return;
+        }
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        self.external_catalog.home_loading = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking(move || {
+                let movies = client
+                    .catalog_browse("movie", "top", None, 0)
+                    .map(|r| r.items)
+                    .unwrap_or_default();
+                let series = client
+                    .catalog_browse("series", "top", None, 0)
+                    .map(|r| r.items)
+                    .unwrap_or_default();
+                (movies, series)
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.external_catalog.home_loading = false;
+                if let Ok((movies, series)) = res {
+                    if !movies.is_empty() || !series.is_empty() {
+                        this.external_catalog.home_loaded = true;
+                    }
+                    let mut poster_pairs: Vec<(String, String)> = Vec::new();
+                    for it in movies.iter().take(20).chain(series.iter().take(20)) {
+                        poster_pairs.push((it.imdb_id.clone(), it.poster.clone()));
+                    }
+                    let heroes: Vec<(String, Option<String>)> = movies
+                        .iter()
+                        .take(4)
+                        .chain(series.iter().take(2))
+                        .take(5)
+                        .map(|h| {
+                            let bg = (!h.backdrop.trim().is_empty()).then_some(h.backdrop.clone());
+                            (h.imdb_id.clone(), bg)
+                        })
+                        .collect();
+                    this.external_catalog.home_movies = movies;
+                    this.external_catalog.home_series = series;
+                    this.prefetch_catalog_item_posters(&poster_pairs, cx);
+                    for (imdb, bg) in heroes {
+                        this.prefetch_hero_art(imdb, bg, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn load_external_catalog(&mut self, media_type: String, query: String, cx: &mut Context<Self>) {
         let Some(client) = self.api_client() else {
             return;
@@ -719,6 +787,7 @@ impl PearTube {
         self.external_catalog.detail_loading = true;
         self.external_catalog.detail_error = None;
         self.external_catalog.detail_season = 1;
+        self.prefetch_hero_art(clean.clone(), None, cx);
         cx.notify();
 
         let Some(client) = self.api_client() else {
@@ -1018,8 +1087,8 @@ impl PearTube {
         };
         let play_entity = match &self.screen {
             Screen::Play(entity) => entity.clone(),
-            _ => match &self.minimized_video {
-                Some(entity) => entity.clone(),
+            _ => match &self.floating_pip {
+                Some(pip) => pip.view.read(cx).play_entity(),
                 None => return,
             },
         };
@@ -1470,20 +1539,13 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cat = &self.external_catalog;
-        let back_btn = h_flex().child(
-            Button::new("cat-detail-back")
-                .ghost()
-                .small()
-                .icon(Icon::new(Lucide::ChevronLeft))
-                .label("Back")
-                .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
-        );
+        let back_btn = floating_back_pill("cat-detail-back", cx);
 
         if cat.detail_loading {
-            return column()
+            return detail_column()
                 .py_6()
                 .gap_5()
-                .child(back_btn)
+                .child(h_flex().child(back_btn))
                 .child(
                     h_flex()
                         .items_center()
@@ -1498,10 +1560,10 @@ impl PearTube {
                 .detail_error
                 .clone()
                 .unwrap_or_else(|| "Title details unavailable.".into());
-            return column()
+            return detail_column()
                 .py_6()
                 .gap_4()
-                .child(back_btn)
+                .child(h_flex().child(back_btn))
                 .child(div().text_sm().text_color(rgb(DANGER)).child(msg))
                 .into_any_element();
         };
@@ -1525,13 +1587,21 @@ impl PearTube {
             .filter(|e| seasons.len() <= 1 || e.season == active_season)
             .collect();
 
-        column()
-            .py_6()
-            .gap_6()
-            .child(back_btn)
+        v_flex()
+            .w_full()
+            .pb_24()
+            .gap_7()
             .child(self.render_catalog_detail_hero(detail, is_series, active_season, cx))
-            .when(is_series && !seasons.is_empty(), |col| {
-                col.child(self.render_catalog_episodes_section(detail, &seasons, active_season, &visible_eps, cx))
+            .when(is_series && !seasons.is_empty(), |root| {
+                root.child(
+                    detail_column().child(self.render_catalog_episodes_section(
+                        detail,
+                        &seasons,
+                        active_season,
+                        &visible_eps,
+                        cx,
+                    )),
+                )
             })
             .into_any_element()
     }
@@ -1543,59 +1613,141 @@ impl PearTube {
         active_season: u32,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut facts: Vec<String> = Vec::new();
-        if let Some(y) = detail.year {
-            facts.push(y.to_string());
-        }
+        let backdrop = self
+            .video_backdrop_image(Some(detail.imdb_id.as_str()))
+            .or_else(|| self.catalog_poster_image(&detail.imdb_id, &detail.poster));
+        let logo = self.video_logo_image(Some(detail.imdb_id.as_str()));
+        let left_scrim = linear_gradient(
+            90.,
+            linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.92), 0.0),
+            linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.14), 0.72),
+        );
+
+        let mut pills: Vec<Div> = Vec::new();
         if !detail.rating.is_empty() {
-            facts.push(format!("★ {}", detail.rating));
+            pills.push(badge_pill(
+                &format!("★ {}", detail.rating),
+                0xfbbf24,
+                hsla(45. / 360., 0.90, 0.50, 0.16),
+            ));
+        }
+        if detail.saved_locally {
+            pills.push(badge_pill(
+                "⚡ Saved Locally",
+                ACCENT,
+                hsla(156. / 360., 0.72, 0.44, 0.20),
+            ));
+        } else if detail.in_library {
+            pills.push(badge_pill(
+                "In PearTube",
+                BRAND_HOVER,
+                hsla(256. / 360., 0.85, 0.72, 0.22),
+            ));
+        }
+        if let Some(y) = detail.year {
+            pills.push(badge_pill(&y.to_string(), PEARL, hsla(0., 0., 1., 0.10)));
         }
         if !detail.runtime.is_empty() {
-            facts.push(detail.runtime.clone());
+            pills.push(badge_pill(&detail.runtime, PEARL, hsla(0., 0., 1., 0.10)));
         }
         if !detail.genres.is_empty() {
-            facts.push(detail.genres.join(", "));
+            pills.push(badge_pill(
+                &detail.genres.iter().take(3).cloned().collect::<Vec<_>>().join(" · "),
+                PEARL,
+                hsla(0., 0., 1., 0.10),
+            ));
         }
 
-        h_flex()
-            .items_start()
-            .gap_6()
-            .child(video_art_with_poster(
-                &detail.title,
-                Some(if is_series { "Series" } else { "Film" }),
-                self.catalog_poster_image(&detail.imdb_id, &detail.poster),
-                160.,
-                236.,
-            ))
+        div()
+            .relative()
+            .w_full()
+            .h(px(450.))
+            .overflow_hidden()
+            .bg(rgb(CARD_ELEVATED))
+            .when_some(backdrop, |stage, image| {
+                stage.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                )
+            })
+            .child(div().absolute().inset_0().bg(left_scrim))
+            .child(div().absolute().inset_0().child(cubic_scrim(rgb(BG).into(), 1.0)))
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2p5()
+                div()
+                    .absolute()
+                    .top(px(20.))
+                    .left(px(48.))
+                    .child(floating_back_pill("cat-detail-back", cx)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_end()
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child(detail.title.clone()))
-                            .when(detail.saved_locally, |row| {
-                                row.child(badge_pill("Saved Locally", ACCENT, hsla(150. / 360., 0.65, 0.35, 0.25)))
-                            })
-                            .when(!detail.saved_locally && detail.in_library, |row| {
-                                row.child(badge_pill("In PearTube", BRAND_HOVER, hsla(256. / 360., 0.8, 0.65, 0.22)))
-                            }),
-                    )
-                    .when(!facts.is_empty(), |col| {
-                        col.child(div().text_sm().text_color(rgb(DIM)).child(facts.join(" · ")))
-                    })
-                    .when(!detail.description.is_empty(), |col| {
-                        col.child(div().text_sm().text_color(rgb(INK)).child(detail.description.clone()))
-                    })
-                    .when(!detail.cast.is_empty(), |col| {
-                        let cast_line = format!("Cast: {}", detail.cast.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
-                        col.child(div().text_xs().text_color(rgb(DIM)).child(cast_line))
-                    })
-                    .child(self.render_catalog_detail_actions(detail, is_series, active_season, cx)),
+                        detail_column().pb_8().child(
+                            v_flex()
+                                .max_w(px(680.))
+                                .gap_3()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().size(px(7.)).rounded(px(99.)).bg(rgb(BRAND_HOVER)))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(hsla(0., 0., 1., 0.72))
+                                                .child(if is_series { "TV SERIES" } else { "MOVIE" }),
+                                        ),
+                                )
+                                .child(if let Some(logo_img) = logo {
+                                    div()
+                                        .h(px(74.))
+                                        .max_w(px(400.))
+                                        .child(img(logo_img).h_full().max_w_full().object_fit(ObjectFit::Contain))
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .text_size(px(42.))
+                                        .line_height(px(46.))
+                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                        .text_color(rgb(PEARL))
+                                        .child(detail.title.clone())
+                                        .into_any_element()
+                                })
+                                .when(!pills.is_empty(), |col| {
+                                    col.child(h_flex().items_center().gap_2().flex_wrap().children(pills))
+                                })
+                                .when(!detail.description.is_empty(), |col| {
+                                    let desc = detail.description.trim();
+                                    let clipped: String = if desc.chars().count() > 260 {
+                                        format!("{}…", desc.chars().take(259).collect::<String>().trim_end())
+                                    } else {
+                                        desc.to_string()
+                                    };
+                                    col.child(
+                                        div()
+                                            .text_sm()
+                                            .line_height(px(21.))
+                                            .text_color(hsla(0., 0., 1., 0.78))
+                                            .child(clipped),
+                                    )
+                                })
+                                .when(!detail.cast.is_empty(), |col| {
+                                    let cast_line = format!(
+                                        "Starring {}",
+                                        detail.cast.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                                    );
+                                    col.child(div().text_xs().text_color(hsla(0., 0., 1., 0.56)).child(cast_line))
+                                })
+                                .child(self.render_catalog_detail_actions(detail, is_series, active_season, cx)),
+                        ),
+                    ),
             )
     }
 

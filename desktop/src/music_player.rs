@@ -18,14 +18,17 @@ use peartube::playback::clock;
 
 use crate::app::{DetailView, PearTube};
 use crate::catalog::fold;
-use crate::list::column;
+use crate::list::{detail_column, floating_back_pill};
 use crate::music::RepeatMode;
 use crate::sleeves::album_sleeve_with_cover;
-use crate::theme::{BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DIM, GLASS_BORDER, INK, LINE, PEARL};
+use crate::theme::{BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, LINE, PEARL, PEARL_INK};
 
 impl PearTube {
-    /// Bottom mini-player dock (Rule 3, Rule 14, Rule 15).
+    /// Prototype-exact 332px bottom-right floating glass Music Mini-Player (`peartube-cinema-lab.html:784-792`).
     pub fn render_music_dock(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if matches!(self.detail, Some(DetailView::Playing)) {
+            return None;
+        }
         let cur = self.music_queue.current()?.clone();
         let pos_ms = self.music_position_ms();
         let dur_ms = self.music_duration_ms();
@@ -36,92 +39,51 @@ impl PearTube {
         };
         let playing = self.music_is_playing();
         let paused_for_video = self.music_queue.paused_for_video;
-        let shuffle = self.music_queue.shuffle;
-        let repeat = self.music_queue.repeat;
+        let has_next = self.music_queue.queue.len() > 1;
 
         let sub_text = if paused_for_video {
-            "Paused for a video".to_string()
-        } else if !cur.artist.is_empty() && !cur.album.is_empty() {
-            format!("{} · {}", cur.artist, cur.album)
+            "Paused for video".to_string()
         } else if !cur.artist.is_empty() {
             cur.artist.clone()
         } else {
             cur.album.clone()
         };
 
-        let time_label = if dur_ms > 0 {
-            format!(
-                "{} / {}",
-                clock(Duration::from_millis(pos_ms)),
-                clock(Duration::from_millis(dur_ms))
-            )
-        } else {
-            clock(Duration::from_millis(pos_ms))
-        };
-
-        let alb_key = cur.album_key.clone();
-        let is_playing_view = matches!(self.detail, Some(DetailView::Playing));
-
-        let repeat_icon = if repeat == RepeatMode::One {
-            Lucide::Repeat1
-        } else {
-            Lucide::Repeat
-        };
-
         Some(
             v_flex()
                 .id("music-dock")
-                .w_full()
-                .bg(rgb(CARD))
-                .border_t_1()
-                .border_color(GLASS_BORDER)
-                // 2px violet-to-pearl hairline progress edge across the top of the dock
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(2.))
-                        .bg(hsla(0., 0., 1., 0.08))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(ratio))
-                                .bg(linear_gradient(
-                                    90.,
-                                    linear_color_stop(rgb(BRAND), 0.0),
-                                    linear_color_stop(rgb(BRAND_HOVER), 0.8),
-                                )),
-                        ),
-                )
+                .w(px(332.))
+                .rounded(px(18.))
+                .overflow_hidden()
+                .bg(hsla(228. / 360., 0.24, 0.08, 0.92))
+                .border_1()
+                .border_color(hsla(0., 0., 1., 0.14))
+                .shadow_2xl()
                 .child(
                     h_flex()
                         .w_full()
-                        .px_4()
+                        .px_3()
                         .py_2p5()
                         .items_center()
-                        .justify_between()
-                        .gap_4()
-                        // Left: sleeve, track, artist · album (or Paused for a video)
+                        .gap_3()
+                        // Left: 42x42 art + title/artist (clicking opens full-screen Playing view)
                         .child(
                             h_flex()
                                 .id("dock-track-info")
                                 .flex_1()
                                 .min_w_0()
                                 .items_center()
-                                .gap_3()
+                                .gap_2p5()
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !alb_key.is_empty() {
-                                        this.open_detail(DetailView::Album(alb_key.clone()), cx);
-                                    } else {
-                                        this.open_detail(DetailView::Playing, cx);
-                                    }
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_detail(DetailView::Playing, cx);
                                 }))
                                 .child(album_sleeve_with_cover(
                                     cur.hue,
                                     cur.seed,
                                     &cur.monogram,
                                     self.album_cover(&cur.artist, &cur.album),
-                                    44.,
+                                    42.,
                                 ))
                                 .child(
                                     v_flex()
@@ -139,90 +101,79 @@ impl PearTube {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(if paused_for_video { rgb(BRAND) } else { rgb(DIM) })
+                                                .text_color(if paused_for_video {
+                                                    rgb(BRAND_HOVER)
+                                                } else {
+                                                    rgb(DIM)
+                                                })
                                                 .truncate()
                                                 .child(sub_text),
                                         ),
                                 ),
                         )
-                        // Center: Previous, Play/Pause, Next, elapsed / total
+                        // Right: Solid Pearl circular Play/Pause + Next + subtle close
                         .child(
                             h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Button::new("dock-prev")
-                                        .ghost()
-                                        .small()
-                                        .icon(Icon::new(Lucide::SkipBack))
-                                        .tooltip("Previous")
-                                        .on_click(cx.listener(|this, _, window, cx| this.music_previous(window, cx))),
-                                )
-                                .child(
-                                    Button::new("dock-play-pause")
-                                        .primary()
-                                        .small()
-                                        .icon(Icon::new(if playing { Lucide::Pause } else { Lucide::Play }))
-                                        .tooltip(if playing { "Pause" } else { "Play" })
-                                        .on_click(cx.listener(|this, _, window, cx| this.toggle_music_play(window, cx))),
-                                )
-                                .child(
-                                    Button::new("dock-next")
-                                        .ghost()
-                                        .small()
-                                        .icon(Icon::new(Lucide::SkipForward))
-                                        .tooltip("Next")
-                                        .on_click(cx.listener(|this, _, window, cx| this.music_next(window, cx))),
-                                )
-                                .child(div().pl_2().text_xs().text_color(rgb(DIM)).child(time_label)),
-                        )
-                        // Right: Shuffle, Repeat, Up next / Open player
-                        .child(
-                            h_flex()
+                                .flex_none()
                                 .items_center()
                                 .gap_1()
                                 .child(
-                                    Button::new("dock-shuffle")
-                                        .ghost()
-                                        .small()
-                                        .icon(Icon::new(Lucide::Shuffle).text_color(if shuffle { rgb(BRAND) } else { rgb(DIM) }))
-                                        .tooltip(if shuffle { "Shuffle on" } else { "Shuffle" })
-                                        .on_click(cx.listener(|this, _, _, cx| this.music_toggle_shuffle(cx))),
+                                    div()
+                                        .id("dock-play-pause")
+                                        .size(px(34.))
+                                        .rounded(px(99.))
+                                        .bg(rgb(PEARL))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_music_play(window, cx);
+                                        }))
+                                        .child(
+                                            Icon::new(if playing { Lucide::Pause } else { Lucide::Play })
+                                                .with_size(px(15.))
+                                                .text_color(rgb(PEARL_INK)),
+                                        ),
                                 )
-                                .child(
-                                    Button::new("dock-repeat")
-                                        .ghost()
-                                        .small()
-                                        .icon(
-                                            Icon::new(repeat_icon)
-                                                .text_color(if repeat != RepeatMode::Off { rgb(BRAND) } else { rgb(DIM) }),
-                                        )
-                                        .tooltip(repeat.label())
-                                        .on_click(cx.listener(|this, _, _, cx| this.music_cycle_repeat(cx))),
-                                )
-                                .child(
-                                    Button::new("dock-up-next")
-                                        .ghost()
-                                        .small()
-                                        .icon(Icon::new(Lucide::ListMusic).text_color(if is_playing_view { rgb(BRAND) } else { rgb(INK) }))
-                                        .label(if is_playing_view { "Close player" } else { "Up next" })
-                                        .tooltip(if is_playing_view { "Close player" } else { "Open player" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if matches!(this.detail, Some(DetailView::Playing)) {
-                                                this.close_detail(cx);
-                                            } else {
-                                                this.open_detail(DetailView::Playing, cx);
-                                            }
-                                        })),
-                                )
+                                .when(has_next, |row| {
+                                    row.child(
+                                        Button::new("dock-next")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(Lucide::SkipForward).text_color(rgb(INK)))
+                                            .tooltip("Next")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.music_next(window, cx);
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("dock-stop")
                                         .ghost()
-                                        .small()
-                                        .icon(IconName::Close)
-                                        .tooltip("Stop")
+                                        .xsmall()
+                                        .icon(Icon::new(Lucide::X).with_size(px(13.)).text_color(rgb(DIM)))
+                                        .tooltip("Stop music")
                                         .on_click(cx.listener(|this, _, _, cx| this.music_stop(cx))),
                                 ),
+                        ),
+                )
+                // 2px luminous violet-to-pearl progress edge along the bottom of the floating card
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(2.))
+                        .bg(hsla(0., 0., 1., 0.08))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(ratio))
+                                .bg(linear_gradient(
+                                    90.,
+                                    linear_color_stop(rgb(BRAND), 0.0),
+                                    linear_color_stop(rgb(BRAND_HOVER), 0.8),
+                                )),
                         ),
                 ),
         )
@@ -231,17 +182,12 @@ impl PearTube {
     /// Full two-column music player (`Playing` view).
     pub fn render_playing_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(cur) = self.music_queue.current().cloned() else {
-            return column()
+            return detail_column()
                 .py_16()
                 .gap_3()
                 .items_center()
                 .child(div().text_base().text_color(rgb(DIM)).child("Nothing is playing right now."))
-                .child(
-                    Button::new("playing-empty-back")
-                        .ghost()
-                        .label("Back")
-                        .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
-                )
+                .child(floating_back_pill("playing-empty-back", cx))
                 .into_any_element();
         };
 
@@ -281,21 +227,14 @@ impl PearTube {
 
         let seek_slider = self.music_seek.as_ref().map(|(state, _)| state.clone());
 
-        column()
+        detail_column()
             .py_6()
             .gap_6()
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(
-                        Button::new("playing-close")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(Lucide::ChevronLeft))
-                            .label("Close player")
-                            .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
-                    )
+                    .child(floating_back_pill("playing-close", cx))
                     .child(div().text_xs().text_color(rgb(DIM)).child(pos_label)),
             )
             .child(

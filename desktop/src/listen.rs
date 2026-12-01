@@ -18,10 +18,12 @@ use gpui_kit::*;
 use crate::api::format_duration;
 use crate::app::{DetailView, ListenTab, PearTube, Room, TrackSortCol};
 use crate::catalog::{AlbumTile, ArtistGroup, TrackRow, fold, is_saved, plural};
-use crate::list::{column, format_bytes, grid_columns};
+use crate::list::{column, detail_column, floating_back_pill, format_bytes, grid_columns};
 use crate::music::TrackItem;
-use crate::sleeves::{album_sleeve_with_cover, artist_sleeve_stack_with_covers};
-use crate::theme::{BRAND, CARD, CARD_ELEVATED, DIM, INK, LINE};
+use crate::sleeves::{
+    album_sleeve_with_cover, artist_sleeve_stack_with_covers, hero_primary_btn, hero_secondary_btn,
+};
+use crate::theme::{BG, BRAND, CARD, CARD_ELEVATED, DIM, GLASS_BORDER, INK, LINE, PEARL, PEARL_INK};
 
 fn track_quality_info(row: &TrackRow) -> Option<(u32, &'static str)> {
     if row.is_yt {
@@ -126,7 +128,32 @@ fn sort_track_rows<'a>(
 impl PearTube {
     pub fn render_listen(&self, tab: ListenTab, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_any_music = !self.catalog.albums.is_empty() || !self.catalog.tracks.is_empty();
-        if !has_any_music {
+        let show_discover = !has_any_music || self.listen_discover_mode;
+
+        if show_discover {
+            if !self.is_p2p_only_metadata() {
+                return column()
+                    .py_6()
+                    .gap_6()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_size(px(30.))
+                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .text_color(rgb(PEARL))
+                                    .child("Listen"),
+                            )
+                            .when(has_any_music, |row| {
+                                row.child(self.render_listen_mode_switch(true, cx))
+                            }),
+                    )
+                    .child(self.render_discover_music_room(cx))
+                    .into_any_element();
+            }
             return column()
                 .py_6()
                 .gap_5()
@@ -155,9 +182,12 @@ impl PearTube {
                                         .on_click(cx.listener(|this, _, window, cx| this.open_add_modal(window, cx))),
                                 )
                                 .child(
-                                    Button::new("listen-empty-discover")
-                                        .label("Discover")
-                                        .on_click(cx.listener(|this, _, _, cx| this.open_room(Room::Discover, cx))),
+                                    Button::new("listen-empty-find")
+                                        .label("Find music")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_room(Room::Search, cx);
+                                            this.search.update(cx, |inp, cx| inp.focus(window, cx));
+                                        })),
                                 ),
                         ),
                 )
@@ -200,7 +230,19 @@ impl PearTube {
             ListenTab::Tracks => plural(track_indices.len(), "track", "tracks"),
         };
 
-        let header = self.render_listen_header(&tab, &count_text, has_tracks, cx);
+        let header = v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(div().text_size(px(30.)).font_weight(FontWeight::EXTRA_BOLD).text_color(rgb(PEARL)).child("Listen"))
+                    .when(!self.is_p2p_only_metadata(), |row| {
+                        row.child(self.render_listen_mode_switch(false, cx))
+                    }),
+            )
+            .child(self.render_listen_header(&tab, &count_text, has_tracks, cx));
 
         let body: AnyElement = match tab {
             ListenTab::Albums => self.render_albums_grid(album_indices, window, cx).into_any_element(),
@@ -215,6 +257,54 @@ impl PearTube {
             .child(column().pt_6().pb_4().child(header))
             .child(div().flex_1().min_h_0().size_full().child(body))
             .into_any_element()
+    }
+
+    fn render_listen_mode_switch(&self, discover_active: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .p_1()
+            .gap_1()
+            .rounded(px(99.))
+            .bg(hsla(0., 0., 1., 0.05))
+            .border_1()
+            .border_color(GLASS_BORDER)
+            .child(
+                div()
+                    .id("listen-mode-browse")
+                    .px_3p5()
+                    .py_1()
+                    .rounded(px(99.))
+                    .bg(if discover_active { rgb(PEARL) } else { transparent_black().into() })
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if discover_active { rgb(PEARL_INK) } else { rgb(DIM) })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.listen_discover_mode = true;
+                        if this.discover_music.is_none() && !this.discover_music_loading {
+                            let mood = this.discover_music_mood.clone();
+                            this.load_music_discover(mood, String::new(), None, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child("Browse & Stream"),
+            )
+            .child(
+                div()
+                    .id("listen-mode-library")
+                    .px_3p5()
+                    .py_1()
+                    .rounded(px(99.))
+                    .bg(if !discover_active { rgb(PEARL) } else { transparent_black().into() })
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if !discover_active { rgb(PEARL_INK) } else { rgb(DIM) })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.listen_discover_mode = false;
+                        cx.notify();
+                    }))
+                    .child("Your Library"),
+            )
     }
 
     pub fn play_listen_tracks(
@@ -805,113 +895,145 @@ impl PearTube {
             .collect();
 
         let weak = cx.entity().downgrade();
+        let hue_f = (album.hue % 360) as f32 / 360.0;
+        let ambient_bg = linear_gradient(
+            180.,
+            linear_color_stop(hsla(hue_f, 0.50, 0.22, 0.56), 0.0),
+            linear_color_stop(Hsla::from(rgb(BG)), 1.0),
+        );
 
-        column()
-            .py_6()
-            .gap_6()
+        v_flex()
+            .w_full()
+            .pb_24()
             .child(
-                h_flex().child(
-                    Button::new("alb-back")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(Lucide::ChevronLeft))
-                        .label("Back")
-                        .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
-                ),
-            )
-            .child(
-                h_flex()
-                    .items_start()
-                    .gap_6()
-                    .child(album_sleeve_with_cover(
-                        album.hue,
-                        album.seed,
-                        &album.monogram,
-                        self.album_cover(&album.artist, &album.album),
-                        196.,
-                    ))
+                div()
+                    .relative()
+                    .w_full()
+                    .bg(ambient_bg)
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child("Album"))
-                            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(album.album.clone()))
-                            .when(!album.artist.is_empty(), |this| {
-                                let ak = artist_key.clone();
-                                this.child(
-                                    div()
-                                        .id("alb-artist-link")
-                                        .text_base()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(BRAND))
-                                        .cursor_pointer()
-                                        .hover(|s| s.underline())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_detail(DetailView::Artist(ak.clone()), cx);
-                                        }))
-                                        .child(album.artist.clone()),
-                                )
-                            })
-                            .child(div().text_sm().text_color(rgb(DIM)).child(facts.join(" · ")))
+                        div()
+                            .absolute()
+                            .top(px(20.))
+                            .left(px(48.))
+                            .child(floating_back_pill("alb-back", cx)),
+                    )
+                    .child(
+                        detail_column()
+                            .pt(px(80.))
+                            .pb_8()
                             .child(
                                 h_flex()
-                                    .pt_2()
-                                    .gap_2()
-                                    .flex_wrap()
+                                    .items_end()
+                                    .gap_7()
                                     .child(
-                                        Button::new("alb-play-btn")
-                                            .primary()
-                                            .icon(Icon::new(Lucide::Play))
-                                            .label("Play")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.play_album_key(&key_play, 0, Some(false), window, cx);
-                                            })),
+                                        div()
+                                            .rounded(px(14.))
+                                            .shadow_2xl()
+                                            .child(album_sleeve_with_cover(
+                                                album.hue,
+                                                album.seed,
+                                                &album.monogram,
+                                                self.album_cover(&album.artist, &album.album),
+                                                196.,
+                                            )),
                                     )
                                     .child(
-                                        Button::new("alb-shuffle-btn")
-                                            .icon(Icon::new(Lucide::Shuffle))
-                                            .label("Shuffle")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                // Rule 14: Shuffle on an album starts that list with shuffle on.
-                                                this.play_album_key(&key_shuf, 0, Some(true), window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("alb-play-next")
-                                            .ghost()
-                                            .label("Play next")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.queue_album_key(&key_next, true, window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("alb-play-last")
-                                            .ghost()
-                                            .label("Play last")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.queue_album_key(&key_last, false, window, cx);
-                                            })),
-                                    )
-                                    .when(can_delete_album, |row| {
-                                        let keys = del_keys.clone();
-                                        row.child(
-                                            Button::new("alb-delete")
-                                                .ghost()
-                                                .label("Delete")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    for k in &keys {
-                                                        this.remove_channel_entry(k.clone(), cx);
-                                                    }
-                                                })),
-                                        )
-                                    }),
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(hsla(0., 0., 1., 0.68))
+                                                    .child("ALBUM"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(36.))
+                                                    .line_height(px(40.))
+                                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                                    .text_color(rgb(PEARL))
+                                                    .child(album.album.clone()),
+                                            )
+                                            .when(!album.artist.is_empty(), |this| {
+                                                let ak = artist_key.clone();
+                                                this.child(
+                                                    div()
+                                                        .id("alb-artist-link")
+                                                        .text_base()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(PEARL))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.underline())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.open_detail(DetailView::Artist(ak.clone()), cx);
+                                                        }))
+                                                        .child(album.artist.clone()),
+                                                )
+                                            })
+                                            .child(div().text_sm().text_color(hsla(0., 0., 1., 0.65)).child(facts.join(" · ")))
+                                            .child(
+                                                h_flex()
+                                                    .pt_3()
+                                                    .gap_3()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .child(
+                                                        hero_primary_btn("alb-play-btn", Some(Lucide::Play), "Play").on_click(
+                                                            cx.listener(move |this, _, window, cx| {
+                                                                this.play_album_key(&key_play, 0, Some(false), window, cx);
+                                                            }),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        hero_secondary_btn("alb-shuffle-btn", Some(Lucide::Shuffle), "Shuffle")
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.play_album_key(&key_shuf, 0, Some(true), window, cx);
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("alb-play-next")
+                                                            .ghost()
+                                                            .small()
+                                                            .label("Play next")
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.queue_album_key(&key_next, true, window, cx);
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("alb-play-last")
+                                                            .ghost()
+                                                            .small()
+                                                            .label("Play last")
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.queue_album_key(&key_last, false, window, cx);
+                                                            })),
+                                                    )
+                                                    .when(can_delete_album, |row| {
+                                                        let keys = del_keys.clone();
+                                                        row.child(
+                                                            Button::new("alb-delete")
+                                                                .ghost()
+                                                                .small()
+                                                                .label("Delete")
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    for k in &keys {
+                                                                        this.remove_channel_entry(k.clone(), cx);
+                                                                    }
+                                                                })),
+                                                        )
+                                                    }),
+                                            ),
+                                    ),
                             ),
                     ),
             )
             .child(
-                v_flex()
-                    .border_t_1()
+                detail_column().gap_6().child(
+                    v_flex()
+                        .border_t_1()
                     .border_color(rgb(LINE))
                     .children(tracks.iter().enumerate().map(|(idx, item)| {
                         let is_cur = current_key.as_deref() == Some(item.entry.key.as_str());
@@ -1006,39 +1128,44 @@ impl PearTube {
                                     ),
                             )
                     })),
-            )
-            .when(!more_by.is_empty(), |this| {
-                this.child(
-                    v_flex()
-                        .gap_3()
-                        .pt_2()
-                        .child(div().text_base().font_weight(FontWeight::BOLD).child(format!("More by {}", album.artist)))
-                        .child(
-                            h_flex()
-                                .gap_4()
-                                .flex_wrap()
-                                .children(more_by.into_iter().map(|other| {
-                                    let ok = other.key.clone();
-                                    v_flex()
-                                        .id(SharedString::from(format!("more-by-{}", other.key)))
-                                        .w(px(136.))
-                                        .gap_1p5()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_detail(DetailView::Album(ok.clone()), cx);
-                                        }))
-                                        .child(album_sleeve_with_cover(
-                                            other.hue,
-                                            other.seed,
-                                            &other.monogram,
-                                            self.album_cover(&other.artist, &other.album),
-                                            136.,
-                                        ))
-                                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(other.album))
-                                })),
-                        ),
                 )
-            })
+                .when(!more_by.is_empty(), |this| {
+                    this.child(
+                        v_flex()
+                            .gap_3()
+                            .pt_2()
+                            .child(div().text_base().font_weight(FontWeight::BOLD).child(format!("More by {}", album.artist)))
+                            .child(
+                                h_flex()
+                                    .id("alb-more-by-rail")
+                                    .w_full()
+                                    .overflow_x_scroll()
+                                    .gap_4()
+                                    .pb_2()
+                                    .children(more_by.into_iter().map(|other| {
+                                        let ok = other.key.clone();
+                                        v_flex()
+                                            .id(SharedString::from(format!("more-by-{}", other.key)))
+                                            .flex_none()
+                                            .w(px(144.))
+                                            .gap_1p5()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_detail(DetailView::Album(ok.clone()), cx);
+                                            }))
+                                            .child(album_sleeve_with_cover(
+                                                other.hue,
+                                                other.seed,
+                                                &other.monogram,
+                                                self.album_cover(&other.artist, &other.album),
+                                                144.,
+                                            ))
+                                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(other.album))
+                                    })),
+                            ),
+                    )
+                }),
+            )
             .into_any_element()
     }
 
@@ -1077,19 +1204,11 @@ impl PearTube {
         );
         let key_toggle = artist.key.clone();
 
-        column()
-            .py_6()
+        detail_column()
+            .pt_6()
+            .pb_24()
             .gap_6()
-            .child(
-                h_flex().child(
-                    Button::new("art-back")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(Lucide::ChevronLeft))
-                        .label("Back")
-                        .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
-                ),
-            )
+            .child(h_flex().child(floating_back_pill("art-back", cx)))
             .child(
                 h_flex()
                     .items_center()
@@ -1099,22 +1218,21 @@ impl PearTube {
                         v_flex()
                             .flex_1()
                             .gap_2()
-                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child("Artist"))
-                            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(artist.name.clone()))
+                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child("ARTIST"))
+                            .child(div().text_size(px(34.)).font_weight(FontWeight::EXTRA_BOLD).text_color(rgb(PEARL)).child(artist.name.clone()))
                             .child(div().text_sm().text_color(rgb(DIM)).child(facts))
                             .child(
                                 h_flex()
-                                    .pt_1()
-                                    .gap_2()
+                                    .pt_2()
+                                    .gap_3()
                                     .flex_wrap()
+                                    .items_center()
                                     .child(
-                                        Button::new("art-play")
-                                            .primary()
-                                            .icon(Icon::new(Lucide::Play))
-                                            .label("Play")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                        hero_primary_btn("art-play", Some(Lucide::Play), "Play").on_click(
+                                            cx.listener(move |this, _, window, cx| {
                                                 this.play_artist_key(&key_play, 0, Some(false), window, cx);
-                                            })),
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         Button::new("art-shuffle")

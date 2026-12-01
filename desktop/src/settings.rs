@@ -47,6 +47,10 @@ pub struct Settings {
     /// True once the user finished first-run onboarding (either started a new channel or linked a device).
     #[serde(default)]
     pub onboarding_completed: bool,
+    /// When true, the PiP mini-player stays docked/bound inside the main PearTube window instead of
+    /// floating as a separate macOS window.
+    #[serde(default)]
+    pub pip_bound_to_app: bool,
 }
 
 impl Default for Settings {
@@ -64,6 +68,7 @@ impl Default for Settings {
             p2p_only_metadata: false,
             seed_full_metadata: false,
             onboarding_completed: false,
+            pip_bound_to_app: false,
         }
     }
 }
@@ -183,6 +188,7 @@ mod tests {
         assert!(parsed.meta_sources.is_empty());
         assert!(!parsed.p2p_only_metadata);
         assert!(!parsed.seed_full_metadata);
+        assert!(!parsed.pip_bound_to_app);
     }
 
     #[test]
@@ -193,12 +199,14 @@ mod tests {
             ],
             p2p_only_metadata: true,
             seed_full_metadata: true,
+            pip_bound_to_app: true,
             ..Settings::default()
         };
         let json = serde_json::to_string(&s).expect("serialize");
         assert!(json.contains("\"metaSources\""));
         assert!(json.contains("\"p2pOnlyMetadata\":true"));
         assert!(json.contains("\"seedFullMetadata\":true"));
+        assert!(json.contains("\"pipBoundToApp\":true"));
         let decoded: Settings = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, s);
     }

@@ -29,10 +29,13 @@ use crate::external_ui::{
 };
 use crate::list::{column, format_bytes};
 use crate::music::TrackItem;
-use crate::sleeves::{album_sleeve, album_sleeve_with_cover, video_art, video_art_with_poster};
+use crate::sleeves::{
+    album_sleeve, album_sleeve_with_cover, hero_primary_btn, hero_secondary_btn, video_art,
+    video_art_with_poster,
+};
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BG, GLASS_BORDER, INK,
-    LINE, PEARL, WARN,
+    LINE, PEARL, PEARL_INK, WARN,
 };
 
 const CINEMA_TOPICS: &[&str] = &["Documentary", "Cinema", "Science", "History", "Tech"];
@@ -192,7 +195,7 @@ impl PearTube {
             )
     }
 
-    fn render_discover_follow_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_discover_follow_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.discover_follow_busy;
         let err = self.discover_error.clone();
         let suggest_busy = self.discover_suggest_busy;
@@ -589,9 +592,9 @@ impl PearTube {
             })
     }
 
-    // ---- DiscoverTab::Music dedicated Music Discovery Room ----
+    // ---- Spotify-Grade Listen & Artist Discovery Room (Instant Full-Song Streaming) ----
 
-    fn render_discover_music_room(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_discover_music_room(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_library_artists = !self.library_seed_artists().is_empty();
         let active_mood = self.discover_music_mood.as_str();
         let active_query = self.discover_music_query.as_str();
@@ -604,48 +607,54 @@ impl PearTube {
         let albums: Vec<SuggestedAlbum> = data.map(|d| d.albums.clone()).unwrap_or_default();
         let err_msg = data.and_then(|d| d.error.clone());
 
-        type SongPair = (usize, SuggestedSong, Option<(usize, SuggestedSong)>);
-        let song_pairs: Vec<SongPair> = {
-            let mut pairs = Vec::new();
-            let mut i = 0;
-            while i < songs.len() {
-                let left = songs[i].clone();
-                let right = songs.get(i + 1).cloned().map(|s| (i + 1, s));
-                pairs.push((i, left, right));
-                i += 2;
-            }
-            pairs
+        let quick_picks: Vec<SuggestedSong> = if artist_focus.is_none() {
+            songs.iter().take(6).cloned().collect()
+        } else {
+            Vec::new()
         };
 
+        let first_song = songs.first().cloned();
+        let focus_art_url = artist_focus.as_ref().and_then(|name| {
+            artists
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(name))
+                .map(|a| a.art_url.clone())
+                .or_else(|| songs.first().map(|s| s.art_url.clone()))
+        });
+        let focus_genre = artist_focus.as_ref().and_then(|name| {
+            artists
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(name))
+                .map(|a| a.genre.clone())
+                .filter(|g| !g.is_empty())
+        });
+
         v_flex()
+            .w_full()
+            .pb_24()
             .gap_7()
-            // Search + Mood pills card
+            // Top Spotify-style Search & Mood Chips Bar
             .child(
                 v_flex()
-                    .gap_3p5()
-                    .p_4()
-                    .rounded(px(16.))
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(GLASS_BORDER)
+                    .gap_3()
                     .child(
                         h_flex()
-                            .gap_2()
                             .items_center()
+                            .gap_2p5()
+                            .max_w(px(560.))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .child(
                                         Input::new(&self.discover_music_input)
-                                            .prefix(Icon::new(Lucide::Music).text_color(rgb(DIM)))
+                                            .prefix(Icon::new(Lucide::Search).text_color(rgb(DIM)))
                                             .cleanable(true),
                                     ),
                             )
                             .child(
                                 Button::new("disc-music-search-go")
                                     .primary()
-                                    .icon(Icon::new(Lucide::Search))
                                     .label("Explore")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.search_music_discover_input(cx);
@@ -654,8 +663,11 @@ impl PearTube {
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
-                            .flex_wrap()
+                            .id("listen-mood-rail")
+                            .w_full()
+                            .overflow_x_scroll()
+                            .gap_2()
+                            .pb_1()
                             .when(has_library_artists, |row| {
                                 let is_on = active_query.is_empty() && active_mood == "library";
                                 row.child(self.render_music_mood_pill("disc-mood-library", "For You", "library", is_on, cx))
@@ -672,70 +684,174 @@ impl PearTube {
                             })),
                     ),
             )
-            // Artist focus banner
-            .when_some(artist_focus, |col, artist_name| {
+            // Spotify-Style Full Artist Hero Page when exploring an artist!
+            .when_some(artist_focus.clone(), |col, artist_name| {
+                let seed = sleeve_hash(&artist_name);
+                let hue = (seed % 360) as f32 / 360.0;
+                let hero_bg = linear_gradient(
+                    165.,
+                    linear_color_stop(hsla(hue, 0.56, 0.24, 0.92), 0.0),
+                    linear_color_stop(hsla(228. / 360., 0.24, 0.08, 0.96), 1.0),
+                );
+                let portrait: AnyElement = match focus_art_url
+                    .as_deref()
+                    .and_then(|u| self.discover_thumbs.get(u).cloned())
+                {
+                    Some(image) => div()
+                        .flex_none()
+                        .size(px(136.))
+                        .rounded(px(999.))
+                        .overflow_hidden()
+                        .border_2()
+                        .border_color(hsla(0., 0., 1., 0.16))
+                        .shadow_2xl()
+                        .child(img(image).size_full().object_fit(ObjectFit::Cover))
+                        .into_any_element(),
+                    None => div()
+                        .flex_none()
+                        .size(px(136.))
+                        .rounded(px(999.))
+                        .overflow_hidden()
+                        .shadow_2xl()
+                        .child(album_sleeve(seed % 360, seed, &monogram(&artist_name), 136.))
+                        .into_any_element(),
+                };
+                let play_song = first_song.clone();
                 let search_artist = artist_name.clone();
                 let back_mood = self.discover_music_mood.clone();
+                let stats_line = format!(
+                    "{}{}{}",
+                    focus_genre.clone().unwrap_or_else(|| "Artist".to_string()),
+                    if !songs.is_empty() {
+                        format!(" · {} popular tracks", songs.len())
+                    } else {
+                        String::new()
+                    },
+                    if !albums.is_empty() {
+                        format!(" · {} releases", albums.len())
+                    } else {
+                        String::new()
+                    }
+                );
+
                 col.child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_3()
-                        .px_4()
-                        .py_3()
-                        .rounded(px(14.))
-                        .bg(hsla(256. / 360., 0.80, 0.65, 0.12))
+                    v_flex()
+                        .w_full()
+                        .p_7()
+                        .gap_5()
+                        .rounded(px(22.))
+                        .bg(hero_bg)
                         .border_1()
-                        .border_color(hsla(256. / 360., 0.85, 0.74, 0.32))
+                        .border_color(hsla(0., 0., 1., 0.10))
+                        .shadow_xl()
                         .child(
                             h_flex()
+                                .justify_between()
                                 .items_center()
-                                .gap_2()
-                                .child(Icon::new(Lucide::Disc3).with_size(px(16.)).text_color(rgb(BRAND_HOVER)))
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                    h_flex()
+                                        .id("spotify-artist-back")
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(99.))
+                                        .bg(hsla(0., 0., 0., 0.34))
+                                        .border_1()
+                                        .border_color(hsla(0., 0., 1., 0.14))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(PEARL))
-                                        .child(format!("Exploring {artist_name}")),
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(hsla(0., 0., 0., 0.52)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_music_mood(&back_mood, window, cx);
+                                        }))
+                                        .child(Icon::new(Lucide::ChevronLeft).with_size(px(14.)).text_color(rgb(PEARL)))
+                                        .child("All Music"),
                                 ),
                         )
                         .child(
                             h_flex()
-                                .gap_2()
+                                .items_center()
+                                .gap_6()
+                                .child(portrait)
                                 .child(
-                                    Button::new("disc-artist-lossless")
-                                        .primary()
-                                        .small()
-                                        .label("Find lossless in Search →")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.search_for_artist(search_artist.clone(), window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("disc-artist-back")
-                                        .ghost()
-                                        .small()
-                                        .label("Clear focus")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.select_music_mood(&back_mood, window, cx);
-                                        })),
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(div().size(px(7.)).rounded(px(99.)).bg(rgb(BRAND_HOVER)))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(hsla(0., 0., 1., 0.72))
+                                                        .child("ARTIST"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(40.))
+                                                .line_height(px(44.))
+                                                .font_weight(FontWeight::EXTRA_BOLD)
+                                                .text_color(rgb(PEARL))
+                                                .truncate()
+                                                .child(artist_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(hsla(0., 0., 1., 0.72))
+                                                .child(stats_line),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .pt_2()
+                                                .gap_3()
+                                                .when_some(play_song, |row, s| {
+                                                    row.child(
+                                                        hero_primary_btn(
+                                                            "spotify-artist-play",
+                                                            Some(Lucide::Play),
+                                                            "Play",
+                                                        )
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.stream_full_discover_song(s.clone(), window, cx);
+                                                        })),
+                                                    )
+                                                })
+                                                .child(
+                                                    hero_secondary_btn(
+                                                        "spotify-artist-lossless",
+                                                        Some(Lucide::Search),
+                                                        "Find Lossless",
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.search_for_artist(search_artist.clone(), window, cx);
+                                                    })),
+                                                ),
+                                        ),
                                 ),
                         ),
                 )
             })
             .when(loading && data.is_none(), |col| {
                 col.child(
-                    div()
+                    h_flex()
+                        .items_center()
+                        .gap_3()
                         .p_5()
-                        .rounded(px(14.))
+                        .rounded(px(16.))
                         .bg(rgb(CARD))
                         .border_1()
                         .border_color(GLASS_BORDER)
-                        .text_sm()
-                        .text_color(rgb(DIM))
-                        .child("Curating artists, tracks, and albums…"),
+                        .child(Spinner::new().small())
+                        .child(div().text_sm().text_color(rgb(DIM)).child("Loading artists, tracks & albums…")),
                 )
             })
             .when_some(err_msg, |col, err| {
@@ -751,73 +867,229 @@ impl PearTube {
                         .child(err),
                 )
             })
-            // 1. Suggested Artists (8 circular portrait cards)
-            .when(!artists.is_empty(), |col| {
-                col.child(
-                    v_flex()
-                        .gap_3p5()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Suggested Artists"))
-                                .when(loading, |r| r.child(div().text_xs().text_color(rgb(DIM)).child("Refreshing…"))),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_4()
-                                .flex_wrap()
-                                .children(artists.into_iter().enumerate().map(|(idx, artist)| {
-                                    self.render_suggested_artist_card(idx, artist, "music-art", cx)
-                                })),
-                        ),
-                )
-            })
-            // 2. Suggested Songs (2-column tracklist with 30s Preview & + Get)
-            .when(!song_pairs.is_empty(), |col| {
+            // Spotify Home Quick-Pick 2x3 Grid (instant full-song streaming!)
+            .when(!quick_picks.is_empty(), |col| {
+                let rows: Vec<Vec<(usize, SuggestedSong)>> = quick_picks
+                    .into_iter()
+                    .enumerate()
+                    .collect::<Vec<_>>()
+                    .chunks(3)
+                    .map(|c| c.to_vec())
+                    .collect();
                 col.child(
                     v_flex()
                         .gap_3()
                         .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Suggested Songs"))
-                                .child(div().text_xs().text_color(rgb(DIM)).child("30s instant preview · + Get searches Soulseek, YouTube & SoundCloud")),
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(PEARL))
+                                .child("Quick Picks"),
                         )
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .children(song_pairs.into_iter().map(|(li, left, right)| {
-                                    h_flex()
-                                        .w_full()
-                                        .gap_3()
-                                        .child(div().flex_1().min_w_0().child(self.render_suggested_song_row(li, left, cx)))
-                                        .child(
-                                            div().flex_1().min_w_0().when_some(right, |slot, (ri, song)| {
-                                                slot.child(self.render_suggested_song_row(ri, song, cx))
-                                            }),
-                                        )
-                                })),
-                        ),
+                        .children(rows.into_iter().map(|chunk| {
+                            h_flex()
+                                .w_full()
+                                .gap_3()
+                                .children(chunk.into_iter().map(|(idx, song)| {
+                                    self.render_spotify_quick_pick(idx, song, cx)
+                                }))
+                        })),
                 )
             })
-            // 3. Recommended Albums (square cover cards -> Search)
+            // On Artist Focus: Popular Tracks lead right below the hero (Spotify layout!)
+            .when(artist_focus.is_some() && !songs.is_empty(), |col| {
+                col.child(self.render_spotify_tracklist("Popular", &songs, cx))
+            })
+            // Recommended / Artist Discography Albums (horizontal single-row rail!)
             .when(!albums.is_empty(), |col| {
+                let heading = if artist_focus.is_some() {
+                    "Discography"
+                } else {
+                    "Albums for You"
+                };
                 col.child(
                     v_flex()
                         .gap_3p5()
-                        .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Recommended Albums"))
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(PEARL))
+                                .child(heading),
+                        )
                         .child(
                             h_flex()
+                                .id("listen-albums-rail")
+                                .w_full()
+                                .overflow_x_scroll()
                                 .gap_4()
-                                .flex_wrap()
+                                .pb_2()
                                 .children(albums.into_iter().enumerate().map(|(idx, alb)| {
                                     self.render_suggested_album_card(idx, alb, cx)
                                 })),
                         ),
                 )
             })
+            // On Home browse: Popular Artists horizontal circular rail
+            .when(!artists.is_empty(), |col| {
+                let heading = if artist_focus.is_some() {
+                    "Fans Also Like"
+                } else {
+                    "Popular Artists"
+                };
+                col.child(
+                    v_flex()
+                        .gap_3p5()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(PEARL))
+                                        .child(heading),
+                                )
+                                .when(loading, |r| {
+                                    r.child(div().text_xs().text_color(rgb(DIM)).child("Refreshing…"))
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .id("listen-artists-rail")
+                                .w_full()
+                                .overflow_x_scroll()
+                                .gap_4()
+                                .pb_2()
+                                .children(artists.into_iter().enumerate().map(|(idx, artist)| {
+                                    self.render_suggested_artist_card(idx, artist, "music-art", cx)
+                                })),
+                        ),
+                )
+            })
+            // On Home browse: Full Instant-Stream Tracklist below
+            .when(artist_focus.is_none() && !songs.is_empty(), |col| {
+                col.child(self.render_spotify_tracklist("Instant Stream", &songs, cx))
+            })
+    }
+
+    fn render_spotify_quick_pick(
+        &self,
+        idx: usize,
+        song: SuggestedSong,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let is_playing = self.is_discover_song_playing(&song.id);
+        let is_loading = self.discover_song_streaming_id.as_deref() == Some(song.id.as_str());
+        let play_song = song.clone();
+        let seed = sleeve_hash(&format!("{}::{}", song.artist, song.title));
+        let cover: AnyElement = match self.discover_thumbs.get(&song.art_url).cloned() {
+            Some(image) => div()
+                .flex_none()
+                .size(px(56.))
+                .overflow_hidden()
+                .child(img(image).size_full().object_fit(ObjectFit::Cover))
+                .into_any_element(),
+            None => album_sleeve(seed % 360, seed, &monogram(&song.title), 56.).into_any_element(),
+        };
+
+        h_flex()
+            .id(SharedString::from(format!("qp-song-{idx}-{}", song.id)))
+            .flex_1()
+            .min_w_0()
+            .h(px(56.))
+            .items_center()
+            .gap_3()
+            .pr_3()
+            .rounded(px(12.))
+            .overflow_hidden()
+            .bg(if is_playing {
+                hsla(256. / 360., 0.85, 0.72, 0.16)
+            } else {
+                hsla(0., 0., 1., 0.05)
+            })
+            .border_1()
+            .border_color(if is_playing {
+                hsla(256. / 360., 0.85, 0.74, 0.42)
+            } else {
+                hsla(0., 0., 1., 0.07)
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(hsla(0., 0., 1., 0.10)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.stream_full_discover_song(play_song.clone(), window, cx);
+            }))
+            .child(cover)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_playing { rgb(BRAND_HOVER) } else { rgb(PEARL) })
+                            .truncate()
+                            .child(song.title),
+                    )
+                    .child(div().text_xs().text_color(rgb(DIM)).truncate().child(song.artist)),
+            )
+            .child(if is_loading {
+                Spinner::new().xsmall().into_any_element()
+            } else {
+                div()
+                    .flex_none()
+                    .size(px(30.))
+                    .rounded(px(99.))
+                    .bg(if is_playing { rgb(PEARL).into() } else { hsla(0., 0., 1., 0.09) })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(if is_playing { Lucide::Pause } else { Lucide::Play })
+                            .with_size(px(13.))
+                            .text_color(if is_playing { rgb(PEARL_INK) } else { rgb(PEARL) }),
+                    )
+                    .into_any_element()
+            })
+    }
+
+    fn render_spotify_tracklist(
+        &self,
+        heading: &'static str,
+        songs: &[SuggestedSong],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(PEARL))
+                            .child(heading),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child("Click any track to stream full length · + Get for lossless Soulseek"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .children(songs.iter().enumerate().map(|(idx, song)| {
+                        self.render_suggested_song_row(idx, song.clone(), cx)
+                    })),
+            )
     }
 
     fn render_music_mood_pill(
@@ -830,17 +1102,24 @@ impl PearTube {
     ) -> Stateful<Div> {
         div()
             .id(id)
-            .px_3p5()
-            .py_1()
+            .flex_none()
+            .px_4()
+            .py_1p5()
             .rounded(px(99.))
-            .bg(if is_active { rgb(BRAND) } else { rgb(CARD_ELEVATED) })
+            .bg(if is_active { rgb(PEARL).into() } else { hsla(0., 0., 1., 0.06) })
             .border_1()
-            .border_color(if is_active { Hsla::from(rgb(BRAND)) } else { GLASS_BORDER })
+            .border_color(if is_active { Hsla::from(rgb(PEARL)) } else { GLASS_BORDER })
             .text_xs()
-            .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-            .text_color(if is_active { rgb(0xffffff) } else { rgb(INK) })
+            .font_weight(if is_active { FontWeight::BOLD } else { FontWeight::MEDIUM })
+            .text_color(if is_active { rgb(PEARL_INK) } else { rgb(INK) })
             .cursor_pointer()
-            .hover(|s| if is_active { s } else { s.border_color(rgb(BRAND_HOVER)).text_color(rgb(PEARL)) })
+            .hover(|s| {
+                if is_active {
+                    s
+                } else {
+                    s.bg(hsla(0., 0., 1., 0.12)).text_color(rgb(PEARL))
+                }
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select_music_mood(mood, window, cx);
             }))
@@ -858,33 +1137,39 @@ impl PearTube {
         let seed = sleeve_hash(&artist.name);
         let portrait: AnyElement = match self.discover_thumbs.get(&artist.art_url).cloned() {
             Some(image) => div()
-                .size(px(88.))
-                .rounded(px(99.))
+                .size(px(124.))
+                .rounded(px(999.))
                 .overflow_hidden()
                 .border_1()
-                .border_color(GLASS_BORDER)
+                .border_color(hsla(0., 0., 1., 0.12))
+                .shadow_lg()
                 .child(img(image).size_full().object_fit(ObjectFit::Cover))
                 .into_any_element(),
             None => div()
-                .size(px(88.))
-                .rounded(px(99.))
+                .size(px(124.))
+                .rounded(px(999.))
                 .overflow_hidden()
-                .child(album_sleeve(seed % 360, seed, &monogram(&artist.name), 88.))
+                .shadow_lg()
+                .child(album_sleeve(seed % 360, seed, &monogram(&artist.name), 124.))
                 .into_any_element(),
         };
 
         v_flex()
             .id(SharedString::from(format!("{prefix}-{idx}")))
-            .w(px(116.))
-            .p_2p5()
-            .gap_2()
+            .flex_none()
+            .w(px(148.))
+            .p_3()
+            .gap_2p5()
             .items_center()
             .rounded(px(16.))
-            .bg(rgb(CARD))
+            .bg(hsla(0., 0., 1., 0.03))
             .border_1()
-            .border_color(GLASS_BORDER)
+            .border_color(hsla(0., 0., 1., 0.06))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(CARD_ELEVATED)).border_color(rgb(BRAND)))
+            .hover(|s| {
+                s.bg(hsla(0., 0., 1., 0.08))
+                    .border_color(hsla(0., 0., 1., 0.16))
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.explore_music_artist(name_click.clone(), window, cx);
             }))
@@ -898,7 +1183,7 @@ impl PearTube {
                         div()
                             .w_full()
                             .text_center()
-                            .text_xs()
+                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(PEARL))
                             .truncate()
@@ -911,7 +1196,11 @@ impl PearTube {
                             .text_xs()
                             .text_color(rgb(DIM))
                             .truncate()
-                            .child(artist.genre),
+                            .child(if artist.genre.is_empty() {
+                                "Artist".to_string()
+                            } else {
+                                artist.genre
+                            }),
                     ),
             )
     }
@@ -922,11 +1211,12 @@ impl PearTube {
         song: SuggestedSong,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let is_playing = self.preview_player.is_playing_id(&song.id);
-        let is_loading = self.preview_loading_id.as_deref() == Some(song.id.as_str());
-        let has_preview = !song.preview_url.is_empty();
-        let preview_song = song.clone();
+        let is_playing = self.is_discover_song_playing(&song.id);
+        let is_loading = self.discover_song_streaming_id.as_deref() == Some(song.id.as_str());
+        let stream_song = song.clone();
+        let stream_song_btn = song.clone();
         let get_query = format!("{} {}", song.artist, song.title);
+        let artist_click = song.artist.clone();
         let sub = if song.album.is_empty() {
             song.artist.clone()
         } else {
@@ -941,7 +1231,7 @@ impl PearTube {
                 .rounded(px(8.))
                 .overflow_hidden()
                 .border_1()
-                .border_color(GLASS_BORDER)
+                .border_color(hsla(0., 0., 1., 0.10))
                 .child(img(image).size_full().object_fit(ObjectFit::Cover))
                 .into_any_element(),
             None => album_sleeve(seed % 360, seed, &monogram(&song.title), 44.).into_any_element(),
@@ -951,18 +1241,49 @@ impl PearTube {
             .id(SharedString::from(format!("disc-song-{idx}-{}", song.id)))
             .w_full()
             .items_center()
-            .gap_3()
+            .gap_3p5()
             .px_3()
             .py_2()
             .rounded(px(12.))
             .bg(if is_playing {
-                hsla(256. / 360., 0.85, 0.72, 0.12)
+                hsla(256. / 360., 0.85, 0.72, 0.14)
             } else {
-                rgb(CARD).into()
+                transparent_black()
             })
             .border_1()
-            .border_color(if is_playing { Hsla::from(rgb(BRAND)) } else { GLASS_BORDER })
-            .hover(|s| s.bg(rgb(CARD_ELEVATED)))
+            .border_color(if is_playing {
+                hsla(256. / 360., 0.85, 0.74, 0.36)
+            } else {
+                transparent_black()
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(hsla(0., 0., 1., 0.06)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.stream_full_discover_song(stream_song.clone(), window, cx);
+            }))
+            // Track index / live spinner
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if is_loading {
+                        Spinner::new().xsmall().into_any_element()
+                    } else if is_playing {
+                        Icon::new(Lucide::Volume2)
+                            .with_size(px(14.))
+                            .text_color(rgb(BRAND_HOVER))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(format!("{}", idx + 1))
+                            .into_any_element()
+                    }),
+            )
             .child(cover)
             .child(
                 v_flex()
@@ -977,7 +1298,19 @@ impl PearTube {
                             .truncate()
                             .child(song.title),
                     )
-                    .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("disc-song-art-{idx}")))
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .truncate()
+                            .hover(|s| s.text_color(rgb(PEARL)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.explore_music_artist(artist_click.clone(), window, cx);
+                            }))
+                            .child(sub),
+                    ),
             )
             .when_some(dur_txt, |row, d| {
                 row.child(div().flex_none().text_xs().text_color(rgb(DIM)).child(d))
@@ -986,23 +1319,24 @@ impl PearTube {
                 h_flex()
                     .flex_none()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
                     .child({
                         let icon = if is_playing { Lucide::Pause } else { Lucide::Play };
-                        let btn = Button::new(SharedString::from(format!("disc-song-prev-{idx}")))
+                        let btn = Button::new(SharedString::from(format!("disc-song-play-{idx}")))
                             .small()
-                            .disabled(!has_preview)
+                            .disabled(is_loading)
                             .icon(Icon::new(icon))
                             .tooltip(if is_playing {
-                                "Stop 30s preview"
+                                "Pause"
                             } else if is_loading {
-                                "Loading preview…"
+                                "Opening stream…"
                             } else {
-                                "Play 30s preview"
+                                "Stream full track"
                             });
                         let btn = if is_playing || is_loading { btn.primary() } else { btn.ghost() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_song_preview(preview_song.clone(), cx);
+                        btn.on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.stream_full_discover_song(stream_song_btn.clone(), window, cx);
                         }))
                     })
                     .child(
@@ -1013,6 +1347,7 @@ impl PearTube {
                             .label("Get")
                             .tooltip("Find lossless copy in Search")
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
                                 this.search_for_artist(get_query.clone(), window, cx);
                             })),
                     ),
@@ -1034,19 +1369,21 @@ impl PearTube {
         let seed = sleeve_hash(&format!("{}::{}", album.artist, album.title));
         let cover: AnyElement = match self.discover_thumbs.get(&album.art_url).cloned() {
             Some(image) => div()
-                .size(px(148.))
-                .rounded(px(12.))
+                .size(px(164.))
+                .rounded(px(14.))
                 .overflow_hidden()
                 .border_1()
-                .border_color(GLASS_BORDER)
+                .border_color(hsla(0., 0., 1., 0.10))
+                .shadow_lg()
                 .child(img(image).size_full().object_fit(ObjectFit::Cover))
                 .into_any_element(),
-            None => album_sleeve(seed % 360, seed, &monogram(&album.title), 148.).into_any_element(),
+            None => album_sleeve(seed % 360, seed, &monogram(&album.title), 164.).into_any_element(),
         };
 
         v_flex()
             .id(SharedString::from(format!("disc-rec-alb-{idx}")))
-            .w(px(148.))
+            .flex_none()
+            .w(px(164.))
             .gap_2()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1068,7 +1405,7 @@ impl PearTube {
             )
     }
 
-    fn render_discover_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_discover_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let creators = self.discover_creators.clone();
         let active_creator = self.discover_creator_filter.as_deref();
         let active_source = self.discover_source_filter.as_deref();
@@ -1273,7 +1610,7 @@ impl PearTube {
             .child(label)
     }
 
-    fn render_discover_items_section(&self, video_only: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_discover_items_section(&self, video_only: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let in_browse = self.discover_active_topic.is_some();
         let src_filter = self.discover_source_filter.as_deref();
         let loading = self.discover_loading;
@@ -2011,8 +2348,10 @@ impl PearTube {
         let ranked_vid_items: Vec<DiscoverItem> = ranked_videos.into_iter().map(|(v, _)| v).collect();
 
         let mut col = column()
-            .py_6()
+            .pt_6()
+            .pb_24()
             .gap_5()
+            .child(self.render_find_search_bar())
             .child(self.render_search_link_cards(web_link, is_pt_link, trimmed, cx));
 
         if is_any_link {
@@ -3002,6 +3341,30 @@ impl PearTube {
             .child(self.render_odysee_peertube_results(rows.iter().take(limit).cloned().collect(), cx))
     }
 
+    fn render_find_search_bar(&self) -> impl IntoElement {
+        v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(28.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(PEARL))
+                    .child("Find"),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(680.))
+                    .rounded(px(99.))
+                    .overflow_hidden()
+                    .child(
+                        Input::new(&self.search)
+                            .prefix(Icon::new(Lucide::Search).text_color(rgb(DIM)))
+                            .cleanable(true),
+                    ),
+            )
+    }
+
     fn render_search_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         let sample_artists: Vec<String> = self
             .catalog
@@ -3011,41 +3374,54 @@ impl PearTube {
             .take(8)
             .map(|a| a.name.clone())
             .collect();
+        let p2p_only = self.is_p2p_only_metadata();
+        let movies = if p2p_only {
+            Vec::new()
+        } else {
+            self.external_catalog.home_movies.clone()
+        };
+        let series = if p2p_only {
+            Vec::new()
+        } else {
+            self.external_catalog.home_series.clone()
+        };
 
         column()
-            .py_8()
-            .gap_4()
-            .child(div().text_lg().font_weight(FontWeight::BOLD).child("Search your library, streams, magnets, and relays"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(DIM))
-                    .child("Type a title, episode (e.g. Breaking Bad S01E02), or IMDb ID and press Enter to search PearTube P2P, magnet index, and external sources."),
-            )
+            .py_6()
+            .gap_6()
+            .child(self.render_find_search_bar())
             .when(!sample_artists.is_empty(), |this| {
                 this.child(
                     h_flex()
                         .gap_2()
                         .flex_wrap()
                         .children(sample_artists.into_iter().enumerate().map(|(idx, name)| {
-                            let q = name.clone();
+                            let pick = name.clone();
                             div()
-                                .id(SharedString::from(format!("search-hint-chip-{idx}")))
+                                .id(SharedString::from(format!("search-sample-artist-{idx}")))
                                 .px_3()
                                 .py_1p5()
                                 .rounded(px(99.))
-                                .bg(rgb(CARD))
+                                .bg(hsla(0., 0., 1., 0.06))
                                 .border_1()
-                                .border_color(rgb(LINE))
-                                .text_sm()
+                                .border_color(GLASS_BORDER)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(INK))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(rgb(CARD_ELEVATED)))
+                                .hover(|s| s.bg(hsla(0., 0., 1., 0.12)))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.search_for_artist(q.clone(), window, cx);
+                                    this.search_for_artist(pick.clone(), window, cx);
                                 }))
                                 .child(name)
                         })),
                 )
+            })
+            .when(!movies.is_empty(), |this| {
+                this.child(self.render_cinema_browse_rail("Trending Movies", "find-tr-mov", &movies, cx))
+            })
+            .when(!series.is_empty(), |this| {
+                this.child(self.render_cinema_browse_rail("Popular TV Shows", "find-pop-tv", &series, cx))
             })
             .into_any_element()
     }

@@ -17,6 +17,7 @@ mod music;
 mod music_player;
 mod network;
 mod pairing_screen;
+mod pip;
 mod play;
 mod qr;
 mod settings_screen;
@@ -133,11 +134,6 @@ fn main() {
             cx.quit();
         });
         cx.set_menus([Menu { name: "PearTube".into(), items: vec![MenuItem::action("Quit PearTube", Quit)], disabled: false }]);
-        cx.on_window_closed(|cx, _| {
-            peartube::worker::lock_vault_if_running();
-            cx.quit();
-        })
-        .detach();
 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1000.), px(680.)), cx))),
@@ -147,11 +143,24 @@ fn main() {
             ..Default::default()
         };
         let rx = url_rx.take().unwrap_or_else(|| futures_channel::mpsc::unbounded().1);
-        cx.open_window(options, move |window, cx| {
-            let view = cx.new(|cx| app::PearTube::new(rx, window, cx));
-            cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
+        let main_handle = cx
+            .open_window(options, move |window, cx| {
+                let view = cx.new(|cx| app::PearTube::new(rx, window, cx));
+                cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
+            })
+            .expect("open the window");
+        let main_id = main_handle.window_id();
+        cx.on_window_closed(move |cx, _| {
+            let main_alive = cx.windows().iter().any(|w| w.window_id() == main_id);
+            if !main_alive || cx.windows().is_empty() {
+                for win in cx.windows() {
+                    let _ = win.update(cx, |_, window, _| window.remove_window());
+                }
+                peartube::worker::lock_vault_if_running();
+                cx.quit();
+            }
         })
-        .expect("open the window");
+        .detach();
         cx.activate(true);
     });
 }

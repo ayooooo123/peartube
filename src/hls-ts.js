@@ -3,7 +3,7 @@
 // so `NativePlayer` (`oxideav-mpegts`) can play and seek HLS VOD streams over `/v1/discover/stream/:token`.
 
 import b4a from 'b4a'
-import { openUpstreamStream } from './external/http-client.js'
+import { createGuardedHttpsAgent, openUpstreamStream } from './external/http-client.js'
 
 const MAX_PARTIAL_BYTES = 4 * 1024 * 1024
 const RETRY_DELAYS_MS = [200, 600, 1400]
@@ -86,52 +86,107 @@ function parseClientRange (header, total) {
   return end >= start ? [start, end] : null
 }
 
-async function fetchText (url, headers, allowPrivate) {
-  const { status, stream } = await openUpstreamStream(url, { headers, allowPrivate, timeoutMs: 15_000 })
+function waitDrainOrClose (res) {
+  return new Promise(resolve => {
+    const done = () => {
+      res.removeListener?.('drain', done)
+      res.removeListener?.('close', done)
+      resolve()
+    }
+    res.once('drain', done)
+    res.once('close', done)
+  })
+}
+
+function makeAbortHook (res) {
+  return fn => {
+    if (res.destroyed) { fn(); return null }
+    res.once('close', fn)
+    return () => res.removeListener?.('close', fn)
+  }
+}
+
+async function fetchText (url, headers, allowPrivate, agent = false) {
+  const { status, req: upReq, res: stream } = await openUpstreamStream(url, { headers, allowPrivate, agent, timeoutMs: 15_000 })
+  if (status < 200 || status >= 300) {
+    stream?.resume?.()
+    upReq?.destroy?.()
+    throw Object.assign(new Error(`HLS playlist returned HTTP ${status}`), { status: 502 })
+  }
   const chunks = []
   let bytes = 0
-  for await (const chunk of stream) {
-    bytes += chunk.length
-    if (bytes > 4 * 1024 * 1024) { stream.destroy(); throw Object.assign(new Error('HLS playlist too large'), { status: 502 }) }
-    chunks.push(chunk)
+  try {
+    for await (const raw of stream) {
+      const chunk = typeof raw === 'string' ? b4a.from(raw) : raw
+      bytes += chunk.length
+      if (bytes > 4 * 1024 * 1024) {
+        stream.destroy?.()
+        upReq?.destroy?.()
+        throw Object.assign(new Error('HLS playlist too large'), { status: 502 })
+      }
+      chunks.push(chunk)
+    }
+  } catch (err) {
+    stream?.destroy?.()
+    upReq?.destroy?.()
+    throw err
   }
-  if (status < 200 || status >= 300) throw Object.assign(new Error(`HLS playlist returned HTTP ${status}`), { status: 502 })
   return b4a.toString(b4a.concat(chunks), 'utf8')
 }
 
-async function drainSliceStream (stream, res, skipBytes, startCursor, segEnd) {
+async function drainSliceStream (up, res, { skipBytes, startCursor, segEnd, closeEarly }) {
+  const { res: stream, req: upReq } = up
   let skip = skipBytes, cursor = startCursor
-  for await (const rawChunk of stream) {
-    if (res.destroyed) { stream.destroy(); return cursor }
-    let chunk = rawChunk
-    if (skip > 0) {
-      if (chunk.length <= skip) { skip -= chunk.length; continue }
-      chunk = chunk.subarray(skip)
-      skip = 0
+  const onClose = () => { stream.destroy?.(); upReq?.destroy?.() }
+  res.once('close', onClose)
+  try {
+    for await (const rawChunk of stream) {
+      if (res.destroyed) { onClose(); return cursor }
+      let chunk = typeof rawChunk === 'string' ? b4a.from(rawChunk) : rawChunk
+      if (skip > 0) {
+        if (chunk.length <= skip) { skip -= chunk.length; continue }
+        chunk = chunk.subarray(skip)
+        skip = 0
+      }
+      const want = segEnd - cursor + 1
+      if (chunk.length > want) chunk = chunk.subarray(0, want)
+      cursor += chunk.length
+      if (!res.write(chunk)) await waitDrainOrClose(res)
+      if (cursor > segEnd) {
+        if (closeEarly) onClose()
+        break
+      }
     }
-    const want = segEnd - cursor + 1
-    if (chunk.length > want) chunk = chunk.subarray(0, want)
-    cursor += chunk.length
-    if (!res.write(chunk)) await new Promise(resolve => res.once('drain', resolve))
-    if (cursor > segEnd) { stream.destroy(); break }
+  } finally {
+    res.removeListener?.('close', onClose)
   }
   return cursor
 }
 
 async function pipeSegmentRange (seg, segStart, segEnd, opts, res) {
   let cursor = segStart, retry = 0
+  const onAbort = makeAbortHook(res)
   while (cursor <= segEnd && !res.destroyed) {
     const upStart = seg.upstreamOffset + cursor
     const upEnd = seg.upstreamOffset + segEnd
     try {
-      const { status, stream } = await openUpstreamStream(seg.url, {
+      const up = await openUpstreamStream(seg.url, {
         headers: { ...opts.headers, Range: `bytes=${upStart}-${upEnd}` },
         allowPrivate: opts.allowPrivate,
+        agent: opts.agent || false,
+        onAbort,
         timeoutMs: 20_000
       })
-      if (status !== 206 && status !== 200) { stream.destroy(); throw new Error(`HLS segment HTTP ${status}`) }
-      cursor = await drainSliceStream(stream, res, status === 200 ? upStart : 0, cursor, segEnd)
-    } catch {
+      if (up.status !== 206 && up.status !== 200) {
+        up.res?.resume?.()
+        up.req?.destroy?.()
+        throw new Error(`HLS segment HTTP ${up.status}`)
+      }
+      const next = await drainSliceStream(up, res, { skipBytes: up.status === 200 ? upStart : 0, startCursor: cursor, segEnd, closeEarly: up.status === 200 })
+      if (next === cursor && cursor <= segEnd && !res.destroyed) throw new Error('HLS segment truncated')
+      cursor = next
+    } catch (err) {
+      if (err?.aborted || res.destroyed) return false
       if (retry >= RETRY_DELAYS_MS.length) {
         if (!res.destroyed) res.destroy()
         return false
@@ -145,13 +200,27 @@ async function pipeSegmentRange (seg, segStart, segEnd, opts, res) {
 async function serveUnbounded (segments, opts, req, res, cors) {
   res.writeHead(200, { ...cors, 'content-type': 'video/mp2t' })
   if (req.method === 'HEAD') { res.end(); return }
+  const onAbort = makeAbortHook(res)
   for (const seg of segments) {
     if (res.destroyed) return
-    const { status, stream } = await openUpstreamStream(seg.url, { headers: opts.headers, allowPrivate: opts.allowPrivate, timeoutMs: 20_000 })
-    if (status < 200 || status >= 300) { stream.destroy(); break }
-    for await (const chunk of stream) {
-      if (res.destroyed) { stream.destroy(); return }
-      if (!res.write(chunk)) await new Promise(resolve => res.once('drain', resolve))
+    const { status, req: upReq, res: stream } = await openUpstreamStream(seg.url, {
+      headers: opts.headers,
+      allowPrivate: opts.allowPrivate,
+      agent: opts.agent || false,
+      onAbort,
+      timeoutMs: 20_000
+    })
+    if (status < 200 || status >= 300) { stream?.resume?.(); upReq?.destroy?.(); break }
+    const onClose = () => { stream.destroy?.(); upReq?.destroy?.() }
+    res.once('close', onClose)
+    try {
+      for await (const raw of stream) {
+        if (res.destroyed) { onClose(); return }
+        const chunk = typeof raw === 'string' ? b4a.from(raw) : raw
+        if (!res.write(chunk)) await waitDrainOrClose(res)
+      }
+    } finally {
+      res.removeListener?.('close', onClose)
     }
   }
   if (!res.destroyed) res.end()
@@ -336,9 +405,10 @@ function buildUbitQualities (info, registerStream, qualityLabelFor) {
 }
 
 async function createHlsTsSession ({ playlistUrl, headers = {}, allowPrivate = false }) {
+  const agent = createGuardedHttpsAgent(allowPrivate)
   let activeUrl = playlistUrl, body = ''
   for (let hop = 0; hop < 2; hop++) {
-    body = await fetchText(activeUrl, headers, allowPrivate)
+    body = await fetchText(activeUrl, headers, allowPrivate, agent)
     if (hop === 0 && body.includes('#EXT-X-STREAM-INF:')) {
       const variant = parseMasterBestVariant(activeUrl, body)
       if (variant) { activeUrl = variant; continue }
@@ -347,7 +417,7 @@ async function createHlsTsSession ({ playlistUrl, headers = {}, allowPrivate = f
   }
   const { segments, totalSize } = parseHlsTsSegments(activeUrl, body)
 
-  const netOpts = { headers, allowPrivate }
+  const netOpts = { headers, allowPrivate, agent }
 
   async function serve (req, res, cors = {}) {
     if (totalSize === 0) return serveUnbounded(segments, netOpts, req, res, cors)

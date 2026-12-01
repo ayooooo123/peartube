@@ -137,8 +137,12 @@ fn main() {
         cx.set_menus([Menu { name: "PearTube".into(), items: vec![MenuItem::action("Quit PearTube", Quit)], disabled: false }]);
 
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1000.), px(680.)), cx))),
-            titlebar: Some(TitlebarOptions { title: Some("PearTube".into()), appears_transparent: false, traffic_light_position: None }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(820.)), cx))),
+            titlebar: Some(TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(16.), px(14.))),
+            }),
             window_min_size: Some(size(px(480.), px(360.))),
             app_id: Some("com.peartube.app".into()),
             ..Default::default()

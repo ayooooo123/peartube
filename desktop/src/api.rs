@@ -639,6 +639,106 @@ impl ApiClient {
         serde_json::from_value(val).map_err(|e| format!("Parse discover browse reply: {e}"))
     }
 
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn chromecast_discover(&self) -> Result<Vec<ChromecastDevice>, String> {
+        let val = self.post("/v1/chromecast/discover", &json!({}), LONG_TIMEOUT)?;
+        let list = val
+            .get("devices")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        serde_json::from_value(list).map_err(|e| format!("Parse chromecast devices: {e}"))
+    }
+
+    pub fn chromecast_devices(&self) -> Result<Vec<ChromecastDevice>, String> {
+        let val = self.get("/v1/chromecast/devices")?;
+        let list = val
+            .get("devices")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        serde_json::from_value(list).map_err(|e| format!("Parse chromecast devices: {e}"))
+    }
+
+    pub fn chromecast_status(&self) -> Result<ChromecastStatus, String> {
+        let val = self.get("/v1/chromecast/status")?;
+        serde_json::from_value(val).map_err(|e| format!("Parse chromecast status: {e}"))
+    }
+
+    pub fn chromecast_play(&self, payload: &Value) -> Result<ChromecastStatus, String> {
+        let resp = self.request_raw(
+            "POST",
+            "/v1/chromecast/play",
+            Some(payload),
+            LONG_TIMEOUT,
+            "application/json",
+        )?;
+        let val: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+        if resp.status == 422 {
+            let base = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Not playable on this device");
+            let fmts: Vec<String> = val
+                .get("formats")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .take(4)
+                        .filter_map(|f| {
+                            let c = f.get("container").and_then(Value::as_str).unwrap_or("");
+                            let v = f.get("video").and_then(Value::as_str).unwrap_or("");
+                            let a = f.get("audio").and_then(Value::as_str).unwrap_or("");
+                            let h = f.get("height").and_then(Value::as_u64).unwrap_or(0);
+                            let parts: Vec<String> = [
+                                (!c.is_empty()).then(|| c.to_uppercase()),
+                                (!v.is_empty()).then(|| v.to_string()),
+                                (!a.is_empty()).then(|| a.to_string()),
+                                (h > 0).then(|| format!("{h}p")),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                            (!parts.is_empty()).then(|| parts.join(" "))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if fmts.is_empty() {
+                return Err(base.to_string());
+            }
+            return Err(format!("{base} (available: {})", fmts.join(", ")));
+        }
+        if resp.status >= 400 {
+            let msg = val
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Chromecast error HTTP {}", resp.status));
+            return Err(msg);
+        }
+        serde_json::from_value(val).map_err(|e| format!("Parse chromecast status: {e}"))
+    }
+
+    pub fn chromecast_control(&self, action: &str, position: Option<f64>) -> Result<ChromecastStatus, String> {
+        let mut payload = json!({ "action": action });
+        if let Some(pos) = position {
+            payload["position"] = json!(pos);
+        }
+        let val = self.post("/v1/chromecast/control", &payload, DEFAULT_TIMEOUT)?;
+        if let Some(st) = val.get("status") {
+            serde_json::from_value(st.clone()).map_err(|e| format!("Parse chromecast status: {e}"))
+        } else {
+            serde_json::from_value(val).map_err(|e| format!("Parse chromecast status: {e}"))
+        }
+    }
+
+    pub fn chromecast_stop(&self) -> Result<(), String> {
+        let _ = self.post("/v1/chromecast/stop", &json!({}), DEFAULT_TIMEOUT)?;
+        Ok(())
+    }
+
     pub fn watch_discover_video(
         &self,
         url: &str,
@@ -2387,6 +2487,8 @@ pub struct DiscoverWatchResult {
     pub creator: DiscoverWatchCreator,
     pub selected_quality: String,
     pub stream_url: String,
+    #[serde(default)]
+    pub direct_url: String,
     pub qualities: Vec<VideoQualityOption>,
     pub chapters: Vec<VideoChapter>,
     pub subtitles: Vec<VideoSubtitleTrack>,
@@ -2445,6 +2547,70 @@ pub struct DiscoverChannelResult {
     pub total_items: Option<u64>,
     pub tabs: Vec<String>,
     pub errors: Vec<DiscoverFeedError>,
+}
+
+pub fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChromecastProfile {
+    pub id: String,
+    pub name: String,
+    pub max_height: u32,
+    pub hls: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChromecastDevice {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub model: String,
+    pub profile: ChromecastProfile,
+    pub online: bool,
+}
+
+fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChromecastStatus {
+    #[serde(alias = "connected", alias = "ok", deserialize_with = "de_null_default")]
+    pub active: bool,
+    pub device: Option<ChromecastDevice>,
+    #[serde(deserialize_with = "de_null_default")]
+    pub player_state: String,
+    #[serde(deserialize_with = "de_null_default")]
+    pub current_time: f64,
+    #[serde(deserialize_with = "de_null_default")]
+    pub duration: f64,
+    #[serde(deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(deserialize_with = "de_null_default")]
+    pub media_url: String,
+    #[serde(deserialize_with = "de_null_default")]
+    pub passthrough: bool,
+    #[serde(deserialize_with = "de_null_default")]
+    pub mode: String,
+    pub error: Option<String>,
 }
 
 // ---- Visited Soulseek shelves persistence ----
@@ -3866,6 +4032,33 @@ pub fn fetch_spelling_correction(raw_query: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Fetches a real cropped actor headshot portrait from Wikipedia's public REST summary API
+/// (no API key required). Validates that the thumbnail URL points to `upload.wikimedia.org`.
+pub fn fetch_actor_headshot_bytes(name: &str) -> Result<Vec<u8>, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 100 {
+        return Err("Invalid actor name".into());
+    }
+    let slug = trimmed.replace(' ', "_");
+    let encoded = percent_encode_component(&slug);
+    let summary_url = format!("https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}");
+    let summary_bytes = curl_get(
+        &summary_url,
+        4,
+        &["Accept: application/json", "Api-User-Agent: PearTube/0.5"],
+        128 * 1024,
+    )?;
+    let val: Value = serde_json::from_slice(&summary_bytes).map_err(|e| format!("Wikipedia JSON: {e}"))?;
+    let thumb_url = val
+        .get("thumbnail")
+        .and_then(|t| t.get("source"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| url_host_matches(u, &["upload.wikimedia.org"]))
+        .ok_or_else(|| "No actor headshot available".to_string())?;
+    curl_get(thumb_url, 6, &["Accept: image/*"], 1536 * 1024)
 }
 
 fn curl_get(url: &str, max_time_secs: u32, extra_headers: &[&str], max_bytes: usize) -> Result<Vec<u8>, String> {

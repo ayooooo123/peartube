@@ -103,7 +103,8 @@ impl PearTube {
                 cx,
             );
             return column()
-                .py_6()
+                .pt(px(62.))
+                .pb_24()
                 .gap_6()
                 .child(top_bar)
                 .child(filters)
@@ -117,6 +118,7 @@ impl PearTube {
                 .render_watch_virtual_rows(kind, top_bar, window, cx)
                 .into_any_element();
         }
+        let watch_hero = self.render_watch_cinema_hero(cx);
         let body: AnyElement = if !has_videos {
             let filters = self.render_watch_row_filters(&kind, 0, 0, 0, 0, cx);
             let p2p_only = self.is_p2p_only_metadata();
@@ -158,7 +160,241 @@ impl PearTube {
             self.render_watch_rows(kind, cx).into_any_element()
         };
 
-        column().py_6().gap_6().child(top_bar).child(body).into_any_element()
+        if let Some(hero) = watch_hero {
+            v_flex()
+                .w_full()
+                .pb_24()
+                .gap_6()
+                .child(hero)
+                .child(column().gap_6().child(body))
+                .into_any_element()
+        } else {
+            column().pt(px(62.)).pb_24().gap_6().child(top_bar).child(body).into_any_element()
+        }
+    }
+
+    fn render_watch_cinema_hero(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let p2p_only = self.is_p2p_only_metadata();
+        let (eyebrow, title, year, rating, runtime, synopsis, saved, backdrop, logo, primary_btn, secondary_btn) =
+            if let Some(tile) = self
+                .catalog
+                .movies
+                .iter()
+                .chain(self.catalog.series.iter())
+                .find(|t| t.imdb.is_some())
+                .or_else(|| self.catalog.movies.first())
+                .or_else(|| self.catalog.series.first())
+                .cloned()
+            {
+                let bg = self.video_backdrop_image(tile.imdb.as_deref());
+                let logo = self.video_logo_image(tile.imdb.as_deref());
+                let first_e = tile.items.first().map(|i| i.entry.clone());
+                let tk1 = tile.key.clone();
+                let tk2 = tile.key.clone();
+                let primary = hero_primary_btn("watch-hero-play", Some(Lucide::Play), "Play").on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(e) = first_e.clone() {
+                            this.activate_entry(e, None, window, cx);
+                        } else {
+                            this.open_detail(DetailView::Title(tk1.clone()), cx);
+                        }
+                    }),
+                );
+                let secondary = hero_secondary_btn("watch-hero-det", None, "Details").on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_detail(DetailView::Title(tk2.clone()), cx);
+                    }),
+                );
+                (
+                    if tile.kind == VideoKind::Series { "FEATURED TV SHOW" } else { "FEATURED MOVIE" },
+                    tile.title,
+                    tile.year.unwrap_or_default(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    tile.saved > 0,
+                    bg,
+                    logo,
+                    primary,
+                    secondary,
+                )
+            } else if !p2p_only
+                && let Some(item) = self
+                    .external_catalog
+                    .home_movies
+                    .first()
+                    .or_else(|| self.external_catalog.home_series.first())
+                    .cloned()
+            {
+                let bg = self
+                    .video_backdrop_image(Some(item.imdb_id.as_str()))
+                    .or_else(|| self.discover_thumbs.get(&format!("poster:{}", item.imdb_id)).cloned());
+                let logo = self.video_logo_image(Some(item.imdb_id.as_str()));
+                let id1 = item.imdb_id.clone();
+                let mt1 = item.media_type.clone();
+                let id2 = item.imdb_id.clone();
+                let mt2 = item.media_type.clone();
+                let primary = hero_primary_btn("watch-hero-play", Some(Lucide::Play), "Play").on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_catalog_title(id1.clone(), mt1.clone(), cx);
+                    }),
+                );
+                let secondary = hero_secondary_btn("watch-hero-det", None, "Details").on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_catalog_title(id2.clone(), mt2.clone(), cx);
+                    }),
+                );
+                (
+                    if item.media_type == "series" { "POPULAR TV SHOW" } else { "FEATURED MOVIE" },
+                    item.title,
+                    item.year.map(|y| y.to_string()).unwrap_or_default(),
+                    item.rating,
+                    item.runtime,
+                    item.description,
+                    false,
+                    bg,
+                    logo,
+                    primary,
+                    secondary,
+                )
+            } else {
+                return None;
+            };
+
+        let left_scrim = linear_gradient(
+            90.,
+            linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.90), 0.0),
+            linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.08), 0.70),
+        );
+        let mut meta_parts = Vec::new();
+        if !year.is_empty() {
+            meta_parts.push(year);
+        }
+        if !runtime.is_empty() {
+            meta_parts.push(runtime);
+        }
+        if !rating.trim().is_empty() {
+            meta_parts.push(format!("★ {}", rating.trim()));
+        }
+        let meta_line = meta_parts.join(" · ");
+
+        Some(
+            div()
+                .relative()
+                .w_full()
+                .h(px(480.))
+                .overflow_hidden()
+                .bg(rgb(CARD_ELEVATED))
+                .when_some(backdrop, |stage, image| {
+                    stage.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                    )
+                })
+                .child(div().absolute().inset_0().bg(left_scrim))
+                .child(div().absolute().inset_0().child(cubic_scrim(rgb(BG).into(), 1.0)))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_end()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .max_w(px(1560.))
+                                .mx_auto()
+                                .pl(px(108.))
+                                .pr(px(44.))
+                                .pb(px(36.))
+                                .child(
+                                    v_flex()
+                                        .max_w(px(580.))
+                                        .gap_3()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(div().size(px(7.)).rounded(px(99.)).bg(rgb(BRAND_HOVER)))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(hsla(0., 0., 1., 0.72))
+                                                        .child(eyebrow),
+                                                ),
+                                        )
+                                        .child(if let Some(logo_img) = logo {
+                                            div()
+                                                .w(px(340.))
+                                                .h(px(76.))
+                                                .overflow_hidden()
+                                                .flex()
+                                                .items_center()
+                                                .child(img(logo_img).size_full().object_fit(ObjectFit::Contain))
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .text_size(px(44.))
+                                                .line_height(px(48.))
+                                                .font_weight(FontWeight::EXTRA_BOLD)
+                                                .text_color(rgb(PEARL))
+                                                .child(title)
+                                                .into_any_element()
+                                        })
+                                        .when(!meta_line.is_empty() || saved, |col| {
+                                            col.child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .when(!meta_line.is_empty(), |r| {
+                                                        r.child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(hsla(0., 0., 1., 0.78))
+                                                                .child(meta_line),
+                                                        )
+                                                    })
+                                                    .when(saved, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .px_2()
+                                                                .py_0p5()
+                                                                .rounded(px(6.))
+                                                                .bg(hsla(152. / 360., 0.70, 0.40, 0.18))
+                                                                .border_1()
+                                                                .border_color(hsla(152. / 360., 0.70, 0.50, 0.38))
+                                                                .text_size(px(11.))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(ACCENT))
+                                                                .child("Saved"),
+                                                        )
+                                                    }),
+                                            )
+                                        })
+                                        .when(!synopsis.trim().is_empty(), |col| {
+                                            let t = synopsis.trim();
+                                            let clipped: String = if t.chars().count() > 165 {
+                                                format!("{}…", t.chars().take(164).collect::<String>().trim_end())
+                                            } else {
+                                                t.to_string()
+                                            };
+                                            col.child(
+                                                div()
+                                                    .text_sm()
+                                                    .line_height(px(21.))
+                                                    .text_color(hsla(0., 0., 1., 0.74))
+                                                    .child(clipped),
+                                            )
+                                        })
+                                        .child(h_flex().gap_3().pt_2().child(primary_btn).child(secondary_btn)),
+                                ),
+                        ),
+                ),
+        )
     }
 
     fn render_watch_virtual_rows(
@@ -922,7 +1158,7 @@ impl PearTube {
             .child(
                 div()
                     .absolute()
-                    .top(px(20.))
+                    .top(px(44.))
                     .left(px(48.))
                     .child(floating_back_pill("title-back", cx)),
             )
@@ -952,9 +1188,12 @@ impl PearTube {
                                 )
                                 .child(if let Some(logo_img) = logo {
                                     div()
+                                        .w(px(340.))
                                         .h(px(72.))
-                                        .max_w(px(380.))
-                                        .child(img(logo_img).h_full().max_w_full().object_fit(ObjectFit::Contain))
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .child(img(logo_img).size_full().object_fit(ObjectFit::Contain))
                                         .into_any_element()
                                 } else {
                                     div()

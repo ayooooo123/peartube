@@ -17,7 +17,7 @@ use gpui_kit::*;
 
 use crate::api::{AcquireRequest, fetch_art_bytes, imdb_poster_url, run_blocking};
 use crate::app::{DetailView, DownloadNotice, PearTube, Screen, detect_image_format};
-use crate::catalog::plural;
+use crate::catalog::{monogram, plural};
 use crate::external_api::{
     CatalogBrowseItem, CatalogEpisode, CatalogTitleDetail, ExternalCandidate,
     ExternalGlobalMatch, ExternalLibraryEntry, ExternalPearTubeHit, ExternalSaveRequest,
@@ -774,6 +774,79 @@ impl PearTube {
         .detach();
     }
 
+    fn prefetch_actor_headshots(&mut self, cast: &[String], cx: &mut Context<Self>) {
+        if self.is_p2p_only_metadata() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut targets: Vec<(String, String)> = Vec::new();
+        for name in cast.iter().take(12) {
+            let trimmed = name.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_lowercase()) {
+                continue;
+            }
+            let key = format!("actor:{trimmed}");
+            if self.discover_thumbs.contains_key(&key)
+                || self.discover_thumbs_pending.contains(&key)
+                || self.is_thumb_recently_failed(&key)
+            {
+                continue;
+            }
+            self.discover_thumbs_pending.insert(key.clone());
+            targets.push((trimmed.to_string(), key));
+        }
+        if targets.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for chunk in targets.chunks(6) {
+                let batch = chunk.to_vec();
+                let fetched = run_blocking(move || {
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = batch
+                            .iter()
+                            .map(|(name, key)| {
+                                let name = name.clone();
+                                let key = key.clone();
+                                s.spawn(move || {
+                                    let img = crate::api::fetch_actor_headshot_bytes(&name)
+                                        .ok()
+                                        .and_then(|bytes| {
+                                            let fmt = detect_image_format(&bytes)?;
+                                            Some(Arc::new(Image::from_bytes(fmt, bytes)))
+                                        });
+                                    (key, img)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .await;
+                let Ok(results) = fetched else { break };
+                let _ = this.update(cx, |this, cx| {
+                    let mut changed = false;
+                    for (key, img) in results {
+                        this.discover_thumbs_pending.remove(&key);
+                        if let Some(im) = img {
+                            this.discover_thumbs.insert(key, im);
+                            changed = true;
+                        } else {
+                            this.mark_thumb_failed(key);
+                        }
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn open_catalog_title(&mut self, imdb_id: String, media_type: String, cx: &mut Context<Self>) {
         let clean = imdb_id.trim().trim_start_matches("imdb:").to_string();
         if clean.is_empty() {
@@ -820,15 +893,57 @@ impl PearTube {
                             .min()
                             .unwrap_or(1);
                         let pair = vec![(detail.imdb_id.clone(), detail.poster.clone())];
+                        let cast_names = detail.cast.clone();
                         this.external_catalog.detail_season = first_season;
                         this.external_catalog.detail = Some(detail);
                         this.prefetch_catalog_item_posters(&pair, cx);
+                        this.prefetch_actor_headshots(&cast_names, cx);
                     }
                     Err(err) => {
                         this.external_catalog.detail_error = Some(err.into());
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn cast_external_cascade(
+        &mut self,
+        req: ExternalSearchRequest,
+        meta: PlayTargetMeta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.api_client() else {
+            self.error = Some("Local engine is still starting — wait a moment and try again.".into());
+            cx.notify();
+            return;
+        };
+        self.external_play_busy = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let meta_for_resolve = meta.clone();
+            let res = run_blocking(move || {
+                let reply = client.external_play(&req)?;
+                reply.into_playable(&meta_for_resolve, &client)
+            })
+            .await
+            .and_then(|r| r);
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.external_play_busy = false;
+                match res {
+                    Ok((entry, _ext_ctx)) => {
+                        let target = this.pending_cast_for(&entry, 0);
+                        this.open_cast_sheet(Some(target), window, cx);
+                    }
+                    Err(err) => {
+                        this.error = Some(err.into());
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
@@ -1592,6 +1707,106 @@ impl PearTube {
             .pb_24()
             .gap_7()
             .child(self.render_catalog_detail_hero(detail, is_series, active_season, cx))
+            .when(!detail.cast.is_empty(), |root| {
+                let cast = detail.cast.clone();
+                root.child(
+                    detail_column().child(
+                        v_flex()
+                            .gap_3p5()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(PEARL))
+                                            .child("Cast & Crew"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(DIM))
+                                            .child("Click an actor to search"),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("cat-detail-cast-rail")
+                                    .w_full()
+                                    .overflow_x_scroll()
+                                    .gap_5()
+                                    .pb_2()
+                                    .children(cast.into_iter().take(12).enumerate().map(|(i, actor)| {
+                                        let q = actor.clone();
+                                        let photo = self
+                                            .discover_thumbs
+                                            .get(&format!("actor:{}", actor.trim()))
+                                            .cloned();
+                                        v_flex()
+                                            .id(SharedString::from(format!("cat-cast-{i}")))
+                                            .flex_none()
+                                            .w(px(116.))
+                                            .items_center()
+                                            .gap_2p5()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.search_for_artist(q.clone(), window, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(96.))
+                                                    .rounded(px(999.))
+                                                    .overflow_hidden()
+                                                    .bg(hsla(228. / 360., 0.24, 0.14, 1.0))
+                                                    .border_1()
+                                                    .border_color(hsla(0., 0., 1., 0.12))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(if let Some(im) = photo {
+                                                        img(im)
+                                                            .size_full()
+                                                            .rounded_full()
+                                                            .object_fit(ObjectFit::Cover)
+                                                            .into_any_element()
+                                                    } else {
+                                                        div()
+                                                            .text_lg()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(rgb(PEARL))
+                                                            .child(monogram(&actor))
+                                                            .into_any_element()
+                                                    }),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .text_center()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(PEARL))
+                                                            .truncate()
+                                                            .child(actor),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(DIM))
+                                                            .child("Starring"),
+                                                    ),
+                                            )
+                                    })),
+                            ),
+                    ),
+                )
+            })
             .when(is_series && !seasons.is_empty(), |root| {
                 root.child(
                     detail_column().child(self.render_catalog_episodes_section(
@@ -1677,7 +1892,7 @@ impl PearTube {
             .child(
                 div()
                     .absolute()
-                    .top(px(20.))
+                    .top(px(44.))
                     .left(px(48.))
                     .child(floating_back_pill("cat-detail-back", cx)),
             )
@@ -1707,9 +1922,12 @@ impl PearTube {
                                 )
                                 .child(if let Some(logo_img) = logo {
                                     div()
+                                        .w(px(340.))
                                         .h(px(74.))
-                                        .max_w(px(400.))
-                                        .child(img(logo_img).h_full().max_w_full().object_fit(ObjectFit::Contain))
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .child(img(logo_img).size_full().object_fit(ObjectFit::Contain))
                                         .into_any_element()
                                 } else {
                                     div()
@@ -1836,6 +2054,18 @@ impl PearTube {
                             );
                         })),
                 )
+            })
+            .child({
+                let req_cast = req_src.clone();
+                let meta_cast = meta_src.clone();
+                Button::new("cat-detail-cast")
+                    .ghost()
+                    .disabled(busy)
+                    .icon(Icon::new(Lucide::Cast))
+                    .label("Cast to TV")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.cast_external_cascade(req_cast.clone(), meta_cast.clone(), window, cx);
+                    }))
             })
             .child(
                 Button::new("cat-detail-sources")

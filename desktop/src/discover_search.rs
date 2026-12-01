@@ -368,7 +368,7 @@ impl PearTube {
                         .overflow_hidden()
                         .border_1()
                         .border_color(GLASS_BORDER)
-                        .child(img(image).size_full().object_fit(ObjectFit::Cover))
+                        .child(img(image).size_full().rounded_full().object_fit(ObjectFit::Cover))
                         .into_any_element(),
                     None => {
                         let h = (sleeve_hash(&sug.name) % 360) as f32 / 360.0;
@@ -705,7 +705,7 @@ impl PearTube {
                         .border_2()
                         .border_color(hsla(0., 0., 1., 0.16))
                         .shadow_2xl()
-                        .child(img(image).size_full().object_fit(ObjectFit::Cover))
+                        .child(img(image).size_full().rounded_full().object_fit(ObjectFit::Cover))
                         .into_any_element(),
                     None => div()
                         .flex_none()
@@ -1143,7 +1143,7 @@ impl PearTube {
                 .border_1()
                 .border_color(hsla(0., 0., 1., 0.12))
                 .shadow_lg()
-                .child(img(image).size_full().object_fit(ObjectFit::Cover))
+                .child(img(image).size_full().rounded_full().object_fit(ObjectFit::Cover))
                 .into_any_element(),
             None => div()
                 .size(px(124.))
@@ -1541,7 +1541,7 @@ impl PearTube {
                                 .size(px(18.))
                                 .rounded(px(99.))
                                 .overflow_hidden()
-                                .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                                .child(img(image).size_full().rounded_full().object_fit(ObjectFit::Cover)),
                         )
                     })
                     .child(
@@ -2348,7 +2348,7 @@ impl PearTube {
         let ranked_vid_items: Vec<DiscoverItem> = ranked_videos.into_iter().map(|(v, _)| v).collect();
 
         let mut col = column()
-            .pt_6()
+            .pt(px(62.))
             .pb_24()
             .gap_5()
             .child(self.render_find_search_bar())
@@ -2424,6 +2424,11 @@ impl PearTube {
                         }
                         _ => {}
                     }
+                }
+
+                // Live Music results (Songs + Artists) right inside unified Search!
+                if let Some(music_sec) = self.render_search_music_section(cx) {
+                    col = col.child(music_sec);
                 }
 
                 // Quiet footer row for power-user exploration (Streams, Soulseek & P2P relays)
@@ -2630,6 +2635,175 @@ impl PearTube {
                     }))
                     .child(format!("Search instead for “{original}”")),
             )
+    }
+
+    fn render_search_music_section(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let data = self.discover_music.as_ref().filter(|m| !m.query.trim().is_empty())?;
+        if data.songs.is_empty() && data.artists.is_empty() {
+            return None;
+        }
+        let artists: Vec<_> = data.artists.iter().take(6).cloned().collect();
+        let songs: Vec<_> = data.songs.iter().take(6).cloned().collect();
+        Some(
+            v_flex()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(PEARL))
+                                .child("Music & Artists"),
+                        ),
+                )
+                .when(!artists.is_empty(), |col| {
+                    col.child(
+                        h_flex()
+                            .id("srch-music-artists")
+                            .w_full()
+                            .overflow_x_scroll()
+                            .gap_4()
+                            .pb_1()
+                            .children(artists.into_iter().enumerate().map(|(i, art)| {
+                                let name = art.name.clone();
+                                let thumb = (!art.art_url.is_empty())
+                                    .then(|| self.discover_thumbs.get(&art.art_url).cloned())
+                                    .flatten();
+                                v_flex()
+                                    .id(SharedString::from(format!("srch-mart-{i}")))
+                                    .flex_none()
+                                    .w(px(108.))
+                                    .items_center()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_music_artist_page(name.clone(), cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(88.))
+                                            .rounded(px(99.))
+                                            .bg(rgb(CARD_ELEVATED))
+                                            .border_1()
+                                            .border_color(hsla(0., 0., 1., 0.12))
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(if let Some(im) = thumb {
+                                                img(im).size_full().rounded_full().object_fit(ObjectFit::Cover).into_any_element()
+                                            } else {
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(PEARL))
+                                                    .child(monogram(&art.name))
+                                                    .into_any_element()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(PEARL))
+                                            .truncate()
+                                            .child(art.name),
+                                    )
+                            })),
+                    )
+                })
+                .when(!songs.is_empty(), |col| {
+                    col.child(
+                        v_flex()
+                            .gap_1p5()
+                            .children(songs.into_iter().enumerate().map(|(i, song)| {
+                                let s_play = song.clone();
+                                let thumb = (!song.art_url.is_empty())
+                                    .then(|| self.discover_thumbs.get(&song.art_url).cloned())
+                                    .flatten();
+                                let busy = self.discover_song_streaming_id.as_deref() == Some(song.id.as_str());
+                                let sub = if song.album.is_empty() {
+                                    song.artist.clone()
+                                } else {
+                                    format!("{} · {}", song.artist, song.album)
+                                };
+                                h_flex()
+                                    .id(SharedString::from(format!("srch-msong-{i}")))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(12.))
+                                    .bg(rgb(CARD))
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(CARD_ELEVATED)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.stream_full_discover_song(s_play.clone(), window, cx);
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .size(px(42.))
+                                                    .rounded(px(8.))
+                                                    .bg(rgb(CARD_ELEVATED))
+                                                    .overflow_hidden()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(if let Some(im) = thumb {
+                                                        img(im).size_full().object_fit(ObjectFit::Cover).into_any_element()
+                                                    } else {
+                                                        Icon::new(Lucide::Music)
+                                                            .with_size(px(16.))
+                                                            .text_color(rgb(BRAND_HOVER))
+                                                            .into_any_element()
+                                                    }),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(PEARL))
+                                                            .truncate()
+                                                            .child(song.title),
+                                                    )
+                                                    .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(99.))
+                                            .bg(hsla(156. / 360., 0.72, 0.44, 0.16))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(ACCENT))
+                                            .child(if busy { "Loading…" } else { "Play" }),
+                                    )
+                            })),
+                    )
+                }),
+        )
     }
 
     fn render_search_explore_more_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3387,7 +3561,8 @@ impl PearTube {
         };
 
         column()
-            .py_6()
+            .pt(px(62.))
+            .pb_24()
             .gap_6()
             .child(self.render_find_search_bar())
             .when(!sample_artists.is_empty(), |this| {

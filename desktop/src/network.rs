@@ -96,7 +96,7 @@ impl PearTube {
         let discovered_sources = st.discovered_sources.clone();
 
         column()
-            .pt_6()
+            .pt(px(62.))
             .pb_24()
             .gap_5()
             .child(header)

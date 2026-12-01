@@ -128,48 +128,121 @@ fn sort_track_rows<'a>(
 impl PearTube {
     pub fn render_listen(&self, tab: ListenTab, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_any_music = !self.catalog.albums.is_empty() || !self.catalog.tracks.is_empty();
-        let show_discover = !has_any_music || self.listen_discover_mode;
+        let show_discover = !self.is_p2p_only_metadata() && self.listen_discover_mode;
+        let is_read_only = self.status.as_ref().is_some_and(|s| !s.writable);
 
         if show_discover {
-            if !self.is_p2p_only_metadata() {
-                return column()
-                    .py_6()
-                    .gap_6()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
+            return column()
+                .pt(px(62.))
+                .pb_6()
+                .gap_6()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .text_size(px(30.))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(rgb(PEARL))
+                                .child("Listen"),
+                        )
+                        .child(self.render_listen_mode_switch(true, cx)),
+                )
+                .child(self.render_discover_music_room(cx))
+                .into_any_element();
+        }
+
+        if !has_any_music {
+            let short_writer = self
+                .status
+                .as_ref()
+                .map(|s| s.writer.chars().take(12).collect::<String>())
+                .unwrap_or_default();
+            return column()
+                .pt(px(62.))
+                .pb_6()
+                .gap_5()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .text_size(px(30.))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(rgb(PEARL))
+                                .child("Listen"),
+                        )
+                        .when(!self.is_p2p_only_metadata(), |row| {
+                            row.child(self.render_listen_mode_switch(false, cx))
+                        }),
+                )
+                .when(is_read_only, |col| {
+                    col.child(
+                        v_flex()
+                            .p_4()
+                            .gap_2()
+                            .rounded(px(14.))
+                            .bg(hsla(38. / 360., 0.85, 0.55, 0.12))
+                            .border_1()
+                            .border_color(hsla(38. / 360., 0.85, 0.62, 0.38))
                             .child(
                                 div()
-                                    .text_size(px(30.))
-                                    .font_weight(FontWeight::EXTRA_BOLD)
-                                    .text_color(rgb(PEARL))
-                                    .child("Listen"),
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xffd27d))
+                                    .child("This device is read-only on the current channel"),
                             )
-                            .when(has_any_music, |row| {
-                                row.child(self.render_listen_mode_switch(true, cx))
-                            }),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(INK))
+                                    .child(format!(
+                                        "Acquisitions download locally, but cannot publish into this channel until the owner device grants writer access to {short_writer}… or you link with your recovery phrase / switch channels in Settings."
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .pt_1()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("listen-ro-pair")
+                                            .small()
+                                            .primary()
+                                            .label("Devices & Pairing")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_settings(window, cx);
+                                                if !this.pair_status.active && !this.pair_busy {
+                                                    this.start_device_pairing(cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("listen-ro-settings")
+                                            .small()
+                                            .label("Open Settings")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_settings(window, cx);
+                                            })),
+                                    ),
+                            ),
                     )
-                    .child(self.render_discover_music_room(cx))
-                    .into_any_element();
-            }
-            return column()
-                .py_6()
-                .gap_5()
-                .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Listen"))
+                })
                 .child(
                     v_flex()
                         .py_16()
                         .gap_3()
                         .items_center()
                         .text_center()
-                        .child(div().text_lg().font_weight(FontWeight::BOLD).child("No music yet"))
+                        .child(div().text_lg().font_weight(FontWeight::BOLD).child("No music in your library yet"))
                         .child(
                             div()
                                 .text_sm()
                                 .text_color(rgb(DIM))
-                                .child("Add a folder, a link, or search your sources."),
+                                .child("Add a folder, a link, or search Soulseek & sources."),
                         )
                         .child(
                             h_flex()
@@ -254,7 +327,7 @@ impl PearTube {
 
         v_flex()
             .size_full()
-            .child(column().pt_6().pb_4().child(header))
+            .child(column().pt(px(62.)).pb_4().child(header))
             .child(div().flex_1().min_h_0().size_full().child(body))
             .into_any_element()
     }
@@ -913,7 +986,7 @@ impl PearTube {
                     .child(
                         div()
                             .absolute()
-                            .top(px(20.))
+                            .top(px(44.))
                             .left(px(48.))
                             .child(floating_back_pill("alb-back", cx)),
                     )

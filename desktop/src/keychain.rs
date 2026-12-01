@@ -46,6 +46,42 @@ mod macos {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> c_int;
+        fn pt_bind_pip_window_to_app();
+        fn pt_unbind_pip_windows();
+        fn pt_snap_pip_window_to_corner(bound_to_app: c_int);
+        fn pt_reparent_video_view(to_pip: c_int);
+        fn pt_set_video_view_in_app_mini(active: c_int, corner_radius: f64, hidden: c_int);
+    }
+
+    pub fn bind_pip_window_to_app() {
+        // SAFETY: Dispatches safely to the AppKit main thread and only touches our app's NSWindows.
+        unsafe { pt_bind_pip_window_to_app() };
+    }
+
+    pub fn unbind_pip_windows() {
+        // SAFETY: Dispatches safely to the AppKit main thread and detaches our child NSWindows.
+        unsafe { pt_unbind_pip_windows() };
+    }
+
+    pub fn snap_pip_window_to_corner(bound_to_app: bool) {
+        // SAFETY: Dispatches safely to the AppKit main thread and animates our PiP NSWindow frame.
+        unsafe { pt_snap_pip_window_to_corner(c_int::from(bound_to_app)) };
+    }
+
+    pub fn reparent_video_view(to_pip: bool) {
+        // SAFETY: Moves our own AVSampleBufferDisplayLayer host NSView between main & PiP NSWindows on main thread.
+        unsafe { pt_reparent_video_view(c_int::from(to_pip)) };
+    }
+
+    pub fn set_video_view_in_app_mini(active: bool, corner_radius: f64, hidden: bool) {
+        // SAFETY: Adjusts z-order and visibility of our own video NSView inside the main NSWindow.
+        unsafe {
+            pt_set_video_view_in_app_mini(
+                c_int::from(active),
+                corner_radius,
+                c_int::from(hidden),
+            )
+        };
     }
 
     pub fn authenticate_device_owner(prompt: &str) -> Result<(), String> {
@@ -431,7 +467,26 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{delete_key, generate_vmk_hex, has_stored_key, load_key, save_key};
+pub use macos::{
+    bind_pip_window_to_app, delete_key, generate_vmk_hex, has_stored_key, load_key,
+    reparent_video_view, save_key, set_video_view_in_app_mini, snap_pip_window_to_corner,
+    unbind_pip_windows,
+};
+
+#[cfg(not(target_os = "macos"))]
+pub fn bind_pip_window_to_app() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn unbind_pip_windows() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn snap_pip_window_to_corner(_bound_to_app: bool) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn reparent_video_view(_to_pip: bool) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_video_view_in_app_mini(_active: bool, _corner_radius: f64, _hidden: bool) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn generate_vmk_hex() -> Result<String, String> {

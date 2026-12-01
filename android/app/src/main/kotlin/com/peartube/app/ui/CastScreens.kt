@@ -264,7 +264,7 @@ fun TvsDialog(model: AppModel) {
                                             Modifier
                                                 .size(8.dp)
                                                 .clip(CircleShape)
-                                                .background(if (ccPlaying) Color(0xFF34D399) else Accent),
+                                                .background(if (ccPlaying) Accent else Warn),
                                         )
                                         Text(
                                             text = "Casting to $devName",
@@ -275,13 +275,13 @@ fun TvsDialog(model: AppModel) {
                                         if (ccStatus.passthrough) {
                                             Text(
                                                 text = "Direct to TV",
-                                                color = Color(0xFFA7F3D0),
+                                                color = Accent,
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 modifier = Modifier
                                                     .clip(RoundedCornerShape(99.dp))
-                                                    .background(Color(0xFF132620))
-                                                    .border(1.dp, Color(0xFF1F513F), RoundedCornerShape(99.dp))
+                                                    .background(Accent.copy(alpha = 0.14f))
+                                                    .border(1.dp, Accent.copy(alpha = 0.36f), RoundedCornerShape(99.dp))
                                                     .padding(horizontal = 8.dp, vertical = 2.dp),
                                             )
                                         }
@@ -625,7 +625,7 @@ fun CastRemoteBar(model: AppModel) {
                     Modifier
                         .size(8.dp)
                         .clip(CircleShape)
-                        .background(if (playing) Color(0xFF34D399) else Accent),
+                        .background(if (playing) Accent else Warn),
                 )
                 Icon(
                     CastIcon,
@@ -650,12 +650,12 @@ fun CastRemoteBar(model: AppModel) {
                         if (ccStatus.passthrough) {
                             Text(
                                 "Direct",
-                                color = Color(0xFFA7F3D0),
+                                color = Accent,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(99.dp))
-                                    .background(Color(0xFF132620))
+                                    .background(Accent.copy(alpha = 0.14f))
                                     .padding(horizontal = 6.dp, vertical = 1.dp),
                             )
                         }

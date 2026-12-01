@@ -73,6 +73,7 @@ fun TvsDialog(model: AppModel) {
     val ccStatus by model.chromecastStatus.collectAsState()
     val ccScanning by model.chromecastScanning.collectAsState()
     val ccBusy by model.chromecastBusy.collectAsState()
+    val ccStatusText by model.chromecastStatusText.collectAsState()
     val ccError by model.chromecastError.collectAsState()
     var scanner by remember { mutableStateOf(false) }
     var pairCode by remember { mutableStateOf("") }
@@ -82,7 +83,7 @@ fun TvsDialog(model: AppModel) {
     var ccScrub by remember { mutableStateOf<Float?>(null) }
 
     LaunchedEffect(Unit) {
-        model.discoverChromecasts()
+        model.discoverChromecasts(force = false)
         while (true) {
             model.refreshCast()
             model.refreshChromecastStatus()
@@ -362,10 +363,29 @@ fun TvsDialog(model: AppModel) {
                             fontWeight = FontWeight.SemiBold,
                         )
                         TextButton(
-                            onClick = { model.discoverChromecasts() },
+                            onClick = { model.discoverChromecasts(force = true) },
                             enabled = !ccScanning,
                         ) {
                             Text(if (ccScanning) "Scanning…" else "Scan", color = Ink, fontSize = 13.sp)
+                        }
+                    }
+                    if (ccBusy) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().height(2.5.dp),
+                                color = Accent,
+                                trackColor = Line,
+                            )
+                            Text(
+                                text = ccStatusText ?: "Connecting…",
+                                color = Dim,
+                                fontSize = 12.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                     ccError?.let { errText ->
@@ -393,7 +413,11 @@ fun TvsDialog(model: AppModel) {
                         val subtitle = buildString {
                             if (isPlayingHere) append("Casting · ")
                             append(dev.model.ifBlank { "Chromecast" })
-                            if (dev.profile.maxHeight > 0) append(" · ${dev.profile.maxHeight}p")
+                            if (dev.profile.isStrictLegacy) {
+                                append(" · ${dev.profile.maxHeight}p H.264/AAC")
+                            } else if (dev.profile.maxHeight > 0) {
+                                append(" · ${dev.profile.maxHeight}p")
+                            }
                         }
                         Row(
                             Modifier
@@ -417,9 +441,11 @@ fun TvsDialog(model: AppModel) {
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    if (ccBusy) "Starting…" else subtitle,
+                                    if (ccBusy) (ccStatusText ?: "Starting…") else subtitle,
                                     color = if (isPlayingHere) Accent else Dim,
                                     fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             Icon(ChevronRightIcon, null, tint = Dim, modifier = Modifier.size(18.dp))

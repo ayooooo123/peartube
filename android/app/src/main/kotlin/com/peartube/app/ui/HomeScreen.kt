@@ -186,7 +186,7 @@ fun HomeScreen(
                             item = discoverHero,
                             heroTopInset = heroTopInset,
                             fullBleed = topPadding == 0.dp,
-                            onSelect = { model.openPeek(PeekTarget.DiscoverCinema(discoverHero)) },
+                            onSelect = { model.openCinemaDetail(discoverHero) },
                         )
                     }
                     val remainingMovies = discoverMovies.filter { it.imdbId != discoverHero.imdbId }
@@ -195,7 +195,7 @@ fun HomeScreen(
                             WatchDiscoverCinemaRail(
                                 title = "Trending Movies",
                                 items = remainingMovies,
-                                onSelect = { model.openPeek(PeekTarget.DiscoverCinema(it)) },
+                                onSelect = { model.openCinemaDetail(it) },
                             )
                         }
                     }
@@ -205,7 +205,7 @@ fun HomeScreen(
                             WatchDiscoverCinemaRail(
                                 title = "Popular TV Shows",
                                 items = remainingSeries,
-                                onSelect = { model.openPeek(PeekTarget.DiscoverCinema(it)) },
+                                onSelect = { model.openCinemaDetail(it) },
                             )
                         }
                     }

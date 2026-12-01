@@ -1273,6 +1273,98 @@ fun resolveLoopbackThumbUrl(apiUrl: String?, rawPath: String): String? {
     return null
 }
 
+data class ChromecastProfile(
+    val id: String = "",
+    val name: String = "",
+    val maxHeight: Int = 1080,
+    val hls: Boolean = false,
+) {
+    companion object {
+        fun from(json: JSONObject?): ChromecastProfile {
+            if (json == null) return ChromecastProfile()
+            return ChromecastProfile(
+                id = optCleanString(json, "id"),
+                name = optCleanString(json, "name"),
+                maxHeight = json.optInt("maxHeight", 1080),
+                hls = json.optBoolean("hls", false),
+            )
+        }
+    }
+}
+
+data class ChromecastDevice(
+    val id: String,
+    val name: String,
+    val host: String,
+    val port: Int = 8009,
+    val model: String = "Chromecast",
+    val profile: ChromecastProfile = ChromecastProfile(),
+    val online: Boolean = true,
+) {
+    companion object {
+        fun from(json: JSONObject?): ChromecastDevice? {
+            if (json == null) return null
+            val host = optCleanString(json, "host")
+            val id = optCleanString(json, "id").ifBlank { host }
+            if (id.isBlank() && host.isBlank()) return null
+            return ChromecastDevice(
+                id = id,
+                name = optCleanString(json, "name").ifBlank { optCleanString(json, "friendlyName") }.ifBlank { "Chromecast" },
+                host = host,
+                port = json.optInt("port", 8009).takeIf { it > 0 } ?: 8009,
+                model = optCleanString(json, "model").ifBlank { "Chromecast" },
+                profile = ChromecastProfile.from(json.optJSONObject("profile")),
+                online = json.optBoolean("online", true),
+            )
+        }
+
+        fun listFrom(arr: JSONArray?): List<ChromecastDevice> {
+            if (arr == null || arr.length() == 0) return emptyList()
+            val out = ArrayList<ChromecastDevice>(arr.length())
+            for (i in 0 until arr.length()) {
+                from(arr.optJSONObject(i))?.let { out += it }
+            }
+            return out
+        }
+    }
+}
+
+data class ChromecastStatus(
+    val active: Boolean = false,
+    val device: ChromecastDevice? = null,
+    val playerState: String = "IDLE",
+    val currentTime: Double = 0.0,
+    val duration: Double = 0.0,
+    val title: String = "",
+    val mediaUrl: String = "",
+    val passthrough: Boolean = false,
+    val mode: String = "",
+    val error: String? = null,
+) {
+    companion object {
+        fun from(json: JSONObject?): ChromecastStatus {
+            if (json == null) return ChromecastStatus()
+            val active = json.optBoolean("connected", false) ||
+                json.optBoolean("active", false) ||
+                (json.optBoolean("ok", false) && json.optJSONObject("device") != null)
+            val rawCur = if (json.isNull("currentTime")) 0.0 else json.optDouble("currentTime", 0.0)
+            val rawDur = if (json.isNull("duration")) 0.0 else json.optDouble("duration", 0.0)
+            return ChromecastStatus(
+                active = active,
+                device = ChromecastDevice.from(json.optJSONObject("device")),
+                playerState = optCleanString(json, "playerState").ifBlank { "IDLE" },
+                currentTime = if (rawCur.isFinite() && rawCur >= 0.0) rawCur else 0.0,
+                duration = if (rawDur.isFinite() && rawDur >= 0.0) rawDur else 0.0,
+                title = optCleanString(json, "title"),
+                mediaUrl = optCleanString(json, "mediaUrl"),
+                passthrough = json.optBoolean("passthrough", false),
+                mode = optCleanString(json, "mode"),
+                error = optCleanString(json, "error").takeIf { it.isNotBlank() },
+            )
+        }
+    }
+}
+
 class LoopbackApiException(message: String, val statusCode: Int? = null) : IOException(message)
 
 /**
@@ -1836,6 +1928,56 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             readTimeoutMs = 15_000,
         ).mapCatching { MetaSourcesState.from(it) }.getOrThrow()
     }
+
+    suspend fun chromecastDiscover(timeoutMs: Int = 2_500): Result<List<ChromecastDevice>> = requestJson(
+        method = "POST",
+        path = "/v1/chromecast/discover",
+        body = JSONObject().put("timeoutMs", timeoutMs),
+        readTimeoutMs = timeoutMs + 8_000,
+    ).map { ChromecastDevice.listFrom(it.optJSONArray("devices")) }
+
+    suspend fun chromecastDevices(): Result<List<ChromecastDevice>> = requestJson(
+        method = "GET",
+        path = "/v1/chromecast/devices",
+        readTimeoutMs = 10_000,
+    ).map { ChromecastDevice.listFrom(it.optJSONArray("devices")) }
+
+    suspend fun chromecastStatus(): Result<ChromecastStatus> = requestJson(
+        method = "GET",
+        path = "/v1/chromecast/status",
+        readTimeoutMs = 10_000,
+    ).map { ChromecastStatus.from(it) }
+
+    suspend fun chromecastPlay(payload: JSONObject): Result<ChromecastStatus> = requestJson(
+        method = "POST",
+        path = "/v1/chromecast/play",
+        body = payload,
+        readTimeoutMs = 45_000,
+    ).map { ChromecastStatus.from(it) }
+
+    suspend fun chromecastControl(action: String, position: Double? = null): Result<ChromecastStatus> {
+        val body = JSONObject().put("action", action)
+        if (position != null && position.isFinite() && position >= 0.0) {
+            body.put("currentTime", position)
+            body.put("position", position)
+        }
+        return requestJson(
+            method = "POST",
+            path = "/v1/chromecast/control",
+            body = body,
+            readTimeoutMs = 15_000,
+        ).map { resp ->
+            val nested = resp.optJSONObject("status")
+            ChromecastStatus.from(nested ?: resp)
+        }
+    }
+
+    suspend fun chromecastStop(): Result<Unit> = requestJson(
+        method = "POST",
+        path = "/v1/chromecast/stop",
+        body = JSONObject(),
+        readTimeoutMs = 15_000,
+    ).map { }
 
     internal suspend fun requestJson(
         method: String,

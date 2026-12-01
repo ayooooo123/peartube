@@ -384,11 +384,16 @@ fun VideoSessionHost(
         var waitingSince = SystemClock.uptimeMillis()
         var healthySince = 0L
         var markedHealthy = false
-        val startTimeoutMs = if (liveEntry.sourceKind == "external") 30_000L else 90_000L
-        val startTimeoutMsg = if (liveEntry.sourceKind == "external") {
-            "Upstream stream timed out waiting to start."
-        } else {
-            "Still waiting for peers to send this video."
+        val extProvider = model.activeExternalPlayback.value?.provider.orEmpty()
+        val isBitTorrent = extProvider.equals("bittorrent", ignoreCase = true)
+        val startTimeoutMs = when {
+            liveEntry.sourceKind != "external" || isBitTorrent -> 90_000L
+            else -> 35_000L
+        }
+        val startTimeoutMsg = when {
+            isBitTorrent -> "Still waiting for BitTorrent peers to deliver this stream."
+            liveEntry.sourceKind == "external" -> "Upstream stream timed out waiting to start."
+            else -> "Still waiting for peers to send this video."
         }
         while (true) {
             val st = PlayerState.parse(NativePlayer.state(h))
@@ -765,7 +770,7 @@ fun VideoSessionHost(
                     Text("10s »", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
-            AnimatedVisibility(controls || !state.playing || infoOpen, enter = fadeIn(), exit = fadeOut()) {
+            AnimatedVisibility(controls || !state.playing || !hasFirstFrame || infoOpen, enter = fadeIn(), exit = fadeOut()) {
                 Box(Modifier.fillMaxSize().background(Scrim)) {
                     Row(
                         Modifier.align(Alignment.TopStart).fillMaxWidth()
@@ -890,21 +895,23 @@ fun VideoSessionHost(
                             model.openTvsPickerForEntry(liveEntry, state.positionMs)
                         })
                     }
-                    Row(
-                        Modifier.align(Alignment.Center),
-                        horizontalArrangement = Arrangement.spacedBy(if (landscape) 56.dp else 36.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OverlayButton(ReplayIcon, "Back 10 seconds", { seekTo(shown - 10_000) }, size = 52.dp, iconSize = 34.dp, badge = "10")
-                        if (busy) {
-                            Spacer(Modifier.size(64.dp))
-                        } else {
-                            OverlayButton(
-                                if (state.playing) PauseIcon else PlayIcon, if (state.playing) "Pause" else "Play", ::playPause,
-                                size = 64.dp, iconSize = 38.dp, filled = true,
-                            )
+                    if (hasFirstFrame) {
+                        Row(
+                            Modifier.align(Alignment.Center),
+                            horizontalArrangement = Arrangement.spacedBy(if (landscape) 56.dp else 36.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OverlayButton(ReplayIcon, "Back 10 seconds", { seekTo(shown - 10_000) }, size = 52.dp, iconSize = 34.dp, badge = "10")
+                            if (busy) {
+                                Spacer(Modifier.size(64.dp))
+                            } else {
+                                OverlayButton(
+                                    if (state.playing) PauseIcon else PlayIcon, if (state.playing) "Pause" else "Play", ::playPause,
+                                    size = 64.dp, iconSize = 38.dp, filled = true,
+                                )
+                            }
+                            OverlayButton(ReplayIcon, "Forward 10 seconds", { seekTo(shown + 10_000) }, size = 52.dp, iconSize = 34.dp, badge = "10", mirrored = true)
                         }
-                        OverlayButton(ReplayIcon, "Forward 10 seconds", { seekTo(shown + 10_000) }, size = 52.dp, iconSize = 34.dp, badge = "10", mirrored = true)
                     }
                     Column(
                         Modifier.align(Alignment.BottomCenter).fillMaxWidth()
@@ -997,8 +1004,51 @@ fun VideoSessionHost(
                     }
                 }
             }
-            if (busy) {
-                CircularProgressIndicator(Modifier.align(Alignment.Center).size(48.dp), color = Color.White, strokeWidth = 3.dp)
+            if (busy || (!hasFirstFrame && error == null && !recovering)) {
+                val loadingLabel = if (!hasFirstFrame) {
+                    val ext = activeExternal
+                    val src = ext?.discoverSource.orEmpty().trim()
+                    val prov = ext?.provider.orEmpty().trim()
+                    when {
+                        prov.equals("bittorrent", ignoreCase = true) -> "Connecting to BitTorrent peers…"
+                        src.isNotEmpty() -> {
+                            val nice = src.replaceFirstChar { it.uppercaseChar() }
+                            val q = ext?.selectedQualityId.orEmpty().trim()
+                            if (q.isNotEmpty()) "Buffering $nice ($q)…" else "Buffering $nice stream…"
+                        }
+                        prov.isNotEmpty() -> {
+                            val nice = prov.replaceFirstChar { it.uppercaseChar() }
+                            "Connecting to $nice…"
+                        }
+                        liveEntry.sourceKind != "external" && !liveEntry.local -> "Buffering from PearTube peers…"
+                        else -> "Starting playback…"
+                    }
+                } else {
+                    "Buffering…"
+                }
+                Column(
+                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CircularProgressIndicator(Modifier.size(44.dp), color = Color.White, strokeWidth = 3.dp)
+                    Box(
+                        modifier = Modifier
+                            .clip(PillShape)
+                            .background(OverlayPanelBg)
+                            .border(1.dp, FloatingDockBorder, PillShape)
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = loadingLabel,
+                            color = Ink,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
         }
     }
@@ -1899,7 +1949,7 @@ private fun PlayerInfoPanel(
     val bitrateSpec = state.durationMs?.takeIf { it > 1000L && entry.size > 0L }?.let { durMs ->
         val mbps = (entry.size.toDouble() * 8.0) / (durMs.toDouble() / 1000.0) / 1_000_000.0
         String.format(Locale.ROOT, "%.1f Mbps avg · %s", mbps, formatBytes(entry.size))
-    } ?: formatBytes(entry.size)
+    } ?: if (entry.size > 0L) formatBytes(entry.size) else null
     val audioSpec = activeAudio?.let { a ->
         val lang = (a.language ?: a.title ?: "Default").uppercase(Locale.ROOT)
         val outTxt = state.audioOutput?.let { " · $it" } ?: ""
@@ -1910,7 +1960,24 @@ private fun PlayerInfoPanel(
         activeSub != null -> "${(activeSub.language ?: activeSub.title ?: "Active").uppercase(Locale.ROOT)} · ${prettyCodec(activeSub.codec)} (of ${subTracks.size})"
         else -> "Off · ${subTracks.size} available (${subTracks.map { prettyCodec(it.codec) }.distinct().joinToString()})"
     }
+    val extLabel = activeExternal?.let { ext ->
+        val platform = ext.discoverSource.trim().replaceFirstChar { it.uppercaseChar() }
+        val prov = ext.provider.trim().replaceFirstChar { it.uppercaseChar() }
+        when {
+            platform.isNotEmpty() && ext.discoverCreatorName.isNotBlank() -> "$platform · ${ext.discoverCreatorName}"
+            platform.isNotEmpty() -> platform
+            prov.equals("Bittorrent", ignoreCase = true) -> "BitTorrent P2P"
+            prov.isNotEmpty() -> prov
+            else -> "External stream"
+        }
+    }
+    val subtitleLabel = extLabel ?: entry.episodeLabel
     val sourceSpec = when {
+        entry.sourceKind == "external" -> {
+            val sizePart = if (entry.size > 0L) " · ${formatBytes(entry.size)}" else ""
+            val qualPart = activeExternal?.selectedQualityId?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
+            "${extLabel ?: "External stream"}$qualPart$sizePart"
+        }
         entry.local || (entry.size > 0 && entry.cachedBytes >= entry.size) -> "Saved on device · ${formatBytes(entry.size)}"
         entry.cachedBytes > 0 && entry.size > 0 -> "${formatBytes(entry.cachedBytes)} buffered (${((entry.cachedBytes * 100) / entry.size)}%)"
         else -> "Live P2P stream"
@@ -1941,7 +2008,7 @@ private fun PlayerInfoPanel(
         Row(verticalAlignment = Alignment.Top) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(entry.title, color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(entry.episodeLabel, color = Dim, fontSize = 12.sp)
+                Text(subtitleLabel, color = Dim, fontSize = 12.sp)
             }
             CinemaIcon(CloseIcon, "Close content info", Ink, onClose)
         }
@@ -1974,7 +2041,7 @@ private fun PlayerInfoPanel(
             SpecRow("Video", pictureSpec)
             SpecRow("Dynamic Range", dynamicSpec)
             SpecRow("Decoder", decoderSpec)
-            SpecRow("Bitrate", bitrateSpec)
+            bitrateSpec?.let { SpecRow("Bitrate", it) }
             SpecRow("Audio", audioSpec)
             SpecRow("Subtitles", subSpec)
             SpecRow("Source", sourceSpec)

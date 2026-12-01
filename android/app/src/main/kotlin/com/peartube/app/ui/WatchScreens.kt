@@ -346,7 +346,7 @@ fun WatchScreen(
                             WatchDiscoverCinemaRail(
                                 title = "Trending Movies",
                                 items = discoverMovies,
-                                onSelect = { model.openPeek(PeekTarget.DiscoverCinema(it)) },
+                                onSelect = { model.openCinemaDetail(it) },
                             )
                         }
                     }
@@ -355,7 +355,7 @@ fun WatchScreen(
                             WatchDiscoverCinemaRail(
                                 title = "Popular TV Shows",
                                 items = discoverSeries,
-                                onSelect = { model.openPeek(PeekTarget.DiscoverCinema(it)) },
+                                onSelect = { model.openCinemaDetail(it) },
                             )
                         }
                     }
@@ -582,7 +582,7 @@ fun WatchScreen(
                         WatchDiscoverCinemaRail(
                             title = "Trending Movies",
                             items = discoverMovies,
-                            onSelect = { model.openPeek(PeekTarget.DiscoverCinema(it)) },
+                            onSelect = { model.openCinemaDetail(it) },
                         )
                     }
                 }
@@ -592,7 +592,7 @@ fun WatchScreen(
                         WatchDiscoverCinemaRail(
                             title = "Popular TV Shows",
                             items = discoverSeries,
-                            onSelect = { model.openPeek(PeekTarget.DiscoverCinema(it)) },
+                            onSelect = { model.openCinemaDetail(it) },
                         )
                     }
                 }
@@ -613,6 +613,12 @@ private fun WatchCreatorsBrowser(
     bottomPadding: Dp,
     onOpenFollowDialog: () -> Unit,
 ) {
+    val apiBase = model.loopbackApi.baseUrl()
+    fun absUrl(raw: String): String {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return ""
+        return if (clean.startsWith("/") && !apiBase.isNullOrBlank()) "$apiBase$clean" else clean
+    }
     val filteredItems = remember(feedItems, sourceFilter) {
         if (sourceFilter.isBlank()) feedItems
         else feedItems.filter { it.source.equals(sourceFilter, ignoreCase = true) }
@@ -673,7 +679,7 @@ private fun WatchCreatorsBrowser(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 ExternalArtwork(
-                                    url = creator.avatar,
+                                    url = absUrl(creator.avatar),
                                     title = creator.displayName,
                                     cornerRadius = 28.dp,
                                     modifier = Modifier.size(56.dp),
@@ -745,6 +751,7 @@ private fun WatchCreatorsBrowser(
             items(filteredItems.take(30), key = { "wcf-${it.id}" }) { item ->
                 WatchCreatorFeedRow(
                     item = item,
+                    thumbUrl = absUrl(item.thumbnail),
                     onPlay = {
                         model.openExternalVideo(
                             url = item.url,
@@ -847,6 +854,7 @@ private fun WatchCreatorsBrowser(
 @Composable
 private fun WatchCreatorFeedRow(
     item: DiscoverItem,
+    thumbUrl: String = item.thumbnail,
     onPlay: () -> Unit,
     onOpenChannel: () -> Unit,
     onSave: () -> Unit,
@@ -856,7 +864,7 @@ private fun WatchCreatorFeedRow(
         listOf(
             item.creatorName,
             item.source.replaceFirstChar { it.uppercase() },
-            item.durationSec?.takeIf { it > 0L }?.let { clock(it) }.orEmpty(),
+            item.durationSec?.takeIf { it > 0L }?.let { clock(it * 1000L) }.orEmpty(),
             item.publishedText,
         ).filter { it.isNotBlank() }.joinToString(" · ")
     }
@@ -872,7 +880,7 @@ private fun WatchCreatorFeedRow(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         ExternalArtwork(
-            url = item.thumbnail,
+            url = thumbUrl,
             title = item.title,
             cornerRadius = 8.dp,
             modifier = Modifier

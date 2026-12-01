@@ -283,6 +283,7 @@ fun ExternalSourcesSheet(
                                 saving = searchState.savingCandidateId == candidate.id,
                                 anyBusy = searchState.resolvingCandidateId != null || searchState.savingCandidateId != null,
                                 onPlay = { model.playExternalCandidate(candidate) },
+                                onCast = { model.castExternalCandidate(candidate) },
                                 onSaveDefault = {
                                     model.saveExternalCandidate(
                                         candidate = candidate,
@@ -534,6 +535,7 @@ internal fun ExternalCandidateRow(
     saving: Boolean,
     anyBusy: Boolean,
     onPlay: () -> Unit,
+    onCast: (() -> Unit)? = null,
     onSaveDefault: () -> Unit,
     onSaveLocal: (() -> Unit)?,
 ) {
@@ -707,6 +709,14 @@ internal fun ExternalCandidateRow(
                 enabled = !anyBusy,
                 onClick = onPlay,
             )
+            if (onCast != null) {
+                CompactGlassPill(
+                    text = "Cast",
+                    icon = CastIcon,
+                    enabled = !anyBusy,
+                    onClick = onCast,
+                )
+            }
             CompactGlassPill(
                 text = when {
                     saving -> "Saving…"

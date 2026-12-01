@@ -246,24 +246,33 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     browser = await launchBrowser()
     const { send, evaluate, waitFor, issues } = browser
 
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] })
     await send('Page.navigate', { url: base + '/#listen' })
     await waitFor(`document.readyState === 'complete' && !!$('authForm')`, 'page loaded')
     await evaluate(`localStorage.setItem('peartube.token', ${JSON.stringify(TOKEN)}); location.reload(); true`)
     await waitFor(`document.body?.classList.contains('loaded') && document.querySelectorAll('#albums .album-card').length === 1`, 'album card rendered on Listen')
 
-    // 1. Optical Frame styling & zero resting corner play buttons on album cards
-    const frameCheck = await evaluate(`(() => {
+    // 1. Optical Frame styling & zero resting corner play buttons on album cards (both dark & light color schemes)
+    const readSleeveFrame = () => evaluate(`(() => {
       const sleeve = document.querySelector('#albums .album-card .sleeve')
       const shadow = getComputedStyle(sleeve).boxShadow
       const afterShadow = getComputedStyle(sleeve, '::after').boxShadow
       const cornerPlays = document.querySelectorAll('#albums .album-card .album-play').length
       return { shadow, afterShadow, cornerPlays }
     })()`)
+    const frameCheck = await readSleeveFrame()
     assert.equal(frameCheck.cornerPlays, 0, 'no resting corner play badges on album cards')
     assert.ok(
       frameCheck.shadow.includes('140, 145, 160') || frameCheck.afterShadow.includes('140, 145, 160'),
-      'optical hairline frame present on album sleeve: ' + JSON.stringify(frameCheck)
+      'dark optical hairline frame present on album sleeve: ' + JSON.stringify(frameCheck)
     )
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] })
+    const lightFrameCheck = await readSleeveFrame()
+    assert.ok(
+      lightFrameCheck.shadow.includes('13, 16, 22') || lightFrameCheck.afterShadow.includes('13, 16, 22'),
+      'light optical hairline frame present on album sleeve: ' + JSON.stringify(lightFrameCheck)
+    )
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] })
 
     // Open album detail page
     await evaluate(`document.querySelector('#albums .album-card .album-open').click(); true`)

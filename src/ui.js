@@ -89,7 +89,6 @@ export const page = `<!doctype html>
   .btn.icon-btn { position: relative; width: 40px; padding: 0; justify-content: center; }
   .bar .icon-btn { min-height: 38px; }
   .icon-btn svg { flex: none; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-  .bar .find-btn { display: none; }
   .tv-dot { position: absolute; top: 6px; right: 6px; width: 9px; height: 9px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 2px var(--bg); }
   .bar .add-link { min-height: 38px; gap: 6px; padding: 0 12px 0 10px; }
   .add-link svg { flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
@@ -110,11 +109,15 @@ export const page = `<!doctype html>
     .add-link span, .brand-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   }
   @media (max-width: 1099px) and (min-width: 701px) {
-    .bar { padding: 0 16px; gap: 8px; }
+    .bar { padding: 0 16px; gap: 8px; flex-wrap: wrap; }
+    .bar:has(.pills:not(:empty)) { padding-top: 12px; padding-bottom: 10px; row-gap: 8px; }
     .rooms { margin-left: 4px; gap: 2px; }
     .rooms a { padding: 0 10px; font-size: 14px; }
-    .find-box { flex: 1 1 180px; min-width: 140px; }
-    .bar-right { gap: 6px; min-width: 0; }
+    .find-box { flex: 1 1 180px; min-width: 120px; }
+    .bar-right { display: contents; }
+    .bar .pills { order: 10; flex: 0 0 100%; justify-content: center; flex-wrap: wrap; }
+    .bar .pills:empty { display: none; }
+    .net-pill, .bar .add-link, #tvBtn, .bar .more-wrap { flex: none; }
     .net-pill { padding: 0 10px; gap: 6px; font-size: 12.5px; }
     .bar .more-btn { padding: 0 9px; }
   }
@@ -125,7 +128,6 @@ export const page = `<!doctype html>
     .find-box { flex: 1 1 140px; min-width: 120px; }
     .find-box svg { left: 11px; }
     .find-box input[type=search] { padding-left: 34px; font-size: 13.5px; }
-    .bar-right { gap: 4px; }
     .net-pill { padding: 0 8px; gap: 5px; font-size: 12px; }
     .bar .more-btn { padding: 0 8px; font-size: 13px; }
   }
@@ -444,7 +446,6 @@ export const page = `<!doctype html>
     .brand-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
     .place-name { position: static; width: auto; height: auto; clip: auto; flex: 0 1 auto; min-width: 0; text-overflow: ellipsis; }
     .find-box { display: none; max-width: none; margin: 0; }
-    .bar .find-btn { display: none; }
     /* On Search the field takes the first row, so what the bar has to say (a stopped relay, an album being added)
        goes under it. */
     body.at-search .find-box { display: block; order: 0; flex: 1 1 0; margin: 0; }
@@ -1253,7 +1254,6 @@ export const page = `<!doctype html>
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
       <input id="srcInput" data-testid="search.field" form="srcForm" type="search" aria-label="Search" spellcheck="false" autocomplete="off" placeholder="Blue Train" required>
     </div>
-    <a class="btn quiet icon-btn find-btn" id="findBtn" href="#search" aria-label="Search" title="Search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></a>
     <div class="bar-right">
       <div class="pills" id="pills"></div>
       <a class="net-pill" id="netPill" href="#sharing" data-tab="sharing" data-peers="0" aria-label="Network and sharing" title="Network and sharing"><span class="state-dot" aria-hidden="true"></span><span id="netPillPeers">0 peers</span><svg class="net-pill-spark" viewBox="0 0 54 18" aria-hidden="true"><path id="netPillPath" d=""></path></svg><span class="net-pill-rate" id="netPillRate"></span></a>
@@ -7874,8 +7874,8 @@ const NET_ROUTES = [
   ['private', 'Private route', '--warn', 'Private']
 ]
 const NET_VIEWS = [['globe', 'Globe'], ['swarm', 'Swarm'], ['flow', 'Flow']]
-const NET_HIST_MAX = 75 // 75 samples * 4 s poll = ~5 min of client-side history
-const netHist = { down: [], up: [] }
+const NET_HIST_MAX = 75
+const netHist = { down: [], up: [], ts: [] }
 let netMode = 'globe'
 let netActive = null
 function normRoutes (st) {
@@ -7899,11 +7899,19 @@ function totalPeerCount (st, routes) {
   const rawPeers = Number(st && st.peers) || 0
   return Math.max(rawPeers, routeSum)
 }
+function netHistSpanLabel () {
+  if (netHist.ts.length < 2) return 'Live'
+  const spanMs = Math.max(0, netHist.ts[netHist.ts.length - 1] - netHist.ts[0])
+  if (spanMs < 5000) return plural(netHist.ts.length, 'sample', 'samples')
+  if (spanMs < 90_000) return 'Last ' + Math.round(spanMs / 1000) + ' s'
+  return 'Last ' + Math.max(1, Math.round(spanMs / 60_000)) + ' min'
+}
 function recordNetSample (st) {
   if (!st) return
   netHist.down.push(Number(st.downBps) || 0)
   netHist.up.push(Number(st.upBps) || 0)
-  if (netHist.down.length > NET_HIST_MAX) { netHist.down.shift(); netHist.up.shift() }
+  netHist.ts.push(Date.now())
+  if (netHist.down.length > NET_HIST_MAX) { netHist.down.shift(); netHist.up.shift(); netHist.ts.shift() }
   renderNetPill()
 }
 function renderNetPill () {
@@ -8162,6 +8170,7 @@ function createP2pStatsPanel () {
     netSvg('line', { class: 'grid mid', x1: 0, y1: 30, x2: 320, y2: 30 }),
     netSvg('line', { class: 'grid', x1: 0, y1: 58, x2: 320, y2: 58 }),
     downArea, upArea, downLine, upLine)
+  const spanEl = h('span', { id: 'p2pSpan' }, 'Live')
   const peakEl = h('span', { id: 'p2pPeak' }, 'Peak 0 B/s')
   const speedBlock = h('div', { class: 'p2p-block', id: 'p2pSpeed' },
     h('div', { class: 'p2p-row-head' },
@@ -8170,7 +8179,7 @@ function createP2pStatsPanel () {
         h('span', { class: 'p2p-leg' }, h('i', { style: 'background:var(--brand-hover)' }), 'Receiving'),
         h('span', { class: 'p2p-leg' }, h('i', { style: 'background:var(--ok)' }), 'Sharing'))),
     sparkSvg,
-    h('div', { class: 'p2p-foot' }, h('span', null, 'Last 5 min'), peakEl))
+    h('div', { class: 'p2p-foot' }, spanEl, peakEl))
 
   const ratioEl = h('span', { class: 'p2p-ratio', id: 'p2pRatio' }, '—')
   const sayEl = h('div', { class: 'net-say', id: 'p2pSay' })
@@ -8213,6 +8222,7 @@ function createP2pStatsPanel () {
       downArea.setAttribute('d', dp.area)
       upLine.setAttribute('d', upP.line)
       upArea.setAttribute('d', upP.area)
+      spanEl.textContent = netHistSpanLabel()
       peakEl.textContent = 'Peak ' + rate(peakBps)
 
       ratioEl.textContent = rx + tx > 0 ? ratio.toFixed(2) + 'x' : '—'

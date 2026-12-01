@@ -66,8 +66,7 @@ The video player is not a place. It covers the page, or it stays as a small pict
 |---|---|
 | 1400 px and more | Everything is in one row |
 | 1100 to 1399 | `Channels`, `Settings` and the theme go into `More`; the Network pill hides its rate below 1280 px |
-| 821 to 1099 | `Add` and `PearTube` lose their words; their icons stay; the Network pill hides its sparkline below 900 px |
-| 701 to 820 | The search field becomes a search button that opens Search |
+| 701 to 1099 | `Add` and `PearTube` lose their words while their icons stay; the Network pill hides its sparkline; the search field stays visible and usable in the bar; active status pills wrap cleanly onto a strip under the row so the bar never overflows |
 | 700 and less | The narrow layout below |
 
 **Narrow screen (700 px and less):** a top bar with the logo, the page name, the live Network pill (dot and peer count), `Add`, the TV icon and `More` (`Channels`, `Settings` and the theme). At the bottom five items: `Home`, `Listen`, `Watch`, `Discover`, `Search`. The small player sits above that row. The music player covers the whole screen.

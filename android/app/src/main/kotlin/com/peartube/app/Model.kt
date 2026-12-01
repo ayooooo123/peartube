@@ -1278,6 +1278,16 @@ data class GlobalSearch(
     val askedAt: Long = 0L,
 )
 
+data class ExternalCastTarget(
+    val id: String = "",
+    val imdbId: String = "",
+    val type: String = "movie",
+    val title: String = "",
+    val year: Int? = null,
+    val season: Int? = null,
+    val episode: Int? = null,
+)
+
 data class PendingCast(
     val entryKey: String,
     val title: String,
@@ -1286,6 +1296,9 @@ data class PendingCast(
     val id: String = "",
     val size: Long = 0L,
     val entry: Entry? = null,
+    val externalTarget: ExternalCastTarget? = null,
+    val externalCandidate: ExternalCandidate? = null,
+    val watchQualities: List<VideoQualityOption> = emptyList(),
 )
 
 data class WatchProgress(
@@ -1422,6 +1435,7 @@ data class VideoQualityOption(
     val height: Int = 0,
     val codec: String = "",
     val streamUrl: String = "",
+    val directUrl: String = "",
 ) {
     val displayLabel: String get() = label.ifBlank { id.ifBlank { if (height > 0) "${height}p" else "Audio" } }
 
@@ -1438,6 +1452,7 @@ data class VideoQualityOption(
                 height = height,
                 codec = json.cleanString("codec"),
                 streamUrl = json.cleanString("streamUrl"),
+                directUrl = json.cleanString("directUrl"),
             )
         }
     }

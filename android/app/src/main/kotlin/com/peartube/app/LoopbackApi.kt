@@ -1276,17 +1276,46 @@ fun resolveLoopbackThumbUrl(apiUrl: String?, rawPath: String): String? {
 data class ChromecastProfile(
     val id: String = "",
     val name: String = "",
+    val label: String = "",
     val maxHeight: Int = 1080,
     val hls: Boolean = false,
+    val containers: List<String> = emptyList(),
+    val video: List<String> = emptyList(),
+    val audio: List<String> = emptyList(),
 ) {
+    val effectiveContainers: Set<String>
+        get() = containers.map { it.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
+    val effectiveVideo: Set<String>
+        get() = video.map { it.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
+    val effectiveAudio: Set<String>
+        get() = audio.map { it.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
+    val isStrictLegacy: Boolean
+        get() = id.contains("legacy", ignoreCase = true) ||
+            (maxHeight <= 1080 && (effectiveVideo.isEmpty() || "hevc" !in effectiveVideo))
+
     companion object {
+        private fun optStringList(json: JSONObject, key: String): List<String> {
+            val arr = json.optJSONArray(key) ?: return emptyList()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i, "").trim().lowercase(Locale.ROOT)
+                    if (v.isNotEmpty() && v != "null") add(v)
+                }
+            }
+        }
+
         fun from(json: JSONObject?): ChromecastProfile {
             if (json == null) return ChromecastProfile()
+            val lbl = optCleanString(json, "label")
             return ChromecastProfile(
                 id = optCleanString(json, "id"),
-                name = optCleanString(json, "name"),
+                name = optCleanString(json, "name").ifBlank { lbl },
+                label = lbl,
                 maxHeight = json.optInt("maxHeight", 1080),
                 hls = json.optBoolean("hls", false),
+                containers = optStringList(json, "containers"),
+                video = optStringList(json, "video"),
+                audio = optStringList(json, "audio"),
             )
         }
     }

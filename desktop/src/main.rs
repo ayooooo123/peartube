@@ -44,7 +44,8 @@ icon_assets!(PlayerIcons, [
     SlidersHorizontal, Check, Plus, Search, Download, X,
     Play, Pause, SkipBack, SkipForward, Shuffle, Repeat, Repeat1, ListMusic,
     ArrowUp, ArrowDown,
-    Minimize2, Maximize2, Music, Film, Video, Compass, UserPlus, Disc3, Headphones, Globe
+    Minimize2, Maximize2, Music, Film, Video, Compass, UserPlus, Disc3, Headphones, Globe,
+    House, Menu, Activity, Clapperboard, Copy, Lock, LockOpen, RefreshCw, Settings
 ]);
 /// gpui-component's icons plus the player's.
 struct AppAssets;

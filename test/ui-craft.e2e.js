@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -362,7 +362,138 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     await evaluate(`$('spoilerBlurBtn').click(); true`)
     await waitFor(`$('spoilerBlurBtn')?.getAttribute('aria-pressed') === 'true' && document.querySelectorAll('#detail .spoiler-row').length === 2`, 'unwatched episodes blurred when spoiler pill toggled')
 
-    // 5. Zero uncaught page errors or console errors
+    const shotsDir = process.env.PEARTUBE_CRAFT_SHOTS_DIR
+    if (shotsDir) mkdirSync(shotsDir, { recursive: true })
+    const saveShot = async name => {
+      if (!shotsDir) return
+      const { data } = await send('Page.captureScreenshot', { format: 'png' })
+      writeFileSync(join(shotsDir, name), Buffer.from(data, 'base64'))
+    }
+
+    // 5. Work item A: Top bar keeps #srcInput visible, usable, and un-overflowed across middle widths (900 px and 760 px)
+    await evaluate(`location.hash = '#home'; true`)
+    await waitFor(`!$('tab-home').hidden`, 'back on Home before middle-width check')
+    for (const width of [900, 760]) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height: 720, deviceScaleFactor: 1, mobile: false })
+      await waitFor(`window.innerWidth === ${width}`, `viewport resized to ${width}px`)
+      const bar = await evaluate(`(() => {
+        const input = $('srcInput')
+        const findBtn = $('findBtn')
+        const rooms = document.querySelector('.rooms')
+        const right = document.querySelector('.bar-right')
+        const top = document.querySelector('.bar')
+        const r = input.getBoundingClientRect()
+        const rr = rooms.getBoundingClientRect()
+        const br = right.getBoundingClientRect()
+        const tr = top.getBoundingClientRect()
+        return {
+          visible: input.offsetParent !== null,
+          findBtnDisplay: getComputedStyle(findBtn).display,
+          left: r.left,
+          right: r.right,
+          width: r.width,
+          top: r.top,
+          bottom: r.bottom,
+          roomsRight: rr.right,
+          barRightLeft: br.left,
+          barHeight: tr.height,
+          overflowX: document.documentElement.scrollWidth - window.innerWidth
+        }
+      })()`)
+      assert.equal(bar.visible, true, `#srcInput must stay visible at ${width}px`)
+      assert.equal(bar.findBtnDisplay, 'none', `.find-btn must stay hidden at ${width}px`)
+      assert.ok(bar.width >= 120, `#srcInput must stay usable (>= 120px wide) at ${width}px, got ${bar.width}`)
+      assert.ok(bar.left >= bar.roomsRight - 1 && bar.right <= bar.barRightLeft + 1, `#srcInput must sit cleanly between rooms and bar-right at ${width}px: ${JSON.stringify(bar)}`)
+      assert.ok(bar.right <= width && bar.overflowX <= 0, `top bar must not overflow horizontally at ${width}px: ${JSON.stringify(bar)}`)
+      assert.ok(bar.barHeight <= 72, `top bar must remain a single row at ${width}px, got height ${bar.barHeight}`)
+      if (width === 900) await saveShot('middle-width-900.png')
+    }
+
+    // Verify #srcInput is actively usable by typing at 900 px
+    await send('Emulation.setDeviceMetricsOverride', { width: 900, height: 720, deviceScaleFactor: 1, mobile: false })
+    await waitFor(`window.innerWidth === 900`, 'viewport 900px for typing check')
+    await evaluate(`(() => { const el = $('srcInput'); el.focus(); el.value = 'First Light'; el.dispatchEvent(new Event('input', { bubbles: true })); return true })()`)
+    await waitFor(`!$('tab-search').hidden && $('findLib').textContent.includes('First Light')`, 'typing into middle-width #srcInput filters the library')
+    await evaluate(`(() => { const el = $('srcInput'); el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); return true })()`)
+
+    // 6. Work item B: P2P statistics v1 ("Connections, not locations") panel on #sharing without globe
+    await send('Emulation.setDeviceMetricsOverride', { width: 1200, height: 820, deviceScaleFactor: 1, mobile: false })
+    await evaluate(`$('netPill').click(); true`)
+    await waitFor(`!$('tab-sharing').hidden && !!$('p2pStats')`, 'P2P statistics v1 panel rendered on #sharing')
+
+    const stats = await evaluate(`(() => {
+      const panel = $('p2pStats')
+      const section = $('netSection')
+      const bands = [...panel.querySelectorAll('.p2p-band')].map(el => ({ route: el.dataset.route, text: el.textContent }))
+      const sparkLines = panel.querySelectorAll('#p2pSpark path.line').length
+      const meter = $('p2pMeter')
+      return {
+        text: section.textContent,
+        canvases: section.querySelectorAll('canvas').length,
+        bands,
+        sparkLines,
+        hasMeter: Boolean(meter && meter.querySelector('.give') && meter.querySelector('.take')),
+        peersText: $('p2pPeersText')?.textContent || '',
+        downRate: $('p2pDownRate')?.textContent || '',
+        upRate: $('p2pUpRate')?.textContent || '',
+        rxTotal: $('p2pRxTotal')?.textContent || '',
+        txTotal: $('p2pTxTotal')?.textContent || ''
+      }
+    })()`)
+    assert.equal(stats.canvases, 0, 'P2P statistics v1 must not render a globe canvas')
+    assert.ok(stats.text.includes('Connections, not locations'), 'panel shows Connections, not locations')
+    assert.ok(stats.peersText.includes('peer'), 'panel shows connected peer count: ' + stats.peersText)
+    assert.ok(stats.downRate.length > 0 && stats.upRate.length > 0, 'panel shows receive and share rates')
+    assert.ok(stats.rxTotal.includes('total') && stats.txTotal.includes('total'), 'panel shows receive and share byte totals')
+    assert.equal(stats.sparkLines, 2, 'speed line SVG renders both Receiving and Sharing series')
+    assert.equal(stats.hasMeter, true, 'give-and-take meter renders send and receive segments')
+    assert.deepEqual(stats.bands.map(b => b.route), ['lan', 'public', 'private'], 'route bands cover LAN, public, and private')
+    assert.ok(stats.bands[0].text.includes('Home network') && stats.bands[1].text.includes('Internet') && stats.bands[2].text.includes('Private route'), 'route bands show plain names')
+
+    // Verify P2P statistics v1 renders non-zero multi-band peer counts, speed line, and give-and-take meter
+    const activeStats = await evaluate(`(() => {
+      const samples = [
+        { downBps: 420_000, upBps: 180_000 },
+        { downBps: 1_250_000, upBps: 640_000 },
+        { downBps: 980_000, upBps: 920_000 },
+        { downBps: 1_840_000, upBps: 1_120_000 }
+      ]
+      for (const s of samples) recordNetSample(s)
+      S.status = Object.assign({}, S.status, {
+        peers: 6,
+        lanPeers: 2,
+        downBps: 1_840_000,
+        upBps: 1_120_000,
+        rxBytes: 184_000_000,
+        txBytes: 248_000_000,
+        cachedBytes: 512_000_000,
+        cacheMaxBytes: 4_000_000_000,
+        reciprocity: { ratio: 1.35 },
+        routes: {
+          lan: { peers: 2, downBps: 1_100_000, upBps: 720_000, rxBytes: 112_000_000, txBytes: 164_000_000 },
+          public: { peers: 3, downBps: 620_000, upBps: 340_000, rxBytes: 60_000_000, txBytes: 72_000_000 },
+          private: { peers: 1, downBps: 120_000, upBps: 60_000, rxBytes: 12_000_000, txBytes: 12_000_000 }
+        }
+      })
+      renderNetPill()
+      renderNetworkViz()
+      return {
+        peersText: $('p2pPeersText').textContent,
+        pillPeers: $('netPillPeers').textContent,
+        ratio: $('p2pRatio').textContent,
+        giveW: document.querySelector('#p2pMeter .give').style.width,
+        takeW: document.querySelector('#p2pMeter .take').style.width,
+        bandPeers: [...document.querySelectorAll('#p2pStats .p2p-band-peers')].map(el => el.textContent)
+      }
+    })()`)
+    assert.equal(activeStats.peersText, '6 peers connected', 'panel reflects live connected peer total')
+    assert.equal(activeStats.pillPeers, '6 peers', 'top bar pill reflects live peer total')
+    assert.equal(activeStats.ratio, '1.35x', 'give-and-take ratio renders cleanly')
+    assert.ok(parseFloat(activeStats.giveW) > 50 && parseFloat(activeStats.takeW) > 30, 'give-and-take meter reflects send/receive balance: ' + JSON.stringify(activeStats))
+    assert.deepEqual(activeStats.bandPeers, ['2 peers', '3 peers', '1 peer'], 'route bands display per-band peer counts')
+    await saveShot('p2p-stats-v1.png')
+
+    // 7. Zero uncaught page errors or console errors
     assert.deepEqual(issues, [], 'zero uncaught page or console errors')
   } finally {
     if (browser) await browser.close()

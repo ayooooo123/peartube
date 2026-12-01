@@ -17,12 +17,12 @@ use crate::app::{DetailView, PearTube, Room, WatchKind, watch_progress_for};
 use crate::catalog::{VideoKind, VideoTile, format_time_left, is_saved, plural, sleeve_hash};
 use crate::external_api::{ExternalSearchRequest, PlayTargetMeta};
 use crate::home::ResumeVideo;
-use crate::list::{column, format_bytes, grid_columns, label};
+use crate::list::{column, detail_column, floating_back_pill, format_bytes, grid_columns, label};
 use crate::sleeves::{
     held_dot, hero_primary_btn, hero_progress_bar, hero_secondary_btn,
     hero_surface_with_backdrop, video_art_with_poster,
 };
-use crate::theme::{ACCENT, BRAND, CARD, CARD_ELEVATED, DIM, INK, LINE};
+use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DIM, GLASS_BORDER, INK, LINE, PEARL, PEARL_INK, cubic_scrim};
 use crate::video_queue::{VideoQueueItem, build_library_series_queue};
 
 type FeaturedHeroTuple = (
@@ -93,17 +93,66 @@ impl PearTube {
             || !self.catalog.clips.is_empty();
 
         let top_bar = self.render_watch_top_bar(cx);
-        if has_videos && kind != WatchKind::All {
+        if kind == WatchKind::Creators {
+            let filters = self.render_watch_row_filters(
+                &kind,
+                self.catalog.movies.len() + self.catalog.series.len() + self.catalog.clips.len(),
+                self.catalog.movies.len(),
+                self.catalog.series.len(),
+                self.catalog.clips.len(),
+                cx,
+            );
+            return column()
+                .py_6()
+                .gap_6()
+                .child(top_bar)
+                .child(filters)
+                .child(self.render_discover_follow_bar(cx))
+                .child(self.render_discover_filters(cx))
+                .child(self.render_discover_items_section(true, cx))
+                .into_any_element();
+        }
+        if has_videos && !matches!(kind, WatchKind::All | WatchKind::Creators) {
             return self
                 .render_watch_virtual_rows(kind, top_bar, window, cx)
                 .into_any_element();
         }
         let body: AnyElement = if !has_videos {
-            div()
-                .py_16()
-                .text_center()
-                .text_color(rgb(DIM))
-                .child("Nothing to watch yet.")
+            let filters = self.render_watch_row_filters(&kind, 0, 0, 0, 0, cx);
+            let p2p_only = self.is_p2p_only_metadata();
+            let movies = if p2p_only {
+                Vec::new()
+            } else {
+                self.external_catalog.home_movies.clone()
+            };
+            let series = if p2p_only {
+                Vec::new()
+            } else {
+                self.external_catalog.home_series.clone()
+            };
+            let show_movies = matches!(kind, WatchKind::All | WatchKind::Movies) && !movies.is_empty();
+            let show_series = matches!(kind, WatchKind::All | WatchKind::Series) && !series.is_empty();
+            v_flex()
+                .gap_6()
+                .child(filters)
+                .when(!show_movies && !show_series && !p2p_only && self.external_catalog.home_loading, |col| {
+                    col.child(div().py_12().text_sm().text_color(rgb(DIM)).child("Loading movies & shows…"))
+                })
+                .when(show_movies, |col| {
+                    col.child(self.render_cinema_browse_rail("Trending Movies", "watch-tr-mov", &movies, cx))
+                })
+                .when(show_series, |col| {
+                    col.child(self.render_cinema_browse_rail("Popular TV Shows", "watch-pop-tv", &series, cx))
+                })
+                .when(!show_movies && !show_series && (p2p_only || !self.external_catalog.home_loading), |col| {
+                    col.child(
+                        div()
+                            .py_16()
+                            .text_center()
+                            .text_color(rgb(DIM))
+                            .child("Nothing to watch yet."),
+                    )
+                })
                 .into_any_element()
         } else {
             self.render_watch_rows(kind, cx).into_any_element()
@@ -165,7 +214,7 @@ impl PearTube {
             WatchKind::Movies => self.render_virtual_video_grid(VideoKind::Movie, movie_indices, window, cx),
             WatchKind::Series => self.render_virtual_video_grid(VideoKind::Series, series_indices, window, cx),
             WatchKind::Clips => self.render_virtual_video_grid(VideoKind::Clip, clip_indices, window, cx),
-            WatchKind::All => unreachable!(),
+            WatchKind::All | WatchKind::Creators => unreachable!(),
         };
 
         v_flex()
@@ -374,23 +423,32 @@ impl PearTube {
             let active = *kind == target;
             div()
                 .id(id)
-                .px_3()
-                .py_1()
+                .px_3p5()
+                .py_1p5()
                 .rounded(px(99.))
-                .bg(if active { rgb(BRAND) } else { rgb(CARD) })
+                .bg(if active {
+                    Hsla::from(rgb(PEARL))
+                } else {
+                    hsla(0., 0., 1., 0.06)
+                })
                 .border_1()
-                .border_color(if active { rgb(BRAND) } else { rgb(LINE) })
+                .border_color(if active {
+                    Hsla::from(rgb(PEARL))
+                } else {
+                    GLASS_BORDER
+                })
                 .text_xs()
                 .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                .text_color(if active { rgb(0xffffff) } else { rgb(DIM) })
+                .text_color(if active { rgb(PEARL_INK) } else { rgb(DIM) })
                 .cursor_pointer()
-                .hover(|s| if active { s } else { s.text_color(rgb(INK)) })
+                .hover(|s| if active { s } else { s.text_color(rgb(INK)).bg(hsla(0., 0., 1., 0.11)) })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_room(Room::Watch(target.clone()), cx);
                 }))
                 .child(txt)
         };
         let sources = self.status.as_ref().map(|s| s.sources.clone()).unwrap_or_default();
+        let has_local = all_count > 0 || movies_len > 0 || series_len > 0 || clips_len > 0;
 
         v_flex()
             .gap_2p5()
@@ -402,22 +460,27 @@ impl PearTube {
                     .gap_3()
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .flex_wrap()
-                            .child(chip("watch-all", format!("All · {all_count}"), WatchKind::All, cx))
-                            .child(chip("watch-movies", format!("Movies · {movies_len}"), WatchKind::Movies, cx))
-                            .child(chip("watch-series", format!("Series · {series_len}"), WatchKind::Series, cx))
-                            .child(chip("watch-clips", format!("Clips · {clips_len}"), WatchKind::Clips, cx)),
+                            .child(chip("watch-all", "All".to_string(), WatchKind::All, cx))
+                            .child(chip("watch-movies", "Movies".to_string(), WatchKind::Movies, cx))
+                            .child(chip("watch-series", "TV Shows".to_string(), WatchKind::Series, cx))
+                            .child(chip("watch-creators", "Creators".to_string(), WatchKind::Creators, cx))
+                            .when(clips_len > 0, |row| {
+                                row.child(chip("watch-clips", "Clips".to_string(), WatchKind::Clips, cx))
+                            }),
                     )
-                    .child(
-                        Checkbox::new("watch-saved-only")
-                            .checked(self.watch_saved_only)
-                            .label("Saved here")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.watch_saved_only = *checked;
-                                cx.notify();
-                            })),
-                    ),
+                    .when(has_local && *kind != WatchKind::Creators, |row| {
+                        row.child(
+                            Checkbox::new("watch-saved-only")
+                                .checked(self.watch_saved_only)
+                                .label("Saved here")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.watch_saved_only = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
             .when(sources.len() > 1, |this| {
                 this.child(
@@ -752,19 +815,10 @@ impl PearTube {
             VideoKind::Movie | VideoKind::Clip => "File".to_string(),
         };
 
-        column()
-            .py_6()
+        v_flex()
+            .w_full()
+            .pb_24()
             .gap_6()
-            .child(
-                h_flex().child(
-                    Button::new("title-back")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(Lucide::ChevronLeft))
-                        .label("Back")
-                        .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
-                ),
-            )
             .child(self.render_title_detail_hero(
                 &tile,
                 TitleActionTarget {
@@ -774,20 +828,24 @@ impl PearTube {
                 },
                 cx,
             ))
-            .when(tile.kind == VideoKind::Series && seasons.len() > 1, |this| {
-                this.child(self.render_title_season_pills(&tile.key, &seasons, active_season, cx))
-            })
             .child(
-                v_flex()
-                    .gap_2()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child(rows_heading))
+                detail_column()
+                    .gap_6()
+                    .when(tile.kind == VideoKind::Series && seasons.len() > 1, |this| {
+                        this.child(self.render_title_season_pills(&tile.key, &seasons, active_season, cx))
+                    })
                     .child(
                         v_flex()
-                            .border_t_1()
-                            .border_color(rgb(LINE))
-                            .children(visible_items.into_iter().enumerate().map(|(idx, e)| {
-                                self.render_title_file_row(idx, e, &tile, cx)
-                            })),
+                            .gap_2()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child(rows_heading))
+                            .child(
+                                v_flex()
+                                    .border_t_1()
+                                    .border_color(rgb(LINE))
+                                    .children(visible_items.into_iter().enumerate().map(|(idx, e)| {
+                                        self.render_title_file_row(idx, e, &tile, cx)
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()
@@ -825,39 +883,125 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) -> Div {
         let kind_word = match tile.kind {
-            VideoKind::Movie => "Film",
-            VideoKind::Series => "Series",
-            VideoKind::Clip => "Clip",
+            VideoKind::Movie => "MOVIE",
+            VideoKind::Series => "TV SERIES",
+            VideoKind::Clip => "VIDEO",
         };
-        let is_clip = tile.kind == VideoKind::Clip;
-        let art_w = if is_clip { 240. } else { 148. };
-        let art_h = if is_clip { 135. } else { 220. };
-        let mut facts = vec![tile.subtitle_line(format_bytes), tile.state_label()];
+        let backdrop = self
+            .video_backdrop_image(tile.imdb.as_deref())
+            .or_else(|| self.video_poster_image(tile));
+        let logo = self.video_logo_image(tile.imdb.as_deref());
+        let left_scrim = linear_gradient(
+            90.,
+            linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.92), 0.0),
+            linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.14), 0.72),
+        );
+        let mut facts = vec![tile.subtitle_line(format_bytes)];
         if tile.kind == VideoKind::Series
             && let Some(y) = &tile.year
         {
             facts.insert(0, y.clone());
         }
 
-        h_flex()
-            .items_start()
-            .gap_6()
-            .child(video_art_with_poster(
-                &tile.title,
-                Some(kind_word),
-                self.video_poster_image(tile),
-                art_w,
-                art_h,
-            ))
+        div()
+            .relative()
+            .w_full()
+            .h(px(420.))
+            .overflow_hidden()
+            .bg(rgb(CARD_ELEVATED))
+            .when_some(backdrop, |stage, image| {
+                stage.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                )
+            })
+            .child(div().absolute().inset_0().bg(left_scrim))
+            .child(div().absolute().inset_0().child(cubic_scrim(rgb(BG).into(), 1.0)))
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2()
-                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child(kind_word))
-                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child(tile.title.clone()))
-                    .child(div().text_sm().text_color(rgb(DIM)).child(facts.join(" · ")))
-                    .child(self.render_title_detail_actions(tile, target, cx)),
+                div()
+                    .absolute()
+                    .top(px(20.))
+                    .left(px(48.))
+                    .child(floating_back_pill("title-back", cx)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_end()
+                    .child(
+                        detail_column().pb_8().child(
+                            v_flex()
+                                .max_w(px(640.))
+                                .gap_3()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().size(px(7.)).rounded(px(99.)).bg(rgb(BRAND_HOVER)))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(hsla(0., 0., 1., 0.70))
+                                                .child(kind_word),
+                                        ),
+                                )
+                                .child(if let Some(logo_img) = logo {
+                                    div()
+                                        .h(px(72.))
+                                        .max_w(px(380.))
+                                        .child(img(logo_img).h_full().max_w_full().object_fit(ObjectFit::Contain))
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .text_size(px(40.))
+                                        .line_height(px(44.))
+                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                        .text_color(rgb(PEARL))
+                                        .child(tile.title.clone())
+                                        .into_any_element()
+                                })
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .flex_wrap()
+                                        .when(tile.saved > 0, |row| {
+                                            row.child(
+                                                div()
+                                                    .px_2p5()
+                                                    .py_0p5()
+                                                    .rounded(px(99.))
+                                                    .bg(hsla(156. / 360., 0.72, 0.44, 0.18))
+                                                    .border_1()
+                                                    .border_color(hsla(156. / 360., 0.72, 0.54, 0.34))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(ACCENT))
+                                                    .child("⚡ Ready Locally"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .px_2p5()
+                                                .py_0p5()
+                                                .rounded(px(99.))
+                                                .bg(hsla(0., 0., 1., 0.10))
+                                                .border_1()
+                                                .border_color(hsla(0., 0., 1., 0.14))
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(PEARL))
+                                                .child(facts.join(" · ")),
+                                        ),
+                                )
+                                .child(self.render_title_detail_actions(tile, target, cx)),
+                        ),
+                    ),
             )
     }
 

@@ -20,7 +20,7 @@ use crate::api::{MetaSourceInfo, run_blocking};
 use crate::app::{PearTube, Screen};
 use crate::external_settings::ExternalSettingsState;
 use crate::list::{column, format_bytes};
-use crate::theme::{ACCENT, CARD, DANGER, DIM, LINE, WARN};
+use crate::theme::{ACCENT, CARD, DANGER, DIM, INK, LINE, WARN};
 
 pub struct SettingsForm {
     tracker: Entity<InputState>,
@@ -317,33 +317,81 @@ impl PearTube {
                             ))
                         })
                         .when(!first_run, |this| {
+                            let pip_bound = self.settings.pip_bound_to_app;
                             this.child(card_section(
                                 "Playback & MIDI",
-                                "Optional SoundFont 2 (.sf2) bank for MIDI tracks, kept privately on this Mac.",
+                                "Picture-in-Picture mini-player behavior and optional SoundFont 2 (.sf2) bank for MIDI tracks.",
                                 v_flex()
-                                    .gap_2()
-                                    .when_some(bank.error.clone(), |t, err| t.child(inline_error(err)))
-                                    .child(div().text_xs().text_color(rgb(DIM)).child(if bank.selected { "SoundFont installed." } else { "No SoundFont selected." }))
+                                    .gap_3()
                                     .child(
                                         h_flex()
-                                            .gap_2()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
                                             .child(
-                                                Button::new("choose-soundfont")
-                                                    .small()
-                                                    .label(if bank.busy { "Importing…" } else { "Choose .sf2 File" })
-                                                    .disabled(bank.busy)
-                                                    .on_click(cx.listener(|this, _, _, cx| this.choose_soundfont(cx))),
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(INK))
+                                                            .child("PiP Mini-Player"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(DIM))
+                                                            .child(if pip_bound {
+                                                                "Bound to app window (docked inside PearTube)."
+                                                            } else {
+                                                                "Unbound (floats in its own always-on-top window)."
+                                                            }),
+                                                    ),
                                             )
-                                            .when(bank.selected, |t| {
-                                                t.child(
-                                                    Button::new("remove-soundfont")
-                                                        .ghost()
-                                                        .small()
-                                                        .label("Remove")
-                                                        .disabled(bank.busy)
-                                                        .on_click(cx.listener(|this, _, _, cx| this.clear_soundfont(cx))),
-                                                )
-                                            }),
+                                            .child(
+                                                Button::new("toggle-pip-bound")
+                                                    .small()
+                                                    .icon(Icon::new(if pip_bound {
+                                                        Lucide::LockOpen
+                                                    } else {
+                                                        Lucide::Lock
+                                                    }))
+                                                    .label(if pip_bound { "Unbind (Float)" } else { "Bind to App" })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.toggle_pip_bound_to_app(window, cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
+                                    .child(
+                                        v_flex()
+                                            .gap_2()
+                                            .when_some(bank.error.clone(), |t, err| t.child(inline_error(err)))
+                                            .child(div().text_xs().text_color(rgb(DIM)).child(if bank.selected { "SoundFont installed." } else { "No SoundFont selected." }))
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("choose-soundfont")
+                                                            .small()
+                                                            .label(if bank.busy { "Importing…" } else { "Choose .sf2 File" })
+                                                            .disabled(bank.busy)
+                                                            .on_click(cx.listener(|this, _, _, cx| this.choose_soundfont(cx))),
+                                                    )
+                                                    .when(bank.selected, |t| {
+                                                        t.child(
+                                                            Button::new("remove-soundfont")
+                                                                .ghost()
+                                                                .small()
+                                                                .label("Remove")
+                                                                .disabled(bank.busy)
+                                                                .on_click(cx.listener(|this, _, _, cx| this.clear_soundfont(cx))),
+                                                        )
+                                                    }),
+                                            ),
                                     ),
                             ))
                         })

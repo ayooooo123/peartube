@@ -14,9 +14,11 @@ use gpui_kit::*;
 use peartube::worker::{Entry, Status};
 
 use crate::api::{AcquireJob, IdentifyResult, extract_shared_url, format_duration, is_web_url};
-use crate::app::{DetailView, ListenTab, NetworkTab, PearTube, Room, WatchKind};
+use crate::app::{ChannelLibraryTab, DetailView, ListenTab, NetworkTab, PearTube, Room, WatchKind};
+use crate::catalog::{build_catalog, monogram, plural, sleeve_hash};
 use crate::qr::qr_card;
-use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BORDER, INK, LINE, PEARL};
+use crate::sleeves::{album_sleeve_with_cover, video_art_with_poster};
+use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, LINE, PEARL, PEARL_INK};
 
 pub fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
@@ -105,12 +107,40 @@ pub fn p2p_summary(status: Option<&Status>) -> Option<String> {
 }
 
 pub fn column() -> Div {
-    v_flex().w_full().max_w(px(1440.)).mx_auto().px_6()
+    v_flex().w_full().max_w(px(1560.)).mx_auto().pl(px(96.)).pr(px(44.))
+}
+
+pub fn detail_column() -> Div {
+    v_flex().w_full().max_w(px(1480.)).mx_auto().px(px(48.))
+}
+
+pub fn floating_back_pill(
+    id: &'static str,
+    cx: &mut Context<PearTube>,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .items_center()
+        .gap_1p5()
+        .px_3p5()
+        .py_2()
+        .rounded(px(99.))
+        .bg(hsla(228. / 360., 0.24, 0.08, 0.78))
+        .border_1()
+        .border_color(hsla(0., 0., 1., 0.14))
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(PEARL))
+        .cursor_pointer()
+        .hover(|s| s.bg(hsla(228. / 360., 0.24, 0.16, 0.90)).border_color(hsla(0., 0., 1., 0.24)))
+        .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx)))
+        .child(Icon::new(Lucide::ChevronLeft).with_size(px(16.)).text_color(rgb(PEARL)))
+        .child("Back")
 }
 
 pub fn grid_columns(window: &Window, card_width: f32, gap: f32) -> usize {
     let viewport_w: f32 = window.viewport_size().width.into();
-    let avail = (viewport_w.min(1080.0) - 48.0).max(card_width);
+    let avail = (viewport_w.min(1480.0) - 120.0).max(card_width);
     ((avail + gap) / (card_width + gap)).floor().max(1.0) as usize
 }
 
@@ -176,52 +206,30 @@ impl AddModalForm {
 }
 
 impl PearTube {
-    /// Renders the main Listen and Watch workspace (top bar + active room/detail).
+    /// Renders the full-bleed LUMEN v2 Cinema workspace matching `peartube-cinema-lab.html`:
+    /// Edge-to-edge cinema stage underneath a floating translucent hover-expand left rail
+    /// (`68px` -> `228px`, zero border seam, hidden on Detail pages), top-right floating
+    /// `⌘K` glass pill, centered `640px` Command Island, and right-edge `450px` glass drawer.
     pub fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_nav = self.active_nav_room();
-        let casting = self.cast.session.is_some();
+        let is_detail = self.detail.is_some();
+        let expanded = self.rail_hovered;
         let jobs_pill = top_bar_jobs_pill(&self.jobs);
+        let has_active_jobs = jobs_pill.is_some();
+        let has_job_error = jobs_pill.as_ref().is_some_and(|(_, err)| *err);
 
-        let nav_tab = |id: &'static str, text: &'static str, is_active: bool, target: Room, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .px_3p5()
-                .py_1p5()
-                .rounded(px(99.))
-                .bg(if is_active {
-                    hsla(256. / 360., 0.85, 0.72, 0.18)
-                } else {
-                    transparent_black()
-                })
-                .border_1()
-                .border_color(if is_active {
-                    hsla(256. / 360., 0.85, 0.74, 0.34)
-                } else {
-                    transparent_black()
-                })
-                .text_sm()
-                .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                .text_color(if is_active { rgb(PEARL) } else { rgb(DIM) })
-                .cursor_pointer()
-                .hover(|s| {
-                    if is_active {
-                        s
-                    } else {
-                        s.text_color(rgb(INK)).bg(hsla(0., 0., 1., 0.05))
-                    }
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_room(target.clone(), cx);
-                }))
-                .child(text)
-        };
-
+        let has_any_music = !self.catalog.albums.is_empty() || !self.catalog.tracks.is_empty();
+        let has_any_videos = !self.catalog.movies.is_empty()
+            || !self.catalog.series.is_empty()
+            || !self.catalog.clips.is_empty();
         let self_scrolling = self.detail.is_none()
-            && (matches!(self.room, Room::Listen(_))
-                || matches!(
-                    self.room,
-                    Room::Watch(WatchKind::Movies | WatchKind::Series | WatchKind::Clips)
-                ));
+            && ((has_any_music && !self.listen_discover_mode && matches!(self.room, Room::Listen(_)))
+                || (has_any_videos
+                    && matches!(
+                        self.room,
+                        Room::Watch(WatchKind::Movies | WatchKind::Series | WatchKind::Clips)
+                    )));
+
         let body: AnyElement = match &self.detail {
             Some(DetailView::Album(key)) => self.render_album_detail(key, cx).into_any_element(),
             Some(DetailView::Artist(key)) => self.render_artist_detail(key, cx).into_any_element(),
@@ -235,6 +243,9 @@ impl PearTube {
             Some(DetailView::CreatorChannel { .. }) => {
                 self.render_creator_channel_detail(cx).into_any_element()
             }
+            Some(DetailView::Channel(key)) => {
+                self.render_channel_library_detail(key, cx).into_any_element()
+            }
             Some(DetailView::Shelf(peer)) => self.render_shelf_detail(peer, cx).into_any_element(),
             Some(DetailView::Playing) => self.render_playing_view(cx).into_any_element(),
             None => match &self.room {
@@ -247,289 +258,1651 @@ impl PearTube {
             },
         };
 
-        v_flex()
-            .size_full()
+        let show_cmdk_pill = !is_detail && !self.cmdk_open && !matches!(self.room, Room::Search);
+
+        div()
             .relative()
+            .size_full()
             .bg(rgb(BG))
-            // LUMEN consistently transparent floating top header (no heavy bar or 1px seam)
+            .overflow_hidden()
+            // Full-bleed Cinema Stage (scrolls cleanly edge-to-edge under floating translucent rail)
             .child(
-                div().bg(transparent_black()).pt_2().pb_1().child(
-                    h_flex()
-                        .w_full()
-                        .max_w(px(1240.))
-                        .mx_auto()
-                        .px_6()
-                        .h(px(52.))
-                        .items_center()
-                        .justify_between()
-                        .gap_4()
-                        // Left: Pearl orb brand mark (opens Under the Hood) + floating glass pill nav
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_4()
-                                .child(
-                                    h_flex()
-                                        .id("brand-hood-trigger")
-                                        .items_center()
-                                        .gap_2()
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .ml(px(-8.))
-                                        .rounded(px(99.))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.05)))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.hood_open = !this.hood_open;
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .size(px(10.))
-                                                .rounded(px(99.))
-                                                .bg(rgb(PEARL))
-                                                .border_1()
-                                                .border_color(hsla(256. / 360., 0.85, 0.74, 0.55)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_lg()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(PEARL))
-                                                .child("PearTube"),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .p_1()
-                                        .rounded(px(99.))
-                                        .bg(hsla(0., 0., 1., 0.06))
-                                        .border_1()
-                                        .border_color(GLASS_BORDER)
-                                        .child(nav_tab(
-                                            "nav-home",
-                                            "Home",
-                                            matches!(active_nav, Room::Home),
-                                            Room::Home,
-                                            cx,
-                                        ))
-                                        .child(nav_tab(
-                                            "nav-discover",
-                                            "Discover",
-                                            matches!(active_nav, Room::Discover),
-                                            Room::Discover,
-                                            cx,
-                                        ))
-                                        .child(nav_tab(
-                                            "nav-listen",
-                                            "Listen",
-                                            matches!(active_nav, Room::Listen(_)),
-                                            Room::Listen(ListenTab::Albums),
-                                            cx,
-                                        ))
-                                        .child(nav_tab(
-                                            "nav-watch",
-                                            "Watch",
-                                            matches!(active_nav, Room::Watch(_)),
-                                            Room::Watch(WatchKind::All),
-                                            cx,
-                                        )),
-                                ),
-                        )
-                        // Center: sleek rounded search field (Rule 16)
-                        .child(
-                            div()
-                                .flex_1()
-                                .max_w(px(340.))
-                                .min_w(px(180.))
-                                .rounded(px(99.))
-                                .overflow_hidden()
-                                .child(
-                                    Input::new(&self.search)
-                                        .prefix(Icon::new(Lucide::Search).text_color(rgb(DIM)))
-                                        .cleanable(true),
-                                ),
-                        )
-                        // Right: Pearl network pill, Adding… pill (when active), Add (+), TVs (green dot when casting), Settings
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(self.render_network_pill(&active_nav, cx))
-                                .when_some(jobs_pill, |row, (pill_text, is_error)| {
-                                    let dot_color = if is_error { rgb(DANGER) } else { rgb(BRAND) };
-                                    let border_color = if is_error { rgb(DANGER) } else { rgb(LINE) };
-                                    let text_color = if is_error { rgb(DANGER) } else { rgb(INK) };
-                                    row.child(
-                                        h_flex()
-                                            .id("top-adding-pill")
-                                            .items_center()
-                                            .gap_1p5()
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded(px(99.))
-                                            .bg(rgb(CARD_ELEVATED))
-                                            .border_1()
-                                            .border_color(border_color)
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(text_color)
-                                            .cursor_pointer()
-                                            .hover(|s| s.border_color(rgb(BRAND)))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_add_modal(window, cx);
-                                            }))
-                                            .child(div().size(px(6.)).rounded(px(99.)).bg(dot_color))
-                                            .child(pill_text),
-                                    )
-                                })
-                                .child(
-                                    Button::new("top-add")
-                                        .ghost()
-                                        .small()
-                                        .icon(Icon::new(Lucide::Plus))
-                                        .label("Add")
-                                        .tooltip("Add to library")
-                                        .on_click(cx.listener(|this, _, window, cx| this.open_add_modal(window, cx))),
-                                )
-                                .child(
-                                    div()
-                                        .relative()
-                                        .child(
-                                            Button::new("top-tvs")
-                                                .ghost()
-                                                .small()
-                                                .icon(Icon::new(Lucide::Tv))
-                                                .tooltip("TVs")
-                                                .on_click(cx.listener(|this, _, window, cx| this.open_cast_sheet(None, window, cx))),
-                                        )
-                                        .when(casting, |d| {
-                                            d.child(
-                                                div()
-                                                    .absolute()
-                                                    .top(px(4.))
-                                                    .right(px(4.))
-                                                    .size(px(7.))
-                                                    .rounded(px(99.))
-                                                    .bg(rgb(ACCENT)),
-                                            )
-                                        }),
-                                )
-                                .when(self.vault.configured && !self.vault.locked, |row| {
-                                    row.child(
-                                        Button::new("top-lock-vault")
-                                            .ghost()
-                                            .small()
-                                            .icon(Icon::new(Lucide::Lock))
-                                            .tooltip("Lock Vault")
-                                            .on_click(cx.listener(|this, _, _, cx| this.lock_vault_now(cx))),
-                                    )
-                                })
-                                .child(
-                                    Button::new("top-settings")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Settings)
-                                        .tooltip("Settings")
-                                        .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-                                ),
-                        ),
-                ),
-            )
-            .when(self.hood_open, |this| this.child(self.render_under_the_hood(cx)))
-            .child(if self_scrolling {
-                div()
-                    .id("main-virtual")
-                    .flex_1()
-                    .min_h_0()
+                v_flex()
                     .size_full()
-                    .child(body)
-                    .into_any_element()
-            } else {
-                div()
-                    .id("main-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(body)
-                    .into_any_element()
+                    .overflow_hidden()
+                    .child(if self_scrolling {
+                        div()
+                            .id("main-virtual")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(body)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("main-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scrollbar()
+                            .child(body)
+                            .into_any_element()
+                    }),
+            )
+            // Floating Translucent Hover-Expand Left Rail (hidden completely on Detail pages!)
+            .when(!is_detail, |stage| {
+                stage.child(self.render_floating_rail(&active_nav, expanded, has_active_jobs, has_job_error, cx))
+            })
+            // Top-Right Floating Bar: Live Acquisitions Pill (whenever active/failed) + ⌘K Glass Pill
+            .when(show_cmdk_pill || jobs_pill.is_some(), |stage| {
+                stage.child(
+                    h_flex()
+                        .absolute()
+                        .top(px(18.))
+                        .right(px(24.))
+                        .items_center()
+                        .gap_2()
+                        .when_some(jobs_pill.clone(), |bar, (pill_text, is_err)| {
+                            bar.child(
+                                h_flex()
+                                    .id("top-acquisitions-pill")
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3p5()
+                                    .py_2()
+                                    .rounded(px(99.))
+                                    .bg(if is_err {
+                                        hsla(0., 0.72, 0.24, 0.88)
+                                    } else {
+                                        hsla(256. / 360., 0.65, 0.20, 0.88)
+                                    })
+                                    .border_1()
+                                    .border_color(if is_err {
+                                        hsla(0., 0.80, 0.56, 0.45)
+                                    } else {
+                                        hsla(256. / 360., 0.85, 0.74, 0.45)
+                                    })
+                                    .shadow_lg()
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.92))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.menu_drawer_open = true;
+                                        this.cmdk_open = false;
+                                        this.refresh_jobs(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(7.))
+                                            .rounded(px(99.))
+                                            .bg(if is_err { rgb(DANGER) } else { rgb(BRAND_HOVER) }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(PEARL))
+                                            .child(pill_text),
+                                    ),
+                            )
+                        })
+                        .when(show_cmdk_pill, |bar| {
+                            bar.child(
+                                h_flex()
+                                    .id("top-cmdk-pill")
+                                    .items_center()
+                                    .gap_2p5()
+                                    .px_3p5()
+                                    .py_2()
+                                    .rounded(px(99.))
+                                    .bg(hsla(228. / 360., 0.24, 0.08, 0.78))
+                                    .border_1()
+                                    .border_color(hsla(0., 0., 1., 0.13))
+                                    .shadow_lg()
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(hsla(228. / 360., 0.24, 0.14, 0.88))
+                                            .border_color(hsla(0., 0., 1., 0.22))
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cmdk_open = true;
+                                        this.menu_drawer_open = false;
+                                        this.hood_open = false;
+                                        this.search.update(cx, |inp, cx| inp.focus(window, cx));
+                                        cx.notify();
+                                    }))
+                                    .child(Icon::new(Lucide::Search).with_size(px(14.)).text_color(rgb(DIM)))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(hsla(0., 0., 1., 0.64))
+                                            .child("Search movies, music, links…"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(6.))
+                                            .bg(hsla(0., 0., 1., 0.09))
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(PEARL))
+                                            .child("⌘K"),
+                                    ),
+                            )
+                        }),
+                )
+            })
+            // Right-Edge 450px Obsidian-Glass Slide-Over Menu & Activity Drawer
+            .when(self.menu_drawer_open, |stage| {
+                stage.child(self.render_menu_drawer(cx))
+            })
+            // Centered 640px Floating Glass Command Island (⌘K)
+            .when(self.cmdk_open, |stage| {
+                stage.child(self.render_cmdk_island(cx))
+            })
+            // Under the Hood Diagnostic Popover
+            .when(self.hood_open, |stage| {
+                stage.child(
+                    div()
+                        .absolute()
+                        .top_4()
+                        .left(px(84.))
+                        .right_4()
+                        .max_w(px(560.))
+                        .child(self.render_under_the_hood(cx)),
+                )
             })
     }
 
-    fn render_network_pill(&self, active_nav: &Room, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = matches!(active_nav, Room::Network(_));
-        let (peers, down_bps, up_bps, online) = match &self.status {
-            Some(st) => (total_peers(st), st.down_bps, st.up_bps, true),
-            None => (0, 0, 0, false),
-        };
-        let peers_txt = if !online {
-            "Network".to_string()
-        } else if peers == 1 {
-            "1 peer".to_string()
+    fn render_floating_rail(
+        &self,
+        active_nav: &Room,
+        expanded: bool,
+        has_active_jobs: bool,
+        has_job_error: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let rail_bg = if expanded {
+            linear_gradient(
+                90.,
+                linear_color_stop(hsla(225. / 360., 0.22, 0.05, 0.96), 0.0),
+                linear_color_stop(hsla(225. / 360., 0.22, 0.05, 0.78), 1.0),
+            )
         } else {
-            format!("{peers} peers")
+            linear_gradient(
+                90.,
+                linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.86), 0.0),
+                linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.0), 1.0),
+            )
         };
-        let rate_badge = if !online {
-            None
-        } else if down_bps > 0 && down_bps >= up_bps {
-            Some(format!("↓ {}", format_rate(down_bps)))
-        } else if up_bps > 0 {
-            Some(format!("↑ {}", format_rate(up_bps)))
-        } else {
-            None
+
+        let (peers, online) = match &self.status {
+            Some(st) => (total_peers(st), true),
+            None => (0, false),
         };
-        let spark_samples: Vec<u64> = self
-            .net_down_hist
-            .iter()
-            .zip(self.net_up_hist.iter())
-            .map(|(d, u)| d.saturating_add(*u))
-            .collect();
-        let show_spark = online && spark_samples.len() >= 2;
-        let dot_color = if !online || peers == 0 {
-            rgb(PEARL)
-        } else {
+        let status_dot_color = if has_job_error {
+            rgb(DANGER)
+        } else if has_active_jobs {
+            rgb(BRAND_HOVER)
+        } else if online && peers > 0 {
             rgb(ACCENT)
+        } else {
+            rgb(DIM)
         };
-        h_flex()
-            .id("top-network-pill")
-            .items_center()
-            .gap_2()
-            .h(px(34.))
-            .px_3()
-            .rounded(px(99.))
-            .bg(if active {
-                hsla(256. / 360., 0.85, 0.72, 0.16)
-            } else {
-                hsla(0., 0., 1., 0.06)
-            })
-            .border_1()
-            .border_color(if active { Hsla::from(rgb(BRAND)) } else { GLASS_BORDER })
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if active || (online && peers > 0) { rgb(PEARL) } else { rgb(DIM) })
-            .cursor_pointer()
-            .hover(|s| s.border_color(rgb(BRAND_HOVER)).bg(rgb(CARD_ELEVATED)).text_color(rgb(INK)))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.open_room(Room::Network(NetworkTab::Globe), cx);
-            }))
-            .child(div().size(px(8.)).rounded(px(99.)).bg(dot_color))
-            .child(peers_txt)
-            .when(show_spark, |pill| {
-                pill.child(
-                    div().w(px(42.)).h(px(16.)).flex_none().child(
-                        canvas(
-                            move |_, _, _| spark_samples.clone(),
-                            move |bounds, data, window, _| paint_pill_sparkline(bounds, &data, window),
-                        )
-                        .size_full(),
-                    ),
+
+        let nav_item = |id: &'static str,
+                        icon: Lucide,
+                        label: &'static str,
+                        is_active: bool,
+                        target: Room,
+                        focus_search: bool,
+                        cx: &mut Context<Self>| {
+            h_flex()
+                .id(id)
+                .relative()
+                .w_full()
+                .h(px(44.))
+                .px_3()
+                .gap_3p5()
+                .items_center()
+                .rounded(px(12.))
+                .bg(if is_active {
+                    hsla(0., 0., 1., 0.12)
+                } else {
+                    transparent_black()
+                })
+                .cursor_pointer()
+                .hover(|s| {
+                    if is_active {
+                        s
+                    } else {
+                        s.bg(hsla(0., 0., 1., 0.07))
+                    }
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_room(target.clone(), cx);
+                    if focus_search {
+                        this.search.update(cx, |inp, cx| inp.focus(window, cx));
+                    }
+                }))
+                // 3px luminous violet left-edge active indicator bar
+                .when(is_active, |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(11.))
+                            .w(px(3.))
+                            .h(px(22.))
+                            .rounded(px(3.))
+                            .bg(rgb(BRAND_HOVER)),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(icon)
+                                .with_size(px(19.))
+                                .text_color(if is_active { rgb(PEARL).into() } else { hsla(0., 0., 1., 0.56) }),
+                        ),
                 )
-            })
-            .when_some(rate_badge, |pill, rate| {
-                pill.child(div().text_color(rgb(DIM)).font_weight(FontWeight::MEDIUM).child(rate))
-            })
+                .when(expanded, |row| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                            .text_color(if is_active { rgb(PEARL).into() } else { hsla(0., 0., 1., 0.72) })
+                            .child(label),
+                    )
+                })
+        };
+
+        v_flex()
+            .id("floating-left-rail")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(if expanded { px(228.) } else { px(68.) })
+            .py_5()
+            .px_2p5()
+            .justify_between()
+            .bg(rail_bg)
+            .when(expanded, |r| r.border_r_1().border_color(hsla(0., 0., 1., 0.08)))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.rail_hovered != *hovered {
+                    this.rail_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            // Top: Glowing Violet-Pearl Orb + PearTube Brand + 4 Primary Rooms
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_6()
+                    .child(
+                        h_flex()
+                            .id("rail-brand-orb")
+                            .w_full()
+                            .h(px(38.))
+                            .px_2p5()
+                            .gap_3()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_room(Room::Home, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(24.))
+                                    .rounded(px(99.))
+                                    .bg(linear_gradient(
+                                        135.,
+                                        linear_color_stop(rgb(PEARL), 0.0),
+                                        linear_color_stop(rgb(BRAND), 1.0),
+                                    ))
+                                    .border_1()
+                                    .border_color(hsla(256. / 360., 0.90, 0.80, 0.55))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(div().size(px(7.)).rounded(px(99.)).bg(hsla(0., 0., 1., 0.92))),
+                            )
+                            .when(expanded, |row| {
+                                row.child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(PEARL))
+                                        .child("PearTube"),
+                                )
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(nav_item(
+                                "nav-home",
+                                Lucide::House,
+                                "Home",
+                                matches!(active_nav, Room::Home),
+                                Room::Home,
+                                false,
+                                cx,
+                            ))
+                            .child(nav_item(
+                                "nav-watch",
+                                Lucide::Film,
+                                "Watch",
+                                matches!(active_nav, Room::Watch(_) | Room::Discover),
+                                Room::Watch(WatchKind::All),
+                                false,
+                                cx,
+                            ))
+                            .child(nav_item(
+                                "nav-listen",
+                                Lucide::Music,
+                                "Listen",
+                                matches!(active_nav, Room::Listen(_)),
+                                Room::Listen(ListenTab::Albums),
+                                false,
+                                cx,
+                            ))
+                            .child(nav_item(
+                                "nav-find",
+                                Lucide::Search,
+                                "Discover & Find",
+                                matches!(active_nav, Room::Search),
+                                Room::Search,
+                                true,
+                                cx,
+                            )),
+                    ),
+            )
+            // Bottom: Single Menu & Settings Pill with live P2P status dot
+            .child(
+                h_flex()
+                    .id("rail-menu-trigger")
+                    .w_full()
+                    .h(px(42.))
+                    .px_3()
+                    .gap_3()
+                    .items_center()
+                    .rounded(px(12.))
+                    .bg(if self.menu_drawer_open {
+                        hsla(256. / 360., 0.85, 0.72, 0.18)
+                    } else {
+                        hsla(0., 0., 1., 0.06)
+                    })
+                    .border_1()
+                    .border_color(if self.menu_drawer_open {
+                        hsla(256. / 360., 0.85, 0.74, 0.40)
+                    } else {
+                        hsla(0., 0., 1., 0.10)
+                    })
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(hsla(0., 0., 1., 0.11))
+                            .border_color(hsla(0., 0., 1., 0.18))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_drawer_open = !this.menu_drawer_open;
+                        if this.menu_drawer_open {
+                            this.cmdk_open = false;
+                            this.refresh_jobs(cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(Lucide::Menu).with_size(px(18.)).text_color(rgb(PEARL)))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(-2.))
+                                    .right(px(-2.))
+                                    .size(px(7.))
+                                    .rounded(px(99.))
+                                    .bg(status_dot_color),
+                            ),
+                    )
+                    .when(expanded, |row| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(PEARL))
+                                .child("Menu & Settings"),
+                        )
+                    }),
+            )
+    }
+
+    fn render_menu_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (peers, down_bps, up_bps, route_lbl, online) = match &self.status {
+            Some(st) => {
+                let r = if st.routes.private_route.peers > 0 {
+                    "Private Routing"
+                } else if st.routes.lan.peers > 0 {
+                    "LAN + P2P"
+                } else {
+                    "Public Swarm"
+                };
+                (total_peers(st), st.down_bps, st.up_bps, r, true)
+            }
+            None => (0, 0, 0, "Connecting…", false),
+        };
+        let casting = self.cast.session.is_some();
+        let active_jobs_count = self.active_job_count();
+        let drawer_job_rows: Vec<AnyElement> = self
+            .jobs
+            .iter()
+            .take(8)
+            .cloned()
+            .map(|job| self.render_job_row(job, "drawer-job", cx).into_any_element())
+            .collect();
+        let channel_sources = self
+            .status
+            .as_ref()
+            .map(|s| s.sources.clone())
+            .unwrap_or_default();
+
+        let stat_box = |label: &'static str, value: String, accent_col: u32| {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .p_3()
+                .gap_1()
+                .rounded(px(14.))
+                .bg(hsla(0., 0., 1., 0.04))
+                .border_1()
+                .border_color(hsla(0., 0., 1., 0.08))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(DIM))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(accent_col))
+                        .truncate()
+                        .child(value),
+                )
+        };
+
+        let menu_row = |id: &'static str,
+                        icon: Lucide,
+                        title: &'static str,
+                        sub: &'static str,
+                        badge: Option<&'static str>,
+                        on_tap: Box<dyn Fn(&mut PearTube, &mut Window, &mut Context<PearTube>)>,
+                        cx: &mut Context<Self>| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_3p5()
+                .py_3()
+                .rounded(px(14.))
+                .bg(hsla(0., 0., 1., 0.03))
+                .border_1()
+                .border_color(hsla(0., 0., 1., 0.06))
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(hsla(0., 0., 1., 0.08))
+                        .border_color(hsla(0., 0., 1., 0.14))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.menu_drawer_open = false;
+                    on_tap(this, window, cx);
+                }))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(34.))
+                                .rounded(px(10.))
+                                .bg(hsla(0., 0., 1., 0.06))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(icon).with_size(px(16.)).text_color(rgb(PEARL))),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(PEARL))
+                                        .child(title),
+                                )
+                                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
+                        ),
+                )
+                .when_some(badge, |r, b| {
+                    r.child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(7.))
+                            .bg(hsla(0., 0., 1., 0.08))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(PEARL))
+                            .child(b),
+                    )
+                })
+        };
+
+        div()
+            .id("menu-drawer-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.42))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.menu_drawer_open = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("menu-drawer-panel")
+                    .absolute()
+                    .top(px(14.))
+                    .bottom(px(14.))
+                    .right(px(14.))
+                    .w(px(440.))
+                    .max_w_full()
+                    .rounded(px(22.))
+                    .bg(hsla(228. / 360., 0.24, 0.07, 0.96))
+                    .border_1()
+                    .border_color(hsla(0., 0., 1., 0.13))
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .px_5()
+                            .py_4()
+                            .border_b_1()
+                            .border_color(hsla(0., 0., 1., 0.08))
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(PEARL))
+                                            .child("Menu & Activity"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .size(px(7.))
+                                                    .rounded(px(99.))
+                                                    .bg(if online && peers > 0 { rgb(ACCENT) } else { rgb(DIM) }),
+                                            )
+                                            .child(div().text_xs().text_color(rgb(DIM)).child(route_lbl)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("menu-drawer-close")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.menu_drawer_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Scrollable Body
+                    .child(
+                        div()
+                            .id("menu-drawer-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .child(
+                                v_flex()
+                                    .p_5()
+                                    .gap_5()
+                                    // Flighty-style 3-stat Swarm Telemetry Card
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2p5()
+                                            .child(stat_box("PEERS", peers.to_string(), if peers > 0 { ACCENT } else { PEARL }))
+                                            .child(stat_box("DOWN", format_rate(down_bps), PEARL))
+                                            .child(stat_box("UP", format_rate(up_bps), BRAND_HOVER)),
+                                    )
+                                    // Live Acquisitions / Downloads section (always accessible)
+                                    .child(
+                                        v_flex()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(rgb(DIM))
+                                                            .child(if active_jobs_count > 0 {
+                                                                format!("ACQUISITIONS ({active_jobs_count} ACTIVE)")
+                                                            } else {
+                                                                "ACQUISITIONS".to_string()
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("drawer-jobs-refresh")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(Icon::new(Lucide::RefreshCw))
+                                                            .label("Refresh")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.refresh_jobs(cx);
+                                                            })),
+                                                    ),
+                                            )
+                                            .when(drawer_job_rows.is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .px_3p5()
+                                                        .py_2p5()
+                                                        .rounded(px(12.))
+                                                        .bg(hsla(0., 0., 1., 0.03))
+                                                        .border_1()
+                                                        .border_color(hsla(0., 0., 1., 0.06))
+                                                        .text_xs()
+                                                        .text_color(rgb(DIM))
+                                                        .child("No active acquisitions. Save from Search or Add from a Link."),
+                                                )
+                                            })
+                                            .when(!drawer_job_rows.is_empty(), |col| col.children(drawer_job_rows)),
+                                    )
+                                    // Channels & User Libraries
+                                    .when(!channel_sources.is_empty(), |col| {
+                                        col.child(
+                                            v_flex()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(DIM))
+                                                        .child("CHANNELS & LIBRARIES"),
+                                                )
+                                                .children(channel_sources.into_iter().enumerate().map(|(i, src)| {
+                                                    let name = self.channel_display_name(&src.key);
+                                                    let count = self
+                                                        .entries
+                                                        .iter()
+                                                        .filter(|e| e.source.eq_ignore_ascii_case(&src.key))
+                                                        .count();
+                                                    let sk = src.key.clone();
+                                                    let seed = sleeve_hash(&src.key);
+                                                    let hue = (seed % 360) as f32 / 360.0;
+                                                    h_flex()
+                                                        .id(SharedString::from(format!("drawer-ch-{i}")))
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_3()
+                                                        .px_3()
+                                                        .py_2p5()
+                                                        .rounded(px(12.))
+                                                        .bg(hsla(0., 0., 1., 0.03))
+                                                        .border_1()
+                                                        .border_color(hsla(0., 0., 1., 0.06))
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(hsla(0., 0., 1., 0.08))
+                                                                .border_color(hsla(0., 0., 1., 0.14))
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.open_channel_library(sk.clone(), cx);
+                                                        }))
+                                                        .child(
+                                                            h_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .items_center()
+                                                                .gap_2p5()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .size(px(32.))
+                                                                        .rounded(px(99.))
+                                                                        .bg(hsla(hue, 0.56, 0.34, 1.0))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .text_xs()
+                                                                        .font_weight(FontWeight::BOLD)
+                                                                        .text_color(rgb(PEARL))
+                                                                        .child(monogram(&name)),
+                                                                )
+                                                                .child(
+                                                                    v_flex()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .gap_0p5()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_sm()
+                                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                                .text_color(rgb(PEARL))
+                                                                                .truncate()
+                                                                                .child(name),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(rgb(DIM))
+                                                                                .child(plural(count, "item", "items")),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            Icon::new(Lucide::ChevronRight)
+                                                                .with_size(px(14.))
+                                                                .text_color(rgb(DIM)),
+                                                        )
+                                                })),
+                                        )
+                                    })
+                                    // Primary Menu Actions
+                                    .child(
+                                        v_flex()
+                                            .gap_2()
+                                            .child(menu_row(
+                                                "drawer-cmdk",
+                                                Lucide::Search,
+                                                "Command Search",
+                                                "Jump to movies, music, links & actions",
+                                                Some("⌘K"),
+                                                Box::new(|this, window, cx| {
+                                                    this.cmdk_open = true;
+                                                    this.search.update(cx, |inp, cx| inp.focus(window, cx));
+                                                    cx.notify();
+                                                }),
+                                                cx,
+                                            ))
+                                            .child(menu_row(
+                                                "drawer-add",
+                                                Lucide::Plus,
+                                                "Add from a Link",
+                                                "YouTube, SoundCloud, Rumble, Bandcamp, or peartube://",
+                                                None,
+                                                Box::new(|this, window, cx| this.open_add_modal(window, cx)),
+                                                cx,
+                                            ))
+                                            .child(menu_row(
+                                                "drawer-cast",
+                                                Lucide::Tv,
+                                                "Cast to TV",
+                                                if casting {
+                                                    "Connected to PearTube TV receiver"
+                                                } else {
+                                                    "Send movies & music to a TV on your LAN"
+                                                },
+                                                if casting { Some("Live") } else { None },
+                                                Box::new(|this, window, cx| this.open_cast_sheet(None, window, cx)),
+                                                cx,
+                                            ))
+                                            .child(menu_row(
+                                                "drawer-network",
+                                                Lucide::Globe,
+                                                "Network & Swarm Globe",
+                                                "Inspect relays, peers, bandwidth & channels",
+                                                None,
+                                                Box::new(|this, _, cx| {
+                                                    this.open_room(Room::Network(NetworkTab::Globe), cx)
+                                                }),
+                                                cx,
+                                            ))
+                                            .child(menu_row(
+                                                "drawer-hood",
+                                                Lucide::Activity,
+                                                "Under the Hood",
+                                                "Live engine logs, P2P routes & diagnostics",
+                                                None,
+                                                Box::new(|this, _, cx| {
+                                                    this.hood_open = !this.hood_open;
+                                                    cx.notify();
+                                                }),
+                                                cx,
+                                            ))
+                                            .when(self.vault.configured && !self.vault.locked, |col| {
+                                                col.child(menu_row(
+                                                    "drawer-lock",
+                                                    Lucide::Lock,
+                                                    "Lock Vault",
+                                                    "Encrypt local media & lock this session",
+                                                    None,
+                                                    Box::new(|this, _, cx| this.lock_vault_now(cx)),
+                                                    cx,
+                                                ))
+                                            })
+                                            .child(menu_row(
+                                                "drawer-settings",
+                                                Lucide::Settings,
+                                                "Settings & Vault",
+                                                "Account sync, devices, sources, relays & storage",
+                                                None,
+                                                Box::new(|this, window, cx| this.open_settings(window, cx)),
+                                                cx,
+                                            )),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    /// Full-bleed Channel / User Library Explorer (`DetailView::Channel(key)`):
+    /// Browse any PearTube user's Movies, TV Shows, Videos, and Music albums in one place.
+    pub fn render_channel_library_detail(&self, channel_key: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self.channel_display_name(channel_key);
+        let source_info = self
+            .status
+            .as_ref()
+            .and_then(|s| s.sources.iter().find(|src| src.key.eq_ignore_ascii_case(channel_key)))
+            .cloned();
+        let is_own = source_info.as_ref().is_some_and(|s| s.primary || s.writable);
+        let role_label = if is_own { "YOUR CHANNEL" } else { "FOLLOWED CHANNEL" };
+
+        let channel_entries: Vec<Entry> = self
+            .entries
+            .iter()
+            .filter(|e| e.source.eq_ignore_ascii_case(channel_key))
+            .cloned()
+            .collect();
+        let ch_cat = build_catalog(&channel_entries);
+
+        let movies_count = ch_cat.movies.len();
+        let series_count = ch_cat.series.len();
+        let clips_count = ch_cat.clips.len();
+        let albums_count = ch_cat.albums.len();
+        let tracks_count = ch_cat.tracks.len();
+        let total_items = channel_entries.len();
+
+        let seed = sleeve_hash(channel_key);
+        let hue = (seed % 360) as f32 / 360.0;
+        let ambient_bg = linear_gradient(
+            180.,
+            linear_color_stop(hsla(hue, 0.52, 0.20, 0.62), 0.0),
+            linear_color_stop(Hsla::from(rgb(BG)), 1.0),
+        );
+
+        let mut summary_parts = Vec::new();
+        if movies_count > 0 {
+            summary_parts.push(plural(movies_count, "movie", "movies"));
+        }
+        if series_count > 0 {
+            summary_parts.push(plural(series_count, "show", "shows"));
+        }
+        if clips_count > 0 {
+            summary_parts.push(plural(clips_count, "video", "videos"));
+        }
+        if albums_count > 0 {
+            summary_parts.push(plural(albums_count, "album", "albums"));
+        } else if tracks_count > 0 {
+            summary_parts.push(plural(tracks_count, "track", "tracks"));
+        }
+        let summary_line = if summary_parts.is_empty() {
+            "No media announced yet · syncing from peers…".to_string()
+        } else {
+            summary_parts.join(" · ")
+        };
+
+        let active_tab = self.channel_tab;
+        let tab_pill = |id: &'static str, lbl: String, target: ChannelLibraryTab, cx: &mut Context<Self>| {
+            let on = active_tab == target;
+            div()
+                .id(id)
+                .px_4()
+                .py_1p5()
+                .rounded(px(99.))
+                .bg(if on { rgb(PEARL).into() } else { hsla(0., 0., 1., 0.06) })
+                .border_1()
+                .border_color(if on { Hsla::from(rgb(PEARL)) } else { hsla(0., 0., 1., 0.10) })
+                .text_xs()
+                .font_weight(if on { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                .text_color(if on { rgb(PEARL_INK) } else { rgb(INK) })
+                .cursor_pointer()
+                .hover(|s| if on { s } else { s.bg(hsla(0., 0., 1., 0.12)).text_color(rgb(PEARL)) })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.channel_tab = target;
+                    cx.notify();
+                }))
+                .child(lbl)
+        };
+
+        let copy_uri = format!("peartube://channel/{channel_key}");
+        let short_key: String = channel_key.chars().take(14).collect();
+
+        let show_movies = matches!(active_tab, ChannelLibraryTab::All | ChannelLibraryTab::Movies) && !ch_cat.movies.is_empty();
+        let show_series = matches!(active_tab, ChannelLibraryTab::All | ChannelLibraryTab::Series) && !ch_cat.series.is_empty();
+        let show_clips = matches!(active_tab, ChannelLibraryTab::All | ChannelLibraryTab::Videos) && !ch_cat.clips.is_empty();
+        let show_music = matches!(active_tab, ChannelLibraryTab::All | ChannelLibraryTab::Music) && !ch_cat.albums.is_empty();
+        let wrap_grid = active_tab != ChannelLibraryTab::All;
+
+        let movies = ch_cat.movies;
+        let series = ch_cat.series;
+        let clips = ch_cat.clips;
+        let albums = ch_cat.albums;
+
+        v_flex()
+            .w_full()
+            .pb_24()
+            .gap_7()
+            // Full-bleed Ambient Channel Hero
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .bg(ambient_bg)
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(20.))
+                            .left(px(48.))
+                            .child(floating_back_pill("channel-detail-back", cx)),
+                    )
+                    .child(
+                        detail_column()
+                            .pt(px(80.))
+                            .pb_6()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_6()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(92.))
+                                            .rounded(px(999.))
+                                            .bg(hsla(hue, 0.62, 0.36, 1.0))
+                                            .border_2()
+                                            .border_color(hsla(0., 0., 1., 0.18))
+                                            .shadow_2xl()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(30.))
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_color(rgb(PEARL))
+                                            .child(monogram(&name)),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(div().size(px(7.)).rounded(px(99.)).bg(rgb(BRAND_HOVER)))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(hsla(0., 0., 1., 0.72))
+                                                            .child(role_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(38.))
+                                                    .line_height(px(42.))
+                                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                                    .text_color(rgb(PEARL))
+                                                    .truncate()
+                                                    .child(name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(hsla(0., 0., 1., 0.72))
+                                                    .child(summary_line),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .pt_1()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .px_2p5()
+                                                            .py_0p5()
+                                                            .rounded(px(99.))
+                                                            .bg(hsla(0., 0., 1., 0.08))
+                                                            .text_xs()
+                                                            .text_color(rgb(DIM))
+                                                            .child(format!("{short_key}…")),
+                                                    )
+                                                    .child(
+                                                        Button::new("ch-copy-link")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(Icon::new(Lucide::Copy))
+                                                            .label("Copy channel link")
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(ClipboardItem::new_string(copy_uri.clone()));
+                                                                this.show_notice("Copied channel link.".into(), cx);
+                                                            })),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+            // Category Tabs + Channel Media Shelves / Grids
+            .child(
+                detail_column()
+                    .gap_7()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(tab_pill("ch-tab-all", format!("All ({total_items})"), ChannelLibraryTab::All, cx))
+                            .when(movies_count > 0, |r| {
+                                r.child(tab_pill("ch-tab-mov", format!("Movies ({movies_count})"), ChannelLibraryTab::Movies, cx))
+                            })
+                            .when(series_count > 0, |r| {
+                                r.child(tab_pill("ch-tab-ser", format!("TV Shows ({series_count})"), ChannelLibraryTab::Series, cx))
+                            })
+                            .when(clips_count > 0, |r| {
+                                r.child(tab_pill("ch-tab-vid", format!("Videos ({clips_count})"), ChannelLibraryTab::Videos, cx))
+                            })
+                            .when(albums_count > 0, |r| {
+                                r.child(tab_pill("ch-tab-mus", format!("Music ({albums_count})"), ChannelLibraryTab::Music, cx))
+                            }),
+                    )
+                    .when(total_items == 0, |col| {
+                        col.child(
+                            v_flex()
+                                .py_12()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(PEARL))
+                                        .child("Waiting for this channel's library"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(DIM))
+                                        .child("Movies, shows, videos, and music announced on this channel appear here automatically."),
+                                ),
+                        )
+                    })
+                    // Movies
+                    .when(show_movies, |col| {
+                        let cards: Vec<AnyElement> = movies
+                            .into_iter()
+                            .map(|tile| {
+                                let tk = tile.key.clone();
+                                let sub = tile.year.clone().unwrap_or_else(|| "Movie".to_string());
+                                v_flex()
+                                    .id(SharedString::from(format!("ch-mov-{}", tile.key)))
+                                    .flex_none()
+                                    .w(px(156.))
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_detail(DetailView::Title(tk.clone()), cx);
+                                    }))
+                                    .child(video_art_with_poster(
+                                        &tile.title,
+                                        None,
+                                        self.video_poster_image(&tile),
+                                        156.,
+                                        234.,
+                                    ))
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).truncate().child(tile.title))
+                                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect();
+                        let rail = if wrap_grid {
+                            h_flex().gap_4().flex_wrap().children(cards).into_any_element()
+                        } else {
+                            h_flex().id("ch-mov-rail").w_full().overflow_x_scroll().gap_4().pb_2().children(cards).into_any_element()
+                        };
+                        col.child(
+                            v_flex()
+                                .gap_3()
+                                .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Movies"))
+                                .child(rail),
+                        )
+                    })
+                    // TV Shows
+                    .when(show_series, |col| {
+                        let cards: Vec<AnyElement> = series
+                            .into_iter()
+                            .map(|tile| {
+                                let tk = tile.key.clone();
+                                let sub = tile.subtitle_line(format_bytes);
+                                v_flex()
+                                    .id(SharedString::from(format!("ch-ser-{}", tile.key)))
+                                    .flex_none()
+                                    .w(px(156.))
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_detail(DetailView::Title(tk.clone()), cx);
+                                    }))
+                                    .child(video_art_with_poster(
+                                        &tile.title,
+                                        Some("Series"),
+                                        self.video_poster_image(&tile),
+                                        156.,
+                                        234.,
+                                    ))
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).truncate().child(tile.title))
+                                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect();
+                        let rail = if wrap_grid {
+                            h_flex().gap_4().flex_wrap().children(cards).into_any_element()
+                        } else {
+                            h_flex().id("ch-ser-rail").w_full().overflow_x_scroll().gap_4().pb_2().children(cards).into_any_element()
+                        };
+                        col.child(
+                            v_flex()
+                                .gap_3()
+                                .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("TV Shows"))
+                                .child(rail),
+                        )
+                    })
+                    // Videos / Clips
+                    .when(show_clips, |col| {
+                        let cards: Vec<AnyElement> = clips
+                            .into_iter()
+                            .map(|tile| {
+                                let tk = tile.key.clone();
+                                let sub = tile.subtitle_line(format_bytes);
+                                v_flex()
+                                    .id(SharedString::from(format!("ch-clip-{}", tile.key)))
+                                    .flex_none()
+                                    .w(px(244.))
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_detail(DetailView::Title(tk.clone()), cx);
+                                    }))
+                                    .child(video_art_with_poster(&tile.title, Some("Video"), None, 244., 138.))
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).truncate().child(tile.title))
+                                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect();
+                        let rail = if wrap_grid {
+                            h_flex().gap_4().flex_wrap().children(cards).into_any_element()
+                        } else {
+                            h_flex().id("ch-clip-rail").w_full().overflow_x_scroll().gap_4().pb_2().children(cards).into_any_element()
+                        };
+                        col.child(
+                            v_flex()
+                                .gap_3()
+                                .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Videos"))
+                                .child(rail),
+                        )
+                    })
+                    // Music Albums
+                    .when(show_music, |col| {
+                        let cards: Vec<AnyElement> = albums
+                            .into_iter()
+                            .map(|alb| {
+                                let ak = alb.key.clone();
+                                let cover = self.album_cover(&alb.artist, &alb.album);
+                                v_flex()
+                                    .id(SharedString::from(format!("ch-alb-{}", alb.key)))
+                                    .flex_none()
+                                    .w(px(156.))
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_detail(DetailView::Album(ak.clone()), cx);
+                                    }))
+                                    .child(album_sleeve_with_cover(alb.hue, alb.seed, &alb.monogram, cover, 156.))
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(INK))
+                                                    .truncate()
+                                                    .child(if alb.album.is_empty() { alb.title } else { alb.album }),
+                                            )
+                                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(alb.artist)),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect();
+                        let rail = if wrap_grid {
+                            h_flex().gap_4().flex_wrap().children(cards).into_any_element()
+                        } else {
+                            h_flex().id("ch-alb-rail").w_full().overflow_x_scroll().gap_4().pb_2().children(cards).into_any_element()
+                        };
+                        col.child(
+                            v_flex()
+                                .gap_3()
+                                .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Music & Albums"))
+                                .child(rail),
+                        )
+                    }),
+            )
+    }
+
+    fn render_cmdk_island(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let raw = self.search.read(cx).value().to_string();
+        let trimmed = raw.trim().to_string();
+        let q_low = trimmed.to_lowercase();
+
+        let matched_videos: Vec<_> = if trimmed.is_empty() {
+            self.catalog
+                .movies
+                .iter()
+                .chain(self.catalog.series.iter())
+                .take(4)
+                .cloned()
+                .collect()
+        } else {
+            self.catalog
+                .movies
+                .iter()
+                .chain(self.catalog.series.iter())
+                .chain(self.catalog.clips.iter())
+                .filter(|v| v.title.to_lowercase().contains(&q_low))
+                .take(5)
+                .cloned()
+                .collect()
+        };
+
+        let matched_albums: Vec<_> = if trimmed.is_empty() {
+            self.catalog.albums.iter().take(3).cloned().collect()
+        } else {
+            self.catalog
+                .albums
+                .iter()
+                .filter(|a| {
+                    a.album.to_lowercase().contains(&q_low) || a.artist.to_lowercase().contains(&q_low)
+                })
+                .take(4)
+                .cloned()
+                .collect()
+        };
+
+        let matched_trending: Vec<_> = if trimmed.is_empty() {
+            self.external_catalog.home_movies.iter().take(4).cloned().collect()
+        } else {
+            self.external_catalog
+                .home_movies
+                .iter()
+                .chain(self.external_catalog.home_series.iter())
+                .filter(|m| m.title.to_lowercase().contains(&q_low))
+                .take(4)
+                .cloned()
+                .collect()
+        };
+
+        let q_for_all = trimmed.clone();
+
+        div()
+            .id("cmdk-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.56))
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(86.))
+            .px_6()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.cmdk_open = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("cmdk-island")
+                    .w(px(640.))
+                    .max_w_full()
+                    .max_h(px(540.))
+                    .rounded(px(22.))
+                    .bg(hsla(228. / 360., 0.24, 0.08, 0.97))
+                    .border_1()
+                    .border_color(hsla(0., 0., 1., 0.15))
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    // Search Input Header
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .px_4()
+                            .py_3p5()
+                            .border_b_1()
+                            .border_color(hsla(0., 0., 1., 0.09))
+                            .child(Icon::new(Lucide::Search).with_size(px(18.)).text_color(rgb(BRAND_HOVER)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.search).cleanable(true).appearance(false)),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .bg(hsla(0., 0., 1., 0.08))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(DIM))
+                                    .child("ESC"),
+                            ),
+                    )
+                    // Results List
+                    .child(
+                        div()
+                            .id("cmdk-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .child(
+                                v_flex()
+                                    .p_3()
+                                    .gap_3()
+                                    // Direct "Search all sources" action when query is typed
+                                    .when(!trimmed.is_empty(), |col| {
+                                        let q_go = q_for_all.clone();
+                                        col.child(
+                                            h_flex()
+                                                .id("cmdk-search-all")
+                                                .items_center()
+                                                .justify_between()
+                                                .px_3p5()
+                                                .py_2p5()
+                                                .rounded(px(12.))
+                                                .bg(hsla(256. / 360., 0.85, 0.72, 0.16))
+                                                .border_1()
+                                                .border_color(hsla(256. / 360., 0.85, 0.74, 0.34))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(hsla(256. / 360., 0.85, 0.72, 0.24)))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.handle_search_enter(&q_go, window, cx);
+                                                }))
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_2p5()
+                                                        .child(Icon::new(Lucide::Search).with_size(px(15.)).text_color(rgb(PEARL)))
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(PEARL))
+                                                                .child(format!("Search movies, music & creators for “{trimmed}”")),
+                                                        ),
+                                                )
+                                                .child(div().text_xs().text_color(rgb(BRAND_HOVER)).child("Enter ↵")),
+                                        )
+                                    })
+                                    // Library Video Matches
+                                    .when(!matched_videos.is_empty(), |col| {
+                                        col.child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(DIM))
+                                                        .child("IN YOUR LIBRARY"),
+                                                )
+                                                .children(matched_videos.into_iter().enumerate().map(|(i, tile)| {
+                                                    let tk = tile.key.clone();
+                                                    h_flex()
+                                                        .id(SharedString::from(format!("cmdk-vid-{i}")))
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .rounded(px(10.))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.cmdk_open = false;
+                                                            this.open_detail(DetailView::Title(tk.clone()), cx);
+                                                        }))
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_2p5()
+                                                                .child(Icon::new(Lucide::Film).with_size(px(15.)).text_color(rgb(DIM)))
+                                                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(PEARL)).child(tile.title.clone())),
+                                                        )
+                                                        .child(div().text_xs().text_color(rgb(DIM)).child(tile.year.clone().unwrap_or_default()))
+                                                })),
+                                        )
+                                    })
+                                    // Library Album Matches
+                                    .when(!matched_albums.is_empty(), |col| {
+                                        col.child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(DIM))
+                                                        .child("ALBUMS"),
+                                                )
+                                                .children(matched_albums.into_iter().enumerate().map(|(i, alb)| {
+                                                    let ak = alb.key.clone();
+                                                    h_flex()
+                                                        .id(SharedString::from(format!("cmdk-alb-{i}")))
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .rounded(px(10.))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.cmdk_open = false;
+                                                            this.open_detail(DetailView::Album(ak.clone()), cx);
+                                                        }))
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_2p5()
+                                                                .child(Icon::new(Lucide::Disc3).with_size(px(15.)).text_color(rgb(DIM)))
+                                                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(PEARL)).child(if alb.album.is_empty() { alb.title } else { alb.album })),
+                                                        )
+                                                        .child(div().text_xs().text_color(rgb(DIM)).child(alb.artist))
+                                                })),
+                                        )
+                                    })
+                                    // Trending Cinema Quick Jump
+                                    .when(!matched_trending.is_empty(), |col| {
+                                        col.child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(DIM))
+                                                        .child("TRENDING CINEMA"),
+                                                )
+                                                .children(matched_trending.into_iter().enumerate().map(|(i, item)| {
+                                                    let imdb = item.imdb_id.clone();
+                                                    let mt = item.media_type.clone();
+                                                    h_flex()
+                                                        .id(SharedString::from(format!("cmdk-tr-{i}")))
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .rounded(px(10.))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.cmdk_open = false;
+                                                            this.open_catalog_title(imdb.clone(), mt.clone(), cx);
+                                                        }))
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_2p5()
+                                                                .child(Icon::new(Lucide::Clapperboard).with_size(px(15.)).text_color(rgb(BRAND_HOVER)))
+                                                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(PEARL)).child(item.title.clone())),
+                                                        )
+                                                        .child(div().text_xs().text_color(rgb(DIM)).child(item.year.map(|y| y.to_string()).unwrap_or_default()))
+                                                })),
+                                        )
+                                    })
+                                    // Quick Commands when query is empty
+                                    .when(trimmed.is_empty(), |col| {
+                                        col.child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(DIM))
+                                                        .child("QUICK ACTIONS"),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .id("cmdk-act-add")
+                                                        .items_center()
+                                                        .gap_2p5()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .rounded(px(10.))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.cmdk_open = false;
+                                                            this.open_add_modal(window, cx);
+                                                        }))
+                                                        .child(Icon::new(Lucide::Plus).with_size(px(15.)).text_color(rgb(DIM)))
+                                                        .child(div().text_sm().text_color(rgb(INK)).child("Add from a Link…")),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .id("cmdk-act-cast")
+                                                        .items_center()
+                                                        .gap_2p5()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .rounded(px(10.))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.cmdk_open = false;
+                                                            this.open_cast_sheet(None, window, cx);
+                                                        }))
+                                                        .child(Icon::new(Lucide::Tv).with_size(px(15.)).text_color(rgb(DIM)))
+                                                        .child(div().text_sm().text_color(rgb(INK)).child("Cast to a TV…")),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .id("cmdk-act-settings")
+                                                        .items_center()
+                                                        .gap_2p5()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .rounded(px(10.))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.cmdk_open = false;
+                                                            this.open_settings(window, cx);
+                                                        }))
+                                                        .child(Icon::new(Lucide::Settings).with_size(px(15.)).text_color(rgb(DIM)))
+                                                        .child(div().text_sm().text_color(rgb(INK)).child("Open Settings & Vault")),
+                                                ),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
     }
 
     /// `Add to library` dialog (Rule 11 & Rule 18) with auto-identification (`ubit`) and live `Adding` jobs list.
@@ -1204,42 +2577,6 @@ impl PearTube {
                             }),
                     ),
             )
-    }
-}
-
-/// Compact rate sparkline painted inside the top-bar Network pill.
-fn paint_pill_sparkline(bounds: Bounds<Pixels>, data: &[u64], window: &mut Window) {
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    if w < 4.0 || h < 4.0 || data.len() < 2 {
-        return;
-    }
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y);
-    let peak = data.iter().copied().max().unwrap_or(0);
-    let top = peak.max(1) as f32;
-    let step = w / (data.len() - 1) as f32;
-    let mut pb = PathBuilder::stroke(px(1.5));
-    for (i, &val) in data.iter().enumerate() {
-        let x = ox + i as f32 * step;
-        let y = if peak == 0 {
-            oy + h - 2.0
-        } else {
-            oy + (h - 2.0) - (val as f32 / top) * (h - 4.0)
-        };
-        if i == 0 {
-            pb.move_to(point(px(x), px(y)));
-        } else {
-            pb.line_to(point(px(x), px(y)));
-        }
-    }
-    if let Ok(path) = pb.build() {
-        let col = if peak == 0 {
-            Hsla::from(rgb(DIM)).opacity(0.45)
-        } else {
-            Hsla::from(rgb(BRAND_HOVER))
-        };
-        window.paint_path(path, col);
     }
 }
 

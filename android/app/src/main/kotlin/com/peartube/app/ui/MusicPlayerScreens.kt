@@ -90,6 +90,7 @@ import com.peartube.app.Entry
 import com.peartube.app.RepeatMode
 import com.peartube.app.StreamSaveState
 import com.peartube.app.TrackItem
+import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
 import com.peartube.app.isSc
 import com.peartube.app.isYt
@@ -241,7 +242,12 @@ fun MiniPlayerDock(
     val saveJobMap by model.streamingSaveJobs.collectAsState()
     val submittingKeys by model.streamingSubmittingKeys.collectAsState()
     val savedKeys by model.streamingSavedKeys.collectAsState()
+    val likedSongs by model.likedSongs.collectAsState()
     val track = state.currentTrack ?: return
+    val trackLiked = remember(track.key, track.title, track.artist, track.externalVideoId, likedSongs) {
+        val id = canonicalSongId(track.title, track.artist, track.key, track.externalVideoId)
+        id.isNotBlank() && likedSongs.any { it.id == id }
+    }
     val saveState = remember(track.key, track.externalVideoId, catalog.allTracks, acquireJobs, saveJobMap, submittingKeys, savedKeys) {
         resolveStreamSaveState(track, catalog, acquireJobs, saveJobMap, submittingKeys, savedKeys)
     }
@@ -393,6 +399,12 @@ fun MiniPlayerDock(
                         )
                     }
                 }
+                LikeSongButton(
+                    liked = trackLiked,
+                    onToggle = { model.toggleLikeTrack(track) },
+                    touchSize = 40.dp,
+                    iconSize = 19.dp,
+                )
                 if (state.buffering && state.playing) {
                     Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(Modifier.size(18.dp), color = Pearl, strokeWidth = 2.dp)
@@ -442,12 +454,6 @@ fun MiniPlayerDock(
                         onClick = { model.music.next() },
                     )
                 }
-                CinemaIcon(
-                    icon = CloseIcon,
-                    description = "Stop music",
-                    tint = Dim,
-                    onClick = { model.music.stopMusic() },
-                )
             }
             LinearProgressIndicator(
                 progress = { progress },
@@ -483,7 +489,15 @@ fun MusicPlayerFullScreen(
     val saveJobMap by model.streamingSaveJobs.collectAsState()
     val submittingKeys by model.streamingSubmittingKeys.collectAsState()
     val savedKeys by model.streamingSavedKeys.collectAsState()
+    val likedSongs by model.likedSongs.collectAsState()
     val track = state.currentTrack
+    val trackLiked = remember(track?.key, track?.title, track?.artist, track?.externalVideoId, likedSongs) {
+        if (track == null) false
+        else {
+            val id = canonicalSongId(track.title, track.artist, track.key, track.externalVideoId)
+            id.isNotBlank() && likedSongs.any { it.id == id }
+        }
+    }
     var scrub by remember { mutableStateOf<Float?>(null) }
     var activeTab by remember { mutableStateOf(MusicSheetTab.NowPlaying) }
     var showTrackInfo by remember { mutableStateOf(false) }
@@ -948,19 +962,31 @@ fun MusicPlayerFullScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Text(
-                            text = track.title,
-                            color = Ink,
-                            fontSize = 20.sp,
-                            lineHeight = 24.sp,
-                            fontFamily = FontFamily.SansSerif,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = (-0.5).sp,
-                            textAlign = TextAlign.Center,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                        )
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Spacer(Modifier.width(44.dp))
+                            Text(
+                                text = track.title,
+                                color = Ink,
+                                fontSize = 20.sp,
+                                lineHeight = 24.sp,
+                                fontFamily = FontFamily.SansSerif,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.5).sp,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            LikeSongButton(
+                                liked = trackLiked,
+                                onToggle = { model.toggleLikeTrack(track) },
+                                touchSize = 44.dp,
+                                iconSize = 22.dp,
+                            )
+                        }
                         if (track.artist.isNotBlank()) {
                             Text(
                                 text = track.artist,

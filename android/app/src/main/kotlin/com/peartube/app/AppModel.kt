@@ -570,6 +570,7 @@ sealed interface Screen {
         val creatorId: String = "",
     ) : Screen
     data object MusicPlayerFull : Screen
+    data object LikedSongs : Screen
     data object Network : Screen
     data object Settings : Screen
     data class Play(val entry: Entry, val startPositionMs: Long? = null) : Screen
@@ -815,6 +816,11 @@ class AppModel(private val app: Application) {
     private val downloadJobs = ConcurrentHashMap<String, Job>()
     private val historyFile = AtomicFile(File(dataDir, "watch-history.json"))
     val watchHistory = MutableStateFlow(loadWatchHistory())
+    private val likedSongsStore = SongCollectionFileStore(File(dataDir, "liked-songs.json"))
+    val likedSongs = MutableStateFlow(likedSongsStore.load())
+    private val recentSongsStore = SongCollectionFileStore(File(dataDir, "recent-songs.json"))
+    val recentSongs = MutableStateFlow(recentSongsStore.load())
+    private var lastRecordedRecentTrackId: String = ""
     val onboardingCompleted = MutableStateFlow(
         loadOnboardingCompleted() || settings.value.hasSources || watchHistory.value.isNotEmpty() || vaultStatus.value.configured,
     )
@@ -1001,10 +1007,88 @@ class AppModel(private val app: Application) {
             applyBackgroundPolicy()
         },
         onStatePersisted = { snapshot ->
+            recordRecentFromSnapshot(snapshot)
             syncMusicStateToAccount(snapshot)
         },
     )
     val musicState: StateFlow<MusicState> = music.state
+
+    private fun recordRecentFromSnapshot(snapshot: MusicState) {
+        val track = snapshot.currentTrack ?: return
+        if (!snapshot.playing && snapshot.positionMs <= 0L) return
+        val record = SavedSongRecord.fromTrackItem(track) ?: return
+        if (record.id == lastRecordedRecentTrackId) return
+        lastRecordedRecentTrackId = record.id
+        val updated = SongCollectionReducer.recordRecent(recentSongs.value, record)
+        recentSongs.value = updated
+        scope.launch(Dispatchers.IO) {
+            recentSongsStore.save(updated)
+        }
+    }
+
+    fun isSongLiked(id: String): Boolean =
+        id.isNotBlank() && likedSongs.value.any { it.id == id }
+
+    fun toggleLikeSong(record: SavedSongRecord): Boolean {
+        val (updated, nowLiked) = SongCollectionReducer.toggleLiked(likedSongs.value, record)
+        likedSongs.value = updated
+        scope.launch(Dispatchers.IO) {
+            likedSongsStore.save(updated)
+        }
+        return nowLiked
+    }
+
+    fun restoreLikedSong(record: SavedSongRecord) {
+        val updated = SongCollectionReducer.restoreLiked(likedSongs.value, record)
+        likedSongs.value = updated
+        scope.launch(Dispatchers.IO) {
+            likedSongsStore.save(updated)
+        }
+    }
+
+    fun toggleLikeTrack(track: TrackItem): Boolean {
+        val record = SavedSongRecord.fromTrackItem(track) ?: return false
+        return toggleLikeSong(record)
+    }
+
+    fun toggleLikeTrackRow(row: TrackRow): Boolean {
+        val record = SavedSongRecord.fromTrackRow(row) ?: return false
+        return toggleLikeSong(record)
+    }
+
+    fun toggleLikeYtmSong(song: YtmSongItem, fallbackArtist: String = ""): Boolean {
+        val record = SavedSongRecord.fromYtmSong(song, fallbackArtist) ?: return false
+        return toggleLikeSong(record)
+    }
+
+    fun toggleLikeSuggestedSong(song: SuggestedSong): Boolean {
+        val record = SavedSongRecord.fromSuggestedSong(song) ?: return false
+        return toggleLikeSong(record)
+    }
+
+    fun playSavedSongsList(
+        songs: List<SavedSongRecord>,
+        startIndex: Int = 0,
+        sourceLabel: String = "Liked Songs",
+        shuffleOn: Boolean? = null,
+    ) {
+        if (songs.isEmpty()) return
+        externalStreamResolveJob?.cancel()
+        val currentCatalog = catalog.value
+        val items = songs.map { it.toPlayableTrackItem(currentCatalog) }
+        music.playTrackList(items, startIndex, sourceLabel, shuffleOn = shuffleOn)
+    }
+
+    fun playSuggestedSongsList(
+        songs: List<SuggestedSong>,
+        startIndex: Int = 0,
+        sourceLabel: String = "Quick Picks",
+        shuffleOn: Boolean? = null,
+    ) {
+        if (songs.isEmpty()) return
+        val records = songs.mapNotNull { SavedSongRecord.fromSuggestedSong(it) }
+        playSavedSongsList(records, startIndex = startIndex, sourceLabel = sourceLabel, shuffleOn = shuffleOn)
+    }
 
     private fun readUiPrefsJson(): JSONObject? = runCatching {
         JSONObject(prefsFile.openRead().bufferedReader().use { it.readText() })

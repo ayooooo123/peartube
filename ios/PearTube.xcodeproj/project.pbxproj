@@ -395,7 +395,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -eu\nexport PATH=\"/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH\"\nnode \"$SRCROOT/prepare.mjs\" \"$PLATFORM_NAME\"";
+			shellScript = "set -eu\nexport PATH=\"$HOME/Library/Application Support/mbx/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH\"\nnode \"$SRCROOT/prepare.mjs\" \"$PLATFORM_NAME\"";
 		};
 /* End PBXShellScriptBuildPhase section */
 

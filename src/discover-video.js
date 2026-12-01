@@ -19,6 +19,7 @@ import {
   resolvePeertubeCreator,
   resolvePeertubeVideo
 } from './discover-platforms.js'
+import { createGuardedHttpsAgent } from './external/http-client.js'
 import { serveHttpProxiedStream } from './external/http-proxy.js'
 import { privateUrlsAllowed } from './ssrf.js'
 import { createVirtualWebmSession } from './virtual-webm.js'
@@ -84,6 +85,7 @@ export function createDiscoverVideo ({
 }) {
   const streamTokens = new Map()
   const subTokens = new Map()
+  let ytDirectFailedAt = 0
 
   function trimMap (map, max) {
     const now = Date.now()
@@ -171,6 +173,7 @@ export function createDiscoverVideo ({
         label: qualityLabelFor(h, Number(mf.fps) || 0, 'MP4'),
         height: h,
         codec: 'h264+aac',
+        directUrl: mf.url,
         streamUrl: registerStream({
           kind: 'http',
           resolved: { url: mf.url, filename: `${videoId || 'video'}.mp4`, sizeBytes: Number(mf.contentLength) || 0 },
@@ -188,6 +191,7 @@ export function createDiscoverVideo ({
         label: 'Audio only',
         height: 0,
         codec: isWebm ? 'opus' : 'aac',
+        directUrl: audioPick.url,
         streamUrl: registerStream({
           kind: 'http',
           resolved: { url: audioPick.url, filename: isWebm ? 'audio.webm' : 'audio.m4a', sizeBytes: Number(audioPick.contentLength) || 0 },
@@ -201,10 +205,10 @@ export function createDiscoverVideo ({
 
   async function refreshYoutubeVirtualUrls (entry) {
     if (!entry.videoId) return null
-    const playerData = await fetchYoutubeInnerTubePlayer(entry.videoId, fetchBytes, { apiBase: youtubeApiBase })
-    const adaptive = Array.isArray(playerData?.streamingData?.adaptiveFormats) ? playerData.streamingData.adaptiveFormats : []
-    const vf = adaptive.find(f => Number(f?.itag) === entry.videoItag && f?.url)
-    const af = adaptive.find(f => Number(f?.itag) === entry.audioItag && f?.url)
+    const fmts = (ytDirectFailedAt && typeof ubitInfo === 'function')
+      ? (await ubitInfo(`https://www.youtube.com/watch?v=${entry.videoId}`, { timeoutMs: 25_000 }))?.formats || []
+      : (await fetchYoutubeInnerTubePlayer(entry.videoId, fetchBytes, { apiBase: youtubeApiBase }))?.streamingData?.adaptiveFormats || []
+    const vf = fmts.find(f => Number(f?.itag ?? f?.id) === entry.videoItag && f?.url), af = fmts.find(f => Number(f?.itag ?? f?.id) === entry.audioItag && f?.url)
     if (vf?.url) entry.videoUrl = vf.url
     if (af?.url) entry.audioUrl = af.url
     return { videoUrl: entry.videoUrl, audioUrl: entry.audioUrl }
@@ -258,7 +262,9 @@ export function createDiscoverVideo ({
         url: chanUrl, channelId: chanId, avatar: nextMeta.avatarUrl ? registerThumb(nextMeta.avatarUrl) : '',
         subscriberText: nextMeta.subscriberText, followed: isFollowed('youtube', chanUrl, creatorId)
       },
-      selectedQuality: picked.id, streamUrl: picked.streamUrl, qualities, chapters, subtitles,
+      selectedQuality: picked.id, streamUrl: picked.streamUrl,
+      ...(picked.directUrl ? { directUrl: picked.directUrl } : {}),
+      qualities, chapters, subtitles,
       related: nextMeta.related.map(r => ({ ...r, inLibrary: inLib(r) })),
       acquireId, inLibrary: inLib({ acquireId, title: vd.title || '' })
     }
@@ -289,25 +295,15 @@ export function createDiscoverVideo ({
       ? await enrichRumbleWatch({ rawUrl, webpageUrl, itemId, baseAuthor, siteOrigin: rumbleSiteOrigin, fetchBytes, ubitInfo, registerThumb, isFollowed, inLib })
       : { creator: { id: '', source: src, name: baseAuthor, handle: '', url: '', channelId: '', avatar: '', subscriberText: '', followed: false }, related: [] }
     return {
-      id: `${src}:${itemId}`,
-      source: src,
-      title: String(info.title || webpageUrl).slice(0, 300),
+      id: `${src}:${itemId}`, source: src, title: String(info.title || webpageUrl).slice(0, 300),
       description: String(info.description || '').slice(0, 8000),
       duration: Number(info.duration) > 0 ? Math.round(Number(info.duration)) : null,
-      uploadDate: String(info.uploadDate || ''),
-      viewCount: null,
-      isLive: Boolean(info.isLive),
-      thumbnail: info.thumbnail ? registerThumb(info.thumbnail) : '',
-      webpageUrl,
-      creator: enriched.creator,
-      selectedQuality: picked.id,
-      streamUrl: picked.streamUrl,
-      qualities,
-      chapters,
-      subtitles,
-      related: enriched.related,
-      acquireId,
-      inLibrary: inLib({ acquireId, title: info.title || '' })
+      uploadDate: String(info.uploadDate || ''), viewCount: null, isLive: Boolean(info.isLive),
+      thumbnail: info.thumbnail ? registerThumb(info.thumbnail) : '', webpageUrl, creator: enriched.creator,
+      selectedQuality: picked.id, streamUrl: picked.streamUrl,
+      ...(picked.directUrl ? { directUrl: picked.directUrl } : {}),
+      qualities, chapters, subtitles, related: enriched.related,
+      acquireId, inLibrary: inLib({ acquireId, title: info.title || '' })
     }
   }
 
@@ -353,7 +349,18 @@ export function createDiscoverVideo ({
     const opts = { quality: String(payload.quality || '').trim(), audioOnly: Boolean(payload.audioOnly) }
     const detected = detectSourceFromInput(rawUrl)
     const source = String(payload.source || detected?.source || '').toLowerCase()
-    if (source === 'youtube' || extractYoutubeVideoId(rawUrl)) return watchYoutube(rawUrl, opts)
+    if (source === 'youtube' || extractYoutubeVideoId(rawUrl)) {
+      const preferUbitYt = !allowPrivateUrls && youtubeApiBase === 'https://www.youtube.com'
+      if (preferUbitYt && typeof ubitInfo === 'function') {
+        // ast-grep-ignore: js-no-empty-catch -- fall back to InnerTube if ubit fails
+        try { return await watchViaUbit(rawUrl, 'youtube', opts) } catch {}
+      }
+      if (typeof ubitInfo === 'function' && Date.now() - ytDirectFailedAt < 1_800_000) return watchViaUbit(rawUrl, 'youtube', opts)
+      try { return await watchYoutube(rawUrl, opts) } catch (err) {
+        if (typeof ubitInfo === 'function') { ytDirectFailedAt = Date.now(); return watchViaUbit(rawUrl, 'youtube', opts) }
+        throw err
+      }
+    }
     if (source === 'rumble' || /rumble\.com/i.test(rawUrl)) {
       const customOrigin = rumbleSiteOrigin !== 'https://rumble.com'
       if (!customOrigin && typeof ubitInfo === 'function') {
@@ -498,9 +505,10 @@ export function createDiscoverVideo ({
         return
       }
     }
+    if (!entry.agent) entry.agent = createGuardedHttpsAgent(allowPrivateUrls)
     return serveHttpProxiedStream({
       resolved: entry.resolved, req, res, cors, allowPrivateUrls,
-      opts: { contentType: entry.contentType || 'video/mp4' }
+      opts: { contentType: entry.contentType || 'video/mp4', agent: entry.agent }
     })
   }
 

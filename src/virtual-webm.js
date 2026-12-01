@@ -2,7 +2,7 @@
 // Combines separate video-only WebM (VP9 720p-4K) and audio-only WebM (Opus) into one
 // seekable Matroska/WebM HTTP byte stream with mid-slice resume and URL refresh.
 import b4a from 'b4a'
-import { openUpstreamStream } from './external/http-client.js'
+import { createGuardedHttpsAgent, openUpstreamStream } from './external/http-client.js'
 
 const ID_EBML = 0x1a45dfa3, ID_SEGMENT = 0x18538067, ID_SEEK_HEAD = 0x114d9b74
 const ID_SEEK = 0x4dbb, ID_SEEK_ID = 0x53ab, ID_SEEK_POS = 0x53ac
@@ -15,10 +15,10 @@ const ID_CHAPTER_UID = 0x73c4, ID_CHAPTER_TIME_START = 0x91, ID_CHAPTER_TIME_END
 const ID_CHAPTER_DISPLAY = 0x80, ID_CHAP_STRING = 0x85, ID_CHAP_LANG = 0x437c
 const ID_CLUSTER = 0x1f43b675, ID_BLOCK_GROUP = 0xa0, ID_BLOCK = 0xa1, ID_SIMPLE_BLOCK = 0xa3
 
-const MAX_VIDEO_SPAN = 1024 * 1024
-const AUDIO_CLUSTER_CACHE_MAX = 16
-const UPSTREAM_TIMEOUT_MS = 20_000
-const RETRY_DELAYS_MS = [200, 600, 1400]
+const MAX_VIDEO_SPAN = 4 * 1024 * 1024
+const AUDIO_CLUSTER_CACHE_MAX = 64
+const UPSTREAM_TIMEOUT_MS = 15_000
+const RETRY_DELAYS_MS = [150, 450, 1000]
 const REFRESH_STATUS = new Set([401, 403, 404, 410])
 const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504])
 
@@ -322,7 +322,7 @@ function readStreamChunks (up, needBytes) {
   })
 }
 
-async function fetchRangeBytes (getUrl, start, end, { headers = {}, allowPrivate = false, openStream = openUpstreamStream, refresh = null } = {}) {
+async function fetchRangeBytes (getUrl, start, end, { headers = {}, allowPrivate = false, openStream = openUpstreamStream, refresh = null, agent = false } = {}) {
   const expected = end - start + 1
   const out = []
   let cursor = start, attempt = 0, refreshed = false
@@ -330,7 +330,7 @@ async function fetchRangeBytes (getUrl, start, end, { headers = {}, allowPrivate
     const url = typeof getUrl === 'function' ? getUrl() : getUrl
     let up
     try {
-      up = await openStream(url, { method: 'GET', headers: { ...headers, range: `bytes=${cursor}-${end}` }, allowPrivate, timeoutMs: UPSTREAM_TIMEOUT_MS })
+      up = await openStream(url, { method: 'GET', headers: { ...headers, range: `bytes=${cursor}-${end}` }, allowPrivate, timeoutMs: UPSTREAM_TIMEOUT_MS, agent })
     } catch (err) {
       if (attempt < RETRY_DELAYS_MS.length) { await sleep(RETRY_DELAYS_MS[attempt++]); continue }
       throw err
@@ -398,6 +398,30 @@ function pipeAttemptToClient (up, res, needBytes) {
   })
 }
 
+async function fetchWebmHeaderAuto (getUrl, totalSize, indexEnd, fetchOpts) {
+  const maxByte = Math.max(0, Number(totalSize) - 1)
+  if (Number(indexEnd) > 0) return fetchRangeBytes(getUrl, 0, Math.min(maxByte, Number(indexEnd)), fetchOpts)
+  const end0 = Math.min(maxByte, 65535), buf = await fetchRangeBytes(getUrl, 0, end0, fetchOpts)
+  let pos = 0, needEnd = end0
+  while (pos < buf.byteLength) {
+    const id = readEbmlId(buf, pos), sz = id && readEbmlSize(buf, pos + id.len)
+    if (!sz) break
+    const dataStart = pos + id.len + sz.len
+    if (id.id === ID_SEGMENT) {
+      for (let p = dataStart; p < buf.byteLength;) {
+        const cid = readEbmlId(buf, p), csz = cid && readEbmlSize(buf, p + cid.len)
+        if (!csz || csz.size < 0 || cid.id === ID_CLUSTER) break
+        const nextP = p + cid.len + csz.len + csz.size
+        if (cid.id === ID_CUES) { needEnd = Math.min(maxByte, nextP - 1); break }
+        p = nextP
+      }
+      break
+    }
+    if (sz.size < 0) break; pos = dataStart + sz.size
+  }
+  return needEnd > end0 ? b4a.concat([buf, await fetchRangeBytes(getUrl, end0 + 1, needEnd, fetchOpts)]) : buf
+}
+
 export async function createVirtualWebmSession ({
   videoUrl, videoSize, videoIndexEnd, audioUrl, audioSize, audioIndexEnd,
   chapters = [], headers = {}, allowPrivate = false, openStream = openUpstreamStream, onRefresh = null
@@ -405,25 +429,17 @@ export async function createVirtualWebmSession ({
   const urls = { video: videoUrl, audio: audioUrl }
   let refreshInFlight = null
   const refresh = typeof onRefresh === 'function' ? () => {
-    if (!refreshInFlight) {
-      refreshInFlight = Promise.resolve(onRefresh()).then(next => {
-        if (next?.videoUrl) urls.video = next.videoUrl
-        if (next?.audioUrl) urls.audio = next.audioUrl
-      }).finally(() => { refreshInFlight = null })
-    }
+    if (!refreshInFlight) refreshInFlight = Promise.resolve(onRefresh()).then(n => { if (n?.videoUrl) urls.video = n.videoUrl; if (n?.audioUrl) urls.audio = n.audioUrl }).finally(() => { refreshInFlight = null })
     return refreshInFlight
   } : null
-  const fetchOpts = { headers, allowPrivate, openStream, refresh }
+  const agent = openStream === openUpstreamStream ? createGuardedHttpsAgent(allowPrivate) : false
+  const fetchOpts = { headers, allowPrivate, openStream, refresh, agent }
   const [vHdr, aHdr] = await Promise.all([
-    fetchRangeBytes(() => urls.video, 0, Number(videoIndexEnd), fetchOpts),
-    fetchRangeBytes(() => urls.audio, 0, Number(audioIndexEnd), fetchOpts)
+    fetchWebmHeaderAuto(() => urls.video, videoSize, videoIndexEnd, fetchOpts),
+    fetchWebmHeaderAuto(() => urls.audio, audioSize, audioIndexEnd, fetchOpts)
   ])
-  const layout = buildVirtualWebmLayout({
-    videoParsed: parseWebmInitAndCues(vHdr, Number(videoSize)),
-    audioParsed: parseWebmInitAndCues(aHdr, Number(audioSize)),
-    chapters
-  })
-  const audioCache = new Map()
+  const layout = buildVirtualWebmLayout({ videoParsed: parseWebmInitAndCues(vHdr, Number(videoSize)), audioParsed: parseWebmInitAndCues(aHdr, Number(audioSize)), chapters })
+  const audioCache = new Map(), audioInFlight = new Map()
 
   function findSegmentIndex (virtOffset) {
     const segs = layout.segments
@@ -440,33 +456,37 @@ export async function createVirtualWebmSession ({
   async function readPatchedAudioCluster (seg) {
     const hit = audioCache.get(seg.upstreamStart)
     if (hit) return hit
-    const raw = await fetchRangeBytes(() => urls.audio, seg.upstreamStart, seg.upstreamStart + seg.size - 1, fetchOpts)
-    const patched = patchAudioClusterTrackNumber(raw, 0x82)
-    audioCache.set(seg.upstreamStart, patched)
-    while (audioCache.size > AUDIO_CLUSTER_CACHE_MAX) audioCache.delete(audioCache.keys().next().value)
-    return patched
+    let pending = audioInFlight.get(seg.upstreamStart)
+    if (!pending) {
+      pending = fetchRangeBytes(() => urls.audio, seg.upstreamStart, seg.upstreamStart + seg.size - 1, fetchOpts).then(raw => {
+        const patched = patchAudioClusterTrackNumber(raw, 0x82)
+        audioCache.set(seg.upstreamStart, patched)
+        while (audioCache.size > AUDIO_CLUSTER_CACHE_MAX) audioCache.delete(audioCache.keys().next().value)
+        return patched
+      }).finally(() => { audioInFlight.delete(seg.upstreamStart) })
+      audioInFlight.set(seg.upstreamStart, pending)
+    }
+    return pending
   }
+
+  const onAbort = res => fn => res.destroyed ? (fn(), null) : (res.once('close', fn), () => res.removeListener('close', fn))
+  const closeUp = up => { up.res?.resume?.(); up.req?.destroy?.() }
 
   async function pipeVideoSlice (sliceStart, sliceEnd, res) {
     let cursor = sliceStart, attempt = 0, refreshed = false
+    const abort = onAbort(res)
     while (cursor <= sliceEnd && !res.destroyed) {
       let up
-      try {
-        up = await openStream(urls.video, { method: 'GET', headers: { ...headers, range: `bytes=${cursor}-${sliceEnd}` }, allowPrivate, timeoutMs: UPSTREAM_TIMEOUT_MS })
-      } catch (err) {
-        if (attempt < RETRY_DELAYS_MS.length && !res.destroyed) { await sleep(RETRY_DELAYS_MS[attempt++]); continue }
+      try { up = await openStream(urls.video, { method: 'GET', headers: { ...headers, range: `bytes=${cursor}-${sliceEnd}` }, allowPrivate, timeoutMs: UPSTREAM_TIMEOUT_MS, agent, onAbort: abort }) }
+      catch (err) {
+        if (res.destroyed || err?.aborted) return
+        if (attempt < RETRY_DELAYS_MS.length) { await sleep(RETRY_DELAYS_MS[attempt++]); continue }
         throw err
       }
-      if (REFRESH_STATUS.has(up.status) && refresh && !refreshed) {
-        up.res?.resume?.(); up.req?.destroy?.(); refreshed = true; await refresh(); continue
-      }
-      if (RETRYABLE_STATUS.has(up.status) && attempt < RETRY_DELAYS_MS.length) {
-        up.res?.resume?.(); up.req?.destroy?.(); await sleep(RETRY_DELAYS_MS[attempt++]); continue
-      }
-      if (up.status < 200 || up.status >= 300) {
-        up.res?.resume?.(); up.req?.destroy?.()
-        throw Object.assign(new Error(`Video upstream answered HTTP ${up.status}`), { status: up.status })
-      }
+      if (res.destroyed) { closeUp(up); return }
+      if (REFRESH_STATUS.has(up.status) && refresh && !refreshed) { closeUp(up); refreshed = true; await refresh(); continue }
+      if (RETRYABLE_STATUS.has(up.status) && attempt < RETRY_DELAYS_MS.length) { closeUp(up); await sleep(RETRY_DELAYS_MS[attempt++]); continue }
+      if (up.status < 200 || up.status >= 300) { closeUp(up); throw Object.assign(new Error(`Video upstream answered HTTP ${up.status}`), { status: up.status }) }
       const { written, err } = await pipeAttemptToClient(up, res, sliceEnd - cursor + 1)
       cursor += written
       if (cursor > sliceEnd || res.destroyed) return

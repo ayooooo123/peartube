@@ -11,18 +11,29 @@ function safeJson (body) {
   try { return JSON.parse(asText(body)) } catch { return null }
 }
 
-export async function searchRumbleCreatorsViaUbit ({ query, siteOrigin, ubitInfo, registerThumb, limit = 8 }) {
-  const info = await ubitInfo(`${siteOrigin}/search/channel?q=${encodeURIComponent(query)}`)
+export async function searchRumbleCreatorsViaUbit ({ query, siteOrigin, ubitInfo, fetchBytes = null, registerThumb, limit = 8 }) {
+  const origin = String(siteOrigin || 'https://rumble.com').replace(/\/+$/, '')
+  let info = null
+  try {
+    info = await ubitInfo(`${origin}/search/channel?q=${encodeURIComponent(query)}`)
+  } catch (err) {
+    void err
+  }
   const list = Array.isArray(info?.entries) ? info.entries : []
   const out = []
+  const seen = new Set()
+  const pushCreator = c => {
+    if (!c?.id || seen.has(c.id)) return
+    seen.add(c.id)
+    out.push(c)
+  }
   for (const e of list.slice(0, limit)) {
     const cid = String(e?.id || '').trim()
     const url = String(e?.url || '').trim()
     if (!cid || !url) continue
     const slug = String(e?.author || '').trim() || cid.split('/')[1] || cid
-    let handle = ''
-    if (slug) handle = slug.startsWith('@') ? slug : `@${slug}`
-    out.push({
+    const handle = slug ? (slug.startsWith('@') ? slug : `@${slug}`) : ''
+    pushCreator({
       id: `rumble:${cid}`,
       source: 'rumble',
       handle,
@@ -35,6 +46,68 @@ export async function searchRumbleCreatorsViaUbit ({ query, siteOrigin, ubitInfo
       followedAt: 0,
       followed: false
     })
+  }
+  if (!out.length && typeof ubitInfo === 'function') {
+    const clean = String(query || '').trim().replace(/^@+/, '')
+    const slug = clean.replace(/[^A-Za-z0-9_-]+/g, '')
+    if (slug.length >= 3 && slug.length <= 48) {
+      const chUrl = `${origin}/c/${slug}`
+      const direct = await ubitInfo(chUrl, { timeoutMs: 6000 }).catch(() => null)
+      const entries = Array.isArray(direct?.entries) ? direct.entries : []
+      if (entries.length) {
+        const display = String(entries[0]?.author || direct?.title || slug).trim().slice(0, 120)
+        const rawThumb = direct?.thumbnail || entries[0]?.thumbnail || ''
+        pushCreator({
+          id: `rumble:c/${slug.toLowerCase()}`,
+          source: 'rumble',
+          handle: `@${slug}`,
+          name: display,
+          url: chUrl,
+          channelId: `c/${slug}`,
+          avatar: rawThumb && registerThumb ? registerThumb(rawThumb) : '',
+          subscriberText: '',
+          verified: false,
+          followedAt: 0,
+          followed: false
+        })
+      }
+    }
+  }
+  if (out.length < 3 && typeof fetchBytes === 'function') {
+    const vids = await ubitInfo(`${origin}/search/video?q=${encodeURIComponent(query)}`, { timeoutMs: 10_000 }).catch(() => null)
+    const sample = []
+    const seenAuthor = new Set()
+    for (const e of (Array.isArray(vids?.entries) ? vids.entries : [])) {
+      const a = String(e?.author || '').trim().toLowerCase()
+      if (!e?.url || !a || seenAuthor.has(a)) continue
+      seenAuthor.add(a)
+      sample.push(e)
+      if (sample.length >= 4) break
+    }
+    const resolved = await Promise.all(sample.map(async e => {
+      const oeUrl = `${origin}/api/Media/oembed.json?url=${encodeURIComponent(e.url)}`
+      const r = await fetchBytes(oeUrl, { timeoutMs: 4000, maxBytes: 128 * 1024, headers: { accept: 'application/json' } }).catch(() => null)
+      if (!r || r.status < 200 || r.status >= 300) return null
+      const oe = safeJson(r.body)
+      const m = /^https?:\/\/(?:www\.|m\.)?rumble\.com\/(c|user)\/([^/?#]+)/i.exec(String(oe?.author_url || '').trim())
+      if (!m) return null
+      const kind = m[1].toLowerCase(), s = m[2], cid = `${kind}/${s}`
+      const thumb = e.thumbnail || oe?.thumbnail_url || ''
+      return {
+        id: `rumble:${cid.toLowerCase()}`,
+        source: 'rumble',
+        handle: `@${s}`,
+        name: String(oe?.author_name || e.author || s).trim().slice(0, 120),
+        url: `${origin}/${cid}`,
+        channelId: cid,
+        avatar: thumb && registerThumb ? registerThumb(thumb) : '',
+        subscriberText: '',
+        verified: false,
+        followedAt: 0,
+        followed: false
+      }
+    }))
+    for (const c of resolved) if (c && out.length < limit) pushCreator(c)
   }
   return out
 }

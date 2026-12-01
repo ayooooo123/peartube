@@ -67,7 +67,8 @@ export function createDevicePairing (ctx, { claimWithSeed = null, claimWithMnemo
               requestId: active.pending.requestId,
               deviceName: active.pending.deviceName,
               sasCode: active.pending.sasCode,
-              channelWriterKey: active.pending.channelWriterKeyHex
+              channelWriterKey: active.pending.channelWriterKeyHex,
+              peerKey: active.pending.candidatePub ? b4a.toString(active.pending.candidatePub, 'hex') : ''
             }
           : null
       } : {}),
@@ -185,6 +186,9 @@ export function createDevicePairing (ctx, { claimWithSeed = null, claimWithMnemo
   function start ({ ttlMs = PAIR_DEFAULT_TTL_MS, deviceName = '' } = {}) {
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) {
       throw new Error('Unlock your vault before adding a device')
+    }
+    if (ctx.channel?.primaryKey && !ctx.channel.channel?.writable && ctx.identity.idVault.channelKey !== ctx.channel.primaryKey) {
+      throw new Error('This device is read-only for this channel — link it from an owner device first')
     }
     endActive('Replaced by a new pairing session')
     const boundedTtl = Math.min(Math.max(15_000, Number(ttlMs) || PAIR_DEFAULT_TTL_MS), 15 * 60_000)

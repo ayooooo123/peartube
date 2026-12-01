@@ -7,6 +7,7 @@ import { page } from './ui.js'
 import { qrSvg } from './qr.js'
 import { mediaInfo, resolutionLabel } from './resolution.js'
 import { handleArtRequest, handleLegacyArtRequest, handleMetaApiRoute } from './meta-http.js'
+import { RECEIVER_HTML, RECEIVER_JS } from './chromecast-receiver.js'
 import { MEDIA_FILE, ipv6Groups, mediaFormat, parseUri, safeEqual } from './protocol.js'
 
 const MAX_BODY = 64 * 1024
@@ -671,6 +672,14 @@ export function createApi (state) {
       if (req.method === 'POST' && path === '/v1/cast/control') return state.cast.castControl(await body(req))
       if (req.method === 'POST' && path === '/v1/cast/stop') return state.cast.castStop(await body(req))
     }
+    if (state.chromecast && path.startsWith('/v1/chromecast/')) {
+      if (req.method === 'GET' && path === '/v1/chromecast/devices') return { devices: state.chromecast.devices() }
+      if (req.method === 'POST' && path === '/v1/chromecast/discover') return { devices: await state.chromecast.discover(await body(req)) }
+      if (req.method === 'GET' && path === '/v1/chromecast/status') return state.chromecast.status()
+      if (req.method === 'POST' && path === '/v1/chromecast/play') return state.chromecast.play(await body(req))
+      if (req.method === 'POST' && path === '/v1/chromecast/control') return state.chromecast.control(await body(req))
+      if (req.method === 'POST' && path === '/v1/chromecast/stop') return state.chromecast.stop()
+    }
     // Stremio v3 Addon endpoints: zero-account plug-and-play P2P streams for Stremio, Omni, and Fusion.
     if (req.method === 'GET' && path === '/manifest.json') {
       return {
@@ -734,6 +743,18 @@ export function createApi (state) {
     if (req.method === 'GET' && url.pathname === '/') {
       res.writeHead(200, { ...CORS, ...ISOLATION, 'cache-control': 'no-cache', 'content-type': 'text/html; charset=utf-8' })
       res.end(page)
+      return
+    }
+    if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/v1/chromecast/receiver') {
+      const buf = Buffer.from(RECEIVER_HTML, 'utf8')
+      res.writeHead(200, { ...CORS, 'content-type': 'text/html; charset=utf-8', 'accept-ranges': 'bytes', 'content-length': String(buf.byteLength), 'cache-control': 'no-store' })
+      res.end(req.method === 'HEAD' ? undefined : buf)
+      return
+    }
+    if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/v1/chromecast/receiver.js') {
+      const buf = Buffer.from(RECEIVER_JS, 'utf8')
+      res.writeHead(200, { ...CORS, 'content-type': 'text/javascript; charset=utf-8', 'accept-ranges': 'bytes', 'content-length': String(buf.byteLength), 'cache-control': 'no-store' })
+      res.end(req.method === 'HEAD' ? undefined : buf)
       return
     }
     if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/ca.crt' && state.tls?.ca) {
@@ -918,7 +939,11 @@ export function createApi (state) {
       if (payload === undefined || payload === null) { status = 404; payload = { error: 'not found' } }
     } catch (err) {
       status = err.status || 400
-      payload = { error: err.message }
+      payload = {
+        error: err.message,
+        ...(Array.isArray(err.formats) ? { formats: err.formats } : {}),
+        ...(err.profile ? { profile: err.profile } : {})
+      }
     }
     // Reads of public state are open to players on other origins; writes and the owner's routes are not.
     const cors = isWrite(req) || ownerPath(url.pathname) ? CORP : CORS
@@ -926,6 +951,7 @@ export function createApi (state) {
     res.end(JSON.stringify(payload))
   }
   const srv = createServer(handle)
+  srv.probeMedia = mediaOf
 
   // One closed or broken client must not stop the others' notifications.
   srv.notify = (event = 'update') => {

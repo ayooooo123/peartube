@@ -12,6 +12,7 @@ import { createAcquirer, publicJob } from '../src/acquire.js'
 import { createApi } from '../src/http.js'
 import { createMirrorHost } from '../src/mirror.js'
 import { createCastController } from '../src/cast.js'
+import { createChromecastController } from '../src/cast-chromecast.js'
 import { createSettings, relayKeyPair } from '../src/settings.js'
 import { createDiscover } from '../src/discover.js'
 import { createExternalStreaming } from '../src/external/manager.js'
@@ -108,6 +109,7 @@ const state = {
   acquirer: null,
   mirror: null,
   cast: null,
+  chromecast: null,
   apiToken: env.PEARTUBE_API_TOKEN || null,
   settings,
   discover: null,
@@ -144,6 +146,10 @@ state.external = createExternalStreaming({
 const apiHttps = state.tls?.cert && state.tls?.key ? createHttpsServer({ cert: state.tls.cert, key: state.tls.key }, (req, res) => api.emit('request', req, res)) : null
 api.once('close', () => apiHttps?.close())
 const apiPort = Number(env.PEARTUBE_API_PORT || API_PORT)
+state.chromecast = createChromecastController({
+  getNode: () => state.node, getLanHost: () => lanHost(), getApiPort: () => apiPort, getDiscover: () => state.discover,
+  ubitInfo: (u, opts) => ubitInfo(u, { configDir: ubitConfigDir, ...opts }), probeMedia: u => api.probeMedia(u), onchange: () => api.notify('chromecast')
+})
 const httpsPort = Number(env.PEARTUBE_HTTPS_PORT ?? 8443)
 const apiHost = env.PEARTUBE_API_HOST || '0.0.0.0'
 api.listen(apiPort, apiHost)
@@ -175,6 +181,7 @@ async function shutdown () {
   let failure = null
   try { await stop() } catch (err) { failure = reasonOf(err) }
   try { await state.external?.close() } catch (err) { failure = failure || reasonOf(err) }
+  try { await state.chromecast?.close() } catch (err) { failure = failure || reasonOf(err) }
   await guardStopped
   if (failure) console.error(JSON.stringify({ msg: 'relay did not stop cleanly', error: failure }))
   process.exit(failure ? 1 : 0)

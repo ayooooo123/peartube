@@ -2,9 +2,14 @@
 // and the local Range stream proxy. Every hop (initial URL and redirects) is checked via src/ssrf.js
 // with `agent: false`, and Authorization/Cookie headers are stripped on cross-origin redirects.
 import { request as httpRequest } from 'node:http'
-import { request as httpsRequest } from 'node:https'
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https'
 import b4a from 'b4a'
 import { checkUrlHost, guardedLookup, privateUrlsAllowed } from '../ssrf.js'
+
+export function createGuardedHttpsAgent (allowPrivate = privateUrlsAllowed()) {
+  if (typeof HttpsAgent !== 'function') return false
+  return new HttpsAgent({ keepAlive: true, maxSockets: 6, keepAliveMsecs: 15_000, lookup: guardedLookup(allowPrivate) })
+}
 
 const DEFAULT_UA = 'PearTube/1.0'
 const MAX_REDIRECTS = 6
@@ -164,7 +169,9 @@ export function openUpstreamStream (url, opts = {}) {
     headers = {},
     timeoutMs = 20_000,
     redirects = 0,
-    allowPrivate = privateUrlsAllowed()
+    allowPrivate = privateUrlsAllowed(),
+    agent = false,
+    onAbort = null
   } = opts
 
   return new Promise((resolve, reject) => {
@@ -177,16 +184,20 @@ export function openUpstreamStream (url, opts = {}) {
       return
     }
     const reqHeaders = { 'user-agent': DEFAULT_UA, accept: '*/*', 'accept-encoding': 'identity', ...headers }
-    const fn = u.protocol === 'https:' ? httpsRequest : httpRequest
+    const isHttps = u.protocol === 'https:'
+    const fn = isHttps ? httpsRequest : httpRequest
+    const useAgent = isHttps && agent ? agent : false
     let settled = false
+    let cleanupAbort = null
     const done = (err, val) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      cleanupAbort?.()
       if (err) reject(err)
       else resolve(val)
     }
-    const req = fn(u, { method, headers: reqHeaders, agent: false, lookup: guardedLookup(allowPrivate) }, res => {
+    const req = fn(u, { method, headers: reqHeaders, agent: useAgent, lookup: guardedLookup(allowPrivate) }, res => {
       const code = res.statusCode || 0
       if (code >= 300 && code < 400 && res.headers.location && redirects < MAX_REDIRECTS) {
         res.resume?.()
@@ -201,6 +212,11 @@ export function openUpstreamStream (url, opts = {}) {
       }
       done(null, { req, res, url: u.href, status: code, headers: res.headers })
     })
+    if (typeof onAbort === 'function') {
+      cleanupAbort = onAbort(() => {
+        req.destroy(Object.assign(new Error('Client aborted'), { status: 499, aborted: true }))
+      })
+    }
     const timer = setTimeout(() => {
       req.destroy(Object.assign(new Error('Upstream stream timed out'), { status: 504 }))
     }, timeoutMs)

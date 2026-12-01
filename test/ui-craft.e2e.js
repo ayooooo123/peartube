@@ -423,15 +423,15 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     for (const route of ['#home', '#search']) {
       await evaluate(`location.hash = ${JSON.stringify(route)}; true`)
       await waitFor(route === '#home' ? `!$('tab-home').hidden` : `!$('tab-search').hidden`, `opened ${route} for status-pill check`)
-      await evaluate(`(() => {
-        S.status = Object.assign({}, S.status, { peers: 128, routes: { lan: { peers: 8 }, public: { peers: 112 }, private: { peers: 8 } } })
-        renderNetPill()
-        $('pills').replaceChildren(h('span', { class: 'pill warn' }, 'The relay cannot be reached'))
-        return true
-      })()`)
       for (const width of [701, 768, 820, 861, 900]) {
         await send('Emulation.setDeviceMetricsOverride', { width, height: 720, deviceScaleFactor: 1, mobile: false })
         await waitFor(`window.innerWidth === ${width}`, `viewport ${width}px on ${route} with status pill`)
+        await evaluate(`(() => {
+          S.status = Object.assign({}, S.status, { peers: 128, routes: { lan: { peers: 8 }, public: { peers: 112 }, private: { peers: 8 } } })
+          renderNetPill()
+          $('pills').replaceChildren(h('span', { class: 'pill warn' }, 'The relay cannot be reached'))
+          return true
+        })()`)
         const bar = await measureBar()
         assert.equal(bar.visible, true, `#srcInput visible on ${route} with status pill at ${width}px`)
         assert.equal(bar.pillsVisible, true, `status pill visible on ${route} at ${width}px`)

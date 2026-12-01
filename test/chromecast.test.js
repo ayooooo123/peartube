@@ -570,3 +570,59 @@ test('HTTP routes /v1/chromecast/* enforce owner guard, serve CAF receiver, and 
   assert.equal(stopRes.status, 200)
   assert.equal((await stopRes.json()).ok, true)
 })
+
+test('source-resolver accepts container="hls" with empty codec strings on 4K and cast-chromecast resolves /v1/discover/stream token metadata', async () => {
+  const rmbHls = resolveForDevice({
+    formats: [{ url: 'https://cdn.example/chunklist.m3u8', container: 'hls', vcodec: '', acodec: '', hls: true, height: 1080 }]
+  }, PROFILES.chromecastUltra4k)
+  assert.equal(rmbHls.error, undefined)
+  assert.equal(rmbHls.container, 'ts')
+  assert.equal(rmbHls.codec, 'h264')
+  assert.equal(rmbHls.audioCodec, 'aac')
+
+  const token = 'a'.repeat(48)
+  let loadedUrl = ''
+  const cc = createChromecastController({
+    getLanHost: () => '192.168.8.10',
+    getApiPort: () => 8174,
+    getDiscover: () => ({
+      describeStreamToken: tok => tok === token ? {
+        url: 'https://cdn.example/video.mp4',
+        streamUrl: `/v1/discover/stream/${token}`,
+        container: 'mp4',
+        video: 'h264',
+        audio: 'aac',
+        height: 720,
+        hls: false,
+        contentType: 'video/mp4'
+      } : null
+    }),
+    createClient: opts => new MockCastClient(opts, {
+      onSend (client, { namespace }) {
+        if (namespace === NS.DASHCAST) {
+          setImmediate(() => {
+            client.emit('message', {
+              namespace: NS.PROBE,
+              payload: { type: 'ready', capabilities: { ua: 'Mozilla/5.0 Chrome/90.0.4430.225 CrKey/1.56.500000' } }
+            })
+          })
+        }
+      },
+      onRequest (_client, { namespace, payload }) {
+        if (namespace === NS.RECEIVER && payload.type === 'GET_STATUS') {
+          return { type: 'RECEIVER_STATUS', requestId: payload.requestId, status: { applications: [{ appId: APP.DASHCAST, sessionId: 's1', transportId: 't1' }] } }
+        }
+        if (namespace === NS.MEDIA && payload.type === 'LOAD') {
+          loadedUrl = payload.media?.contentUrl || payload.media?.contentId || ''
+          return { type: 'MEDIA_STATUS', requestId: payload.requestId, status: [{ mediaSessionId: 1, playerState: 'PLAYING', currentTime: 0 }] }
+        }
+        return { type: 'OK', requestId: payload.requestId }
+      }
+    })
+  })
+  const res = await cc.play({ host: '192.168.8.55', url: `http://127.0.0.1:8174/v1/discover/stream/${token}`, title: 'Token Video' })
+  assert.equal(res.ok, true)
+  assert.equal(res.status.active, true)
+  assert.equal(loadedUrl, `http://192.168.8.10:8174/v1/discover/stream/${token}`)
+  await cc.stop()
+})

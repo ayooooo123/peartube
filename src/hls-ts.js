@@ -157,6 +157,115 @@ async function serveUnbounded (segments, opts, req, res, cors) {
   if (!res.destroyed) res.end()
 }
 
+function audioTrackScore (f) {
+  let score = 0
+  const track = f?.audioTrack
+  const trackId = String(track?.id || '').toLowerCase()
+  const display = String(track?.displayName || f?.formatNote || f?.note || '').toLowerCase()
+  const lang = String(f?.lang || f?.language || '').toLowerCase()
+  if (track?.audioIsDefault === true || f?.isDefault === true) score += 1000
+  if (/\boriginal\b|\borig\b/.test(display) || /orig/.test(lang) || trackId.endsWith('.4')) score += 500
+  if (/\bdubbed\b|\bdescriptive\b/.test(display)) score -= 400
+  else if (track?.audioIsDefault === false && !trackId.endsWith('.4') && !/\boriginal\b/.test(display)) score -= 250
+  if (!track && !lang) score += 200
+  if (/^en\b/.test(lang) || /^en\b/.test(trackId) || /\benglish\b/.test(display)) score += 100
+  return score
+}
+
+function describeStreamEntry (entry, token) {
+  if (!entry) return null
+  const streamUrl = `/v1/discover/stream/${token}`
+  if (entry.kind === 'virtual-webm') {
+    return { streamUrl, container: 'webm', video: 'vp9', audio: 'opus', height: Number(entry.height) || 0, hls: false, contentType: 'video/webm' }
+  }
+  if (entry.kind === 'hls-ts') {
+    return { url: entry.directUrl || entry.playlistUrl || streamUrl, streamUrl, container: 'ts', video: 'h264', audio: 'aac', height: Number(entry.height) || 0, hls: true, contentType: 'application/x-mpegURL' }
+  }
+  const ct = String(entry.contentType || 'video/mp4').toLowerCase()
+  const isAudio = ct.startsWith('audio/'), isWebm = ct.includes('webm')
+  let video = isWebm ? 'vp9' : 'h264'
+  if (isAudio) video = 'none'
+  return { url: entry.directUrl || entry.resolved?.url || streamUrl, streamUrl, container: isWebm ? 'webm' : 'mp4', video, audio: isWebm ? 'opus' : 'aac', height: Number(entry.height) || 0, hls: false, contentType: entry.contentType || 'video/mp4' }
+}
+
+function buildRangeRequestTarget (rawUrl, start, end) {
+  try {
+    const u = new URL(rawUrl)
+    if (u.hostname.endsWith('.googlevideo.com') && u.pathname.includes('/videoplayback')) {
+      u.searchParams.set('range', `${start}-${end}`)
+      return { url: u.toString(), useQueryRange: true }
+    }
+  } catch (err) {
+    void err
+  }
+  return { url: rawUrl, useQueryRange: false }
+}
+
+function readStreamChunks (up, needBytes, onAbort = null) {
+  return new Promise(resolve => {
+    const parts = []
+    let got = 0, err = null, settled = false
+    const finish = () => { if (!settled) { settled = true; if (unsub) unsub(); resolve({ buf: b4a.concat(parts), got, err }) } }
+    const unsub = typeof onAbort === 'function' ? onAbort(() => { err = Object.assign(new Error('Aborted'), { aborted: true }); up.req?.destroy?.(); finish() }) : null
+    up.res.on('data', chunk => {
+      if (settled) return
+      const take = Math.min(chunk.byteLength, needBytes - got)
+      if (take > 0) { parts.push(take === chunk.byteLength ? chunk : chunk.subarray(0, take)); got += take }
+      if (got >= needBytes) { up.req?.destroy?.(); finish() }
+    })
+    up.res.once('error', e => { err = e; finish() })
+    up.res.once('end', finish)
+    up.res.once('close', finish)
+  })
+}
+
+async function fetchRangeBytes (getUrl, start, end, { headers = {}, allowPrivate = false, openStream = openUpstreamStream, refresh = null, agent = false, onAbort = null, timeoutMs = 15_000 } = {}) {
+  const expected = end - start + 1, out = []
+  const refreshSt = new Set([401, 403, 404, 410]), retrySt = new Set([408, 425, 429, 500, 502, 503, 504])
+  let cursor = start, attempt = 0, refreshed = false
+  while (cursor <= end) {
+    const { url, useQueryRange } = buildRangeRequestTarget(typeof getUrl === 'function' ? getUrl() : getUrl, cursor, end)
+    const reqHeaders = useQueryRange ? { ...headers } : { ...headers, range: `bytes=${cursor}-${end}` }
+    let up
+    try { up = await openStream(url, { method: 'GET', headers: reqHeaders, allowPrivate, timeoutMs, agent, onAbort }) }
+    catch (err) {
+      if (err?.aborted) throw err
+      if (attempt < RETRY_DELAYS_MS.length) { await sleep(RETRY_DELAYS_MS[attempt++]); continue }
+      throw err
+    }
+    if (refreshSt.has(up.status) && refresh && !refreshed) { up.res?.resume?.(); up.req?.destroy?.(); refreshed = true; await refresh(); continue }
+    if (retrySt.has(up.status) && attempt < RETRY_DELAYS_MS.length) { up.res?.resume?.(); up.req?.destroy?.(); await sleep(RETRY_DELAYS_MS[attempt++]); continue }
+    if (up.status < 200 || up.status >= 300 || (cursor > 0 && !useQueryRange && up.status === 200)) {
+      up.res?.resume?.(); up.req?.destroy?.()
+      if (cursor > 0 && !useQueryRange && up.status === 200 && attempt < RETRY_DELAYS_MS.length) { await sleep(RETRY_DELAYS_MS[attempt++]); continue }
+      throw Object.assign(new Error(`Upstream answered HTTP ${up.status}`), { status: up.status })
+    }
+    const { buf, got, err } = await readStreamChunks(up, end - cursor + 1, onAbort)
+    if (err?.aborted) throw err
+    if (got > 0) { out.push(buf); cursor += got }
+    if (cursor > end) break
+    if (attempt < RETRY_DELAYS_MS.length) { await sleep(RETRY_DELAYS_MS[attempt++]); continue }
+    throw err || new Error(`Upstream truncated (${cursor - start}/${expected} bytes)`)
+  }
+  return b4a.concat(out)
+}
+
+function pickPreferredAudio (list) {
+  if (!Array.isArray(list) || !list.length) return null
+  let best = list[0]
+  let bestScore = audioTrackScore(best)
+  let bestBr = Number(best?.averageBitrate || best?.bitrate || best?.tbr) || 0
+  for (let i = 1; i < list.length; i++) {
+    const cur = list[i]
+    const sc = audioTrackScore(cur)
+    const br = Number(cur?.averageBitrate || cur?.bitrate || cur?.tbr) || 0
+    if (sc > bestScore || (sc === bestScore && br > bestBr)) {
+      best = cur; bestScore = sc; bestBr = br
+    }
+  }
+  return best
+}
+
 function buildUbitQualities (info, registerStream, qualityLabelFor) {
   const rawFormats = Array.isArray(info?.formats) ? info.formats : []
   const isTimeline = f => String(f?.id || '').toLowerCase().startsWith('timeline-')
@@ -165,12 +274,14 @@ function buildUbitQualities (info, registerStream, qualityLabelFor) {
   const directMuxed = rawFormats.filter(f => f?.url && !isTimeline(f) && !isHls(f) && f.vcodec !== 'none' && f.acodec !== 'none').sort(byHeight)
   const hlsMuxed = rawFormats.filter(f => f?.url && !isTimeline(f) && isHls(f) && f.vcodec !== 'none' && f.acodec !== 'none').sort(byHeight)
   const audioFmts = rawFormats.filter(f => f?.url && !isTimeline(f) && !isHls(f) && f.vcodec === 'none' && f.acodec !== 'none')
-    .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))
-  const webmAudio = audioFmts.find(f => f.ext === 'webm' && Number(f.filesize) > 0)
+    .sort((a, b) => (audioTrackScore(b) - audioTrackScore(a)) || ((Number(b.bitrate) || 0) - (Number(a.bitrate) || 0)))
+  const webmAudio = pickPreferredAudio(audioFmts.filter(f => f.ext === 'webm' && Number(f.filesize) > 0))
   const webmVideos = webmAudio
     ? rawFormats.filter(f => f?.url && !isTimeline(f) && !isHls(f) && f.ext === 'webm' && f.vcodec !== 'none' && f.acodec === 'none' && Number(f.filesize) > 0 && Number(f.height) > 0).sort(byHeight)
     : []
   const seen = new Set()
+  const seenMp4 = new Set()
+  const seenHls = new Set()
   const qualities = []
   for (const f of webmVideos) {
     const h = Number(f.height) || 0
@@ -181,31 +292,45 @@ function buildUbitQualities (info, registerStream, qualityLabelFor) {
       streamUrl: registerStream({
         kind: 'virtual-webm', videoId: String(info.id || ''), videoItag: Number(f.id) || 0, audioItag: Number(webmAudio.id) || 0,
         videoUrl: f.url, videoSize: Number(f.filesize), videoIndexEnd: 0,
-        audioUrl: webmAudio.url, audioSize: Number(webmAudio.filesize), audioIndexEnd: 0, chapters: [], headers: {}
+        audioUrl: webmAudio.url, audioSize: Number(webmAudio.filesize), audioIndexEnd: 0, chapters: [], headers: {},
+        height: h
       })
     })
   }
   for (const f of directMuxed) {
     const h = Number(f.height) || 720
-    if (seen.has(h)) continue
-    seen.add(h)
     const ext = f.ext === 'webm' ? 'webm' : 'mp4'
+    if (ext === 'webm' && seen.has(h)) continue
+    if (ext === 'mp4' && seenMp4.has(h)) continue
+    if (ext === 'mp4') seenMp4.add(h)
+    const id = seen.has(h) ? `${h}p-mp4` : `${h}p`
+    seen.add(h)
     const resolved = { url: f.url, filename: `${info.id || 'video'}.${ext}`, sizeBytes: Number(f.filesize) || 0 }
-    qualities.push({ id: `${h}p`, label: qualityLabelFor(h, Number(f.fps) || 0), height: h, codec: ext, directUrl: f.url, streamUrl: registerStream({ kind: 'http', resolved, contentType: ext === 'webm' ? 'video/webm' : 'video/mp4', headers: {} }) })
+    const codec = ext === 'mp4' ? 'h264+aac' : 'vp9+opus'
+    const label = id.endsWith('-mp4') ? qualityLabelFor(h, Number(f.fps) || 0, 'MP4') : qualityLabelFor(h, Number(f.fps) || 0)
+    qualities.push({
+      id, label, height: h, codec, directUrl: f.url,
+      streamUrl: registerStream({ kind: 'http', resolved, contentType: ext === 'webm' ? 'video/webm' : 'video/mp4', headers: {}, height: h, directUrl: f.url })
+    })
   }
   for (const f of hlsMuxed) {
     const h = Number(f.height) || 720
-    if (seen.has(h)) continue
+    if (seenHls.has(h)) continue
+    seenHls.add(h)
+    const id = seen.has(h) ? `${h}p-hls` : `${h}p`
     seen.add(h)
-    qualities.push({ id: `${h}p`, label: qualityLabelFor(h, Number(f.fps) || 0), height: h, codec: 'mpegts', streamUrl: registerStream({ kind: 'hls-ts', playlistUrl: f.url, headers: {} }) })
+    qualities.push({
+      id, label: qualityLabelFor(h, Number(f.fps) || 0), height: h, codec: 'mpegts', directUrl: f.url,
+      streamUrl: registerStream({ kind: 'hls-ts', playlistUrl: f.url, headers: {}, height: h, directUrl: f.url })
+    })
   }
   qualities.sort((a, b) => (b.height || 0) - (a.height || 0))
   if (audioFmts[0]) {
-    const m4aHi = audioFmts.find(f => (f.ext === 'm4a' || f.ext === 'mp4') && (Number(f.bitrate) || 0) >= 96_000)
+    const m4aHi = pickPreferredAudio(audioFmts.filter(f => (f.ext === 'm4a' || f.ext === 'mp4') && (Number(f.bitrate) || 0) >= 96_000))
     const af = m4aHi || audioFmts[0]
     const ext = af.ext || 'm4a'
     const resolved = { url: af.url, filename: `${info.id || 'audio'}.${ext}`, sizeBytes: Number(af.filesize) || 0 }
-    qualities.push({ id: 'audio', label: 'Audio only', height: 0, codec: ext, directUrl: af.url, streamUrl: registerStream({ kind: 'http', resolved, contentType: ext === 'webm' ? 'audio/webm' : 'audio/mp4', headers: {} }) })
+    qualities.push({ id: 'audio', label: 'Audio only', height: 0, codec: ext, directUrl: af.url, streamUrl: registerStream({ kind: 'http', resolved, contentType: ext === 'webm' ? 'audio/webm' : 'audio/mp4', headers: {}, directUrl: af.url }) })
   }
   return qualities
 }
@@ -249,4 +374,4 @@ async function createHlsTsSession ({ playlistUrl, headers = {}, allowPrivate = f
   return { segments, totalSize, serve }
 }
 
-export { buildUbitQualities, createHlsTsSession, parseHlsTsSegments }
+export { audioTrackScore, buildRangeRequestTarget, buildUbitQualities, createHlsTsSession, describeStreamEntry, fetchRangeBytes, parseHlsTsSegments, pickPreferredAudio }

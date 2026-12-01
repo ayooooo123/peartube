@@ -23,7 +23,7 @@ import { createGuardedHttpsAgent } from './external/http-client.js'
 import { serveHttpProxiedStream } from './external/http-proxy.js'
 import { privateUrlsAllowed } from './ssrf.js'
 import { createVirtualWebmSession } from './virtual-webm.js'
-import { buildUbitQualities, createHlsTsSession } from './hls-ts.js'
+import { buildUbitQualities, createHlsTsSession, describeStreamEntry, pickPreferredAudio } from './hls-ts.js'
 import { enrichRumbleWatch } from './discover-rumble.js'
 
 const TOKEN_TTL_MS = 4 * 60 * 60 * 1000
@@ -125,12 +125,14 @@ export function createDiscoverVideo ({
     const headers = { 'user-agent': YT_ANDROID_UA }
 
     const bestAudioWebm = WEBM_AUDIO_ITAGS
-      .map(id => adaptive.find(f => f?.itag === id && f?.url && f?.indexRange?.end && Number(f?.contentLength) > 0))
+      .map(id => pickPreferredAudio(adaptive.filter(f => Number(f?.itag) === id && f?.url && f?.indexRange?.end && Number(f?.contentLength) > 0)))
       .find(Boolean)
-    const bestAudioM4a = adaptive.find(f => f?.itag === 140 && f?.url) || adaptive.find(f => /^audio\/mp4/i.test(f?.mimeType || '') && f?.url)
+    const bestAudioM4a = pickPreferredAudio(adaptive.filter(f => Number(f?.itag) === 140 && f?.url)) ||
+      pickPreferredAudio(adaptive.filter(f => /^audio\/mp4/i.test(f?.mimeType || '') && f?.url))
 
     const qualities = []
     const seenHeights = new Set()
+    const seenMp4Heights = new Set()
 
     if (bestAudioWebm) {
       const webmVideos = adaptive
@@ -141,23 +143,12 @@ export function createDiscoverVideo ({
         if (!h || seenHeights.has(h)) continue
         seenHeights.add(h)
         qualities.push({
-          id: `${h}p`,
-          label: qualityLabelFor(h, Number(vf.fps) || 0),
-          height: h,
-          codec: 'vp9+opus',
+          id: `${h}p`, label: qualityLabelFor(h, Number(vf.fps) || 0), height: h, codec: 'vp9+opus',
           streamUrl: registerStream({
-            kind: 'virtual-webm',
-            videoId,
-            videoItag: Number(vf.itag),
-            audioItag: Number(bestAudioWebm.itag),
-            videoUrl: vf.url,
-            videoSize: Number(vf.contentLength),
-            videoIndexEnd: Number(vf.indexRange.end),
-            audioUrl: bestAudioWebm.url,
-            audioSize: Number(bestAudioWebm.contentLength),
-            audioIndexEnd: Number(bestAudioWebm.indexRange.end),
-            chapters,
-            headers
+            kind: 'virtual-webm', videoId, videoItag: Number(vf.itag), audioItag: Number(bestAudioWebm.itag),
+            videoUrl: vf.url, videoSize: Number(vf.contentLength), videoIndexEnd: Number(vf.indexRange.end),
+            audioUrl: bestAudioWebm.url, audioSize: Number(bestAudioWebm.contentLength), audioIndexEnd: Number(bestAudioWebm.indexRange.end),
+            chapters, headers, height: h
           })
         })
       }
@@ -166,19 +157,15 @@ export function createDiscoverVideo ({
     for (const mf of muxed) {
       if (!mf?.url) continue
       const h = Number(mf.height) || 360
-      if (seenHeights.has(h)) continue
+      if (seenMp4Heights.has(h)) continue
+      seenMp4Heights.add(h)
+      const id = seenHeights.has(h) ? `${h}p-mp4` : `${h}p`
       seenHeights.add(h)
       qualities.push({
-        id: `${h}p`,
-        label: qualityLabelFor(h, Number(mf.fps) || 0, 'MP4'),
-        height: h,
-        codec: 'h264+aac',
-        directUrl: mf.url,
+        id, label: qualityLabelFor(h, Number(mf.fps) || 0, 'MP4'), height: h, codec: 'h264+aac', directUrl: mf.url,
         streamUrl: registerStream({
-          kind: 'http',
-          resolved: { url: mf.url, filename: `${videoId || 'video'}.mp4`, sizeBytes: Number(mf.contentLength) || 0 },
-          contentType: 'video/mp4',
-          headers
+          kind: 'http', resolved: { url: mf.url, filename: `${videoId || 'video'}.mp4`, sizeBytes: Number(mf.contentLength) || 0 },
+          contentType: 'video/mp4', headers, height: h, directUrl: mf.url
         })
       })
     }
@@ -187,16 +174,10 @@ export function createDiscoverVideo ({
     if (audioPick?.url) {
       const isWebm = /webm/i.test(audioPick.mimeType || '')
       qualities.push({
-        id: 'audio',
-        label: 'Audio only',
-        height: 0,
-        codec: isWebm ? 'opus' : 'aac',
-        directUrl: audioPick.url,
+        id: 'audio', label: 'Audio only', height: 0, codec: isWebm ? 'opus' : 'aac', directUrl: audioPick.url,
         streamUrl: registerStream({
-          kind: 'http',
-          resolved: { url: audioPick.url, filename: isWebm ? 'audio.webm' : 'audio.m4a', sizeBytes: Number(audioPick.contentLength) || 0 },
-          contentType: isWebm ? 'audio/webm' : 'audio/mp4',
-          headers
+          kind: 'http', resolved: { url: audioPick.url, filename: isWebm ? 'audio.webm' : 'audio.m4a', sizeBytes: Number(audioPick.contentLength) || 0 },
+          contentType: isWebm ? 'audio/webm' : 'audio/mp4', headers, directUrl: audioPick.url
         })
       })
     }
@@ -208,7 +189,8 @@ export function createDiscoverVideo ({
     const fmts = (ytDirectFailedAt && typeof ubitInfo === 'function')
       ? (await ubitInfo(`https://www.youtube.com/watch?v=${entry.videoId}`, { timeoutMs: 25_000 }))?.formats || []
       : (await fetchYoutubeInnerTubePlayer(entry.videoId, fetchBytes, { apiBase: youtubeApiBase }))?.streamingData?.adaptiveFormats || []
-    const vf = fmts.find(f => Number(f?.itag ?? f?.id) === entry.videoItag && f?.url), af = fmts.find(f => Number(f?.itag ?? f?.id) === entry.audioItag && f?.url)
+    const vf = fmts.find(f => Number(f?.itag ?? f?.id) === entry.videoItag && f?.url)
+    const af = pickPreferredAudio(fmts.filter(f => Number(f?.itag ?? f?.id) === entry.audioItag && f?.url))
     if (vf?.url) entry.videoUrl = vf.url
     if (af?.url) entry.audioUrl = af.url
     return { videoUrl: entry.videoUrl, audioUrl: entry.audioUrl }
@@ -313,11 +295,14 @@ export function createDiscoverVideo ({
       label: s.label,
       height: s.height,
       codec: s.codec,
+      directUrl: s.url,
       streamUrl: registerStream({
         kind: 'http',
         resolved: { url: s.url, filename: s.filename, sizeBytes: s.sizeBytes || 0 },
         contentType: 'video/mp4',
-        headers: {}
+        headers: {},
+        height: s.height,
+        directUrl: s.url
       })
     }))
     const picked = pickPreferredQuality(qualities, quality, audioOnly)
@@ -531,5 +516,12 @@ export function createDiscoverVideo ({
     }
   }
 
-  return { watch, channel, serveStream, serveSubtitle }
+  function describeStreamToken (token) {
+    if (!TOKEN_RE.test(String(token || ''))) return null
+    const entry = streamTokens.get(token)
+    if (!entry || Date.now() - entry.at > TOKEN_TTL_MS) return null
+    return describeStreamEntry(entry, token)
+  }
+
+  return { watch, channel, serveStream, serveSubtitle, describeStreamToken }
 }

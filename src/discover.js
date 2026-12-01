@@ -517,6 +517,7 @@ export function createDiscover ({
 
   return {
     listCreators, followCreator, unfollowCreator, feed, browse, thumb,
-    watch: video.watch, channel: video.channel, serveStream: video.serveStream, serveSubtitle: video.serveSubtitle
+    watch: video.watch, channel: video.channel, serveStream: video.serveStream, serveSubtitle: video.serveSubtitle,
+    describeStreamToken: video.describeStreamToken
   }
 }

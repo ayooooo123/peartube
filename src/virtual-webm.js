@@ -3,6 +3,9 @@
 // seekable Matroska/WebM HTTP byte stream with mid-slice resume and URL refresh.
 import b4a from 'b4a'
 import { createGuardedHttpsAgent, openUpstreamStream } from './external/http-client.js'
+import { buildRangeRequestTarget, fetchRangeBytes } from './hls-ts.js'
+
+export { buildRangeRequestTarget }
 
 const ID_EBML = 0x1a45dfa3, ID_SEGMENT = 0x18538067, ID_SEEK_HEAD = 0x114d9b74
 const ID_SEEK = 0x4dbb, ID_SEEK_ID = 0x53ab, ID_SEEK_POS = 0x53ac
@@ -280,8 +283,10 @@ export function buildVirtualWebmLayout ({ videoParsed, audioParsed, chapters = [
     let relCursor = clustersRel
     const videoCues = [], nextSegments = []
     const segDataOffset = ebmlEl.byteLength + segIdBuf.byteLength + 8
+    let lastAudioRelPos = -1
     for (const c of chunks) {
-      if (c.kind === 'video') videoCues.push({ time: c.time, relPos: relCursor })
+      if (c.kind === 'audio') lastAudioRelPos = relCursor
+      else videoCues.push({ time: c.time, relPos: lastAudioRelPos >= 0 ? lastAudioRelPos : relCursor })
       const virtStart = segDataOffset + relCursor
       nextSegments.push({ ...c, virtStart, virtEnd: virtStart + c.size - 1 })
       relCursor += c.size
@@ -301,57 +306,6 @@ export function buildVirtualWebmLayout ({ videoParsed, audioParsed, chapters = [
   }
   if (!headerBuf) throw new Error('Virtual WebM layout did not converge')
   return { contentType: chaptersEl ? 'video/x-matroska' : 'video/webm', headerBuf, segments, totalBytes: headerBuf.byteLength + clustersTotalBytes }
-}
-
-function readStreamChunks (up, needBytes) {
-  return new Promise(resolve => {
-    const parts = []
-    let got = 0, err = null, settled = false
-    const finish = () => {
-      if (settled) return
-      settled = true
-      resolve({ buf: b4a.concat(parts), got, err })
-    }
-    up.res.on('data', chunk => {
-      const take = Math.min(chunk.byteLength, needBytes - got)
-      if (take > 0) { parts.push(take === chunk.byteLength ? chunk : chunk.subarray(0, take)); got += take }
-    })
-    up.res.once('error', e => { err = e; finish() })
-    up.res.once('end', finish)
-    up.res.once('close', finish)
-  })
-}
-
-async function fetchRangeBytes (getUrl, start, end, { headers = {}, allowPrivate = false, openStream = openUpstreamStream, refresh = null, agent = false } = {}) {
-  const expected = end - start + 1
-  const out = []
-  let cursor = start, attempt = 0, refreshed = false
-  while (cursor <= end) {
-    const url = typeof getUrl === 'function' ? getUrl() : getUrl
-    let up
-    try {
-      up = await openStream(url, { method: 'GET', headers: { ...headers, range: `bytes=${cursor}-${end}` }, allowPrivate, timeoutMs: UPSTREAM_TIMEOUT_MS, agent })
-    } catch (err) {
-      if (attempt < RETRY_DELAYS_MS.length) { await sleep(RETRY_DELAYS_MS[attempt++]); continue }
-      throw err
-    }
-    if (REFRESH_STATUS.has(up.status) && refresh && !refreshed) {
-      up.res?.resume?.(); up.req?.destroy?.(); refreshed = true; await refresh(); continue
-    }
-    if (RETRYABLE_STATUS.has(up.status) && attempt < RETRY_DELAYS_MS.length) {
-      up.res?.resume?.(); up.req?.destroy?.(); await sleep(RETRY_DELAYS_MS[attempt++]); continue
-    }
-    if (up.status < 200 || up.status >= 300) {
-      up.res?.resume?.(); up.req?.destroy?.()
-      throw Object.assign(new Error(`Upstream answered HTTP ${up.status}`), { status: up.status })
-    }
-    const { buf, got, err } = await readStreamChunks(up, end - cursor + 1)
-    if (got > 0) { out.push(buf); cursor += got }
-    if (cursor > end) break
-    if (attempt < RETRY_DELAYS_MS.length) { await sleep(RETRY_DELAYS_MS[attempt++]); continue }
-    throw err || new Error(`Upstream truncated (${cursor - start}/${expected} bytes)`)
-  }
-  return b4a.concat(out)
 }
 
 function parseRangeHeader (rawHeader, total) {
@@ -476,8 +430,10 @@ export async function createVirtualWebmSession ({
     let cursor = sliceStart, attempt = 0, refreshed = false
     const abort = onAbort(res)
     while (cursor <= sliceEnd && !res.destroyed) {
+      const { url, useQueryRange } = buildRangeRequestTarget(urls.video, cursor, sliceEnd)
+      const reqHeaders = useQueryRange ? { ...headers } : { ...headers, range: `bytes=${cursor}-${sliceEnd}` }
       let up
-      try { up = await openStream(urls.video, { method: 'GET', headers: { ...headers, range: `bytes=${cursor}-${sliceEnd}` }, allowPrivate, timeoutMs: UPSTREAM_TIMEOUT_MS, agent, onAbort: abort }) }
+      try { up = await openStream(url, { method: 'GET', headers: reqHeaders, allowPrivate, timeoutMs: UPSTREAM_TIMEOUT_MS, agent, onAbort: abort }) }
       catch (err) {
         if (res.destroyed || err?.aborted) return
         if (attempt < RETRY_DELAYS_MS.length) { await sleep(RETRY_DELAYS_MS[attempt++]); continue }
@@ -486,7 +442,10 @@ export async function createVirtualWebmSession ({
       if (res.destroyed) { closeUp(up); return }
       if (REFRESH_STATUS.has(up.status) && refresh && !refreshed) { closeUp(up); refreshed = true; await refresh(); continue }
       if (RETRYABLE_STATUS.has(up.status) && attempt < RETRY_DELAYS_MS.length) { closeUp(up); await sleep(RETRY_DELAYS_MS[attempt++]); continue }
-      if (up.status < 200 || up.status >= 300) { closeUp(up); throw Object.assign(new Error(`Video upstream answered HTTP ${up.status}`), { status: up.status }) }
+      if (up.status < 200 || up.status >= 300 || (cursor > 0 && !useQueryRange && up.status === 200)) {
+        closeUp(up)
+        throw Object.assign(new Error(`Video upstream answered HTTP ${up.status}`), { status: up.status })
+      }
       const { written, err } = await pipeAttemptToClient(up, res, sliceEnd - cursor + 1)
       cursor += written
       if (cursor > sliceEnd || res.destroyed) return
@@ -514,6 +473,19 @@ export async function createVirtualWebmSession ({
         const hdrEnd = Math.min(range.end + 1, layout.headerBuf.byteLength)
         if (!res.write(layout.headerBuf.subarray(cursor, hdrEnd))) await waitDrain(res)
         cursor = hdrEnd
+      }
+      // Prefetch up to 3 audio clusters touched by this range so video streaming overlaps with audio fetches.
+      let prefCursor = cursor
+      let prefCount = 0
+      while (prefCursor <= range.end && prefCount < 3) {
+        const pIdx = findSegmentIndex(prefCursor)
+        if (pIdx < 0) break
+        const pSeg = layout.segments[pIdx]
+        if (pSeg.kind === 'audio') {
+          readPatchedAudioCluster(pSeg).catch(() => null)
+          prefCount++
+        }
+        prefCursor = pSeg.virtEnd + 1
       }
       while (cursor <= range.end && !res.destroyed) {
         const idx = findSegmentIndex(cursor)

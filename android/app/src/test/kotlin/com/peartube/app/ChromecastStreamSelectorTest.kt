@@ -136,4 +136,31 @@ class ChromecastStreamSelectorTest {
         assertNotNull(picked)
         assertEquals("720p_mp4", picked?.id)
     }
+
+    @Test
+    fun buildChromecastFormatsJsonMapsRumbleMpegtsToTsH264AacHls() {
+        val qualities = listOf(
+            VideoQualityOption(
+                id = "1080p",
+                height = 1080,
+                codec = "mpegts",
+                streamUrl = "/v1/discover/stream/aaa",
+                directUrl = "https://cdn.rumble.example/chunklist.m3u8",
+            ),
+        )
+        val pickedLegacy = ChromecastStreamSelector.selectWatchQualityForChromecast(qualities, legacy2ndGen)
+        assertEquals(null, pickedLegacy)
+        val picked4k = ChromecastStreamSelector.selectWatchQualityForChromecast(qualities, modern4k)
+        assertNotNull(picked4k)
+        assertEquals("1080p", picked4k?.id)
+
+        val fmts = ChromecastStreamSelector.buildChromecastFormatsJson(qualities) { "http://127.0.0.1:8174$it" }
+        assertEquals(1, fmts.length())
+        val obj = fmts.getJSONObject(0)
+        assertEquals("https://cdn.rumble.example/chunklist.m3u8", obj.getString("url"))
+        assertEquals("ts", obj.getString("container"))
+        assertEquals("h264", obj.getString("vcodec"))
+        assertEquals("aac", obj.getString("acodec"))
+        assertTrue(obj.getBoolean("hls"))
+    }
 }

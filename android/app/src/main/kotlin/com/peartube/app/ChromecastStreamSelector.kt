@@ -164,11 +164,17 @@ internal object ChromecastStreamSelector {
             .map { it.first }
     }
 
+    fun isHlsQuality(q: VideoQualityOption): Boolean {
+        val cl = q.codec.lowercase(Locale.ROOT)
+        val urlLow = (q.directUrl.ifBlank { q.streamUrl }).lowercase(Locale.ROOT)
+        return "mpegts" in cl || "mp2t" in cl || "hls" in cl || urlLow.endsWith(".m3u8") || ".m3u8?" in urlLow
+    }
+
     fun parseQualityMediaHints(q: VideoQualityOption): Triple<String, String, String> {
         val cl = q.codec.lowercase(Locale.ROOT)
         val urlLow = (q.directUrl.ifBlank { q.streamUrl }).lowercase(Locale.ROOT)
         val container = when {
-            "mpegts" in cl || "mp2t" in cl || "hls" in cl || urlLow.endsWith(".m3u8") || urlLow.endsWith(".ts") -> "hls"
+            isHlsQuality(q) || urlLow.endsWith(".ts") -> "ts"
             "webm" in cl || "vp9" in cl || "vp8" in cl || urlLow.endsWith(".webm") -> "webm"
             "mkv" in cl || urlLow.endsWith(".mkv") -> "mkv"
             else -> "mp4"
@@ -178,12 +184,12 @@ internal object ChromecastStreamSelector {
             "hevc" in cl || "h265" in cl || "h.265" in cl -> "hevc"
             "vp9" in cl -> "vp9"
             "vp8" in cl -> "vp8"
-            "h264" in cl || "avc" in cl || container == "mp4" -> "h264"
+            "h264" in cl || "avc" in cl || container == "mp4" || container == "ts" -> "h264"
             else -> ""
         }
         val acodec = when {
             "opus" in cl -> "opus"
-            "aac" in cl || container == "mp4" -> "aac"
+            "aac" in cl || container == "mp4" || container == "ts" -> "aac"
             "mp3" in cl -> "mp3"
             else -> ""
         }
@@ -203,9 +209,10 @@ internal object ChromecastStreamSelector {
             .filter { q ->
                 if (q.streamUrl.isBlank() && q.directUrl.isBlank()) return@filter false
                 if (q.height <= 0 || q.height > maxH) return@filter false
+                val hls = isHlsQuality(q)
                 val (cont, vc, ac) = parseQualityMediaHints(q)
-                if (cont == "hls" && !profile.hls) return@filter false
-                if (allowedContainers.isNotEmpty() && cont !in allowedContainers) return@filter false
+                if (hls && !profile.hls) return@filter false
+                if (allowedContainers.isNotEmpty() && cont !in allowedContainers && !(hls && profile.hls)) return@filter false
                 if (vc.isNotEmpty() && allowedVideo.isNotEmpty() && vc !in allowedVideo) return@filter false
                 if (ac.isNotEmpty() && allowedAudio.isNotEmpty() && ac !in allowedAudio) return@filter false
                 true
@@ -229,16 +236,23 @@ internal object ChromecastStreamSelector {
     ): JSONArray {
         val fmts = JSONArray()
         for (q in qualities) {
-            val rawUrl = q.streamUrl.ifBlank { q.directUrl }
+            val hls = isHlsQuality(q)
+            val rawUrl = if (hls && q.directUrl.startsWith("http", ignoreCase = true)) {
+                q.directUrl
+            } else {
+                q.streamUrl.ifBlank { q.directUrl }
+            }
             if (rawUrl.isBlank() || q.height <= 0) continue
             val (cont, vc, ac) = parseQualityMediaHints(q)
+            val absUrl = if (rawUrl.startsWith("/")) toAbs(rawUrl) else rawUrl
             val obj = JSONObject()
-                .put("url", toAbs(rawUrl))
+                .put("url", absUrl)
                 .put("container", cont)
                 .put("vcodec", vc)
                 .put("acodec", ac)
                 .put("height", q.height)
-                .put("muxed", cont == "mp4" && vc.isNotEmpty() && ac.isNotEmpty())
+                .put("hls", hls)
+                .put("muxed", (cont == "mp4" || cont == "ts") && vc.isNotEmpty() && ac.isNotEmpty())
             if (q.directUrl.startsWith("http://", ignoreCase = true) ||
                 q.directUrl.startsWith("https://", ignoreCase = true)
             ) {

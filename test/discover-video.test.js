@@ -235,3 +235,79 @@ test('Grayjay-style /v1/discover/watch, /stream, /sub, and /channel across YouTu
   assert.equal(od.source, 'odysee')
   assert.equal(od.title, 'Rocket Launch')
 })
+
+test('YouTube watch prefers default/original audio over foreign dubs and retains muxed MP4 at overlapping heights', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-yt-lang-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const vWebm = makeMiniWebm('V_VP9', 11, 0x33)
+  const dubAudio = makeMiniWebm('A_OPUS', 12, 0x55)
+  const origAudio = makeMiniWebm('A_OPUS', 13, 0x77)
+  const mp4Bytes = b4a.from('00000018667479706d703432', 'hex')
+
+  const upstream = http.createServer((req, res) => {
+    let src = mp4Bytes
+    if (req.url === '/yt-v360.webm') src = vWebm.full
+    else if (req.url === '/yt-dub.webm') src = dubAudio.full
+    else if (req.url === '/yt-orig.webm') src = origAudio.full
+    const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '')
+    if (m) {
+      const s = Number(m[1])
+      const e = Math.min(src.byteLength - 1, Number(m[2]))
+      res.writeHead(206, { 'content-type': 'video/webm', 'content-range': `bytes ${s}-${e}/${src.byteLength}`, 'content-length': String(e - s + 1) })
+      res.end(src.subarray(s, e + 1))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(src.byteLength) })
+    res.end(src)
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => upstream.close(resolve)))
+  const upBase = `http://127.0.0.1:${upstream.address().port}`
+
+  const fetchBytes = async url => {
+    if (url.includes('/youtubei/v1/player')) {
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: b4a.from(JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          videoDetails: { videoId: 'AbCdEfGh123', title: 'Multi-Lang Video', author: 'Creator', lengthSeconds: '120' },
+          streamingData: {
+            formats: [{ itag: 18, height: 360, fps: 30, url: `${upBase}/yt-360.mp4`, contentLength: String(mp4Bytes.byteLength), mimeType: 'video/mp4' }],
+            adaptiveFormats: [
+              { itag: 243, height: 360, fps: 30, url: `${upBase}/yt-v360.webm`, contentLength: String(vWebm.full.byteLength), indexRange: { start: '10', end: String(vWebm.indexEnd) }, mimeType: 'video/webm; codecs="vp9"' },
+              { itag: 251, url: `${upBase}/yt-dub.webm`, contentLength: String(dubAudio.full.byteLength), indexRange: { start: '10', end: String(dubAudio.indexEnd) }, mimeType: 'audio/webm; codecs="opus"', audioTrack: { id: 'ar.3', displayName: 'Arabic (dubbed)', audioIsDefault: false } },
+              { itag: 251, url: `${upBase}/yt-orig.webm`, contentLength: String(origAudio.full.byteLength), indexRange: { start: '10', end: String(origAudio.indexEnd) }, mimeType: 'audio/webm; codecs="opus"', audioTrack: { id: 'en.4', displayName: 'English original', audioIsDefault: true } }
+            ]
+          }
+        }))
+      }
+    }
+    if (url.includes('/youtubei/v1/next')) return { status: 200, headers: { 'content-type': 'application/json' }, body: b4a.from('{}') }
+    return { status: 404, headers: {}, body: b4a.from('') }
+  }
+
+  const discover = createDiscover({ storage: dir, fetchBytes, allowPrivateUrls: true })
+  const srv = createApi({ node: null, discover, fallbackStatus: { peers: 0 } })
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => srv.close(resolve)))
+  const base = `http://127.0.0.1:${srv.address().port}`
+
+  const ytRes = await fetch(`${base}/v1/discover/watch`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=AbCdEfGh123' })
+  })
+  assert.equal(ytRes.status, 200)
+  const yt = await ytRes.json()
+  assert.ok(yt.qualities.some(q => q.id === '360p' && q.codec === 'vp9+opus'), 'keeps WebM 360p')
+  assert.ok(yt.qualities.some(q => q.id === '360p-mp4' && q.codec === 'h264+aac' && q.directUrl === `${upBase}/yt-360.mp4`), 'retains overlapping 360p MP4 for Chromecast')
+
+  const head = await fetch(`${base}${yt.streamUrl}`, { method: 'HEAD' })
+  const totalLen = Number(head.headers.get('content-length'))
+  const stream = await fetch(`${base}${yt.streamUrl}`, { headers: { range: `bytes=0-${totalLen - 1}` } })
+  const muxed = b4a.from(await stream.arrayBuffer())
+  assert.ok(muxed.includes(b4a.from([0x82, 0x00, 0x00, 0x80, 0x77])), 'muxes default/original English audio track (0x77)')
+  assert.ok(!muxed.includes(b4a.from([0x82, 0x00, 0x00, 0x80, 0x55])), 'does not mux foreign dubbed audio track (0x55)')
+})

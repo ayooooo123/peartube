@@ -213,7 +213,33 @@ try {
     })
   }, 15_000)
   checks.audioClockAdvanced = Boolean(advancedClock)
+  const npNodes = nodes()
+  const artStage = byDesc('Artwork stage')(npNodes)
+  const scrubber = byDesc('Playback scrubber')(npNodes)
+  checks.nowPlayingLockedStage = Boolean(artStage && Math.abs(artStage.w - artStage.h) <= 6 && artStage.w >= 400)
+  checks.signalWeaveScrubber = Boolean(scrubber && scrubber.h >= 90 && scrubber.w >= 500)
+  if (!checks.nowPlayingLockedStage) {
+    layoutIssues.push(`Now Playing Artwork stage not locked square: ${artStage ? `${artStage.w}x${artStage.h}` : 'missing'}`)
+  }
+  if (!checks.signalWeaveScrubber) {
+    layoutIssues.push(`Signal-Weave Scrubber missing or undersized: ${scrubber ? `${scrubber.w}x${scrubber.h}` : 'missing'}`)
+  }
   shot('04-now-playing.png')
+
+  // Verify Overcast Seek-Undo Pill: seek >15s forward on Signal-Weave Scrubber -> "Jump back to ..." appears and snaps back
+  if (scrubber) {
+    const targetX = Math.round(scrubber.l + scrubber.w * 0.55)
+    shell(`input tap ${targetX} ${scrubber.y}`)
+    const undoSeek = await waitFor('Overcast Seek-Undo pill', ns =>
+      ns.find(n => /^Jump back to \d+:\d{2}$/.test(n.text) || /^Jump back to \d+:\d{2}$/.test(n.desc)), 6_000)
+    checks.seekUndoPill = Boolean(undoSeek)
+    if (undoSeek) {
+      tap(undoSeek)
+      await sleep(500)
+    }
+  } else {
+    checks.seekUndoPill = false
+  }
 
   // Check Up Next queue tab
   const upNextTab = await waitFor('Up Next tab', byTextRegex(/^Up Next \(\d+\)$/), 8_000)
@@ -237,6 +263,18 @@ try {
   // Verify cross-source heart sync: "So What" starred on Home shows liked even when YTM adds "(feat. ...)"
   const albNodes = nodes()
   checks.crossSourceHeartSynced = albNodes.some(n => n.desc === 'Remove from Liked Songs' && n.y < 1900)
+  const truthLine = byDesc('Provenance details')(albNodes)
+  if (truthLine && truthLine.h >= 90) {
+    tap(truthLine)
+    await waitFor('3-row Provenance Bottom Sheet', ns =>
+      byText('Origin')(ns) && byText('Storage')(ns) && byText('Fit & Source')(ns), 8_000)
+    checks.provenanceTruthLineAndSheet = true
+    shell('input keyevent KEYCODE_BACK')
+    await waitFor('Album after closing Provenance sheet', byText('Save'), 8_000)
+  } else {
+    checks.provenanceTruthLineAndSheet = false
+    layoutIssues.push(`Calm Provenance Truth Line missing or <44dp: ${truthLine ? `${truthLine.w}x${truthLine.h}` : 'missing'}`)
+  }
   await sleep(700)
   shot('06-external-album.png')
 
@@ -315,6 +353,41 @@ try {
   shot('11-find-search.png')
   checks.findSearch = true
 
+  // 9b. Live Rumble creator regression check: searching "nick fuentes" must always surface Nicholas J. Fuentes under Creators
+  const clearBtn = byDesc('Clear')(nodes()) || byDesc('Clear search')(nodes())
+  if (clearBtn) {
+    tap(clearBtn)
+    await sleep(300)
+  } else {
+    const sb2 = nodes().find(n => n.cls === 'android.widget.EditText')
+    if (sb2) {
+      tap(sb2)
+      shell('input keyevent KEYCODE_MOVE_END')
+      for (let i = 0; i < 12; i++) shell('input keyevent KEYCODE_DEL')
+    }
+  }
+  const sbCreator = await waitFor('Search field for creator test', ns => ns.find(n => n.cls === 'android.widget.EditText'), 8_000)
+  tap(sbCreator)
+  shell("input text 'nick%sfuentes'")
+  shell('input keyevent KEYCODE_ENTER')
+  // Wait for Browse/Creators results to settle, then scroll the scope pills row left to tap Creators
+  await waitFor('Search results for nick fuentes', ns =>
+    ns.some(n => /Nicholas J\. Fuentes|Nick Fuentes/i.test(n.text) && n.y > 420), 25_000)
+  let creatorsTab = nodes().find(n => /^Creators(?:\s*·\s*\d+)?$/.test(n.text) && n.y < 600)
+  if (!creatorsTab) {
+    const scopePill = nodes().find(n => /^Videos|^Music|^Movies/.test(n.text) && n.y < 600)
+    const pillY = scopePill ? scopePill.y : 460
+    shell(`input swipe 940 ${pillY} 140 ${pillY} 260`)
+    creatorsTab = await waitFor('Creators scope tab after scrolling pills', ns =>
+      ns.find(n => /^Creators(?:\s*·\s*\d+)?$/.test(n.text) && n.y < 600), 15_000)
+  }
+  tap(creatorsTab)
+  const nickCreator = await waitFor('Nicholas J. Fuentes in Creators tab', ns =>
+    ns.find(n => /Nicholas J\. Fuentes|nickjfuentes/i.test(n.text) && n.y > 320), 25_000)
+  checks.nickFuentesCreatorSearch = Boolean(nickCreator)
+  await sleep(500)
+  shot('11b-creators-nick-fuentes.png')
+
   // 10. Menu overlay + Instant Cast Dialog + Settings
   const menuBtn = await waitFor('Menu button', byDesc('Menu'), 10_000)
   tap(menuBtn)
@@ -330,7 +403,12 @@ try {
   timings.castDialogWallMs = Date.now() - castStart
   timings.castDialogNetMs = Math.max(0, timings.castDialogWallMs - (timings.adbDumpOverheadMs || 0))
   checks.castDialogFast = timings.castDialogNetMs < 800
-  await sleep(500)
+  // Verify LAN Chromecast discovery surfaces real LAN Chromecast devices inside the Cast dialog
+  const ccDevice = await waitFor('LAN Chromecast device in Cast dialog', ns =>
+    ns.find(n => /1080p H\.264|2160p|192\.168\.|10\.0\./i.test(n.text) && !/Chromecast & Google Cast|No Chromecasts|Searching|Cast to TV/i.test(n.text)), 6_000).catch(() => null)
+  checks.chromecastLanFound = Boolean(ccDevice)
+  if (ccDevice) result.chromecastFoundName = ccDevice.text
+  await sleep(400)
   shot('13-cast-dialog.png')
   shell('input keyevent KEYCODE_BACK')
   await sleep(500)
@@ -344,9 +422,36 @@ try {
   shell('input keyevent KEYCODE_BACK')
   await sleep(500)
 
-  // 11. Cold restart persistence: Liked · 2 + Listen Again
+  // 11. Quasimodal long-press tab menu (Prototype 1) + 1-tap MiniPlayer close button + Cold restart persistence
   tap(await waitFor('Home tab', ns => byText('Home')(ns.filter(n => n.y > bottomNavTop - 40)), 8_000))
   await waitFor('Home before restart', byText('Quick Picks'), 10_000)
+
+  // Verify quasimodal long-press on Listen tab opens quick menu and jumps to Liked Songs
+  const listenTab = byText('Listen')(nodes().filter(n => n.y > bottomNavTop - 40))
+  if (listenTab) {
+    shell(`input swipe ${listenTab.x} ${listenTab.y} ${listenTab.x} ${listenTab.y} 700`)
+    const quickMenuLiked = await waitFor('Tab long-press quick menu (Liked Songs)', ns =>
+      ns.find(n => n.text === 'Liked Songs' && n.y > 1200) && byText('Add music')(ns), 6_000)
+    checks.tabLongPressMenu = Boolean(quickMenuLiked)
+    if (quickMenuLiked) {
+      const likedItem = nodes().find(n => n.text === 'Liked Songs' && n.y > 1200)
+      if (likedItem) {
+        tap(likedItem)
+        await waitFor('LikedSongsScreen via tab long-press', ns => byDesc('Back')(ns) && byText('Liked Songs')(ns), 8_000)
+        tap(byDesc('Back')(nodes()))
+        await waitFor('Home after tab menu jump', byText('Quick Picks'), 8_000)
+      }
+    }
+  } else {
+    checks.tabLongPressMenu = false
+  }
+
+  // Verify 1-tap MiniPlayer close/dismiss button cleanly closes the mini music player
+  const closeMini = await waitFor('MiniPlayer dismiss button', byDesc('Dismiss mini player'), 8_000)
+  tap(closeMini)
+  await waitFor('MiniPlayer dismissed cleanly', ns => !byDesc('Dismiss mini player')(ns) && !ns.some(n => (n.desc === 'Pause' || n.desc === 'Play') && n.y > 1650 && n.y < bottomNavTop), 8_000)
+  checks.miniPlayerCloseButton = true
+
   shell(`am force-stop ${pkg}`)
   await sleep(1000)
   launchApp()
@@ -375,10 +480,12 @@ try {
 const required = [
   'homeLoaded', 'likeTargetsAccessible', 'homeCleanNoMoodDup', 'moodSwitchWorks',
   'starFirstSong', 'starSecondSong', 'inlineLikedView', 'undoAboveNav', 'undoRestored',
-  'dedicatedLikedScreen', 'miniPlayerActive', 'audioClockAdvanced', 'upNextTab',
-  'externalAlbumDetail', 'crossSourceHeartSynced', 'externalArtistDetail',
+  'dedicatedLikedScreen', 'miniPlayerActive', 'audioClockAdvanced',
+  'nowPlayingLockedStage', 'signalWeaveScrubber', 'seekUndoPill', 'upNextTab',
+  'externalAlbumDetail', 'crossSourceHeartSynced', 'provenanceTruthLineAndSheet', 'externalArtistDetail',
   'watchRoom', 'cinemaDetail', 'listenRoom', 'listenSubTabs', 'findSearch', 'noBogusDidYouMean',
-  'menuOverlay', 'castDialogFast', 'settingsScreen', 'persistedAcrossRestart'
+  'nickFuentesCreatorSearch', 'menuOverlay', 'castDialogFast', 'chromecastLanFound',
+  'settingsScreen', 'tabLongPressMenu', 'miniPlayerCloseButton', 'persistedAcrossRestart'
 ]
 result.passed = !result.error && layoutIssues.length === 0 && required.every(k => checks[k] === true)
 result.finished = new Date().toISOString()

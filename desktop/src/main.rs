@@ -26,7 +26,7 @@ mod theme;
 mod video;
 mod watch;
 
-pub(crate) use peartube::{api, catalog, external_api, search_rank, video_queue};
+pub(crate) use peartube::{api, catalog, external_api, liked_songs, mini_drag, search_rank, video_queue};
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ actions!(peartube, [Quit]);
 icon_assets!(PlayerIcons, [
     Captions, Volume2, RotateCcw, Cast, Tv, TvMinimalPlay, QrCode, Info,
     Ellipsis, ChevronDown, ChevronRight, ChevronLeft, Sparkles, Share2,
-    SlidersHorizontal, Check, Plus, Search, Download, X,
+    SlidersHorizontal, Check, Plus, Search, Download, X, Heart,
     Play, Pause, SkipBack, SkipForward, Shuffle, Repeat, Repeat1, ListMusic,
     ArrowUp, ArrowDown,
     Minimize2, Maximize2, Music, Film, Video, Compass, UserPlus, Disc3, Headphones, Globe,

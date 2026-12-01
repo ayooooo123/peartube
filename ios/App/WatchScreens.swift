@@ -27,12 +27,16 @@ struct WatchScreen: View {
     @ObservedObject var model: AppModel
     let onNavigate: (AppRoute) -> Void
 
-    @State private var kind: WatchKindFilter = .all
     @State private var savedOnly = false
     @State private var showPendingQueue = false
     @State private var showFollowSheet = false
     @State private var followInput = ""
     @State private var creatorSourceFilter = ""
+
+    private var kind: WatchKindFilter {
+        get { model.watchKindFilter }
+        nonmutating set { model.watchKindFilter = newValue }
+    }
 
     private func matchesSource(_ tile: LibraryTile) -> Bool {
         guard !model.sourceFilter.isEmpty else { return true }
@@ -892,47 +896,47 @@ struct ClipWideCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            ZStack(alignment: .bottomTrailing) {
+            Button { onNavigate(.title(tile.key)) } label: {
+                WideArtView(
+                    title: tile.title,
+                    kind: tile.kind,
+                    backdropURL: nil,
+                    posterURL: nil,
+                    progress: tile.firstEntry.flatMap { model.history[$0.key]?.partial == true ? model.history[$0.key]?.fraction : nil }
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("library.title.\(tile.key)")
+
+            HStack(alignment: .center, spacing: 6) {
                 Button { onNavigate(.title(tile.key)) } label: {
-                    WideArtView(
-                        title: tile.title,
-                        kind: tile.kind,
-                        backdropURL: nil,
-                        posterURL: nil,
-                        progress: tile.firstEntry.flatMap { model.history[$0.key]?.partial == true ? model.history[$0.key]?.fraction : nil }
-                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tile.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(1)
+                        Text("\(tile.lineText) · \(tile.stateLabel)")
+                            .font(.caption)
+                            .foregroundStyle(tile.isFullySaved ? PTColor.ok : PTColor.dim)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.plain)
-                .accessibilityIdentifier("library.title.\(tile.key)")
 
                 if let entry = tile.firstEntry, !entry.locked {
                     Button { model.play(entry) } label: {
                         Image(systemName: "play.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(PTColor.bg)
-                            .frame(width: 34, height: 34)
-                            .background(PTColor.ink, in: Circle())
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(PTColor.pearl)
+                            .frame(width: 28, height: 28)
+                            .background(PTColor.raised, in: Circle())
                     }
-                    .padding(8)
+                    .buttonStyle(.plain)
                     .accessibilityLabel("Play \(tile.title)")
                     .accessibilityIdentifier("library.entry.\(entry.key)")
                 }
             }
-
-            Button { onNavigate(.title(tile.key)) } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(tile.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(PTColor.ink)
-                        .lineLimit(1)
-                    Text("\(tile.lineText) · \(tile.stateLabel)")
-                        .font(.caption)
-                        .foregroundStyle(tile.isFullySaved ? PTColor.ok : PTColor.dim)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.plain)
         }
         .frame(width: width, alignment: .leading)
         .contextMenu {
@@ -959,8 +963,21 @@ struct TitleScreen: View {
     let tileKey: String
     @ObservedObject var model: AppModel
     @State private var selectedSeason: Int?
+    @State private var showProvenanceSheet = false
+    @State private var blurUnwatchedSpoilers = false
+    @State private var revealedEpisodeKeys: Set<String> = []
 
     private var tile: LibraryTile? { model.catalog.tile(forKey: tileKey) }
+
+    private func resolvedIMDbID(for tile: LibraryTile) -> String? {
+        if let direct = tile.imdb, !direct.isEmpty { return direct }
+        for item in tile.items {
+            if let match = CatalogText.matchIMDb(item.entry.mediaID) {
+                return match.imdb
+            }
+        }
+        return nil
+    }
 
     var body: some View {
         ScrollView {
@@ -990,6 +1007,54 @@ struct TitleScreen: View {
         .navigationTitle(tile?.title ?? "Title")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showProvenanceSheet) {
+            if let tile {
+                ProvenanceDetailSheet(title: "Source & Availability", rows: provenanceRows(for: tile))
+            }
+        }
+    }
+
+    private func provenanceSummary(for tile: LibraryTile, primary: MediaEntry?) -> String {
+        let location: String = {
+            if tile.isFullySaved { return "On device" }
+            if tile.saved > 0 || tile.partial { return tile.stateLabel }
+            if let src = primary?.source, !src.isEmpty {
+                return model.sourceName(forKey: src)
+            }
+            return "On the network"
+        }()
+        let sizePart = tile.totalSize > 0 ? bytes(tile.totalSize) : nil
+        return [location, sizePart].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func provenanceRows(for tile: LibraryTile) -> [ProvenanceFactRow] {
+        let primary = tile.kind == .show ? model.seriesNext(tile.items.map(\.entry)) : tile.firstEntry
+        let formatValue: String = {
+            switch tile.kind {
+            case .show:
+                return plural(tile.items.count, "episode", "episodes")
+            case .movie:
+                return tile.items.count > 1 ? "Film · \(tile.items.count) versions" : "Film"
+            case .clip:
+                return "Video clip"
+            case .album:
+                return "Audio"
+            }
+        }()
+        let availabilityValue = tile.isFullySaved ? "On device" : tile.stateLabel
+        let sizeDetail = tile.totalSize > 0 ? bytes(tile.totalSize) : nil
+        let originName = primary.map { model.sourceName(forKey: $0.source) } ?? "Your library"
+        let accessDetail: String? = {
+            guard let primary else { return nil }
+            if primary.locked { return "Subscriber pass needed" }
+            if primary.isPrivate { return "Subscribers only" }
+            return "Public channel copy"
+        }()
+        return [
+            ProvenanceFactRow(label: "Format", value: formatValue, detail: tile.year),
+            ProvenanceFactRow(label: "Availability", value: availabilityValue, detail: sizeDetail),
+            ProvenanceFactRow(label: "Origin", value: originName, detail: accessDetail)
+        ]
     }
 
     @ViewBuilder
@@ -1001,14 +1066,16 @@ struct TitleScreen: View {
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
 
+        let imdbId = resolvedIMDbID(for: tile)
+
         VStack(alignment: .leading, spacing: 10) {
             CinemaBackdropHero(
                 eyebrow: tile.kind == .show ? "Series" : (tile.kind == .clip ? "Clip" : "Film"),
                 title: tile.title,
                 facts: facts,
-                backdropURL: model.backdropURL(imdb: tile.imdb),
-                posterURL: model.posterURL(imdb: tile.imdb),
-                logoURL: model.logoURL(imdb: tile.imdb),
+                backdropURL: model.backdropURL(imdb: imdbId),
+                posterURL: model.posterURL(imdb: imdbId),
+                logoURL: model.logoURL(imdb: imdbId),
                 fallbackHue: Double(watchTitleHue(tile.title)),
                 progress: primaryEntry.flatMap { model.history[$0.key] }?.partial == true
                     ? primaryEntry.flatMap { model.history[$0.key]?.fraction }
@@ -1103,6 +1170,15 @@ struct TitleScreen: View {
                 }
             }
 
+            CalmProvenanceLine(
+                summary: provenanceSummary(for: tile, primary: primaryEntry),
+                accent: tile.isFullySaved ? PTColor.ok : PTColor.dim,
+                identifier: "title.provenance"
+            ) {
+                showProvenanceSheet = true
+            }
+            .padding(.horizontal, 16)
+
             if let entry = primaryEntry, let dl = model.downloads[entry.key], entry.size > 0 {
                 ProgressView(value: min(1, max(0.02, dl / entry.size)))
                     .tint(PTColor.brand)
@@ -1135,27 +1211,66 @@ struct TitleScreen: View {
             .compactMap { $0.sorted { $0.entry.size > $1.entry.size }.first }
             .sorted { ($0.episode ?? 0) < ($1.episode ?? 0) }
 
-        if seasons.count > 1 {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(seasons, id: \.self) { season in
-                        PTChipButton(
-                            title: String(format: "Season %d", season),
-                            selected: activeSeason == season,
-                            identifier: "library.season.\(tile.key).S\(String(format: "%02d", season))"
-                        ) {
-                            selectedSeason = season
+        HStack(spacing: 8) {
+            if seasons.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(seasons, id: \.self) { season in
+                            PTChipButton(
+                                title: String(format: "Season %d", season),
+                                selected: activeSeason == season,
+                                identifier: "library.season.\(tile.key).S\(String(format: "%02d", season))"
+                            ) {
+                                selectedSeason = season
+                            }
                         }
                     }
                 }
+            } else {
+                Spacer(minLength: 0)
             }
+
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    blurUnwatchedSpoilers.toggle()
+                    if !blurUnwatchedSpoilers {
+                        revealedEpisodeKeys.removeAll()
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: blurUnwatchedSpoilers ? "eye.slash.fill" : "eye.slash")
+                        .font(.caption.weight(.semibold))
+                    Text("Blur unwatched spoilers")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(blurUnwatchedSpoilers ? PTColor.pearlInk : PTColor.dim)
+                .padding(.horizontal, 11)
+                .frame(height: 30)
+                .background(blurUnwatchedSpoilers ? PTColor.pearl : PTColor.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(blurUnwatchedSpoilers ? PTColor.pearl : PTColor.line, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(blurUnwatchedSpoilers ? .isSelected : [])
+            .accessibilityIdentifier("title.blurSpoilers")
         }
 
+        let imdbId = resolvedIMDbID(for: tile)
         LazyVStack(spacing: 0) {
             ForEach(episodes) { item in
                 let entry = item.entry
                 let versions = seasonItems.filter { $0.entry.mediaID == entry.mediaID }.map(\.entry)
-                fileRow(entry: entry, label: entry.episode.map { "\($0) · \(entry.title)" } ?? entry.title, versions: versions, tile: tile)
+                let isWatchedOrStarted = model.history[entry.key] != nil
+                let isSpoilerBlurred = blurUnwatchedSpoilers && !isWatchedOrStarted && !revealedEpisodeKeys.contains(entry.key)
+                fileRow(
+                    entry: entry,
+                    label: entry.episode.map { "\($0) · \(entry.title)" } ?? entry.title,
+                    versions: versions,
+                    tile: tile,
+                    episodeStillURL: model.backdropURL(imdb: imdbId),
+                    spoilerBlurred: isSpoilerBlurred
+                )
                 PTDivider()
             }
         }
@@ -1176,7 +1291,14 @@ struct TitleScreen: View {
         }
     }
 
-    private func fileRow(entry: MediaEntry, label: String, versions: [MediaEntry], tile: LibraryTile) -> some View {
+    private func fileRow(
+        entry: MediaEntry,
+        label: String,
+        versions: [MediaEntry],
+        tile: LibraryTile,
+        episodeStillURL: URL? = nil,
+        spoilerBlurred: Bool = false
+    ) -> some View {
         let dl = model.downloads[entry.key]
         let progress = model.history[entry.key]
         let playAction = {
@@ -1189,27 +1311,76 @@ struct TitleScreen: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
-                Button(action: playAction) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(label)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(PTColor.ink)
-                            .multilineTextAlignment(.leading)
-                        if let dl {
-                            let pct = entry.size > 0 ? Int(min(100, (dl * 100) / max(1, entry.size))) : 0
-                            Text("Downloading \(entry.size > 0 ? "\(pct)%" : bytes(dl))")
-                                .font(.caption)
-                                .foregroundStyle(PTColor.brandRing)
-                        } else {
-                            let lock = entry.locked ? " · Subscriber pass needed" : (entry.isPrivate ? " · Subscribers only" : "")
-                            Text("\(bytes(entry.size)) · \(whereLabel(for: entry))\(lock)")
-                                .font(.caption)
-                                .foregroundStyle(entry.locked ? PTColor.bad : PTColor.dim)
+                Button {
+                    if spoilerBlurred {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            _ = revealedEpisodeKeys.insert(entry.key)
                         }
-                        if let progress, progress.partial {
-                            Text(progress.durationMs > 0 ? timeLeftText(seconds: progress.remainingSeconds) : "Resume at \(clock(progress.positionMs))")
-                                .font(.caption2)
-                                .foregroundStyle(PTColor.brandRing)
+                    } else {
+                        playAction()
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        if tile.kind == .show, let stillURL = episodeStillURL {
+                            ZStack {
+                                AsyncImage(url: stillURL) { phase in
+                                    if case .success(let img) = phase {
+                                        img.resizable().scaledToFill()
+                                    } else {
+                                        PTColor.raised
+                                    }
+                                }
+                                .blur(radius: spoilerBlurred ? 10 : 0)
+
+                                if spoilerBlurred {
+                                    Image(systemName: "eye.slash")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(PTColor.pearl)
+                                        .padding(6)
+                                        .background(PTColor.bg.opacity(0.62), in: Circle())
+                                }
+                            }
+                            .frame(width: 72, height: 42)
+                            .opticalFrame(cornerRadius: 6)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            if spoilerBlurred, let ep = entry.episode {
+                                HStack(spacing: 6) {
+                                    Text(ep)
+                                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(PTColor.ink)
+                                    Text(entry.title)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(PTColor.dim)
+                                        .lineLimit(1)
+                                        .blur(radius: 6)
+                                }
+                                Text("Tap to reveal episode details")
+                                    .font(.caption2)
+                                    .foregroundStyle(PTColor.brandRing)
+                            } else {
+                                Text(label)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(PTColor.ink)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            if let dl {
+                                let pct = entry.size > 0 ? Int(min(100, (dl * 100) / max(1, entry.size))) : 0
+                                Text("Downloading \(entry.size > 0 ? "\(pct)%" : bytes(dl))")
+                                    .font(.caption)
+                                    .foregroundStyle(PTColor.brandRing)
+                            } else {
+                                let lock = entry.locked ? " · Subscriber pass needed" : (entry.isPrivate ? " · Subscribers only" : "")
+                                Text("\(bytes(entry.size)) · \(whereLabel(for: entry))\(lock)")
+                                    .font(.caption)
+                                    .foregroundStyle(entry.locked ? PTColor.bad : PTColor.dim)
+                            }
+                            if let progress, progress.partial {
+                                Text(progress.durationMs > 0 ? timeLeftText(seconds: progress.remainingSeconds) : "Resume at \(clock(progress.positionMs))")
+                                    .font(.caption2)
+                                    .foregroundStyle(PTColor.brandRing)
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)

@@ -89,6 +89,7 @@ import com.peartube.app.DiscoverCreator
 import com.peartube.app.DiscoverItem
 import com.peartube.app.DownloadProgress
 import com.peartube.app.Entry
+import com.peartube.app.EntryMediaInfo
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.LibraryCatalog
@@ -885,7 +886,8 @@ private fun WatchCreatorFeedRow(
             cornerRadius = 8.dp,
             modifier = Modifier
                 .width(112.dp)
-                .aspectRatio(16f / 9f),
+                .aspectRatio(16f / 9f)
+                .opticalFrame(RoundedCornerShape(8.dp)),
         )
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
@@ -1006,7 +1008,8 @@ internal fun WatchDiscoverCinemaRail(
                         cornerRadius = 10.dp,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(2f / 3f),
+                            .aspectRatio(2f / 3f)
+                            .opticalFrame(RoundedCornerShape(10.dp)),
                     )
                     Text(
                         text = item.title,
@@ -1458,6 +1461,11 @@ fun TitleDetailScreen(
     var selectedSeason by remember(tile.key, seasons) { mutableStateOf(seasons.firstOrNull() ?: "") }
     var primaryMenuOpen by remember { mutableStateOf(false) }
     var synopsisExpanded by remember(tile.key) { mutableStateOf(false) }
+    var showProvenance by remember(tile.key) { mutableStateOf(false) }
+    var probedMedia by remember(tile.key) { mutableStateOf<EntryMediaInfo?>(null) }
+    var probingSources by remember(tile.key) { mutableStateOf(false) }
+    var probeError by remember(tile.key) { mutableStateOf<String?>(null) }
+    val provenanceScope = rememberCoroutineScope()
 
     val primaryEntry = remember(tile, episodes, history) {
         if (tile.kind == LibraryKind.Series && episodes.isNotEmpty()) {
@@ -1468,6 +1476,28 @@ fun TitleDetailScreen(
         } else {
             tile.items.firstOrNull()?.entry
         }
+    }
+    val primarySaved = primaryEntry?.let { isSaved(it) } == true
+    var mediaDeferred by remember(tile.key, primaryEntry?.key, primarySaved) { mutableStateOf(!primarySaved) }
+
+    // Law 5: read local headers only when already saved on device; zero background remote probes.
+    LaunchedEffect(tile.key, primaryEntry?.key, primarySaved) {
+        if (primaryEntry != null && primarySaved && probedMedia == null) {
+            model.loopbackApi.entryInfo(primaryEntry.key, read = false).onSuccess { res ->
+                if (res.media != null) probedMedia = res.media
+                mediaDeferred = res.mediaDeferred && res.media == null
+            }
+        }
+    }
+
+    val videoProvenance = remember(tile, primaryEntry, status, probedMedia, mediaDeferred) {
+        buildVideoProvenance(
+            tile = tile,
+            primaryEntry = primaryEntry,
+            status = status,
+            mediaInfo = probedMedia,
+            mediaDeferred = mediaDeferred,
+        )
     }
     val primaryResume = primaryEntry?.let { history[it.key]?.takeIf { p -> p.partial } }
     val primaryDownload = primaryEntry?.let { downloads[it.key] }
@@ -1883,6 +1913,14 @@ fun TitleDetailScreen(
                             }
                         }
 
+                        // Wave 1 #1: Calm 12sp tabular Truth Line in a 44dp touch target directly under warm Pearl CTA
+                        CalmProvenanceTruthLine(
+                            summary = videoProvenance,
+                            onClick = { showProvenance = true },
+                            centered = false,
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                        )
+
                         val supportsExternalSources = tile.kind == LibraryKind.Movie || tile.kind == LibraryKind.Series
                         Row(
                             modifier = Modifier
@@ -2237,6 +2275,41 @@ fun TitleDetailScreen(
         ) {
             Icon(BackIcon, null, tint = Ink, modifier = Modifier.size(19.dp))
         }
+
+        if (showProvenance) {
+            ProvenanceBottomSheet(
+                title = tile.title,
+                summary = videoProvenance,
+                checking = probingSources,
+                checkError = probeError,
+                onCheckSources = if (primaryEntry != null) {
+                    {
+                        if (!probingSources) {
+                            probingSources = true
+                            probeError = null
+                            provenanceScope.launch {
+                                val res = model.loopbackApi.entryInfo(primaryEntry.key, read = true)
+                                probingSources = false
+                                res.onSuccess { info ->
+                                    if (info.media != null) {
+                                        probedMedia = info.media
+                                        mediaDeferred = false
+                                    } else {
+                                        mediaDeferred = info.mediaDeferred
+                                        probeError = "Peers did not return file header yet. Try again shortly."
+                                    }
+                                }.onFailure { err ->
+                                    probeError = err.message ?: "Could not check file sources right now."
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    null
+                },
+                onDismiss = { showProvenance = false },
+            )
+        }
     }
 }
 
@@ -2298,7 +2371,7 @@ private fun CleanEpisodeRow(
                     .height(63.dp)
                     .clip(thumbShape)
                     .background(CardElevated)
-                    .border(0.5.dp, GlassBorder.copy(alpha = 0.65f), thumbShape),
+                    .opticalFrame(thumbShape),
                 contentAlignment = Alignment.Center,
             ) {
                 val loadedStill = thumbBitmap
@@ -2651,7 +2724,7 @@ private fun CatalogEpisodeRow(
                 .height(63.dp)
                 .clip(thumbShape)
                 .background(CardElevated)
-                .border(0.5.dp, GlassBorder.copy(alpha = 0.65f), thumbShape),
+                .opticalFrame(thumbShape),
             contentAlignment = Alignment.Center,
         ) {
             val loadedStill = thumbBitmap

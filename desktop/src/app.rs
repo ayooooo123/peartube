@@ -50,7 +50,16 @@ use crate::api::{
     search_creators_typeahead_with_policy, unwrap_peartube_add,
 };
 use crate::cast_screen::CastSheetForm;
-use crate::catalog::{ArtistGroup, Catalog, VideoTile, build_catalog, is_music_entry, is_saved};
+use crate::catalog::{ArtistGroup, Catalog, TrackRow, VideoTile, build_catalog, is_music_entry, is_saved};
+use crate::liked_songs::{
+    SavedSongRecord, canonical_song_id, load_liked_songs, load_recent_songs, record_recent,
+    restore_liked, save_liked_songs, save_recent_songs, toggle_liked,
+};
+pub use crate::mini_drag::MiniCorner;
+use crate::mini_drag::{
+    MiniBounds, apply_deadzone_delta, clamp_mini_pos, corner_anchor_pos, ease_out_cubic_pos,
+    project_corner_with_velocity, smooth_velocity,
+};
 use crate::external_api::{
     ExternalCandidate, ExternalPlayContext, ExternalSearchRequest, ExternalSearchResult,
     PlayTargetMeta, parse_unified_search_query,
@@ -73,9 +82,28 @@ use crate::video_queue::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ListenTab {
+    ForYou,
+    Liked,
     Albums,
     Artists,
     Tracks,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HomeScope {
+    #[default]
+    All,
+    Music,
+    Liked,
+    Watch,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LikedSort {
+    #[default]
+    Recent,
+    Title,
+    Artist,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,15 +140,6 @@ pub enum Room {
     Discover,
     Search,
     Network(NetworkTab),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MiniCorner {
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    #[default]
-    BottomRight,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -423,6 +442,16 @@ pub struct PearTube {
     pub menu_drawer_open: bool,
     pub cmdk_open: bool,
     pub home_hero_index: usize,
+    pub home_scope: HomeScope,
+    pub liked_songs: Vec<SavedSongRecord>,
+    pub recent_songs: Vec<SavedSongRecord>,
+    pub liked_filter: Entity<InputState>,
+    _liked_filter: Subscription,
+    pub liked_sort: LikedSort,
+    pub liked_undo: Option<SavedSongRecord>,
+    pub provenance_popover_open: bool,
+    pub blur_unwatched_spoilers: bool,
+    pub revealed_spoiler_keys: HashSet<String>,
     pub channel_tab: ChannelLibraryTab,
     pub watch_history: HashMap<String, WatchProgress>,
     pub downloads: HashMap<String, ActiveDownload>,
@@ -439,10 +468,23 @@ pub struct PearTube {
     pub music_state: PlayerState,
     pub music_seek: Option<(Entity<SliderState>, Subscription)>,
     pub mini_corner: MiniCorner,
+    pub mini_pos: Option<(f32, f32)>,
+    pub mini_drag_start_anchor: Option<(f32, f32)>,
+    pub mini_drag_last_pos: Option<(f32, f32, Instant)>,
+    pub mini_drag_vel: (f32, f32),
+    mini_glide_task: Option<Task<()>>,
     pub music_dock_drag_start: Option<Point<Pixels>>,
-    pub music_dock_drag_offset: Option<Point<Pixels>>,
     pub music_dock_dragged: bool,
-    music_dragging: Option<f32>,
+    pub music_dragging: Option<f32>,
+    pub scrub_drag_active: bool,
+    pub scrub_drag_anchor_x: f32,
+    pub scrub_drag_anchor_secs: f32,
+    pub scrub_track_width: f32,
+    pub scrub_fine_jog: bool,
+    pub scrub_track_bounds: Arc<parking_lot::Mutex<(f32, f32)>>,
+    pub scrub_pre_drag_pos_ms: u64,
+    pub scrub_undo_pos_ms: Option<u64>,
+    scrub_undo_task: Option<Task<()>>,
     music_tick: Option<Task<()>>,
     last_music_saved: Instant,
     pending_watch: Option<(Entry, u64)>,
@@ -652,6 +694,8 @@ struct AppInputs {
     search_sub: Subscription,
     track_filter: Entity<InputState>,
     track_filter_sub: Subscription,
+    liked_filter: Entity<InputState>,
+    liked_filter_sub: Subscription,
     ext_channel_filter: Entity<InputState>,
     ext_channel_filter_sub: Subscription,
     discover_follow_input: Entity<InputState>,
@@ -697,6 +741,13 @@ impl PearTube {
 
         let track_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tracks…"));
         let track_filter_sub = cx.subscribe_in(&track_filter, window, |_this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+
+        let liked_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter liked songs…"));
+        let liked_filter_sub = cx.subscribe_in(&liked_filter, window, |_this, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
@@ -803,6 +854,8 @@ impl PearTube {
             search_sub,
             track_filter,
             track_filter_sub,
+            liked_filter,
+            liked_filter_sub,
             ext_channel_filter,
             ext_channel_filter_sub,
             discover_follow_input,
@@ -823,10 +876,15 @@ impl PearTube {
     pub fn new(url_rx: UnboundedReceiver<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
         let initial_vault_locked = settings.is_onboarded() && vault_enc_exists_on_disk(&settings);
-        let (watch_history, visited_shelves) = if initial_vault_locked {
-            (HashMap::new(), Vec::new())
+        let (watch_history, visited_shelves, liked_songs, recent_songs) = if initial_vault_locked {
+            (HashMap::new(), Vec::new(), Vec::new(), Vec::new())
         } else {
-            (load_watch_history(), load_visited_shelves())
+            (
+                load_watch_history(),
+                load_visited_shelves(),
+                load_liked_songs(),
+                load_recent_songs(),
+            )
         };
         let music_queue = MusicQueue::load();
         let inputs = Self::build_app_inputs(window, cx);
@@ -903,7 +961,7 @@ impl PearTube {
             discover_music_seq: 0,
             discover_song_streaming_id: None,
             discover_song_stream_seq: 0,
-            listen_discover_mode: true,
+            listen_discover_mode: false,
             discover_creators: Vec::new(),
             discover_feed: None,
             discover_browse: None,
@@ -971,6 +1029,16 @@ impl PearTube {
             menu_drawer_open: false,
             cmdk_open: false,
             home_hero_index: 0,
+            home_scope: HomeScope::All,
+            liked_songs,
+            recent_songs,
+            liked_filter: inputs.liked_filter,
+            _liked_filter: inputs.liked_filter_sub,
+            liked_sort: LikedSort::Recent,
+            liked_undo: None,
+            provenance_popover_open: false,
+            blur_unwatched_spoilers: false,
+            revealed_spoiler_keys: HashSet::new(),
             channel_tab: ChannelLibraryTab::All,
             watch_history,
             downloads: HashMap::new(),
@@ -987,10 +1055,23 @@ impl PearTube {
             music_state: PlayerState::default(),
             music_seek: None,
             mini_corner: MiniCorner::BottomRight,
+            mini_pos: None,
+            mini_drag_start_anchor: None,
+            mini_drag_last_pos: None,
+            mini_drag_vel: (0.0, 0.0),
+            mini_glide_task: None,
             music_dock_drag_start: None,
-            music_dock_drag_offset: None,
             music_dock_dragged: false,
             music_dragging: None,
+            scrub_drag_active: false,
+            scrub_drag_anchor_x: 0.0,
+            scrub_drag_anchor_secs: 0.0,
+            scrub_track_width: 480.0,
+            scrub_fine_jog: false,
+            scrub_track_bounds: Arc::new(parking_lot::Mutex::new((0.0, 480.0))),
+            scrub_pre_drag_pos_ms: 0,
+            scrub_undo_pos_ms: None,
+            scrub_undo_task: None,
             music_tick: None,
             last_music_saved: Instant::now(),
             pending_watch: None,
@@ -1015,7 +1096,7 @@ impl PearTube {
         match &self.detail {
             Some(DetailView::Album(_))
             | Some(DetailView::Artist(_))
-            | Some(DetailView::Playing) => Room::Listen(ListenTab::Albums),
+            | Some(DetailView::Playing) => Room::Listen(ListenTab::ForYou),
             Some(DetailView::Title(_)) => Room::Watch(WatchKind::All),
             Some(DetailView::Channel(_)) => Room::Home,
             Some(DetailView::CatalogTitle(_, _))
@@ -1181,7 +1262,7 @@ impl PearTube {
                 self.prefetch_album_covers(cx);
             }
         }
-        if matches!(room, Room::Listen(_))
+        if matches!(room, Room::Home | Room::Listen(_))
             && !self.is_p2p_only_metadata()
             && self.discover_music.is_none()
             && !self.discover_music_loading
@@ -1228,6 +1309,8 @@ impl PearTube {
 
     pub fn open_detail(&mut self, detail: DetailView, cx: &mut Context<Self>) {
         self.detail = Some(detail);
+        self.provenance_popover_open = false;
+        self.revealed_spoiler_keys.clear();
         self.screen = Screen::List;
         cx.notify();
     }
@@ -1282,6 +1365,8 @@ impl PearTube {
 
     pub fn close_detail(&mut self, cx: &mut Context<Self>) {
         self.detail = None;
+        self.provenance_popover_open = false;
+        self.revealed_spoiler_keys.clear();
         cx.notify();
     }
 
@@ -1913,6 +1998,11 @@ impl PearTube {
         self.music_queue.save();
         self.push_music_state_to_account(true, cx);
 
+        if let Some(rec) = track.to_saved_song_record() {
+            record_recent(&mut self.recent_songs, rec);
+            save_recent_songs(&self.recent_songs);
+        }
+
         let warm_key = track.entry.key.clone();
         if !warm_key.starts_with("discover-song:") {
             cx.background_executor()
@@ -1929,6 +2019,10 @@ impl PearTube {
         self.music_state.playing = true;
         self.music_seek = None;
         self.music_dragging = None;
+        self.scrub_drag_active = false;
+        self.scrub_fine_jog = false;
+        self.scrub_undo_pos_ms = None;
+        self.scrub_undo_task = None;
 
         self.music_tick = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -2041,6 +2135,221 @@ impl PearTube {
                 self.push_music_state_to_account(true, cx);
             }
         }
+        cx.notify();
+    }
+
+    // ---- Liked Songs & Signal-Weave Scrubber helpers ----
+
+    pub fn is_liked(&self, title: &str, artist: &str, album: &str) -> bool {
+        let id = canonical_song_id(title, artist, album);
+        !id.is_empty() && self.liked_songs.iter().any(|r| r.id == id)
+    }
+
+    pub fn is_track_liked(&self, track: &TrackItem) -> bool {
+        if self.is_liked(&track.title, &track.artist, &track.album) {
+            return true;
+        }
+        !track.entry.key.is_empty() && self.liked_songs.iter().any(|r| r.entry_key == track.entry.key)
+    }
+
+    pub fn is_row_liked(&self, row: &TrackRow) -> bool {
+        if self.is_liked(&row.track_name, &row.artist, &row.album_title) {
+            return true;
+        }
+        !row.entry.key.is_empty() && self.liked_songs.iter().any(|r| r.entry_key == row.entry.key)
+    }
+
+    pub fn toggle_like_record(&mut self, record: SavedSongRecord, cx: &mut Context<Self>) -> bool {
+        let (added, removed) = toggle_liked(&mut self.liked_songs, record);
+        save_liked_songs(&self.liked_songs);
+        if added {
+            self.liked_undo = None;
+        } else {
+            self.liked_undo = removed;
+        }
+        cx.notify();
+        added
+    }
+
+    pub fn toggle_like_track(&mut self, track: &TrackItem, cx: &mut Context<Self>) -> bool {
+        let Some(rec) = track.to_saved_song_record() else {
+            return false;
+        };
+        self.toggle_like_record(rec, cx)
+    }
+
+    pub fn toggle_like_row(&mut self, row: &TrackRow, cx: &mut Context<Self>) -> bool {
+        let Some(rec) = SavedSongRecord::from_track_row(row) else {
+            return false;
+        };
+        self.toggle_like_record(rec, cx)
+    }
+
+    pub fn toggle_like_suggested(&mut self, song: &SuggestedSong, cx: &mut Context<Self>) -> bool {
+        let Some(rec) = SavedSongRecord::from_suggested_song(song) else {
+            return false;
+        };
+        self.toggle_like_record(rec, cx)
+    }
+
+    pub fn restore_liked_song(&mut self, record: SavedSongRecord, cx: &mut Context<Self>) {
+        restore_liked(&mut self.liked_songs, record);
+        save_liked_songs(&self.liked_songs);
+        self.liked_undo = None;
+        cx.notify();
+    }
+
+    pub fn play_liked_songs(&mut self, shuffle: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let songs = self.liked_songs.clone();
+        self.play_saved_songs_at(&songs, 0, "Liked Songs".to_string(), shuffle, window, cx);
+    }
+
+    pub fn play_saved_songs_at(
+        &mut self,
+        songs: &[SavedSongRecord],
+        start_index: usize,
+        source_label: String,
+        shuffle: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if songs.is_empty() {
+            return;
+        }
+        let target_idx = start_index.min(songs.len() - 1);
+        let target = &songs[target_idx];
+
+        // If the tapped song is not in the local catalog yet, stream it on demand via Discover.
+        let target_local = TrackItem::from_saved_song(target, &self.catalog);
+        if target_local.is_none() && !shuffle {
+            self.stream_full_discover_song(target.to_suggested_song(), window, cx);
+            return;
+        }
+
+        let mut items: Vec<TrackItem> = Vec::with_capacity(songs.len());
+        let mut resolved_start = 0usize;
+        for (i, rec) in songs.iter().enumerate() {
+            if let Some(track) = TrackItem::from_saved_song(rec, &self.catalog) {
+                if i == target_idx {
+                    resolved_start = items.len();
+                }
+                items.push(track);
+            }
+        }
+        if !items.is_empty() {
+            self.play_music_list(items, resolved_start, source_label, Some(shuffle), window, cx);
+        } else {
+            self.stream_full_discover_song(target.to_suggested_song(), window, cx);
+        }
+    }
+
+    /// Starts a Signal-Weave Scrubber drag with zero remote seeks until release (Law 4).
+    pub fn begin_music_scrub(
+        &mut self,
+        click_x: f32,
+        track_width: f32,
+        target_secs: f32,
+        shift_held: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let dur_secs = (self.music_duration_ms() as f32 / 1000.0).max(0.0);
+        if dur_secs <= 0.0 {
+            return;
+        }
+        self.scrub_pre_drag_pos_ms = self.music_position_ms();
+        let clamped = target_secs.clamp(0.0, dur_secs);
+        self.scrub_drag_active = true;
+        self.scrub_drag_anchor_x = click_x;
+        self.scrub_drag_anchor_secs = clamped;
+        self.scrub_track_width = track_width.max(120.0);
+        self.scrub_fine_jog = shift_held;
+        self.music_dragging = Some(clamped);
+        cx.notify();
+    }
+
+    /// Updates local scrubber preview at 120fps; holding `Shift` engages `0.25x` Fine Jog.
+    pub fn update_music_scrub(&mut self, current_x: f32, shift_held: bool, cx: &mut Context<Self>) {
+        if !self.scrub_drag_active {
+            return;
+        }
+        let dur_secs = (self.music_duration_ms() as f32 / 1000.0).max(0.0);
+        if dur_secs <= 0.0 {
+            return;
+        }
+        if shift_held != self.scrub_fine_jog {
+            self.scrub_fine_jog = shift_held;
+            self.scrub_drag_anchor_x = current_x;
+            self.scrub_drag_anchor_secs = self.music_dragging.unwrap_or(self.scrub_drag_anchor_secs);
+        }
+        let dx = current_x - self.scrub_drag_anchor_x;
+        let scale = if self.scrub_fine_jog { 0.25 } else { 1.0 };
+        let delta_secs = (dx / self.scrub_track_width.max(120.0)) * dur_secs * scale;
+        let next = (self.scrub_drag_anchor_secs + delta_secs).clamp(0.0, dur_secs);
+        self.music_dragging = Some(next);
+        cx.notify();
+    }
+
+    /// Commits the single remote/player seek on pointer release (Law 4) and opens a
+    /// 4.5-second Overcast Seek-Undo pill when jumping `>= 15s` away.
+    pub fn finish_music_scrub(&mut self, cx: &mut Context<Self>) {
+        if !self.scrub_drag_active {
+            return;
+        }
+        self.scrub_drag_active = false;
+        self.scrub_fine_jog = false;
+        if let Some(secs) = self.music_dragging.take() {
+            let clean = secs.max(0.0);
+            let new_ms = (clean * 1000.0) as u64;
+            let prev_ms = self.scrub_pre_drag_pos_ms;
+            self.music_audio.seek(Duration::from_secs_f32(clean));
+            self.music_queue.saved_position_ms = new_ms;
+            self.music_queue.stamp_updated_at();
+            self.music_queue.save();
+            self.push_music_state_to_account(true, cx);
+
+            if new_ms.abs_diff(prev_ms) >= 15_000 {
+                self.scrub_undo_pos_ms = Some(prev_ms);
+                self.scrub_undo_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(4500)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.scrub_undo_pos_ms = None;
+                        this.scrub_undo_task = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Snaps playback back to the pre-scrub timestamp in 1 click.
+    pub fn undo_music_scrub(&mut self, cx: &mut Context<Self>) {
+        let Some(prev_ms) = self.scrub_undo_pos_ms.take() else {
+            return;
+        };
+        self.scrub_undo_task = None;
+        self.music_audio.seek(Duration::from_millis(prev_ms));
+        self.music_queue.saved_position_ms = prev_ms;
+        self.music_queue.stamp_updated_at();
+        self.music_queue.save();
+        self.push_music_state_to_account(true, cx);
+        cx.notify();
+    }
+
+    /// Fine scroll-wheel jog on the Signal-Weave Scrubber (`Shift` = 1s steps, normal = 5s).
+    pub fn jog_music_scrub(&mut self, delta_steps: f32, shift_held: bool, cx: &mut Context<Self>) {
+        let dur_secs = (self.music_duration_ms() as f32 / 1000.0).max(0.0);
+        if dur_secs <= 0.0 {
+            return;
+        }
+        let step_secs = if shift_held { 1.0 } else { 5.0 };
+        let cur_secs = self.music_position_ms() as f32 / 1000.0;
+        let next = (cur_secs + delta_steps * step_secs).clamp(0.0, dur_secs);
+        self.music_audio.seek(Duration::from_secs_f32(next));
+        self.music_queue.saved_position_ms = (next * 1000.0) as u64;
+        self.music_queue.stamp_updated_at();
+        self.music_queue.save();
+        self.push_music_state_to_account(true, cx);
         cx.notify();
     }
 
@@ -2339,6 +2648,10 @@ impl PearTube {
         self.music_state = PlayerState::default();
         self.music_seek = None;
         self.music_dragging = None;
+        self.scrub_drag_active = false;
+        self.scrub_fine_jog = false;
+        self.scrub_undo_pos_ms = None;
+        self.scrub_undo_task = None;
         self.music_tick = None;
         self.music_queue.stop();
         self.music_queue.save();
@@ -6403,27 +6716,134 @@ impl PearTube {
         }
     }
 
+    fn current_mini_bounds(&self, window: &Window) -> MiniBounds {
+        let vp = window.viewport_size();
+        let (card_w, card_h) = if self.minimized_video.is_some() {
+            (368.0, 290.0)
+        } else {
+            (364.0, 68.0)
+        };
+        MiniBounds::for_window(f32::from(vp.width), f32::from(vp.height), card_w, card_h)
+    }
+
+    pub fn begin_mini_player_drag(
+        &mut self,
+        pointer: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mini_glide_task = None;
+        let bounds = self.current_mini_bounds(window);
+        let anchor = self
+            .mini_pos
+            .unwrap_or_else(|| corner_anchor_pos(self.mini_corner, bounds));
+        self.music_dock_drag_start = Some(pointer);
+        self.mini_drag_start_anchor = Some(anchor);
+        self.mini_drag_last_pos = Some((f32::from(pointer.x), f32::from(pointer.y), Instant::now()));
+        self.mini_drag_vel = (0.0, 0.0);
+        self.music_dock_dragged = false;
+        cx.notify();
+    }
+
+    pub fn update_mini_player_drag(
+        &mut self,
+        pointer: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(start) = self.music_dock_drag_start else {
+            return;
+        };
+        let bounds = self.current_mini_bounds(window);
+        let anchor = self
+            .mini_drag_start_anchor
+            .unwrap_or_else(|| corner_anchor_pos(self.mini_corner, bounds));
+        let raw_dx = f32::from(pointer.x - start.x);
+        let raw_dy = f32::from(pointer.y - start.y);
+        let Some((adj_dx, adj_dy)) = apply_deadzone_delta(raw_dx, raw_dy, 4.0) else {
+            return;
+        };
+
+        let now = Instant::now();
+        let px_x = f32::from(pointer.x);
+        let px_y = f32::from(pointer.y);
+        if let Some((last_x, last_y, last_t)) = self.mini_drag_last_pos {
+            let dt = now.saturating_duration_since(last_t).as_secs_f32();
+            if dt > 0.0005 {
+                self.mini_drag_vel = smooth_velocity(
+                    self.mini_drag_vel.0,
+                    self.mini_drag_vel.1,
+                    px_x - last_x,
+                    px_y - last_y,
+                    dt,
+                );
+            }
+        }
+        self.mini_drag_last_pos = Some((px_x, px_y, now));
+        self.music_dock_dragged = true;
+        self.mini_pos = Some(clamp_mini_pos(anchor.0 + adj_dx, anchor.1 + adj_dy, bounds));
+        cx.notify();
+    }
+
     pub fn finish_music_dock_drag(
         &mut self,
-        pos: Point<Pixels>,
+        _pos: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.music_dock_drag_start.take().is_some() {
-            self.music_dock_drag_offset = None;
-            if self.music_dock_dragged {
-                let vp = window.viewport_size();
-                let left = pos.x < vp.width * 0.5;
-                let top = pos.y < vp.height * 0.5;
-                self.mini_corner = match (left, top) {
-                    (true, true) => MiniCorner::TopLeft,
-                    (false, true) => MiniCorner::TopRight,
-                    (true, false) => MiniCorner::BottomLeft,
-                    (false, false) => MiniCorner::BottomRight,
-                };
-            }
-            cx.notify();
+        if self.music_dock_drag_start.take().is_none() {
+            return;
         }
+        self.mini_drag_start_anchor = None;
+        self.mini_drag_last_pos = None;
+        if !self.music_dock_dragged {
+            self.mini_drag_vel = (0.0, 0.0);
+            cx.notify();
+            return;
+        }
+
+        let bounds = self.current_mini_bounds(window);
+        let start_pos = self
+            .mini_pos
+            .unwrap_or_else(|| corner_anchor_pos(self.mini_corner, bounds));
+        let (vx, vy) = self.mini_drag_vel;
+        self.mini_drag_vel = (0.0, 0.0);
+
+        let target_corner = project_corner_with_velocity(start_pos.0, start_pos.1, vx, vy, bounds);
+        self.mini_corner = target_corner;
+        let target_pos = corner_anchor_pos(target_corner, bounds);
+
+        // Smooth ~200ms cubic ease-out glide at ~120Hz (cancels cleanly on a new drag).
+        let started_at = Instant::now();
+        let duration_secs = 0.20_f32;
+        self.mini_pos = Some(start_pos);
+        self.mini_glide_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+                let t = (started_at.elapsed().as_secs_f32() / duration_secs).clamp(0.0, 1.0);
+                let next_pos = ease_out_cubic_pos(start_pos, target_pos, t);
+                let done = t >= 1.0;
+                let ok = this
+                    .update(cx, |this, cx| {
+                        if this.music_dock_drag_start.is_some() {
+                            return;
+                        }
+                        if done {
+                            this.mini_pos = None;
+                            this.mini_glide_task = None;
+                            this.music_dock_dragged = false;
+                        } else {
+                            this.mini_pos = Some(next_pos);
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok || done {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
     }
 
     pub fn open_cast_sheet(&mut self, pending_entry: Option<CastPlayTarget>, window: &mut Window, cx: &mut Context<Self>) {
@@ -7872,20 +8292,12 @@ impl PearTube {
             .shadow_2xl()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.music_dock_drag_start = Some(ev.position);
-                    this.music_dock_drag_offset = Some(Point::default());
-                    this.music_dock_dragged = false;
+                    this.begin_mini_player_drag(ev.position, window, cx);
                 }),
             )
             .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
-                    this.finish_music_dock_drag(ev.position, window, cx);
-                }),
-            )
-            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, window, cx| {
                     this.finish_music_dock_drag(ev.position, window, cx);
@@ -8976,47 +9388,69 @@ impl Render for PearTube {
                     .min_h_0()
                     .when(!is_video, |d| d.bg(rgb(BG)))
                     .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                        let Some(start) = this.music_dock_drag_start else {
+                        if this.scrub_drag_active {
+                            if ev.pressed_button != Some(MouseButton::Left) {
+                                this.finish_music_scrub(cx);
+                            } else {
+                                this.update_music_scrub(f32::from(ev.position.x), ev.modifiers.shift, cx);
+                            }
                             return;
-                        };
+                        }
+                        if this.music_dock_drag_start.is_none() {
+                            return;
+                        }
                         if ev.pressed_button != Some(MouseButton::Left) {
                             this.finish_music_dock_drag(ev.position, window, cx);
                             return;
                         }
-                        let dx = ev.position.x - start.x;
-                        let dy = ev.position.y - start.y;
-                        if dx.abs() > px(6.) || dy.abs() > px(6.) {
-                            this.music_dock_dragged = true;
-                        }
-                        if this.music_dock_dragged {
-                            this.music_dock_drag_offset = Some(Point::new(dx, dy));
-                            cx.notify();
-                        }
+                        this.update_mini_player_drag(ev.position, window, cx);
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            if this.scrub_drag_active {
+                                this.finish_music_scrub(cx);
+                            }
                             this.finish_music_dock_drag(ev.position, window, cx);
                         }),
                     )
                     .child(screen)
+                    // Full-viewport transparent pointer-capture backdrop while dragging a mini-player
+                    // so child hover/click elements cannot steal 120Hz MouseMove/MouseUp events.
+                    .when(self.music_dock_drag_start.is_some() && self.music_dock_dragged, |layer| {
+                        layer.child(
+                            div()
+                                .id("mini-drag-capture")
+                                .absolute()
+                                .inset_0()
+                                .cursor_grabbing()
+                                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                                    if ev.pressed_button != Some(MouseButton::Left) {
+                                        this.finish_music_dock_drag(ev.position, window, cx);
+                                    } else {
+                                        this.update_mini_player_drag(ev.position, window, cx);
+                                    }
+                                }))
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                                        this.finish_music_dock_drag(ev.position, window, cx);
+                                    }),
+                                ),
+                        )
+                    })
                     .when_some(music_dock.or(video_mini_bar), |this, mini_card| {
-                        let offset = self.music_dock_drag_offset.unwrap_or_default();
                         let mut slot = div().absolute().occlude();
-                        slot = match self.mini_corner {
-                            MiniCorner::TopLeft => slot
-                                .left(px(76.) + offset.x)
-                                .top(px(58.) + offset.y),
-                            MiniCorner::TopRight => slot
-                                .right(px(24.) - offset.x)
-                                .top(px(68.) + offset.y),
-                            MiniCorner::BottomLeft => slot
-                                .left(px(76.) + offset.x)
-                                .bottom(px(20.) - offset.y),
-                            MiniCorner::BottomRight => slot
-                                .right(px(24.) - offset.x)
-                                .bottom(px(20.) - offset.y),
-                        };
+                        if let Some((x, y)) = self.mini_pos {
+                            slot = slot.left(px(x)).top(px(y));
+                        } else {
+                            slot = match self.mini_corner {
+                                MiniCorner::TopLeft => slot.left(px(76.)).top(px(58.)),
+                                MiniCorner::TopRight => slot.right(px(24.)).top(px(68.)),
+                                MiniCorner::BottomLeft => slot.left(px(76.)).bottom(px(20.)),
+                                MiniCorner::BottomRight => slot.right(px(24.)).bottom(px(20.)),
+                            };
+                        }
                         this.child(slot.child(mini_card))
                     })
                     .when_some(add_popup, |this, popup| this.child(popup))

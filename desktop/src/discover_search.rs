@@ -1092,7 +1092,7 @@ impl PearTube {
             )
     }
 
-    fn render_music_mood_pill(
+    pub(crate) fn render_music_mood_pill(
         &self,
         id: impl Into<ElementId>,
         label: &'static str,
@@ -1212,9 +1212,11 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let is_playing = self.is_discover_song_playing(&song.id);
+        let is_liked = self.is_liked(&song.title, &song.artist, &song.album);
         let is_loading = self.discover_song_streaming_id.as_deref() == Some(song.id.as_str());
         let stream_song = song.clone();
         let stream_song_btn = song.clone();
+        let like_song = song.clone();
         let get_query = format!("{} {}", song.artist, song.title);
         let artist_click = song.artist.clone();
         let sub = if song.album.is_empty() {
@@ -1320,6 +1322,27 @@ impl PearTube {
                     .flex_none()
                     .items_center()
                     .gap_1p5()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("disc-song-like-{idx}")))
+                            .size(px(28.))
+                            .rounded(px(99.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(0., 0., 1., 0.09)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_like_suggested(&like_song, cx);
+                            }))
+                            .child(
+                                Icon::new(Lucide::Heart)
+                                    .with_size(px(14.))
+                                    .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
+                            ),
+                    )
                     .child({
                         let icon = if is_playing { Lucide::Pause } else { Lucide::Play };
                         let btn = Button::new(SharedString::from(format!("disc-song-play-{idx}")))

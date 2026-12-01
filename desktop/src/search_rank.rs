@@ -702,6 +702,17 @@ pub fn did_you_mean(query: &str, candidates: &[String]) -> Option<String> {
     if q_norm.len() < 4 {
         return None;
     }
+    let q_strip = strip_leading_article(&q_norm);
+    // If any candidate is already an exact normalized match (ignoring leading article),
+    // never emit a bogus "Did you mean?" suggestion for a near-neighbor candidate.
+    if candidates.iter().any(|raw| {
+        let c_norm = normalize(raw);
+        !c_norm.is_empty()
+            && (c_norm == q_norm || (q_strip.len() >= 3 && strip_leading_article(&c_norm) == q_strip))
+    }) {
+        return None;
+    }
+
     let q_phon = phonetic_key(&q_norm);
     let mut best_title: Option<String> = None;
     let mut best_score = 0.0_f64;
@@ -844,5 +855,19 @@ mod tests {
         assert!(!is_spelling_correction("nick fuentes", "nick fuentes"));
         assert!(!is_spelling_correction("nick fuentes", "nick fuentes debate"));
         assert!(!is_spelling_correction("batman", "batman begins"));
+    }
+
+    #[test]
+    fn did_you_mean_suppresses_suggestion_when_exact_normalized_match_exists() {
+        let pool = vec![
+            "Interstellar".to_string(),
+            "Interstellars".to_string(),
+            "The Batman".to_string(),
+            "Batmen".to_string(),
+        ];
+        assert_eq!(did_you_mean("interstellar", &pool), None);
+        assert_eq!(did_you_mean("Interstellar!", &pool), None);
+        assert_eq!(did_you_mean("batman", &pool), None);
+        assert_eq!(did_you_mean("interstelar", &pool).as_deref(), Some("Interstellar"));
     }
 }

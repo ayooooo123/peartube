@@ -14,6 +14,37 @@ use gpui_kit::*;
 use crate::catalog::sleeve_hash;
 use crate::theme::{ACCENT, BG, BRAND_HOVER, CARD_ELEVATED, LINE, PEARL, PEARL_INK, cubic_scrim};
 
+/// Law 1 Optical Frame outer hairline (`rgba(140, 145, 160, 0.18)`): frames bare
+/// artwork against `#06070A` OLED grounds without card chrome or crushing shadows.
+pub fn optical_hairline_color() -> Hsla {
+    Hsla::from(rgb(0x8c91a0)).opacity(0.18)
+}
+
+/// Top specular highlight roll-off (`#FFFFFF → #EBEBEB` subtle top hairline)
+/// paired with crisp inner framing on `#06070A` inside media frames.
+pub fn optical_inner_frame(radius: f32) -> Div {
+    let top_rolloff = linear_gradient(
+        180.,
+        linear_color_stop(Hsla::from(rgb(0xffffff)).opacity(0.14), 0.0),
+        linear_color_stop(Hsla::from(rgb(0xebebeb)).opacity(0.0), 1.0),
+    );
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .border_1()
+        .border_color(Hsla::from(rgb(BG)).opacity(0.42))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(1.))
+                .bg(top_rolloff),
+        )
+}
+
 /// Square drawn sleeve derived deterministically from an album's `hue`, `seed`,
 /// and `monogram`, mirroring `albumArt` in `src/ui.js`.
 pub fn album_sleeve(hue: u32, seed: u32, mono: &str, size_px: f32) -> Div {
@@ -40,7 +71,7 @@ pub fn album_sleeve(hue: u32, seed: u32, mono: &str, size_px: f32) -> Div {
         .overflow_hidden()
         .bg(deep)
         .border_1()
-        .border_color(hsla(0., 0., 1., 0.10));
+        .border_color(optical_hairline_color());
 
     match cut {
         // Cut 0: sweep — upper-left warm wash + bright corner highlight
@@ -117,21 +148,23 @@ pub fn album_sleeve(hue: u32, seed: u32, mono: &str, size_px: f32) -> Div {
         }
     }
 
-    box_el.child(
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .text_size(px(font_px))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(hsla(0., 0., 1., 0.92))
-                    .child(mono.to_string()),
-            ),
-    )
+    box_el
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(font_px))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(hsla(0., 0., 1., 0.92))
+                        .child(mono.to_string()),
+                ),
+        )
+        .child(optical_inner_frame(radius))
 }
 
 /// Real album cover image when loaded, falling back smoothly to the deterministic
@@ -161,9 +194,9 @@ pub fn album_sleeve_with_cover(
         .size(px(size_px))
         .rounded(px(radius))
         .overflow_hidden()
-        .bg(rgb(CARD_ELEVATED))
+        .bg(rgb(BG))
         .border_1()
-        .border_color(hsla(0., 0., 1., 0.10))
+        .border_color(optical_hairline_color())
         .child(
             img(image)
                 .size_full()
@@ -171,6 +204,7 @@ pub fn album_sleeve_with_cover(
                 .with_loading(move || album_sleeve(hue, seed, &mono_loading, size_px).into_any_element())
                 .with_fallback(move || album_sleeve(hue, seed, &mono_fallback, size_px).into_any_element()),
         )
+        .child(optical_inner_frame(radius))
 }
 
 /// Rule 6: an artist's picture is a stack of up to 3 of that artist's sleeves
@@ -273,7 +307,7 @@ pub fn video_art(title: &str, badge: Option<&str>, width_px: f32, height_px: f32
         .overflow_hidden()
         .bg(bg)
         .border_1()
-        .border_color(hsla(0., 0., 1., 0.10))
+        .border_color(optical_hairline_color())
         .child(
             div().absolute().inset_0().child(
                 canvas(
@@ -309,6 +343,7 @@ pub fn video_art(title: &str, badge: Option<&str>, width_px: f32, height_px: f32
                         .child(display_title),
                 ),
         )
+        .child(optical_inner_frame(14.))
 }
 
 /// Real Metahub/Cinemeta poster image when loaded, falling back smoothly to the
@@ -334,9 +369,9 @@ pub fn video_art_with_poster(
         .h(px(height_px))
         .rounded(px(14.))
         .overflow_hidden()
-        .bg(rgb(CARD_ELEVATED))
+        .bg(rgb(BG))
         .border_1()
-        .border_color(hsla(0., 0., 1., 0.10))
+        .border_color(optical_hairline_color())
         .child(
             img(image)
                 .size_full()
@@ -350,6 +385,7 @@ pub fn video_art_with_poster(
                         .into_any_element()
                 }),
         )
+        .child(optical_inner_frame(14.))
 }
 
 /// Shared rich `.hero` backdrop surface: 120° deep hue gradient, optional glowing
@@ -466,6 +502,22 @@ pub fn hero_progress_bar(ratio: f32) -> Div {
                 .rounded(px(2.))
                 .w(relative(ratio.clamp(0.03, 1.0)))
                 .bg(rgb(BRAND_HOVER)),
+        )
+}
+
+/// Crisp `2px` Pearl progress wire for Night Table Cinema Seat.
+pub fn pearl_progress_wire(ratio: f32) -> Div {
+    div()
+        .w_full()
+        .h(px(2.))
+        .rounded(px(1.))
+        .bg(hsla(0., 0., 1., 0.18))
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(relative(ratio.clamp(0.02, 1.0)))
+                .bg(rgb(PEARL)),
         )
 }
 

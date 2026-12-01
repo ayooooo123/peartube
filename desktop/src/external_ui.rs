@@ -2122,21 +2122,71 @@ impl PearTube {
                             .text_color(rgb(DIM))
                             .child(plural(episodes.len(), "episode", "episodes")),
                     )
-                    .when_some(detail_season_shuf, |row, det| {
-                        let shuf_lbl = format!("{} · Season {active_season} (Shuffled)", det.title);
-                        row.child(
-                            Button::new(SharedString::from(format!("cat-season-shuffle-{active_season}")))
-                                .ghost()
-                                .small()
-                                .disabled(busy)
-                                .icon(Icon::new(Lucide::Shuffle))
-                                .label(format!("Shuffle Season {active_season}"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let (items, _) = build_catalog_series_queue(&det, Some(active_season), None);
-                                    this.start_video_queue(items, 0, true, shuf_lbl.clone(), window, cx);
-                                })),
-                        )
-                    }),
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .when(episodes.len() > 1, |row| {
+                                let blur_on = self.blur_unwatched_spoilers;
+                                row.child(
+                                    h_flex()
+                                        .id("cat-spoiler-blur-toggle")
+                                        .h(px(28.))
+                                        .px_3()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .rounded(px(99.))
+                                        .bg(if blur_on {
+                                            hsla(256. / 360., 0.85, 0.72, 0.20)
+                                        } else {
+                                            hsla(0., 0., 1., 0.05)
+                                        })
+                                        .border_1()
+                                        .border_color(if blur_on {
+                                            hsla(256. / 360., 0.85, 0.72, 0.46)
+                                        } else {
+                                            crate::sleeves::optical_hairline_color()
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if blur_on { rgb(BRAND_HOVER) } else { rgb(DIM) })
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(rgb(PEARL)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.blur_unwatched_spoilers = !this.blur_unwatched_spoilers;
+                                            if !this.blur_unwatched_spoilers {
+                                                this.revealed_spoiler_keys.clear();
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Icon::new(if blur_on { Lucide::Lock } else { Lucide::LockOpen })
+                                                .with_size(px(12.))
+                                                .text_color(if blur_on { rgb(BRAND_HOVER) } else { rgb(DIM) }),
+                                        )
+                                        .child(if blur_on {
+                                            "Spoilers blurred"
+                                        } else {
+                                            "Blur unwatched spoilers"
+                                        }),
+                                )
+                            })
+                            .when_some(detail_season_shuf, |row, det| {
+                                let shuf_lbl = format!("{} · Season {active_season} (Shuffled)", det.title);
+                                row.child(
+                                    Button::new(SharedString::from(format!("cat-season-shuffle-{active_season}")))
+                                        .ghost()
+                                        .small()
+                                        .disabled(busy)
+                                        .icon(Icon::new(Lucide::Shuffle))
+                                        .label(format!("Shuffle Season {active_season}"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let (items, _) = build_catalog_series_queue(&det, Some(active_season), None);
+                                            this.start_video_queue(items, 0, true, shuf_lbl.clone(), window, cx);
+                                        })),
+                                )
+                            }),
+                    ),
             )
             .child(
                 v_flex()
@@ -2159,6 +2209,15 @@ impl PearTube {
         let s = ep.season;
         let e = ep.episode;
         let tag = format_episode_tag(s, e);
+        let ep_id = format!("imdb:{}:s{:02}e{:02}", detail.imdb_id, s, e);
+        let is_watched = self
+            .watch_history
+            .values()
+            .any(|p| p.position_ms > 0 && p.id.eq_ignore_ascii_case(&ep_id));
+        let reveal_key = ep_id.clone();
+        let hide_spoiler = self.blur_unwatched_spoilers
+            && !is_watched
+            && !self.revealed_spoiler_keys.contains(&ep_id);
         let detail_p = detail.clone();
         let imdb_q = detail.imdb_id.clone();
         let title_q = detail.title.clone();
@@ -2178,7 +2237,40 @@ impl PearTube {
             .border_b_1()
             .border_color(hsla(0., 0., 1., 0.05))
             .hover(|st| st.bg(hsla(0., 0., 1., 0.03)))
-            .child(
+            .child(if hide_spoiler {
+                v_flex()
+                    .id(SharedString::from(format!("cat-ep-reveal-{idx}-{s}-{e}")))
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.revealed_spoiler_keys.insert(reveal_key.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(BRAND_HOVER)).child(tag))
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .bg(hsla(0., 0., 1., 0.06))
+                                    .border_1()
+                                    .border_color(hsla(0., 0., 1., 0.08))
+                                    .text_xs()
+                                    .text_color(Hsla::from(rgb(DIM)).opacity(0.75))
+                                    .child("Episode title & synopsis hidden · Click to reveal"),
+                            )
+                            .when(ep.in_library, |row| {
+                                row.child(badge_pill("In Library", ACCENT, hsla(150. / 360., 0.65, 0.35, 0.25)))
+                            }),
+                    )
+                    .into_any_element()
+            } else {
                 v_flex()
                     .flex_1()
                     .min_w_0()
@@ -2195,8 +2287,9 @@ impl PearTube {
                     )
                     .when(!ep.overview.is_empty(), |col| {
                         col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(ep.overview.clone()))
-                    }),
-            )
+                    })
+                    .into_any_element()
+            })
             .child(
                 h_flex()
                     .items_center()

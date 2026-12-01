@@ -194,6 +194,8 @@ final class AppModel: ObservableObject {
     private var globalAskedAt = Date.distantPast
     @Published var filter = "All"
     @Published var sourceFilter = ""
+    @Published var listenSection: ListenSection = .forYou
+    @Published var watchKindFilter: WatchKindFilter = .all
     @Published var room: Room = .home {
         didSet {
             if room != oldValue {
@@ -263,6 +265,12 @@ final class AppModel: ObservableObject {
     @Published var listenDiscoverBusy = false
     @Published var catalogBusy = false
     @Published var catalogError: String?
+    // MARK: Liked Songs & Recent Plays
+    @Published var likedSongs: [SavedSongRecord] = []
+    @Published var recentSongs: [SavedSongRecord] = []
+    private var likedSongsStore: SongCollectionStore?
+    private var recentSongsStore: SongCollectionStore?
+    private var uiSeedMusicEntries: [MediaEntry] = []
 
     var searchAnyBusy: Bool {
         sourceSearchBusy || catalogSearchBusy || searchCreatorsBusy || unifiedSearchBusy || globalBusy
@@ -416,6 +424,13 @@ final class AppModel: ObservableObject {
             visitedShelves = storage.load("visited-shelves.json", fallback: [VisitedShelf]())
             soundfontPresent = FileManager.default.fileExists(atPath: storage.soundfont.path)
 
+            let likedStore = SongCollectionStore(directory: storage.privateFiles, filename: "liked-songs.json")
+            let recentStore = SongCollectionStore(directory: storage.privateFiles, filename: "recent-songs.json")
+            self.likedSongsStore = likedStore
+            self.recentSongsStore = recentStore
+            self.likedSongs = likedStore.load()
+            self.recentSongs = recentStore.load()
+
             music.onBeforeStartMusic = { [weak self] in self?.closePlaybackForMusic() }
             music.onWarmKey = { [weak self] key in
                 Task { _ = try? await self?.worker?.request("warm", ["key": key]) }
@@ -433,6 +448,40 @@ final class AppModel: ObservableObject {
             }
             music.onNotice = { [weak self] message in
                 self?.notice = message
+            }
+            music.onTrackStarted = { [weak self] track in
+                self?.recordRecentSong(track)
+            }
+
+            if isAutomatedLaunch && args.contains("-peartube-ui-seed-music") {
+                let seedEntries = [
+                    MediaEntry(
+                        key: "seed-track-1",
+                        mediaID: "album:seed-nocturne:s01e01",
+                        title: "Lunar Tides · Nocturne",
+                        size: 24_000_000,
+                        local: true,
+                        streamURL: "http://127.0.0.1:1/seed-track-1.flac",
+                        seasonNumber: 1,
+                        episodeNumber: 1,
+                        seriesKey: "album:seed-nocturne",
+                        music: MusicMeta(title: "Midnight Echo", artist: "Lunar Tides")
+                    ),
+                    MediaEntry(
+                        key: "seed-track-2",
+                        mediaID: "album:seed-nocturne:s01e02",
+                        title: "Lunar Tides · Nocturne",
+                        size: 21_500_000,
+                        local: true,
+                        streamURL: "http://127.0.0.1:1/seed-track-2.flac",
+                        seasonNumber: 1,
+                        episodeNumber: 2,
+                        seriesKey: "album:seed-nocturne",
+                        music: MusicMeta(title: "Quiet Harbor", artist: "Lunar Tides")
+                    )
+                ]
+                self.uiSeedMusicEntries = seedEntries
+                self.entries = seedEntries
             }
 
             let worker = try Worker(); self.worker = worker
@@ -625,7 +674,9 @@ final class AppModel: ObservableObject {
                     accountSyncStatus = acc
                 }
                 var seen = Set<String>()
-                entries = rows.map(MediaEntry.init).filter { !$0.key.isEmpty && seen.insert($0.key).inserted }
+                let liveEntries = rows.map(MediaEntry.init).filter { !$0.key.isEmpty && seen.insert($0.key).inserted }
+                let seedExtras = uiSeedMusicEntries.filter { seen.insert($0.key).inserted }
+                entries = liveEntries + seedExtras
                 if showCast || showRemote || !session.isEmpty { await refreshCast() }
             } catch { self.error = error.localizedDescription; break }
         } while refreshAgain && running
@@ -1940,7 +1991,7 @@ final class AppModel: ObservableObject {
                 let row = TrackRow(
                     entry: entry,
                     albumKey: "disc:\(source.rawValue)",
-                    albumTitle: source.label,
+                    albumTitle: candidate.album?.isEmpty == false ? (candidate.album ?? source.label) : source.label,
                     artist: candidate.displayAuthor.isEmpty ? source.label : candidate.displayAuthor,
                     title: displayTitle,
                     number: "1",
@@ -1950,7 +2001,11 @@ final class AppModel: ObservableObject {
                     seed: hash,
                     monogramText: CatalogText.monogram(displayTitle),
                     copies: 1,
-                    alts: []
+                    alts: [],
+                    artURL: candidate.thumbnail ?? "",
+                    externalURL: targetURL,
+                    externalSource: source.rawValue,
+                    externalVideoId: candidate.videoId ?? ""
                 )
                 music.playTrackList([row], startIndex: 0, sourceLabel: source.label, shuffleOn: false)
                 showMusicPlayer = true
@@ -1963,6 +2018,160 @@ final class AppModel: ObservableObject {
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    // MARK: - Liked Songs & Recent Plays
+
+    var likedSongIds: Set<String> {
+        Set(likedSongs.map(\.id))
+    }
+
+    func isLiked(
+        title: String,
+        artist: String,
+        album: String = "",
+        entryKey: String = "",
+        externalVideoId: String = ""
+    ) -> Bool {
+        let id = canonicalSongId(
+            title: title,
+            artist: artist,
+            album: album,
+            entryKey: entryKey,
+            externalVideoId: externalVideoId
+        )
+        return !id.isEmpty && likedSongs.contains { $0.id == id }
+    }
+
+    func isLiked(track: TrackRow) -> Bool {
+        isLiked(
+            title: track.title,
+            artist: track.artist,
+            album: track.albumTitle,
+            entryKey: track.entry.key,
+            externalVideoId: track.externalVideoId
+        )
+    }
+
+    func isLiked(candidate: SourceCandidate, source: MediaSourceKind) -> Bool {
+        isLiked(
+            title: candidate.title,
+            artist: candidate.displayAuthor,
+            album: candidate.album ?? "",
+            entryKey: "disc:\(source.rawValue):\(candidate.id)",
+            externalVideoId: candidate.videoId ?? ""
+        )
+    }
+
+    func isLiked(record: SavedSongRecord) -> Bool {
+        likedSongs.contains { $0.id == record.id }
+    }
+
+    @discardableResult
+    func toggleLike(track: TrackRow) -> Bool {
+        guard let record = SavedSongRecord.fromTrackRow(track) else { return false }
+        return toggleLike(record: record)
+    }
+
+    @discardableResult
+    func toggleLike(candidate: SourceCandidate, source: MediaSourceKind) -> Bool {
+        guard let record = SavedSongRecord.fromCandidate(candidate, source: source) else { return false }
+        return toggleLike(record: record)
+    }
+
+    @discardableResult
+    func toggleLike(record: SavedSongRecord) -> Bool {
+        let outcome = SongCollectionReducer.toggleLiked(current: likedSongs, record: record)
+        likedSongs = outcome.items
+        likedSongsStore?.save(outcome.items)
+        return outcome.liked
+    }
+
+    func restoreLikedSong(_ record: SavedSongRecord) {
+        let updated = SongCollectionReducer.restoreLiked(current: likedSongs, record: record)
+        likedSongs = updated
+        likedSongsStore?.save(updated)
+    }
+
+    func recordRecentSong(_ track: TrackRow) {
+        guard let record = SavedSongRecord.fromTrackRow(track) else { return }
+        let updated = SongCollectionReducer.recordRecent(current: recentSongs, record: record)
+        recentSongs = updated
+        recentSongsStore?.save(updated)
+    }
+
+    func playSavedSongs(
+        _ songs: [SavedSongRecord],
+        startIndex: Int? = 0,
+        sourceLabel: String = "Liked Songs",
+        shuffle: Bool = false
+    ) {
+        guard !songs.isEmpty else { return }
+        let resolvedIndex: Int = {
+            if let idx = startIndex, songs.indices.contains(idx) {
+                return idx
+            }
+            if shuffle {
+                return Int.random(in: 0..<songs.count)
+            }
+            return 0
+        }()
+        let chosen = songs[resolvedIndex]
+
+        // Prefer local/library copies whenever available.
+        var localTracks: [TrackRow] = []
+        var chosenLocalIdx: Int?
+        for (idx, song) in songs.enumerated() {
+            if let row = song.resolvePlayableTrack(in: catalog) {
+                if idx == resolvedIndex { chosenLocalIdx = localTracks.count }
+                localTracks.append(row)
+            }
+        }
+
+        if let chosenIdx = chosenLocalIdx, !localTracks.isEmpty {
+            music.playTrackList(
+                localTracks,
+                startIndex: shuffle ? nil : chosenIdx,
+                sourceLabel: sourceLabel,
+                shuffleOn: shuffle
+            )
+            return
+        }
+
+        if let ext = chosen.toSourceCandidate() {
+            Task {
+                await playSourceCandidate(ext.candidate, source: ext.source, audioOnly: true)
+            }
+            return
+        }
+
+        if !localTracks.isEmpty {
+            music.playTrackList(
+                localTracks,
+                startIndex: shuffle ? nil : 0,
+                sourceLabel: sourceLabel,
+                shuffleOn: shuffle
+            )
+            return
+        }
+
+        notice = "This song is not available locally right now."
+    }
+
+    /// Friendly display name for a followed source key (for Provenance & The Porch).
+    func sourceName(forKey key: String) -> String {
+        guard !key.isEmpty else { return "Your library" }
+        if key == settings.tracker || key == status.string("channel") || key == status.string("tracker") {
+            return "Your channel"
+        }
+        if let found = sources.first(where: { $0.string("key") == key }) {
+            let alias = found.string("alias").trimmingCharacters(in: .whitespacesAndNewlines)
+            return alias.isEmpty ? "Channel \(key.prefix(8))" : alias
+        }
+        if let found = settings.sources.first(where: { $0.key == key }) {
+            return found.name
+        }
+        return "Channel \(key.prefix(8))"
     }
 
     private func splitArtistAndTitle(_ rawTitle: String, fallbackAuthor: String, defaultArtist: String) -> (String, String) {

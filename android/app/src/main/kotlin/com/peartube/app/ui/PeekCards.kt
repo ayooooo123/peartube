@@ -715,14 +715,14 @@ private fun DiscoverCinemaPeekContent(
                     )
                 }
                 PeekGlassPillButton(
-                    text = if (inLibraryTile != null) "Details" else "Search",
+                    text = "Details",
                     icon = InfoIcon,
                     onClick = {
                         onDismiss()
                         if (inLibraryTile != null) {
                             onOpenTitle(inLibraryTile.key)
                         } else {
-                            model.openSearchFor(item.title, askRelays = false)
+                            model.openCinemaDetail(item)
                         }
                     },
                     modifier = Modifier.weight(1f),

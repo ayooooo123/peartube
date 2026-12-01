@@ -177,7 +177,7 @@ impl PearTube {
         v_flex()
             .size_full()
             .child(
-                div().border_b_1().border_color(rgb(LINE)).child(
+                div().pt(px(36.)).border_b_1().border_color(rgb(LINE)).child(
                     column().py_3p5().child(
                         h_flex()
                             .justify_between()
@@ -345,9 +345,9 @@ impl PearTube {
                                                             .text_xs()
                                                             .text_color(rgb(DIM))
                                                             .child(if pip_bound {
-                                                                "Bound to app window (docked inside PearTube)."
+                                                                "Bound to app window (floating PiP contained inside PearTube)."
                                                             } else {
-                                                                "Unbound (floats in its own always-on-top window)."
+                                                                "Unbound (floating PiP moves freely across your desktop)."
                                                             }),
                                                     ),
                                             )

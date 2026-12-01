@@ -293,6 +293,17 @@ export const page = `<!doctype html>
   #castNow { padding: 14px; border-radius: var(--r-card); background: var(--raised); margin-bottom: 12px; }
   #pairForm { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
   #pairForm .field { margin: 0; }
+  .cc-sec { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .cc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .cc-head h4 { margin: 0; font-size: 14px; }
+  .cc-badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--line); background: var(--raised); color: var(--dim); margin-left: 6px; vertical-align: middle; }
+  #ccNow { padding: 12px; border-radius: var(--r-card); background: var(--raised); margin-bottom: 10px; }
+  .cc-bar { height: 4px; border-radius: 999px; background: var(--line); overflow: hidden; margin-top: 8px; }
+  .cc-bar > i { display: block; height: 100%; background: var(--brand); }
+  .cc-err { padding: 10px 12px; border-radius: var(--r-card); border: 1px solid var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); margin: 8px 0 10px; font-size: 13px; }
+  .cc-err ul { margin: 6px 0 0; padding-left: 18px; color: var(--dim); font-size: 12px; }
+  #ccHostForm { margin-top: 10px; }
+  #ccHostForm .field { margin: 0; }
   .disc-top { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin: 8px 0 0; }
   .disc-top .page-title { margin: 0; }
   .disc-top .btn svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; margin-right: 8px; }
@@ -1430,6 +1441,19 @@ export const page = `<!doctype html>
       </div>
       <div class="msg" id="tvPairMsg" role="status"></div>
     </form>
+    <div class="cc-sec" id="ccSection">
+      <div class="cc-head"><h4>Cast to TV (Chromecast)</h4><button class="btn" id="ccDiscoverBtn" type="button">Scan TVs</button></div>
+      <div id="ccNow" hidden></div>
+      <div class="cc-err" id="ccErr" role="alert" hidden></div>
+      <div id="ccDevices"></div>
+      <form id="ccHostForm">
+        <div class="field">
+          <label for="ccHostInput">Chromecast IP address</label>
+          <div class="row"><input class="grow" id="ccHostInput" type="text" autocomplete="off" spellcheck="false" placeholder="192.168.1.50" required><button class="btn" type="submit">Add TV</button></div>
+        </div>
+        <div class="msg" id="ccMsg" role="status"></div>
+      </form>
+    </div>
   </div>
 </dialog>
 <dialog id="coverDlg" class="sheet" aria-labelledby="coverTitle">
@@ -1571,7 +1595,7 @@ async function api (path, { method, body } = {}) {
   let data = null
   try { data = await res.json() } catch {}
   if (res.status === 401) throw signInFirst()
-  if (!res.ok) throw Object.assign(new Error((data && data.error) || 'The relay answered ' + res.status), { status: res.status })
+  if (!res.ok) throw Object.assign(new Error((data && data.error) || 'The relay answered ' + res.status), { status: res.status, data })
   return data
 }
 
@@ -1658,7 +1682,7 @@ for (const evName of ['pointerup', 'pointercancel', 'blur']) {
   })
 }
 
-const S = { status: {}, sources: { sources: [], discovered: [], published: [] }, entries: [], jobs: [], plugins: [], cast: null, settings: null, identity: null, metaSources: null }
+const S = { status: {}, sources: { sources: [], discovered: [], published: [] }, entries: [], jobs: [], plugins: [], cast: null, chromecast: { devices: [], status: null, failClosed: null }, settings: null, identity: null, metaSources: null }
 const plugin = name => S.plugins.find(p => p.name === name) || {}
 // The sources this page can search, in the order their groups are drawn: the one that can hold the better
 // copy first. Display names only; the ids stay off screen.
@@ -2004,6 +2028,19 @@ async function loadSettings () {
 async function loadCast () {
   try { S.cast = await api('/v1/cast/status') } catch { S.cast = null }
   renderCast()
+}
+async function loadChromecast () {
+  try {
+    const [d, st] = await Promise.all([api('/v1/chromecast/devices'), api('/v1/chromecast/status')])
+    S.chromecast.devices = (d && d.devices) || []
+    S.chromecast.status = st || null
+    if (st && st.active) S.chromecast.failClosed = null
+  } catch (err) {
+    void err
+    S.chromecast.status = null
+  }
+  renderChromecast()
+  renderCastBar()
 }
 let refreshTimer = 0
 const soon = () => { clearTimeout(refreshTimer); refreshTimer = setTimeout(refresh, 250) }
@@ -5450,7 +5487,7 @@ function openDetail (key, season = null) {
 }
 // Play on a TV: this browser, the TVs, and the way to pair one, from a film's page, its file rows and the player.
 function castButton (e) {
-  if (!S.cast) return null
+  if (!S.cast && !S.chromecast) return null
   return h('button', { class: 'btn', 'aria-haspopup': 'dialog', onclick: ev => tvMenu(ev.currentTarget, e) }, 'Play on a TV')
 }
 function tvMenu (opener, e) {
@@ -5460,7 +5497,15 @@ function tvMenu (opener, e) {
     const st = tvState(tv)
     items.push(h('button', { class: 'mi', disabled: !st.ok, title: st.why || null, onclick: () => castTo(tv, e) }, h('span', { class: 'grow' }, tv.name || 'TV'), h('small', { class: 'meta' }, st.word)))
   }
-  items.push(h('hr'), h('button', { class: 'mi', onclick: () => openTvs(opener) }, 'Pair a TV…'))
+  const ccs = ccList()
+  if (ccs.length) {
+    items.push(h('hr'))
+    for (const dev of ccs) {
+      const pName = (dev.profile && dev.profile.name) || dev.model || 'Chromecast'
+      items.push(h('button', { class: 'mi', onclick: () => castToChromecast(dev, e, opener) }, h('span', { class: 'grow' }, dev.name || dev.host), h('small', { class: 'meta' }, pName)))
+    }
+  }
+  items.push(h('hr'), h('button', { class: 'mi', onclick: () => openTvs(opener) }, 'Cast to TV / Pair a TV…'))
   return openMenu(opener, 'Play on a TV', items)
 }
 async function castTo (tv, e) {
@@ -5472,6 +5517,33 @@ async function castTo (tv, e) {
     toast((tv.name || 'The TV') + ' is not reachable: ' + err.message)
   }
   loadCast()
+}
+async function castToChromecast (dev, e, opener) {
+  S.chromecast.failClosed = null
+  const body = { deviceId: dev.id, title: (e && e.title) || 'PearTube Stream' }
+  if (e && e.key) body.key = e.key
+  else if (e && (e.webpageUrl || e.url || e.streamUrl)) body.url = e.webpageUrl || e.url || e.streamUrl
+  try {
+    await api('/v1/chromecast/play', { body })
+    if (player && playerEntry === e) closePlayer()
+    toast('Casting to ' + (dev.name || dev.host))
+    loadChromecast()
+  } catch (err) {
+    const d = err && err.data
+    if (err.status === 422 || (d && d.error === 'not playable on this device')) {
+      S.chromecast.failClosed = {
+        deviceName: dev.name || dev.host,
+        profile: (d && d.profile) || dev.profile || null,
+        error: (d && d.error) || err.message || 'not playable on this device',
+        formats: (d && Array.isArray(d.formats)) ? d.formats : []
+      }
+      toast((dev.name || 'Chromecast') + ': ' + S.chromecast.failClosed.error)
+      openTvs(opener)
+    } else {
+      toast((dev.name || 'Chromecast') + ': ' + err.message)
+    }
+    loadChromecast()
+  }
 }
 const resumeAtFor = e => {
   const w = watchStore[watchId(e)]
@@ -7364,8 +7436,10 @@ $('hiveForm').onsubmit = async ev => {
 
 // ---- TVs: one dialog from the TV icon in the top bar (and #tv). It names a TV, never its network address.
 const tvList = () => (S.cast && S.cast.receivers) || []
+const ccList = () => (S.chromecast && S.chromecast.devices) || []
 const tvsOpen = () => Boolean(overlay && overlay.el === $('tvsDlg'))
 let tvsShown = ''
+let ccShown = ''
 // What a TV can do now, in the words of the dialog and of the Play on a TV menu.
 function tvState (tv) {
   const s = S.cast && S.cast.session
@@ -7376,8 +7450,10 @@ function tvState (tv) {
 }
 function openTvs (opener) {
   say('tvPairMsg', '')
+  say('ccMsg', '')
   tvsShown = ''
-  return openOverlay($('tvsDlg'), { opener }).then(() => { renderCast(); loadCast() })
+  ccShown = ''
+  return openOverlay($('tvsDlg'), { opener }).then(() => { renderCast(); renderChromecast(); loadCast(); loadChromecast() })
 }
 $('tvBtn').onclick = ev => openTvs(ev.currentTarget)
 $('pairForm').onsubmit = async ev => {
@@ -7416,11 +7492,115 @@ function redrawKeepingFocus (box, kids) {
 }
 function renderCastBar () {
   const session = S.cast && S.cast.session
+  const cc = S.chromecast && S.chromecast.status
   const bar = $('castBar')
-  bar.hidden = !session
-  if (!session) return
-  const state = session.state || {}
-  redrawKeepingFocus(bar, [h('div', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'name' }, state.title || 'A film'), h('div', { class: 'meta' }, 'on ' + session.receiverName)), ...castButtons()])
+  if (session) {
+    bar.hidden = false
+    const state = session.state || {}
+    redrawKeepingFocus(bar, [h('div', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'name' }, state.title || 'A film'), h('div', { class: 'meta' }, 'on ' + session.receiverName)), ...castButtons()])
+    return
+  }
+  if (cc && cc.active && cc.device) {
+    bar.hidden = false
+    const clock = cc.duration ? fmtClock(cc.currentTime || 0) + ' / ' + fmtClock(cc.duration) : fmtClock(cc.currentTime || 0)
+    redrawKeepingFocus(bar, [h('div', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'name' }, cc.title || 'Casting'), h('div', { class: 'meta' }, 'on ' + (cc.device.name || cc.device.host) + ' · ' + clock)), ...ccButtons(cc)])
+    return
+  }
+  bar.hidden = true
+}
+function ccControl (body) {
+  return api('/v1/chromecast/control', { body }).then(r => { if (r && r.status) S.chromecast.status = r.status; renderChromecast(); renderCastBar() }, err => toast(err.message))
+}
+function ccButtons (st) {
+  const paused = st && st.playerState === 'PAUSED'
+  return [
+    h('button', { class: 'btn', 'data-fk': 'cc-back', 'aria-label': 'Back 10 seconds', onclick: () => ccControl({ action: 'seek', deltaSec: -10 }) }, '-10s'),
+    h('button', { class: 'btn primary', 'data-fk': 'cc-play', onclick: () => ccControl({ action: 'togglePlay' }) }, paused ? 'Play' : 'Pause'),
+    h('button', { class: 'btn', 'data-fk': 'cc-fwd', 'aria-label': 'Forward 10 seconds', onclick: () => ccControl({ action: 'seek', deltaSec: 10 }) }, '+10s'),
+    h('button', { class: 'btn', 'data-fk': 'cc-stop', onclick: e => act(e.currentTarget, async () => { await api('/v1/chromecast/stop', { body: {} }); await loadChromecast() }) }, 'Stop')
+  ]
+}
+function fmtSummaryLine (f) {
+  const parts = []
+  if (f.container) parts.push(String(f.container).toUpperCase())
+  const codecs = [f.video && f.video !== 'none' ? f.video : '', f.audio && f.audio !== 'none' ? f.audio : ''].filter(Boolean).join('+')
+  if (codecs) parts.push(codecs)
+  if (f.height) parts.push(f.height + 'p')
+  if (f.protocol) parts.push(f.protocol)
+  return parts.join(' · ') || 'unknown format'
+}
+function renderChromecast () {
+  const st = S.chromecast && S.chromecast.status
+  const active = Boolean(st && st.active && st.device)
+  const p2pSession = S.cast && S.cast.session
+  if (!p2pSession) {
+    $('tvDot').hidden = !active
+    const label = active ? 'TVs: casting to ' + (st.device.name || st.device.host) : 'TVs'
+    $('tvBtn').setAttribute('aria-label', label)
+    $('tvBtn').title = label
+  }
+  if (!tvsOpen()) return
+  $('ccNow').hidden = !active
+  if (active) {
+    const pct = st.duration > 0 ? Math.max(0, Math.min(100, ((st.currentTime || 0) / st.duration) * 100)) : 0
+    const clock = st.duration ? fmtClock(st.currentTime || 0) + ' / ' + fmtClock(st.duration) : fmtClock(st.currentTime || 0)
+    const pName = (st.device.profile && st.device.profile.name) || st.device.model || 'Chromecast'
+    redrawKeepingFocus($('ccNow'), [
+      h('div', { class: 'label' }, 'Casting on ' + (st.device.name || st.device.host), h('span', { class: 'cc-badge' }, pName)),
+      h('strong', null, st.title || 'PearTube Stream'),
+      h('div', { class: 'meta' }, (st.playerState || 'PLAYING') + ' · ' + clock),
+      st.duration > 0 ? h('div', { class: 'cc-bar' }, h('i', { style: 'width:' + pct.toFixed(1) + '%' })) : null,
+      h('div', { class: 'row', style: 'margin-top:10px' }, ccButtons(st))
+    ])
+  } else $('ccNow').replaceChildren()
+
+  const fc = S.chromecast && S.chromecast.failClosed
+  const showErr = fc || (st && st.error ? { error: st.error, formats: st.formats || [], deviceName: st.device ? st.device.name : '' } : null)
+  $('ccErr').hidden = !showErr
+  if (showErr) {
+    const title = showErr.deviceName ? (showErr.deviceName + ': ' + showErr.error) : showErr.error
+    const kids = [h('strong', null, title)]
+    if (showErr.profile && showErr.profile.name) kids.push(h('span', { class: 'cc-badge' }, showErr.profile.name))
+    if (showErr.formats && showErr.formats.length) {
+      kids.push(h('div', { class: 'meta', style: 'margin-top:4px' }, 'Available formats on this source:'))
+      kids.push(h('ul', null, showErr.formats.slice(0, 8).map(f => h('li', null, fmtSummaryLine(f)))))
+    }
+    $('ccErr').replaceChildren(...kids)
+  } else $('ccErr').replaceChildren()
+
+  const devs = ccList()
+  const sig = JSON.stringify([active && st.device ? st.device.id : '', devs.map(d => [d.id, d.name, d.model, d.profile && d.profile.id])])
+  if (sig === ccShown) return
+  ccShown = sig
+  redrawKeepingFocus($('ccDevices'), devs.length ? devs.map(dev => {
+    const isPlaying = active && st.device && st.device.id === dev.id
+    const pName = (dev.profile && dev.profile.name) || 'Chromecast'
+    return h('div', { class: 'tv-row' },
+      h('span', { class: 'tv-state ' + (isPlaying ? 'playing' : 'ready'), 'aria-hidden': 'true' }),
+      h('div', { class: 'text' },
+        h('strong', null, dev.name || dev.host, h('span', { class: 'cc-badge' }, pName)),
+        h('small', null, (dev.model || 'Chromecast') + ' · ' + dev.host)))
+  }) : [h('p', { class: 'empty' }, 'No Chromecasts discovered yet. Click Scan TVs or add an IP.')])
+}
+$('ccDiscoverBtn').onclick = ev => act(ev.currentTarget, async () => {
+  say('ccMsg', 'Scanning LAN for Chromecasts…')
+  const r = await api('/v1/chromecast/discover', { body: {} })
+  S.chromecast.devices = (r && r.devices) || []
+  ccShown = ''
+  renderChromecast()
+  say('ccMsg', S.chromecast.devices.length ? ('Found ' + S.chromecast.devices.length + ' Chromecast(s).') : 'No Chromecasts answered on this LAN.')
+}, 'ccMsg')
+$('ccHostForm').onsubmit = async ev => {
+  ev.preventDefault()
+  const host = $('ccHostInput').value.trim()
+  await act(ev.submitter, async () => {
+    const r = await api('/v1/chromecast/discover', { body: { host } })
+    S.chromecast.devices = (r && r.devices) || []
+    $('ccHostInput').value = ''
+    ccShown = ''
+    renderChromecast()
+    say('ccMsg', 'Added Chromecast at ' + host + '.')
+  }, 'ccMsg')
 }
 function renderCast () {
   const c = S.cast
@@ -8599,6 +8779,7 @@ refresh().then(() => {
   } else loadSettings()
 })
 loadCast()
+loadChromecast()
 const events = new EventSource('/v1/events')
 // Left open, each visit's stream keeps a connection to the relay; after six reloads the browser has none left.
 addEventListener('pagehide', () => events.close())
@@ -8606,6 +8787,7 @@ events.onmessage = ev => {
   let event = 'update'
   try { event = JSON.parse(ev.data).event } catch {}
   if (event === 'cast') loadCast()
+  else if (event === 'chromecast') loadChromecast()
   else {
     soon()
     askGlobal().catch(() => {})
@@ -8616,6 +8798,7 @@ setInterval(() => {
   if (busy || document.visibilityState === 'visible') refresh()
 }, 4000)
 setInterval(() => { if (tvsOpen() || (S.cast && S.cast.session)) loadCast() }, 5000)
+setInterval(() => { if (tvsOpen() || (S.chromecast && S.chromecast.status && S.chromecast.status.active)) loadChromecast() }, 5000)
 
 // In-browser peartube-media WebAssembly player: demuxes MKV/AVI/MP4/TS over same-origin HTTP Range,
 // hardware-accelerates H.264/HEVC via fMP4 MSE when supported, falls back to WASM SIMD software video,
@@ -8842,7 +9025,7 @@ function openPlayer (entry, at = 0) {
   $('pFileInfo').open = false
   $('pBadge').textContent = workerWarm ? 'Opening…' : 'Loading player…'
   $('pRawLink').href = streamUrl
-  $('pCastBtn').hidden = !S.cast || entry.locked
+  $('pCastBtn').hidden = (!S.cast && !S.chromecast) || entry.locked
   const saveBtn = $('pSavePtBtn')
   if (saveBtn) {
     saveBtn.hidden = !(entry.externalToken && entry.canSaveToPearTube)

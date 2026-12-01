@@ -15,7 +15,7 @@ use gpui_kit::*;
 use peartube::playback::clock;
 use peartube::worker::Entry;
 
-use crate::app::{ExternalPlayLaunch, PearTube};
+use crate::app::PearTube;
 use crate::external_api::ExternalPlayContext;
 use crate::list::label;
 use crate::play::{PlayEvent, PlayScreen};
@@ -31,6 +31,7 @@ pub struct FloatingPipPlayer {
     play: Entity<PlayScreen>,
     parent: WeakEntity<PearTube>,
     main_window: AnyWindowHandle,
+    bound_to_app: bool,
     hovered: bool,
     last_click: Option<Instant>,
     _play_observer: Subscription,
@@ -46,6 +47,7 @@ impl FloatingPipPlayer {
         formats: Vec<Entry>,
         external_ctx: Option<ExternalPlayContext>,
         queue_snapshot: VideoQueueSnapshot,
+        bound_to_app: bool,
         parent: WeakEntity<PearTube>,
         main_window: AnyWindowHandle,
         window: &mut Window,
@@ -61,6 +63,19 @@ impl FloatingPipPlayer {
             p.set_minimized(true, cx);
             p
         });
+        Self::from_existing(play, bound_to_app, parent, main_window, window, cx)
+    }
+
+    pub fn from_existing(
+        play: Entity<PlayScreen>,
+        bound_to_app: bool,
+        parent: WeakEntity<PearTube>,
+        main_window: AnyWindowHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+        play.update(cx, |p, cx| p.set_minimized(true, cx));
         let play_observer = cx.observe(&play, |_, _, cx| cx.notify());
         let parent_for_events = parent.clone();
         let main_for_events = main_window;
@@ -93,11 +108,24 @@ impl FloatingPipPlayer {
             play,
             parent,
             main_window,
+            bound_to_app,
             hovered: false,
             last_click: None,
             _play_observer: play_observer,
             _play_events: play_events,
         }
+    }
+
+    pub fn set_bound_to_app_live(&mut self, bound: bool, cx: &mut Context<Self>) {
+        self.bound_to_app = bound;
+        if bound {
+            peartube::keychain::bind_pip_window_to_app();
+            peartube::keychain::snap_pip_window_to_corner(true);
+        } else {
+            peartube::keychain::unbind_pip_windows();
+            peartube::keychain::snap_pip_window_to_corner(false);
+        }
+        cx.notify();
     }
 
     pub fn progress_snapshot(&self, cx: &App) -> (String, String, u64, u64) {
@@ -131,15 +159,11 @@ impl FloatingPipPlayer {
     }
 
     fn expand_to_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (entry, pos_ms, formats, external_ctx) = {
-            let st = self.play.read(cx);
-            (
-                st.entry().clone(),
-                st.current_position_ms(),
-                st.formats().to_vec(),
-                st.external_ctx().cloned(),
-            )
-        };
+        // Reparent the live AVSampleBufferDisplayLayer NSView back into the main PearTube window
+        // BEFORE closing the PiP window so playback continues seamlessly with zero reload.
+        peartube::keychain::reparent_video_view(false);
+        peartube::keychain::unbind_pip_windows();
+        let play = self.play.clone();
         let parent = self.parent.clone();
         let main_win = self.main_window;
         window.remove_window();
@@ -147,31 +171,17 @@ impl FloatingPipPlayer {
             main_window.activate_window();
             let _ = parent.update(cx, |app, cx| {
                 app.floating_pip = None;
-                app.restore_from_floating_pip(
-                    entry,
-                    pos_ms,
-                    ExternalPlayLaunch {
-                        ctx: external_ctx,
-                        formats: (!formats.is_empty()).then_some(formats),
-                    },
-                    main_window,
-                    cx,
-                );
+                app.restore_existing_play_from_pip(play, main_window, cx);
             });
         });
     }
 
-    fn bind_to_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (entry, pos_ms, episodes, formats, external_ctx) = {
-            let st = self.play.read(cx);
-            (
-                st.entry().clone(),
-                st.current_position_ms(),
-                st.episodes().to_vec(),
-                st.formats().to_vec(),
-                st.external_ctx().cloned(),
-            )
-        };
+    fn toggle_bind_to_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Docking back into the app moves the live video view into the single main PearTube
+        // window as a true in-app mini-player (no second OS window, zero video reload!).
+        peartube::keychain::reparent_video_view(false);
+        peartube::keychain::unbind_pip_windows();
+        let play = self.play.clone();
         let parent = self.parent.clone();
         let main_win = self.main_window;
         window.remove_window();
@@ -179,15 +189,7 @@ impl FloatingPipPlayer {
             main_window.activate_window();
             let _ = parent.update(cx, |app, cx| {
                 app.floating_pip = None;
-                app.bind_pip_from_floating(
-                    entry,
-                    pos_ms,
-                    episodes,
-                    formats,
-                    external_ctx,
-                    main_window,
-                    cx,
-                );
+                app.dock_existing_play_in_app_mini(play, main_window, cx);
             });
         });
     }
@@ -195,6 +197,7 @@ impl FloatingPipPlayer {
     fn close_from_pip(&mut self, clear_queue: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (id, key, pos, dur) = self.play.read(cx).progress_snapshot();
         let parent = self.parent.clone();
+        peartube::keychain::unbind_pip_windows();
         window.remove_window();
         let _ = parent.update(cx, |app, cx| {
             app.floating_pip = None;
@@ -287,6 +290,7 @@ impl Render for FloatingPipPlayer {
                 } else {
                     this.last_click = Some(now);
                     window.start_window_move();
+                    peartube::keychain::snap_pip_window_to_corner(this.bound_to_app);
                 }
             }))
             // Live hardware-accelerated AVSampleBufferDisplayLayer video surface
@@ -376,15 +380,23 @@ impl Render for FloatingPipPlayer {
                                                 .hover(|s| s.bg(hsla(0., 0., 1., 0.24)))
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.bind_to_app(window, cx);
+                                                    this.toggle_bind_to_app(window, cx);
                                                 }))
-                                                .child(Icon::new(Lucide::Lock).with_size(px(12.)).text_color(rgb(PEARL)))
+                                                .child(
+                                                    Icon::new(if self.bound_to_app {
+                                                        Lucide::LockOpen
+                                                    } else {
+                                                        Lucide::Lock
+                                                    })
+                                                    .with_size(px(12.))
+                                                    .text_color(rgb(PEARL)),
+                                                )
                                                 .child(
                                                     div()
                                                         .text_size(px(11.))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(rgb(PEARL))
-                                                        .child("Bind"),
+                                                        .child(if self.bound_to_app { "Unbind" } else { "Bind" }),
                                                 ),
                                         )
                                         .child(
@@ -465,7 +477,11 @@ impl Render for FloatingPipPlayer {
                                             div()
                                                 .text_size(px(10.))
                                                 .text_color(hsla(0., 0., 1., 0.56))
-                                                .child("Drag to move · Double-click to expand"),
+                                                .child(if self.bound_to_app {
+                                                    "Bound to app · Double-click to expand"
+                                                } else {
+                                                    "Drag to move · Double-click to expand"
+                                                }),
                                         ),
                                 )
                                 .child(

@@ -58,6 +58,7 @@ fn build_macos_auth(manifest: &Path, out: &Path) {
     println!("cargo:rustc-link-lib=static=pt_macos_auth");
     println!("cargo:rustc-link-lib=framework=LocalAuthentication");
     println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=AppKit");
 }
 
 /// The Rust engine: sync-native.py's pinned library, linked by the C ABI.

@@ -85,6 +85,7 @@ import com.peartube.app.MainActivity
 import com.peartube.app.Room
 import com.peartube.app.Screen
 import com.peartube.app.Status
+import com.peartube.app.DiscoverTab
 import com.peartube.app.VideoDisplayMode
 import com.peartube.app.findFragmentActivity
 import com.peartube.app.player.PlayerHost
@@ -100,7 +101,8 @@ fun App(model: AppModel, player: PlayerHost) {
     val cast by model.cast.collectAsState()
     val castReconnecting by model.castReconnecting.collectAsState()
     val lastCastSession by model.lastCastSession.collectAsState()
-    val hasCastRemote = cast.session != null || (castReconnecting && lastCastSession != null)
+    val ccStatus by model.chromecastStatus.collectAsState()
+    val hasCastRemote = cast.session != null || (castReconnecting && lastCastSession != null) || ccStatus.active
     val musicState by model.musicState.collectAsState()
     val activeVideo by model.activeVideo.collectAsState()
     val videoMode by model.videoMode.collectAsState()
@@ -108,6 +110,7 @@ fun App(model: AppModel, player: PlayerHost) {
     val showAdd by model.showAddSheet.collectAsState()
     val showMusicPlayer by model.showMusicPlayer.collectAsState()
     val peekTarget by model.peekTarget.collectAsState()
+    val cinemaDetailItem by model.cinemaDetailItem.collectAsState()
     val showTonightsPick by model.showTonightsPick.collectAsState()
     val acquireJobs by model.acquireJobs.collectAsState()
     val downloads by model.downloads.collectAsState()
@@ -180,12 +183,13 @@ fun App(model: AppModel, player: PlayerHost) {
 
     BackHandler(
         enabled = !videoFullscreen && !videoPip && !showMusicPlayer &&
-            (showAddDevice || showLinkDevice || externalSearchState.target != null || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || showMenu || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
+            (showAddDevice || showLinkDevice || externalSearchState.target != null || cinemaDetailItem != null || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || showMenu || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
     ) {
         when {
             showAddDevice -> model.closeAddDeviceSheet()
             showLinkDevice -> model.closeLinkDeviceSheet()
             externalSearchState.target != null -> model.closeSourcesPicker()
+            cinemaDetailItem != null -> model.closeCinemaDetail()
             peekTarget != null -> model.closePeek()
             showTonightsPick -> model.showTonightsPick.value = false
             showTvs -> model.cancelCast()
@@ -366,10 +370,11 @@ fun App(model: AppModel, player: PlayerHost) {
                                             .navigationBarsPadding(),
                                     ) {
                                         AutoAcquireToastBar(model)
+                                        if (hasCastRemote) {
+                                            CastRemoteBar(model)
+                                        }
                                         if (musicState.hasQueue) {
                                             MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
-                                        } else {
-                                            CastRemoteBar(model)
                                         }
                                         BottomRoomsBar(
                                             current = room,
@@ -648,6 +653,36 @@ fun App(model: AppModel, player: PlayerHost) {
         }
         if (showTvs) {
             TvsDialog(model)
+        }
+        val activeCinema = cinemaDetailItem
+        if (activeCinema != null) {
+            val inLibTile = catalog.videos.firstOrNull {
+                it.imdb.equals(activeCinema.imdbId, ignoreCase = true)
+            }
+            DiscoverCinemaSheet(
+                model = model,
+                item = activeCinema,
+                inLibraryTile = inLibTile,
+                onDismiss = { model.closeCinemaDetail() },
+                onOpenInLibrary = { tile ->
+                    model.closeCinemaDetail()
+                    model.pushScreen(Screen.TitleDetail(tile.key))
+                },
+                onFindOnPearTube = {
+                    model.closeCinemaDetail()
+                    model.openSearchFor(activeCinema.title, askRelays = true)
+                },
+                onSelectGenre = { genre ->
+                    model.closeCinemaDetail()
+                    model.selectRoom(Room.Discover)
+                    model.setDiscoverTab(DiscoverTab.Cinema)
+                    model.loadCinemaDiscover(genre)
+                },
+                onSearchCast = { actor ->
+                    model.closeCinemaDetail()
+                    model.openSearchFor(actor, askRelays = false)
+                },
+            )
         }
         val activePeek = peekTarget
         if (activePeek != null) {
@@ -960,10 +995,9 @@ private fun FloatingStatusStack(
 ) {
     Column(Modifier.fillMaxWidth()) {
         AutoAcquireToastBar(model)
+        CastRemoteBar(model)
         if (hasMusicQueue) {
             MiniPlayerDock(model, onOpenFull = onOpenFull)
-        } else {
-            CastRemoteBar(model)
         }
     }
 }

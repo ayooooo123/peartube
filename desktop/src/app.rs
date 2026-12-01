@@ -65,7 +65,7 @@ use crate::pairing_screen::render_pending_approval_card;
 use crate::pip::{FloatingPipHandle, FloatingPipPlayer};
 use crate::play::{PlayEvent, PlayScreen, clock};
 use crate::settings_screen::SettingsForm;
-use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, DIM, GLASS_BORDER, INK, PEARL};
+use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, DIM, INK, PEARL};
 use crate::video_queue::{
     VideoQueueItem, VideoQueueSnapshot, VideoQueueSource, build_library_series_queue,
     fisher_yates_shuffle, random_seed,
@@ -112,6 +112,15 @@ pub enum Room {
     Discover,
     Search,
     Network(NetworkTab),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MiniCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -333,6 +342,9 @@ pub struct PearTube {
     pub add_modal: Option<AddModalForm>,
     pub cast_modal: Option<CastSheetForm>,
     pub cast: CastStatus,
+    pub chromecast_devices: Vec<crate::api::ChromecastDevice>,
+    pub chromecast_status: crate::api::ChromecastStatus,
+    pub chromecast_scanning: bool,
     pub search: Entity<InputState>,
     pub discover_tab: DiscoverTab,
     pub discover_follow_input: Entity<InputState>,
@@ -426,6 +438,10 @@ pub struct PearTube {
     pub music_audio: MusicAudio,
     pub music_state: PlayerState,
     pub music_seek: Option<(Entity<SliderState>, Subscription)>,
+    pub mini_corner: MiniCorner,
+    pub music_dock_drag_start: Option<Point<Pixels>>,
+    pub music_dock_drag_offset: Option<Point<Pixels>>,
+    pub music_dock_dragged: bool,
     music_dragging: Option<f32>,
     music_tick: Option<Task<()>>,
     last_music_saved: Instant,
@@ -540,6 +556,14 @@ impl PearTube {
         self.detail = None;
         self.room = Room::Search;
         self.search_tab = DesktopSearchTab::All;
+        self.run_search_query_in_place(q, allow_autocorrect, cx);
+    }
+
+    pub fn run_search_query_in_place(&mut self, raw: String, allow_autocorrect: bool, cx: &mut Context<Self>) {
+        let q = raw.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
         self.search_corrected_from = None;
         self.search_effective_query = q.clone();
         self.search_spell_seq = self.search_spell_seq.wrapping_add(1);
@@ -579,34 +603,45 @@ impl PearTube {
         self.search_sources(q.clone(), cx);
         self.search_discover_videos(q.clone(), cx);
         self.search_external_catalog(q.clone(), cx);
-        self.search_unified_external(q, cx);
+        self.search_unified_external(q.clone(), cx);
+        self.load_music_discover(self.discover_music_mood.clone(), q, None, cx);
         cx.notify();
     }
 
     pub(crate) fn handle_search_enter(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.cmdk_open = false;
+        let in_cmdk = self.cmdk_open;
         let trimmed = raw.trim();
         if let Some(target) = unwrap_peartube_add(trimmed) {
+            self.cmdk_open = false;
             self.search.update(cx, |inp, cx| inp.set_value("", window, cx));
             self.open_add_modal_with_url(target, window, cx);
         } else if let Some(src) = detect_direct_video_url(trimmed) {
+            self.cmdk_open = false;
             let url = trimmed.to_string();
             self.search.update(cx, |inp, cx| inp.set_value("", window, cx));
             self.open_external_video(url, Some(src.to_string()), false, window, cx);
         } else if is_web_url(trimmed) {
+            self.cmdk_open = false;
             let url = trimmed.to_string();
             self.search.update(cx, |inp, cx| inp.set_value("", window, cx));
             self.open_add_modal_with_url(url, window, cx);
         } else {
             let is_key = trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
             if trimmed.to_ascii_lowercase().starts_with("peartube:") || is_key {
+                self.cmdk_open = false;
                 let uri = trimmed.to_string();
                 self.search.update(cx, |inp, cx| inp.set_value("", window, cx));
                 self.open_uri_or_key(uri, cx);
             } else if !trimmed.is_empty() {
-                self.detail = None;
-                self.room = Room::Search;
-                self.run_search_query(trimmed.to_string(), true, cx);
+                if in_cmdk {
+                    // Stay inside the Command Island and show live Music, Movies, Videos & Library results!
+                    self.run_search_query_in_place(trimmed.to_string(), true, cx);
+                } else {
+                    self.cmdk_open = false;
+                    self.detail = None;
+                    self.room = Room::Search;
+                    self.run_search_query(trimmed.to_string(), true, cx);
+                }
             }
         }
     }
@@ -639,7 +674,15 @@ impl PearTube {
         let search_sub = cx.subscribe_in(&search, window, |this, state, event: &InputEvent, window, cx| match event {
             InputEvent::Change => {
                 let val = state.read(cx).value().to_string();
-                if !this.cmdk_open && !val.trim().is_empty() {
+                let trimmed = val.trim();
+                if this.cmdk_open {
+                    if trimmed.chars().count() >= 2
+                        && !is_web_url(trimmed)
+                        && !trimmed.to_ascii_lowercase().starts_with("peartube:")
+                    {
+                        this.run_search_query_in_place(trimmed.to_string(), false, cx);
+                    }
+                } else if !trimmed.is_empty() {
                     this.detail = None;
                     this.room = Room::Search;
                 }
@@ -842,6 +885,9 @@ impl PearTube {
             add_modal: None,
             cast_modal: None,
             cast: CastStatus::default(),
+            chromecast_devices: Vec::new(),
+            chromecast_status: crate::api::ChromecastStatus::default(),
+            chromecast_scanning: false,
             search: inputs.search,
             discover_tab: DiscoverTab::All,
             discover_follow_input: inputs.discover_follow_input,
@@ -940,6 +986,10 @@ impl PearTube {
             music_audio: MusicAudio::default(),
             music_state: PlayerState::default(),
             music_seek: None,
+            mini_corner: MiniCorner::BottomRight,
+            music_dock_drag_start: None,
+            music_dock_drag_offset: None,
+            music_dock_dragged: false,
             music_dragging: None,
             music_tick: None,
             last_music_saved: Instant::now(),
@@ -1251,8 +1301,23 @@ impl PearTube {
         self.run_search_query(q, true, cx);
     }
 
+    pub fn open_music_artist_page(&mut self, artist_name: String, cx: &mut Context<Self>) {
+        let clean = artist_name.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        self.detail = None;
+        self.room = Room::Listen(ListenTab::Albums);
+        self.listen_discover_mode = true;
+        let mood = self.discover_music_mood.clone();
+        self.load_music_discover(mood, String::new(), Some(clean), cx);
+        cx.notify();
+    }
+
     pub fn open_add_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hood_open = false;
+        self.menu_drawer_open = false;
+        self.cmdk_open = false;
         self.cast_modal = None;
         let form = AddModalForm::new(window, cx);
         window.focus(&form.input.read(cx).focus_handle(cx), cx);
@@ -1263,6 +1328,8 @@ impl PearTube {
 
     pub fn open_add_modal_with_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         self.hood_open = false;
+        self.menu_drawer_open = false;
+        self.cmdk_open = false;
         self.cast_modal = None;
         let clean = extract_shared_url(&url).unwrap_or_else(|| url.trim().to_string());
         let form = AddModalForm::new(window, cx);
@@ -2187,9 +2254,22 @@ impl PearTube {
         }
     }
 
+    pub fn next_discover_song_after_current(&self) -> Option<SuggestedSong> {
+        let cur_key = self.music_queue.current().map(|t| t.entry.key.as_str())?;
+        let cur_id = cur_key.strip_prefix("discover-song:")?;
+        let songs = &self.discover_music.as_ref()?.songs;
+        if songs.len() < 2 {
+            return None;
+        }
+        let pos = songs.iter().position(|s| s.id == cur_id)?;
+        songs.get((pos + 1) % songs.len()).cloned()
+    }
+
     pub fn music_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.music_queue.next(false).is_some() {
             self.open_current_music_track(0, window, cx);
+        } else if let Some(next_song) = self.next_discover_song_after_current() {
+            self.stream_full_discover_song(next_song, window, cx);
         } else {
             self.music_audio.close();
             self.music_state = PlayerState::default();
@@ -3721,21 +3801,49 @@ impl PearTube {
         self.discover_song_streaming_id = Some(song_id.clone());
         cx.notify();
 
-        let query = format!("{} {}", song.artist.trim(), song.title.trim());
+        let base_query = format!("{} {}", song.artist.trim(), song.title.trim());
+        let audio_query = format!("{base_query} official audio");
+        let target_dur = song.duration_secs;
         cx.spawn_in(window, async move |this, cx| {
             let resolved: Result<(String, Option<u64>, String), String> = run_blocking(move || {
+                let pick_best = |items: Vec<DiscoverItem>| -> Option<DiscoverItem> {
+                    items.into_iter().min_by_key(|it| {
+                        let title_low = it.title.to_lowercase();
+                        let creator_low = it.creator_name.to_lowercase();
+                        let is_topic = creator_low.contains("topic") || title_low.contains("official audio");
+                        let is_bad = title_low.contains("reaction")
+                            || title_low.contains("interview")
+                            || title_low.contains("cover")
+                            || title_low.contains("karaoke")
+                            || title_low.contains("1 hour");
+                        let dur_penalty = match (target_dur, it.duration) {
+                            (t, Some(d)) if t > 0 => d.abs_diff(t),
+                            _ => 45,
+                        };
+                        (if is_bad { 2u8 } else if is_topic { 0u8 } else { 1u8 }, dur_penalty)
+                    })
+                };
                 let mut hit = client
-                    .browse_discover(&query, &["youtube"], 5)
+                    .browse_discover(&audio_query, &["youtube"], 6)
                     .ok()
-                    .and_then(|res| res.items.into_iter().next());
+                    .and_then(|res| pick_best(res.items));
                 if hit.is_none() {
                     hit = client
-                        .browse_discover(&query, &["soundcloud"], 5)
+                        .browse_discover(&base_query, &["youtube"], 6)
+                        .ok()
+                        .and_then(|res| pick_best(res.items));
+                }
+                if hit.is_none() {
+                    hit = client
+                        .browse_discover(&base_query, &["soundcloud"], 5)
                         .ok()
                         .and_then(|res| res.items.into_iter().next());
                 }
-                let item = hit.ok_or_else(|| format!("No instant stream found for “{query}”. Try + Get for Soulseek."))?;
+                let item = hit.ok_or_else(|| format!("No instant stream found for “{base_query}”. Try + Get for Soulseek."))?;
                 let watch = client.watch_discover_video(&item.url, Some(&item.source), None, true)?;
+                // Prefer the local relay proxy stream URL: CDNs like googlevideo.com reject
+                // direct HTTP HEAD requests with 403 and require custom headers, whereas the
+                // local proxy handles HEAD -> 1-byte Range fallback and keeps a warm TLS pool.
                 let raw_url = if !watch.stream_url.trim().is_empty() {
                     watch.stream_url.clone()
                 } else {
@@ -3746,10 +3854,13 @@ impl PearTube {
                         .map(|q| q.stream_url.clone())
                         .unwrap_or_default()
                 };
-                if raw_url.trim().is_empty() {
+                let full_url = if !raw_url.trim().is_empty() {
+                    client.resolve_api_url(&raw_url)
+                } else if !watch.direct_url.trim().is_empty() {
+                    watch.direct_url.clone()
+                } else {
                     return Err("Could not open audio stream for this track.".to_string());
-                }
-                let full_url = client.resolve_api_url(&raw_url);
+                };
                 let src = watch.source_label().to_string();
                 Ok((full_url, watch.duration, src))
             })
@@ -4895,6 +5006,8 @@ impl PearTube {
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hood_open = false;
+        self.menu_drawer_open = false;
+        self.cmdk_open = false;
         self.cast_modal = None;
         self.add_modal = None;
         self.sources_picker = None;
@@ -5616,9 +5729,13 @@ impl PearTube {
                     keychain::zeroize_string(&mut master_seed);
                     keychain::zeroize_string(&mut mnemonic);
                     let linked_channel = st.channel.clone();
+                    let opened_explicit_tracker = !next_settings.tracker.is_empty();
                     let _ = this.update(cx, |this, cx| {
                         this.pair_busy = false;
-                        if !linked_channel.is_empty() {
+                        // Keep `tracker` empty when we opened `trackers/linked/` (e.g. recovery phrase)
+                        // so subsequent restarts reopen `trackers/linked/` instead of creating an empty
+                        // read-only `trackers/<channel>/` folder.
+                        if opened_explicit_tracker && !linked_channel.is_empty() {
                             this.settings.tracker = linked_channel;
                             keychain::zeroize_string(&mut this.settings.mnemonic);
                             let _ = this.settings.save_for_vault(this.vault.configured);
@@ -6286,15 +6403,292 @@ impl PearTube {
         }
     }
 
+    pub fn finish_music_dock_drag(
+        &mut self,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.music_dock_drag_start.take().is_some() {
+            self.music_dock_drag_offset = None;
+            if self.music_dock_dragged {
+                let vp = window.viewport_size();
+                let left = pos.x < vp.width * 0.5;
+                let top = pos.y < vp.height * 0.5;
+                self.mini_corner = match (left, top) {
+                    (true, true) => MiniCorner::TopLeft,
+                    (false, true) => MiniCorner::TopRight,
+                    (true, false) => MiniCorner::BottomLeft,
+                    (false, false) => MiniCorner::BottomRight,
+                };
+            }
+            cx.notify();
+        }
+    }
+
     pub fn open_cast_sheet(&mut self, pending_entry: Option<CastPlayTarget>, window: &mut Window, cx: &mut Context<Self>) {
         self.hood_open = false;
+        self.menu_drawer_open = false;
+        self.cmdk_open = false;
         self.add_modal = None;
         self.cast_modal = Some(CastSheetForm::new(pending_entry, window, cx));
         if let Screen::Play(play) = &self.screen {
             play.update(cx, |s, cx| s.set_cast_open(true, cx));
         }
         self.refresh_cast(cx);
+        self.refresh_chromecast(true, cx);
         cx.notify();
+    }
+
+    pub fn refresh_chromecast(&mut self, active_scan: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        if active_scan {
+            self.chromecast_scanning = true;
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking(move || {
+                let devices = if active_scan {
+                    client.chromecast_discover().or_else(|_| client.chromecast_devices())
+                } else {
+                    client.chromecast_devices()
+                };
+                let status = client.chromecast_status().ok();
+                (devices, status)
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.chromecast_scanning = false;
+                if let Ok((devices_res, status_opt)) = res {
+                    if let Ok(devs) = devices_res {
+                        this.chromecast_devices = devs;
+                    }
+                    if let Some(st) = status_opt {
+                        this.chromecast_status = st;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn cast_to_chromecast(
+        &mut self,
+        device: crate::api::ChromecastDevice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        let target = self
+            .cast_modal
+            .as_ref()
+            .and_then(|f| f.pending_entry.clone())
+            .or_else(|| {
+                if let Screen::Play(play) = &self.screen {
+                    let st = play.read(cx);
+                    Some(self.pending_cast_for(st.entry(), st.current_position_ms()))
+                } else if let Some(pip) = &self.floating_pip {
+                    let st = pip.view.read(cx).play_entity();
+                    let p = st.read(cx);
+                    Some(self.pending_cast_for(p.entry(), p.current_position_ms()))
+                } else {
+                    None
+                }
+            });
+        let Some(target) = target else {
+            if let Some(f) = &mut self.cast_modal {
+                f.error = Some("Open a video or movie first, then pick a TV to cast it.".into());
+            }
+            cx.notify();
+            return;
+        };
+        if let Some(f) = &mut self.cast_modal {
+            f.busy = true;
+            f.error = None;
+        }
+        cx.notify();
+
+        let discover_qualities: Option<Vec<crate::api::VideoQualityOption>> = self
+            .ext_video
+            .as_ref()
+            .filter(|w| {
+                (!w.stream_url.is_empty()
+                    && target
+                        .stream_url
+                        .as_deref()
+                        .is_some_and(|u| u.ends_with(&w.stream_url)))
+                    || (!w.title.is_empty() && w.title == target.title)
+            })
+            .map(|w| w.qualities.clone());
+        let api_base = client.base_url().trim_end_matches('/').to_string();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = run_blocking(move || {
+                let mut media_url = target.stream_url.clone().unwrap_or_default();
+                let mut formats_val: Option<serde_json::Value> = None;
+
+                let resolve_loopback = |raw: &str| -> String {
+                    if raw.starts_with('/') {
+                        format!("{api_base}{raw}")
+                    } else {
+                        raw.to_string()
+                    }
+                };
+                let qualities_to_formats = |qs: &[crate::api::VideoQualityOption]| -> Vec<serde_json::Value> {
+                    qs.iter()
+                        .filter_map(|q| {
+                            if q.stream_url.is_empty() || q.height == 0 {
+                                return None;
+                            }
+                            let u = resolve_loopback(&q.stream_url);
+                            let cl = q.codec.to_ascii_lowercase();
+                            let container = if cl.contains("webm") || cl.contains("vp9") || cl.contains("vp8") {
+                                "webm"
+                            } else if cl.contains("hls") {
+                                "hls"
+                            } else {
+                                "mp4"
+                            };
+                            let vcodec = if cl.contains("h264") || cl.contains("avc") {
+                                "h264"
+                            } else if cl.contains("vp9") {
+                                "vp9"
+                            } else if cl.contains("av1") {
+                                "av1"
+                            } else {
+                                ""
+                            };
+                            let acodec = if cl.contains("aac") {
+                                "aac"
+                            } else if cl.contains("opus") {
+                                "opus"
+                            } else {
+                                ""
+                            };
+                            Some(json!({
+                                "url": u,
+                                "container": container,
+                                "vcodec": vcodec,
+                                "acodec": acodec,
+                                "height": q.height,
+                                "muxed": container == "mp4" && !vcodec.is_empty() && !acodec.is_empty(),
+                            }))
+                        })
+                        .collect()
+                };
+
+                if let Some(ref qs) = discover_qualities {
+                    let fmts = qualities_to_formats(qs);
+                    if !fmts.is_empty() {
+                        formats_val = Some(serde_json::Value::Array(fmts));
+                    }
+                }
+
+                if media_url.is_empty() && !target.key.is_empty() {
+                    let encoded = crate::api::encode_query_component(&target.key);
+                    media_url = format!("{api_base}/v1/blob?key={encoded}");
+                }
+                // If the URL is a webpage (YouTube / Rumble / etc.), resolve via discover/watch first.
+                let lower = media_url.to_ascii_lowercase();
+                if formats_val.is_none()
+                    && (lower.contains("youtube.com/")
+                        || lower.contains("youtu.be/")
+                        || lower.contains("rumble.com/")
+                        || lower.contains("odysee.com/"))
+                {
+                    if let Ok(watch) = client.watch_discover_video(&media_url, None, None, false) {
+                        let fmts = qualities_to_formats(&watch.qualities);
+                        if !fmts.is_empty() {
+                            formats_val = Some(serde_json::Value::Array(fmts));
+                        }
+                        if !watch.stream_url.is_empty() {
+                            media_url = watch.stream_url;
+                        }
+                    }
+                }
+
+                // Keep loopback URLs on 127.0.0.1 so Rust ChromecastManager's ephemeral
+                // 0.0.0.0 LAN bridge proxies the chosen rendition + serves the CAF receiver.
+                let final_media_url = resolve_loopback(&media_url);
+                let mut payload = json!({
+                    "deviceId": device.id,
+                    "host": device.host,
+                    "port": if device.port == 0 { 8009 } else { device.port },
+                    "model": device.model,
+                    "title": target.title,
+                    "url": final_media_url,
+                    "autoTranscode": true,
+                });
+                if let Some(fmts) = formats_val {
+                    payload["formats"] = fmts;
+                }
+                client.chromecast_play(&payload)
+            })
+            .await
+            .and_then(|r| r);
+
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(st) => {
+                        let direct = st.passthrough;
+                        this.chromecast_status = st;
+                        this.cast_modal = None;
+                        let msg = if direct {
+                            format!("Casting directly to {}", device.name)
+                        } else {
+                            format!("Casting to {}", device.name)
+                        };
+                        this.show_notice(msg.into(), cx);
+                    }
+                    Err(err) => {
+                        if let Some(f) = &mut this.cast_modal {
+                            f.busy = false;
+                            f.error = Some(err.into());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn control_chromecast(&mut self, action: &'static str, position: Option<f64>, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking(move || client.chromecast_control(action, position))
+                .await
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(st) => this.chromecast_status = st,
+                    Err(err) => this.error = Some(err.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn stop_chromecast(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let _ = run_blocking(move || client.chromecast_stop()).await;
+            let _ = this.update(cx, |this, cx| {
+                this.chromecast_status = crate::api::ChromecastStatus::default();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn close_cast_modal(&mut self, cx: &mut Context<Self>) {
@@ -7132,37 +7526,132 @@ impl PearTube {
             return;
         };
         self.cast_modal = None;
-
-        if self.settings.pip_bound_to_app {
-            self.close_floating_pip(cx);
-            self.close_minimized_video(window, cx);
-            play.update(cx, |p, cx| p.set_minimized(true, cx));
-            let observer = cx.observe(&play, |_, _, cx| cx.notify());
-            let events = cx.subscribe_in(&play, window, |this, _, event: &PlayEvent, window, cx| {
-                this.handle_play_event(event, window, cx);
-            });
-            self.minimized_video = Some(play);
-            self.player_observer = Some(observer);
-            self.player_events = Some(events);
-            cx.notify();
-            return;
-        }
-
-        let (entry, pos_ms, episodes, formats, external_ctx) = {
-            let st = play.read(cx);
-            (
-                st.entry().clone(),
-                st.current_position_ms(),
-                st.episodes().to_vec(),
-                st.formats().to_vec(),
-                st.external_ctx().cloned(),
-            )
-        };
-        drop(play);
         self.player_events = None;
         self.player_observer = None;
+        self.close_minimized_video(window, cx);
+        let bound = self.settings.pip_bound_to_app;
+        if bound {
+            // Bound to app: keep playback inside the single main PearTube window as a true
+            // in-app draggable corner-snapping mini-player (no second OS window, zero reload!).
+            self.dock_existing_play_in_app_mini(play, window, cx);
+        } else {
+            // Unbound: pop the existing live player out to system floating PiP with zero reload.
+            self.open_floating_pip_from_existing(play, false, window, cx);
+            window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+        }
+        cx.notify();
+    }
+
+    pub fn dock_existing_play_in_app_mini(
+        &mut self,
+        play: Entity<PlayScreen>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.pip_bound_to_app = true;
+        let _ = self.settings.save_for_vault(self.vault.configured);
+        self.close_floating_pip(cx);
+        play.update(cx, |p, cx| p.set_minimized(true, cx));
+        let sub = cx.subscribe_in(&play, window, |this, _, event: &PlayEvent, window, cx| {
+            this.handle_play_event(event, window, cx);
+        });
+        let obs = cx.observe(&play, |_, _, cx| cx.notify());
+        self.player_events = Some(sub);
+        self.player_observer = Some(obs);
+        self.minimized_video = Some(play);
         window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-        self.open_floating_pip_with(entry, pos_ms, episodes, formats, external_ctx, window, cx);
+        keychain::set_video_view_in_app_mini(true, 0.0, false);
+        cx.notify();
+    }
+
+    fn open_floating_pip_from_existing(
+        &mut self,
+        play: Entity<PlayScreen>,
+        bound_to_app: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_floating_pip(cx);
+        let (pip_w, pip_h) = if bound_to_app {
+            (px(384.), px(216.))
+        } else {
+            (px(416.), px(234.))
+        };
+        let main_bounds = window.bounds();
+        let min_x = main_bounds.origin.x + px(16.);
+        let min_y = main_bounds.origin.y + px(48.);
+        let origin_x = (main_bounds.origin.x + main_bounds.size.width - pip_w - px(24.)).max(min_x);
+        let origin_y = (main_bounds.origin.y + main_bounds.size.height - pip_h - px(24.)).max(min_y);
+        let pip_bounds = Bounds::new(point(origin_x, origin_y), size(pip_w, pip_h));
+        let main_window = window.window_handle();
+        let parent_weak = cx.entity().downgrade();
+
+        let pip_options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(pip_bounds)),
+            titlebar: None,
+            focus: false,
+            show: true,
+            kind: if bound_to_app { WindowKind::Normal } else { WindowKind::Floating },
+            is_movable: true,
+            app_owns_titlebar_drag: true,
+            is_resizable: !bound_to_app,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_min_size: Some(size(px(288.), px(162.))),
+            app_id: Some("com.peartube.app.pip".into()),
+            ..Default::default()
+        };
+
+        let mut created_view: Option<Entity<FloatingPipPlayer>> = None;
+        if let Ok(pip_win) = cx.open_window(pip_options, |pip_window, cx| {
+            let pip_view = cx.new(|cx| {
+                FloatingPipPlayer::from_existing(
+                    play,
+                    bound_to_app,
+                    parent_weak,
+                    main_window,
+                    pip_window,
+                    cx,
+                )
+            });
+            created_view = Some(pip_view.clone());
+            cx.new(|cx| gpui_kit::base::Root::new(pip_view, pip_window, cx).bg(transparent_black()))
+        }) && let Some(view) = created_view
+        {
+            self.floating_pip = Some(FloatingPipHandle { window: pip_win, view });
+            keychain::reparent_video_view(true);
+            if bound_to_app {
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(Duration::from_millis(25)).await;
+                    let _ = cx.update(|_| keychain::bind_pip_window_to_app());
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub fn restore_existing_play_from_pip(
+        &mut self,
+        play: Entity<PlayScreen>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_minimized_video(window, cx);
+        self.hood_open = false;
+        self.menu_drawer_open = false;
+        self.cmdk_open = false;
+        self.cast_modal = None;
+        self.add_modal = None;
+        self.sources_picker = None;
+        play.update(cx, |p, cx| p.set_minimized(false, cx));
+        let sub = cx.subscribe_in(&play, window, |this, _, event: &PlayEvent, window, cx| {
+            this.handle_play_event(event, window, cx);
+        });
+        let obs = cx.observe(&play, |_, _, cx| cx.notify());
+        self.player_events = Some(sub);
+        self.player_observer = Some(obs);
+        self.screen = Screen::Play(play);
+        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
         cx.notify();
     }
 
@@ -7174,18 +7663,30 @@ impl PearTube {
         episodes: Vec<Entry>,
         formats: Vec<Entry>,
         external_ctx: Option<ExternalPlayContext>,
+        bound_to_app: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.close_floating_pip(cx);
         let queue_snapshot = self.video_queue_snapshot();
 
-        // Anchor the 416x234 16:9 Floating PiP window cleanly in the bottom-right corner
-        let pip_w = px(416.);
-        let pip_h = px(234.);
+        // Bound PiP stays a sleek floating 16:9 PiP contained cleanly inside the app window;
+        // unbound PiP floats freely anywhere across the desktop.
+        let (pip_w, pip_h) = if bound_to_app {
+            (px(384.), px(216.))
+        } else {
+            (px(416.), px(234.))
+        };
         let main_bounds = window.bounds();
-        let origin_x = (main_bounds.origin.x + main_bounds.size.width - pip_w - px(24.)).max(px(24.));
-        let origin_y = (main_bounds.origin.y + main_bounds.size.height - pip_h - px(24.)).max(px(48.));
+        let bottom_inset = if bound_to_app && self.music_queue.current().is_some() {
+            px(98.)
+        } else {
+            px(24.)
+        };
+        let min_x = main_bounds.origin.x + px(16.);
+        let min_y = main_bounds.origin.y + px(48.);
+        let origin_x = (main_bounds.origin.x + main_bounds.size.width - pip_w - px(24.)).max(min_x);
+        let origin_y = (main_bounds.origin.y + main_bounds.size.height - pip_h - bottom_inset).max(min_y);
         let pip_bounds = Bounds::new(point(origin_x, origin_y), size(pip_w, pip_h));
         let main_window = window.window_handle();
         let parent_weak = cx.entity().downgrade();
@@ -7195,10 +7696,10 @@ impl PearTube {
             titlebar: None,
             focus: false,
             show: true,
-            kind: WindowKind::Floating,
+            kind: if bound_to_app { WindowKind::Normal } else { WindowKind::Floating },
             is_movable: true,
             app_owns_titlebar_drag: true,
-            is_resizable: true,
+            is_resizable: !bound_to_app,
             is_minimizable: false,
             window_background: WindowBackgroundAppearance::Transparent,
             window_min_size: Some(size(px(288.), px(162.))),
@@ -7216,6 +7717,7 @@ impl PearTube {
                     formats,
                     external_ctx,
                     queue_snapshot,
+                    bound_to_app,
                     parent_weak,
                     main_window,
                     pip_window,
@@ -7227,40 +7729,35 @@ impl PearTube {
         }) && let Some(view) = created_view
         {
             self.floating_pip = Some(FloatingPipHandle { window: pip_win, view });
+            if bound_to_app {
+                // Attach the floating PiP window as an AppKit child of the main PearTube window
+                // at NSNormalWindowLevel so minimizing/hiding/moving PearTube moves/minimizes the PiP
+                // with it and disables system-wide floating PiP.
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(Duration::from_millis(25)).await;
+                    let _ = cx.update(|_| keychain::bind_pip_window_to_app());
+                })
+                .detach();
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn bind_pip_from_floating(
+    pub fn reopen_pip_with_bind_mode(
         &mut self,
         entry: Entry,
         pos_ms: u64,
         episodes: Vec<Entry>,
         formats: Vec<Entry>,
         external_ctx: Option<ExternalPlayContext>,
+        bound_to_app: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings.pip_bound_to_app = true;
+        self.settings.pip_bound_to_app = bound_to_app;
         let _ = self.settings.save_for_vault(self.vault.configured);
         self.close_minimized_video(window, cx);
-        let queue_snapshot = self.video_queue_snapshot();
-        let play = cx.new(|cx| {
-            let mut p = PlayScreen::new(entry, pos_ms, episodes, formats, window, cx);
-            if let Some(ext) = external_ctx {
-                p.set_external_ctx(Some(ext), cx);
-            }
-            p.set_queue_snapshot(queue_snapshot, cx);
-            p.set_minimized(true, cx);
-            p
-        });
-        let observer = cx.observe(&play, |_, _, cx| cx.notify());
-        let events = cx.subscribe_in(&play, window, |this, _, event: &PlayEvent, window, cx| {
-            this.handle_play_event(event, window, cx);
-        });
-        self.minimized_video = Some(play);
-        self.player_observer = Some(observer);
-        self.player_events = Some(events);
+        self.open_floating_pip_with(entry, pos_ms, episodes, formats, external_ctx, bound_to_app, window, cx);
         cx.notify();
     }
 
@@ -7271,21 +7768,12 @@ impl PearTube {
             cx.notify();
             return;
         };
-        let (entry, pos_ms, episodes, formats, external_ctx) = {
-            let st = mini.read(cx);
-            (
-                st.entry().clone(),
-                st.current_position_ms(),
-                st.episodes().to_vec(),
-                st.formats().to_vec(),
-                st.external_ctx().cloned(),
-            )
-        };
-        drop(mini);
+        // Pop the existing live PlayScreen out to a floating macOS system PiP window with zero reload!
         self.player_events = None;
         self.player_observer = None;
+        keychain::set_video_view_in_app_mini(false, 0.0, false);
         window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-        self.open_floating_pip_with(entry, pos_ms, episodes, formats, external_ctx, window, cx);
+        self.open_floating_pip_from_existing(mini, false, window, cx);
         cx.notify();
     }
 
@@ -7293,14 +7781,16 @@ impl PearTube {
         let next = !self.settings.pip_bound_to_app;
         self.settings.pip_bound_to_app = next;
         let _ = self.settings.save_for_vault(self.vault.configured);
-        if next {
-            if let Some(handle) = self.floating_pip.take() {
-                let (entry, pos_ms, episodes, formats, external_ctx) = handle.view.read(cx).snapshot_for_bind(cx);
-                let _ = handle.window.update(cx, |_, pip_window, _| pip_window.remove_window());
-                self.bind_pip_from_floating(entry, pos_ms, episodes, formats, external_ctx, window, cx);
-                return;
-            }
-        } else if self.minimized_video.is_some() {
+        if next && let Some(handle) = self.floating_pip.take() {
+            // Pull live system PiP back into the single main PearTube window as an in-app mini-player.
+            keychain::reparent_video_view(false);
+            keychain::unbind_pip_windows();
+            let play = handle.view.read(cx).play_entity();
+            let _ = handle.window.update(cx, |_, pip_window, _| pip_window.remove_window());
+            self.dock_existing_play_in_app_mini(play, window, cx);
+            return;
+        }
+        if !next && self.minimized_video.is_some() {
             self.unbind_mini_to_floating(window, cx);
             return;
         }
@@ -7311,27 +7801,19 @@ impl PearTube {
         let Some(mini) = self.minimized_video.take() else {
             return;
         };
+        keychain::set_video_view_in_app_mini(false, 0.0, false);
+        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
         mini.update(cx, |p, cx| p.set_minimized(false, cx));
         self.screen = Screen::Play(mini);
         self.hood_open = false;
         self.menu_drawer_open = false;
         self.cmdk_open = false;
-        if !window.is_fullscreen() {
-            cx.spawn_in(window, async move |_, cx| {
-                cx.background_executor().timer(Duration::from_millis(35)).await;
-                let _ = cx.update(|window, _| {
-                    if !window.is_fullscreen() {
-                        window.toggle_fullscreen();
-                    }
-                });
-            })
-            .detach();
-        }
         cx.notify();
     }
 
     pub fn close_minimized_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mini) = self.minimized_video.take() {
+            keychain::set_video_view_in_app_mini(false, 0.0, false);
             let (id, key, pos, dur) = mini.read(cx).progress_snapshot();
             if dur > 0 {
                 self.record_watch_progress(id, key, pos, dur, true, cx);
@@ -7367,227 +7849,236 @@ impl PearTube {
             entry.title.clone()
         };
         let ep_badge = entry.season.map(|_| label(&entry));
-        let status_txt = if buffering {
-            "Buffering…"
-        } else if playing {
-            "Playing"
-        } else {
-            "Paused"
-        };
+        let modal_covering = matches!(self.screen, Screen::Settings(_))
+            || self.cast_modal.is_some()
+            || self.add_modal.is_some()
+            || self.sources_picker.is_some()
+            || self.cmdk_open
+            || self.menu_drawer_open;
         let placer = mini.downgrade();
         let mini_for_play = mini.clone();
         let mini_for_back = mini.clone();
         let mini_for_fwd = mini.clone();
 
-        h_flex()
+        v_flex()
             .id("video-mini-player")
-            .w_full()
-            .h(px(142.))
-            .border_t_1()
-            .border_color(GLASS_BORDER)
-            // Left opaque frame margin
-            .child(div().flex_none().w(px(12.)).h_full().bg(rgb(CARD)))
-            // Live 224x126 16:9 transparent video cutout framed by opaque CARD strips top/bottom
-            .child(
-                v_flex()
-                    .flex_none()
-                    .w(px(224.))
-                    .h_full()
-                    .child(div().w_full().h(px(8.)).bg(rgb(CARD)))
-                    .child(
-                        div()
-                            .id("mini-video-viewport")
-                            .relative()
-                            .w(px(224.))
-                            .h(px(126.))
-                            .bg(transparent_black())
-                            .border_1()
-                            .border_color(hsla(0., 0., 1., 0.16))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.restore_minimized_video(window, cx);
-                            }))
-                            .child(
-                                canvas(
-                                    move |bounds, window, cx| {
-                                        let _ = placer.update(cx, |p, _| p.place_mini(bounds, window));
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .size_full(),
-                            ),
-                    )
-                    .child(div().w_full().h(px(8.)).bg(rgb(CARD))),
+            .occlude()
+            .w(px(368.))
+            .rounded(px(16.))
+            .overflow_hidden()
+            .bg(hsla(228. / 360., 0.24, 0.08, 0.96))
+            .border_1()
+            .border_color(hsla(0., 0., 1., 0.16))
+            .shadow_2xl()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.music_dock_drag_start = Some(ev.position);
+                    this.music_dock_drag_offset = Some(Point::default());
+                    this.music_dock_dragged = false;
+                }),
             )
-            // Right opaque controls surface
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    this.finish_music_dock_drag(ev.position, window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    this.finish_music_dock_drag(ev.position, window, cx);
+                }),
+            )
+            // Top 36px draggable glass header bar
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .bg(rgb(CARD))
-                    .px_5()
-                    .py_3()
+                h_flex()
+                    .id("mini-video-header")
+                    .w_full()
+                    .h(px(36.))
+                    .px_3()
+                    .items_center()
                     .justify_between()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(hsla(0., 0., 1., 0.08))
+                    .cursor_grab()
                     .child(
                         h_flex()
-                            .items_start()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .size(px(7.))
-                                                    .rounded(px(99.))
-                                                    .bg(if playing { rgb(ACCENT) } else { rgb(DIM) }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(PEARL))
-                                                    .truncate()
-                                                    .child(title),
-                                            )
-                                            .when_some(ep_badge, |row, tag| {
-                                                row.child(
-                                                    div()
-                                                        .px_2()
-                                                        .py_0p5()
-                                                        .rounded(px(6.))
-                                                        .bg(hsla(256. / 360., 0.85, 0.72, 0.16))
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(BRAND_HOVER))
-                                                        .child(tag),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(DIM))
-                                            .child(format!("{status_txt} · {time_txt}")),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("mini-unbind")
-                                            .ghost()
-                                            .small()
-                                            .icon(Icon::new(Lucide::LockOpen))
-                                            .label("Unbind")
-                                            .tooltip("Pop out into a floating PiP window")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.unbind_mini_to_floating(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("mini-expand")
-                                            .ghost()
-                                            .small()
-                                            .icon(Icon::new(Lucide::Maximize2))
-                                            .label("Expand")
-                                            .tooltip("Return to full player")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.restore_minimized_video(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("mini-close")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Close)
-                                            .tooltip("Close video")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.close_minimized_video(window, cx);
-                                                this.reset_video_queue_state();
-                                            })),
-                                    ),
-                            ),
-                    )
-                    // 2px hairline progress track
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(2.))
-                            .rounded(px(99.))
-                            .bg(hsla(0., 0., 1., 0.10))
-                            .overflow_hidden()
-                            .child(div().h_full().w(relative(ratio)).bg(rgb(BRAND))),
-                    )
-                    // Transport controls: -10s, Play/Pause, +10s
-                    .child(
-                        h_flex()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
-                            .justify_between()
+                            .gap_1p5()
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("mini-skip-back")
-                                            .ghost()
-                                            .small()
-                                            .icon(Icon::new(Lucide::RotateCcw))
-                                            .label("-10s")
-                                            .on_click(move |_, _, cx| {
-                                                mini_for_back.update(cx, |p, cx| p.skip_mini(false, cx));
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("mini-toggle-play")
-                                            .primary()
-                                            .small()
-                                            .icon(Icon::new(if playing { Lucide::Pause } else { Lucide::Play }))
-                                            .label(if playing { "Pause" } else { "Play" })
-                                            .on_click(move |_, _, cx| {
-                                                mini_for_play.update(cx, |p, cx| p.toggle_play_mini(cx));
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("mini-skip-fwd")
-                                            .ghost()
-                                            .small()
-                                            .icon(Icon::new(IconName::RotateCw))
-                                            .label("+10s")
-                                            .on_click(move |_, _, cx| {
-                                                mini_for_fwd.update(cx, |p, cx| p.skip_mini(true, cx));
-                                            }),
-                                    )
-                                    .when(self.has_next_in_video_queue(), |row| {
-                                        row.child(
-                                            Button::new("mini-queue-next")
-                                                .ghost()
-                                                .small()
-                                                .icon(Icon::new(Lucide::SkipForward))
-                                                .label("Next")
-                                                .tooltip("Play next in queue")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.play_next_in_queue(window, cx);
-                                                })),
-                                        )
+                                div()
+                                    .size(px(6.))
+                                    .flex_none()
+                                    .rounded(px(99.))
+                                    .bg(if buffering {
+                                        rgb(0xffd27d)
+                                    } else if playing {
+                                        rgb(ACCENT)
+                                    } else {
+                                        rgb(DIM)
                                     }),
                             )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
-                                    .text_color(rgb(DIM))
-                                    .child("Bound to app · Click Unbind to float"),
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(PEARL))
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .when_some(ep_badge, |row, tag| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(5.))
+                                        .bg(hsla(256. / 360., 0.85, 0.72, 0.16))
+                                        .text_xs()
+                                        .text_color(rgb(BRAND_HOVER))
+                                        .child(tag),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_0p5()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                Button::new("mini-unbind")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(Lucide::LockOpen).with_size(px(12.)))
+                                    .tooltip("Pop out to System PiP")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.unbind_mini_to_floating(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("mini-expand")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(Lucide::Maximize2).with_size(px(12.)))
+                                    .tooltip("Expand to full player")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.restore_minimized_video(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("mini-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .tooltip("Close video")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.close_minimized_video(window, cx);
+                                        this.reset_video_queue_state();
+                                    })),
                             ),
                     ),
+            )
+            // Middle 368x207 16:9 live hardware video surface (placed directly inside main window)
+            .child(
+                div()
+                    .id("mini-video-viewport")
+                    .relative()
+                    .w(px(368.))
+                    .h(px(207.))
+                    .bg(rgb(0x05060a))
+                    .child(
+                        canvas(
+                            move |bounds, window, cx| {
+                                keychain::set_video_view_in_app_mini(true, 0.0, modal_covering);
+                                let _ = placer.update(cx, |p, _| p.place_mini(bounds, window));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
+            )
+            // 2px hairline progress track
+            .child(
+                div()
+                    .w_full()
+                    .h(px(2.))
+                    .bg(hsla(0., 0., 1., 0.10))
+                    .overflow_hidden()
+                    .child(div().h_full().w(relative(ratio)).bg(rgb(BRAND))),
+            )
+            // Bottom 38px glass playback bar
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(38.))
+                    .px_3()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("mini-skip-back")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(Lucide::RotateCcw).with_size(px(13.)))
+                                    .tooltip("Back 10s")
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        mini_for_back.update(cx, |p, cx| p.skip_mini(false, cx));
+                                    }),
+                            )
+                            .child(
+                                Button::new("mini-toggle-play")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(Icon::new(if playing { Lucide::Pause } else { Lucide::Play }).with_size(px(13.)))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        mini_for_play.update(cx, |p, cx| p.toggle_play_mini(cx));
+                                    }),
+                            )
+                            .child(
+                                Button::new("mini-skip-fwd")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::RotateCw).with_size(px(13.)))
+                                    .tooltip("Forward 10s")
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        mini_for_fwd.update(cx, |p, cx| p.skip_mini(true, cx));
+                                    }),
+                            )
+                            .when(self.has_next_in_video_queue(), |row| {
+                                row.child(
+                                    Button::new("mini-queue-next")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(Lucide::SkipForward).with_size(px(13.)))
+                                        .tooltip("Next in queue")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.play_next_in_queue(window, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(div().text_xs().text_color(rgb(DIM)).child(time_txt)),
             )
     }
 
@@ -7619,6 +8110,7 @@ impl PearTube {
             if dur > 0 {
                 self.record_watch_progress(id, key, pos, dur, true, cx);
             }
+            keychain::unbind_pip_windows();
             let _ = handle.window.update(cx, |_, pip_window, _| pip_window.remove_window());
             self.notify_pip_closed(cx);
         }
@@ -7937,6 +8429,25 @@ async fn poll_network_status(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
             let _ = this.update(cx, |this, cx| {
                 this.record_status_sample(st);
                 cx.notify();
+            });
+        }
+        let cc_client = this
+            .read_with(cx, |this, _| {
+                if this.chromecast_status.active || this.cast_modal.is_some() {
+                    this.api_client()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(None);
+        if let Some(client) = cc_client
+            && let Ok(Ok(cc_st)) = run_blocking(move || client.chromecast_status()).await
+        {
+            let _ = this.update(cx, |this, cx| {
+                if this.chromecast_status != cc_st {
+                    this.chromecast_status = cc_st;
+                    cx.notify();
+                }
             });
         }
     }
@@ -8316,7 +8827,7 @@ impl Render for PearTube {
         };
         let transparent_video = matches!(&self.screen, Screen::Play(play) if play.read(cx).has_picture());
         let transparent_root = transparent_video || video_mini_bar.is_some();
-        let remote_bar = if is_list {
+        let remote_bar = if !is_video && !is_welcome {
             self.render_cast_remote_bar(cx).map(IntoElement::into_any_element)
         } else {
             None
@@ -8390,7 +8901,7 @@ impl Render for PearTube {
             .when_some(global_pair_banner, |this, banner| this.child(banner))
             .when_some(self.error.clone(), |this, error| {
                 this.child(
-                    div().bg(rgb(BG)).px_4().pt_3().child(
+                    div().bg(rgb(BG)).px_4().pt(px(36.)).child(
                         div()
                             .flex()
                             .items_center()
@@ -8420,7 +8931,7 @@ impl Render for PearTube {
             .when_some(self.notice.clone(), |this, notice| {
                 let saved = notice.saved_path.clone();
                 this.child(
-                    div().bg(rgb(BG)).px_4().pt_3().child(
+                    div().bg(rgb(BG)).px_4().pt(px(36.)).child(
                         div()
                             .flex()
                             .items_center()
@@ -8464,22 +8975,55 @@ impl Render for PearTube {
                     .flex_1()
                     .min_h_0()
                     .when(!is_video, |d| d.bg(rgb(BG)))
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                        let Some(start) = this.music_dock_drag_start else {
+                            return;
+                        };
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.finish_music_dock_drag(ev.position, window, cx);
+                            return;
+                        }
+                        let dx = ev.position.x - start.x;
+                        let dy = ev.position.y - start.y;
+                        if dx.abs() > px(6.) || dy.abs() > px(6.) {
+                            this.music_dock_dragged = true;
+                        }
+                        if this.music_dock_dragged {
+                            this.music_dock_drag_offset = Some(Point::new(dx, dy));
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            this.finish_music_dock_drag(ev.position, window, cx);
+                        }),
+                    )
                     .child(screen)
-                    .when_some(music_dock, |this, dock| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .right(px(24.))
-                                .bottom(px(20.))
-                                .child(dock),
-                        )
+                    .when_some(music_dock.or(video_mini_bar), |this, mini_card| {
+                        let offset = self.music_dock_drag_offset.unwrap_or_default();
+                        let mut slot = div().absolute().occlude();
+                        slot = match self.mini_corner {
+                            MiniCorner::TopLeft => slot
+                                .left(px(76.) + offset.x)
+                                .top(px(58.) + offset.y),
+                            MiniCorner::TopRight => slot
+                                .right(px(24.) - offset.x)
+                                .top(px(68.) + offset.y),
+                            MiniCorner::BottomLeft => slot
+                                .left(px(76.) + offset.x)
+                                .bottom(px(20.) - offset.y),
+                            MiniCorner::BottomRight => slot
+                                .right(px(24.) - offset.x)
+                                .bottom(px(20.) - offset.y),
+                        };
+                        this.child(slot.child(mini_card))
                     })
                     .when_some(add_popup, |this, popup| this.child(popup))
                     .when_some(sources_popup, |this, popup| this.child(popup))
                     .when_some(cast_popup, |this, popup| this.child(popup))
                     .when_some(migration_popup, |this, popup| this.child(popup)),
             )
-            .when_some(video_mini_bar, |this, bar| this.child(bar))
             .when_some(remote_bar, |this, bar| this.child(bar))
             .into_any_element()
     }

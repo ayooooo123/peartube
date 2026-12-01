@@ -479,6 +479,8 @@ pub struct PairPendingRequest {
     pub sas_code: String,
     #[serde(alias = "writerKey")]
     pub channel_writer_key: String,
+    #[serde(default)]
+    pub peer_key: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

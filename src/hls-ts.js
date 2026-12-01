@@ -166,15 +166,32 @@ function buildUbitQualities (info, registerStream, qualityLabelFor) {
   const hlsMuxed = rawFormats.filter(f => f?.url && !isTimeline(f) && isHls(f) && f.vcodec !== 'none' && f.acodec !== 'none').sort(byHeight)
   const audioFmts = rawFormats.filter(f => f?.url && !isTimeline(f) && !isHls(f) && f.vcodec === 'none' && f.acodec !== 'none')
     .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))
+  const webmAudio = audioFmts.find(f => f.ext === 'webm' && Number(f.filesize) > 0)
+  const webmVideos = webmAudio
+    ? rawFormats.filter(f => f?.url && !isTimeline(f) && !isHls(f) && f.ext === 'webm' && f.vcodec !== 'none' && f.acodec === 'none' && Number(f.filesize) > 0 && Number(f.height) > 0).sort(byHeight)
+    : []
   const seen = new Set()
   const qualities = []
+  for (const f of webmVideos) {
+    const h = Number(f.height) || 0
+    if (!h || seen.has(h)) continue
+    seen.add(h)
+    qualities.push({
+      id: `${h}p`, label: qualityLabelFor(h, Number(f.fps) || 0), height: h, codec: 'vp9+opus',
+      streamUrl: registerStream({
+        kind: 'virtual-webm', videoId: String(info.id || ''), videoItag: Number(f.id) || 0, audioItag: Number(webmAudio.id) || 0,
+        videoUrl: f.url, videoSize: Number(f.filesize), videoIndexEnd: 0,
+        audioUrl: webmAudio.url, audioSize: Number(webmAudio.filesize), audioIndexEnd: 0, chapters: [], headers: {}
+      })
+    })
+  }
   for (const f of directMuxed) {
     const h = Number(f.height) || 720
     if (seen.has(h)) continue
     seen.add(h)
     const ext = f.ext === 'webm' ? 'webm' : 'mp4'
     const resolved = { url: f.url, filename: `${info.id || 'video'}.${ext}`, sizeBytes: Number(f.filesize) || 0 }
-    qualities.push({ id: `${h}p`, label: qualityLabelFor(h, Number(f.fps) || 0), height: h, codec: ext, streamUrl: registerStream({ kind: 'http', resolved, contentType: ext === 'webm' ? 'video/webm' : 'video/mp4', headers: {} }) })
+    qualities.push({ id: `${h}p`, label: qualityLabelFor(h, Number(f.fps) || 0), height: h, codec: ext, directUrl: f.url, streamUrl: registerStream({ kind: 'http', resolved, contentType: ext === 'webm' ? 'video/webm' : 'video/mp4', headers: {} }) })
   }
   for (const f of hlsMuxed) {
     const h = Number(f.height) || 720
@@ -184,9 +201,11 @@ function buildUbitQualities (info, registerStream, qualityLabelFor) {
   }
   qualities.sort((a, b) => (b.height || 0) - (a.height || 0))
   if (audioFmts[0]) {
-    const af = audioFmts[0], ext = af.ext || 'm4a'
+    const m4aHi = audioFmts.find(f => (f.ext === 'm4a' || f.ext === 'mp4') && (Number(f.bitrate) || 0) >= 96_000)
+    const af = m4aHi || audioFmts[0]
+    const ext = af.ext || 'm4a'
     const resolved = { url: af.url, filename: `${info.id || 'audio'}.${ext}`, sizeBytes: Number(af.filesize) || 0 }
-    qualities.push({ id: 'audio', label: 'Audio only', height: 0, codec: ext, streamUrl: registerStream({ kind: 'http', resolved, contentType: ext === 'webm' ? 'audio/webm' : 'audio/mp4', headers: {} }) })
+    qualities.push({ id: 'audio', label: 'Audio only', height: 0, codec: ext, directUrl: af.url, streamUrl: registerStream({ kind: 'http', resolved, contentType: ext === 'webm' ? 'audio/webm' : 'audio/mp4', headers: {} }) })
   }
   return qualities
 }

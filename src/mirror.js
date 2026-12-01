@@ -308,6 +308,9 @@ export async function createMirrorHost ({
     name: 'channel-backfill',
     description: 'Backfills previously saved local tracker blobs into this relay\'s single-writer channel with zero byte duplication',
     async run () {
+      if (typeof node.status === 'function' && node.status()?.writable === false) {
+        return { backfilled: 0, skipped: true }
+      }
       return node.syncLocalChannel()
     }
   })
@@ -1196,7 +1199,8 @@ export async function createMirrorHost ({
   let timer = null
   onstarting?.({ close })
   if (mirrorChannel && !closed) {
-    await run('channel-backfill').catch(() => {})
+    const writable = typeof node.status === 'function' ? node.status()?.writable !== false : true
+    if (writable) await run('channel-backfill').catch(() => {})
   }
   if (rechunk && !closed) {
     run('blob-rechunk').catch(() => {})
@@ -1207,11 +1211,12 @@ export async function createMirrorHost ({
     }).catch(() => {})
   }
   // The folder import stops between files once the host is closed.
-  if (watchDir && !closed) {
+  const canWrite = typeof node.status === 'function' ? node.status()?.writable !== false : true
+  if (watchDir && canWrite && !closed) {
     mkdirSync(watchDir, { recursive: true })
     await run('watch-dir').catch(() => {})
   }
-  if (existsSync(stagingDir) && (!watchDir || resolve(watchDir) !== resolve(stagingDir)) && !closed) {
+  if (canWrite && existsSync(stagingDir) && (!watchDir || resolve(watchDir) !== resolve(stagingDir)) && !closed) {
     await scanFolder(stagingDir, ctxFor('watch-dir'), 'staging:').catch(() => {})
   }
   if (configuredFeeds.length && !closed) {

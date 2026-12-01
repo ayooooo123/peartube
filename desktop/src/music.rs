@@ -258,6 +258,17 @@ impl MusicQueue {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        // Ephemeral /v1/discover/stream/ tokens never survive a relay restart; drop them on load
+        // so reopening the app never shows a dead 404 player.
+        let before = loaded.queue.len();
+        loaded
+            .queue
+            .retain(|t| !t.entry.stream_url.contains("/v1/discover/stream/"));
+        if loaded.queue.len() != before {
+            loaded.order.clear();
+            loaded.index = 0;
+            loaded.saved_position_ms = 0;
+        }
         loaded.sanitize();
         loaded
     }

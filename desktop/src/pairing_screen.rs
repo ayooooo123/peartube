@@ -97,10 +97,13 @@ pub fn render_pending_approval_card(
 ) -> Div {
     let approve_id = req.request_id.clone();
     let deny_id = req.request_id.clone();
-    let fp = if req.channel_writer_key.is_empty() {
-        String::new()
-    } else {
+    let is_zero_key = |k: &str| k.is_empty() || k.bytes().all(|b| b == b'0');
+    let fp = if !is_zero_key(&req.channel_writer_key) {
         format!("Device key {}", short_hex(&req.channel_writer_key))
+    } else if !is_zero_key(&req.peer_key) {
+        format!("Device ID {}", short_hex(&req.peer_key))
+    } else {
+        String::new()
     };
 
     v_flex()
@@ -1018,7 +1021,7 @@ impl PearTube {
                 h_flex()
                     .gap_4()
                     .items_center()
-                    .when(!pair.uri.is_empty(), |row| row.child(qr_card(&pair.uri, 164.)))
+                    .when(!pair.uri.is_empty(), |row| row.child(qr_card(&pair.uri, 240.)))
                     .child(
                         v_flex()
                             .flex_1()

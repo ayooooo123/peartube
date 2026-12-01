@@ -21,12 +21,17 @@ use crate::catalog::fold;
 use crate::list::{detail_column, floating_back_pill};
 use crate::music::RepeatMode;
 use crate::sleeves::album_sleeve_with_cover;
-use crate::theme::{BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, LINE, PEARL, PEARL_INK};
+use crate::theme::{BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, LINE, PEARL};
 
 impl PearTube {
     /// Prototype-exact 332px bottom-right floating glass Music Mini-Player (`peartube-cinema-lab.html:784-792`).
     pub fn render_music_dock(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if matches!(self.detail, Some(DetailView::Playing)) {
+        // Only one mini-player open at a time: hide the music dock while video or video mini/PiP is open.
+        if matches!(self.detail, Some(DetailView::Playing))
+            || self.minimized_video.is_some()
+            || self.floating_pip.is_some()
+            || matches!(self.screen, crate::app::Screen::Play(_))
+        {
             return None;
         }
         let cur = self.music_queue.current()?.clone();
@@ -39,10 +44,12 @@ impl PearTube {
         };
         let playing = self.music_is_playing();
         let paused_for_video = self.music_queue.paused_for_video;
-        let has_next = self.music_queue.queue.len() > 1;
+        let has_next = self.music_queue.queue.len() > 1 || self.next_discover_song_after_current().is_some();
 
         let sub_text = if paused_for_video {
             "Paused for video".to_string()
+        } else if !cur.artist.is_empty() && !cur.album.is_empty() && !cur.album.eq_ignore_ascii_case(&cur.title) {
+            format!("{} · {}", cur.artist, cur.album)
         } else if !cur.artist.is_empty() {
             cur.artist.clone()
         } else {
@@ -52,13 +59,35 @@ impl PearTube {
         Some(
             v_flex()
                 .id("music-dock")
+                .occlude()
                 .w(px(332.))
                 .rounded(px(18.))
                 .overflow_hidden()
-                .bg(hsla(228. / 360., 0.24, 0.08, 0.92))
+                .bg(hsla(228. / 360., 0.24, 0.08, 0.94))
                 .border_1()
                 .border_color(hsla(0., 0., 1., 0.14))
                 .shadow_2xl()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.music_dock_drag_start = Some(ev.position);
+                        this.music_dock_drag_offset = Some(Point::default());
+                        this.music_dock_dragged = false;
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                        this.finish_music_dock_drag(ev.position, window, cx);
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                        this.finish_music_dock_drag(ev.position, window, cx);
+                    }),
+                )
                 .child(
                     h_flex()
                         .w_full()
@@ -66,7 +95,7 @@ impl PearTube {
                         .py_2p5()
                         .items_center()
                         .gap_3()
-                        // Left: 42x42 art + title/artist (clicking opens full-screen Playing view)
+                        // Left: 42x42 art + title/artist (click opens Playing; drag moves & snaps to corners)
                         .child(
                             h_flex()
                                 .id("dock-track-info")
@@ -76,7 +105,11 @@ impl PearTube {
                                 .gap_2p5()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_detail(DetailView::Playing, cx);
+                                    cx.stop_propagation();
+                                    if !this.music_dock_dragged {
+                                        this.open_detail(DetailView::Playing, cx);
+                                    }
+                                    this.music_dock_dragged = false;
                                 }))
                                 .child(album_sleeve_with_cover(
                                     cur.hue,
@@ -111,51 +144,76 @@ impl PearTube {
                                         ),
                                 ),
                         )
-                        // Right: Solid Pearl circular Play/Pause + Next + subtle close
+                        // Right: Circular frosted-glass Play/Pause + Skip Next + subtle close (matching ref-home.png)
                         .child(
                             h_flex()
                                 .flex_none()
                                 .items_center()
-                                .gap_1()
+                                .gap_1p5()
                                 .child(
                                     div()
                                         .id("dock-play-pause")
                                         .size(px(34.))
                                         .rounded(px(99.))
-                                        .bg(rgb(PEARL))
+                                        .bg(hsla(0., 0., 1., 0.12))
+                                        .border_1()
+                                        .border_color(hsla(0., 0., 1., 0.14))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .hover(|s| s.opacity(0.9))
+                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.22)))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                         .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
                                             this.toggle_music_play(window, cx);
                                         }))
                                         .child(
                                             Icon::new(if playing { Lucide::Pause } else { Lucide::Play })
-                                                .with_size(px(15.))
-                                                .text_color(rgb(PEARL_INK)),
+                                                .with_size(px(14.))
+                                                .text_color(rgb(PEARL)),
                                         ),
                                 )
                                 .when(has_next, |row| {
                                     row.child(
-                                        Button::new("dock-next")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(Lucide::SkipForward).text_color(rgb(INK)))
-                                            .tooltip("Next")
+                                        div()
+                                            .id("dock-next")
+                                            .size(px(34.))
+                                            .rounded(px(99.))
+                                            .bg(hsla(0., 0., 1., 0.08))
+                                            .border_1()
+                                            .border_color(hsla(0., 0., 1., 0.10))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                             .on_click(cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
                                                 this.music_next(window, cx);
-                                            })),
+                                            }))
+                                            .child(
+                                                Icon::new(Lucide::SkipForward)
+                                                    .with_size(px(14.))
+                                                    .text_color(rgb(PEARL)),
+                                            ),
                                     )
                                 })
                                 .child(
-                                    Button::new("dock-stop")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(Lucide::X).with_size(px(13.)).text_color(rgb(DIM)))
-                                        .tooltip("Stop music")
-                                        .on_click(cx.listener(|this, _, _, cx| this.music_stop(cx))),
+                                    div()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .child(
+                                            Button::new("dock-stop")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(Icon::new(Lucide::X).with_size(px(12.)).text_color(rgb(DIM)))
+                                                .tooltip("Stop music")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.music_stop(cx);
+                                                })),
+                                        ),
                                 ),
                         ),
                 )
@@ -228,14 +286,14 @@ impl PearTube {
         let seek_slider = self.music_seek.as_ref().map(|(state, _)| state.clone());
 
         detail_column()
-            .py_6()
+            .pt(px(48.))
+            .pb_10()
             .gap_6()
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(floating_back_pill("playing-close", cx))
-                    .child(div().text_xs().text_color(rgb(DIM)).child(pos_label)),
+                    .child(floating_back_pill("playing-close", cx)),
             )
             .child(
                 h_flex()
@@ -260,6 +318,8 @@ impl PearTube {
                                     .child(div().text_xl().font_weight(FontWeight::BOLD).child(cur.title.clone()))
                                     .when(!cur.artist.is_empty(), |d| {
                                         let ak = artist_key.clone();
+                                        let artist_display = cur.artist.clone();
+                                        let in_library = self.catalog.artists.iter().any(|a| a.key == ak);
                                         d.child(
                                             div()
                                                 .id("playing-artist-link")
@@ -269,7 +329,11 @@ impl PearTube {
                                                 .cursor_pointer()
                                                 .hover(|s| s.underline())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_detail(DetailView::Artist(ak.clone()), cx);
+                                                    if in_library {
+                                                        this.open_detail(DetailView::Artist(ak.clone()), cx);
+                                                    } else {
+                                                        this.open_music_artist_page(artist_display.clone(), cx);
+                                                    }
                                                 }))
                                                 .child(cur.artist.clone()),
                                         )
@@ -363,7 +427,12 @@ impl PearTube {
                                     .child(
                                         v_flex()
                                             .gap_0p5()
-                                            .child(div().text_xs().text_color(rgb(DIM)).child("Playing from"))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(DIM))
+                                                    .child(format!("Playing from · {pos_label}")),
+                                            )
                                             .child(
                                                 div()
                                                     .id("playing-source-link")

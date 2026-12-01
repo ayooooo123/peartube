@@ -423,7 +423,7 @@ export function createDiscover ({
         errors.push({ source: 'rumble', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) })
         return []
       }))
-      tasks.push(searchRumbleCreatorsViaUbit({ query: q, siteOrigin: rumbleSiteOrigin, ubitInfo, registerThumb }).then(list => {
+      tasks.push(searchRumbleCreatorsViaUbit({ query: q, siteOrigin: rumbleSiteOrigin, ubitInfo, fetchBytes, registerThumb }).then(list => {
         directCreators.push(...list); return []
       }).catch(() => []))
     }

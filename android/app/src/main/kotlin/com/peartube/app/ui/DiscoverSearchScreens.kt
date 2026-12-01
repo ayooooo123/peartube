@@ -2279,7 +2279,7 @@ private fun FeaturedCreatorCard(
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun DiscoverCinemaSheet(
+internal fun DiscoverCinemaSheet(
     model: AppModel,
     item: CinemaDiscoverItem,
     inLibraryTile: LibraryTile?,
@@ -2637,6 +2637,32 @@ private fun DiscoverCinemaSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     HeroGlassButton(
+                        text = "Cast to TV",
+                        icon = CastIcon,
+                        enabled = !playBusy,
+                        shape = PillShape,
+                        onClick = {
+                            val epSeason = if (isSeries) (defaultEpisode?.season ?: 1) else null
+                            val epNumber = if (isSeries) (defaultEpisode?.episode ?: 1) else null
+                            val targetId = if (isSeries && epSeason != null && epNumber != null) {
+                                "imdb:${item.imdbId}:s%02de%02d".format(Locale.ROOT, epSeason, epNumber)
+                            } else {
+                                "imdb:${item.imdbId}"
+                            }
+                            onDismiss()
+                            model.castAnyTitle(
+                                id = targetId,
+                                imdbId = item.imdbId,
+                                type = if (isSeries) "series" else "movie",
+                                title = item.title,
+                                year = yearInt,
+                                season = epSeason,
+                                episode = epNumber,
+                            )
+                        },
+                        modifier = Modifier.weight(1f).height(44.dp),
+                    )
+                    HeroGlassButton(
                         text = "Sources",
                         icon = GlobeIcon,
                         shape = PillShape,
@@ -2659,9 +2685,15 @@ private fun DiscoverCinemaSheet(
                                 episode = epNumber,
                             )
                         },
-                        modifier = Modifier.height(40.dp),
+                        modifier = Modifier.weight(1f).height(44.dp),
                     )
-                    Spacer(Modifier.weight(1f))
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     if (inLibraryTile != null) {
                         TextButton(onClick = { onOpenInLibrary(inLibraryTile) }) {
                             Text("Open in Library →", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)

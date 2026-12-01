@@ -765,6 +765,12 @@ class AppModel(private val app: Application) {
     val castReconnecting = MutableStateFlow(false)
     val lastCastSession = MutableStateFlow<CastSession?>(null)
     val pendingCast = MutableStateFlow<PendingCast?>(null)
+    val chromecastDevices = MutableStateFlow<List<ChromecastDevice>>(emptyList())
+    val chromecastStatus = MutableStateFlow(ChromecastStatus())
+    val chromecastScanning = MutableStateFlow(false)
+    val chromecastBusy = MutableStateFlow(false)
+    val chromecastError = MutableStateFlow<String?>(null)
+    private var chromecastPollJob: Job? = null
     private var lastCastEntry: Entry? = null
     val selectedCastReceiver = MutableStateFlow<CastReceiver?>(null)
     private var stickyCastReceiverId: String? = null
@@ -776,6 +782,7 @@ class AppModel(private val app: Application) {
     val showAddSheet = MutableStateFlow(false)
     val showMusicPlayer = MutableStateFlow(false)
     val peekTarget = MutableStateFlow<PeekTarget?>(null)
+    val cinemaDetailItem = MutableStateFlow<CinemaDiscoverItem?>(null)
     val showTonightsPick = MutableStateFlow(false)
     val addSheet = MutableStateFlow(AddSheetState())
 
@@ -2747,12 +2754,221 @@ class AppModel(private val app: Application) {
 
     fun openCastSheet() {
         pendingCast.value = null
+        chromecastError.value = null
         showTvsDialog.value = true
+        discoverChromecasts()
+        refreshChromecastStatus()
     }
 
     fun cancelCast() {
         pendingCast.value = null
+        chromecastError.value = null
         showTvsDialog.value = false
+    }
+
+    fun discoverChromecasts() {
+        if (chromecastScanning.value) return
+        chromecastScanning.value = true
+        chromecastError.value = null
+        scope.launch {
+            try {
+                loopbackApi.chromecastDiscover(2_500)
+                    .onSuccess { devs ->
+                        if (devs.isNotEmpty() || chromecastDevices.value.isEmpty()) {
+                            chromecastDevices.value = devs
+                        }
+                    }
+                    .onFailure {
+                        loopbackApi.chromecastDevices().onSuccess { devs ->
+                            chromecastDevices.value = devs
+                        }
+                    }
+            } finally {
+                chromecastScanning.value = false
+            }
+        }
+    }
+
+    fun refreshChromecastStatus() {
+        scope.launch {
+            loopbackApi.chromecastStatus().onSuccess { st ->
+                chromecastStatus.value = st
+                if (st.active) {
+                    ensureChromecastPolling()
+                }
+            }
+        }
+    }
+
+    private fun ensureChromecastPolling() {
+        if (chromecastPollJob?.isActive == true) return
+        chromecastPollJob = scope.launch {
+            while (chromecastStatus.value.active) {
+                delay(2_000)
+                if (!chromecastStatus.value.active) break
+                loopbackApi.chromecastStatus().onSuccess { st ->
+                    chromecastStatus.value = st
+                }
+            }
+        }
+    }
+
+    fun castToChromecast(device: ChromecastDevice) {
+        val target = pendingCast.value ?: activeVideo.value?.let { v ->
+            pendingCastForEntry(v.entry, v.startPositionMs ?: 0L)
+        }
+        if (target == null) {
+            chromecastError.value = "Open a video or movie first, then pick a TV to cast it."
+            return
+        }
+        val apiBase = loopbackApi.baseUrl()
+        if (apiBase.isNullOrBlank()) {
+            chromecastError.value = "Local engine is still starting — try again in a moment."
+            return
+        }
+        chromecastBusy.value = true
+        chromecastError.value = null
+        scope.launch {
+            try {
+                fun toAbs(raw: String): String =
+                    if (raw.startsWith("/")) "$apiBase$raw" else raw
+
+                var mediaUrl = target.streamUrl.trim()
+                if (mediaUrl.isBlank() && target.entryKey.isNotBlank()) {
+                    mediaUrl = "$apiBase/v1/blob?key=${Uri.encode(target.entryKey)}"
+                } else if (mediaUrl.startsWith("/")) {
+                    mediaUrl = "$apiBase$mediaUrl"
+                }
+
+                val payload = JSONObject()
+                    .put("deviceId", device.id)
+                    .put("host", device.host)
+                    .put("port", device.port)
+                    .put("model", device.model)
+                    .put("name", device.name)
+                    .put("title", target.title.ifBlank { "PearTube" })
+                    .put("currentTime", target.startPositionMs.coerceAtLeast(0L) / 1000.0)
+                    .put("autoplay", true)
+                    .put("autoTranscode", false)
+                if (mediaUrl.isNotBlank()) {
+                    payload.put("url", mediaUrl)
+                }
+
+                val watch = externalVideoWatch.value
+                val watchQualities = watch?.takeIf { w ->
+                    (w.streamUrl.isNotBlank() && mediaUrl.endsWith(w.streamUrl)) ||
+                        (w.title.isNotBlank() && w.title == target.title)
+                }?.qualities.orEmpty()
+                if (watchQualities.isNotEmpty()) {
+                    val fmts = JSONArray()
+                    for (q in watchQualities) {
+                        if (q.streamUrl.isBlank() || q.height <= 0) continue
+                        val cl = q.codec.lowercase(Locale.ROOT)
+                        val cont = when {
+                            "webm" in cl || "vp9" in cl || "vp8" in cl -> "webm"
+                            "hls" in cl -> "hls"
+                            else -> "mp4"
+                        }
+                        val vc = when {
+                            "h264" in cl || "avc" in cl -> "h264"
+                            "vp9" in cl -> "vp9"
+                            "av1" in cl -> "av1"
+                            else -> ""
+                        }
+                        val ac = when {
+                            "aac" in cl -> "aac"
+                            "opus" in cl -> "opus"
+                            else -> ""
+                        }
+                        fmts.put(
+                            JSONObject()
+                                .put("url", toAbs(q.streamUrl))
+                                .put("container", cont)
+                                .put("vcodec", vc)
+                                .put("acodec", ac)
+                                .put("height", q.height)
+                                .put("muxed", cont == "mp4" && vc.isNotEmpty() && ac.isNotEmpty()),
+                        )
+                    }
+                    if (fmts.length() > 0) {
+                        payload.put("formats", fmts)
+                    }
+                }
+
+                loopbackApi.chromecastPlay(payload)
+                    .onSuccess { st ->
+                        chromecastStatus.value = st
+                        pendingCast.value = null
+                        showTvsDialog.value = false
+                        notice.value = if (st.passthrough) {
+                            "Casting directly to ${device.name}"
+                        } else {
+                            "Casting to ${device.name}"
+                        }
+                        ensureChromecastPolling()
+                    }
+                    .onFailure { err ->
+                        chromecastError.value = err.message ?: "Could not cast to ${device.name}"
+                    }
+            } finally {
+                chromecastBusy.value = false
+            }
+        }
+    }
+
+    fun controlChromecast(action: String, position: Double? = null) {
+        scope.launch {
+            loopbackApi.chromecastControl(action, position)
+                .onSuccess { st ->
+                    chromecastStatus.value = st
+                    if (st.active) ensureChromecastPolling()
+                }
+                .onFailure { err ->
+                    error.value = err.message
+                }
+        }
+    }
+
+    fun stopChromecast() {
+        scope.launch {
+            loopbackApi.chromecastStop()
+            chromecastStatus.value = ChromecastStatus()
+            chromecastPollJob?.cancel()
+        }
+    }
+
+    fun castExternalCandidate(candidate: ExternalCandidate, usePickerTarget: Boolean = true) {
+        val target = if (usePickerTarget) externalSearchState.value.target else null
+        externalPlayBusy.value = true
+        scope.launch {
+            try {
+                loopbackApi.resolveExternalCandidate(candidate.id)
+                    .onSuccess { playResult ->
+                        if (usePickerTarget) closeSourcesPicker()
+                        val title = target?.title.orEmpty().ifBlank { candidate.displayTitle }
+                        val resolvedUrl = playResult.streamUrl.ifBlank { playResult.directUrl }
+                        val entryKey = playResult.entry?.key.orEmpty()
+                        pendingCast.value = PendingCast(
+                            entryKey = entryKey,
+                            title = title,
+                            startPositionMs = 0L,
+                            streamUrl = resolvedUrl,
+                            id = target?.id.orEmpty(),
+                            size = playResult.sizeBytes,
+                            entry = playResult.entry,
+                        )
+                        chromecastError.value = null
+                        showTvsDialog.value = true
+                        discoverChromecasts()
+                        refreshChromecastStatus()
+                    }
+                    .onFailure { err ->
+                        notice.value = err.message ?: "Could not resolve this release."
+                    }
+            } finally {
+                externalPlayBusy.value = false
+            }
+        }
     }
 
     fun selectCastReceiver(receiver: CastReceiver) {
@@ -3510,7 +3726,10 @@ class AppModel(private val app: Application) {
 
     fun openTvsPickerForEntry(entry: Entry, startPositionMs: Long = 0L) {
         pendingCast.value = pendingCastForEntry(entry, startPositionMs)
+        chromecastError.value = null
         showTvsDialog.value = true
+        discoverChromecasts()
+        refreshChromecastStatus()
     }
 
     fun refreshCast() {
@@ -7003,6 +7222,75 @@ class AppModel(private val app: Application) {
             season = season,
             episode = episode,
         )
+    }
+
+    fun openCinemaDetail(item: CinemaDiscoverItem) {
+        peekTarget.value = null
+        cinemaDetailItem.value = item
+    }
+
+    fun closeCinemaDetail() {
+        cinemaDetailItem.value = null
+    }
+
+    fun castAnyTitle(
+        id: String = "",
+        imdbId: String = "",
+        type: String = "movie",
+        title: String = "",
+        year: Int? = null,
+        season: Int? = null,
+        episode: Int? = null,
+    ) {
+        externalPlayJob?.cancel()
+        externalPlayBusy.value = true
+        externalPlayJob = scope.launch {
+            try {
+                loopbackApi.playExternalTitle(
+                    id = id,
+                    imdbId = imdbId,
+                    type = type,
+                    title = title,
+                    year = year,
+                    season = season,
+                    episode = episode,
+                ).onSuccess { playResult ->
+                    val resolvedUrl = playResult.streamUrl.ifBlank { playResult.directUrl }
+                    val entryKey = playResult.entry?.key.orEmpty()
+                    val displayTitle = when {
+                        season != null && episode != null ->
+                            "$title S%02dE%02d".format(Locale.ROOT, season, episode)
+                        else -> title.ifBlank { playResult.entry?.title.orEmpty() }
+                    }
+                    pendingCast.value = PendingCast(
+                        entryKey = entryKey,
+                        title = displayTitle,
+                        startPositionMs = 0L,
+                        streamUrl = resolvedUrl,
+                        id = id,
+                        size = playResult.sizeBytes,
+                        entry = playResult.entry,
+                    )
+                    chromecastError.value = null
+                    showTvsDialog.value = true
+                    discoverChromecasts()
+                    refreshChromecastStatus()
+                }.onFailure { err ->
+                    notice.value = err.message ?: "Could not find a playable stream."
+                    openSourcesPicker(
+                        id = id,
+                        imdbId = imdbId,
+                        type = type,
+                        title = title,
+                        year = year,
+                        season = season,
+                        episode = episode,
+                    )
+                }
+            } finally {
+                externalPlayBusy.value = false
+            }
+        }
     }
 
     fun playAnyTitle(

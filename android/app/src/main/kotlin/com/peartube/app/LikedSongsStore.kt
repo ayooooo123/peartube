@@ -1,0 +1,356 @@
+package com.peartube.app
+
+import android.util.AtomicFile
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+
+private val SONG_FEAT_PAREN_RE = Regex("\\s*[\\(\\[]\\s*(?:feat\\.?|ft\\.?|featuring)\\b[^\\)\\]]*[\\)\\]]", RegexOption.IGNORE_CASE)
+private val SONG_FEAT_TAIL_RE = Regex("\\s+(?:feat\\.?|ft\\.?|featuring)\\b.*$", RegexOption.IGNORE_CASE)
+
+private fun normalizeCanonicalTitle(title: String): String {
+    val stripped = title
+        .replace(SONG_FEAT_PAREN_RE, "")
+        .replace(SONG_FEAT_TAIL_RE, "")
+        .trim()
+    return fold(stripped.ifEmpty { title })
+}
+
+/**
+ * Canonical cross-source song identity so starring a streamed song stays starred once a local or
+ * swarm copy is added to the library, and vice versa. Strips featuring credits so YouTube Music
+ * and album/library metadata unify cleanly.
+ */
+fun canonicalSongId(
+    title: String,
+    artist: String,
+    entryKey: String = "",
+    externalVideoId: String = "",
+): String {
+    val normArtist = fold(artist)
+    val normTitle = normalizeCanonicalTitle(title)
+    if (normArtist.isNotEmpty() && normTitle.isNotEmpty()) {
+        return "sig:$normArtist|$normTitle"
+    }
+    val cleanVid = externalVideoId.trim()
+    if (cleanVid.isNotEmpty()) return "vid:$cleanVid"
+    val cleanKey = entryKey.trim()
+    if (cleanKey.isNotEmpty()) return "key:$cleanKey"
+    return if (normTitle.isNotEmpty()) "title:$normTitle" else ""
+}
+
+data class SavedSongRecord(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val album: String = "",
+    val albumKey: String = "",
+    val entryKey: String = "",
+    val artUrl: String = "",
+    val albumBrowseId: String = "",
+    val externalVideoId: String = "",
+    val externalStreamSource: String? = null,
+    val hue: Int = 0,
+    val seed: Long = 0L,
+    val timestampMs: Long = 0L,
+    val playCount: Int = 1,
+) {
+    val monogramText: String get() = monogram(album.ifBlank { title })
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("title", title)
+        .put("artist", artist)
+        .put("album", album)
+        .put("albumKey", albumKey)
+        .put("entryKey", entryKey)
+        .put("artUrl", artUrl)
+        .put("albumBrowseId", albumBrowseId)
+        .put("externalVideoId", externalVideoId)
+        .apply {
+            externalStreamSource?.takeIf { it.isNotBlank() }?.let { put("externalStreamSource", it) }
+        }
+        .put("hue", hue)
+        .put("seed", seed)
+        .put("timestampMs", timestampMs)
+        .put("playCount", playCount)
+
+    /**
+     * Resolves to the highest-priority library copy when present in [catalog], falling back to a
+     * streamable [TrackItem] that [MusicPlayerController] resolves on demand.
+     */
+    fun toPlayableTrackItem(catalog: LibraryCatalog): TrackItem {
+        val byKey = entryKey.takeIf { it.isNotBlank() }?.let { key ->
+            catalog.allTracks.firstOrNull { it.entry.key == key }
+        }
+        val bySig = if (byKey == null && artist.isNotBlank() && title.isNotBlank()) {
+            val targetArtist = fold(artist)
+            val targetTitle = fold(title)
+            catalog.allTracks
+                .filter { fold(it.artist) == targetArtist && fold(it.name) == targetTitle }
+                .sortedWith(
+                    compareByDescending<TrackRow> { isSaved(it.entry) }
+                        .thenBy { isYt(it.entry) || isSc(it.entry) },
+                )
+                .firstOrNull()
+        } else {
+            null
+        }
+        val localMatch = byKey ?: bySig
+        if (localMatch != null) {
+            return localMatch.toTrackItem().let { item ->
+                if (item.artUrl.isBlank() && artUrl.isNotBlank()) item.copy(artUrl = artUrl) else item
+            }
+        }
+        val resolvedKey = when {
+            externalVideoId.isNotBlank() -> "ext:ytm:$externalVideoId"
+            entryKey.isNotBlank() -> entryKey
+            else -> "ext:saved:${id.hashCode().toUInt()}"
+        }
+        val resolvedSeed = if (seed != 0L) seed else sleeveHash("$artist|$album|$title|$id")
+        val resolvedHue = if (seed != 0L) hue else (((resolvedSeed % 360L).toInt()) + 360) % 360
+        val entry = Entry(
+            key = resolvedKey,
+            id = resolvedKey,
+            title = title,
+            size = 0L,
+            sha256 = "",
+            local = false,
+            streamUrl = "",
+            music = MusicMeta(
+                title = title.takeIf { it.isNotBlank() },
+                artist = artist.takeIf { it.isNotBlank() },
+            ),
+        )
+        return TrackItem(
+            entry = entry,
+            title = title,
+            artist = artist,
+            album = album,
+            albumKey = albumKey,
+            hue = resolvedHue,
+            seed = resolvedSeed,
+            artUrl = artUrl,
+            albumBrowseId = albumBrowseId,
+            externalStreamSource = externalStreamSource?.ifBlank { null } ?: "Streaming",
+            externalSaveUrl = externalVideoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
+            externalSaveKind = "youtube",
+            externalVideoId = externalVideoId,
+        )
+    }
+
+    companion object {
+        fun fromJson(json: JSONObject): SavedSongRecord? {
+            val title = json.optString("title").trim()
+            val artist = json.optString("artist").trim()
+            val entryKey = json.optString("entryKey").trim()
+            val videoId = json.optString("externalVideoId").trim()
+            val rawId = json.optString("id").trim()
+            val id = rawId.ifBlank { canonicalSongId(title, artist, entryKey, videoId) }
+            if (id.isBlank() || title.isBlank()) return null
+            val album = json.optString("album").trim()
+            val seed = json.optLong("seed", 0L).let { if (it != 0L) it else sleeveHash("$artist|$album|$title|$id") }
+            val hue = json.optInt("hue", (((seed % 360L).toInt()) + 360) % 360)
+            return SavedSongRecord(
+                id = id,
+                title = title,
+                artist = artist,
+                album = album,
+                albumKey = json.optString("albumKey").trim(),
+                entryKey = entryKey,
+                artUrl = json.optString("artUrl").trim(),
+                albumBrowseId = json.optString("albumBrowseId").trim(),
+                externalVideoId = videoId,
+                externalStreamSource = if (json.isNull("externalStreamSource")) {
+                    null
+                } else {
+                    json.optString("externalStreamSource").trim().takeIf { it.isNotEmpty() }
+                },
+                hue = hue,
+                seed = seed,
+                timestampMs = json.optLong("timestampMs", 0L),
+                playCount = json.optInt("playCount", 1).coerceAtLeast(1),
+            )
+        }
+
+        fun fromTrackItem(track: TrackItem, nowMs: Long = System.currentTimeMillis()): SavedSongRecord? {
+            val id = canonicalSongId(
+                title = track.title,
+                artist = track.artist,
+                entryKey = track.key,
+                externalVideoId = track.externalVideoId,
+            )
+            if (id.isBlank() || track.title.isBlank()) return null
+            return SavedSongRecord(
+                id = id,
+                title = track.title.trim(),
+                artist = track.artist.trim(),
+                album = track.album.trim(),
+                albumKey = track.albumKey.trim(),
+                entryKey = if (track.isExternalStream) "" else track.key.trim(),
+                artUrl = track.artUrl.trim(),
+                albumBrowseId = track.albumBrowseId.trim(),
+                externalVideoId = track.externalVideoId.trim(),
+                externalStreamSource = track.externalStreamSource,
+                hue = track.hue,
+                seed = track.seed,
+                timestampMs = nowMs,
+            )
+        }
+
+        fun fromTrackRow(row: TrackRow, nowMs: Long = System.currentTimeMillis()): SavedSongRecord? {
+            val id = canonicalSongId(
+                title = row.name,
+                artist = row.artist,
+                entryKey = row.entry.key,
+            )
+            if (id.isBlank() || row.name.isBlank()) return null
+            val cachedArt = ExternalDiscoveryApi.cachedAlbumArtUrl(row.artist, row.albumName).orEmpty()
+            return SavedSongRecord(
+                id = id,
+                title = row.name.trim(),
+                artist = row.artist.trim(),
+                album = row.albumName.trim(),
+                albumKey = row.album.key,
+                entryKey = row.entry.key,
+                artUrl = cachedArt,
+                hue = row.album.hue,
+                seed = row.album.seed,
+                timestampMs = nowMs,
+            )
+        }
+
+        fun fromYtmSong(song: YtmSongItem, fallbackArtist: String = "", nowMs: Long = System.currentTimeMillis()): SavedSongRecord? {
+            val artist = song.artist.ifBlank { fallbackArtist }.trim()
+            val id = canonicalSongId(
+                title = song.title,
+                artist = artist,
+                externalVideoId = song.videoId,
+            )
+            if (id.isBlank() || song.title.isBlank()) return null
+            val seed = sleeveHash("$artist|${song.album}|${song.title}|${song.videoId}")
+            val hue = (((seed % 360L).toInt()) + 360) % 360
+            return SavedSongRecord(
+                id = id,
+                title = song.title.trim(),
+                artist = artist,
+                album = song.album.trim(),
+                artUrl = song.artUrl.trim(),
+                albumBrowseId = song.albumBrowseId.trim(),
+                externalVideoId = song.videoId.trim(),
+                externalStreamSource = "Streaming",
+                hue = hue,
+                seed = seed,
+                timestampMs = nowMs,
+            )
+        }
+
+        fun fromSuggestedSong(song: SuggestedSong, nowMs: Long = System.currentTimeMillis()): SavedSongRecord? {
+            val id = canonicalSongId(
+                title = song.title,
+                artist = song.artist,
+                entryKey = "discover:${song.id}",
+            )
+            if (id.isBlank() || song.title.isBlank()) return null
+            val seed = sleeveHash("${song.artist}|${song.album}|${song.title}|${song.id}")
+            val hue = (((seed % 360L).toInt()) + 360) % 360
+            return SavedSongRecord(
+                id = id,
+                title = song.title.trim(),
+                artist = song.artist.trim(),
+                album = song.album.trim(),
+                artUrl = song.artUrl.trim(),
+                externalStreamSource = "Discover",
+                hue = hue,
+                seed = seed,
+                timestampMs = nowMs,
+            )
+        }
+    }
+}
+
+/** Pure immutable operations on liked songs and recent plays, shared by UI and unit tests. */
+object SongCollectionReducer {
+    fun toggleLiked(
+        current: List<SavedSongRecord>,
+        record: SavedSongRecord,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Pair<List<SavedSongRecord>, Boolean> {
+        val existingIdx = current.indexOfFirst { it.id == record.id }
+        return if (existingIdx >= 0) {
+            current.filterNot { it.id == record.id } to false
+        } else {
+            (listOf(record.copy(timestampMs = nowMs)) + current) to true
+        }
+    }
+
+    fun restoreLiked(
+        current: List<SavedSongRecord>,
+        record: SavedSongRecord,
+    ): List<SavedSongRecord> {
+        if (current.any { it.id == record.id }) return current
+        return (listOf(record) + current).sortedByDescending { it.timestampMs }
+    }
+
+    fun recordRecent(
+        current: List<SavedSongRecord>,
+        record: SavedSongRecord,
+        nowMs: Long = System.currentTimeMillis(),
+        maxItems: Int = 36,
+    ): List<SavedSongRecord> {
+        val prev = current.firstOrNull { it.id == record.id }
+        val merged = record.copy(
+            artUrl = record.artUrl.ifBlank { prev?.artUrl.orEmpty() },
+            album = record.album.ifBlank { prev?.album.orEmpty() },
+            albumKey = record.albumKey.ifBlank { prev?.albumKey.orEmpty() },
+            entryKey = record.entryKey.ifBlank { prev?.entryKey.orEmpty() },
+            externalVideoId = record.externalVideoId.ifBlank { prev?.externalVideoId.orEmpty() },
+            albumBrowseId = record.albumBrowseId.ifBlank { prev?.albumBrowseId.orEmpty() },
+            timestampMs = nowMs,
+            playCount = (prev?.playCount ?: 0) + 1,
+        )
+        return (listOf(merged) + current.filterNot { it.id == record.id }).take(maxItems)
+    }
+
+    fun encode(items: List<SavedSongRecord>): String {
+        val arr = JSONArray()
+        items.forEach { arr.put(it.toJson()) }
+        return JSONObject().put("version", 1).put("items", arr).toString()
+    }
+
+    fun decode(raw: String): List<SavedSongRecord> = runCatching {
+        val obj = JSONObject(raw)
+        val arr = obj.optJSONArray("items") ?: return emptyList()
+        val seen = HashSet<String>(arr.length())
+        buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i)?.let(SavedSongRecord::fromJson) ?: continue
+                if (seen.add(item.id)) add(item)
+            }
+        }
+    }.getOrDefault(emptyList())
+}
+
+/** Atomic JSON file store for liked songs or recent listening history. */
+class SongCollectionFileStore(private val file: File) {
+    private val atomic = AtomicFile(file)
+
+    fun load(): List<SavedSongRecord> = runCatching {
+        if (!file.exists()) return emptyList()
+        val text = atomic.openRead().bufferedReader().use { it.readText() }
+        SongCollectionReducer.decode(text)
+    }.getOrDefault(emptyList())
+
+    fun save(items: List<SavedSongRecord>) {
+        var stream: FileOutputStream? = null
+        try {
+            file.parentFile?.mkdirs()
+            stream = atomic.startWrite()
+            stream.write(SongCollectionReducer.encode(items).toByteArray(Charsets.UTF_8))
+            atomic.finishWrite(stream)
+        } catch (_: Exception) {
+            stream?.let(atomic::failWrite)
+        }
+    }
+}

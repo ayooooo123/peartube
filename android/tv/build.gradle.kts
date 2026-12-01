@@ -1,6 +1,7 @@
 import peartube.buildlogic.NativeEngineTask
 import peartube.buildlogic.registerNativeEngine
 import peartube.buildlogic.releaseSigning
+import peartube.buildlogic.resolveCargo
 import javax.inject.Inject
 
 plugins {
@@ -96,7 +97,7 @@ abstract class TvCargoTask @Inject constructor(private val exec: ExecOperations)
         val tripleUpper = tripleEnv.uppercase()
         val bin = ndk.get().asFile.resolve("toolchains/llvm/prebuilt").listFiles()!!.single().resolve("bin")
         val clang = bin.resolve(if (isArmv7) "armv7a-linux-androideabi29-clang" else "aarch64-linux-android29-clang").path
-        val cargo = File(System.getProperty("user.home"), ".cargo/bin/cargo").takeIf { it.exists() }?.path ?: "cargo"
+        val cargo = resolveCargo()
         val manifest = crate.get().asFile.resolve("Cargo.toml")
         exec.exec {
             commandLine(cargo, "build", "--manifest-path", manifest.path, "--target", triple, "--profile", profile.get())

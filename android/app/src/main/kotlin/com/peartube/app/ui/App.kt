@@ -291,10 +291,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                     // Content fills full viewport & scrolls smoothly underneath floating transparent bars!
                                     Box(Modifier.fillMaxSize()) {
                                         val effectiveTop = if (!hasTopBanner) floatingTopInset else 58.dp
-                                        val discoverHasHero = !settings.privateRouting &&
-                                            (cinemaDiscover?.movies?.isNotEmpty() == true || cinemaDiscover?.series?.isNotEmpty() == true)
-                                        val homeHasHero = catalog.albums.isNotEmpty() || catalog.videos.isNotEmpty() || discoverHasHero
-                                        val homeTopPadding = if (homeHasHero && !hasTopBanner) 0.dp else effectiveTop
+                                        val homeTopPadding = effectiveTop
                                         val homeHeroTopInset = if (!hasTopBanner) statusBarTop + 52.dp else 52.dp
                                         when (room) {
                                             Room.Home -> HomeScreen(
@@ -303,6 +300,8 @@ fun App(model: AppModel, player: PlayerHost) {
                                                 onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
                                                 onOpenTitle = { model.pushScreen(Screen.TitleDetail(it)) },
                                                 onOpenMusicPlayer = { model.pushScreen(Screen.MusicPlayerFull) },
+                                                onOpenLikedSongs = { model.pushScreen(Screen.LikedSongs) },
+                                                onOpenArtist = { model.pushScreen(Screen.ArtistDetail(it)) },
                                                 topPadding = homeTopPadding,
                                                 heroTopInset = homeHeroTopInset,
                                                 bottomPadding = floatingBottomInset,
@@ -335,7 +334,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                         }
 
                                         // Single-row contextual top header (zero permanent logo chrome stack)
-                                        val homeHeroBleed = room == Room.Home && homeHasHero && !hasTopBanner
+                                        val homeHeroBleed = false
                                         RoomTopBar(
                                             room = room,
                                             homeHasHero = homeHeroBleed,
@@ -511,6 +510,20 @@ fun App(model: AppModel, player: PlayerHost) {
                                 }
                             }
                             Screen.MusicPlayerFull -> Box(Modifier.fillMaxSize().background(Bg))
+                            Screen.LikedSongs -> {
+                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+                                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                                        LikedSongsScreen(
+                                            model = model,
+                                            catalog = catalog,
+                                            onBack = { model.popScreen() },
+                                            onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
+                                            onOpenArtist = { model.pushScreen(Screen.ArtistDetail(it)) },
+                                        )
+                                    }
+                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                }
+                            }
                             Screen.Network -> {
                                 Column(Modifier.fillMaxSize().navigationBarsPadding()) {
                                     Box(Modifier.weight(1f).fillMaxWidth()) {

@@ -52,6 +52,7 @@ import com.peartube.app.YtmAlbumSummary
 import com.peartube.app.YtmArtistPage
 import com.peartube.app.YtmArtistSummary
 import com.peartube.app.YtmSongItem
+import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
 import com.peartube.app.plural
 import com.peartube.app.sleeveHash
@@ -72,6 +73,8 @@ fun ExternalArtistDetailScreen(
     onOpenExternalArtist: (browseId: String, name: String, artUrl: String) -> Unit,
 ) {
     val musicState by model.musicState.collectAsState()
+    val likedSongs by model.likedSongs.collectAsState()
+    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
     var page by remember(browseId, initialName) { mutableStateOf<YtmArtistPage?>(null) }
     var loading by remember(browseId, initialName) { mutableStateOf(true) }
     var failed by remember(browseId, initialName) { mutableStateOf(false) }
@@ -315,8 +318,10 @@ fun ExternalArtistDetailScreen(
                     )
                 }
                 itemsIndexed(topSongs, key = { idx, s -> "song-$idx-${s.videoId}" }) { idx, song ->
-                    val inLibrary = "${fold(song.artist.ifBlank { displayName })}|${fold(song.title)}" in ownedTrackSignatures
-                    val activeKey = musicState.currentTrack?.let { it.externalVideoId == song.videoId || (fold(it.title) == fold(song.title) && fold(it.artist) == fold(song.artist.ifBlank { displayName })) } == true
+                    val artistName = song.artist.ifBlank { displayName }
+                    val inLibrary = "${fold(artistName)}|${fold(song.title)}" in ownedTrackSignatures
+                    val songId = canonicalSongId(song.title, artistName, externalVideoId = song.videoId)
+                    val activeKey = musicState.currentTrack?.let { it.externalVideoId == song.videoId || (fold(it.title) == fold(song.title) && fold(it.artist) == fold(artistName)) } == true
                     YtmSongListRow(
                         song = song,
                         indexLabel = null,
@@ -324,6 +329,8 @@ fun ExternalArtistDetailScreen(
                         isActive = activeKey,
                         isBuffering = activeKey && musicState.buffering && musicState.playing,
                         isPlaying = activeKey && musicState.playing,
+                        liked = songId in likedIds,
+                        onToggleLike = { model.toggleLikeYtmSong(song, fallbackArtist = displayName) },
                         onPlay = {
                             model.playYtmSongList(topSongs, startIndex = idx, sourceLabel = displayName, shuffleOn = false)
                         },
@@ -403,6 +410,8 @@ fun ExternalAlbumDetailScreen(
     onOpenExternalArtist: (browseId: String, name: String, artUrl: String) -> Unit,
 ) {
     val musicState by model.musicState.collectAsState()
+    val likedSongs by model.likedSongs.collectAsState()
+    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
     var page by remember(browseId, initialTitle, initialArtist) { mutableStateOf<YtmAlbumPage?>(null) }
     var loading by remember(browseId, initialTitle, initialArtist) { mutableStateOf(true) }
     var failed by remember(browseId, initialTitle, initialArtist) { mutableStateOf(false) }
@@ -614,10 +623,12 @@ fun ExternalAlbumDetailScreen(
 
             val tracks = page?.tracks.orEmpty()
             itemsIndexed(tracks, key = { idx, t -> "trk-$idx-${t.videoId}" }) { idx, song ->
-                val inLibrary = "${fold(song.artist.ifBlank { displayArtist })}|${fold(song.title)}" in ownedTrackSignatures
+                val artistName = song.artist.ifBlank { displayArtist }
+                val inLibrary = "${fold(artistName)}|${fold(song.title)}" in ownedTrackSignatures
+                val songId = canonicalSongId(song.title, artistName, externalVideoId = song.videoId)
                 val isActive = musicState.currentTrack?.let {
                     it.externalVideoId == song.videoId ||
-                        (fold(it.title) == fold(song.title) && fold(it.artist) == fold(song.artist.ifBlank { displayArtist }))
+                        (fold(it.title) == fold(song.title) && fold(it.artist) == fold(artistName))
                 } == true
                 YtmSongListRow(
                     song = song,
@@ -626,6 +637,8 @@ fun ExternalAlbumDetailScreen(
                     isActive = isActive,
                     isBuffering = isActive && musicState.buffering && musicState.playing,
                     isPlaying = isActive && musicState.playing,
+                    liked = songId in likedIds,
+                    onToggleLike = { model.toggleLikeYtmSong(song, fallbackArtist = displayArtist) },
                     onPlay = {
                         model.playYtmSongList(tracks, startIndex = idx, sourceLabel = displayTitle, shuffleOn = false)
                     },
@@ -648,20 +661,17 @@ internal fun YtmSongListRow(
     onPlay: () -> Unit,
     onSave: () -> Unit,
     modifier: Modifier = Modifier,
+    liked: Boolean = false,
+    onToggleLike: (() -> Unit)? = null,
 ) {
-    val rowShape = RoundedCornerShape(14.dp)
+    val rowShape = RoundedCornerShape(10.dp)
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(rowShape)
-            .background(if (isActive) Brand.copy(alpha = 0.16f) else CardBg.copy(alpha = 0.72f))
-            .border(
-                width = 0.5.dp,
-                color = if (isActive) Brand.copy(alpha = 0.5f) else GlassBorder,
-                shape = rowShape,
-            )
+            .background(if (isActive) Brand.copy(alpha = 0.14f) else Color.Transparent)
             .clickable(onClick = onPlay)
-            .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = 6.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (indexLabel != null) {
@@ -771,7 +781,16 @@ internal fun YtmSongListRow(
                 maxLines = 1,
             )
         }
-        Spacer(Modifier.width(4.dp))
+        if (onToggleLike != null) {
+            LikeSongButton(
+                liked = liked,
+                onToggle = onToggleLike,
+                touchSize = 36.dp,
+                iconSize = 18.dp,
+                unlikedTint = Dim.copy(alpha = 0.5f),
+            )
+        }
+        Spacer(Modifier.width(2.dp))
         Box(
             modifier = Modifier
                 .size(36.dp)
@@ -907,7 +926,7 @@ internal fun YtmAlbumCard(
 }
 
 @Composable
-private fun ArtistPortraitCircle(
+internal fun ArtistPortraitCircle(
     name: String,
     artUrl: String,
     hue: Int,

@@ -777,6 +777,7 @@ object SearchRanking {
     fun didYouMean(query: String, candidates: List<String>): String? {
         val qNorm = normalize(query)
         if (qNorm.length < 4) return null
+        if (candidates.any { normalize(it) == qNorm }) return null
         var bestTitle: String? = null
         var bestScore = 0.0
         for (raw in candidates) {

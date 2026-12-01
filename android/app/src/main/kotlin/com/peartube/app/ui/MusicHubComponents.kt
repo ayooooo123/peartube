@@ -1,0 +1,601 @@
+package com.peartube.app.ui
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.peartube.app.AppModel
+import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.LibraryCatalog
+import com.peartube.app.MUSIC_MOODS
+import com.peartube.app.SavedSongRecord
+import com.peartube.app.SuggestedAlbum
+import com.peartube.app.SuggestedArtist
+import com.peartube.app.SuggestedSong
+import com.peartube.app.buildArtists
+import com.peartube.app.fold
+import com.peartube.app.plural
+import com.peartube.app.sleeveHash
+
+internal data class QuickPickTrack(
+    val record: SavedSongRecord,
+    val sourceLabel: String,
+    val inLibrary: Boolean,
+)
+
+internal data class HomeArtistCircleItem(
+    val key: String,
+    val name: String,
+    val subtitle: String,
+    val artUrl: String,
+    val hue: Int,
+    val onClick: () -> Unit,
+)
+
+internal fun buildQuickPickTracks(
+    catalog: LibraryCatalog,
+    discoverSongs: List<SuggestedSong>,
+    selectedMood: String,
+): List<QuickPickTrack> {
+    val result = mutableListOf<QuickPickTrack>()
+    val seen = HashSet<String>()
+    val librarySigs = catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
+
+    if (selectedMood == "featured" && catalog.allTracks.isNotEmpty()) {
+        for (row in catalog.allTracks.take(4)) {
+            val rec = SavedSongRecord.fromTrackRow(row) ?: continue
+            if (seen.add(rec.id)) {
+                result.add(QuickPickTrack(record = rec, sourceLabel = "Library", inLibrary = true))
+            }
+        }
+    }
+
+    for (song in discoverSongs) {
+        if (result.size >= 12) break
+        val rec = SavedSongRecord.fromSuggestedSong(song) ?: continue
+        if (!seen.add(rec.id)) continue
+        val inLib = "${fold(song.artist)}|${fold(song.title)}" in librarySigs
+        result.add(QuickPickTrack(record = rec, sourceLabel = "Discover", inLibrary = inLib))
+    }
+
+    if (result.size < 8 && catalog.allTracks.isNotEmpty()) {
+        for (row in catalog.allTracks) {
+            if (result.size >= 12) break
+            val rec = SavedSongRecord.fromTrackRow(row) ?: continue
+            if (seen.add(rec.id)) {
+                result.add(QuickPickTrack(record = rec, sourceLabel = "Library", inLibrary = true))
+            }
+        }
+    }
+
+    return result
+}
+
+internal fun buildMusicArtists(
+    catalog: LibraryCatalog,
+    discoverArtists: List<SuggestedArtist>,
+    model: AppModel,
+    onOpenArtist: (String) -> Unit,
+): List<HomeArtistCircleItem> {
+    val result = mutableListOf<HomeArtistCircleItem>()
+    val seen = HashSet<String>()
+    val libraryArtists = buildArtists(catalog.albums)
+    for (artist in libraryArtists.take(8)) {
+        val norm = fold(artist.name)
+        if (norm.isEmpty() || !seen.add(norm)) continue
+        val firstAlbum = artist.albums.firstOrNull()
+        val cachedArt = firstAlbum?.let {
+            ExternalDiscoveryApi.cachedAlbumArtUrl(artist.name, it.album.ifBlank { it.title }).orEmpty()
+        }.orEmpty()
+        val seed = sleeveHash(norm)
+        val hue = (((seed % 360L).toInt()) + 360) % 360
+        result.add(
+            HomeArtistCircleItem(
+                key = "lib-art-$norm",
+                name = artist.name,
+                subtitle = plural(artist.albumCount, "album", "albums"),
+                artUrl = cachedArt,
+                hue = hue,
+                onClick = { onOpenArtist(artist.key) },
+            ),
+        )
+    }
+    for (artist in discoverArtists) {
+        if (result.size >= 12) break
+        val norm = fold(artist.name)
+        if (norm.isEmpty() || !seen.add(norm)) continue
+        val seed = sleeveHash(norm)
+        val hue = (((seed % 360L).toInt()) + 360) % 360
+        result.add(
+            HomeArtistCircleItem(
+                key = "disc-art-$norm",
+                name = artist.name,
+                subtitle = artist.genre,
+                artUrl = artist.artUrl,
+                hue = hue,
+                onClick = { model.openExternalArtist(name = artist.name, artUrl = artist.artUrl) },
+            ),
+        )
+    }
+    return result
+}
+
+/**
+ * Compact Liked Songs hero card used at the top of Listen's For You hub:
+ * opens the Liked Songs collection on tap, with instant Play and Shuffle actions when populated.
+ */
+@Composable
+internal fun LikedSongsQuickHeroCard(
+    count: Int,
+    onOpen: () -> Unit,
+    onPlay: () -> Unit,
+    onShuffle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(14.dp)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(CardBg)
+            .border(1.dp, Brand.copy(alpha = 0.36f), shape)
+            .clickable(onClick = onOpen)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        LikedSongsEmblem(size = 48.dp, cornerRadius = 10.dp, iconSize = 22.dp)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = "Liked Songs",
+                color = Ink,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            Text(
+                text = if (count > 0) plural(count, "song", "songs") else "Tap the heart on any song",
+                color = Dim,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (count > 0) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(CardElevated)
+                    .border(1.dp, Line, CircleShape)
+                    .clickable(onClick = onShuffle),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(ShuffleIcon, "Shuffle Liked Songs", tint = Ink, modifier = Modifier.size(17.dp))
+            }
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(Pearl)
+                    .clickable(onClick = onPlay),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(PlayIcon, "Play Liked Songs", tint = PearlInk, modifier = Modifier.size(18.dp))
+            }
+        } else {
+            Icon(ChevronRightIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+internal fun QuickPicksPagerSection(
+    title: String,
+    tracks: List<QuickPickTrack>,
+    activeTrackId: String?,
+    likedIds: Set<String>,
+    loading: Boolean,
+    showMoodPills: Boolean,
+    selectedMood: String,
+    privateRouting: Boolean,
+    onSelectMood: (String) -> Unit,
+    onPlayTrack: (Int) -> Unit,
+    onPlayAll: () -> Unit,
+    onToggleLike: (SavedSongRecord) -> Unit,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SectionHeader(
+            title = title,
+            actionLabel = if (tracks.isEmpty()) actionLabel else null,
+            onAction = if (tracks.isEmpty()) onAction else null,
+            trailing = if (tracks.isNotEmpty()) {
+                {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (actionLabel != null && onAction != null) {
+                            Text(
+                                text = actionLabel,
+                                color = Dim,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .clip(PillShape)
+                                    .clickable(onClick = onAction)
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .height(28.dp)
+                                .clip(PillShape)
+                                .background(CardBg)
+                                .border(1.dp, Line, PillShape)
+                                .clickable(onClick = onPlayAll)
+                                .padding(horizontal = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(PlayIcon, null, tint = Pearl, modifier = Modifier.size(13.dp))
+                            Text("Play all", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            } else {
+                null
+            },
+        )
+
+        if (showMoodPills && !privateRouting) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(MUSIC_MOODS, key = { "mood-${it.id}" }) { mood ->
+                    val active = mood.id == selectedMood
+                    Box(
+                        modifier = Modifier
+                            .height(30.dp)
+                            .clip(PillShape)
+                            .background(if (active) Pearl else Color.Transparent)
+                            .border(1.dp, if (active) Pearl else Line, PillShape)
+                            .clickable { onSelectMood(mood.id) }
+                            .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = mood.label,
+                            color = if (active) PearlInk else Dim,
+                            fontSize = 12.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (loading && tracks.isEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                Text("Loading quick picks…", color = Dim, fontSize = 13.5.sp)
+            }
+        } else {
+            val columns = remember(tracks) { tracks.chunked(4) }
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                itemsIndexed(columns, key = { colIdx, _ -> "qp-col-$colIdx" }) { colIdx, colTracks ->
+                    Column(
+                        modifier = Modifier.width(304.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        colTracks.forEachIndexed { rowIdx, pick ->
+                            val flatIdx = colIdx * 4 + rowIdx
+                            val isPlaying = pick.record.id == activeTrackId
+                            QuickPickTrackRow(
+                                pick = pick,
+                                isPlaying = isPlaying,
+                                liked = pick.record.id in likedIds,
+                                onPlay = { onPlayTrack(flatIdx) },
+                                onToggleLike = { onToggleLike(pick.record) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun QuickPickTrackRow(
+    pick: QuickPickTrack,
+    isPlaying: Boolean,
+    liked: Boolean,
+    onPlay: () -> Unit,
+    onToggleLike: () -> Unit,
+) {
+    val song = pick.record
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp)
+            .clip(shape)
+            .background(if (isPlaying) Brand.copy(alpha = 0.14f) else Color.Transparent)
+            .clickable(onClick = onPlay)
+            .padding(start = 2.dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(46.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .border(0.75.dp, if (isPlaying) BrandHover else GlassHighlight, RoundedCornerShape(8.dp)),
+        ) {
+            AlbumSleeve(
+                hue = song.hue,
+                seed = song.seed,
+                monogramText = song.monogramText,
+                artist = song.artist,
+                albumName = song.album.ifBlank { song.title },
+                artUrl = song.artUrl.takeIf { it.isNotBlank() },
+                cornerRadius = 8.dp,
+                fontSize = 13.sp,
+                borderless = true,
+                modifier = Modifier.fillMaxSize(),
+            )
+            if (isPlaying) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Bg.copy(alpha = 0.56f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(PlayIcon, null, tint = BrandHover, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+        Spacer(Modifier.width(11.dp))
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = song.title,
+                color = if (isPlaying) BrandHover else Ink,
+                fontSize = 14.sp,
+                fontWeight = if (isPlaying) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val sub = listOfNotNull(
+                song.artist.takeIf { it.isNotBlank() },
+                song.album.takeIf { it.isNotBlank() && !it.equals(song.title, ignoreCase = true) },
+            ).joinToString(" · ")
+            if (sub.isNotEmpty()) {
+                Text(
+                    text = sub,
+                    color = Dim,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        LikeSongButton(
+            liked = liked,
+            onToggle = onToggleLike,
+            touchSize = 40.dp,
+            iconSize = 18.dp,
+            unlikedTint = Dim.copy(alpha = 0.45f),
+        )
+    }
+}
+
+@Composable
+internal fun RecentSongShelfCard(
+    song: SavedSongRecord,
+    liked: Boolean,
+    isPlaying: Boolean,
+    onPlay: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .width(136.dp)
+            .clickable(onClick = onPlay),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(136.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .border(0.75.dp, if (isPlaying) BrandHover else GlassHighlight, RoundedCornerShape(10.dp)),
+        ) {
+            AlbumSleeve(
+                hue = song.hue,
+                seed = song.seed,
+                monogramText = song.monogramText,
+                artist = song.artist,
+                albumName = song.album.ifBlank { song.title },
+                artUrl = song.artUrl.takeIf { it.isNotBlank() },
+                cornerRadius = 10.dp,
+                fontSize = 24.sp,
+                borderless = true,
+                modifier = Modifier.fillMaxSize(),
+            )
+            if (liked) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(7.dp)
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(Bg.copy(alpha = 0.78f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(HeartFilledIcon, null, tint = BrandHover, modifier = Modifier.size(13.dp))
+                }
+            }
+        }
+        Text(
+            text = song.title,
+            color = if (isPlaying) BrandHover else Ink,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = song.artist.ifBlank { song.album },
+            color = Dim,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+internal fun ArtistsCircleShelfSection(
+    title: String,
+    artists: List<HomeArtistCircleItem>,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SectionHeader(
+            title = title,
+            actionLabel = actionLabel,
+            onAction = onAction,
+        )
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            items(artists, key = { it.key }) { artist ->
+                Column(
+                    modifier = Modifier
+                        .width(92.dp)
+                        .clickable(onClick = artist.onClick),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    ArtistPortraitCircle(
+                        name = artist.name,
+                        artUrl = artist.artUrl,
+                        hue = artist.hue,
+                        size = 86.dp,
+                    )
+                    Text(
+                        text = artist.name,
+                        color = Ink,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun DiscoverAlbumShelfCard(
+    album: SuggestedAlbum,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    modifier: Modifier = Modifier.width(138.dp),
+) {
+    val seed = remember(album.artist, album.title) { sleeveHash("${album.artist}|${album.title}") }
+    val hue = remember(seed) { (((seed % 360L).toInt()) + 360) % 360 }
+    Column(
+        modifier = modifier.combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick,
+        ),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .border(0.75.dp, GlassHighlight, RoundedCornerShape(12.dp)),
+        ) {
+            AlbumSleeve(
+                hue = hue,
+                seed = seed,
+                monogramText = album.title.take(2).uppercase(),
+                artist = album.artist,
+                albumName = album.title,
+                artUrl = album.artUrl.takeIf { it.isNotBlank() },
+                cornerRadius = 12.dp,
+                fontSize = 24.sp,
+                borderless = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        Text(
+            text = album.title,
+            color = Ink,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = listOfNotNull(album.artist.takeIf { it.isNotBlank() }, album.year.takeIf { it.isNotBlank() }).joinToString(" · "),
+            color = Dim,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}

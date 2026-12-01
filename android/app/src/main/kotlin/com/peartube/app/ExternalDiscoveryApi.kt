@@ -1396,13 +1396,27 @@ object ExternalDiscoveryApi {
             if (now - ts < RESOLVED_AUDIO_TTL_MS) return@withContext cached
         }
         val baseQuery = listOf(cleanArtist, cleanTitle).filter { it.isNotEmpty() }.joinToString(" ")
-        val candidates = discoverYouTubeVideos("$baseQuery official audio").ifEmpty {
-            discoverYouTubeVideos(baseQuery)
+        // Prefer YouTube Music's JSON InnerTube search for official album audio tracks;
+        // fall back to YouTube web video search only if YTM returns no song matches.
+        val ytmSongs = searchYouTubeMusic(baseQuery).songs
+        val targetTitle = fold(cleanTitle)
+        val targetArtist = fold(cleanArtist)
+        val ytmPick = ytmSongs.firstOrNull { song ->
+            song.videoId.isNotBlank() &&
+                (targetTitle.isEmpty() || fold(song.title).contains(targetTitle) || targetTitle.contains(fold(song.title))) &&
+                (targetArtist.isEmpty() || fold(song.artist).contains(targetArtist) || targetArtist.contains(fold(song.artist)))
+        } ?: ytmSongs.firstOrNull { it.videoId.isNotBlank() }
+
+        val videoId = ytmPick?.videoId?.takeIf { it.isNotBlank() } ?: run {
+            val candidates = discoverYouTubeVideos("$baseQuery official audio").ifEmpty {
+                discoverYouTubeVideos(baseQuery)
+            }
+            val pick = candidates.firstOrNull { (parseDurationTextSeconds(it.durationText) ?: 0) >= 60 }
+                ?: candidates.firstOrNull()
+                ?: return@withContext null
+            pick.videoId
         }
-        val pick = candidates.firstOrNull { (parseDurationTextSeconds(it.durationText) ?: 0) >= 60 }
-            ?: candidates.firstOrNull()
-            ?: return@withContext null
-        val resolved = resolveYouTubeAudioStream(pick.videoId) ?: return@withContext null
+        val resolved = resolveYouTubeAudioStream(videoId) ?: return@withContext null
         resolvedAudioCache[cacheKey] = System.currentTimeMillis() to resolved
         resolved
     }

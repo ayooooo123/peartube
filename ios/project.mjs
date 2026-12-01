@@ -47,7 +47,7 @@ const config = {
         'UISupportedInterfaceOrientations~ipad': ['UIInterfaceOrientationPortrait', 'UIInterfaceOrientationPortraitUpsideDown', 'UIInterfaceOrientationLandscapeLeft', 'UIInterfaceOrientationLandscapeRight'],
         UIRequiresFullScreen: true
       } },
-      preBuildScripts: [{ name: 'Prepare shared P2P runtime and Rust player', script: 'set -eu\nexport PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"\nnode "$SRCROOT/prepare.mjs" "$PLATFORM_NAME"', basedOnDependencyAnalysis: false }],
+      preBuildScripts: [{ name: 'Prepare shared P2P runtime and Rust player', script: 'set -eu\nexport PATH="$HOME/Library/Application Support/mbx/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"\nnode "$SRCROOT/prepare.mjs" "$PLATFORM_NAME"', basedOnDependencyAnalysis: false }],
       postBuildScripts: [{ name: 'Embed worklet and native addons', script: 'set -eu\nsh "$SRCROOT/embed.sh"', basedOnDependencyAnalysis: false }]
     },
     PearTubeShare: {

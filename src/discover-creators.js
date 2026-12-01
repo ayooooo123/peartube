@@ -56,7 +56,8 @@ export async function searchRumbleCreatorsViaUbit ({ query, siteOrigin, ubitInfo
     const url = String(e?.url || '').trim()
     if (!cid || !url) continue
     const eSlug = String(e?.author || '').trim() || cid.split('/')[1] || cid
-    const handle = eSlug ? (eSlug.startsWith('@') ? eSlug : `@${eSlug}`) : ''
+    let handle = ''
+    if (eSlug) handle = eSlug.startsWith('@') ? eSlug : `@${eSlug}`
     pushCreator({
       id: `rumble:${cid.toLowerCase()}`,
       source: 'rumble',

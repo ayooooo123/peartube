@@ -16,7 +16,8 @@ use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State}
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::catalog::{AlbumTile, TrackRow, fold, monogram, sleeve_hash, track_name, track_no};
+use crate::catalog::{AlbumTile, Catalog, TrackRow, fold, monogram, sleeve_hash, track_name, track_no};
+use crate::liked_songs::{SavedSongRecord, canonical_song_id_with_fallback};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -145,6 +146,52 @@ impl TrackItem {
             monogram: monogram(&album),
             track_no: track_no(entry),
         }
+    }
+
+    pub fn to_saved_song_record(&self) -> Option<SavedSongRecord> {
+        let is_discover = self.entry.key.starts_with("discover-song:");
+        let ext_vid = self
+            .entry
+            .key
+            .strip_prefix("discover-song:")
+            .unwrap_or("")
+            .to_string();
+        let entry_key = if is_discover {
+            String::new()
+        } else {
+            self.entry.key.trim().to_string()
+        };
+        let id = canonical_song_id_with_fallback(
+            &self.title,
+            &self.artist,
+            &self.album,
+            &entry_key,
+            &ext_vid,
+        );
+        if id.is_empty() || self.title.trim().is_empty() {
+            return None;
+        }
+        Some(SavedSongRecord {
+            id,
+            title: self.title.trim().to_string(),
+            artist: self.artist.trim().to_string(),
+            album: self.album.trim().to_string(),
+            album_key: self.album_key.trim().to_string(),
+            entry_key,
+            art_url: String::new(),
+            external_video_id: ext_vid,
+            external_stream_source: is_discover.then(|| "Discover".to_string()),
+            hue: self.hue,
+            seed: self.seed,
+            timestamp_ms: now_epoch_ms(),
+            play_count: 1,
+        })
+    }
+
+    /// Resolves a `SavedSongRecord` to a local/catalog `TrackItem` when present
+    /// in `catalog` (preferring saved non-YouTube local copies).
+    pub fn from_saved_song(record: &SavedSongRecord, catalog: &Catalog) -> Option<TrackItem> {
+        record.resolve_in_catalog(catalog).map(TrackItem::from_track_row)
     }
 }
 

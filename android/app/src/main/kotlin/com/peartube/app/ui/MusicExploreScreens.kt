@@ -415,6 +415,7 @@ fun ExternalAlbumDetailScreen(
     var page by remember(browseId, initialTitle, initialArtist) { mutableStateOf<YtmAlbumPage?>(null) }
     var loading by remember(browseId, initialTitle, initialArtist) { mutableStateOf(true) }
     var failed by remember(browseId, initialTitle, initialArtist) { mutableStateOf(false) }
+    var showProvenance by remember(browseId, initialTitle, initialArtist) { mutableStateOf(false) }
 
     LaunchedEffect(browseId, initialTitle, initialArtist) {
         loading = true
@@ -437,6 +438,17 @@ fun ExternalAlbumDetailScreen(
     val topGlow = Color.hsl(hue.toFloat(), 0.54f, 0.24f, alpha = 0.36f)
     val ownedTrackSignatures = remember(catalog.allTracks) {
         catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
+    }
+    val allTracks = page?.tracks.orEmpty()
+    val ownedCount = remember(allTracks, ownedTrackSignatures) {
+        allTracks.count { t -> "${fold(t.artist)}|${fold(t.title)}" in ownedTrackSignatures }
+    }
+    val extProvenance = remember(allTracks.size, ownedCount) {
+        buildExternalAlbumProvenance(
+            sourceLabel = "YouTube Music",
+            totalTracks = allTracks.size,
+            ownedCount = ownedCount,
+        )
     }
 
     Box(
@@ -490,23 +502,18 @@ fun ExternalAlbumDetailScreen(
                         )
                     }
                     Spacer(Modifier.height(6.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(204.dp)
-                            .shadow(22.dp, RoundedCornerShape(18.dp)),
-                    ) {
-                        AlbumSleeve(
-                            hue = hue,
-                            seed = seed,
-                            monogramText = displayTitle.take(2).uppercase(),
-                            artist = displayArtist,
-                            albumName = displayTitle,
-                            artUrl = heroArt.takeIf { it.isNotBlank() },
-                            cornerRadius = 18.dp,
-                            fontSize = 44.sp,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
+                    AlbumSleeve(
+                        hue = hue,
+                        seed = seed,
+                        monogramText = displayTitle.take(2).uppercase(),
+                        artist = displayArtist,
+                        albumName = displayTitle,
+                        artUrl = heroArt.takeIf { it.isNotBlank() },
+                        cornerRadius = 18.dp,
+                        fontSize = 44.sp,
+                        borderless = false,
+                        modifier = Modifier.size(204.dp),
+                    )
                     Spacer(Modifier.height(16.dp))
                     Text(
                         text = displayTitle,
@@ -578,7 +585,11 @@ fun ExternalAlbumDetailScreen(
                             onClick = { page?.let { model.saveYtmAlbumToLibrary(it) } },
                         )
                     }
-                    Spacer(Modifier.height(10.dp))
+                    CalmProvenanceTruthLine(
+                        summary = extProvenance,
+                        onClick = { showProvenance = true },
+                        centered = true,
+                    )
                 }
             }
 
@@ -646,6 +657,14 @@ fun ExternalAlbumDetailScreen(
                     modifier = Modifier.padding(horizontal = 16.dp),
                 )
             }
+        }
+
+        if (showProvenance) {
+            ProvenanceBottomSheet(
+                title = displayTitle,
+                summary = extProvenance,
+                onDismiss = { showProvenance = false },
+            )
         }
     }
 }

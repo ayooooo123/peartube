@@ -4,13 +4,16 @@
 //   - direct-URL and ubit link identification + durable acquisitions (<storage>/jobs.json)
 //   - local mirror host (watch-dir staging, direct Soulseek, YouTube, SoundCloud, Rumble)
 //   - Discover v2 creator feeds, browse, and owner-guarded thumbnail proxy (<storage>/discover.json)
+import os from 'node:os'
 import { join } from 'node:path'
 import { createAcquirer } from './acquire.js'
 import { CINEMETA_URL, send as fetchArt } from './art.js'
+import { createChromecastController } from './cast-chromecast.js'
 import { createDiscover } from './discover.js'
 import { createExternalStreaming } from './external/manager.js'
 import { createApi } from './http.js'
 import { downloadPage, identify, ubitInfo } from './identify.js'
+import { lanAddress } from './lan.js'
 import { createMirrorHost } from './mirror.js'
 import { API_PORT } from './protocol.js'
 import { createSettings } from './settings.js'
@@ -212,6 +215,23 @@ export async function openPeerApi ({
   await state.external.applyNodeState().catch(() => {})
   state.external.syncFromAccount().catch(() => {})
 
+  state.chromecast = createChromecastController({
+    getNode: () => state.node,
+    getLanHost: () => {
+      try {
+        return lanAddress(os.networkInterfaces()) || ''
+      } catch (err) {
+        void err
+        return ''
+      }
+    },
+    getApiPort: () => server?.address()?.port || 0,
+    getDiscover: () => state.discover,
+    ubitInfo: (u, opts) => ubitInfo(u, { configDir: ubitConfigDir, ...opts }),
+    probeMedia: u => server?.probeMedia?.(u),
+    onchange: () => notify('chromecast')
+  })
+
   server = createApi(state)
 
   const mirrorStarting = createMirrorHost({
@@ -272,6 +292,12 @@ export async function openPeerApi ({
     unsubAcqUnlock?.()
     acquirer.close()
     state.acquirer = null
+    try {
+      await state.chromecast?.close()
+    } catch (err) {
+      console.error('peer-api chromecast close failed:', err?.message || String(err))
+    }
+    state.chromecast = null
     try {
       await state.external?.close()
     } catch (err) {

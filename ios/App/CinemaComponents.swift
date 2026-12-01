@@ -221,6 +221,8 @@ struct FloatingStatusPill: View {
     @ObservedObject var model: AppModel
     @ObservedObject var music: MusicController
 
+    @State private var dismissDragY: CGFloat = 0
+
     private var hasCast: Bool { !model.session.isEmpty }
     private var hasMusic: Bool { music.hasQueue && music.currentTrack != nil }
 
@@ -232,13 +234,30 @@ struct FloatingStatusPill: View {
         }
     }
 
+    private func dismissMusicDock() {
+        #if canImport(UIKit)
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.impactOccurred()
+        #endif
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+            dismissDragY = 0
+            music.stop()
+        }
+    }
+
     private func musicPill(track: TrackRow) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
+            HStack(spacing: 6) {
                 Button { model.showMusicPlayer = true } label: {
-                    HStack(spacing: 10) {
-                        SleeveView(hue: track.hue, seed: track.seed, monogram: track.monogramText, cornerRadius: 8)
-                            .frame(width: 38, height: 38)
+                    HStack(spacing: 9) {
+                        SongArtworkThumbnail(
+                            hue: track.hue,
+                            seed: track.seed,
+                            monogram: track.monogramText,
+                            artURL: model.discoverImageURL(track.artURL),
+                            cornerRadius: 8
+                        )
+                        .frame(width: 38, height: 38)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(track.title)
                                 .font(.subheadline.weight(.semibold))
@@ -262,18 +281,27 @@ struct FloatingStatusPill: View {
                         Image(systemName: "tv.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(PTColor.ok)
-                            .frame(width: 34, height: 36)
+                            .frame(width: 30, height: 36)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("TV remote")
                     .accessibilityIdentifier(PTContractID.castRemote)
                 }
 
+                LikeSongButton(
+                    liked: model.isLiked(track: track),
+                    touchSize: 34,
+                    iconSize: 16,
+                    unlikedTint: PTColor.dim.opacity(0.65),
+                    identifier: "music.dock.like",
+                    onToggle: { _ = model.toggleLike(track: track) }
+                )
+
                 Button { music.togglePlayPause() } label: {
                     Image(systemName: music.isPlaying ? "pause.fill" : "play.fill")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(PTColor.ink)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 32, height: 36)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(music.isPlaying ? "Pause" : "Play")
@@ -281,15 +309,26 @@ struct FloatingStatusPill: View {
 
                 Button { music.next() } label: {
                     Image(systemName: "forward.fill")
-                        .font(.subheadline)
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(PTColor.ink)
-                        .frame(width: 34, height: 36)
+                        .frame(width: 28, height: 36)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Next")
                 .accessibilityIdentifier("music.dock.next")
+
+                Button { dismissMusicDock() } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PTColor.dim)
+                        .frame(width: 28, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close player")
+                .accessibilityIdentifier("music.dock.close")
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 8)
 
             GeometryReader { geo in
@@ -305,6 +344,25 @@ struct FloatingStatusPill: View {
         .clipShape(RoundedRectangle(cornerRadius: PTRadius.panel))
         .adaptiveGlass(in: RoundedRectangle(cornerRadius: PTRadius.panel))
         .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+        .offset(y: dismissDragY)
+        .opacity(max(0.25, 1.0 - Double(dismissDragY) / 110.0))
+        .gesture(
+            DragGesture(minimumDistance: 10)
+                .onChanged { value in
+                    guard value.translation.height > 0,
+                          abs(value.translation.height) > abs(value.translation.width) else { return }
+                    dismissDragY = value.translation.height
+                }
+                .onEnded { value in
+                    if value.translation.height > 44 || value.predictedEndTranslation.height > 90 {
+                        dismissMusicDock()
+                    } else {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                            dismissDragY = 0
+                        }
+                    }
+                }
+        )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("music.dock")
     }

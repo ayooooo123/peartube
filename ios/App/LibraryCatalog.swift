@@ -242,6 +242,71 @@ struct TrackRow: Identifiable, Hashable {
     let monogramText: String
     let copies: Int
     let alts: [MediaEntry]
+    let artURL: String
+    let externalURL: String
+    let externalSource: String
+    let externalVideoId: String
+
+    init(
+        entry: MediaEntry,
+        albumKey: String,
+        albumTitle: String,
+        artist: String,
+        title: String,
+        number: String,
+        disc: Int,
+        track: Int,
+        hue: Int,
+        seed: UInt32,
+        monogramText: String,
+        copies: Int,
+        alts: [MediaEntry],
+        artURL: String = "",
+        externalURL: String = "",
+        externalSource: String = "",
+        externalVideoId: String = ""
+    ) {
+        self.entry = entry
+        self.albumKey = albumKey
+        self.albumTitle = albumTitle
+        self.artist = artist
+        self.title = title
+        self.number = number
+        self.disc = disc
+        self.track = track
+        self.hue = hue
+        self.seed = seed
+        self.monogramText = monogramText
+        self.copies = copies
+        self.alts = alts
+        self.artURL = artURL
+        self.externalURL = externalURL
+        self.externalSource = externalSource
+        self.externalVideoId = externalVideoId
+    }
+
+    func withFallbackArt(_ fallbackArt: String) -> TrackRow {
+        guard artURL.isEmpty, !fallbackArt.isEmpty else { return self }
+        return TrackRow(
+            entry: entry,
+            albumKey: albumKey,
+            albumTitle: albumTitle,
+            artist: artist,
+            title: title,
+            number: number,
+            disc: disc,
+            track: track,
+            hue: hue,
+            seed: seed,
+            monogramText: monogramText,
+            copies: copies,
+            alts: alts,
+            artURL: fallbackArt,
+            externalURL: externalURL,
+            externalSource: externalSource,
+            externalVideoId: externalVideoId
+        )
+    }
 
     var id: String { entry.key }
     var displayArtist: String { artist.isEmpty ? "Unknown artist" : artist }

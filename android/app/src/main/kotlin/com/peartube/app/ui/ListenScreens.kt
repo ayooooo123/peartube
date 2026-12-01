@@ -44,6 +44,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -67,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
 import com.peartube.app.ArtistGroup
+import com.peartube.app.EntryMediaInfo
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryTile
 import com.peartube.app.PeekTarget
@@ -88,6 +90,7 @@ import com.peartube.app.toTrackItems
 import com.peartube.app.trackName
 import com.peartube.app.trackNo
 import com.peartube.shared.formatBytes
+import kotlinx.coroutines.launch
 
 private enum class ListenTab(val label: String) {
     ForYou("For You"),
@@ -117,11 +120,12 @@ private fun ListenDiscoverSongRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        val artShape = RoundedCornerShape(8.dp)
         Box(
             modifier = Modifier
                 .size(46.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .border(0.75.dp, if (isPlaying) BrandHover else GlassHighlight, RoundedCornerShape(8.dp)),
+                .clip(artShape)
+                .then(if (isPlaying) Modifier.border(1.dp, BrandHover, artShape) else Modifier.opticalFrame(artShape)),
         ) {
             ExternalArtwork(
                 url = song.artUrl,
@@ -531,7 +535,7 @@ fun ListenScreen(
                                 model.openPeek(PeekTarget.LibraryAlbum(album))
                             },
                             modifier = Modifier.fillMaxWidth(),
-                            showPlayOverlay = !embedded,
+                            showPlayOverlay = false,
                             showStateLine = !embedded,
                         )
                     }
@@ -906,15 +910,37 @@ fun AlbumDetailScreen(
     val status by model.status.collectAsState()
     val downloads by model.downloads.collectAsState()
     val copyText = rememberCopyText()
+    val scope = rememberCoroutineScope()
     var moreMenu by remember { mutableStateOf(false) }
+    var showProvenance by remember(album.key) { mutableStateOf(false) }
+    var probedMedia by remember(album.key) { mutableStateOf<EntryMediaInfo?>(null) }
+    var probingSources by remember(album.key) { mutableStateOf(false) }
+    var probeError by remember(album.key) { mutableStateOf<String?>(null) }
+
+    val primaryEntry = remember(album) { album.items.firstOrNull()?.entry }
+    val primarySaved = primaryEntry?.let { isSaved(it) } == true
+    var mediaDeferred by remember(album.key, primarySaved) { mutableStateOf(!primarySaved) }
+
+    // Law 5: ONLY read local file headers automatically when already saved on device; never probe remote files.
+    LaunchedEffect(album.key, primaryEntry?.key, primarySaved) {
+        if (primaryEntry != null && primarySaved && probedMedia == null) {
+            model.loopbackApi.entryInfo(primaryEntry.key, read = false).onSuccess { res ->
+                if (res.media != null) probedMedia = res.media
+                mediaDeferred = res.mediaDeferred && res.media == null
+            }
+        }
+    }
 
     val trackItems = remember(album) { album.toTrackItems() }
     val moreByArtist = remember(catalog, album) { catalog.albumsByArtist(album.artist, excludeKey = album.key) }
-    val (stateLabel, isOk) = tileStateLabel(album)
-    val facts = listOfNotNull(
-        plural(album.items.size, "track", "tracks"),
-        stateLabel,
-    ).joinToString(" · ")
+    val provenance = remember(album, status, probedMedia, mediaDeferred) {
+        buildAlbumProvenance(
+            album = album,
+            status = status,
+            mediaInfo = probedMedia,
+            mediaDeferred = mediaDeferred,
+        )
+    }
     val activeKey = musicState.currentTrack?.key
     val albumTitle = album.album.ifBlank { album.title }
     val hue = ((album.hue % 360) + 360) % 360
@@ -941,11 +967,10 @@ fun AlbumDetailScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .statusBarsPadding()
-                            .padding(top = 52.dp, bottom = 14.dp),
+                            .padding(top = 52.dp, bottom = 10.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        val sleeveShape = RoundedCornerShape(16.dp)
                         AlbumSleeve(
                             hue = album.hue,
                             seed = album.seed,
@@ -954,11 +979,8 @@ fun AlbumDetailScreen(
                             albumName = albumTitle,
                             cornerRadius = 16.dp,
                             fontSize = 44.sp,
-                            borderless = true,
-                            modifier = Modifier
-                                .size(210.dp)
-                                .shadow(24.dp, sleeveShape)
-                                .border(0.5.dp, GlassBorder, sleeveShape),
+                            borderless = false,
+                            modifier = Modifier.size(210.dp),
                         )
 
                         Spacer(Modifier.height(4.dp))
@@ -992,32 +1014,15 @@ fun AlbumDetailScreen(
                             )
                         }
 
-                        Row(
+                        Text(
+                            text = plural(album.items.size, "track", "tracks"),
+                            color = Dim,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 24.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (album.allSaved) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(Accent),
-                                )
-                            }
-                            Text(
-                                text = facts,
-                                color = if (isOk) Accent else Dim,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-
-                        if (album.isYoutubeOnly) {
-                            Text("YouTube · AAC 128 kbps", color = Warn, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
-                        }
+                        )
 
                         Row(
                             modifier = Modifier
@@ -1036,7 +1041,7 @@ fun AlbumDetailScreen(
                                         model.music.playTrackList(trackItems, 0, albumTitle, shuffleOn = false)
                                     }
                                 },
-                                modifier = Modifier.weight(1f).height(46.dp),
+                                modifier = Modifier.weight(1f).height(48.dp),
                             )
                             HeroGlassButton(
                                 text = "Shuffle",
@@ -1047,12 +1052,12 @@ fun AlbumDetailScreen(
                                         model.music.playTrackList(trackItems, -1, albumTitle, shuffleOn = true)
                                     }
                                 },
-                                modifier = Modifier.weight(1f).height(46.dp),
+                                modifier = Modifier.weight(1f).height(48.dp),
                             )
                             Box {
                                 Box(
                                     modifier = Modifier
-                                        .size(46.dp)
+                                        .size(48.dp)
                                         .clip(CircleShape)
                                         .background(GlassBg)
                                         .border(0.75.dp, GlassBorder, CircleShape)
@@ -1080,6 +1085,14 @@ fun AlbumDetailScreen(
                                 }
                             }
                         }
+
+                        // Wave 1 #1: Calm 12sp tabular Truth Line inside a 44dp touch target directly under CTA
+                        CalmProvenanceTruthLine(
+                            summary = provenance,
+                            onClick = { showProvenance = true },
+                            centered = true,
+                            modifier = Modifier.padding(horizontal = 20.dp),
+                        )
                     }
                 }
                 HorizontalDivider(color = Line.copy(alpha = 0.35f), modifier = Modifier.padding(horizontal = 20.dp))
@@ -1228,6 +1241,41 @@ fun AlbumDetailScreen(
                 .statusBarsPadding()
                 .padding(start = 16.dp, top = 8.dp),
         )
+
+        if (showProvenance) {
+            ProvenanceBottomSheet(
+                title = albumTitle,
+                summary = provenance,
+                checking = probingSources,
+                checkError = probeError,
+                onCheckSources = if (primaryEntry != null) {
+                    {
+                        if (!probingSources) {
+                            probingSources = true
+                            probeError = null
+                            scope.launch {
+                                val res = model.loopbackApi.entryInfo(primaryEntry.key, read = true)
+                                probingSources = false
+                                res.onSuccess { info ->
+                                    if (info.media != null) {
+                                        probedMedia = info.media
+                                        mediaDeferred = false
+                                    } else {
+                                        mediaDeferred = info.mediaDeferred
+                                        probeError = "Peers did not return file header yet. Try again shortly."
+                                    }
+                                }.onFailure { err ->
+                                    probeError = err.message ?: "Could not check file sources right now."
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    null
+                },
+                onDismiss = { showProvenance = false },
+            )
+        }
     }
 }
 

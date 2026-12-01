@@ -7,11 +7,15 @@ import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -29,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
@@ -45,8 +50,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -56,7 +59,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -66,9 +71,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -76,22 +84,33 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
 import com.peartube.app.Entry
+import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.ExternalImageCache
 import com.peartube.app.RepeatMode
 import com.peartube.app.StreamSaveState
+import com.peartube.app.ThumbHash
 import com.peartube.app.TrackItem
 import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
+import com.peartube.app.isSaved
 import com.peartube.app.isSc
 import com.peartube.app.isYt
 import com.peartube.app.plural
@@ -102,6 +121,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 private enum class MusicSheetTab {
@@ -146,6 +166,37 @@ internal fun resolveArtworkSwipe(
         if (totalX >= horizThresholdPx) return ArtworkSwipeOutcome.PreviousTrack
     }
     return ArtworkSwipeOutcome.None
+}
+
+internal enum class FineJogMode(val speed: Float, val badge: String?) {
+    Normal(1.0f, null),
+    Half(0.5f, "0.5×"),
+    Quarter(0.25f, "0.25×"),
+}
+
+internal fun resolveFineJogMode(upwardPullDp: Float): FineJogMode = when {
+    upwardPullDp >= 72f -> FineJogMode.Quarter
+    upwardPullDp >= 36f -> FineJogMode.Half
+    else -> FineJogMode.Normal
+}
+
+internal fun applyScrubDelta(
+    currentFraction: Float,
+    deltaPx: Float,
+    trackWidthPx: Float,
+    jogMode: FineJogMode,
+): Float {
+    if (trackWidthPx <= 0f) return currentFraction.coerceIn(0f, 1f)
+    return (currentFraction + (deltaPx / trackWidthPx) * jogMode.speed).coerceIn(0f, 1f)
+}
+
+internal fun computeBufferedFraction(entry: Entry, playedFraction: Float): Float {
+    val played = playedFraction.coerceIn(0f, 1f)
+    if (isSaved(entry)) return 1f
+    if (entry.size > 0L && entry.cachedBytes > 0L) {
+        return (entry.cachedBytes.toFloat() / entry.size.toFloat()).coerceIn(played, 1f)
+    }
+    return played
 }
 
 internal data class TrackAudioDetails(
@@ -261,8 +312,10 @@ fun MiniPlayerDock(
     val latestOnOpenFull by rememberUpdatedState(onOpenFull)
     val horizThresholdPx = remember(density) { with(density) { 72.dp.toPx() } }
     val upThresholdPx = remember(density) { with(density) { 48.dp.toPx() } }
+    val downThresholdPx = remember(density) { with(density) { 44.dp.toPx() } }
     val maxDragPx = remember(density) { with(density) { 140.dp.toPx() } }
     val dragX = remember { Animatable(0f) }
+    val dragY = remember { Animatable(0f) }
 
     Box(
         modifier = Modifier
@@ -272,22 +325,35 @@ fun MiniPlayerDock(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .graphicsLayer { translationX = dragX.value * 0.45f }
+                .graphicsLayer {
+                    translationX = dragX.value * 0.45f
+                    val pullDown = dragY.value.coerceAtLeast(0f)
+                    translationY = pullDown * 0.65f
+                    alpha = (1f - (pullDown / (downThresholdPx * 2.4f))).coerceIn(0.32f, 1f)
+                }
                 .shadow(16.dp, pillShape)
                 .clip(pillShape)
                 .background(FloatingDockBg)
                 .border(1.dp, FloatingDockBorder, pillShape)
-                .pointerInput(horizThresholdPx, upThresholdPx) {
+                .pointerInput(horizThresholdPx, upThresholdPx, downThresholdPx) {
                     var totalX = 0f
                     var totalY = 0f
                     detectDragGestures(
                         onDragStart = {
                             totalX = 0f
                             totalY = 0f
-                            scope.launch { dragX.stop() }
+                            scope.launch {
+                                dragX.stop()
+                                dragY.stop()
+                            }
                         },
                         onDragEnd = {
+                            val dismissed = abs(totalY) > abs(totalX) && totalY > downThresholdPx
                             when {
+                                dismissed -> {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    model.music.stopMusic()
+                                }
                                 abs(totalY) > abs(totalX) && totalY < -upThresholdPx -> {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     latestOnOpenFull()
@@ -310,10 +376,30 @@ fun MiniPlayerDock(
                                     ),
                                 )
                             }
+                            if (!dismissed) {
+                                scope.launch {
+                                    dragY.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = spring(
+                                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                                            stiffness = Spring.StiffnessMediumLow,
+                                        ),
+                                    )
+                                }
+                            }
                         },
                         onDragCancel = {
                             scope.launch {
                                 dragX.animateTo(
+                                    targetValue = 0f,
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                                        stiffness = Spring.StiffnessMediumLow,
+                                    ),
+                                )
+                            }
+                            scope.launch {
+                                dragY.animateTo(
                                     targetValue = 0f,
                                     animationSpec = spring(
                                         dampingRatio = Spring.DampingRatioMediumBouncy,
@@ -329,6 +415,10 @@ fun MiniPlayerDock(
                             change.consume()
                             val clamped = totalX.coerceIn(-maxDragPx, maxDragPx)
                             scope.launch { dragX.snapTo(clamped) }
+                        } else if (totalY > 0f) {
+                            change.consume()
+                            val clampedY = totalY.coerceIn(0f, maxDragPx)
+                            scope.launch { dragY.snapTo(clampedY) }
                         } else if (totalY < 0f) {
                             change.consume()
                         }
@@ -402,43 +492,47 @@ fun MiniPlayerDock(
                 LikeSongButton(
                     liked = trackLiked,
                     onToggle = { model.toggleLikeTrack(track) },
-                    touchSize = 40.dp,
-                    iconSize = 19.dp,
+                    touchSize = 36.dp,
+                    iconSize = 18.dp,
                 )
                 if (state.buffering && state.playing) {
-                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(38.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(Modifier.size(18.dp), color = Pearl, strokeWidth = 2.dp)
                     }
                 } else {
-                    CinemaIcon(
+                    CompactCinemaIcon(
                         icon = if (state.playing) PauseIcon else PlayIcon,
                         description = if (state.playing) "Pause" else "Play",
                         tint = Pearl,
+                        size = 38.dp,
+                        iconSize = 22.dp,
                         onClick = { model.music.togglePlayPause() },
                     )
                 }
                 if (track.isExternalStream && state.order.size <= 1) {
                     when (saveState) {
                         StreamSaveState.Saving -> {
-                            Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                            Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
                                 CircularProgressIndicator(Modifier.size(16.dp), color = BrandHover, strokeWidth = 2.dp)
                             }
                         }
                         StreamSaveState.Saved -> {
-                            Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                            Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = CheckIcon,
                                     contentDescription = "Saved in library",
                                     tint = Accent,
-                                    modifier = Modifier.size(20.dp),
+                                    modifier = Modifier.size(18.dp),
                                 )
                             }
                         }
                         StreamSaveState.Unsaved -> {
-                            CinemaIcon(
+                            CompactCinemaIcon(
                                 icon = AddIcon,
                                 description = "Save to library",
                                 tint = Pearl,
+                                size = 36.dp,
+                                iconSize = 20.dp,
                                 onClick = {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     model.saveStreamingTrackToLibrary(track)
@@ -447,13 +541,26 @@ fun MiniPlayerDock(
                         }
                     }
                 } else {
-                    CinemaIcon(
+                    CompactCinemaIcon(
                         icon = SkipNextIcon,
                         description = "Next",
                         tint = Ink,
+                        size = 36.dp,
+                        iconSize = 20.dp,
                         onClick = { model.music.next() },
                     )
                 }
+                CompactCinemaIcon(
+                    icon = CloseIcon,
+                    description = "Dismiss mini player",
+                    tint = Dim,
+                    size = 34.dp,
+                    iconSize = 18.dp,
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        model.music.stopMusic()
+                    },
+                )
             }
             LinearProgressIndicator(
                 progress = { progress },
@@ -859,92 +966,94 @@ fun MusicPlayerFullScreen(
                             .padding(vertical = 4.dp),
                         contentAlignment = Alignment.Center,
                     ) {
+                        // Law 2 & Wave 1 #1: Locked square stage so transport controls never jump between
+                        // 1:1 album sleeves and 16:9 video frames; opticalFrame hugs only the artwork rect.
                         Box(
                             modifier = Modifier
-                                .sizeIn(maxWidth = 300.dp, maxHeight = 300.dp)
+                                .sizeIn(maxWidth = 312.dp, maxHeight = 312.dp)
                                 .aspectRatio(1f, matchHeightConstraintsFirst = true)
-                                .pointerInput(artworkSwipeThresholdPx) {
-                                    var totalX = 0f
-                                    detectHorizontalDragGestures(
-                                        onDragStart = {
-                                            totalX = 0f
-                                            artworkAnimJob?.cancel()
-                                            artworkAnimJob = null
-                                        },
-                                        onDragEnd = {
-                                            when {
-                                                totalX <= -artworkSwipeThresholdPx -> {
-                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    model.music.next()
-                                                }
-                                                totalX >= artworkSwipeThresholdPx -> {
-                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    model.music.previous()
-                                                }
-                                            }
-                                            artworkAnimJob?.cancel()
-                                            artworkAnimJob = scope.launch {
-                                                animate(
-                                                    initialValue = artworkDragPx.floatValue,
-                                                    targetValue = 0f,
-                                                    animationSpec = spring(
-                                                        dampingRatio = Spring.DampingRatioNoBouncy,
-                                                        stiffness = 460f,
-                                                    ),
-                                                ) { value, _ ->
-                                                    artworkDragPx.floatValue = value
-                                                }
-                                            }
-                                        },
-                                        onDragCancel = {
-                                            artworkAnimJob?.cancel()
-                                            artworkAnimJob = scope.launch {
-                                                animate(
-                                                    initialValue = artworkDragPx.floatValue,
-                                                    targetValue = 0f,
-                                                    animationSpec = spring(
-                                                        dampingRatio = Spring.DampingRatioNoBouncy,
-                                                        stiffness = 460f,
-                                                    ),
-                                                ) { value, _ ->
-                                                    artworkDragPx.floatValue = value
-                                                }
-                                            }
-                                        },
-                                        onHorizontalDrag = { change, dragAmount ->
-                                            if (dismissing || sheetOffsetPx.floatValue > 0f) return@detectHorizontalDragGestures
-                                            change.consume()
-                                            totalX += dragAmount
-                                            artworkDragPx.floatValue = totalX.coerceIn(-artworkMaxDragPx, artworkMaxDragPx)
-                                        },
-                                    )
-                                }
-                                .graphicsLayer {
-                                    scaleX = artworkScale
-                                    scaleY = artworkScale
-                                    translationX = artworkDragPx.floatValue * 0.45f
-                                }
-                                .shadow(24.dp, RoundedCornerShape(20.dp))
-                                .clip(RoundedCornerShape(20.dp))
-                                .combinedClickable(
-                                    onClick = {},
-                                    onLongClick = {
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        showTrackInfo = true
-                                    },
-                                ),
+                                .semantics { contentDescription = "Artwork stage" }
+                                .testTag("player.artwork_stage"),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            AlbumSleeve(
-                                hue = track.hue,
-                                seed = track.seed,
-                                monogramText = track.monogramText,
-                                artist = track.artist,
-                                albumName = track.album.ifBlank { track.title },
-                                artUrl = track.artUrl.takeIf { it.isNotBlank() },
-                                cornerRadius = 20.dp,
-                                fontSize = 52.sp,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .pointerInput(artworkSwipeThresholdPx) {
+                                        var totalX = 0f
+                                        detectHorizontalDragGestures(
+                                            onDragStart = {
+                                                totalX = 0f
+                                                artworkAnimJob?.cancel()
+                                                artworkAnimJob = null
+                                            },
+                                            onDragEnd = {
+                                                when {
+                                                    totalX <= -artworkSwipeThresholdPx -> {
+                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        model.music.next()
+                                                    }
+                                                    totalX >= artworkSwipeThresholdPx -> {
+                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        model.music.previous()
+                                                    }
+                                                }
+                                                artworkAnimJob?.cancel()
+                                                artworkAnimJob = scope.launch {
+                                                    animate(
+                                                        initialValue = artworkDragPx.floatValue,
+                                                        targetValue = 0f,
+                                                        animationSpec = spring(
+                                                            dampingRatio = Spring.DampingRatioNoBouncy,
+                                                            stiffness = 460f,
+                                                        ),
+                                                    ) { value, _ ->
+                                                        artworkDragPx.floatValue = value
+                                                    }
+                                                }
+                                            },
+                                            onDragCancel = {
+                                                artworkAnimJob?.cancel()
+                                                artworkAnimJob = scope.launch {
+                                                    animate(
+                                                        initialValue = artworkDragPx.floatValue,
+                                                        targetValue = 0f,
+                                                        animationSpec = spring(
+                                                            dampingRatio = Spring.DampingRatioNoBouncy,
+                                                            stiffness = 460f,
+                                                        ),
+                                                    ) { value, _ ->
+                                                        artworkDragPx.floatValue = value
+                                                    }
+                                                }
+                                            },
+                                            onHorizontalDrag = { change, dragAmount ->
+                                                if (dismissing || sheetOffsetPx.floatValue > 0f) return@detectHorizontalDragGestures
+                                                change.consume()
+                                                totalX += dragAmount
+                                                artworkDragPx.floatValue = totalX.coerceIn(-artworkMaxDragPx, artworkMaxDragPx)
+                                            },
+                                        )
+                                    }
+                                    .graphicsLayer {
+                                        scaleX = artworkScale
+                                        scaleY = artworkScale
+                                        translationX = artworkDragPx.floatValue * 0.45f
+                                    }
+                                    .combinedClickable(
+                                        onClick = {},
+                                        onLongClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            showTrackInfo = true
+                                        },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                NowPlayingStageArtwork(
+                                    track = track,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
                         }
                     }
 
@@ -1165,39 +1274,78 @@ fun MusicPlayerFullScreen(
                         )
                     }
 
-                    // Scrubber & clocks
-                    Column(Modifier.fillMaxWidth()) {
-                        Slider(
-                            value = shownPos.toFloat(),
-                            onValueChange = { scrub = it },
-                            valueRange = 0f..durationMs.coerceAtLeast(1L).toFloat(),
-                            enabled = durationMs > 0L,
-                            onValueChangeFinished = {
-                                scrub?.let { model.music.seekTo(it.toLong()) }
-                                scrub = null
-                            },
-                            colors = SliderDefaults.colors(
-                                thumbColor = Pearl,
-                                activeTrackColor = Pearl,
-                                inactiveTrackColor = GlassBorder,
-                                disabledThumbColor = Dim,
-                                disabledActiveTrackColor = Dim,
-                                disabledInactiveTrackColor = Line,
-                            ),
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(clock(shownPos), color = Dim, fontSize = 12.sp, maxLines = 1)
-                            Text(
-                                text = if (durationMs > 0L) clock(durationMs) else "—",
-                                color = Dim,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                            )
+                    // Wave 1 #2 & Law 4: Signal-Weave Scrubber (3dp hairline in 48dp touch target,
+                    // 28% Pearl buffered glow, 120fps Time Loupe + Fine Jog, release-only seek commit)
+                    // + Prototype 5 Overcast Seek-Undo Pill on seeks >= 15s
+                    var seekUndoMs by remember(track.key) { mutableStateOf<Long?>(null) }
+                    LaunchedEffect(seekUndoMs) {
+                        if (seekUndoMs != null) {
+                            kotlinx.coroutines.delay(4_500L)
+                            seekUndoMs = null
                         }
                     }
+                    val activeUndoMs = seekUndoMs
+                    if (activeUndoMs != null) {
+                        val undoClock = clock(activeUndoMs)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(PillShape)
+                                    .background(FloatingDockBg)
+                                    .border(1.dp, FloatingDockBorder, PillShape)
+                                    .semantics { contentDescription = "Jump back to $undoClock" }
+                                    .clickable {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        model.music.seekTo(activeUndoMs)
+                                        seekUndoMs = null
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = SkipPreviousIcon,
+                                    contentDescription = null,
+                                    tint = BrandHover,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "Jump back to $undoClock",
+                                    color = Ink,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = TextStyle(fontFeatureSettings = "tnum"),
+                                )
+                            }
+                        }
+                    }
+                    val playedFraction = if (durationMs > 0L) {
+                        (shownPos.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    val bufferedFraction = remember(track.entry, playedFraction) {
+                        computeBufferedFraction(track.entry, playedFraction)
+                    }
+                    SignalWeaveScrubber(
+                        positionMs = shownPos,
+                        durationMs = durationMs,
+                        bufferedFraction = bufferedFraction,
+                        onScrubChange = { posMs -> scrub = posMs.toFloat() },
+                        onSeekCommit = { posMs ->
+                            val prevPos = state.positionMs
+                            if (abs(posMs - prevPos) >= 15_000L) {
+                                seekUndoMs = prevPos
+                            }
+                            model.music.seekTo(posMs)
+                            scrub = null
+                        },
+                        onScrubCancel = { scrub = null },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
 
                     // Balanced transport controls with 58dp circular Pearl Play/Pause
                     Row(
@@ -1835,6 +1983,297 @@ private fun TrackInfoActionChip(
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
+    }
+}
+
+@Composable
+private fun NowPlayingStageArtwork(
+    track: TrackItem,
+    modifier: Modifier = Modifier,
+) {
+    val albumName = track.album.ifBlank { track.title }
+    val artUrl = track.artUrl.takeIf { it.isNotBlank() }
+    val metaEpoch by ExternalDiscoveryApi.localMetaEpoch.collectAsState()
+    val thumbKey = remember(track.artist, albumName) {
+        if (albumName.isNotBlank()) ExternalDiscoveryApi.albumArtThumbKey(track.artist, albumName) else null
+    }
+    val initialUrl = remember(artUrl, track.artist, albumName, metaEpoch) {
+        artUrl ?: if (albumName.isNotBlank()) ExternalDiscoveryApi.cachedAlbumArtUrl(track.artist, albumName) else null
+    }
+    val coverBitmap by produceState<ImageBitmap?>(
+        initialValue = initialUrl?.let { ExternalImageCache.get(it) }
+            ?: ThumbHash.previewBitmapFor(artUrl, initialUrl, thumbKey),
+        keys = arrayOf<Any?>(artUrl, track.artist, albumName, metaEpoch),
+    ) {
+        val url = artUrl ?: if (albumName.isNotBlank()) ExternalDiscoveryApi.resolveAlbumArtUrl(track.artist, albumName) else null
+        if (value == null) {
+            ThumbHash.previewBitmapFor(url, artUrl, thumbKey)?.let { value = it }
+        }
+        if (!url.isNullOrBlank()) {
+            ExternalImageCache.load(url)?.let { value = it }
+        }
+    }
+
+    val loaded = coverBitmap
+    val naturalAspect = if (loaded != null && loaded.height > 0) {
+        loaded.width.toFloat() / loaded.height.toFloat()
+    } else {
+        1f
+    }
+
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        if (loaded != null && naturalAspect > 1.15f) {
+            // Uncropped widescreen (e.g. 16:9 YouTube) frame centered inside the locked 1:1 stage
+            // with opticalFrame strictly hugging the actual artwork rect.
+            val frameShape = RoundedCornerShape(14.dp)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(naturalAspect.coerceIn(1.2f, 2.2f))
+                    .clip(frameShape)
+                    .opticalFrame(frameShape),
+            ) {
+                Image(
+                    bitmap = loaded,
+                    contentDescription = albumName,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        } else {
+            AlbumSleeve(
+                hue = track.hue,
+                seed = track.seed,
+                monogramText = track.monogramText,
+                artist = track.artist,
+                albumName = albumName,
+                artUrl = artUrl,
+                cornerRadius = 18.dp,
+                fontSize = 52.sp,
+                borderless = false,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SignalWeaveScrubber(
+    positionMs: Long,
+    durationMs: Long,
+    bufferedFraction: Float,
+    onScrubChange: (Long) -> Unit,
+    onSeekCommit: (Long) -> Unit,
+    onScrubCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val enabled = durationMs > 0L
+    val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
+    val latestOnScrubChange by rememberUpdatedState(onScrubChange)
+    val latestOnSeekCommit by rememberUpdatedState(onSeekCommit)
+    val latestOnScrubCancel by rememberUpdatedState(onScrubCancel)
+
+    var trackWidthPx by remember { mutableIntStateOf(0) }
+    var loupeWidthPx by remember { mutableIntStateOf(0) }
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+    var activeJogMode by remember { mutableStateOf(FineJogMode.Normal) }
+
+    val displayFraction = if (isDragging) {
+        dragFraction.coerceIn(0f, 1f)
+    } else if (enabled) {
+        (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val shownMs = if (isDragging && enabled) {
+        (displayFraction * durationMs.toFloat()).roundToLong()
+    } else {
+        positionMs
+    }
+
+    val loupeLiftPx = remember(density) { with(density) { 44.dp.toPx().roundToInt() } }
+
+    Column(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .semantics { contentDescription = "Playback scrubber" }
+                .testTag("player.scrubber")
+                .onSizeChanged { trackWidthPx = it.width }
+                .pointerInput(enabled, durationMs) {
+                    if (!enabled) return@pointerInput
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val width = size.width.toFloat().coerceAtLeast(1f)
+                        val startY = down.position.y
+                        var prevX = down.position.x
+                        var frac = (down.position.x / width).coerceIn(0f, 1f)
+                        var currentJog = FineJogMode.Normal
+
+                        down.consume()
+                        isDragging = true
+                        dragFraction = frac
+                        activeJogMode = currentJog
+                        latestOnScrubChange((frac * durationMs.toFloat()).roundToLong())
+
+                        var committed = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                                ?: event.changes.firstOrNull()
+                                ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                committed = true
+                                break
+                            }
+                            change.consume()
+                            val curX = change.position.x
+                            val curY = change.position.y
+                            val upwardDp = ((startY - curY) / density.density).coerceAtLeast(0f)
+                            val nextJog = resolveFineJogMode(upwardDp)
+                            if (nextJog != currentJog) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                currentJog = nextJog
+                                activeJogMode = nextJog
+                            }
+                            val deltaX = curX - prevX
+                            prevX = curX
+                            frac = applyScrubDelta(frac, deltaX, width, currentJog)
+                            dragFraction = frac
+                            latestOnScrubChange((frac * durationMs.toFloat()).roundToLong())
+                        }
+
+                        val finalMs = (frac * durationMs.toFloat()).roundToLong()
+                        isDragging = false
+                        activeJogMode = FineJogMode.Normal
+                        if (committed) {
+                            latestOnSeekCommit(finalMs)
+                        } else {
+                            latestOnScrubCancel()
+                        }
+                    }
+                },
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val trackHeightPx = (if (isDragging) 4.dp else 3.dp).toPx()
+                val centerY = size.height * 0.5f
+                val topY = centerY - trackHeightPx * 0.5f
+                val radius = CornerRadius(trackHeightPx * 0.5f, trackHeightPx * 0.5f)
+                val fullW = size.width
+
+                // Base track (#222634)
+                drawRoundRect(
+                    color = ScrubberTrack,
+                    topLeft = Offset(0f, topY),
+                    size = Size(fullW, trackHeightPx),
+                    cornerRadius = radius,
+                )
+
+                // Buffered / cached-ahead glow bar (28% Pearl + subtle top weave edge for >=3:1 contrast)
+                val bufW = (fullW * bufferedFraction.coerceIn(0f, 1f)).coerceAtLeast(0f)
+                if (enabled && bufW > 0.5f) {
+                    drawRoundRect(
+                        color = ScrubberBufferGlow,
+                        topLeft = Offset(0f, topY),
+                        size = Size(bufW, trackHeightPx),
+                        cornerRadius = radius,
+                    )
+                    drawLine(
+                        color = ScrubberBufferEdge,
+                        start = Offset(trackHeightPx * 0.5f, topY + 0.5f),
+                        end = Offset((bufW - trackHeightPx * 0.5f).coerceAtLeast(trackHeightPx * 0.5f), topY + 0.5f),
+                        strokeWidth = 1f,
+                    )
+                }
+
+                // Played progress wire (Pearl #EAE6DD)
+                val playW = (fullW * displayFraction).coerceIn(0f, fullW)
+                if (enabled && playW > 0.5f) {
+                    drawRoundRect(
+                        color = Pearl,
+                        topLeft = Offset(0f, topY),
+                        size = Size(playW, trackHeightPx),
+                        cornerRadius = radius,
+                    )
+                }
+
+                // Tactile thumb dot
+                if (enabled) {
+                    val thumbRadius = (if (isDragging) 7.dp else 5.dp).toPx()
+                    val cx = playW.coerceIn(thumbRadius, (fullW - thumbRadius).coerceAtLeast(thumbRadius))
+                    drawCircle(
+                        color = Pearl,
+                        radius = thumbRadius,
+                        center = Offset(cx, centerY),
+                    )
+                }
+            }
+
+            // 120fps Floating Time Loupe pill 44dp above thumb while dragging
+            if (isDragging && enabled) {
+                val thumbX = (trackWidthPx * displayFraction).roundToInt()
+                val maxX = (trackWidthPx - loupeWidthPx).coerceAtLeast(0)
+                val pillX = (thumbX - loupeWidthPx / 2).coerceIn(0, maxX)
+                Row(
+                    modifier = Modifier
+                        .offset { IntOffset(pillX, -loupeLiftPx) }
+                        .onSizeChanged { loupeWidthPx = it.width }
+                        .clip(PillShape)
+                        .background(FloatingDockBg)
+                        .opticalFrame(PillShape)
+                        .testTag("player.time_loupe")
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = clock(shownMs),
+                        color = Pearl,
+                        style = TextStyle(
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        maxLines = 1,
+                    )
+                    activeJogMode.badge?.let { badge ->
+                        Text(
+                            text = badge,
+                            color = BrandHover,
+                            style = TextStyle(
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = clock(shownMs),
+                color = if (isDragging) Pearl else Dim,
+                style = TextStyle(fontSize = 12.sp, fontFeatureSettings = "tnum"),
+                maxLines = 1,
+            )
+            Text(
+                text = if (durationMs > 0L) clock(durationMs) else "—",
+                color = Dim,
+                style = TextStyle(fontSize = 12.sp, fontFeatureSettings = "tnum"),
+                maxLines = 1,
+            )
+        }
     }
 }
 

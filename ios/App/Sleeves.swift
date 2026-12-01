@@ -1,5 +1,105 @@
 import SwiftUI
 
+/// Physical 1px bidirectional optical hairline bound strictly to the artwork rect (Craft Constitution Law 1).
+/// Dark OLED: `rgba(140,145,160,0.18)` perimeter + top `#FFFFFF -> #EBEBEB` highlight roll-off.
+/// Light: `rgba(13,16,22,0.10)` perimeter with zero highlight roll-off.
+struct OpticalFrame: ViewModifier {
+    var cornerRadius: CGFloat = 10
+    var isActive: Bool = false
+
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var pixelWidth: CGFloat {
+        1.0 / max(1.0, displayScale)
+    }
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .clipShape(shape)
+            .overlay {
+                if isActive {
+                    shape.strokeBorder(PTColor.brandHover, lineWidth: max(1.0, pixelWidth * 2))
+                } else if colorScheme == .light {
+                    shape.strokeBorder(Color(hex: 0x0D1016, alpha: 0.10), lineWidth: pixelWidth)
+                } else {
+                    ZStack {
+                        shape.strokeBorder(
+                            Color(.sRGB, red: 140.0 / 255.0, green: 145.0 / 255.0, blue: 160.0 / 255.0, opacity: 0.18),
+                            lineWidth: pixelWidth
+                        )
+                        shape.strokeBorder(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color(hex: 0xFFFFFF, alpha: 0.22), location: 0.0),
+                                    .init(color: Color(hex: 0xEBEBEB, alpha: 0.08), location: 0.24),
+                                    .init(color: .clear, location: 0.55)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: pixelWidth
+                        )
+                    }
+                }
+            }
+    }
+}
+
+/// Physical 1px optical hairline for circular artist portraits.
+struct OpticalCircleFrame: ViewModifier {
+    var isActive: Bool = false
+
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var pixelWidth: CGFloat {
+        1.0 / max(1.0, displayScale)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .clipShape(Circle())
+            .overlay {
+                if isActive {
+                    Circle().strokeBorder(PTColor.brandHover, lineWidth: max(1.0, pixelWidth * 2))
+                } else if colorScheme == .light {
+                    Circle().strokeBorder(Color(hex: 0x0D1016, alpha: 0.10), lineWidth: pixelWidth)
+                } else {
+                    ZStack {
+                        Circle().strokeBorder(
+                            Color(.sRGB, red: 140.0 / 255.0, green: 145.0 / 255.0, blue: 160.0 / 255.0, opacity: 0.18),
+                            lineWidth: pixelWidth
+                        )
+                        Circle().strokeBorder(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color(hex: 0xFFFFFF, alpha: 0.22), location: 0.0),
+                                    .init(color: Color(hex: 0xEBEBEB, alpha: 0.07), location: 0.26),
+                                    .init(color: .clear, location: 0.55)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: pixelWidth
+                        )
+                    }
+                }
+            }
+    }
+}
+
+extension View {
+    func opticalFrame(cornerRadius: CGFloat = 10, isActive: Bool = false) -> some View {
+        modifier(OpticalFrame(cornerRadius: cornerRadius, isActive: isActive))
+    }
+
+    func opticalCircleFrame(isActive: Bool = false) -> some View {
+        modifier(OpticalCircleFrame(isActive: isActive))
+    }
+}
+
 /// Deterministic drawn album sleeve matching `albumArt` in `src/ui.js`.
 /// Uses the album's per-artist wheel `hue`, FNV-1a avalanche `seed`, and `monogram`.
 struct SleeveView: View {
@@ -7,6 +107,7 @@ struct SleeveView: View {
     let seed: UInt32
     let monogram: String
     var cornerRadius: CGFloat = 10
+    var isActive: Bool = false
 
     private var h1: Double { Double(hue) }
     private var h2: Double { Double((hue + 30 + Int((seed >> 9) % 120)) % 360) }
@@ -33,8 +134,7 @@ struct SleeveView: View {
             .clipped()
         }
         .aspectRatio(1, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-        .shadow(color: .black.opacity(0.28), radius: 6, y: 3)
+        .opticalFrame(cornerRadius: cornerRadius, isActive: isActive)
         .accessibilityHidden(true)
     }
 
@@ -386,8 +486,7 @@ struct PosterView: View {
                     }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-            .shadow(color: .black.opacity(0.32), radius: 8, y: 4)
+            .opticalFrame(cornerRadius: cornerRadius)
     }
 }
 
@@ -438,19 +537,15 @@ struct WideArtView: View {
                             ZStack(alignment: .leading) {
                                 Rectangle().fill(Color.black.opacity(0.55))
                                 Rectangle()
-                                    .fill(PTColor.brandHover)
+                                    .fill(PTColor.pearl)
                                     .frame(width: geo.size.width * min(1, max(0, progress)))
                             }
-                            .frame(height: 3)
+                            .frame(height: 2)
                             .frame(maxHeight: .infinity, alignment: .bottom)
                         }
                     }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius)
-                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
-            )
+            .opticalFrame(cornerRadius: cornerRadius)
     }
 }

@@ -1,28 +1,33 @@
-//! Home room: full-bleed edge-to-edge LUMEN v2 Cinema Hero (ClearLogo + HD backdrop
-//! + 4-band cubic scrim + max 2 CTAs), 16:9 Continue Watching backdrop rail,
-//! borderless 2:3 Movies & TV / Trending Cinema rails, and 1:1 Albums shelf.
+//! Home room: symmetrical Home Launchpad (`All · Music · Liked · Watch`) with
+//! Wave 2 Night Table (60/40 Cinema Seat + Audio Thread split), 3-4 column Quick Grid
+//! (Liked Songs pinned first), Wave 2 The Porch (`From People You Follow`), Listen Again,
+//! compact Quick Picks, and LUMEN Cinema shelves.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::worker::Entry;
 
-use crate::app::{DetailView, ListenTab, PearTube, Room, WatchKind, watch_progress_for};
-use crate::catalog::{AlbumTile, VideoKind, VideoTile, format_time_left, is_music_entry, monogram, plural, sleeve_hash};
+use crate::app::{DetailView, HomeScope, ListenTab, PearTube, Room, WatchKind, watch_progress_for};
+use crate::catalog::{AlbumTile, VideoKind, VideoTile, fold, format_time_left, is_music_entry, monogram, plural, sleeve_hash};
 use crate::external_api::CatalogBrowseItem;
+use crate::liked_songs::SavedSongRecord;
 use crate::list::{column, label};
 use crate::sleeves::{
     album_sleeve_with_cover, hero_primary_btn, hero_progress_bar, hero_secondary_btn,
-    video_art_with_poster,
+    optical_hairline_color, pearl_progress_wire, video_art_with_poster,
 };
-use crate::theme::{ACCENT, BG, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, cubic_scrim};
+use crate::theme::{
+    ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, GLASS_BORDER, INK, PEARL, PEARL_INK,
+    cubic_scrim,
+};
 
 fn hero_spec_pill(text: String, text_col: u32, bg: Hsla, border: Hsla) -> Div {
     div()
@@ -113,8 +118,693 @@ impl PearTube {
         out
     }
 
+    fn render_home_scope_strip(&self, cx: &mut Context<Self>) -> Div {
+        let active = self.home_scope;
+        let liked_count = self.liked_songs.len();
+        let scopes: [(HomeScope, &'static str, String); 4] = [
+            (HomeScope::All, "home-scope-all", "All".to_string()),
+            (HomeScope::Music, "home-scope-music", "Music".to_string()),
+            (
+                HomeScope::Liked,
+                "home-scope-liked",
+                if liked_count > 0 {
+                    format!("Liked · {liked_count}")
+                } else {
+                    "Liked".to_string()
+                },
+            ),
+            (HomeScope::Watch, "home-scope-watch", "Watch".to_string()),
+        ];
+
+        h_flex()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .children(scopes.into_iter().map(|(scope, id, label_txt)| {
+                let is_on = active == scope;
+                let is_liked_pill = scope == HomeScope::Liked;
+                h_flex()
+                    .id(id)
+                    .h(px(32.))
+                    .px_3p5()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(99.))
+                    .bg(if is_on {
+                        rgb(PEARL).into()
+                    } else {
+                        hsla(0., 0., 1., 0.05)
+                    })
+                    .border_1()
+                    .border_color(if is_on {
+                        Hsla::from(rgb(PEARL))
+                    } else {
+                        GLASS_BORDER
+                    })
+                    .text_xs()
+                    .font_weight(if is_on { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                    .text_color(if is_on { rgb(PEARL_INK) } else { rgb(INK) })
+                    .cursor_pointer()
+                    .hover(|s| {
+                        if is_on {
+                            s
+                        } else {
+                            s.bg(hsla(0., 0., 1., 0.11)).text_color(rgb(PEARL))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.home_scope = scope;
+                        cx.notify();
+                    }))
+                    .when(is_liked_pill, |row| {
+                        row.child(
+                            Icon::new(Lucide::Heart)
+                                .with_size(px(12.))
+                                .text_color(if is_on {
+                                    rgb(PEARL_INK)
+                                } else if liked_count > 0 {
+                                    rgb(BRAND_HOVER)
+                                } else {
+                                    rgb(DIM)
+                                }),
+                        )
+                    })
+                    .child(label_txt)
+            }))
+    }
+
+    /// Wave 2 #3 — The Night Table: crisp 60 / 40 top split pairing unfinished cinema
+    /// (Cinema Seat with cubic scrim, 2px Pearl progress wire, Resume CTA) beside the
+    /// active Audio Thread / Quick Launch panel.
+    fn render_night_table(
+        &self,
+        first_video: &ResumeVideo,
+        movies_and_series: &[VideoTile],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let cat = &self.catalog;
+        let tile = movies_and_series
+            .iter()
+            .chain(cat.clips.iter())
+            .find(|t| {
+                t.items
+                    .iter()
+                    .any(|i| i.entry.key == first_video.entry.key || i.entry.id == first_video.entry.id)
+            });
+        let vid_title = if !first_video.entry.base_title.is_empty() {
+            first_video.entry.base_title.clone()
+        } else {
+            first_video.entry.title.clone()
+        };
+        let vid_meta = format!(
+            "{} · {}",
+            label(&first_video.entry),
+            format_time_left(first_video.remaining_ms)
+        );
+        let imdb = tile.and_then(|t| t.imdb.as_deref());
+        let backdrop = self.video_backdrop_image(imdb);
+        let logo = self.video_logo_image(imdb);
+        let play_entry = first_video.entry.clone();
+        let pos_ms = first_video.position_ms;
+        let tile_key = tile.map(|t| t.key.clone());
+
+        let left_scrim = linear_gradient(
+            90.,
+            linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.88), 0.0),
+            linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.14), 0.72),
+        );
+
+        let cinema_seat = div()
+            .relative()
+            .flex_basis(relative(0.60))
+            .flex_grow(1.0)
+            .min_w_0()
+            .h(px(336.))
+            .rounded(px(20.))
+            .overflow_hidden()
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(optical_hairline_color())
+            .when_some(backdrop, |stage, image| {
+                stage.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                )
+            })
+            .child(div().absolute().inset_0().bg(left_scrim))
+            .child(div().absolute().inset_0().child(cubic_scrim(rgb(BG).into(), 0.96)))
+            .child(
+                v_flex()
+                    .absolute()
+                    .inset_0()
+                    .justify_end()
+                    .p_6()
+                    .gap_2p5()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(6.)).rounded(px(99.)).bg(rgb(PEARL)))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(hsla(0., 0., 1., 0.72))
+                                    .child("CINEMA SEAT · CONTINUE WATCHING"),
+                            ),
+                    )
+                    .child(if let Some(logo_img) = logo {
+                        div()
+                            .w(px(260.))
+                            .h(px(60.))
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .child(img(logo_img).size_full().object_fit(ObjectFit::Contain))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_size(px(30.))
+                            .line_height(px(34.))
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_color(rgb(PEARL))
+                            .truncate()
+                            .child(vid_title)
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla(0., 0., 1., 0.76))
+                            .child(vid_meta),
+                    )
+                    .child(div().max_w(px(360.)).pt_0p5().child(pearl_progress_wire(first_video.ratio)))
+                    .child(
+                        h_flex()
+                            .pt_2()
+                            .gap_2p5()
+                            .child(
+                                hero_primary_btn("nt-cinema-resume", Some(Lucide::Play), "Resume").on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.activate_entry(play_entry.clone(), Some(pos_ms), window, cx);
+                                    }),
+                                ),
+                            )
+                            .when_some(tile_key, |row, tk| {
+                                row.child(
+                                    hero_secondary_btn("nt-cinema-details", None, "Details").on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.open_detail(DetailView::Title(tk.clone()), cx);
+                                        }),
+                                    ),
+                                )
+                            }),
+                    ),
+            );
+
+        let quick_albums: Vec<AlbumTile> = cat.albums.iter().take(2).cloned().collect();
+        let audio_thread = if let Some(cur) = self.music_queue.current().cloned() {
+            let playing = self.music_is_playing();
+            let paused_for_video = self.music_queue.paused_for_video;
+            let is_liked = self.is_track_liked(&cur);
+            let cur_like = cur.clone();
+            let eyebrow = if paused_for_video {
+                "AUDIO THREAD · PAUSED FOR VIDEO"
+            } else if playing {
+                "AUDIO THREAD · NOW PLAYING"
+            } else {
+                "AUDIO THREAD · READY"
+            };
+            let cover = self.album_cover(&cur.artist, &cur.album);
+            v_flex()
+                .flex_basis(relative(0.40))
+                .flex_grow(1.0)
+                .min_w(px(320.))
+                .h(px(336.))
+                .p_5()
+                .justify_between()
+                .rounded(px(20.))
+                .bg(hsla(228. / 360., 0.24, 0.08, 0.92))
+                .border_1()
+                .border_color(optical_hairline_color())
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if paused_for_video {
+                                            rgb(BRAND_HOVER)
+                                        } else {
+                                            rgb(DIM)
+                                        })
+                                        .child(eyebrow),
+                                )
+                                .child(
+                                    div()
+                                        .id("nt-audio-like")
+                                        .size(px(30.))
+                                        .rounded(px(99.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.10)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_like_track(&cur_like, cx);
+                                        }))
+                                        .child(
+                                            Icon::new(Lucide::Heart)
+                                                .with_size(px(15.))
+                                                .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_3p5()
+                                .child(album_sleeve_with_cover(
+                                    cur.hue,
+                                    cur.seed,
+                                    &cur.monogram,
+                                    cover,
+                                    82.,
+                                ))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(PEARL))
+                                                .truncate()
+                                                .child(cur.title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(DIM))
+                                                .truncate()
+                                                .child(cur.artist),
+                                        )
+                                        .when(!cur.album.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(hsla(0., 0., 1., 0.50))
+                                                    .truncate()
+                                                    .child(cur.album),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    hero_primary_btn(
+                                        "nt-audio-toggle",
+                                        Some(if playing { Lucide::Pause } else { Lucide::Play }),
+                                        if playing { "Pause" } else { "Resume" },
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_music_play(window, cx);
+                                    })),
+                                )
+                                .child(
+                                    hero_secondary_btn("nt-audio-open", None, "Queue").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_detail(DetailView::Playing, cx);
+                                        }),
+                                    ),
+                                ),
+                        ),
+                )
+                .when(!quick_albums.is_empty(), |panel| {
+                    panel.child(self.render_night_table_quick_albums(&quick_albums, cx))
+                })
+        } else if let Some(first_alb) = cat.albums.first().cloned() {
+            let ak_play = first_alb.key.clone();
+            let ak_open = first_alb.key.clone();
+            let cover = self.album_cover(&first_alb.artist, &first_alb.album);
+            let more_albums: Vec<AlbumTile> = cat.albums.iter().skip(1).take(2).cloned().collect();
+            v_flex()
+                .flex_basis(relative(0.40))
+                .flex_grow(1.0)
+                .min_w(px(320.))
+                .h(px(336.))
+                .p_5()
+                .justify_between()
+                .rounded(px(20.))
+                .bg(hsla(228. / 360., 0.24, 0.08, 0.92))
+                .border_1()
+                .border_color(optical_hairline_color())
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(DIM))
+                                .child("AUDIO THREAD · QUICK LAUNCH"),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_3p5()
+                                .child(album_sleeve_with_cover(
+                                    first_alb.hue,
+                                    first_alb.seed,
+                                    &first_alb.monogram,
+                                    cover,
+                                    82.,
+                                ))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(PEARL))
+                                                .truncate()
+                                                .child(if first_alb.album.is_empty() {
+                                                    first_alb.title
+                                                } else {
+                                                    first_alb.album
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(DIM))
+                                                .truncate()
+                                                .child(first_alb.artist),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(hsla(0., 0., 1., 0.50))
+                                                .child(plural(first_alb.items.len(), "track", "tracks")),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    hero_primary_btn("nt-alb-play", Some(Lucide::Play), "Play").on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.play_album_key(&ak_play, 0, Some(false), window, cx);
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    hero_secondary_btn("nt-alb-open", None, "Open").on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.open_detail(DetailView::Album(ak_open.clone()), cx);
+                                        }),
+                                    ),
+                                ),
+                        ),
+                )
+                .when(!more_albums.is_empty(), |panel| {
+                    panel.child(self.render_night_table_quick_albums(&more_albums, cx))
+                })
+        } else {
+            v_flex()
+        };
+
+        h_flex().w_full().gap_5().child(cinema_seat).child(audio_thread)
+    }
+
+    fn render_night_table_quick_albums(&self, albums: &[AlbumTile], cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_1p5()
+            .pt_2()
+            .border_t_1()
+            .border_color(hsla(0., 0., 1., 0.08))
+            .children(albums.iter().enumerate().map(|(i, alb)| {
+                let ak = alb.key.clone();
+                let cover = self.album_cover(&alb.artist, &alb.album);
+                h_flex()
+                    .id(SharedString::from(format!("nt-qa-{i}")))
+                    .items_center()
+                    .gap_2p5()
+                    .p_1p5()
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hsla(0., 0., 1., 0.06)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_detail(DetailView::Album(ak.clone()), cx);
+                    }))
+                    .child(album_sleeve_with_cover(alb.hue, alb.seed, &alb.monogram, cover, 34.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(INK))
+                                    .truncate()
+                                    .child(if alb.album.is_empty() {
+                                        alb.title.clone()
+                                    } else {
+                                        alb.album.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(DIM))
+                                    .truncate()
+                                    .child(alb.artist.clone()),
+                            ),
+                    )
+            }))
+    }
+
+    /// 3-4 column Quick Grid with Liked Songs pinned first (`♥ Liked Songs · N songs`),
+    /// followed by recent plays & library albums.
+    fn render_home_quick_grid(&self, cx: &mut Context<Self>) -> Div {
+        let liked_count = self.liked_songs.len();
+        let mut tiles: Vec<AnyElement> = Vec::with_capacity(8);
+
+        // Tile 0 (Pinned): Liked Songs
+        tiles.push(
+            h_flex()
+                .id("home-qg-liked")
+                .w(px(268.))
+                .flex_grow(1.0)
+                .h(px(62.))
+                .pr_3()
+                .items_center()
+                .gap_3()
+                .rounded(px(12.))
+                .overflow_hidden()
+                .bg(linear_gradient(
+                    135.,
+                    linear_color_stop(hsla(256. / 360., 0.56, 0.24, 0.55), 0.0),
+                    linear_color_stop(hsla(228. / 360., 0.24, 0.11, 0.90), 1.0),
+                ))
+                .border_1()
+                .border_color(optical_hairline_color())
+                .cursor_pointer()
+                .hover(|s| s.border_color(hsla(256. / 360., 0.85, 0.74, 0.45)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.home_scope = HomeScope::Liked;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(62.))
+                        .bg(linear_gradient(
+                            140.,
+                            linear_color_stop(rgb(BRAND), 0.0),
+                            linear_color_stop(hsla(275. / 360., 0.62, 0.34, 1.0), 1.0),
+                        ))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(Lucide::Heart).with_size(px(22.)).text_color(rgb(PEARL))),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(PEARL))
+                                .truncate()
+                                .child("Liked Songs"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(hsla(0., 0., 1., 0.68))
+                                .truncate()
+                                .child(plural(liked_count, "song", "songs")),
+                        ),
+                )
+                .into_any_element(),
+        );
+
+        let mut seen = HashSet::new();
+        let recents: Vec<SavedSongRecord> = self.recent_songs.iter().take(4).cloned().collect();
+        let all_recents = recents.clone();
+        for (idx, rec) in recents.into_iter().enumerate() {
+            if tiles.len() >= 8 {
+                break;
+            }
+            let sig = format!("{}|{}", fold(&rec.artist), fold(&rec.title));
+            if !seen.insert(sig) {
+                continue;
+            }
+            let cover = self
+                .album_cover(&rec.artist, &rec.album)
+                .or_else(|| self.discover_thumbs.get(&rec.art_url).cloned());
+            let list_play = all_recents.clone();
+            tiles.push(
+                h_flex()
+                    .id(SharedString::from(format!("home-qg-rec-{idx}")))
+                    .w(px(268.))
+                    .flex_grow(1.0)
+                    .h(px(62.))
+                    .pr_3()
+                    .items_center()
+                    .gap_3()
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .bg(hsla(0., 0., 1., 0.04))
+                    .border_1()
+                    .border_color(optical_hairline_color())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.play_saved_songs_at(
+                            &list_play,
+                            idx,
+                            "Recent Plays".to_string(),
+                            false,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(album_sleeve_with_cover(
+                        rec.hue,
+                        rec.seed,
+                        &rec.monogram_text(),
+                        cover,
+                        62.,
+                    ))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(PEARL))
+                                    .truncate()
+                                    .child(rec.title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .truncate()
+                                    .child(rec.artist),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        for (idx, alb) in self.catalog.albums.iter().enumerate() {
+            if tiles.len() >= 8 {
+                break;
+            }
+            let title = if alb.album.is_empty() { &alb.title } else { &alb.album };
+            let sig = format!("{}|{}", fold(&alb.artist), fold(title));
+            if !seen.insert(sig) {
+                continue;
+            }
+            let ak = alb.key.clone();
+            let cover = self.album_cover(&alb.artist, &alb.album);
+            tiles.push(
+                h_flex()
+                    .id(SharedString::from(format!("home-qg-alb-{idx}")))
+                    .w(px(268.))
+                    .flex_grow(1.0)
+                    .h(px(62.))
+                    .pr_3()
+                    .items_center()
+                    .gap_3()
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .bg(hsla(0., 0., 1., 0.04))
+                    .border_1()
+                    .border_color(optical_hairline_color())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_detail(DetailView::Album(ak.clone()), cx);
+                    }))
+                    .child(album_sleeve_with_cover(alb.hue, alb.seed, &alb.monogram, cover, 62.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(PEARL))
+                                    .truncate()
+                                    .child(title.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .truncate()
+                                    .child(alb.artist.clone()),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        h_flex().w_full().flex_wrap().gap_3().children(tiles)
+    }
+
     pub fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cat = &self.catalog;
+        let scope = self.home_scope;
         let resume_videos = self.unfinished_videos();
         let p2p_only = self.is_p2p_only_metadata();
         let discover_movies = if p2p_only {
@@ -127,6 +817,16 @@ impl PearTube {
         } else {
             self.external_catalog.home_series.clone()
         };
+
+        if scope == HomeScope::Liked {
+            return column()
+                .pt(px(58.))
+                .pb_24()
+                .gap_6()
+                .child(self.render_home_scope_strip(cx))
+                .child(self.render_liked_songs_view(cx))
+                .into_any_element();
+        }
 
         let mut movies_and_series: Vec<VideoTile> = cat
             .movies
@@ -143,47 +843,56 @@ impl PearTube {
         };
         let albums_preview: Vec<AlbumTile> = cat.albums.iter().take(10).cloned().collect();
 
-        // Build up to 5 full-bleed hero carousel slides: Continue Watching -> Local Films -> Trending Cinema -> Active Album
+        let show_music = matches!(scope, HomeScope::All | HomeScope::Music);
+        let show_watch = matches!(scope, HomeScope::All | HomeScope::Watch);
+        let has_music_side = self.music_queue.has_list() || !cat.albums.is_empty();
+        let use_night_table = show_watch && show_music && !resume_videos.is_empty() && has_music_side;
+
+        // Build up to 5 full-bleed hero carousel slides when not using Night Table
         let mut hero_slides: Vec<HomeHeroSpotlight> = Vec::new();
-        if let Some(first) = resume_videos.first() {
-            let tile = movies_and_series
-                .iter()
-                .chain(cat.clips.iter())
-                .find(|t| t.items.iter().any(|i| i.entry.key == first.entry.key || i.entry.id == first.entry.id));
-            let title = if !first.entry.base_title.is_empty() {
-                first.entry.base_title.clone()
-            } else {
-                first.entry.title.clone()
-            };
-            let meta = format!("{} · {}", label(&first.entry), format_time_left(first.remaining_ms));
-            hero_slides.push(HomeHeroSpotlight::ContinueVideo {
-                entry: first.entry.clone(),
-                position_ms: first.position_ms,
-                ratio: first.ratio,
-                title,
-                meta,
-                tile_key: tile.map(|t| t.key.clone()),
-                imdb: tile.and_then(|t| t.imdb.clone()),
-            });
-        }
-        for tile in movies_and_series.iter().filter(|t| t.imdb.is_some()).take(2) {
-            if hero_slides.len() >= 5 {
-                break;
+        if show_watch && !use_night_table {
+            if let Some(first) = resume_videos.first() {
+                let tile = movies_and_series
+                    .iter()
+                    .chain(cat.clips.iter())
+                    .find(|t| t.items.iter().any(|i| i.entry.key == first.entry.key || i.entry.id == first.entry.id));
+                let title = if !first.entry.base_title.is_empty() {
+                    first.entry.base_title.clone()
+                } else {
+                    first.entry.title.clone()
+                };
+                let meta = format!("{} · {}", label(&first.entry), format_time_left(first.remaining_ms));
+                hero_slides.push(HomeHeroSpotlight::ContinueVideo {
+                    entry: first.entry.clone(),
+                    position_ms: first.position_ms,
+                    ratio: first.ratio,
+                    title,
+                    meta,
+                    tile_key: tile.map(|t| t.key.clone()),
+                    imdb: tile.and_then(|t| t.imdb.clone()),
+                });
             }
-            hero_slides.push(HomeHeroSpotlight::LocalVideo(tile.clone()));
-        }
-        if hero_slides.is_empty()
-            && let Some(first_local) = movies_and_series.first().or_else(|| cat.clips.first()).cloned()
-        {
-            hero_slides.push(HomeHeroSpotlight::LocalVideo(first_local));
-        }
-        for item in discover_movies.iter().take(4).chain(discover_series.iter().take(2)) {
-            if hero_slides.len() >= 5 {
-                break;
+            for tile in movies_and_series.iter().filter(|t| t.imdb.is_some()).take(2) {
+                if hero_slides.len() >= 5 {
+                    break;
+                }
+                hero_slides.push(HomeHeroSpotlight::LocalVideo(tile.clone()));
             }
-            hero_slides.push(HomeHeroSpotlight::DiscoverCinema(item.clone()));
+            if hero_slides.is_empty()
+                && let Some(first_local) = movies_and_series.first().or_else(|| cat.clips.first()).cloned()
+            {
+                hero_slides.push(HomeHeroSpotlight::LocalVideo(first_local));
+            }
+            for item in discover_movies.iter().take(4).chain(discover_series.iter().take(2)) {
+                if hero_slides.len() >= 5 {
+                    break;
+                }
+                hero_slides.push(HomeHeroSpotlight::DiscoverCinema(item.clone()));
+            }
         }
-        if hero_slides.is_empty() {
+        if hero_slides.is_empty() && !use_night_table && show_music && !show_watch {
+            // Music scope starts cleanly with Quick Grid + Quick Picks without a giant video hero.
+        } else if hero_slides.is_empty() && !use_night_table && show_music {
             let cur_key = self.music_queue.current().map(|t| t.album_key.clone());
             let active_alb = cur_key
                 .as_deref()
@@ -213,7 +922,18 @@ impl PearTube {
             .collect();
         let spotlight = hero_slides.into_iter().nth(active_slide_idx);
 
-        if spotlight.is_none() {
+        let has_any_content = !cat.is_empty()
+            || !self.liked_songs.is_empty()
+            || !self.recent_songs.is_empty()
+            || self.music_queue.has_list()
+            || !discover_movies.is_empty()
+            || !discover_series.is_empty()
+            || self
+                .discover_music
+                .as_ref()
+                .is_some_and(|d| !d.songs.is_empty() || !d.albums.is_empty());
+
+        if !has_any_content {
             if !p2p_only && self.external_catalog.home_loading {
                 return v_flex()
                     .w_full()
@@ -269,37 +989,64 @@ impl PearTube {
             .filter(|s| hero_imdb != Some(s.imdb_id.as_str()))
             .collect();
 
+        let has_porch = self.status.as_ref().is_some_and(|s| {
+            s.sources.len() > 1
+                || !s.discovered_sources.is_empty()
+                || (!s.sources.is_empty() && !self.entries.is_empty())
+        });
+        let has_quick_picks = !self.catalog.tracks.is_empty()
+            || (!p2p_only
+                && (self.discover_music_loading
+                    || self.discover_music.as_ref().is_some_and(|d| !d.songs.is_empty())));
+
         v_flex()
             .w_full()
             .pb_24()
-            .gap_8()
-            .when_some(spotlight, |root, sp| {
-                root.child(self.render_cinema_hero(sp, active_slide_idx, &slide_imdbs, cx))
+            .gap_6()
+            // Quiet top scope pills (`All · Music · Liked · Watch`) cleanly anchored across scopes
+            .child(column().pt(px(58.)).child(self.render_home_scope_strip(cx)))
+            // Wave 2 #3 Night Table (60/40 Cinema Seat + Audio Thread) when both cinema & music exist
+            .when(use_night_table, |root| {
+                if let Some(first_vid) = resume_videos.first() {
+                    root.child(column().child(self.render_night_table(first_vid, &movies_and_series, cx)))
+                } else {
+                    root
+                }
+            })
+            // Otherwise full-bleed Cinema Hero when Watch scope is active
+            .when(!use_night_table, |root| {
+                root.when_some(spotlight, |r, sp| {
+                    r.child(self.render_cinema_hero(sp, active_slide_idx, &slide_imdbs, cx))
+                })
             })
             .child(
                 column()
                     .gap_8()
-                    .when(!resume_videos.is_empty(), |col| {
-                        col.child(self.render_continue_watching_rail(&resume_videos, cx))
+                    // 3-4 Column Quick Grid (Liked Songs pinned first + recent plays + library albums)
+                    .when(show_music, |col| col.child(self.render_home_quick_grid(cx)))
+                    // Wave 2 #4 The Porch (`From People You Follow` — 1 equal slot per followed person)
+                    .when(has_porch, |col| col.child(self.render_home_channels_rail(cx)))
+                    // Music shelves: Listen Again, Compact Quick Picks (with Heart + Listen link), Albums
+                    .when(show_music && !self.recent_songs.is_empty(), |col| {
+                        col.child(self.render_listen_again_rail("home-rec", cx))
                     })
-                    .when(
-                        self.status.as_ref().is_some_and(|s| {
-                            s.sources.len() > 1
-                                || !s.discovered_sources.is_empty()
-                                || (!s.sources.is_empty() && !self.entries.is_empty())
-                        }),
-                        |col| col.child(self.render_home_channels_rail(cx)),
-                    )
-                    .when(!video_preview.is_empty(), |col| {
-                        col.child(self.render_home_videos(video_preview, show_clips_instead, cx))
+                    .when(show_music && has_quick_picks, |col| {
+                        col.child(self.render_quick_picks_section(false, true, 6, cx))
                     })
-                    .when(!albums_preview.is_empty(), |col| {
+                    .when(show_music && !albums_preview.is_empty(), |col| {
                         col.child(self.render_home_albums(albums_preview, cx))
                     })
-                    .when(!shelf_movies.is_empty(), |col| {
+                    // Video shelves cleanly separated from Music shelves
+                    .when(show_watch && !resume_videos.is_empty() && (!use_night_table || resume_videos.len() > 1), |col| {
+                        col.child(self.render_continue_watching_rail(&resume_videos, cx))
+                    })
+                    .when(show_watch && !video_preview.is_empty(), |col| {
+                        col.child(self.render_home_videos(video_preview, show_clips_instead, cx))
+                    })
+                    .when(show_watch && !shelf_movies.is_empty(), |col| {
                         col.child(self.render_cinema_browse_rail("Trending Movies", "home-tr-mov", &shelf_movies, cx))
                     })
-                    .when(!shelf_series.is_empty(), |col| {
+                    .when(show_watch && !shelf_series.is_empty(), |col| {
                         col.child(self.render_cinema_browse_rail("Popular TV Shows", "home-pop-tv", &shelf_series, cx))
                     }),
             )
@@ -662,6 +1409,9 @@ impl PearTube {
             })
     }
 
+    /// Wave 2 #4 — The Porch (`From People You Follow`): uniform-baseline gallery giving
+    /// every followed person exactly one equal slot ordered deterministically by latest drop
+    /// (`Name · N albums`), with zero background per-file swarm probes (Law 5 & Law 6).
     fn render_home_channels_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sources = self
             .status
@@ -674,6 +1424,73 @@ impl PearTube {
             .map(|s| s.discovered_sources.clone())
             .unwrap_or_default();
 
+        let followed_only: Vec<_> = sources
+            .iter()
+            .filter(|s| !s.primary && !s.writable)
+            .cloned()
+            .collect();
+        let display_sources = if !followed_only.is_empty() {
+            followed_only
+        } else {
+            sources
+        };
+        let heading = if display_sources.iter().any(|s| !s.primary && !s.writable) {
+            "From People You Follow"
+        } else {
+            "Channels & Libraries"
+        };
+
+        // Deterministic latest-drop ordering strictly from synced metadata (zero per-file probes).
+        let mut slots: Vec<(usize, String, String, usize, usize, Option<AlbumTile>, Option<VideoTile>)> =
+            display_sources
+                .into_iter()
+                .map(|src| {
+                    let name = self.channel_display_name(&src.key);
+                    let latest_pos = self
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, e)| e.source.eq_ignore_ascii_case(&src.key))
+                        .map(|(i, _)| i + 1)
+                        .unwrap_or(0);
+                    let src_albums: Vec<AlbumTile> = self
+                        .catalog
+                        .albums
+                        .iter()
+                        .filter(|a| {
+                            a.items
+                                .iter()
+                                .any(|it| it.entry.source.eq_ignore_ascii_case(&src.key))
+                        })
+                        .cloned()
+                        .collect();
+                    let src_videos: Vec<VideoTile> = self
+                        .catalog
+                        .movies
+                        .iter()
+                        .chain(self.catalog.series.iter())
+                        .chain(self.catalog.clips.iter())
+                        .filter(|v| {
+                            v.items
+                                .iter()
+                                .any(|it| it.entry.source.eq_ignore_ascii_case(&src.key))
+                        })
+                        .cloned()
+                        .collect();
+                    let album_count = src_albums.len();
+                    let video_count = src_videos.len();
+                    let feat_album = src_albums.into_iter().next();
+                    let feat_video = src_videos.into_iter().next();
+                    (latest_pos, src.key, name, album_count, video_count, feat_album, feat_video)
+                })
+                .collect();
+        slots.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| (b.3 + b.4).cmp(&(a.3 + a.4)))
+                .then_with(|| a.2.to_lowercase().cmp(&b.2.to_lowercase()))
+        });
+
         v_flex()
             .gap_3()
             .child(
@@ -685,13 +1502,13 @@ impl PearTube {
                             .text_lg()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(PEARL))
-                            .child("Channels & Libraries"),
+                            .child(heading),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("Explore any user's movies, shows, videos & music"),
+                            .child("One slot per person · ordered by latest drop"),
                     ),
             )
             .child(
@@ -699,75 +1516,131 @@ impl PearTube {
                     .id("home-channels-rail")
                     .w_full()
                     .overflow_x_scroll()
-                    .gap_3()
+                    .gap_4()
                     .pb_2()
-                    .children(sources.into_iter().enumerate().map(|(i, src)| {
-                        let name = self.channel_display_name(&src.key);
-                        let sk = src.key.clone();
-                        let count = self
-                            .entries
-                            .iter()
-                            .filter(|e| e.source.eq_ignore_ascii_case(&src.key))
-                            .count();
-                        let seed = sleeve_hash(&src.key);
-                        let hue = (seed % 360) as f32 / 360.0;
-                        let role = if src.primary || src.writable { "Your library" } else { "Followed" };
-
-                        h_flex()
-                            .id(SharedString::from(format!("home-ch-{i}")))
-                            .flex_none()
-                            .w(px(236.))
-                            .items_center()
-                            .gap_3()
-                            .p_3()
-                            .rounded(px(16.))
-                            .bg(hsla(0., 0., 1., 0.04))
-                            .border_1()
-                            .border_color(hsla(0., 0., 1., 0.09))
-                            .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(hsla(0., 0., 1., 0.09))
-                                    .border_color(hsla(256. / 360., 0.85, 0.74, 0.40))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_channel_library(sk.clone(), cx);
-                            }))
-                            .child(
+                    .children(slots.into_iter().enumerate().map(
+                        |(i, (_, sk, name, album_count, video_count, feat_album, feat_video))| {
+                            let seed = sleeve_hash(&sk);
+                            let hue = (seed % 360) as f32 / 360.0;
+                            let summary = match (album_count, video_count) {
+                                (a, 0) if a > 0 => plural(a, "album", "albums"),
+                                (0, v) if v > 0 => plural(v, "title", "titles"),
+                                (a, v) if a > 0 && v > 0 => {
+                                    format!("{} · {}", plural(a, "album", "albums"), plural(v, "title", "titles"))
+                                }
+                                _ => "Empty channel".to_string(),
+                            };
+                            let drop_label = feat_album
+                                .as_ref()
+                                .map(|a| if a.album.is_empty() { a.title.clone() } else { a.album.clone() })
+                                .or_else(|| feat_video.as_ref().map(|v| v.title.clone()))
+                                .unwrap_or_else(|| name.clone());
+                            let preview_art: AnyElement = if let Some(ref alb) = feat_album {
+                                let cover = self.album_cover(&alb.artist, &alb.album);
                                 div()
-                                    .flex_none()
-                                    .size(px(44.))
-                                    .rounded(px(99.))
-                                    .bg(hsla(hue, 0.56, 0.34, 1.0))
+                                    .relative()
+                                    .w_full()
+                                    .h(px(124.))
+                                    .bg(rgb(BG))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_sm()
+                                    .overflow_hidden()
+                                    .child(album_sleeve_with_cover(
+                                        alb.hue,
+                                        alb.seed,
+                                        &alb.monogram,
+                                        cover,
+                                        104.,
+                                    ))
+                                    .into_any_element()
+                            } else if let Some(ref vid) = feat_video {
+                                let art = self
+                                    .video_backdrop_image(vid.imdb.as_deref())
+                                    .or_else(|| self.video_poster_image(vid));
+                                video_art_with_poster(&vid.title, None, art, 232., 124.).into_any_element()
+                            } else {
+                                div()
+                                    .w_full()
+                                    .h(px(124.))
+                                    .bg(linear_gradient(
+                                        145.,
+                                        linear_color_stop(hsla(hue, 0.45, 0.20, 0.72), 0.0),
+                                        linear_color_stop(rgb(BG), 1.0),
+                                    ))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_2xl()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(PEARL))
-                                    .child(monogram(&name)),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(PEARL))
-                                            .truncate()
-                                            .child(name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(DIM))
-                                            .truncate()
-                                            .child(format!("{role} · {}", plural(count, "item", "items"))),
-                                    ),
-                            )
-                    }))
+                                    .text_color(hsla(0., 0., 1., 0.65))
+                                    .child(monogram(&name))
+                                    .into_any_element()
+                            };
+
+                            v_flex()
+                                .id(SharedString::from(format!("home-ch-{i}")))
+                                .flex_none()
+                                .w(px(232.))
+                                .rounded(px(16.))
+                                .overflow_hidden()
+                                .bg(hsla(0., 0., 1., 0.03))
+                                .border_1()
+                                .border_color(optical_hairline_color())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(hsla(0., 0., 1., 0.07))
+                                        .border_color(hsla(256. / 360., 0.85, 0.74, 0.40))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_channel_library(sk.clone(), cx);
+                                }))
+                                .child(preview_art)
+                                .child(
+                                    h_flex()
+                                        .p_3()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(34.))
+                                                .rounded(px(99.))
+                                                .bg(hsla(hue, 0.56, 0.34, 1.0))
+                                                .border_1()
+                                                .border_color(optical_hairline_color())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(PEARL))
+                                                .child(monogram(&name)),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(PEARL))
+                                                        .truncate()
+                                                        .child(format!("{name} · {summary}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(DIM))
+                                                        .truncate()
+                                                        .child(drop_label),
+                                                ),
+                                        ),
+                                )
+                        },
+                    ))
                     .children(discovered.into_iter().enumerate().map(|(i, disc)| {
                         let title = if disc.title.trim().is_empty() {
                             self.channel_display_name(&disc.key)
@@ -777,14 +1650,12 @@ impl PearTube {
                         let key_follow = disc.key.clone();
                         let seed = sleeve_hash(&disc.key);
                         let hue = (seed % 360) as f32 / 360.0;
-                        h_flex()
+                        v_flex()
                             .id(SharedString::from(format!("home-disc-ch-{i}")))
                             .flex_none()
-                            .w(px(236.))
-                            .items_center()
-                            .gap_3()
-                            .p_3()
+                            .w(px(232.))
                             .rounded(px(16.))
+                            .overflow_hidden()
                             .bg(hsla(156. / 360., 0.50, 0.14, 0.24))
                             .border_1()
                             .border_color(hsla(156. / 360., 0.65, 0.45, 0.32))
@@ -796,22 +1667,24 @@ impl PearTube {
                             }))
                             .child(
                                 div()
-                                    .flex_none()
-                                    .size(px(44.))
-                                    .rounded(px(99.))
-                                    .bg(hsla(hue, 0.56, 0.34, 1.0))
+                                    .w_full()
+                                    .h(px(124.))
+                                    .bg(linear_gradient(
+                                        145.,
+                                        linear_color_stop(hsla(hue, 0.45, 0.24, 0.60), 0.0),
+                                        linear_color_stop(rgb(BG), 1.0),
+                                    ))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_sm()
+                                    .text_2xl()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(PEARL))
                                     .child(monogram(&title)),
                             )
                             .child(
                                 v_flex()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .p_3()
                                     .gap_0p5()
                                     .child(
                                         div()

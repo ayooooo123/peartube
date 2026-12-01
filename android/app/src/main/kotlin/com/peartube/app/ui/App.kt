@@ -36,6 +36,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -380,9 +382,12 @@ fun App(model: AppModel, player: PlayerHost) {
                                             menuBadgeActive = hasCastRemote || activeTransferCount > 0,
                                             onSelect = { model.selectRoom(it) },
                                             onOpenMenu = { showMenu = true },
-                                            onLongPressHome = { showHood = true },
-                                            onLongPressDiscover = { model.selectRoom(Room.Search, focusSearch = true) },
-                                            onLongPressLibrary = { model.openAddSheet() },
+                                            onOpenLiked = { model.pushScreen(Screen.LikedSongs) },
+                                            onOpenAdd = { model.openAddSheet() },
+                                            onOpenCast = { model.openCastSheet() },
+                                            onOpenHood = { showHood = true },
+                                            onOpenSettings = { model.pushScreen(Screen.Settings) },
+                                            onFocusSearch = { model.selectRoom(Room.Search, focusSearch = true) },
                                         )
                                     }
                                 }
@@ -1126,9 +1131,16 @@ private val DOCK_TABS = listOf(
     DockRoomTab(Room.Search, "Find", SearchIcon),
 )
 
+private data class TabQuickAction(
+    val label: String,
+    val icon: ImageVector,
+    val onClick: () -> Unit,
+)
+
 /**
  * Floating 4-tab spatial full-capsule bottom dock matching iOS LUMEN v2:
- * Home | Watch | Listen | Find + detached Menu circle
+ * Home | Watch | Listen | Find + detached Menu circle, with Prototype 1 quasimodal
+ * long-press quick menus blooming directly above each tab.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -1137,11 +1149,16 @@ private fun BottomRoomsBar(
     menuBadgeActive: Boolean,
     onSelect: (Room) -> Unit,
     onOpenMenu: () -> Unit,
-    onLongPressHome: () -> Unit,
-    onLongPressDiscover: () -> Unit,
-    onLongPressLibrary: () -> Unit,
+    onOpenLiked: () -> Unit,
+    onOpenAdd: () -> Unit,
+    onOpenCast: () -> Unit,
+    onOpenHood: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onFocusSearch: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
+    var menuTab by remember { mutableStateOf<Room?>(null) }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1168,52 +1185,105 @@ private fun BottomRoomsBar(
                     else -> current == tab.room
                 }
                 val tint = if (isSelected) Pearl else Dim
-                Column(
+                val actions = when (tab.room) {
+                    Room.Home -> listOf(
+                        TabQuickAction("Liked Songs", HeartFilledIcon, onOpenLiked),
+                        TabQuickAction("Swarm status", ShareIcon, onOpenHood),
+                        TabQuickAction("Settings", SettingsIcon, onOpenSettings),
+                    )
+                    Room.Watch -> listOf(
+                        TabQuickAction("Watch cinema", WatchIcon) { onSelect(Room.Watch) },
+                        TabQuickAction("Cast to TV", TvIcon, onOpenCast),
+                        TabQuickAction("Add link", AddIcon, onOpenAdd),
+                    )
+                    Room.Listen -> listOf(
+                        TabQuickAction("Liked Songs", HeartFilledIcon, onOpenLiked),
+                        TabQuickAction("Listen hub", ListenIcon) { onSelect(Room.Listen) },
+                        TabQuickAction("Add music", AddIcon, onOpenAdd),
+                    )
+                    Room.Search -> listOf(
+                        TabQuickAction("Find media", SearchIcon, onFocusSearch),
+                        TabQuickAction("Add link", AddIcon, onOpenAdd),
+                        TabQuickAction("Cast to TV", TvIcon, onOpenCast),
+                    )
+                    else -> emptyList()
+                }
+                Box(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxHeight()
-                        .clip(PillShape)
-                        .background(if (isSelected) GlassHighlight else Color.Transparent)
-                        .semantics {
-                            role = Role.Tab
-                            selected = isSelected
-                        }
-                        .combinedClickable(
-                            onClick = {
-                                if (!isSelected) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                }
-                                onSelect(tab.room)
-                            },
-                            onLongClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                when (tab.room) {
-                                    Room.Home -> onLongPressHome()
-                                    Room.Search -> onLongPressDiscover()
-                                    Room.Watch -> onLongPressLibrary()
-                                    else -> {}
-                                }
-                            },
-                        )
-                        .padding(vertical = 3.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
+                        .fillMaxHeight(),
                 ) {
-                    Icon(
-                        imageVector = tab.icon,
-                        contentDescription = null,
-                        tint = tint,
-                        modifier = Modifier.size(19.dp),
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = tab.label,
-                        color = tint,
-                        fontSize = 10.sp,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(PillShape)
+                            .background(if (isSelected) GlassHighlight else Color.Transparent)
+                            .semantics {
+                                role = Role.Tab
+                                selected = isSelected
+                            }
+                            .combinedClickable(
+                                onClick = {
+                                    if (!isSelected) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    onSelect(tab.room)
+                                },
+                                onLongClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    menuTab = tab.room
+                                },
+                            )
+                            .padding(vertical = 3.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            imageVector = tab.icon,
+                            contentDescription = null,
+                            tint = tint,
+                            modifier = Modifier.size(19.dp),
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = tab.label,
+                            color = tint,
+                            fontSize = 10.sp,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuTab == tab.room && actions.isNotEmpty(),
+                        onDismissRequest = { menuTab = null },
+                        containerColor = FloatingDockBg,
+                    ) {
+                        actions.forEach { act ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = act.label,
+                                        color = Ink,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = act.icon,
+                                        contentDescription = null,
+                                        tint = Pearl,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                },
+                                onClick = {
+                                    menuTab = null
+                                    act.onClick()
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }

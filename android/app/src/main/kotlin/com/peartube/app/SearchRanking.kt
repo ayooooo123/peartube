@@ -486,10 +486,15 @@ object SearchRanking {
         if (isTopic) bonus -= 34.0
         if (isFan) bonus -= 16.0
 
+        val nonYtSource = suggestion.source.lowercase(Locale.ROOT) in setOf("rumble", "odysee", "peertube")
         if (subs >= 1_000L) {
             bonus += (ln(subs.toDouble() / 1_000.0 + 1.0) * 3.0).coerceAtMost(20.0)
         } else if (subs > 0L) {
             bonus -= 16.0
+        } else if (nonYtSource && !isTopic && !isFan) {
+            // Non-YouTube platforms (e.g. Rumble oEmbed) do not expose subscriber counts;
+            // do not penalize official non-fan creator channels for absent count metadata.
+            bonus += 12.0
         } else if (!suggestion.verified && !followed) {
             bonus -= 6.0
         }

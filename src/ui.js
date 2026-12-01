@@ -205,9 +205,9 @@ export const page = `<!doctype html>
   .chip .count { opacity: .7; font-size: 12px; font-variant-numeric: tabular-nums; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 24px 16px; }
   .tile { display: flex; flex-direction: column; gap: 2px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; }
-  .tile .poster { width: 100%; height: auto; aspect-ratio: 2 / 3; border-radius: var(--r-card); font-size: 40px; margin-bottom: 8px; background: linear-gradient(160deg, var(--raised), var(--line)); box-shadow: 0 10px 24px rgba(0,0,0,.35); transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease); }
+  .tile .poster { width: 100%; height: auto; aspect-ratio: 2 / 3; border-radius: var(--r-card); font-size: 40px; margin-bottom: 8px; background: linear-gradient(160deg, var(--raised), var(--line)); box-shadow: var(--frame-optical); transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease); }
   .grid > .empty { grid-column: 1 / -1; }
-  .tile:hover .poster { transform: translateY(-4px); box-shadow: 0 22px 44px rgba(0,0,0,.45), 0 0 0 1px color-mix(in srgb, var(--ring) 35%, transparent); }
+  .tile:hover .poster { transform: translateY(-3px); box-shadow: var(--frame-optical), 0 0 0 1px color-mix(in srgb, var(--ring) 45%, transparent); }
   .tile:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; border-radius: var(--r-card); }
   .tile:focus-visible .poster { transform: translateY(-4px); }
   .tile-title { font-weight: 600; font-size: 14px; line-height: 1.3; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
@@ -242,10 +242,10 @@ export const page = `<!doctype html>
   /* ==== A page of its own: one album, one artist, one title. The art stays in view beside what it is about. ==== */
   .page-bar { display: flex; margin: 0 0 10px -8px; }
   .page { display: grid; grid-template-columns: 300px minmax(0, 860px); column-gap: 32px; align-items: start; }
-  .page-art { grid-column: 1; grid-row: 1 / span 3; position: sticky; top: 88px; }
-  .page-head, .page-acts, .page-body { grid-column: 2; min-width: 0; }
+  .page-art { grid-column: 1; grid-row: 1 / span 4; position: sticky; top: 88px; }
+  .page-head, .page-acts, .prov-wrap, .page-body { grid-column: 2; min-width: 0; }
   .page.wide { grid-template-columns: minmax(0, 1fr); }
-  .page.wide .page-head, .page.wide .page-acts, .page.wide .page-body { grid-column: 1; }
+  .page.wide .page-head, .page.wide .page-acts, .page.wide .prov-wrap, .page.wide .page-body { grid-column: 1; }
   .page-acts { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 18px 0 6px; }
   .page-acts .btn.primary { min-width: 128px; }
   .page-body { padding-top: 14px; }
@@ -268,8 +268,8 @@ export const page = `<!doctype html>
   .wide-art > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
   .wide-art .letter { font-weight: 800; font-size: 34px; color: var(--dim); }
   .wide-grid { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
-  .tile.wide .wide-art { margin-bottom: 8px; transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease); }
-  .tile.wide:hover .wide-art { transform: translateY(-4px); box-shadow: 0 22px 44px rgba(0,0,0,.45); }
+  .tile.wide .wide-art { margin-bottom: 8px; box-shadow: var(--frame-optical); transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease); }
+  .tile.wide:hover .wide-art { transform: translateY(-3px); box-shadow: var(--frame-optical), 0 0 0 1px color-mix(in srgb, var(--ring) 45%, transparent); }
   .tile.wide:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; border-radius: var(--r-card); }
   .tile.wide:focus-visible .wide-art { transform: translateY(-4px); }
   a.tile { color: inherit; text-decoration: none; }
@@ -450,7 +450,7 @@ export const page = `<!doctype html>
     .keep-row .keep-art.square { width: 64px; }
     .page { grid-template-columns: 112px minmax(0, 1fr); column-gap: 14px; }
     .page-art { grid-row: 1; position: static; }
-    .page-acts, .page-body { grid-column: 1 / -1; }
+    .page-acts, .prov-wrap, .page-body { grid-column: 1 / -1; }
     .page-acts .btn.primary { flex: 1; }
     .page-title.big { font-size: 22px; }
     .wide-grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
@@ -517,9 +517,10 @@ export const page = `<!doctype html>
   #npSeek:hover::-webkit-slider-thumb, #npSeek:focus-visible::-webkit-slider-thumb { opacity: 1; }
   .np-info, .np-ctl, .np-centre, .np-side, .np-vol, .nq-head, .fp-times { display: flex; align-items: center; }
   .np-info { min-width: 0; gap: 12px; }
-  .np-art { display: block; flex: none; width: 46px; height: 46px; border-radius: 6px; overflow: hidden; }
-  .np-art:hover { filter: brightness(1.12); }
+  .np-art { position: relative; display: block; flex: none; width: 46px; height: 46px; border-radius: 6px; overflow: hidden; box-shadow: var(--frame-optical); }
+  .np-art:hover { filter: brightness(1.08); }
   .np-art .sleeve, .fp-art .sleeve { width: 100%; height: 100%; border-radius: inherit; box-shadow: none; }
+  .np-art .sleeve::after, .fp-art .sleeve::after { display: none; }
   .np-art .sleeve-mono { font-size: 18px; }
   .np-text, .fp-caption, .fp-record, .fp-list { min-width: 0; }
   .np-title, .np-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -550,7 +551,7 @@ export const page = `<!doctype html>
   .fp-close { margin: 0 0 16px; }
   .fp-layout { display: grid; grid-template-columns: minmax(240px, min(34%,420px)) minmax(0,1fr); gap: clamp(24px,5vw,72px); }
   .fp-record { align-self: start; }
-  .fp-art { aspect-ratio: 1; width: 100%; overflow: hidden; border-radius: var(--r-control); }
+  .fp-art { position: relative; aspect-ratio: 1; width: 100%; max-width: 480px; overflow: hidden; border-radius: var(--r-control); box-shadow: var(--frame-optical); }
   .fp-art .sleeve-mono { font-size: clamp(32px,9vw,120px); }
   .fp-caption { margin: 16px 0; }
   .fp-caption h2, .fp-head h2 { margin: 4px 0; line-height: 1.15; overflow-wrap: anywhere; }
@@ -637,7 +638,7 @@ export const page = `<!doctype html>
     #playerModal.mini { right: 12px; bottom: calc(12px + var(--nav-h)); }
   }
   /* ==== Music: sleeves, the album grid, artists and track rows ==== */
-  .sleeve { position: relative; flex: none; width: 64px; height: 64px; border-radius: 8px; display: flex; align-items: center; justify-content: center; overflow: hidden; color: rgba(255,255,255,.95); box-shadow: inset 0 0 0 1px rgba(255,255,255,.1), 0 1px 3px rgba(0,0,0,.18); }
+  .sleeve { position: relative; flex: none; width: 64px; height: 64px; border-radius: 8px; display: flex; align-items: center; justify-content: center; overflow: hidden; color: rgba(255,255,255,.95); box-shadow: var(--frame-optical); }
   .sleeve-mono { font-weight: 800; font-size: 24px; letter-spacing: -0.03em; line-height: 1; text-shadow: 0 2px 12px rgba(0,0,0,.28); }
   .sleeve-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
   .shelf { display: flex; flex-direction: column; gap: 28px; }
@@ -647,18 +648,12 @@ export const page = `<!doctype html>
   .album-open { display: flex; flex-direction: column; gap: 2px; min-width: 0; color: inherit; text-decoration: none; }
   .album-open .sleeve { width: 100%; height: auto; aspect-ratio: 1; border-radius: var(--r-card); margin-bottom: 8px; transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease); }
   .album-open .sleeve-mono { font-size: 44px; }
-  .album-open:hover .sleeve { transform: translateY(-4px); box-shadow: inset 0 0 0 1px rgba(255,255,255,.1), 0 22px 44px rgba(0,0,0,.45); }
+  .album-open:hover .sleeve { transform: translateY(-3px); box-shadow: var(--frame-optical), 0 0 0 1px color-mix(in srgb, var(--ring) 45%, transparent); }
   .album-open:focus-visible { outline: 2px solid var(--ring); outline-offset: 4px; border-radius: var(--r-card); }
   .album-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .album-name { font-weight: 600; font-size: 14px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .album-artist { color: var(--dim); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  /* The cover is square, so its height is the card's own width. A percentage top margin resolves against that
-     width, which hangs the play button over the bottom of the art without measuring anything. */
-  .album-play { position: absolute; right: 8px; top: 0; margin-top: calc(100% - 52px); width: 40px; height: 40px; padding: 0; border-radius: 50%; border: 1px solid var(--line); background: var(--raised); color: var(--text); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; opacity: 0; transition: opacity var(--t-fast) var(--ease), background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
-  .album-play .btn-ic svg { width: 18px; height: 18px; }
-  .album-card:hover .album-play, .album-play:focus-visible, .album-play:has(.btn-ic.on) { opacity: 1; }
-  .album-play:hover, .album-play:has(.btn-ic.on) { background: var(--brand); border-color: var(--brand); color: var(--on-brand); }
-  @media (hover: none) { .album-play { opacity: 1; } }
+  /* Law 1: bare optical framing with no resting corner play badges over artwork. */
   .artist-card { display: flex; flex-direction: column; gap: 2px; min-width: 0; color: inherit; text-decoration: none; }
   .stack { position: relative; display: block; width: 100%; aspect-ratio: 1; margin-bottom: 8px; }
   .stack .sleeve { position: absolute; width: 84%; height: 84%; border-radius: var(--r-card); transition: transform var(--t-base) var(--ease); }
@@ -669,7 +664,7 @@ export const page = `<!doctype html>
   .artist-card:hover .l0 { transform: translateY(-4px); }
   .artist-card:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; border-radius: var(--r-card); }
   .artist-card:focus-visible .stack { transform: translateY(-4px); }
-  .sleeve.xl { width: 100%; height: auto; aspect-ratio: 1; border-radius: var(--r-panel); box-shadow: inset 0 0 0 1px rgba(255,255,255,.1), 0 24px 50px rgba(0,0,0,.34); }
+  .sleeve.xl { width: 100%; height: auto; aspect-ratio: 1; border-radius: var(--r-panel); box-shadow: var(--frame-optical); }
   .sleeve.xl .sleeve-mono { font-size: 84px; }
   .disc-head { font-size: 12px; font-weight: 700; color: var(--dim); margin: 18px 0 6px; }
   .rows.tracks .row-item { gap: 12px; padding: 6px 8px; border-top: 0; border-radius: var(--r-control); cursor: pointer; }
@@ -686,7 +681,7 @@ export const page = `<!doctype html>
   .rows.tracks .row-item:hover .track-play, .rows.tracks .row-item.now .track-play { color: var(--text); background: transparent; }
   .rows.tracks .row-item.now .track-play { color: var(--ring); }
   /* A track away from its album: the name is the button, and the play sign stands quietly in front of it. */
-  .rows.tracks.flat .row-item { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr) minmax(0, 1.2fr) auto; gap: 12px; align-items: center; padding: 0 8px; }
+  .rows.tracks.flat .row-item { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr) minmax(0, 1.2fr) 36px auto; gap: 12px; align-items: center; padding: 0 8px; }
   .rows.tracks .track-play.flat { width: auto; height: auto; min-height: 42px; justify-content: flex-start; gap: 10px; padding: 0; color: var(--text); font-size: 14.5px; }
   .rows.tracks .track-play.flat svg { flex: none; }
   .rows.tracks.flat .track-play .i-play { display: block; opacity: .5; }
@@ -709,7 +704,7 @@ export const page = `<!doctype html>
     .sleeve.xl { border-radius: var(--r-card); }
     .sleeve.xl .sleeve-mono { font-size: 40px; }
     .rows.tracks .row-item { gap: 8px; padding: 6px 4px; }
-    .rows.tracks.flat .row-item { grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) auto; padding: 0 4px; }
+    .rows.tracks.flat .row-item { grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) 36px auto; padding: 0 4px; }
     .rows.tracks.flat .track-by { display: none; }
   }
   /* Home shows one line of each room: the tiles that do not fit are left out, not wrapped or cut. These rules
@@ -944,7 +939,7 @@ export const page = `<!doctype html>
   .top-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .top-acts .btn { min-height: 42px; padding: 0 18px; border-radius: 12px; }
   .tracks-tbl { border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); overflow: hidden; }
-  .tracks-thead, .tracks-trow { display: grid; grid-template-columns: 44px minmax(180px, 2.2fr) minmax(120px, 1.3fr) minmax(120px, 1.3fr) minmax(110px, 1fr) 84px 66px 40px; align-items: center; gap: 8px; padding: 0 12px; }
+  .tracks-thead, .tracks-trow { display: grid; grid-template-columns: 44px minmax(180px, 2.2fr) minmax(120px, 1.3fr) minmax(120px, 1.3fr) minmax(110px, 1fr) 84px 66px 36px 40px; align-items: center; gap: 8px; padding: 0 12px; }
   .tracks-thead { min-height: 40px; border-bottom: 1px solid var(--line); color: var(--dim); font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
   .tracks-trow { position: relative; min-height: 48px; border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent); }
   .tracks-trow > :not(.row-hit) { position: relative; z-index: 1; pointer-events: none; }
@@ -1037,11 +1032,153 @@ export const page = `<!doctype html>
     .home-collage { grid-template-columns: repeat(2, 58px); gap: 6px; right: 12px; top: 12px; }
     .home-collage .sleeve, .home-collage img { width: 58px; height: 58px; }
     .tracks-thead { display: none; }
-    .tracks-trow { grid-template-columns: minmax(0, 1fr) 44px; padding: 6px 10px; }
+    .tracks-trow { grid-template-columns: minmax(0, 1fr) 36px 44px; padding: 6px 10px; }
     .tracks-trow .c-hide-sm { display: none; }
     .cover-card { grid-template-columns: 1fr; }
   }
   /* ==== end Sketch sync ==== */
+  /* ==== Socratic Craft: Optical Frame (Law 1), Liked Songs & Hearts, Calm Provenance, The Porch, Signal-Weave Scrubber ==== */
+  :root {
+    --frame-edge: rgba(140, 145, 160, 0.18);
+    --frame-optical: inset 0 0 0 1px rgba(140, 145, 160, 0.18), inset 0 1px 0 0 rgba(255, 255, 255, 0.14), inset 0 -1px 0 0 rgba(235, 235, 235, 0.05);
+  }
+  html[data-theme='light'] {
+    --frame-edge: rgba(13, 16, 22, 0.10);
+    --frame-optical: inset 0 0 0 1px rgba(13, 16, 22, 0.10);
+  }
+  @media (prefers-color-scheme: light) {
+    html[data-theme='system'], html:not([data-theme]) {
+      --frame-edge: rgba(13, 16, 22, 0.10);
+      --frame-optical: inset 0 0 0 1px rgba(13, 16, 22, 0.10);
+    }
+  }
+  /* Crisp 1px bidirectional optical hairline rendered above full-bleed artwork images. */
+  .sleeve::after, .wide-art::after, .np-art::after, .fp-art::after, .porch-art::after, .liked-pin-art::after {
+    content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: 2; box-shadow: var(--frame-optical);
+  }
+  img.poster { outline: 1px solid var(--frame-edge); outline-offset: -1px; }
+  .poster.gen { box-shadow: var(--frame-optical); }
+  .title-page .page-art .poster { box-shadow: var(--frame-optical); }
+  /* 1-tap tactile Heart button everywhere */
+  .heart-btn { flex: none; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--dim); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease), background var(--t-fast) var(--ease), opacity var(--t-fast) var(--ease); }
+  .heart-btn svg { width: 18px; height: 18px; display: block; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; transition: transform var(--t-fast) var(--ease), fill var(--t-fast) var(--ease), stroke var(--t-fast) var(--ease); }
+  .heart-btn:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+  .heart-btn:active { transform: scale(.88); }
+  .heart-btn[aria-pressed='true'] { color: var(--brand); }
+  .heart-btn[aria-pressed='true'] svg { fill: var(--brand); stroke: var(--brand); }
+  .heart-btn.pop svg { animation: heartPop 220ms var(--ease); }
+  @keyframes heartPop { 0% { transform: scale(1); } 45% { transform: scale(1.28); } 100% { transform: scale(1); } }
+  @media (prefers-reduced-motion: reduce) { .heart-btn.pop svg { animation: none; } }
+  .rows.tracks .heart-btn, .tracks-trow .heart-btn { opacity: .55; }
+  .rows.tracks .row-item:hover .heart-btn, .tracks-trow:hover .heart-btn, .heart-btn:focus-visible, .heart-btn[aria-pressed='true'] { opacity: 1; }
+  @media (hover: none) { .rows.tracks .heart-btn, .tracks-trow .heart-btn { opacity: 1; } }
+  .np-info .heart-btn { width: 36px; height: 36px; margin-left: 2px; }
+  .fp-title-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .fp-title-row h2 { flex: 1; min-width: 0; }
+  .fp-title-row .heart-btn { width: 40px; height: 40px; margin-top: 2px; }
+  /* Non-blocking Undo toast */
+  #toast.has-act { display: inline-flex; align-items: center; gap: 12px; }
+  .toast-act { border: 0; background: transparent; color: var(--brand-hover); font: inherit; font-weight: 700; padding: 2px 6px; border-radius: 6px; cursor: pointer; }
+  html[data-theme='light'] .toast-act { color: #c4b5fd; }
+  .toast-act:hover { text-decoration: underline; }
+  /* Pinned Liked Songs tile on Home */
+  .home-pinned { margin-bottom: 32px; }
+  .liked-pin { display: flex; align-items: center; gap: 14px; max-width: 440px; padding: 10px 14px 10px 10px; border-radius: var(--r-card); background: var(--surface); border: 1px solid var(--line); transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
+  .liked-pin:hover { border-color: color-mix(in srgb, var(--brand) 48%, var(--line)); background: var(--raised); }
+  .liked-pin-link { flex: 1; min-width: 0; display: flex; align-items: center; gap: 14px; color: inherit; text-decoration: none; }
+  .liked-pin-art { position: relative; flex: none; width: 52px; height: 52px; border-radius: 10px; overflow: hidden; display: flex; align-items: center; justify-content: center; background: linear-gradient(145deg, color-mix(in srgb, var(--brand) 88%, #fff 12%), color-mix(in srgb, var(--brand) 42%, #0a0b12)); color: #fff; }
+  .liked-pin-art svg { width: 24px; height: 24px; fill: currentColor; }
+  .liked-pin-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .liked-pin-title { font-weight: 700; font-size: 15px; line-height: 1.25; }
+  .liked-pin-sub { color: var(--dim); font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .liked-pin-play { flex: none; width: 38px; height: 38px; padding: 0; border-radius: 50%; border: 0; background: var(--pearl); color: var(--pearl-ink); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: transform var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
+  .liked-pin-play:hover { background: #fff; }
+  .liked-pin-play:active { transform: scale(.94); }
+  .liked-pin-play svg { width: 16px; height: 16px; fill: currentColor; }
+  /* Calm Provenance Truth Line & 3-row disclosure panel (Wave 1 #1) */
+  .prov-wrap { margin: 2px 0 6px; }
+  .prov-trigger { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 4px 0; border: 0; background: transparent; color: var(--dim); font: inherit; font-size: 12.5px; font-weight: 500; font-variant-numeric: tabular-nums; cursor: pointer; text-align: left; transition: color var(--t-fast) var(--ease); }
+  .prov-trigger:hover { color: var(--text); }
+  .prov-chev { display: inline-block; font-size: 11px; transition: transform var(--t-fast) var(--ease); opacity: .78; }
+  .prov-trigger[aria-expanded='true'] .prov-chev { transform: rotate(180deg); }
+  .prov-panel { margin: 2px 0 8px; padding: 10px 14px; border-radius: var(--r-control); background: var(--surface); border: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; max-width: 520px; }
+  .prov-row { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; font-size: 12.5px; line-height: 1.4; }
+  .prov-row .pk { color: var(--dim); flex: none; }
+  .prov-row .pv { color: var(--text); font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  /* The Porch: From people you follow (Wave 2 #4) */
+  .home-porch { margin-bottom: 36px; }
+  .porch-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
+  .porch-slot { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border-radius: var(--r-card); background: var(--surface); border: 1px solid var(--line); color: inherit; text-decoration: none; min-width: 0; transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
+  .porch-slot:hover { border-color: color-mix(in srgb, var(--dim) 45%, var(--line)); background: var(--raised); transform: translateY(-2px); }
+  .porch-slot:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  .porch-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .porch-who { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 700; color: var(--dim); letter-spacing: .01em; }
+  .porch-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: hsl(var(--hue, 258) 65% 60%); }
+  .porch-title { font-weight: 650; font-size: 15px; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .porch-meta { color: var(--dim); font-size: 12.5px; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .porch-art { position: relative; flex: none; width: 96px; height: 84px; border-radius: 10px; overflow: hidden; display: flex; align-items: center; justify-content: center; background: var(--raised); }
+  .porch-art > .sleeve { width: 84px; height: 84px; border-radius: 8px; }
+  .porch-art > .sleeve .sleeve-mono { font-size: 28px; }
+  .porch-art > img.poster, .porch-art > .poster.gen { width: 56px; height: 84px; border-radius: 6px; padding: 6px; }
+  .porch-art > .wide-art { width: 96px; height: 54px; border-radius: 6px; }
+  .porch-art > .sleeve::after, .porch-art > .wide-art::after { display: none; }
+  @media (max-width: 640px) {
+    .porch-grid { grid-template-columns: 1fr; gap: 10px; }
+  }
+  /* Signal-Weave Scrubber & Floating Time Loupe (Wave 1 #2) */
+  .np-progress { --played: 0; --buffered: 0; }
+  .np-progress .scrub-buf, .fp-progress .scrub-buf { position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: rgba(234, 230, 221, 0.28); transform: scaleX(var(--buffered, 0)); transform-origin: left; border-radius: 2px; }
+  html[data-theme='light'] .np-progress .scrub-buf, html[data-theme='light'] .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.16); }
+  .fp-progress { position: relative; height: 44px; display: flex; align-items: center; margin: 4px 0 -8px; --played: 0; --buffered: 0; }
+  .fp-progress::before, .fp-progress::after { content: ''; position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: var(--line); border-radius: 2px; }
+  .fp-progress::after { background: var(--brand); transform: scaleX(var(--played, 0)); transform-origin: left; }
+  #fpSeek { position: relative; z-index: 1; appearance: none; width: 100%; height: 44px; margin: 0; padding: 0; background: transparent; cursor: pointer; accent-color: var(--brand); touch-action: none; }
+  #npSeek { touch-action: none; }
+  #fpSeek::-webkit-slider-runnable-track { height: 3px; background: transparent; }
+  #fpSeek::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; border-radius: 50%; margin-top: -4.5px; background: var(--pearl); box-shadow: 0 0 0 2px var(--bg); opacity: 0; transition: opacity var(--t-fast) var(--ease); }
+  #fpSeek:hover::-webkit-slider-thumb, #fpSeek:focus-visible::-webkit-slider-thumb, .fp-progress.scrubbing #fpSeek::-webkit-slider-thumb { opacity: 1; }
+  .np-progress.scrubbing #npSeek::-webkit-slider-thumb { opacity: 1; }
+  .scrub-loupe { position: absolute; bottom: calc(100% + 4px); left: var(--loupe-x, 50%); transform: translateX(-50%); z-index: 40; padding: 5px 10px; border-radius: var(--r-pill); background: var(--pearl); color: var(--pearl-ink); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: .01em; white-space: nowrap; pointer-events: none; box-shadow: 0 6px 18px rgba(0,0,0,.38); }
+  .scrub-loupe.fine { background: var(--brand); color: var(--on-brand); }
+  /* Overcast Seek-Undo pill & explicit dock close */
+  .seek-undo { position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); z-index: 42; min-height: 32px; padding: 0 13px; border-radius: var(--r-pill); border: 1px solid var(--line); background: var(--raised); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,.42); transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
+  .seek-undo:hover { background: var(--pearl); color: var(--pearl-ink); border-color: transparent; }
+  .seek-undo:active { transform: translateX(-50%) scale(.96); }
+  .np-btn.np-close { font-size: 20px; line-height: 1; color: var(--dim); }
+  .np-btn.np-close:hover:not(:disabled) { color: var(--text); }
+  /* Cinema Title Detail backdrop (12-stop cubic scrim), ClearLogo & series spoiler blur */
+  .page.title-page.has-backdrop { position: relative; isolation: isolate; padding-top: clamp(92px, 12vw, 156px); }
+  .cinema-hero { position: absolute; inset: 0 0 auto; height: clamp(260px, 34vw, 420px); border-radius: var(--r-panel); overflow: hidden; z-index: -1; pointer-events: none; background: var(--surface); }
+  .cinema-backdrop { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center 22%; }
+  .cinema-scrim { position: absolute; inset: 0; background:
+    linear-gradient(90deg, color-mix(in srgb, var(--bg) 52%, transparent), transparent 22%, transparent 78%, color-mix(in srgb, var(--bg) 52%, transparent)),
+    linear-gradient(180deg,
+      color-mix(in srgb, var(--bg) 10%, transparent) 0%,
+      color-mix(in srgb, var(--bg) 12%, transparent) 9%,
+      color-mix(in srgb, var(--bg) 16%, transparent) 18%,
+      color-mix(in srgb, var(--bg) 23%, transparent) 27%,
+      color-mix(in srgb, var(--bg) 32%, transparent) 36%,
+      color-mix(in srgb, var(--bg) 43%, transparent) 45%,
+      color-mix(in srgb, var(--bg) 56%, transparent) 54%,
+      color-mix(in srgb, var(--bg) 69%, transparent) 63%,
+      color-mix(in srgb, var(--bg) 81%, transparent) 72%,
+      color-mix(in srgb, var(--bg) 91%, transparent) 81%,
+      color-mix(in srgb, var(--bg) 97%, transparent) 91%,
+      var(--bg) 100%); }
+  .detail-title-wrap { margin-bottom: 6px; }
+  .detail-logo { max-width: min(340px, 85%); max-height: 82px; width: auto; height: auto; object-fit: contain; object-position: left bottom; display: block; margin: 2px 0 6px; filter: drop-shadow(0 2px 10px rgba(0,0,0,.55)); }
+  .sec-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 26px 0 8px; }
+  .page-body > .sec-bar:first-child { margin-top: 0; }
+  .sec-bar .sec-head { margin: 0; }
+  .spoiler-row .ep-name, .spoiler-row .meta, .spoiler-row .ep-still { filter: blur(6px); transition: filter var(--t-base) var(--ease); }
+  .spoiler-row:hover .ep-name, .spoiler-row:hover .meta, .spoiler-row:hover .ep-still,
+  .spoiler-row:focus-within .ep-name, .spoiler-row:focus-within .meta, .spoiler-row:focus-within .ep-still,
+  .spoiler-row.revealed .ep-name, .spoiler-row.revealed .meta, .spoiler-row.revealed .ep-still { filter: none; }
+  @media (max-width: 700px) {
+    .page.title-page.has-backdrop { padding-top: 84px; }
+    .cinema-hero { height: 210px; }
+  }
+  /* ==== end Socratic Craft ==== */
 </style>
 </head>
 <body>
@@ -1091,7 +1228,7 @@ export const page = `<!doctype html>
     <div class="msg err" id="authMsg" role="alert"></div>
   </form>
 
-  <!-- ==== Home: paired Listen/Watch quick start, what is not finished, then a row of music and a row of video ==== -->
+  <!-- ==== Home: paired Listen/Watch quick start, what is not finished, pinned Liked Songs, The Porch, then a row of music and a row of video ==== -->
   <section id="tab-home" data-panel="home">
     <div class="view-head"><h2 class="view-title">Home</h2></div>
     <div class="home-pair" id="homeHero" hidden></div>
@@ -1099,6 +1236,8 @@ export const page = `<!doctype html>
       <div class="row-head"><h2>Keep playing</h2></div>
       <div class="keep" id="keep"></div>
     </section>
+    <div id="homePinned" class="home-pinned" hidden></div>
+    <section id="homePorch" class="home-porch" hidden></section>
     <div id="homeRows"></div>
   </section>
 
@@ -1109,6 +1248,7 @@ export const page = `<!doctype html>
       <div class="top-acts" id="listenActs"></div>
       <div class="view-end">
         <span class="count" id="musicCount"></span>
+        <button class="chip" type="button" id="listenLiked" aria-pressed="false">Liked</button>
         <button class="chip" type="button" id="listenSaved" aria-pressed="false">Saved here</button>
         <div class="seg" id="listenSeg" role="group" aria-label="Show"></div>
       </div>
@@ -1395,9 +1535,9 @@ export const page = `<!doctype html>
     <div class="fp-layout" id="fpBody" hidden>
       <div class="fp-record">
         <div id="fpArt" class="fp-art"></div>
-        <div class="fp-caption"><h2 id="fpName"></h2><a class="music-link" id="fpArtist"></a><div id="fpQuality" class="meta"></div><div id="fpStatus" class="meta" role="status"></div></div>
+        <div class="fp-caption"><div class="fp-title-row"><h2 id="fpName"></h2><button class="heart-btn" id="fpHeart" type="button" aria-pressed="false" aria-label="Like current track" title="Save to Liked Songs"></button></div><a class="music-link" id="fpArtist"></a><div id="fpQuality" class="meta"></div><div id="fpStatus" class="meta" role="status"></div></div>
         <div class="fp-transport">
-          <input type="range" id="fpSeek" min="0" max="0" step="any" value="0" aria-label="Seek" title="Nothing is playing." disabled>
+          <div class="fp-progress" id="fpProgress"><span class="scrub-buf" aria-hidden="true"></span><div class="scrub-loupe" id="fpLoupe" aria-hidden="true" hidden></div><button class="seek-undo" id="fpSeekUndo" type="button" hidden></button><input type="range" id="fpSeek" min="0" max="0" step="any" value="0" aria-label="Seek" title="Nothing is playing." disabled></div>
           <div class="fp-times"><span id="fpAt">0:00</span><span id="fpDur"></span></div>
           <div class="np-ctl" id="fpControls"></div>
           <label class="np-vol fp-volume">Volume <input type="range" id="fpVol" min="0" max="100" value="100" aria-label="Volume"></label>
@@ -1485,13 +1625,14 @@ export const page = `<!doctype html>
 </dialog>
 <div id="castBar" hidden></div>
 <div class="np" id="np" role="region" aria-label="Music player" hidden>
-  <div class="np-progress"><input type="range" id="npSeek" min="0" max="0" step="any" value="0" aria-label="Seek" title="Nothing is playing." disabled></div>
+  <div class="np-progress" id="npProgress"><span class="scrub-buf" aria-hidden="true"></span><div class="scrub-loupe" id="npLoupe" aria-hidden="true" hidden></div><button class="seek-undo" id="npSeekUndo" type="button" hidden></button><input type="range" id="npSeek" min="0" max="0" step="any" value="0" aria-label="Seek" title="Nothing is playing." disabled></div>
   <div class="np-info">
     <a class="np-art" id="npArt" href="#playing" aria-label="Open player" title="Open player"></a>
     <div class="np-text"><a class="np-title" id="npTitle" href="#playing"></a><div class="np-sub" id="npMeta" aria-live="polite"></div></div>
+    <button class="heart-btn" id="npHeart" type="button" aria-pressed="false" aria-label="Like current track" title="Save to Liked Songs"></button>
   </div>
   <div class="np-centre"><div class="np-ctl" id="npControls"></div><div class="np-times"><span id="npAt">0:00</span> / <span id="npLeft"></span></div></div>
-  <div class="np-side"><span class="np-ctl" id="npModes"></span><a class="np-action" id="npQueueBtn" href="#playing" title="Up next">Up next <span id="npQText"></span></a><label class="np-vol">Volume <input type="range" id="npVol" min="0" max="100" value="100" aria-label="Volume"></label><a class="np-btn" id="npOpen" href="#playing" title="Open player" aria-label="Open player"></a></div>
+  <div class="np-side"><span class="np-ctl" id="npModes"></span><a class="np-action" id="npQueueBtn" href="#playing" title="Up next">Up next <span id="npQText"></span></a><label class="np-vol">Volume <input type="range" id="npVol" min="0" max="100" value="100" aria-label="Volume"></label><a class="np-btn" id="npOpen" href="#playing" title="Open player" aria-label="Open player"></a><button class="np-btn np-close" id="npClose" type="button" aria-label="Close player" title="Close player">×</button></div>
 </div>
 <div id="toast" role="status" hidden></div>
 <div id="playerModal" role="dialog" aria-modal="true" aria-labelledby="pTitle">
@@ -1600,11 +1741,21 @@ async function api (path, { method, body } = {}) {
 }
 
 let toastTimer = 0
-function toast (text) {
+function toast (text, action) {
   const t = $('toast')
+  clearTimeout(toastTimer)
+  if (action && action.label && action.onclick) {
+    t.classList.add('has-act')
+    t.replaceChildren(
+      h('span', null, text),
+      h('button', { class: 'toast-act', onclick: () => { t.hidden = true; clearTimeout(toastTimer); action.onclick() } }, action.label))
+    t.hidden = false
+    toastTimer = setTimeout(() => { t.hidden = true }, 5000)
+    return
+  }
+  t.classList.remove('has-act')
   t.textContent = text
   t.hidden = false
-  clearTimeout(toastTimer)
   toastTimer = setTimeout(() => { t.hidden = true }, 3500)
 }
 function say (id, text, bad) {
@@ -2590,26 +2741,149 @@ function toggleAlbum (t) {
   if (tileOf(queue[queueIndex])?.key === t.key) musicToggle()
   else startQueue(albumTracks(t), null, t.title)
 }
-function albumPlayBtn (t) {
-  if (!t.items.some(i => canQueue(i.e))) return null
-  const label = 'Play ' + t.album
-  const b = h('button', { class: 'album-play', 'data-album': t.key, 'aria-label': label, title: label, onclick: () => toggleAlbum(t) })
-  const ic = h('span', { class: 'btn-ic' })
-  ic.innerHTML = ICON_PLAY + ICON_PAUSE
-  b.append(ic)
-  return b
-}
 // One card: the album's own cover, its name and who made it. The same card stands in the Listen grid, in a Home
 // row and in Find. What a copy is made of belongs on the album's page, not on sixty cards: a shelf that read one
 // file header per album asked the relay for sixty headers to draw a wall of small print nobody reads.
+// ---- Liked Songs: canonicalSongId strips featured artist credits so the same song matches across copies & albums.
+const LIKED_KEY = 'peartube.likedSongs.v1'
+const ICON_HEART = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.4l-1.35-1.23C5.85 14.82 2.75 12 2.75 8.5 2.75 5.65 4.98 3.5 7.8 3.5c1.6 0 3.14.75 4.2 1.94C13.06 4.25 14.6 3.5 16.2 3.5c2.82 0 5.05 2.15 5.05 5 0 3.5-3.1 6.32-7.9 10.68L12 20.4z"/></svg>'
+const likedMap = new Map()
+function loadLiked () {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LIKED_KEY) || '[]')
+    if (!Array.isArray(raw)) return
+    for (const item of raw) {
+      if (item && typeof item.id === 'string' && item.id) likedMap.set(item.id, item)
+    }
+  } catch (err) { /* ignore storage errors */ }
+}
+loadLiked()
+function saveLiked () {
+  const list = [...likedMap.values()].sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0))
+  try { localStorage.setItem(LIKED_KEY, JSON.stringify(list)) } catch (err) { /* ignore storage errors */ }
+}
+function stripFeat (s) {
+  return String(s || '')
+    .replace(/\\s*[\\(\\[]\\s*(?:feat\\.?|ft\\.?|featuring)\\b[^\\)\\]]*[\\)\\]]/gi, '')
+    .replace(/\\s+(?:feat\\.?|ft\\.?|featuring)\\b.+$/i, '')
+    .trim()
+}
+function canonicalSongId (e, t) {
+  if (!e) return ''
+  const rawArtist = (e.music && e.music.artist) || (t && t.artist) || ''
+  const artist = fold(stripFeat(rawArtist))
+  const title = fold(stripFeat(trackName(e)))
+  if (artist || title) return 'song:' + artist + '|' + title
+  return 'key:' + String(e.key || '')
+}
+function isLiked (e, t) {
+  const id = canonicalSongId(e, t)
+  return Boolean(id && likedMap.has(id))
+}
+function likedTrackPairs (albums) {
+  const seen = new Map()
+  for (const t of albums) {
+    for (const i of t.items) {
+      const id = canonicalSongId(i.e, t)
+      if (!likedMap.has(id)) continue
+      const prev = seen.get(id)
+      if (!prev || (saved(i.e) && !saved(prev.i.e)) || ((i.e.size || 0) > (prev.i.e.size || 0) && saved(i.e) === saved(prev.i.e))) {
+        seen.set(id, { t, i, addedAt: (likedMap.get(id) && likedMap.get(id).addedAt) || 0 })
+      }
+    }
+  }
+  return [...seen.values()].sort((a, b) => (b.addedAt - a.addedAt) || trackName(a.i.e).localeCompare(trackName(b.i.e)))
+}
+function paintHeartButton (btn, on, name) {
+  if (!btn) return
+  btn.setAttribute('aria-pressed', String(Boolean(on)))
+  const label = (on ? 'Remove ' : 'Save ') + (name || 'track') + (on ? ' from Liked Songs' : ' to Liked Songs')
+  btn.setAttribute('aria-label', label)
+  btn.title = on ? 'Remove from Liked Songs' : 'Save to Liked Songs'
+}
+function paintHearts () {
+  for (const btn of document.querySelectorAll('[data-heart]')) {
+    const on = likedMap.has(btn.dataset.heart)
+    paintHeartButton(btn, on, btn.dataset.heartName || '')
+  }
+  const cur = queue.length ? queue[queueIndex] : null
+  const curTile = cur ? tileOf(cur) : null
+  const curLiked = Boolean(cur && isLiked(cur, curTile))
+  const curName = cur ? trackName(cur) : 'current track'
+  for (const id of ['npHeart', 'fpHeart']) {
+    const b = $(id)
+    if (!b) continue
+    b.disabled = !cur
+    paintHeartButton(b, curLiked, curName)
+  }
+}
+function syncLikedUi () {
+  paintHearts()
+  homeSignature = ''
+  musicSignature = ''
+  if (tab === 'home') renderHome(true)
+  if (tab === 'listen') renderMusic(true)
+}
+function toggleLiked (e, t, btn) {
+  if (!e) return
+  const resolvedTile = t || tileOf(e)
+  const id = canonicalSongId(e, resolvedTile)
+  if (!id) return
+  const name = trackName(e)
+  if (likedMap.has(id)) {
+    const prev = likedMap.get(id)
+    likedMap.delete(id)
+    saveLiked()
+    syncLikedUi()
+    toast('Removed “' + name + '” from Liked Songs', {
+      label: 'Undo',
+      onclick: () => {
+        likedMap.set(id, prev)
+        saveLiked()
+        syncLikedUi()
+        toast('Restored “' + name + '” to Liked Songs')
+      }
+    })
+    return
+  }
+  likedMap.set(id, {
+    id,
+    addedAt: Date.now(),
+    title: name,
+    artist: (e.music && e.music.artist) || (resolvedTile && resolvedTile.artist) || '',
+    albumKey: resolvedTile ? resolvedTile.key : ''
+  })
+  saveLiked()
+  syncLikedUi()
+  if (btn && btn.isConnected) {
+    btn.classList.remove('pop')
+    void btn.offsetWidth
+    btn.classList.add('pop')
+  }
+  toast('Saved “' + name + '” to Liked Songs')
+}
+function heartBtn (e, t) {
+  const id = canonicalSongId(e, t)
+  const on = likedMap.has(id)
+  const name = trackName(e)
+  const b = h('button', {
+    class: 'heart-btn',
+    'data-heart': id,
+    'data-heart-name': name,
+    'aria-pressed': String(on),
+    onclick: ev => { ev.stopPropagation(); ev.preventDefault(); toggleLiked(e, t, ev.currentTarget) }
+  })
+  b.innerHTML = ICON_HEART
+  paintHeartButton(b, on, name)
+  return b
+}
 function albumCard (t) {
   return h('div', { class: 'album-card', 'data-tile': t.key },
     h('a', { class: 'album-open', href: '#album/' + encodeURIComponent(t.key) },
       albumArt(t),
       h('span', { class: 'album-text' },
         h('span', { class: 'album-name' }, t.album),
-        h('span', { class: 'album-artist' }, t.artist || 'Unknown artist'))),
-    albumPlayBtn(t))
+        h('span', { class: 'album-artist' }, t.artist || 'Unknown artist'))))
 }
 // An artist wears the sleeves of up to three of their albums, stacked. Nothing in the system holds a picture of a
 // person, and this page never asks a stranger for one.
@@ -2884,23 +3158,131 @@ function renderHomeHero (albums, videos) {
   box.className = 'home-pair' + (cards.length === 1 ? ' single' : '')
   box.replaceChildren(...cards)
 }
+function renderHomePinned (albums) {
+  const box = $('homePinned')
+  const likedPairs = likedTrackPairs(albums)
+  if (!albums.length && !likedMap.size) { box.hidden = true; box.replaceChildren(); return }
+  const playableLiked = likedPairs.map(p => p.i.e).filter(canQueue)
+  const art = h('span', { class: 'liked-pin-art', 'aria-hidden': 'true' })
+  art.innerHTML = ICON_HEART
+  const subText = likedPairs.length
+    ? plural(likedPairs.length, 'song', 'songs') + ' · Saved in this browser'
+    : 'Tap the heart on any track'
+  const playBtn = playableLiked.length
+    ? h('button', {
+      class: 'liked-pin-play',
+      'aria-label': 'Play Liked Songs',
+      title: 'Play Liked Songs',
+      onclick: ev => { ev.stopPropagation(); startQueue(playableLiked, playableLiked[0], 'Liked Songs') }
+    }, heroIcon('play'))
+    : null
+  box.hidden = false
+  box.replaceChildren(h('div', { class: 'liked-pin' },
+    h('a', { class: 'liked-pin-link', href: '#listen/liked' },
+      art,
+      h('span', { class: 'liked-pin-body' },
+        h('span', { class: 'liked-pin-title' }, 'Liked Songs'),
+        h('span', { class: 'liked-pin-sub' }, subText))),
+    playBtn))
+}
+function porchArtOf (t) {
+  if (t.kind === 'album') return albumArt(t)
+  if (t.kind === 'video') return wideArt(t)
+  return posterBox(t.imdb ? '/v1/poster/' + t.imdb : null, t.title, '', t.kind)
+}
+function buildPorchSlots (tiles) {
+  const followed = new Map()
+  for (const s of (S.sources.sources || [])) {
+    if (!s || s.writable || !s.key) continue
+    followed.set(s.key, {
+      key: s.key,
+      name: s.alias || (s.kind === 'channel' ? 'Channel ' : 'Tracker ') + short(s.key),
+      hue: hueOf(s.alias || s.key),
+      tiles: [],
+      seenTiles: new Set(),
+      latestTile: null,
+      newestTs: -1,
+      newestOrder: -1
+    })
+  }
+  if (!followed.size) return []
+  const orderOf = new Map()
+  for (let idx = 0; idx < S.entries.length; idx++) orderOf.set(S.entries[idx].key, idx)
+  for (const t of tiles) {
+    for (const i of t.items) {
+      const slot = followed.get(i.e.source)
+      if (!slot) continue
+      if (!slot.seenTiles.has(t.key)) {
+        slot.seenTiles.add(t.key)
+        slot.tiles.push(t)
+      }
+      const ts = Number(i.e.ts || i.e.addedAt || i.e.updatedAt) || 0
+      const ord = orderOf.has(i.e.key) ? orderOf.get(i.e.key) : -1
+      if (ts > slot.newestTs || (ts === slot.newestTs && ord > slot.newestOrder)) {
+        slot.newestTs = ts
+        slot.newestOrder = ord
+        slot.latestTile = t
+      }
+    }
+  }
+  return [...followed.values()]
+    .filter(s => s.latestTile)
+    .sort((a, b) => (b.newestTs - a.newestTs) || (b.newestOrder - a.newestOrder) || a.name.localeCompare(b.name))
+}
+function porchSummary (slot) {
+  const albums = slot.tiles.filter(t => t.kind === 'album').length
+  const movies = slot.tiles.filter(t => t.kind === 'movie').length
+  const shows = slot.tiles.filter(t => t.kind === 'show').length
+  const clips = slot.tiles.filter(t => t.kind === 'video').length
+  const parts = []
+  if (albums) parts.push(plural(albums, 'album', 'albums'))
+  if (movies) parts.push(plural(movies, 'movie', 'movies'))
+  if (shows) parts.push(plural(shows, 'series', 'series'))
+  if (clips) parts.push(plural(clips, 'clip', 'clips'))
+  return parts.slice(0, 2).join(' · ')
+}
+function renderPorch (tiles) {
+  const box = $('homePorch')
+  const slots = buildPorchSlots(tiles)
+  if (!slots.length) { box.hidden = true; box.replaceChildren(); return }
+  box.hidden = false
+  box.replaceChildren(
+    h('div', { class: 'row-head' },
+      h('h2', null, 'From people you follow'),
+      h('a', { class: 'row-all', href: '#channels' }, 'Channels')),
+    h('div', { class: 'porch-grid' }, slots.map(slot => {
+      const t = slot.latestTile
+      const href = (t.kind === 'album' ? '#album/' : '#title/') + encodeURIComponent(t.key)
+      const label = t.kind === 'album' ? t.album : t.title
+      return h('a', { class: 'porch-slot', href, 'data-porch': slot.key },
+        h('span', { class: 'porch-body' },
+          h('span', { class: 'porch-who' }, h('span', { class: 'porch-dot', style: '--hue:' + slot.hue, 'aria-hidden': 'true' }), slot.name),
+          h('span', { class: 'porch-title' }, label),
+          h('span', { class: 'porch-meta' }, porchSummary(slot))),
+        h('span', { class: 'porch-art', 'aria-hidden': 'true' }, porchArtOf(t)))
+    })))
+}
 function renderHome (force) {
   const tiles = libraryTiles()
   const albums = tiles.filter(t => t.kind === 'album')
   const videos = tiles.filter(t => t.kind !== 'album')
   const keep = keepPlaying(videos)
+  const porch = buildPorchSlots(tiles)
   // With no movie and no series the video row is the clips, so a library of clips does not leave Home bare.
   const films = videos.filter(t => t.kind !== 'video')
   const row = (films.length ? films : videos).slice(0, HOME_VIDEOS)
   const first = albums.slice(0, HOME_ALBUMS)
   const curKey = queue.length && queue[queueIndex] ? queue[queueIndex].key : ''
-  const signature = [S.offline, S.loaded, needsToken, albums.length, videos.length, curKey, npState,
+  const signature = [S.offline, S.loaded, needsToken, albums.length, videos.length, likedMap.size, curKey, npState,
+    ...porch.map(p => p.key + ':' + p.latestTile.key + ':' + p.tiles.length),
     ...keep.map(k => k.key + Math.round(k.pct * 100) + k.sub),
     ...[...first, ...row].map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length)].join('|')
   if (!force && signature === homeSignature) return
   homeSignature = signature
   renderHomeHero(albums, videos)
   renderKeep(keep)
+  renderHomePinned(albums)
+  renderPorch(tiles)
   const rows = []
   if (first.length) rows.push(homeRow('Albums', 'All albums', '#listen', h('div', { class: 'album-grid row-grid' }, first.map(albumCard))))
   if (row.length) rows.push(films.length
@@ -3194,9 +3576,9 @@ function renderLibrary (force) {
 function showMore () { libShown += 60; renderLibrary() }
 $('watchSaved').onclick = () => { watchSaved = !watchSaved; libShown = 60; renderLibrary(true) }
 
-// ---- Listen: the music room. Albums, artists or tracks, with Play all / Shuffle and a sortable Tracks table.
+// ---- Listen: the music room. Albums, artists, tracks or liked songs, with Play all / Shuffle and a sortable Tracks table.
 const LISTEN_VIEWS = [['albums', 'Albums', ''], ['artists', 'Artists', 'artists'], ['tracks', 'Tracks', 'tracks']]
-const listenView = () => (LISTEN_VIEWS.find(v => v[2] && v[2] === placeArg) || LISTEN_VIEWS[0])[0]
+const listenView = () => placeArg === 'liked' ? 'liked' : (LISTEN_VIEWS.find(v => v[2] && v[2] === placeArg) || LISTEN_VIEWS[0])[0]
 const TRACKS_PAGE = 200
 let musicSignature = ''
 let listenSaved = false
@@ -3309,6 +3691,7 @@ function renderTracksTable (rows, label) {
       h('div', { role: 'cell', class: 't-cell c-hide-sm' }, q.label),
       h('div', { role: 'cell', class: 't-cell t-right c-hide-sm' }, e.size ? size(e.size) : ''),
       h('div', { role: 'cell', class: 't-cell t-right c-hide-sm' }, secs ? clock(secs) : ''),
+      h('div', { role: 'cell' }, heartBtn(e, p.t)),
       h('div', { role: 'cell' }, moreMenu('More', queueOptions([e], p.t.title))))
   })
   const head = h('div', { class: 'tracks-thead', role: 'row' },
@@ -3320,6 +3703,7 @@ function renderTracksTable (rows, label) {
     headBtn('quality', 'Quality', false),
     headBtn('size', 'Size', true),
     headBtn('time', 'Time', true),
+    h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'Like')),
     h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'More')))
   parts.push(h('div', { class: 'tracks-tbl', role: 'table', 'aria-label': label }, head, ...tblRows))
   if (ordered.length > tracksShown) {
@@ -3344,35 +3728,56 @@ function renderMusic (force) {
   const view = listenView()
   const artists = view === 'artists' ? artistList(all) : []
   const tracks = albumTracksList(all)
+  const likedPairs = likedTrackPairs(all)
   const has = findIn(trackWords)
-  const filteredTracks = view === 'tracks' && trackWords ? tracks.filter(p => has.track(trackName(p.i.e), p.t.title + ' ' + ((p.i.e.music && p.i.e.music.artist) || ''))) : tracks
+  const filterTrackList = list => trackWords ? list.filter(p => has.track(trackName(p.i.e), p.t.title + ' ' + ((p.i.e.music && p.i.e.music.artist) || ''))) : list
+  const filteredTracks = view === 'tracks' ? filterTrackList(tracks) : tracks
+  const filteredLiked = view === 'liked' ? filterTrackList(likedPairs) : likedPairs
   // The copy count is in it too: removing one copy of a track leaves the rows alone but changes what the page says.
-  const signature = [view, listenSaved, trackWords, tracksShown, trackSort.key, trackSort.up, npState, S.offline, S.loaded, needsToken,
+  const signature = [view, listenSaved, trackWords, tracksShown, trackSort.key, trackSort.up, likedMap.size, npState, S.offline, S.loaded, needsToken,
     ...all.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length)].join('|')
   if (!force && signature === musicSignature) return
   musicSignature = signature
-  $('listenCtl').hidden = !every.length
-  const actTracks = (view === 'tracks' ? sortedTrackPairs(filteredTracks) : tracks).map(p => p.i.e)
-  renderListenActs(actTracks, view === 'tracks' ? 'Tracks' : 'Library')
+  $('listenCtl').hidden = !every.length && view !== 'liked'
+  let actList = tracks
+  let actLabel = 'Library'
+  if (view === 'tracks') {
+    actList = sortedTrackPairs(filteredTracks)
+    actLabel = 'Tracks'
+  } else if (view === 'liked') {
+    actList = sortedTrackPairs(filteredLiked)
+    actLabel = 'Liked Songs'
+  }
+  renderListenActs(actList.map(p => p.i.e), actLabel)
   $('listenSeg').replaceChildren(...LISTEN_VIEWS.map(([name, label, arg]) => h('button', {
     class: 'seg-btn',
     'aria-pressed': String(view === name),
     onclick: () => { tracksShown = TRACKS_PAGE; location.replace('#listen' + (arg ? '/' + arg : '')) }
   }, label)))
+  $('listenLiked').setAttribute('aria-pressed', String(view === 'liked'))
   $('listenSaved').setAttribute('aria-pressed', String(listenSaved))
-  $('trackFilterWrap').hidden = view !== 'tracks' || !every.length
+  $('trackFilterWrap').hidden = (view !== 'tracks' && view !== 'liked') || !every.length
   if (view === 'artists') $('musicCount').textContent = plural(artists.length, 'artist', 'artists')
   else if (view === 'tracks') $('musicCount').textContent = plural(tracks.length, 'track', 'tracks')
+  else if (view === 'liked') $('musicCount').textContent = plural(likedPairs.length, 'liked song', 'liked songs')
   else $('musicCount').textContent = plural(all.length, 'album', 'albums')
   if (!every.length) { $('albums').replaceChildren(emptyNote('No albums yet. Use Search to save one, or add a folder.')); return }
   if (!all.length) { $('albums').replaceChildren(h('div', { class: 'empty' }, 'No album here is saved on this relay.')); return }
   if (view === 'artists') $('albums').replaceChildren(h('div', { class: 'album-grid' }, artists.map(artistCard)))
-  else if (view === 'tracks') {
+  else if (view === 'liked') {
+    if (!likedPairs.length) $('albums').replaceChildren(h('div', { class: 'empty' }, 'No liked songs yet. Tap the heart on any track to keep it here.'))
+    else if (!filteredLiked.length) $('albums').replaceChildren(h('div', { class: 'empty' }, 'No liked song matches those words.'))
+    else $('albums').replaceChildren(...renderTracksTable(filteredLiked, 'Liked Songs'))
+  } else if (view === 'tracks') {
     $('albums').replaceChildren(...(filteredTracks.length
       ? renderTracksTable(filteredTracks, 'Tracks')
       : [h('div', { class: 'empty' }, 'No track here matches those words.')]))
   } else $('albums').replaceChildren(h('div', { class: 'album-grid' }, all.map(albumCard)))
   paintRows()
+}
+$('listenLiked').onclick = () => {
+  tracksShown = TRACKS_PAGE
+  location.replace(listenView() === 'liked' ? '#listen' : '#listen/liked')
 }
 $('listenSaved').onclick = () => { listenSaved = !listenSaved; renderMusic(true) }
 $('trackFilter').addEventListener('input', () => {
@@ -5740,6 +6145,7 @@ function trackRow (i, t, common) {
       h('div', { class: 'meta', 'data-q': e.key, title: qualityOf(e, d) }, trackMeta(i, d, t.artist, common)),
       trackYtDeleteBtn(i)),
     h('span', { class: 'track-dur', 'data-dur': e.key }, duration(trackSecs(d))),
+    heartBtn(e, t),
     dl,
     moreMenu('More', queueOptions([e], t.title)),
     trackDeleteBtn(i))
@@ -5773,6 +6179,8 @@ function paintAlbumPage (t) {
   if (aq) aq.replaceChildren(...albumQuietLine(t))
   const ay = box.querySelector('[data-ay]')
   if (ay) { ay.textContent = albumAlso(t); ay.hidden = !ay.textContent }
+  const pv = box.querySelector('[data-prov]')
+  if (pv && pv.dataset.prov === t.key) paintProvenanceBlock(pv, t)
   for (const i of t.items) {
     const d = infoData.get(i.e.key)
     for (const line of box.querySelectorAll('[data-q]')) {
@@ -5849,6 +6257,7 @@ function musicAudio () {
   })
   a.addEventListener('ended', trackEnded)
   a.addEventListener('timeupdate', () => { paintTime(); saveMusic(false, !a.paused) })
+  a.addEventListener('progress', paintTime)
   a.addEventListener('durationchange', paintTime)
   a.addEventListener('error', async () => {
     const src = a.getAttribute('src')
@@ -5937,6 +6346,7 @@ function queueOptions (list, title) {
 function playAt (i, announce, offset = 0) {
   const e = queue[i]
   if (!e) return
+  hideSeekUndo()
   closePlayer()
   heldForVideo = false
   queueIndex = i
@@ -5971,6 +6381,7 @@ function musicToggle () {
 }
 // Previous and Next are not Play. When a video holds the sound, choose the track without opening it.
 function skipMusic (i) {
+  hideSeekUndo()
   if (!heldForVideo) { playAt(i); return }
   queueIndex = i
   parkedAt = 0
@@ -6030,6 +6441,7 @@ function trackEnded () {
   paintBar()
 }
 function musicStop () {
+  hideSeekUndo()
   queue = []
   queueTitle = ''
   queueIndex = queueBoundary = parkedAt = musicActivity = 0
@@ -6143,6 +6555,7 @@ function paintBar () {
   $('fpBody').hidden = !e
   renderQueue()
   paintRows()
+  paintHearts()
   if (tab === 'home') renderHome()
   if (tab === 'listen') renderMusic()
   if (!e) {
@@ -6198,6 +6611,19 @@ function paintBar () {
   document.title = trackName(e) + ' · ' + album
   paintTime()
 }
+function musicBufferedFraction (dur) {
+  if (!(dur > 0)) return 0
+  const cur = queue[queueIndex]
+  if (audioEl && audioEl.buffered && audioEl.buffered.length) {
+    let maxEnd = 0
+    for (let i = 0; i < audioEl.buffered.length; i++) {
+      const end = audioEl.buffered.end(i)
+      if (end > maxEnd) maxEnd = end
+    }
+    if (maxEnd > 0) return Math.min(1, maxEnd / dur)
+  }
+  return cur && saved(cur) ? 1 : 0
+}
 function paintTime () {
   if (!queue.length) return
   const dur = musicLength() || 0
@@ -6214,7 +6640,15 @@ function paintTime () {
     if (s !== seekDragging) { s.max = String(dur); s.value = String(at) }
     s.setAttribute('aria-valuetext', dur ? here + ' of ' + end : here)
   }
-  $('np').style.setProperty('--played', String(dur ? Math.min(1, at / dur) : 0))
+  const played = String(dur ? Math.min(1, Math.max(0, at / dur)) : 0)
+  const buffered = String(musicBufferedFraction(dur))
+  $('np').style.setProperty('--played', played)
+  for (const pid of ['npProgress', 'fpProgress']) {
+    const wrap = $(pid)
+    if (!wrap) continue
+    wrap.style.setProperty('--played', played)
+    wrap.style.setProperty('--buffered', buffered)
+  }
 }
 
 // Every row and album button that names a track says whether it is the one playing, wherever it is drawn, without
@@ -6246,8 +6680,12 @@ function paintRows () {
     const action = !mine ? 'Play' : playing ? 'Pause' : 'Resume'
     if (btn.lastChild !== icons) musicText(btn.lastChild, action)
     else {
-      const label = action + ' ' + btn.closest('.album-card').querySelector('.album-name').textContent
-      if (btn.title !== label) { btn.title = label; btn.setAttribute('aria-label', label) }
+      const card = btn.closest('.album-card')
+      const nameEl = card ? card.querySelector('.album-name') : null
+      if (nameEl) {
+        const label = action + ' ' + nameEl.textContent
+        if (btn.title !== label) { btn.title = label; btn.setAttribute('aria-label', label) }
+      }
     }
   }
 }
@@ -6272,6 +6710,16 @@ for (const [id, prefix, names] of [['npControls', 'np', ['Prev', 'Play', 'Next']
   $(id).append(...names.map(name => transportButton(prefix, name)))
 }
 $('npOpen').innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v14h-6v-2h4V6H5v10h4v2H3zM7 21l5-7 5 7z"/></svg>'
+for (const hid of ['npHeart', 'fpHeart']) {
+  const hb = $(hid)
+  if (!hb) continue
+  hb.innerHTML = ICON_HEART
+  hb.onclick = ev => {
+    ev.stopPropagation()
+    const cur = queue[queueIndex]
+    if (cur) toggleLiked(cur, tileOf(cur), hb)
+  }
+}
 for (const id of ['npQueueBtn', 'npTitle', 'npArt', 'npOpen']) $(id).onclick = ev => {
   if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return
   ev.preventDefault()
@@ -6283,13 +6731,184 @@ for (const id of ['npQueueBtn', 'npTitle', 'npArt', 'npOpen']) $(id).onclick = e
 }
 const closeMusicView = () => history.state?.fromDock ? history.back() : goPlace('#listen')
 $('fpClose').onclick = closeMusicView
+$('npClose').onclick = musicStop
 $('npClear').onclick = () => removeUpcoming(queueIndex + 1, true)
 $('npStop').onclick = musicStop
+const seekUndo = { from: 0, trackKey: '', timer: 0 }
+function hideSeekUndo () {
+  clearTimeout(seekUndo.timer)
+  seekUndo.timer = 0
+  seekUndo.trackKey = ''
+  for (const id of ['npSeekUndo', 'fpSeekUndo']) {
+    const b = $(id)
+    if (b) b.hidden = true
+  }
+}
+function showSeekUndo (fromSecs, prefix) {
+  const cur = queue[queueIndex]
+  if (!cur) return
+  clearTimeout(seekUndo.timer)
+  seekUndo.from = Math.max(0, fromSecs)
+  seekUndo.trackKey = cur.key
+  const label = 'Jump back to ' + clock(seekUndo.from)
+  for (const p of ['np', 'fp']) {
+    const b = $(p + 'SeekUndo')
+    if (!b) continue
+    b.textContent = label
+    b.setAttribute('aria-label', label)
+    b.hidden = p !== prefix
+  }
+  seekUndo.timer = setTimeout(hideSeekUndo, 4500)
+}
+function commitUserSeek (prefix, targetSecs, prevSecs) {
+  const from = Number.isFinite(prevSecs) ? prevSecs : musicPosition()
+  musicSeek(targetSecs)
+  if (Math.abs(targetSecs - from) >= 15) showSeekUndo(from, prefix)
+  else hideSeekUndo()
+}
+for (const id of ['npSeekUndo', 'fpSeekUndo']) {
+  const b = $(id)
+  if (!b) continue
+  b.onclick = ev => {
+    ev.stopPropagation()
+    const backTo = seekUndo.from
+    const expectedKey = seekUndo.trackKey
+    hideSeekUndo()
+    if (queue[queueIndex] && queue[queueIndex].key === expectedKey) musicSeek(backTo)
+  }
+}
+const loupeTimers = { np: 0, fp: 0 }
+function showScrubLoupe (prefix, secs, dur, fineLabel, autoHideMs) {
+  const wrap = $(prefix + 'Progress')
+  const loupe = $(prefix + 'Loupe')
+  if (!wrap || !loupe || !(dur > 0)) return
+  clearTimeout(loupeTimers[prefix])
+  const rect = wrap.getBoundingClientRect()
+  const pct = Math.min(1, Math.max(0, secs / dur))
+  const pad = 34
+  const px = rect.width > pad * 2 ? Math.min(rect.width - pad, Math.max(pad, pct * rect.width)) : rect.width * pct
+  loupe.style.setProperty('--loupe-x', Math.round(px) + 'px')
+  loupe.textContent = fineLabel ? clock(secs) + ' · ' + fineLabel : clock(secs)
+  loupe.classList.toggle('fine', Boolean(fineLabel))
+  loupe.hidden = false
+  wrap.classList.add('scrubbing')
+  if (autoHideMs) {
+    loupeTimers[prefix] = setTimeout(() => hideScrubLoupe(prefix), autoHideMs)
+  }
+}
+function hideScrubLoupe (prefix) {
+  clearTimeout(loupeTimers[prefix])
+  const wrap = $(prefix + 'Progress')
+  const loupe = $(prefix + 'Loupe')
+  if (loupe) loupe.hidden = true
+  if (wrap) wrap.classList.remove('scrubbing')
+}
+function wireSignalScrubber (prefix) {
+  const seek = $(prefix + 'Seek')
+  const wrap = $(prefix + 'Progress')
+  const scrub = { active: false, pointerId: -1, startY: 0, lastX: 0, val: 0, prevPos: 0, inputPrevPos: null, rect: null }
+  seek.oninput = () => {
+    if (scrub.active) return
+    if (scrub.inputPrevPos === null) scrub.inputPrevPos = musicPosition()
+    hideSeekUndo()
+    seekDragging = seek
+    const dur = musicLength() || 0
+    paintTime()
+    if (dur > 0) showScrubLoupe(prefix, Number(seek.value), dur, '', 0)
+  }
+  seek.onchange = () => {
+    if (scrub.active) return
+    const prev = scrub.inputPrevPos !== null ? scrub.inputPrevPos : musicPosition()
+    scrub.inputPrevPos = null
+    seekDragging = false
+    hideScrubLoupe(prefix)
+    commitUserSeek(prefix, Number(seek.value), prev)
+  }
+  seek.addEventListener('pointerdown', ev => {
+    const dur = musicLength() || 0
+    if (!(dur > 0) || (ev.pointerType === 'mouse' && ev.button !== 0)) return
+    ev.preventDefault()
+    hideSeekUndo()
+    const rect = (wrap || seek).getBoundingClientRect()
+    const pct = Math.min(1, Math.max(0, (ev.clientX - rect.left) / Math.max(1, rect.width)))
+    const prevPos = musicPosition()
+    scrub.active = true
+    scrub.pointerId = ev.pointerId
+    scrub.startY = ev.clientY
+    scrub.lastX = ev.clientX
+    scrub.rect = rect
+    scrub.prevPos = prevPos
+    scrub.val = ev.shiftKey ? prevPos : pct * dur
+    try { seek.setPointerCapture(ev.pointerId) } catch (err) { /* ignore pointer capture errors */ }
+    seekDragging = seek
+    seek.max = String(dur)
+    seek.value = String(scrub.val)
+    paintTime()
+    showScrubLoupe(prefix, scrub.val, dur, ev.shiftKey ? '0.25×' : '', 0)
+  })
+  seek.addEventListener('pointermove', ev => {
+    if (!scrub.active || ev.pointerId !== scrub.pointerId) return
+    const dur = musicLength() || 0
+    if (!(dur > 0)) return
+    const lift = scrub.startY - ev.clientY
+    let factor = 1
+    let fineLabel = ''
+    if (ev.shiftKey) { factor = 0.25; fineLabel = '0.25×' }
+    else if (lift > 36) { factor = 0.25; fineLabel = '0.25×' }
+    else if (lift > 18) { factor = 0.5; fineLabel = '0.5×' }
+    if (factor < 1) {
+      const dx = ev.clientX - scrub.lastX
+      scrub.val = Math.min(dur, Math.max(0, scrub.val + (dx / Math.max(1, scrub.rect.width)) * dur * factor))
+    } else {
+      const pct = Math.min(1, Math.max(0, (ev.clientX - scrub.rect.left) / Math.max(1, scrub.rect.width)))
+      scrub.val = pct * dur
+    }
+    scrub.lastX = ev.clientX
+    seek.value = String(scrub.val)
+    paintTime()
+    showScrubLoupe(prefix, scrub.val, dur, fineLabel, 0)
+  })
+  seek.addEventListener('pointerup', ev => {
+    if (!scrub.active || ev.pointerId !== scrub.pointerId) return
+    scrub.active = false
+    const target = scrub.val
+    const prev = scrub.prevPos
+    seekDragging = false
+    hideScrubLoupe(prefix)
+    commitUserSeek(prefix, target, prev)
+  })
+  seek.addEventListener('pointercancel', ev => {
+    if (scrub.active && ev.pointerId === scrub.pointerId) scrub.active = false
+    scrub.inputPrevPos = null
+    seekDragging = false
+    hideScrubLoupe(prefix)
+    paintTime()
+  })
+  seek.addEventListener('keydown', ev => {
+    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight' && ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return
+    const dur = musicLength() || 0
+    if (!(dur > 0)) return
+    ev.preventDefault()
+    const back = ev.key === 'ArrowLeft' || ev.key === 'ArrowDown'
+    const step = ev.shiftKey ? 1 : 5
+    const next = Math.min(dur, Math.max(0, musicPosition() + (back ? -step : step)))
+    musicSeek(next)
+    showScrubLoupe(prefix, next, dur, ev.shiftKey ? '1s' : '', 900)
+  })
+  seek.addEventListener('wheel', ev => {
+    if (!ev.shiftKey) return
+    const dur = musicLength() || 0
+    if (!(dur > 0)) return
+    ev.preventDefault()
+    const step = ev.deltaY > 0 ? -1 : 1
+    const next = Math.min(dur, Math.max(0, musicPosition() + step))
+    musicSeek(next)
+    showScrubLoupe(prefix, next, dur, '1s', 900)
+  }, { passive: false })
+}
 for (const prefix of ['np', 'fp']) {
-  const seek = $(prefix + 'Seek'), vol = $(prefix + 'Vol')
-  seek.oninput = () => { seekDragging = seek; paintTime() }
-  seek.onchange = () => { seekDragging = false; musicSeek(Number(seek.value)) }
-  seek.onpointercancel = () => { seekDragging = false; paintTime() }
+  wireSignalScrubber(prefix)
+  const vol = $(prefix + 'Vol')
   vol.oninput = () => { if (audioEl) { audioEl.volume = Number(vol.value) / 100; $('npVol').value = $('fpVol').value = vol.value; saveMusic(true) } }
 }
 addEventListener('keydown', ev => {
@@ -6297,7 +6916,11 @@ addEventListener('keydown', ev => {
   if (ev.key === 'Escape' && tab === 'playing') { closeMusicView(); ev.preventDefault(); return }
   if (!queue.length || ev.target.isContentEditable || ev.target.closest('input, select, textarea, button, a, summary, dialog[open]')) return
   if (ev.key === ' ') { ev.preventDefault(); musicToggle() }
-  else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') { ev.preventDefault(); musicSeek(musicPosition() + (ev.key === 'ArrowLeft' ? -10 : 10)) }
+  else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+    ev.preventDefault()
+    const step = ev.shiftKey ? 1 : 10
+    musicSeek(musicPosition() + (ev.key === 'ArrowLeft' ? -step : step))
+  }
 })
 // Only a queue that this page holds may be written here: a page that could not restore one (the library had not
 // arrived, or its song had left) holds nothing, and must not erase the queue that a reload still has to bring back.
@@ -6422,6 +7045,9 @@ async function readInfo (key, read) {
   for (const lab of $('detailBody').querySelectorAll('[data-vlabel]')) {
     if (lab.dataset.vlabel === key) lab.textContent = versionLabel(e, Number(lab.dataset.vnum) || 1)
   }
+  const pv = $('detailBody').querySelector('[data-prov]')
+  const pt = pv && libraryTiles().find(x => x.key === pv.dataset.prov)
+  if (pt && pt.kind !== 'album' && pt.items.some(i => i.e.key === key)) paintProvenanceBlock(pv, pt)
   queueLengthReady(key)
 }
 function pollInfo () {
@@ -6465,6 +7091,105 @@ function renderDetail () {
   paintRows()
 }
 
+// ---- Calm Provenance Truth Line (Wave 1 #1): zero background probes; reads local metadata and already-cached infoData only.
+function provenanceData (t) {
+  const items = t.items || []
+  const totalBytes = items.reduce((sum, i) => sum + (i.e.size || 0), 0)
+  const sizeText = totalBytes ? size(totalBytes) : ''
+  const firstEntry = items[0] ? items[0].e : null
+  const from = firstEntry ? sourceName(firstEntry.source) : ''
+  const ytAll = t.kind === 'album' && items.length > 0 && allYt(t)
+  const ytMix = t.kind === 'album' && !ytAll && hasYt(t)
+  const scAll = items.length > 0 && items.every(i => isSc(i.e))
+  const allLocal = items.length > 0 && items.every(i => i.e.local)
+  let summary = ''
+  let originRow = ''
+  if (ytAll) {
+    summary = ['YouTube · AAC 128', sizeText].filter(Boolean).join(' · ')
+    originRow = 'YouTube copy'
+  } else if (scAll) {
+    summary = ['SoundCloud · 128 kbps', sizeText].filter(Boolean).join(' · ')
+    originRow = 'SoundCloud copy'
+  } else if (ytMix) {
+    const ytCount = items.filter(i => isYt(i.e)).length
+    summary = [t.saved + ' saved', ytCount + ' YouTube', sizeText].filter(Boolean).join(' · ')
+    originRow = from ? from + ' · mixed with YouTube' : 'At Home · mixed with YouTube'
+  } else if (t.saved === items.length) {
+    if (from) {
+      summary = [from, 'On device', sizeText].filter(Boolean).join(' · ')
+      originRow = from + ' (followed channel)'
+    } else if (allLocal) {
+      summary = ['At Home', sizeText].filter(Boolean).join(' · ')
+      originRow = 'This relay (At Home)'
+    } else {
+      summary = ['On device', sizeText].filter(Boolean).join(' · ')
+      originRow = 'Cached on this relay'
+    }
+  } else if (t.saved > 0 || t.partial) {
+    summary = [from || 'At Home', t.saved + ' of ' + items.length + ' saved', sizeText].filter(Boolean).join(' · ')
+    originRow = from ? from + ' (followed channel)' : 'This relay and peers'
+  } else {
+    summary = [from || 'On the network', sizeText].filter(Boolean).join(' · ')
+    originRow = from ? from + ' (followed channel)' : 'Peer network'
+  }
+  let availRow = ''
+  if (t.saved === items.length) availRow = items.length === 1 ? 'Saved here · ready to play' : 'All ' + items.length + ' files saved here'
+  else if (t.saved > 0 || t.partial) availRow = t.saved + ' of ' + items.length + ' saved · streams rest on demand'
+  else availRow = 'Streams on demand · no background probes'
+  let formatRow = ''
+  if (ytAll) {
+    formatRow = ['AAC 128 kbps', sizeText].filter(Boolean).join(' · ')
+  } else if (scAll) {
+    formatRow = ['128 kbps', sizeText].filter(Boolean).join(' · ')
+  } else if (t.kind === 'album') {
+    const common = commonQuality(t)
+    formatRow = [common || 'Audio file', sizeText].filter(Boolean).join(' · ')
+  } else if (firstEntry) {
+    const cached = infoData.get(firstEntry.key)
+    const m = cached && cached.media
+    const v = m && m.video && m.video[0]
+    const a = m && m.audio && m.audio[0]
+    const mediaDesc = [resLabel(v), v && v.codec, a && a.codec].filter(Boolean).join(' · ')
+    formatRow = [mediaDesc || (m && m.container ? m.container.toUpperCase() : 'Read on Play'), sizeText].filter(Boolean).join(' · ')
+  }
+  return {
+    summary: summary || 'On device',
+    rows: [
+      ['Origin', originRow || 'This relay'],
+      ['Availability', availRow],
+      ['Format', formatRow || 'Read on Play']
+    ]
+  }
+}
+function paintProvenanceBlock (wrap, t) {
+  const data = provenanceData(t)
+  const label = wrap.querySelector('.prov-text')
+  if (label) label.textContent = data.summary
+  const panel = wrap.querySelector('.prov-panel')
+  if (panel) {
+    panel.replaceChildren(...data.rows.map(([k, v]) => h('div', { class: 'prov-row' },
+      h('span', { class: 'pk' }, k),
+      h('span', { class: 'pv' }, v))))
+  }
+}
+function provenanceBlock (t) {
+  const data = provenanceData(t)
+  const panel = h('div', { class: 'prov-panel', hidden: true },
+    ...data.rows.map(([k, v]) => h('div', { class: 'prov-row' },
+      h('span', { class: 'pk' }, k),
+      h('span', { class: 'pv' }, v))))
+  const btn = h('button', {
+    class: 'prov-trigger',
+    type: 'button',
+    'aria-expanded': 'false',
+    onclick: () => {
+      const next = panel.hidden
+      panel.hidden = !next
+      btn.setAttribute('aria-expanded', String(next))
+    }
+  }, h('span', { class: 'prov-text' }, data.summary), h('span', { class: 'prov-chev', 'aria-hidden': 'true' }, '▾'))
+  return h('div', { class: 'prov-wrap', 'data-prov': t.key }, btn, panel)
+}
 // ---- An album: its cover stays in view beside the tracks, and what the album is sits above them. What it holds
 // is one line of facts; how it sounds and where it is sit under it, quieter.
 const albumTracks = t => t.items.map(i => i.e).filter(canQueue)
@@ -6501,6 +7226,7 @@ function renderAlbumPage (box, t) {
       list.length ? h('button', { class: 'btn primary', 'data-album': t.key, onclick: () => toggleAlbum(t) }, playIcons(), h('span', null, 'Play')) : null,
       list.length > 1 ? h('button', { class: 'btn', onclick: () => startQueue(shuffled(list), null, t.title) }, 'Shuffle') : null,
       moreMenu('More', [...queueOptions(list, t.title), albumDeleteBtn(t)])),
+    provenanceBlock(t),
     h('div', { class: 'page-body' },
       discs.map(d => [
         discs.length > 1 ? h('h4', { class: 'disc-head' }, 'Disc ' + d) : null,
@@ -6554,6 +7280,7 @@ function songRow (t, i) {
     btn,
     h('span', { class: 'track-by' }, by),
     h('a', { class: 'track-of', href: '#album/' + encodeURIComponent(t.key) }, t.album),
+    heartBtn(e, t),
     moreMenu('More', queueOptions([e], t.title)))
 }
 
@@ -6616,6 +7343,34 @@ async function playOrCascade (e, t, btn, at) {
   }
   return play(e, at)
 }
+const SPOILER_KEY = 'peartube.blurSpoilers.v1'
+let blurSpoilers = false
+try { blurSpoilers = localStorage.getItem(SPOILER_KEY) === '1' } catch (err) { /* ignore storage errors */ }
+function isEpisodeWatched (e) {
+  const w = watchStore[watchId(e)]
+  return Boolean(w && w.dur > 0 && (w.at / w.dur) > 0.90)
+}
+function detailTitleEl (imdb, title) {
+  const heading = h('h2', { id: 'detailTitle', class: 'page-title big' }, title)
+  if (!imdb) return heading
+  const wrap = h('div', { class: 'detail-title-wrap' }, heading)
+  const logo = h('img', { class: 'detail-logo', alt: title, loading: 'eager', hidden: true, src: '/v1/logo/' + imdb + '?optional=1' })
+  logo.onload = () => { heading.classList.add('vh'); logo.hidden = false }
+  logo.onerror = () => logo.remove()
+  wrap.appendChild(logo)
+  return wrap
+}
+function cinemaBackdropEl (imdb, pageEl) {
+  if (!imdb) return null
+  const hero = h('div', { class: 'cinema-hero', 'aria-hidden': 'true' })
+  const img = h('img', { class: 'cinema-backdrop', alt: '', loading: 'eager', src: '/v1/backdrop/' + imdb + '?optional=1' })
+  img.onerror = () => {
+    hero.remove()
+    if (pageEl) pageEl.classList.remove('has-backdrop')
+  }
+  hero.append(img, h('div', { class: 'cinema-scrim', 'aria-hidden': 'true' }))
+  return hero
+}
 function renderTitlePage (box, t) {
   $('placeName').textContent = t.title
   const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip'
@@ -6624,11 +7379,14 @@ function renderTitlePage (box, t) {
   const from = sourceName(t.items[0].e.source)
   const accessNote = e.locked ? 'Subscriber pass needed' : (e.private ? 'Subscribers only' : '')
   const srcTarget = entrySourcesTarget(e, t)
-  box.replaceChildren(h('div', { class: 'page title-page' },
+  const pageEl = h('div', { class: 'page title-page' + (t.imdb ? ' has-backdrop' : '') })
+  const hero = cinemaBackdropEl(t.imdb, pageEl)
+  if (hero) pageEl.append(hero)
+  pageEl.append(
     h('div', { class: 'page-art' }, posterBox(t.imdb ? '/v1/poster/' + t.imdb : null, t.title, '', t.kind)),
     h('div', { class: 'page-head' },
       h('div', { class: 'eyebrow' }, kindWord),
-      h('h2', { id: 'detailTitle', class: 'page-title big' }, t.title),
+      detailTitleEl(t.imdb, t.title),
       h('div', { class: 'facts' }, [tileLine(t), tileState(t)[0], accessNote, from && 'from ' + from].filter(Boolean).join(' · '))),
     h('div', { class: 'page-acts' },
       !playable(e)
@@ -6648,12 +7406,41 @@ function renderTitlePage (box, t) {
       e.locked ? null : castButton(e),
       e.locked ? null : downloadBtn(e),
       moreMenu('More actions', [copyBtn('Copy link', e.magnetUrl), deleteBtn(e, false)])),
-    h('div', { class: 'page-body' }, titleBody(t))))
+    provenanceBlock(t),
+    h('div', { class: 'page-body' }, titleBody(t)))
+  box.replaceChildren(pageEl)
 }
 function titleBody (t) {
   if (t.kind === 'show') {
     const seasons = [...new Set(t.items.map(i => i.season))]
     if (detailSeason == null || !seasons.includes(detailSeason)) detailSeason = seasons[0]
+    const seasonItems = t.items.filter(i => i.season === detailSeason)
+    const multiEp = t.items.length > 1
+    const spoilerToggle = multiEp
+      ? h('button', {
+        class: 'chip',
+        id: 'spoilerBlurBtn',
+        type: 'button',
+        'aria-pressed': String(blurSpoilers),
+        onclick: () => {
+          blurSpoilers = !blurSpoilers
+          try { localStorage.setItem(SPOILER_KEY, blurSpoilers ? '1' : '0') } catch (err) { /* ignore storage errors */ }
+          renderDetail()
+        }
+      }, 'Blur unwatched spoilers')
+      : null
+    const epRows = seasonItems.map(i => {
+      const row = fileRow(epLabel(i, t), i.e, false, epCode(i), () => startShowQueue(t, i, false))
+      if (multiEp && blurSpoilers && !isEpisodeWatched(i.e)) {
+        row.classList.add('spoiler-row')
+        row.dataset.spoiler = '1'
+        row.addEventListener('click', ev => {
+          if (ev.target.closest('button, a')) return
+          row.classList.toggle('revealed')
+        })
+      }
+      return row
+    })
     return [
       seasons.length > 1
         ? h('div', { class: 'seasons', role: 'group', 'aria-label': 'Season' }, seasons.map(s => h('button', {
@@ -6662,9 +7449,10 @@ function titleBody (t) {
           onclick: () => { detailSeason = s; renderDetail() }
         }, 'Season ' + s)))
         : null,
-      h('h3', { class: 'sec-head' }, plural(t.items.filter(i => i.season === detailSeason).length, 'episode', 'episodes')),
-      h('div', { class: 'rows' }, t.items.filter(i => i.season === detailSeason)
-        .map(i => fileRow(epLabel(i, t), i.e, false, epCode(i), () => startShowQueue(t, i, false))))]
+      h('div', { class: 'sec-bar' },
+        h('h3', { class: 'sec-head' }, plural(seasonItems.length, 'episode', 'episodes')),
+        spoilerToggle),
+      h('div', { class: 'rows' }, epRows)]
   }
   if (t.items.length > 1) {
     // A film's versions are few, so each row shows its verdict; a show's episodes check only under File info.

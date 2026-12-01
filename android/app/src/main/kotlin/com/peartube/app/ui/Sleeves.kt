@@ -132,7 +132,7 @@ fun HeroPanel(
         modifier = modifier
             .heightIn(min = if (small) 196.dp else 248.dp)
             .clip(shape)
-            .border(1.dp, Color.White.copy(alpha = 0.10f), shape),
+            .opticalFrame(shape),
     ) {
         val loadedBackdrop = backdropBitmap
         if (loadedBackdrop != null) {
@@ -296,7 +296,7 @@ fun AlbumSleeve(
         modifier = modifier
             .aspectRatio(1f)
             .clip(shape)
-            .then(if (borderless) Modifier else Modifier.border(0.75.dp, Color.White.copy(alpha = 0.08f), shape)),
+            .then(if (borderless) Modifier else Modifier.opticalFrame(shape)),
         contentAlignment = Alignment.Center,
     ) {
         val loadedCover = coverBitmap
@@ -611,7 +611,7 @@ fun WideTitleArt(
         modifier = modifier
             .aspectRatio(16f / 9f)
             .clip(CardShape)
-            .then(if (borderless) Modifier else Modifier.border(0.75.dp, Color.White.copy(alpha = 0.08f), CardShape)),
+            .opticalFrame(CardShape),
     ) {
         val pad = (maxWidth * 0.055f).coerceIn(8.dp, 14.dp)
         val kindSp = (maxWidth.value * 0.042f).coerceIn(8.5f, 11f).sp
@@ -795,15 +795,11 @@ fun PosterArt(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
-            // Razor-thin edge so dark movie posters remain cleanly framed against obsidian Bg
+            // Physical 1px optical frame so dark posters remain cleanly framed on OLED Bg
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .border(
-                        width = if (borderless) 0.5.dp else 0.75.dp,
-                        color = GlassBorder.copy(alpha = 0.55f),
-                        shape = shape,
-                    ),
+                    .opticalFrame(shape),
             )
             return@Box
         }
@@ -829,7 +825,7 @@ fun PosterArt(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .border(0.75.dp, GlassBorder, shape),
+                .opticalFrame(shape),
         )
         Icon(
             imageVector = if (isSeries) TvIcon else WatchIcon,

@@ -1,9 +1,11 @@
-//! Listen room (`Albums`, `Artists`, `Tracks`), plus Album and Artist detail pages.
+//! Listen room (`For You`, `Liked`, `Albums`, `Artists`, `Tracks`), plus Album
+//! and Artist detail pages, shared Quick Picks / Listen Again / Liked Songs views,
+//! and Calm Provenance Truth Line.
 
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use gpui_kit::assets::IconName as Lucide;
@@ -15,15 +17,19 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::api::format_duration;
-use crate::app::{DetailView, ListenTab, PearTube, Room, TrackSortCol};
-use crate::catalog::{AlbumTile, ArtistGroup, TrackRow, fold, is_saved, plural};
+use crate::api::{MUSIC_DISCOVER_MOODS, SuggestedAlbum, SuggestedArtist, format_duration};
+use crate::app::{DetailView, LikedSort, ListenTab, PearTube, Room, TrackSortCol};
+use crate::catalog::{AlbumTile, ArtistGroup, TrackRow, fold, is_saved, is_yt, monogram, plural, sleeve_hash};
+use crate::liked_songs::SavedSongRecord;
 use crate::list::{column, detail_column, floating_back_pill, format_bytes, grid_columns};
 use crate::music::TrackItem;
 use crate::sleeves::{
-    album_sleeve_with_cover, artist_sleeve_stack_with_covers, hero_primary_btn, hero_secondary_btn,
+    album_sleeve, album_sleeve_with_cover, artist_sleeve_stack_with_covers, hero_primary_btn,
+    hero_secondary_btn, optical_hairline_color,
 };
-use crate::theme::{BG, BRAND, CARD, CARD_ELEVATED, DIM, GLASS_BORDER, INK, LINE, PEARL, PEARL_INK};
+use crate::theme::{
+    ACCENT, BG, BRAND, BRAND_HOVER, DIM, GLASS_BORDER, INK, LINE, PEARL, PEARL_INK,
+};
 
 fn track_quality_info(row: &TrackRow) -> Option<(u32, &'static str)> {
     if row.is_yt {
@@ -126,8 +132,92 @@ fn sort_track_rows<'a>(
 }
 
 impl PearTube {
+    /// Symmetrical Listen scope pill strip (`For You · Liked · Albums · Artists · Tracks`),
+    /// mirroring Watch's top scope strip.
+    fn render_listen_scope_strip(&self, active_tab: &ListenTab, cx: &mut Context<Self>) -> Div {
+        let liked_count = self.liked_songs.len();
+        let tabs: [(ListenTab, &'static str, String); 5] = [
+            (ListenTab::ForYou, "listen-pill-foryou", "For You".to_string()),
+            (
+                ListenTab::Liked,
+                "listen-pill-liked",
+                if liked_count > 0 {
+                    format!("Liked · {liked_count}")
+                } else {
+                    "Liked".to_string()
+                },
+            ),
+            (ListenTab::Albums, "listen-pill-albums", "Albums".to_string()),
+            (ListenTab::Artists, "listen-pill-artists", "Artists".to_string()),
+            (ListenTab::Tracks, "listen-pill-tracks", "Tracks".to_string()),
+        ];
+
+        h_flex()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .children(tabs.into_iter().map(|(target, id, label_txt)| {
+                let is_active = *active_tab == target;
+                let is_liked_tab = target == ListenTab::Liked;
+                h_flex()
+                    .id(id)
+                    .h(px(32.))
+                    .px_3p5()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(99.))
+                    .bg(if is_active {
+                        rgb(PEARL).into()
+                    } else {
+                        hsla(0., 0., 1., 0.05)
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        Hsla::from(rgb(PEARL))
+                    } else {
+                        GLASS_BORDER
+                    })
+                    .text_xs()
+                    .font_weight(if is_active { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                    .text_color(if is_active { rgb(PEARL_INK) } else { rgb(INK) })
+                    .cursor_pointer()
+                    .hover(|s| {
+                        if is_active {
+                            s
+                        } else {
+                            s.bg(hsla(0., 0., 1., 0.11)).text_color(rgb(PEARL))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.listen_discover_mode = false;
+                        this.open_room(Room::Listen(target.clone()), cx);
+                    }))
+                    .when(is_liked_tab, |row| {
+                        row.child(
+                            Icon::new(Lucide::Heart)
+                                .with_size(px(12.))
+                                .text_color(if is_active {
+                                    rgb(PEARL_INK)
+                                } else if liked_count > 0 {
+                                    rgb(BRAND_HOVER)
+                                } else {
+                                    rgb(DIM)
+                                }),
+                        )
+                    })
+                    .child(label_txt)
+            }))
+    }
+
     pub fn render_listen(&self, tab: ListenTab, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_any_music = !self.catalog.albums.is_empty() || !self.catalog.tracks.is_empty();
+        let has_liked_or_recent = !self.liked_songs.is_empty() || !self.recent_songs.is_empty();
+        let has_discover_music = !self.is_p2p_only_metadata()
+            && (self.discover_music_loading
+                || self
+                    .discover_music
+                    .as_ref()
+                    .is_some_and(|d| !d.songs.is_empty() || !d.albums.is_empty() || !d.artists.is_empty()));
         let show_discover = !self.is_p2p_only_metadata() && self.listen_discover_mode;
         let is_read_only = self.status.as_ref().is_some_and(|s| !s.writable);
 
@@ -154,6 +244,40 @@ impl PearTube {
                 .into_any_element();
         }
 
+        if tab == ListenTab::ForYou {
+            return self.render_listen_for_you(is_read_only, has_any_music, has_liked_or_recent, has_discover_music, cx).into_any_element();
+        }
+
+        if tab == ListenTab::Liked {
+            return column()
+                .pt(px(62.))
+                .pb_24()
+                .gap_6()
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .text_size(px(30.))
+                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                        .text_color(rgb(PEARL))
+                                        .child("Listen"),
+                                )
+                                .when(!self.is_p2p_only_metadata(), |row| {
+                                    row.child(self.render_listen_mode_switch(false, cx))
+                                }),
+                        )
+                        .child(self.render_listen_scope_strip(&tab, cx)),
+                )
+                .child(self.render_liked_songs_view(cx))
+                .into_any_element();
+        }
+
         if !has_any_music {
             let short_writer = self
                 .status
@@ -165,20 +289,25 @@ impl PearTube {
                 .pb_6()
                 .gap_5()
                 .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_4()
+                    v_flex()
+                        .gap_3()
                         .child(
-                            div()
-                                .text_size(px(30.))
-                                .font_weight(FontWeight::EXTRA_BOLD)
-                                .text_color(rgb(PEARL))
-                                .child("Listen"),
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .text_size(px(30.))
+                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                        .text_color(rgb(PEARL))
+                                        .child("Listen"),
+                                )
+                                .when(!self.is_p2p_only_metadata(), |row| {
+                                    row.child(self.render_listen_mode_switch(false, cx))
+                                }),
                         )
-                        .when(!self.is_p2p_only_metadata(), |row| {
-                            row.child(self.render_listen_mode_switch(false, cx))
-                        }),
+                        .child(self.render_listen_scope_strip(&tab, cx)),
                 )
                 .when(is_read_only, |col| {
                     col.child(
@@ -298,6 +427,8 @@ impl PearTube {
         };
 
         let count_text = match tab {
+            ListenTab::ForYou => plural(self.catalog.albums.len(), "album", "albums"),
+            ListenTab::Liked => plural(self.liked_songs.len(), "song", "songs"),
             ListenTab::Albums => plural(album_indices.len(), "album", "albums"),
             ListenTab::Artists => plural(artist_indices.len(), "artist", "artists"),
             ListenTab::Tracks => plural(track_indices.len(), "track", "tracks"),
@@ -315,6 +446,7 @@ impl PearTube {
                         row.child(self.render_listen_mode_switch(false, cx))
                     }),
             )
+            .child(self.render_listen_scope_strip(&tab, cx))
             .child(self.render_listen_header(&tab, &count_text, has_tracks, cx));
 
         let body: AnyElement = match tab {
@@ -323,6 +455,7 @@ impl PearTube {
             ListenTab::Tracks => self
                 .render_tracks_table(track_indices, has_unfiltered_tracks, has_query, cx)
                 .into_any_element(),
+            ListenTab::ForYou | ListenTab::Liked => div().into_any_element(),
         };
 
         v_flex()
@@ -330,6 +463,1154 @@ impl PearTube {
             .child(column().pt(px(62.)).pb_4().child(header))
             .child(div().flex_1().min_h_0().size_full().child(body))
             .into_any_element()
+    }
+
+    fn render_listen_for_you(
+        &self,
+        is_read_only: bool,
+        has_any_music: bool,
+        has_liked_or_recent: bool,
+        has_discover_music: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let owned_album_sigs: HashSet<String> = self
+            .catalog
+            .albums
+            .iter()
+            .map(|a| format!("{}|{}", fold(&a.artist), fold(if a.album.is_empty() { &a.title } else { &a.album })))
+            .collect();
+        let discover_albums: Vec<SuggestedAlbum> = if self.is_p2p_only_metadata() {
+            Vec::new()
+        } else {
+            self.discover_music
+                .as_ref()
+                .map(|d| {
+                    d.albums
+                        .iter()
+                        .filter(|a| !owned_album_sigs.contains(&format!("{}|{}", fold(&a.artist), fold(&a.title))))
+                        .take(12)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let discover_artists: Vec<SuggestedArtist> = if self.is_p2p_only_metadata() {
+            Vec::new()
+        } else {
+            self.discover_music
+                .as_ref()
+                .map(|d| d.artists.iter().take(12).cloned().collect())
+                .unwrap_or_default()
+        };
+        let lib_albums: Vec<AlbumTile> = self.catalog.albums.iter().take(12).cloned().collect();
+        let lib_artists: Vec<ArtistGroup> = self.catalog.artists.iter().take(10).cloned().collect();
+
+        if !has_any_music && !has_liked_or_recent && !has_discover_music {
+            return column()
+                .pt(px(62.))
+                .pb_16()
+                .gap_5()
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(30.))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(rgb(PEARL))
+                                .child("Listen"),
+                        )
+                        .child(self.render_listen_scope_strip(&ListenTab::ForYou, cx)),
+                )
+                .child(
+                    v_flex()
+                        .py_16()
+                        .gap_3()
+                        .items_center()
+                        .text_center()
+                        .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("No music yet."))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(DIM))
+                                .child("Follow a channel with music, add a folder, or search Soulseek & sources."),
+                        )
+                        .child(
+                            h_flex()
+                                .pt_2()
+                                .gap_2()
+                                .child(
+                                    hero_primary_btn("listen-fy-empty-add", Some(Lucide::Plus), "Add music")
+                                        .on_click(cx.listener(|this, _, window, cx| this.open_add_modal(window, cx))),
+                                )
+                                .child(
+                                    hero_secondary_btn("listen-fy-empty-find", Some(Lucide::Search), "Find music")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_room(Room::Search, cx);
+                                            this.search.update(cx, |inp, cx| inp.focus(window, cx));
+                                        })),
+                                ),
+                        ),
+                );
+        }
+
+        let liked_count = self.liked_songs.len();
+        let has_liked = liked_count > 0;
+        let liked_hero_bg = linear_gradient(
+            135.,
+            linear_color_stop(hsla(256. / 360., 0.56, 0.22, 0.72), 0.0),
+            linear_color_stop(hsla(228. / 360., 0.26, 0.09, 0.94), 1.0),
+        );
+
+        column()
+            .pt(px(62.))
+            .pb_24()
+            .gap_7()
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_size(px(30.))
+                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .text_color(rgb(PEARL))
+                                    .child("Listen"),
+                            )
+                            .when(!self.is_p2p_only_metadata(), |row| {
+                                row.child(self.render_listen_mode_switch(false, cx))
+                            }),
+                    )
+                    .child(self.render_listen_scope_strip(&ListenTab::ForYou, cx)),
+            )
+            .when(is_read_only && !has_any_music, |col| {
+                col.child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .rounded(px(12.))
+                        .bg(hsla(38. / 360., 0.85, 0.55, 0.10))
+                        .border_1()
+                        .border_color(hsla(38. / 360., 0.85, 0.62, 0.30))
+                        .text_xs()
+                        .text_color(rgb(0xffd27d))
+                        .child("Read-only channel — stream or star songs anytime; pair with your owner device in Settings to publish."),
+                )
+            })
+            // 1. Liked Songs Hero Launch Card
+            .child(
+                h_flex()
+                    .id("listen-liked-hero-card")
+                    .w_full()
+                    .p_5()
+                    .gap_5()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(18.))
+                    .bg(liked_hero_bg)
+                    .border_1()
+                    .border_color(optical_hairline_color())
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(hsla(256. / 360., 0.85, 0.74, 0.44)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_room(Room::Listen(ListenTab::Liked), cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(64.))
+                                    .rounded(px(14.))
+                                    .bg(linear_gradient(
+                                        140.,
+                                        linear_color_stop(rgb(BRAND), 0.0),
+                                        linear_color_stop(hsla(275. / 360., 0.62, 0.34, 1.0), 1.0),
+                                    ))
+                                    .border_1()
+                                    .border_color(optical_hairline_color())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(Lucide::Heart).with_size(px(28.)).text_color(rgb(PEARL))),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_color(rgb(PEARL))
+                                            .child("Liked Songs"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(hsla(0., 0., 1., 0.70))
+                                            .child(if has_liked {
+                                                format!("{} · Prefers local lossless copies", plural(liked_count, "song", "songs"))
+                                            } else {
+                                                "Tap the heart on any song to build your cross-source collection".to_string()
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .when(has_liked, |row| {
+                        row.child(
+                            h_flex()
+                                .gap_2p5()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    hero_primary_btn("listen-liked-hero-play", Some(Lucide::Play), "Play")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.play_liked_songs(false, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    hero_secondary_btn("listen-liked-hero-shuffle", Some(Lucide::Shuffle), "Shuffle")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.play_liked_songs(true, window, cx);
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            // 2. Quick Picks with Mood Explorer pills
+            .child(self.render_quick_picks_section(true, false, 8, cx))
+            // 3. Listen Again horizontal rail
+            .when(!self.recent_songs.is_empty(), |col| {
+                col.child(self.render_listen_again_rail("listen-rec", cx))
+            })
+            // 4. Circular Artists rail (library + discover blended)
+            .when(!lib_artists.is_empty() || !discover_artists.is_empty(), |col| {
+                col.child(self.render_circular_artists_rail(&lib_artists, &discover_artists, cx))
+            })
+            // 5. Your Library Albums shelf
+            .when(!lib_albums.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Your Albums"))
+                                .child(
+                                    Button::new("listen-fy-all-albums")
+                                        .ghost()
+                                        .small()
+                                        .label("See all")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_room(Room::Listen(ListenTab::Albums), cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .id("listen-fy-lib-albums")
+                                .w_full()
+                                .overflow_x_scroll()
+                                .gap_4()
+                                .pb_2()
+                                .children(lib_albums.into_iter().map(|alb| {
+                                    let ak = alb.key.clone();
+                                    let cover = self.album_cover(&alb.artist, &alb.album);
+                                    v_flex()
+                                        .id(SharedString::from(format!("lfy-alb-{}", alb.key)))
+                                        .flex_none()
+                                        .w(px(156.))
+                                        .gap_2()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_detail(DetailView::Album(ak.clone()), cx);
+                                        }))
+                                        .child(album_sleeve_with_cover(alb.hue, alb.seed, &alb.monogram, cover, 156.))
+                                        .child(
+                                            v_flex()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(INK))
+                                                        .truncate()
+                                                        .child(if alb.album.is_empty() { alb.title } else { alb.album }),
+                                                )
+                                                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(alb.artist)),
+                                        )
+                                })),
+                        ),
+                )
+            })
+            // 6. Discover Albums shelf
+            .when(!discover_albums.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .gap_3()
+                        .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Discover Albums"))
+                        .child(
+                            h_flex()
+                                .id("listen-fy-disc-albums")
+                                .w_full()
+                                .overflow_x_scroll()
+                                .gap_4()
+                                .pb_2()
+                                .children(discover_albums.into_iter().enumerate().map(|(idx, alb)| {
+                                    let seed = sleeve_hash(&format!("{}|{}", alb.artist, alb.title));
+                                    let cover = self.discover_thumbs.get(&alb.art_url).cloned();
+                                    let artist_open = alb.artist.clone();
+                                    let sub = if alb.year.is_empty() {
+                                        alb.artist.clone()
+                                    } else {
+                                        format!("{} · {}", alb.artist, alb.year)
+                                    };
+                                    v_flex()
+                                        .id(SharedString::from(format!("lfy-dalb-{idx}")))
+                                        .flex_none()
+                                        .w(px(156.))
+                                        .gap_2()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.explore_music_artist(artist_open.clone(), window, cx);
+                                        }))
+                                        .child(album_sleeve_with_cover(
+                                            seed % 360,
+                                            seed,
+                                            &monogram(&alb.title),
+                                            cover,
+                                            156.,
+                                        ))
+                                        .child(
+                                            v_flex()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(INK))
+                                                        .truncate()
+                                                        .child(alb.title),
+                                                )
+                                                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
+                                        )
+                                })),
+                        ),
+                )
+            })
+    }
+
+    fn render_circular_artists_rail(
+        &self,
+        lib_artists: &[ArtistGroup],
+        discover_artists: &[SuggestedArtist],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut seen = HashSet::new();
+        let mut cards: Vec<AnyElement> = Vec::new();
+        for (idx, artist) in lib_artists.iter().enumerate() {
+            if !seen.insert(fold(&artist.name)) {
+                continue;
+            }
+            let ak = artist.key.clone();
+            let first_sleeve = self.artist_sleeves_with_covers(artist).into_iter().next();
+            let seed = sleeve_hash(&artist.name);
+            let avatar: AnyElement = match first_sleeve {
+                Some((_, _, _, Some(image))) => div()
+                    .size(px(112.))
+                    .rounded(px(999.))
+                    .overflow_hidden()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(optical_hairline_color())
+                    .child(img(image).size_full().rounded_full().object_fit(ObjectFit::Cover))
+                    .into_any_element(),
+                Some((hue, s, mono, None)) => div()
+                    .size(px(112.))
+                    .rounded(px(999.))
+                    .overflow_hidden()
+                    .child(album_sleeve(hue, s, &mono, 112.))
+                    .into_any_element(),
+                None => div()
+                    .size(px(112.))
+                    .rounded(px(999.))
+                    .overflow_hidden()
+                    .child(album_sleeve(seed % 360, seed, &monogram(&artist.name), 112.))
+                    .into_any_element(),
+            };
+            cards.push(
+                v_flex()
+                    .id(SharedString::from(format!("lfy-lart-{idx}")))
+                    .flex_none()
+                    .w(px(118.))
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_detail(DetailView::Artist(ak.clone()), cx);
+                    }))
+                    .child(avatar)
+                    .child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(INK))
+                            .text_center()
+                            .truncate()
+                            .child(artist.name.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
+        for (idx, artist) in discover_artists.iter().enumerate() {
+            if !seen.insert(fold(&artist.name)) {
+                continue;
+            }
+            let name_click = artist.name.clone();
+            let seed = sleeve_hash(&artist.name);
+            let avatar: AnyElement = match self.discover_thumbs.get(&artist.art_url).cloned() {
+                Some(image) => div()
+                    .size(px(112.))
+                    .rounded(px(999.))
+                    .overflow_hidden()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(optical_hairline_color())
+                    .child(img(image).size_full().rounded_full().object_fit(ObjectFit::Cover))
+                    .into_any_element(),
+                None => div()
+                    .size(px(112.))
+                    .rounded(px(999.))
+                    .overflow_hidden()
+                    .child(album_sleeve(seed % 360, seed, &monogram(&artist.name), 112.))
+                    .into_any_element(),
+            };
+            cards.push(
+                v_flex()
+                    .id(SharedString::from(format!("lfy-dart-{idx}")))
+                    .flex_none()
+                    .w(px(118.))
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.explore_music_artist(name_click.clone(), window, cx);
+                    }))
+                    .child(avatar)
+                    .child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(INK))
+                            .text_center()
+                            .truncate()
+                            .child(artist.name.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        v_flex()
+            .gap_3()
+            .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Artists"))
+            .child(
+                h_flex()
+                    .id("listen-fy-artists-rail")
+                    .w_full()
+                    .overflow_x_scroll()
+                    .gap_4()
+                    .pb_2()
+                    .children(cards),
+            )
+    }
+
+    /// Reusable Quick Picks section shared by Home (compact, with `Listen` link) and
+    /// Listen `For You` (full, with Mood Explorer pills).
+    pub(crate) fn render_quick_picks_section(
+        &self,
+        show_mood_pills: bool,
+        show_listen_link: bool,
+        max_items: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut records: Vec<SavedSongRecord> = Vec::with_capacity(max_items);
+        let mut seen = HashSet::new();
+        for row in self.catalog.tracks.iter().take(max_items) {
+            if let Some(rec) = SavedSongRecord::from_track_row(row)
+                && seen.insert(rec.id.clone())
+            {
+                records.push(rec);
+            }
+        }
+        if !self.is_p2p_only_metadata()
+            && let Some(disc) = &self.discover_music
+        {
+            for song in &disc.songs {
+                if records.len() >= max_items {
+                    break;
+                }
+                if let Some(rec) = SavedSongRecord::from_suggested_song(song)
+                    && seen.insert(rec.id.clone())
+                {
+                    records.push(rec);
+                }
+            }
+        }
+
+        let has_library_artists = !self.library_seed_artists().is_empty();
+        let active_mood = self.discover_music_mood.as_str();
+        let active_query = self.discover_music_query.as_str();
+        let all_for_play = records.clone();
+        let cur_id = self
+            .music_queue
+            .current()
+            .and_then(TrackItem::to_saved_song_record)
+            .map(|r| r.id);
+
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Quick Picks"))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .when(!records.is_empty(), |row| {
+                                let play_all = all_for_play.clone();
+                                row.child(
+                                    Button::new(if show_listen_link { "home-qp-play-all" } else { "listen-qp-play-all" })
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(Lucide::Play))
+                                        .label("Play all")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.play_saved_songs_at(
+                                                &play_all,
+                                                0,
+                                                "Quick Picks".to_string(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(show_listen_link, |row| {
+                                row.child(
+                                    Button::new("home-qp-open-listen")
+                                        .ghost()
+                                        .small()
+                                        .label("Listen")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_room(Room::Listen(ListenTab::ForYou), cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .when(show_mood_pills && !self.is_p2p_only_metadata(), |col| {
+                col.child(
+                    h_flex()
+                        .id("listen-fy-mood-rail")
+                        .w_full()
+                        .overflow_x_scroll()
+                        .gap_2()
+                        .pb_1()
+                        .when(has_library_artists, |row| {
+                            let is_on = active_query.is_empty() && active_mood == "library";
+                            row.child(self.render_music_mood_pill("lfy-mood-library", "For You", "library", is_on, cx))
+                        })
+                        .children(MUSIC_DISCOVER_MOODS.iter().map(|&(id, label_txt)| {
+                            let is_on = active_query.is_empty() && active_mood == id;
+                            self.render_music_mood_pill(
+                                SharedString::from(format!("lfy-mood-{id}")),
+                                label_txt,
+                                id,
+                                is_on,
+                                cx,
+                            )
+                        })),
+                )
+            })
+            .child(if records.is_empty() {
+                div()
+                    .py_4()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(if self.discover_music_loading {
+                        "Loading picks…"
+                    } else {
+                        "Add albums or pick a mood to fill Quick Picks."
+                    })
+                    .into_any_element()
+            } else {
+                let id_prefix = if show_listen_link { "hqp" } else { "lqp" };
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_2p5()
+                    .children(records.into_iter().enumerate().map(|(idx, rec)| {
+                        let is_playing = cur_id.as_deref() == Some(rec.id.as_str());
+                        let is_liked = self.liked_songs.iter().any(|r| r.id == rec.id);
+                        let is_local = rec.resolve_in_catalog(&self.catalog).is_some();
+                        let cover = self
+                            .album_cover(&rec.artist, &rec.album)
+                            .or_else(|| self.discover_thumbs.get(&rec.art_url).cloned());
+                        let list_for_click = all_for_play.clone();
+                        let rec_for_like = rec.clone();
+                        let sub = if !rec.artist.is_empty() && !rec.album.is_empty() {
+                            format!("{} · {}", rec.artist, rec.album)
+                        } else if !rec.artist.is_empty() {
+                            rec.artist.clone()
+                        } else {
+                            rec.album.clone()
+                        };
+
+                        h_flex()
+                            .id(SharedString::from(format!("{id_prefix}-{idx}")))
+                            .w(px(340.))
+                            .flex_grow(1.0)
+                            .items_center()
+                            .gap_3()
+                            .p_2()
+                            .rounded(px(12.))
+                            .bg(if is_playing {
+                                hsla(256. / 360., 0.85, 0.72, 0.14)
+                            } else {
+                                hsla(0., 0., 1., 0.03)
+                            })
+                            .border_1()
+                            .border_color(if is_playing {
+                                hsla(256. / 360., 0.85, 0.72, 0.36)
+                            } else {
+                                hsla(0., 0., 1., 0.06)
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(0., 0., 1., 0.07)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.play_saved_songs_at(
+                                    &list_for_click,
+                                    idx,
+                                    "Quick Picks".to_string(),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(album_sleeve_with_cover(
+                                rec.hue,
+                                rec.seed,
+                                &rec.monogram_text(),
+                                cover,
+                                44.,
+                            ))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_playing { rgb(BRAND_HOVER) } else { rgb(PEARL) })
+                                            .truncate()
+                                            .child(rec.title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(DIM))
+                                            .truncate()
+                                            .child(if is_local { sub } else { format!("{sub} · Stream") }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{id_prefix}-like-{idx}")))
+                                    .size(px(32.))
+                                    .rounded(px(99.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hsla(0., 0., 1., 0.10)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_like_record(rec_for_like.clone(), cx);
+                                    }))
+                                    .child(
+                                        Icon::new(Lucide::Heart)
+                                            .with_size(px(15.))
+                                            .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
+                                    ),
+                            )
+                    }))
+                    .into_any_element()
+            })
+    }
+
+    /// Reusable Listen Again horizontal rail from `recent_songs`, shared by Home and Listen.
+    pub(crate) fn render_listen_again_rail(&self, id_prefix: &'static str, cx: &mut Context<Self>) -> Div {
+        let recents: Vec<SavedSongRecord> = self.recent_songs.iter().take(12).cloned().collect();
+        let all_recents = recents.clone();
+        v_flex()
+            .gap_3()
+            .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Listen Again"))
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("{id_prefix}-rail")))
+                    .w_full()
+                    .overflow_x_scroll()
+                    .gap_4()
+                    .pb_2()
+                    .children(recents.into_iter().enumerate().map(|(idx, rec)| {
+                        let is_liked = self.liked_songs.iter().any(|r| r.id == rec.id);
+                        let cover = self
+                            .album_cover(&rec.artist, &rec.album)
+                            .or_else(|| self.discover_thumbs.get(&rec.art_url).cloned());
+                        let list_click = all_recents.clone();
+                        let rec_like = rec.clone();
+                        v_flex()
+                            .id(SharedString::from(format!("{id_prefix}-card-{idx}")))
+                            .flex_none()
+                            .w(px(148.))
+                            .gap_2()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.play_saved_songs_at(
+                                    &list_click,
+                                    idx,
+                                    "Listen Again".to_string(),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(album_sleeve_with_cover(
+                                rec.hue,
+                                rec.seed,
+                                &rec.monogram_text(),
+                                cover,
+                                148.,
+                            ))
+                            .child(
+                                h_flex()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(INK))
+                                                    .truncate()
+                                                    .child(rec.title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(DIM))
+                                                    .truncate()
+                                                    .child(rec.artist),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("{id_prefix}-like-{idx}")))
+                                            .size(px(26.))
+                                            .rounded(px(99.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.10)))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_like_record(rec_like.clone(), cx);
+                                            }))
+                                            .child(
+                                                Icon::new(Lucide::Heart)
+                                                    .with_size(px(13.))
+                                                    .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
+                                            ),
+                                    ),
+                            )
+                    })),
+            )
+    }
+
+    /// Full Liked Songs collection view (reused by `ListenTab::Liked` and `HomeScope::Liked`):
+    /// Play, Shuffle, filter, sort, 1-tap unlike, and non-blocking Undo bar.
+    pub(crate) fn render_liked_songs_view(&self, cx: &mut Context<Self>) -> Div {
+        let q = self.liked_filter.read(cx).value().trim().to_lowercase();
+        let mut visible: Vec<SavedSongRecord> = self
+            .liked_songs
+            .iter()
+            .filter(|r| {
+                q.is_empty()
+                    || r.title.to_lowercase().contains(&q)
+                    || r.artist.to_lowercase().contains(&q)
+                    || r.album.to_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect();
+
+        match self.liked_sort {
+            LikedSort::Recent => visible.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms)),
+            LikedSort::Title => visible.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+            LikedSort::Artist => visible.sort_by(|a, b| {
+                a.artist
+                    .to_lowercase()
+                    .cmp(&b.artist.to_lowercase())
+                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            }),
+        }
+
+        let all_visible = visible.clone();
+        let total = self.liked_songs.len();
+        let cur_id = self
+            .music_queue
+            .current()
+            .and_then(TrackItem::to_saved_song_record)
+            .map(|r| r.id);
+        let sort_pill = |id: &'static str, lbl: &'static str, target: LikedSort, cx: &mut Context<Self>| {
+            let active = self.liked_sort == target;
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .rounded(px(99.))
+                .bg(if active { rgb(PEARL).into() } else { hsla(0., 0., 1., 0.05) })
+                .border_1()
+                .border_color(if active { Hsla::from(rgb(PEARL)) } else { GLASS_BORDER })
+                .text_xs()
+                .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                .text_color(if active { rgb(PEARL_INK) } else { rgb(DIM) })
+                .cursor_pointer()
+                .hover(|s| if active { s } else { s.text_color(rgb(PEARL)) })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.liked_sort = target;
+                    cx.notify();
+                }))
+                .child(lbl)
+        };
+
+        v_flex()
+            .w_full()
+            .gap_5()
+            // Header with Play + Shuffle
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_4()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(56.))
+                                    .rounded(px(14.))
+                                    .bg(linear_gradient(
+                                        140.,
+                                        linear_color_stop(rgb(BRAND), 0.0),
+                                        linear_color_stop(hsla(275. / 360., 0.62, 0.34, 1.0), 1.0),
+                                    ))
+                                    .border_1()
+                                    .border_color(optical_hairline_color())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(Lucide::Heart).with_size(px(24.)).text_color(rgb(PEARL))),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_2xl()
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_color(rgb(PEARL))
+                                            .child("Liked Songs"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(DIM))
+                                            .child(plural(total, "song", "songs")),
+                                    ),
+                            ),
+                    )
+                    .when(!visible.is_empty(), |row| {
+                        let list_play = all_visible.clone();
+                        let list_shuf = all_visible.clone();
+                        row.child(
+                            h_flex()
+                                .gap_2p5()
+                                .child(
+                                    hero_primary_btn("liked-play-all", Some(Lucide::Play), "Play").on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.play_saved_songs_at(
+                                                &list_play,
+                                                0,
+                                                "Liked Songs".to_string(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    hero_secondary_btn("liked-shuffle-all", Some(Lucide::Shuffle), "Shuffle").on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.play_saved_songs_at(
+                                                &list_shuf,
+                                                0,
+                                                "Liked Songs".to_string(),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                                ),
+                        )
+                    }),
+            )
+            // Non-blocking Undo banner after 1-tap unlike
+            .when_some(self.liked_undo.clone(), |col, removed| {
+                let rec_restore = removed.clone();
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .px_4()
+                        .py_2p5()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .rounded(px(12.))
+                        .bg(hsla(228. / 360., 0.24, 0.12, 0.92))
+                        .border_1()
+                        .border_color(optical_hairline_color())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(PEARL))
+                                .child(format!("Removed “{}” from Liked Songs.", removed.title)),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("liked-undo-restore")
+                                        .small()
+                                        .primary()
+                                        .label("Undo")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.restore_liked_song(rec_restore.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("liked-undo-dismiss")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(Lucide::X).with_size(px(12.)).text_color(rgb(DIM)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.liked_undo = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // Filter + Sort controls
+            .when(total > 0, |col| {
+                col.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(
+                            div().w(px(320.)).child(
+                                Input::new(&self.liked_filter)
+                                    .prefix(Icon::new(Lucide::Search).text_color(rgb(DIM)))
+                                    .cleanable(true),
+                            ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(sort_pill("liked-sort-recent", "Recently Added", LikedSort::Recent, cx))
+                                .child(sort_pill("liked-sort-title", "Title", LikedSort::Title, cx))
+                                .child(sort_pill("liked-sort-artist", "Artist", LikedSort::Artist, cx)),
+                        ),
+                )
+            })
+            // Song list or empty state
+            .child(if visible.is_empty() {
+                v_flex()
+                    .py_16()
+                    .gap_2()
+                    .items_center()
+                    .text_center()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(PEARL))
+                            .child(if total == 0 {
+                                "No liked songs yet."
+                            } else {
+                                "No liked songs match that filter."
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(if total == 0 {
+                                "Tap the heart on any track in Listen, Home, or Now Playing."
+                            } else {
+                                "Try a different title, artist, or album."
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .children(visible.into_iter().enumerate().map(|(idx, rec)| {
+                        let is_cur = cur_id.as_deref() == Some(rec.id.as_str());
+                        let local_row = rec.resolve_in_catalog(&self.catalog);
+                        let source_badge = match local_row {
+                            Some(r) if r.saved && !r.is_yt => "On device",
+                            Some(r) if r.is_yt => "YouTube",
+                            Some(_) => "Library",
+                            None => "Stream",
+                        };
+                        let cover = self
+                            .album_cover(&rec.artist, &rec.album)
+                            .or_else(|| self.discover_thumbs.get(&rec.art_url).cloned());
+                        let list_click = all_visible.clone();
+                        let rec_unlike = rec.clone();
+                        h_flex()
+                            .id(SharedString::from(format!("liked-row-{idx}")))
+                            .items_center()
+                            .gap_3()
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(hsla(0., 0., 1., 0.05))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(0., 0., 1., 0.04)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.play_saved_songs_at(
+                                    &list_click,
+                                    idx,
+                                    "Liked Songs".to_string(),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .w(px(28.))
+                                    .text_xs()
+                                    .text_right()
+                                    .text_color(if is_cur { rgb(BRAND_HOVER) } else { rgb(DIM) })
+                                    .child(if is_cur { "▶".to_string() } else { format!("{}", idx + 1) }),
+                            )
+                            .child(album_sleeve_with_cover(
+                                rec.hue,
+                                rec.seed,
+                                &rec.monogram_text(),
+                                cover,
+                                40.,
+                            ))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(if is_cur { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                            .text_color(if is_cur { rgb(BRAND_HOVER) } else { rgb(PEARL) })
+                                            .truncate()
+                                            .child(rec.title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(DIM))
+                                            .truncate()
+                                            .child(rec.artist),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(180.))
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .truncate()
+                                    .child(rec.album),
+                            )
+                            .child(
+                                div()
+                                    .w(px(86.))
+                                    .text_xs()
+                                    .text_right()
+                                    .text_color(if source_badge == "On device" { rgb(ACCENT) } else { rgb(DIM) })
+                                    .child(source_badge),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("liked-unlike-{idx}")))
+                                    .size(px(32.))
+                                    .rounded(px(99.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hsla(0., 0., 1., 0.10)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_like_record(rec_unlike.clone(), cx);
+                                    }))
+                                    .child(Icon::new(Lucide::Heart).with_size(px(15.)).text_color(rgb(BRAND_HOVER))),
+                            )
+                    }))
+                    .into_any_element()
+            })
     }
 
     fn render_listen_mode_switch(&self, discover_active: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -421,25 +1702,6 @@ impl PearTube {
         let tab_play = tab.clone();
         let tab_shuf = tab.clone();
 
-        let seg = |id: &'static str, lbl: &'static str, target: ListenTab, cx: &mut Context<Self>| {
-            let active = *tab == target;
-            div()
-                .id(id)
-                .px_3()
-                .py_1()
-                .rounded(px(8.))
-                .bg(if active { Hsla::from(rgb(CARD_ELEVATED)) } else { transparent_black() })
-                .text_sm()
-                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                .text_color(if active { rgb(INK) } else { rgb(DIM) })
-                .cursor_pointer()
-                .hover(|s| s.text_color(rgb(INK)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_room(Room::Listen(target.clone()), cx);
-                }))
-                .child(lbl)
-        };
-
         h_flex()
             .justify_between()
             .items_center()
@@ -450,7 +1712,6 @@ impl PearTube {
                     .items_center()
                     .flex_wrap()
                     .gap_3()
-                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Listen"))
                     .when(has_tracks || waiting, |row| {
                         let primary_btn = if waiting {
                             Button::new("listen-top-play")
@@ -484,30 +1745,13 @@ impl PearTube {
                     .child(div().text_sm().text_color(rgb(DIM)).child(count_text.to_string())),
             )
             .child(
-                h_flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        Checkbox::new("listen-saved-only")
-                            .checked(saved_only)
-                            .label("Saved here")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.listen_saved_only = *checked;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        h_flex()
-                            .p_1()
-                            .gap_1()
-                            .rounded(px(10.))
-                            .bg(rgb(CARD))
-                            .border_1()
-                            .border_color(rgb(LINE))
-                            .child(seg("listen-tab-albums", "Albums", ListenTab::Albums, cx))
-                            .child(seg("listen-tab-artists", "Artists", ListenTab::Artists, cx))
-                            .child(seg("listen-tab-tracks", "Tracks", ListenTab::Tracks, cx)),
-                    ),
+                Checkbox::new("listen-saved-only")
+                    .checked(saved_only)
+                    .label("Saved here")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.listen_saved_only = *checked;
+                        cx.notify();
+                    })),
             )
     }
 
@@ -515,8 +1759,10 @@ impl PearTube {
         let open_key = album.key.clone();
         let play_key = album.key.clone();
         let is_playing_album = playing_album_key == Some(album.key.as_str());
+        let group_name = SharedString::from(format!("alb-grp-{}", album.key));
         v_flex()
             .id(SharedString::from(format!("alb-card-{}", album.key)))
+            .group(group_name.clone())
             .w(px(164.))
             .gap_2()
             .cursor_pointer()
@@ -535,11 +1781,14 @@ impl PearTube {
                         self.album_cover(&album.artist, &album.album),
                         164.,
                     ))
+                    // Law 1: zero resting corner play overlay; reveals cleanly on card hover only.
                     .child(
                         div()
                             .absolute()
                             .bottom_2()
                             .right_2()
+                            .opacity(0.0)
+                            .group_hover(group_name, |s| s.opacity(1.0))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 Button::new(SharedString::from(format!("alb-play-{}", album.key)))
@@ -782,6 +2031,7 @@ impl PearTube {
                         .child(div().w(px(120.)).child(sort_header("sort-quality", "Quality", TrackSortCol::Quality, false, cx)))
                         .child(div().w(px(74.)).child(sort_header("sort-size", "Size", TrackSortCol::Size, true, cx)))
                         .child(div().w(px(58.)).child(sort_header("sort-time", "Time", TrackSortCol::Time, true, cx)))
+                        .child(div().w(px(32.)))
                         .child(div().w(px(32.))),
                 )
             });
@@ -826,6 +2076,8 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) -> Div {
         let is_cur = current_key == Some(row.entry.key.as_str());
+        let is_liked = self.is_row_liked(row);
+        let row_for_like = row.clone();
         let play_key = row.entry.key.clone();
         let menu_key = row.entry.key.clone();
         let alb_key = row.album_key.clone();
@@ -878,6 +2130,28 @@ impl PearTube {
                 .child(div().w(px(120.)).text_xs().text_color(rgb(DIM)).truncate().child(quality_text))
                 .child(div().w(px(74.)).text_xs().text_color(rgb(DIM)).text_right().child(size_text))
                 .child(div().w(px(58.)).text_xs().text_color(rgb(DIM)).text_right().child(time_text))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("trk-like-{idx}-{}", row.entry.key)))
+                        .w(px(32.))
+                        .h(px(28.))
+                        .rounded(px(99.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(0., 0., 1., 0.09)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_like_row(&row_for_like, cx);
+                        }))
+                        .child(
+                            Icon::new(Lucide::Heart)
+                                .with_size(px(14.))
+                                .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
+                        ),
+                )
                 .child(
                     div()
                         .w(px(32.))
@@ -1098,7 +2372,8 @@ impl PearTube {
                                                                 })),
                                                         )
                                                     }),
-                                            ),
+                                            )
+                                            .child(self.render_album_provenance(&album, cx)),
                                     ),
                             ),
                     ),
@@ -1110,6 +2385,8 @@ impl PearTube {
                     .border_color(rgb(LINE))
                     .children(tracks.iter().enumerate().map(|(idx, item)| {
                         let is_cur = current_key.as_deref() == Some(item.entry.key.as_str());
+                        let is_liked = self.is_track_liked(item);
+                        let item_for_like = item.clone();
                         let ak = album.key.clone();
                         let ek = item.entry.key.clone();
                         let w = weak.clone();
@@ -1166,6 +2443,27 @@ impl PearTube {
                                     .when(!sub_line.is_empty(), |d| d.child(div().text_xs().text_color(rgb(DIM)).child(sub_line))),
                             )
                             .child(div().text_xs().text_color(rgb(DIM)).child(format_bytes(item.entry.size)))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("alb-trk-like-{idx}")))
+                                    .size(px(28.))
+                                    .rounded(px(99.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hsla(0., 0., 1., 0.09)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_like_track(&item_for_like, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(Lucide::Heart)
+                                            .with_size(px(14.))
+                                            .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1240,6 +2538,114 @@ impl PearTube {
                 }),
             )
             .into_any_element()
+    }
+
+    /// Wave 1 Calm Provenance Truth Line (`12px` tabular) under Album primary CTA with
+    /// anchored 3-row provenance popover (Law 6).
+    fn render_album_provenance(&self, album: &AlbumTile, cx: &mut Context<Self>) -> Div {
+        let total = album.items.len();
+        let yt_count = album.items.iter().filter(|i| is_yt(&i.entry)).count();
+        let total_bytes = album.total_bytes();
+        let origin_name = album
+            .items
+            .first()
+            .map(|i| i.entry.source.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|src| {
+                let is_own = self
+                    .status
+                    .as_ref()
+                    .is_some_and(|st| st.channel.eq_ignore_ascii_case(src));
+                if is_own {
+                    "Your library".to_string()
+                } else {
+                    format!("{}'s library", self.channel_display_name(src))
+                }
+            })
+            .unwrap_or_else(|| "On the network".to_string());
+
+        let fidelity = if album.all_yt {
+            "YouTube · AAC 128".to_string()
+        } else if yt_count > 0 {
+            format!("{} saved · {} YouTube", album.saved, yt_count)
+        } else if album.saved == total && total > 0 {
+            "Lossless · On device".to_string()
+        } else if album.saved > 0 {
+            format!("{} of {} on device", album.saved, total)
+        } else {
+            format!("Library master · {origin_name}")
+        };
+        let truth_line = if total_bytes > 0 {
+            format!("{fidelity} · {} ▾", format_bytes(total_bytes))
+        } else {
+            format!("{fidelity} ▾")
+        };
+        let open = self.provenance_popover_open;
+
+        v_flex()
+            .pt_1()
+            .gap_2()
+            .child(
+                h_flex()
+                    .id("alb-provenance-trigger")
+                    .items_center()
+                    .gap_1p5()
+                    .py_1()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(0., 0., 1., 0.68))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(PEARL)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.provenance_popover_open = !this.provenance_popover_open;
+                        cx.notify();
+                    }))
+                    .child(truth_line),
+            )
+            .when(open, |col| {
+                let row = |label_txt: &'static str, val: String| {
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_4()
+                        .text_xs()
+                        .child(div().text_color(rgb(DIM)).child(label_txt))
+                        .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(PEARL)).child(val))
+                };
+                col.child(
+                    v_flex()
+                        .max_w(px(360.))
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(12.))
+                        .bg(hsla(228. / 360., 0.24, 0.09, 0.94))
+                        .border_1()
+                        .border_color(optical_hairline_color())
+                        .shadow_lg()
+                        .child(row("Origin", origin_name))
+                        .child(row(
+                            "Availability",
+                            format!(
+                                "{} of {} saved · {}",
+                                album.saved,
+                                total,
+                                format_bytes(total_bytes)
+                            ),
+                        ))
+                        .child(row(
+                            "Fidelity",
+                            if album.all_yt {
+                                "YouTube · AAC 128 kbps".to_string()
+                            } else if yt_count > 0 {
+                                format!("{} library · {} YouTube", total.saturating_sub(yt_count), yt_count)
+                            } else if album.releases > 1 {
+                                format!("Library master · {}", plural(album.releases, "release", "releases"))
+                            } else {
+                                "Library master".to_string()
+                            },
+                        )),
+                )
+            })
     }
 
     pub fn render_artist_detail(&self, artist_key: &str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1374,6 +2780,8 @@ impl PearTube {
                             .border_color(rgb(LINE))
                             .children(all_tracks.iter().enumerate().take(shown_count).map(|(idx, item)| {
                                 let is_cur = current_key.as_deref() == Some(item.entry.key.as_str());
+                                let is_liked = self.is_track_liked(item);
+                                let item_for_like = item.clone();
                                 let ak = artist.key.clone();
                                 h_flex()
                                     .id(SharedString::from(format!("art-trk-{idx}-{}", item.entry.key)))
@@ -1407,6 +2815,27 @@ impl PearTube {
                                     )
                                     .child(div().w(px(200.)).text_xs().text_color(rgb(DIM)).truncate().child(item.album.clone()))
                                     .child(div().text_xs().text_color(rgb(DIM)).child(format_bytes(item.entry.size)))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("art-trk-like-{idx}")))
+                                            .size(px(28.))
+                                            .rounded(px(99.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.09)))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_like_track(&item_for_like, cx);
+                                            }))
+                                            .child(
+                                                Icon::new(Lucide::Heart)
+                                                    .with_size(px(14.))
+                                                    .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
+                                            ),
+                                    )
                             })),
                     )
                     .when(!show_all && all_tracks.len() > 8, |this| {

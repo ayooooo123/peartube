@@ -299,4 +299,36 @@ enum SearchRanking {
         if streamsBest > 0 { scored.append((.streams, streamsBest - 5.0)) }
         return scored.sorted { $0.1 > $1.1 }.map(\.0)
     }
+
+    /// Suggests a likely spelling correction when `query` has a strong fuzzy/phonetic match
+    /// against one of `candidates` whose normalized text differs from `query`.
+    /// Returns `nil` immediately when any candidate is an exact normalized match.
+    static func didYouMean(query: String, candidates: [String]) -> String? {
+        let qNorm = normalize(query)
+        guard qNorm.count >= 4 else { return nil }
+        if candidates.contains(where: { normalize($0) == qNorm }) {
+            return nil
+        }
+        var bestTitle: String?
+        var bestScore = 0.0
+        for raw in candidates {
+            let cNorm = normalize(raw)
+            if cNorm.isEmpty || cNorm == qNorm || cNorm.contains(qNorm) || qNorm.contains(cNorm) {
+                continue
+            }
+            let dist = damerauLevenshtein(qNorm, cNorm, maxDist: 2)
+            let tri = trigramSimilarity(qNorm, cNorm)
+            let phonMatch = phoneticKey(qNorm) == phoneticKey(cNorm) && qNorm.count >= 4
+            if dist <= 2 || (tri >= 0.62 && abs(qNorm.count - cNorm.count) <= 3) || phonMatch {
+                let score = (dist <= 2 ? 100.0 - Double(dist) * 15.0 : 0.0)
+                    + tri * 50.0
+                    + (phonMatch ? 20.0 : 0.0)
+                if score > bestScore {
+                    bestScore = score
+                    bestTitle = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+        return bestTitle
+    }
 }

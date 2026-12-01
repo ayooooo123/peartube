@@ -1,6 +1,9 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
-// MARK: - Full Music Player Screen (Locked Now Playing Stage + Dedicated Up Next View)
+// MARK: - Full Music Player Screen (Locked Square Stage + Signal-Weave Scrubber + Up Next)
 
 @MainActor
 struct MusicPlayerScreen: View {
@@ -12,6 +15,8 @@ struct MusicPlayerScreen: View {
     @State private var scrubMs: Double = 0
     @State private var showQueue = false
     @State private var dragOffset: CGFloat = 0
+    @State private var seekUndoPreviousMs: Double? = nil
+    @State private var seekUndoTask: Task<Void, Never>? = nil
 
     var body: some View {
         ZStack {
@@ -120,12 +125,12 @@ struct MusicPlayerScreen: View {
         .gesture(
             DragGesture(minimumDistance: 16)
                 .onChanged { value in
-                    guard !showQueue, value.translation.height > 0,
+                    guard !showQueue, !scrubbing, value.translation.height > 0,
                           abs(value.translation.height) > abs(value.translation.width) else { return }
                     dragOffset = value.translation.height
                 }
                 .onEnded { value in
-                    guard !showQueue else { dragOffset = 0; return }
+                    guard !showQueue, !scrubbing else { dragOffset = 0; return }
                     if value.translation.height > 120 || value.predictedEndTranslation.height > 260 {
                         dismiss()
                     } else {
@@ -144,15 +149,39 @@ struct MusicPlayerScreen: View {
             PTColor.bg.ignoresSafeArea()
             RadialGradient(
                 stops: [
-                    .init(color: Color.hsl(hue: hue, saturation: 0.58, lightness: 0.32).opacity(0.55), location: 0.0),
-                    .init(color: Color.hsl(hue: hue + 36, saturation: 0.48, lightness: 0.16).opacity(0.28), location: 0.48),
+                    .init(color: Color.hsl(hue: hue, saturation: 0.52, lightness: 0.26).opacity(0.42), location: 0.0),
+                    .init(color: Color.hsl(hue: hue + 36, saturation: 0.42, lightness: 0.14).opacity(0.20), location: 0.46),
                     .init(color: PTColor.bg, location: 1.0)
                 ],
-                center: UnitPoint(x: 0.5, y: 0.28),
-                startRadius: 20,
-                endRadius: 460
+                center: UnitPoint(x: 0.5, y: 0.26),
+                startRadius: 16,
+                endRadius: 420
             )
             .ignoresSafeArea()
+        }
+    }
+
+    private func cachedFraction(for track: TrackRow) -> Double {
+        if track.entry.saved { return 1.0 }
+        if track.entry.size > 0 && track.entry.cachedBytes > 0 {
+            return min(1.0, max(0.0, track.entry.cachedBytes / track.entry.size))
+        }
+        return 0.0
+    }
+
+    private func scheduleSeekUndo(previousMs: Double) {
+        seekUndoTask?.cancel()
+        withAnimation(.snappy(duration: 0.22)) {
+            seekUndoPreviousMs = previousMs
+        }
+        seekUndoTask = Task {
+            try? await Task.sleep(for: .milliseconds(4500))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.snappy(duration: 0.22)) {
+                    seekUndoPreviousMs = nil
+                }
+            }
         }
     }
 
@@ -161,27 +190,53 @@ struct MusicPlayerScreen: View {
         VStack(spacing: 0) {
             Spacer(minLength: 10)
 
-            // Artwork (scaled to fit cleanly without scrolling)
-            SleeveView(hue: track.hue, seed: track.seed, monogram: track.monogramText, cornerRadius: 16)
-                .frame(maxWidth: 310, maxHeight: 310)
-                .shadow(color: .black.opacity(0.52), radius: 28, y: 14)
-                .padding(.horizontal, 28)
+            // Locked Square Stage (Craft Constitution Law 1 & Law 2: fixed 1:1 optical frame so controls never jump)
+            GeometryReader { geo in
+                let side = min(geo.size.width, 312)
+                ZStack {
+                    Color.clear
+                    SongArtworkThumbnail(
+                        hue: track.hue,
+                        seed: track.seed,
+                        monogram: track.monogramText,
+                        artURL: model.discoverImageURL(track.artURL),
+                        cornerRadius: 16
+                    )
+                    .frame(width: side, height: side)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(height: 312)
+            .padding(.horizontal, 28)
 
             Spacer(minLength: 18)
 
-            // Title, artist, status
-            VStack(spacing: 5) {
-                Text(track.title)
-                    .font(.title2.weight(.bold))
-                    .foregroundStyle(PTColor.ink)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-                    .accessibilityIdentifier("music.title")
-                Text("\(track.displayArtist) · \(track.albumTitle)")
-                    .font(.subheadline)
-                    .foregroundStyle(PTColor.dim)
-                    .lineLimit(1)
-                    .multilineTextAlignment(.center)
+            // Title, artist, 1-tap LikeSongButton, status
+            VStack(spacing: 6) {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(track.title)
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(2)
+                            .accessibilityIdentifier("music.title")
+                        Text("\(track.displayArtist) · \(track.albumTitle)")
+                            .font(.subheadline)
+                            .foregroundStyle(PTColor.dim)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    LikeSongButton(
+                        liked: model.isLiked(track: track),
+                        touchSize: 44,
+                        iconSize: 22,
+                        unlikedTint: PTColor.dim.opacity(0.70),
+                        identifier: "music.like",
+                        onToggle: { _ = model.toggleLike(track: track) }
+                    )
+                }
+
                 if music.pausedForVideo {
                     Text("Paused for a video")
                         .font(.caption.weight(.medium))
@@ -203,26 +258,49 @@ struct MusicPlayerScreen: View {
             }
             .padding(.horizontal, 24)
 
-            Spacer(minLength: 16)
+            Spacer(minLength: 14)
 
-            // Seek slider + clocks
-            VStack(spacing: 6) {
-                let maxDuration = max(1, music.durationMs)
-                Slider(
-                    value: Binding(
-                        get: { scrubbing ? scrubMs : min(music.positionMs, maxDuration) },
-                        set: { scrubMs = $0 }
-                    ),
-                    in: 0...maxDuration
-                ) { editing in
-                    scrubbing = editing
-                    if editing { scrubMs = music.positionMs }
-                    else { music.seek(scrubMs) }
+            // Wave 1 #2: Signal-Weave Scrubber + Overcast Seek-Undo Pill (Prototype 5)
+            VStack(spacing: 4) {
+                ZStack(alignment: .top) {
+                    SignalWeaveScrubber(
+                        positionMs: music.positionMs,
+                        durationMs: music.durationMs,
+                        cachedFraction: cachedFraction(for: track),
+                        scrubbing: $scrubbing,
+                        scrubMs: $scrubMs,
+                        onCommitSeek: { originMs, targetMs in
+                            music.seek(targetMs)
+                            if abs(targetMs - originMs) >= 15_000 {
+                                scheduleSeekUndo(previousMs: originMs)
+                            }
+                        }
+                    )
+                    .accessibilityIdentifier("music.seek")
+
+                    if let previousMs = seekUndoPreviousMs, !scrubbing {
+                        Button {
+                            seekUndoTask?.cancel()
+                            music.seek(previousMs)
+                            withAnimation(.snappy(duration: 0.2)) {
+                                seekUndoPreviousMs = nil
+                            }
+                        } label: {
+                            Label("Jump back to \(clock(previousMs))", systemImage: "arrow.uturn.backward")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(PTColor.ink)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .adaptiveGlass(in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .offset(y: -34)
+                        .accessibilityLabel("Jump back to \(clock(previousMs))")
+                        .accessibilityIdentifier("music.seekUndo")
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
-                .tint(PTColor.pearl)
-                .disabled(music.durationMs <= 0)
-                .accessibilityLabel("Playback position")
-                .accessibilityIdentifier("music.seek")
+                .animation(.snappy(duration: 0.22), value: seekUndoPreviousMs)
 
                 HStack {
                     Text(clock(scrubbing ? scrubMs : music.positionMs))
@@ -233,8 +311,15 @@ struct MusicPlayerScreen: View {
                 .foregroundStyle(PTColor.dim)
             }
             .padding(.horizontal, 24)
+            .onChange(of: music.currentTrack?.entry.key) { _, _ in
+                seekUndoTask?.cancel()
+                seekUndoPreviousMs = nil
+            }
+            .onDisappear {
+                seekUndoTask?.cancel()
+            }
 
-            Spacer(minLength: 14)
+            Spacer(minLength: 12)
 
             // Transport controls
             HStack(spacing: 18) {
@@ -296,8 +381,14 @@ struct MusicPlayerScreen: View {
         VStack(alignment: .leading, spacing: 12) {
             // Compact pinned current-track mini header while browsing queue
             HStack(spacing: 12) {
-                SleeveView(hue: track.hue, seed: track.seed, monogram: track.monogramText, cornerRadius: 8)
-                    .frame(width: 46, height: 46)
+                SongArtworkThumbnail(
+                    hue: track.hue,
+                    seed: track.seed,
+                    monogram: track.monogramText,
+                    artURL: model.discoverImageURL(track.artURL),
+                    cornerRadius: 8
+                )
+                .frame(width: 46, height: 46)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.title)
                         .font(.subheadline.weight(.semibold))
@@ -351,8 +442,14 @@ struct MusicPlayerScreen: View {
                             HStack(spacing: 12) {
                                 Button { music.playOrderIndex(item.orderIndex) } label: {
                                     HStack(spacing: 12) {
-                                        SleeveView(hue: item.track.hue, seed: item.track.seed, monogram: item.track.monogramText, cornerRadius: 6)
-                                            .frame(width: 38, height: 38)
+                                        SongArtworkThumbnail(
+                                            hue: item.track.hue,
+                                            seed: item.track.seed,
+                                            monogram: item.track.monogramText,
+                                            artURL: model.discoverImageURL(item.track.artURL),
+                                            cornerRadius: 6
+                                        )
+                                        .frame(width: 38, height: 38)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(item.track.title)
                                                 .font(.subheadline)
@@ -387,5 +484,189 @@ struct MusicPlayerScreen: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Wave 1 #2: Signal-Weave Scrubber
+
+private enum FineJogTier: Equatable {
+    case full
+    case half
+    case quarter
+
+    var multiplier: Double {
+        switch self {
+        case .full: return 1.0
+        case .half: return 0.5
+        case .quarter: return 0.25
+        }
+    }
+
+    var badge: String? {
+        switch self {
+        case .full: return nil
+        case .half: return "0.5×"
+        case .quarter: return "0.25×"
+        }
+    }
+}
+
+private struct SignalWeaveScrubber: View {
+    let positionMs: Double
+    let durationMs: Double
+    let cachedFraction: Double
+    @Binding var scrubbing: Bool
+    @Binding var scrubMs: Double
+    let onCommitSeek: (_ originMs: Double, _ targetMs: Double) -> Void
+
+    @State private var jogTier: FineJogTier = .full
+    @State private var anchorX: CGFloat = 0
+    @State private var anchorMs: Double = 0
+    @State private var scrubOriginMs: Double = 0
+
+    private var canScrub: Bool { durationMs > 0 }
+
+    private var displayedMs: Double {
+        guard durationMs > 0 else { return 0 }
+        let raw = scrubbing ? scrubMs : positionMs
+        return min(durationMs, max(0, raw))
+    }
+
+    private var progressFraction: Double {
+        guard durationMs > 0 else { return 0 }
+        return min(1.0, max(0.0, displayedMs / durationMs))
+    }
+
+    private var clampedCacheFraction: Double {
+        min(1.0, max(progressFraction, cachedFraction))
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let trackWidth = max(1, geo.size.width)
+            let thumbX = trackWidth * CGFloat(progressFraction)
+            let loupeX = min(max(44, thumbX), trackWidth - 44)
+
+            ZStack(alignment: .leading) {
+                // Base hairline rail (3pt)
+                Capsule()
+                    .fill(Color.white.opacity(0.14))
+                    .frame(height: 3)
+
+                // Verified cached/buffered region ahead of playhead at 28% Pearl
+                if clampedCacheFraction > progressFraction {
+                    Capsule()
+                        .fill(PTColor.pearl.opacity(0.28))
+                        .frame(width: trackWidth * CGFloat(clampedCacheFraction), height: 3)
+                }
+
+                // Active Pearl playhead fill
+                Capsule()
+                    .fill(PTColor.pearl)
+                    .frame(width: max(0, thumbX), height: scrubbing ? 4 : 3)
+
+                // Tactile thumb dot
+                Circle()
+                    .fill(PTColor.pearl)
+                    .frame(width: scrubbing ? 13 : 9, height: scrubbing ? 13 : 9)
+                    .offset(x: thumbX - (scrubbing ? 6.5 : 4.5))
+                    .animation(.snappy(duration: 0.14), value: scrubbing)
+
+                // Floating Time Loupe 44pt above thumb while scrubbing
+                if scrubbing {
+                    HStack(spacing: 5) {
+                        Text(clock(scrubMs))
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(PTColor.pearlInk)
+                        if let badge = jogTier.badge {
+                            Text(badge)
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(PTColor.pearlInk.opacity(0.75))
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(PTColor.pearl, in: Capsule())
+                    .position(x: loupeX, y: -22)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard canScrub else { return }
+                        if !scrubbing {
+                            scrubbing = true
+                            jogTier = .full
+                            scrubOriginMs = positionMs
+                            let startFraction = min(1.0, max(0.0, Double(value.startLocation.x / trackWidth)))
+                            let initialMs = startFraction * durationMs
+                            scrubMs = initialMs
+                            anchorX = value.startLocation.x
+                            anchorMs = initialMs
+                            #if canImport(UIKit)
+                            let gen = UIImpactFeedbackGenerator(style: .light)
+                            gen.impactOccurred()
+                            #endif
+                        }
+
+                        let upwardPull = max(0, value.startLocation.y - value.location.y)
+                        let nextTier: FineJogTier = {
+                            if upwardPull >= 76 { return .quarter }
+                            if upwardPull >= 36 { return .half }
+                            return .full
+                        }()
+
+                        if nextTier != jogTier {
+                            anchorX = value.location.x
+                            anchorMs = scrubMs
+                            jogTier = nextTier
+                            #if canImport(UIKit)
+                            let gen = UIImpactFeedbackGenerator(style: .light)
+                            gen.impactOccurred()
+                            #endif
+                        }
+
+                        if jogTier == .full {
+                            let frac = min(1.0, max(0.0, Double(value.location.x / trackWidth)))
+                            scrubMs = frac * durationMs
+                        } else {
+                            let deltaPx = Double(value.location.x - anchorX)
+                            let deltaMs = (deltaPx / Double(trackWidth)) * durationMs * jogTier.multiplier
+                            scrubMs = min(durationMs, max(0, anchorMs + deltaMs))
+                        }
+                    }
+                    .onEnded { _ in
+                        guard canScrub, scrubbing else {
+                            scrubbing = false
+                            jogTier = .full
+                            return
+                        }
+                        let originMs = scrubOriginMs
+                        let finalMs = scrubMs
+                        scrubbing = false
+                        jogTier = .full
+                        onCommitSeek(originMs, finalMs)
+                    }
+            )
+        }
+        .frame(height: 44)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Playback position")
+        .accessibilityValue("\(clock(displayedMs)) of \(durationMs > 0 ? clock(durationMs) : "unknown")")
+        .accessibilityAdjustableAction { direction in
+            guard canScrub else { return }
+            let step: Double = 10_000
+            switch direction {
+            case .increment:
+                onCommitSeek(positionMs, min(durationMs, positionMs + step))
+            case .decrement:
+                onCommitSeek(positionMs, max(0, positionMs - step))
+            @unknown default:
+                break
+            }
+        }
     }
 }

@@ -52,6 +52,10 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -70,10 +74,14 @@ import com.peartube.app.MusicState
 import com.peartube.app.PeekTarget
 import com.peartube.app.Room
 import com.peartube.app.SavedSongRecord
+import com.peartube.app.Settings
+import com.peartube.app.Status
 import com.peartube.app.SuggestedAlbum
+import com.peartube.app.ThumbHash
 import com.peartube.app.VideoResumeInfo
 import com.peartube.app.WatchProgress
 import com.peartube.app.canonicalSongId
+import com.peartube.app.extractImdbId
 import com.peartube.app.findStartedVideos
 import com.peartube.app.fold
 import com.peartube.app.formatTimeLeft
@@ -88,6 +96,7 @@ import com.peartube.app.tileFactsLine
 import com.peartube.app.tileStateLabel
 import com.peartube.app.toTrackItems
 import com.peartube.shared.formatBytes
+import java.util.Locale
 
 private enum class HomeScope(val label: String) {
     All("All"),
@@ -146,6 +155,7 @@ fun HomeScreen(
 ) {
     val settings by model.settings.collectAsState()
     val status by model.status.collectAsState()
+    val entries by model.entries.collectAsState()
     val history by model.watchHistory.collectAsState()
     val musicState by model.musicState.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
@@ -158,6 +168,7 @@ fun HomeScreen(
     val haptics = LocalHapticFeedback.current
 
     var scope by rememberSaveable { mutableStateOf(HomeScope.All) }
+    var showAllPorchPeople by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(settings.privateRouting, musicDiscover) {
         if (!settings.privateRouting && musicDiscover == null && !musicDiscoverLoading) {
@@ -178,8 +189,27 @@ fun HomeScreen(
     val startedVideos = remember(catalog.videos, history) {
         findStartedVideos(catalog.videos, history)
     }
+    // Wave 2 #3 & Law 3: Cinema Seat prioritizes unfinished films/series so short clips never bury them.
+    val cinemaSeat = remember(startedVideos) {
+        selectCinemaSeat(startedVideos)
+    }
     val continueVideos = remember(catalog.videos, history) {
         buildContinueVideos(catalog, history, model)
+    }
+    val remainingContinueVideos = remember(continueVideos, cinemaSeat) {
+        val seatKey = cinemaSeat?.entry?.key?.let { "v:$it" }
+        if (seatKey == null) continueVideos else continueVideos.filterNot { it.key == seatKey }
+    }
+    // Wave 2 #4: The Porch — one equal slot per followed channel ordered by latest drop, zero probes.
+    val allPorchRows = remember(catalog.tiles, entries, status, settings) {
+        buildPorchRows(catalog, entries, status, settings)
+    }
+    val scopedPorchRows = remember(allPorchRows, scope) {
+        when (scope) {
+            HomeScope.Music -> allPorchRows.filter { it.featuredTile.kind == LibraryKind.Album }
+            HomeScope.Watch -> allPorchRows.filter { it.featuredTile.kind != LibraryKind.Album }
+            else -> allPorchRows
+        }
     }
     val films = remember(catalog.movies, catalog.series) {
         (catalog.movies + catalog.series).sortedBy { it.title.lowercase() }
@@ -368,6 +398,37 @@ fun HomeScreen(
             }
         }
 
+        // Wave 2 #3 (Watch scope): Night Table Cinema Seat surfaces directly at the top when in Watch scope
+        if (scope == HomeScope.Watch && cinemaSeat != null) {
+            item(key = "home-cinema-seat-watch") {
+                CinemaSeatCard(
+                    info = cinemaSeat,
+                    onResume = {
+                        model.playEntryOrCascade(
+                            entry = cinemaSeat.entry,
+                            tile = cinemaSeat.tile,
+                            startPositionMs = cinemaSeat.progress.positionMs,
+                        )
+                    },
+                    onOpenTitle = { onOpenTitle(cinemaSeat.tile.key) },
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            }
+        }
+
+        // Wave 2 #4: The Porch ("From People You Follow") — one equal slot per followed person
+        if (scopedPorchRows.isNotEmpty()) {
+            item(key = "home-the-porch") {
+                ThePorchSection(
+                    rows = scopedPorchRows,
+                    expanded = showAllPorchPeople,
+                    onToggleExpanded = { showAllPorchPeople = !showAllPorchPeople },
+                    onOpenAlbum = onOpenAlbum,
+                    onOpenTitle = onOpenTitle,
+                )
+            }
+        }
+
         // Band 4: Compact Quick Picks launchpad preview (full Mood Explorer lives in Listen)
         if (showMusic && (quickPickTracks.isNotEmpty() || (!settings.privateRouting && musicDiscoverLoading))) {
             item(key = "home-quick-picks") {
@@ -520,16 +581,32 @@ fun HomeScreen(
             }
         }
 
-        // Band 8: Continue Watching (strictly 16:9 frames, never mixed with 1:1 audio)
-        if (showWatch && continueVideos.isNotEmpty()) {
+        // Band 8: Wave 2 #3 The Night Table (Cinema Seat) + remaining unfinished videos
+        if (showWatch && scope != HomeScope.Watch && cinemaSeat != null) {
+            item(key = "home-cinema-seat") {
+                CinemaSeatCard(
+                    info = cinemaSeat,
+                    onResume = {
+                        model.playEntryOrCascade(
+                            entry = cinemaSeat.entry,
+                            tile = cinemaSeat.tile,
+                            startPositionMs = cinemaSeat.progress.positionMs,
+                        )
+                    },
+                    onOpenTitle = { onOpenTitle(cinemaSeat.tile.key) },
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            }
+        }
+        if (showWatch && remainingContinueVideos.isNotEmpty()) {
             item(key = "home-continue-watching") {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    SectionHeader(title = "Continue Watching")
+                    SectionHeader(title = if (cinemaSeat != null) "More to Finish" else "Continue Watching")
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 20.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        items(continueVideos, key = { it.key }) { item ->
+                        items(remainingContinueVideos, key = { it.key }) { item ->
                             ContinueVideoCard(item)
                         }
                     }
@@ -537,8 +614,8 @@ fun HomeScreen(
             }
         }
 
-        // Band 9: Compact Editorial Cinema Card (keeps Watch cinematic without drowning Music)
-        if (showWatch && cinemaSpotlight != null && (scope == HomeScope.Watch || continueVideos.isEmpty())) {
+        // Band 9: Compact Editorial Cinema Card (only when no Cinema Seat is active, so no duplication)
+        if (showWatch && cinemaSpotlight != null && cinemaSeat == null && (scope == HomeScope.Watch || continueVideos.isEmpty())) {
             item(key = "home-cinema-spotlight") {
                 CompactCinemaSpotlightCard(
                     spotlight = cinemaSpotlight,
@@ -722,25 +799,18 @@ private fun ResumeMusicCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(56.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .border(0.75.dp, GlassHighlight, RoundedCornerShape(9.dp)),
-            ) {
-                AlbumSleeve(
-                    hue = track.hue,
-                    seed = track.seed,
-                    monogramText = track.monogramText,
-                    artist = track.artist,
-                    albumName = track.album.ifBlank { track.title },
-                    artUrl = track.artUrl.takeIf { it.isNotBlank() },
-                    cornerRadius = 9.dp,
-                    fontSize = 16.sp,
-                    borderless = true,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
+            AlbumSleeve(
+                hue = track.hue,
+                seed = track.seed,
+                monogramText = track.monogramText,
+                artist = track.artist,
+                albumName = track.album.ifBlank { track.title },
+                artUrl = track.artUrl.takeIf { it.isNotBlank() },
+                cornerRadius = 9.dp,
+                fontSize = 16.sp,
+                borderless = false,
+                modifier = Modifier.size(56.dp),
+            )
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -997,7 +1067,7 @@ private fun CompactCinemaSpotlightCard(
             .fillMaxWidth()
             .height(232.dp)
             .clip(shape)
-            .border(0.75.dp, GlassBorder, shape)
+            .opticalFrame(shape)
             .clickable {
                 when (spotlight) {
                     is CinemaSpotlight.ContinueVideo -> onOpenTitle(spotlight.info.tile.key)
@@ -1376,41 +1446,17 @@ fun AlbumShelfCard(
         ),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .border(0.75.dp, GlassHighlight, RoundedCornerShape(12.dp)),
-        ) {
-            AlbumSleeve(
-                hue = album.hue,
-                seed = album.seed,
-                monogramText = album.monogramText,
-                artist = album.artist,
-                albumName = album.album.ifBlank { album.title },
-                cornerRadius = 12.dp,
-                borderless = true,
-                modifier = Modifier.fillMaxWidth(),
-                overlay = if (showPlayOverlay) {
-                    {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(8.dp)
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(Bg.copy(alpha = 0.78f))
-                                .clickable(onClick = onPlay),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(PlayIcon, "Play ${album.album.ifBlank { album.title }}", tint = Ink, modifier = Modifier.size(16.dp))
-                        }
-                    }
-                } else {
-                    null
-                },
-            )
-        }
+        // Law 1: Optical Frame strictly hugs the cover rect; zero resting corner play overlay.
+        AlbumSleeve(
+            hue = album.hue,
+            seed = album.seed,
+            monogramText = album.monogramText,
+            artist = album.artist,
+            albumName = album.album.ifBlank { album.title },
+            cornerRadius = 12.dp,
+            borderless = false,
+            modifier = Modifier.fillMaxWidth(),
+        )
         Text(
             text = album.album.ifBlank { album.title },
             color = Ink,
@@ -1460,5 +1506,427 @@ private fun WideVideoShelfCard(
         )
         Text(tile.title, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(listOfNotNull("Video", sizeText).joinToString(" · "), color = Dim, fontSize = 12.sp, maxLines = 1)
+    }
+}
+
+/**
+ * Law 3 (Separate Media Memory by Cognitive Permanence):
+ * Prioritize unfinished feature films & series over transient short clips so clips never bury cinema.
+ */
+internal fun selectCinemaSeat(startedVideos: List<VideoResumeInfo>): VideoResumeInfo? {
+    if (startedVideos.isEmpty()) return null
+    return startedVideos.firstOrNull { it.tile.kind != LibraryKind.Clip } ?: startedVideos.first()
+}
+
+internal data class PorchPersonRow(
+    val sourceKey: String,
+    val name: String,
+    val personSummary: String,
+    val featuredTile: LibraryTile,
+    val featuredTitle: String,
+    val featuredSubtitle: String,
+    val latestOrder: Int,
+)
+
+/**
+ * Wave 2 #4 — The Porch (`From People You Follow`):
+ * Every followed channel with catalog entries receives exactly one equal slot ordered by latest drop.
+ * Zero per-file probes; pure derivation from synced channel metadata & catalog tiles.
+ */
+internal fun buildPorchRows(
+    catalog: LibraryCatalog,
+    entries: List<Entry>,
+    status: Status?,
+    settings: Settings,
+): List<PorchPersonRow> {
+    if (catalog.tiles.isEmpty()) return emptyList()
+
+    val ownKeys = HashSet<String>()
+    status?.channel?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }?.let { ownKeys.add(it) }
+    status?.tracker?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }?.let { ownKeys.add(it) }
+    status?.sources.orEmpty()
+        .filter { it.primary && it.key.isNotBlank() }
+        .forEach { ownKeys.add(it.key.trim().lowercase(Locale.ROOT)) }
+
+    val aliasByKey = LinkedHashMap<String, String>()
+    for (s in settings.sources) {
+        val k = s.key.trim().lowercase(Locale.ROOT)
+        if (k.isNotEmpty() && s.alias.isNotBlank()) aliasByKey[k] = s.alias.trim()
+    }
+    for (s in status?.sources.orEmpty()) {
+        val k = s.key.trim().lowercase(Locale.ROOT)
+        if (k.isNotEmpty() && s.alias.isNotBlank()) aliasByKey[k] = s.alias.trim()
+    }
+
+    val entryOrderByKey = HashMap<String, Int>(entries.size)
+    entries.forEachIndexed { idx, e -> entryOrderByKey[e.key] = idx }
+
+    val tilesBySource = LinkedHashMap<String, MutableList<LibraryTile>>()
+    for (tile in catalog.tiles) {
+        val sourcesForTile = tile.items
+            .map { it.entry.source.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotEmpty() && it !in ownKeys }
+            .distinct()
+        for (src in sourcesForTile) {
+            tilesBySource.getOrPut(src) { mutableListOf() }.add(tile)
+        }
+    }
+    if (tilesBySource.isEmpty()) return emptyList()
+
+    return tilesBySource.entries.map { (srcKey, tiles) ->
+        val name = aliasByKey[srcKey]?.takeIf { it.isNotBlank() } ?: "Channel ${srcKey.take(6)}"
+        var bestTile = tiles.first()
+        var bestOrder = -1
+        for (t in tiles) {
+            val tileOrder = t.items
+                .filter { it.entry.source.trim().lowercase(Locale.ROOT) == srcKey }
+                .maxOfOrNull { entryOrderByKey[it.entry.key] ?: -1 }
+                ?: -1
+            if (tileOrder > bestOrder) {
+                bestOrder = tileOrder
+                bestTile = t
+            }
+        }
+        val albumCount = tiles.count { it.kind == LibraryKind.Album }
+        val movieCount = tiles.count { it.kind == LibraryKind.Movie }
+        val seriesCount = tiles.count { it.kind == LibraryKind.Series }
+        val clipCount = tiles.count { it.kind == LibraryKind.Clip }
+        val countParts = buildList {
+            if (albumCount > 0) add(if (albumCount == 1) "Album" else "$albumCount albums")
+            if (movieCount > 0) add(if (movieCount == 1) "Film" else "$movieCount films")
+            if (seriesCount > 0) add(if (seriesCount == 1) "Series" else "$seriesCount shows")
+            if (clipCount > 0 && size < 2) add(if (clipCount == 1) "Video" else "$clipCount videos")
+        }.take(2)
+        val personSummary = if (countParts.isNotEmpty()) {
+            "$name · ${countParts.joinToString(" · ")}"
+        } else {
+            name
+        }
+        val featuredTitle = if (bestTile.kind == LibraryKind.Album) {
+            bestTile.album.ifBlank { bestTile.title }
+        } else {
+            bestTile.title
+        }
+        val featuredSubtitle = when (bestTile.kind) {
+            LibraryKind.Album -> bestTile.artist.ifBlank { plural(bestTile.items.size, "track", "tracks") }
+            LibraryKind.Movie -> listOfNotNull(bestTile.year, "Film").joinToString(" · ")
+            LibraryKind.Series -> listOfNotNull(bestTile.year, plural(bestTile.items.size, "episode", "episodes")).joinToString(" · ")
+            LibraryKind.Clip -> tileFactsLine(bestTile).ifBlank { "Video" }
+        }
+        PorchPersonRow(
+            sourceKey = srcKey,
+            name = name,
+            personSummary = personSummary,
+            featuredTile = bestTile,
+            featuredTitle = featuredTitle,
+            featuredSubtitle = featuredSubtitle,
+            latestOrder = bestOrder,
+        )
+    }.sortedWith(
+        compareByDescending<PorchPersonRow> { it.latestOrder }
+            .thenBy { it.name.lowercase(Locale.ROOT) },
+    )
+}
+
+/**
+ * Wave 2 #3 — The Night Table (Cinema Seat):
+ * Calm ~164dp unfinished film/series card framed with cubic scrim, 2dp Pearl progress wire,
+ * remaining time, and one warm Pearl Resume CTA. Collapses cleanly to 0dp when empty.
+ */
+@Composable
+private fun CinemaSeatCard(
+    info: VideoResumeInfo,
+    onResume: () -> Unit,
+    onOpenTitle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tile = info.tile
+    val entry = info.entry
+    val imdb = tile.imdb
+    val imdbTt = remember(imdb) { extractImdbId(imdb) }
+    val backdropUrl = remember(imdb) { imdbHeroBackdropUrl(imdb) ?: imdbBackdropUrl(imdb) }
+    val posterFallbackUrl = remember(imdb) { imdbPosterUrl(imdb) }
+    val heroArt by produceState<ImageBitmap?>(
+        initialValue = backdropUrl?.let { ExternalImageCache.get(it) }
+            ?: posterFallbackUrl?.let { ExternalImageCache.get(it) }
+            ?: ThumbHash.previewBitmapFor(backdropUrl, posterFallbackUrl, imdbTt?.let { "imdb:$it" }, imdbTt),
+        key1 = backdropUrl,
+        key2 = posterFallbackUrl,
+    ) {
+        val loaded = when {
+            !backdropUrl.isNullOrBlank() -> ExternalImageCache.load(backdropUrl)
+                ?: posterFallbackUrl?.let { ExternalImageCache.load(it) }
+            !posterFallbackUrl.isNullOrBlank() -> ExternalImageCache.load(posterFallbackUrl)
+            else -> null
+        }
+        if (loaded != null) value = loaded
+    }
+
+    val epPrefix = if (tile.kind == LibraryKind.Series && entry.isEpisode) "${entry.episodeLabel} · " else ""
+    val remaining = if (info.progress.durationMs > 0L) {
+        formatTimeLeft(info.progress.durationMs - info.progress.positionMs)
+    } else {
+        "In progress"
+    }
+    val progressFraction = if (info.progress.durationMs > 0L) {
+        info.fraction.coerceIn(0.03f, 1f)
+    } else {
+        0.06f
+    }
+    val hue = normalizeHue(tile.seed)
+    val shape = RoundedCornerShape(18.dp)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(164.dp)
+            .clip(shape)
+            .opticalFrame(shape)
+            .semantics { contentDescription = "Cinema Seat" }
+            .testTag("home.cinema_seat")
+            .clickable(onClick = onOpenTitle),
+    ) {
+        val resolvedArt = heroArt
+        if (resolvedArt != null) {
+            Image(
+                bitmap = resolvedArt,
+                contentDescription = tile.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            // Melted via cubic scrim + gentle left gradient for calm OLED legibility
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .ditheredCubicScrim(baseColor = Bg, maxAlpha = 0.96f),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.horizontalGradient(
+                            0.0f to Bg.copy(alpha = 0.72f),
+                            0.65f to Bg.copy(alpha = 0.28f),
+                            1.0f to Color.Transparent,
+                        ),
+                    ),
+            )
+        } else {
+            val glowA = Color.hsl(hue.toFloat(), 0.44f, 0.22f)
+            Canvas(Modifier.fillMaxSize()) {
+                drawRect(Brush.verticalGradient(0.0f to glowA, 1.0f to CardBg))
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        0.0f to Color.hsl(((hue + 140) % 360).toFloat(), 0.50f, 0.40f, alpha = 0.20f),
+                        1.0f to Color.Transparent,
+                        center = Offset(size.width * 0.82f, size.height * 0.22f),
+                        radius = size.width * 0.55f,
+                    ),
+                    radius = size.width * 0.55f,
+                    center = Offset(size.width * 0.82f, size.height * 0.22f),
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Text(
+                text = "CONTINUE WATCHING",
+                color = Pearl.copy(alpha = 0.76f),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.3.sp,
+                maxLines = 1,
+            )
+            Text(
+                text = tile.title,
+                color = Ink,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.4).sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "$epPrefix$remaining",
+                    color = Ink.copy(alpha = 0.80f),
+                    style = TextStyle(
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 12.dp),
+                )
+                HeroPrimaryButton(
+                    text = "Resume",
+                    icon = PlayIcon,
+                    shape = PillShape,
+                    onClick = onResume,
+                    modifier = Modifier.height(40.dp),
+                )
+            }
+        }
+
+        // Crisp 2dp Pearl progress wire flush along the bottom edge
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .height(2.dp)
+                .background(Pearl.copy(alpha = 0.20f)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(progressFraction)
+                    .background(Pearl),
+            )
+        }
+    }
+}
+
+/**
+ * Wave 2 #4 — The Porch (`From People You Follow`):
+ * Neighbor-independent vertical list (max 4–5 rows on Home + `All N people →`),
+ * typography left, constant 96×84dp right optical artwork slot (`76×76` square, `56×84` poster, `96×54` wide).
+ */
+@Composable
+private fun ThePorchSection(
+    rows: List<PorchPersonRow>,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onOpenAlbum: (String) -> Unit,
+    onOpenTitle: (String) -> Unit,
+) {
+    val cap = if (rows.size <= 5) rows.size else 4
+    val shownRows = if (expanded) rows else rows.take(cap)
+    val hasMore = rows.size > 5
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("home.the_porch"),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SectionHeader(
+            title = "From People You Follow",
+            actionLabel = if (hasMore) {
+                if (expanded) "Show less" else "All ${rows.size} people →"
+            } else {
+                null
+            },
+            onAction = if (hasMore) onToggleExpanded else null,
+        )
+
+        Column(modifier = Modifier.fillMaxWidth()) {
+            shownRows.forEachIndexed { idx, row ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            if (row.featuredTile.kind == LibraryKind.Album) {
+                                onOpenAlbum(row.featuredTile.key)
+                            } else {
+                                onOpenTitle(row.featuredTile.key)
+                            }
+                        }
+                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = row.personSummary,
+                            color = Dim,
+                            style = TextStyle(
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = row.featuredTitle,
+                            color = Ink,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (row.featuredSubtitle.isNotBlank()) {
+                            Text(
+                                text = row.featuredSubtitle,
+                                color = Dim,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    // Constant 96x84dp right-hand optical artwork slot so mixed ratios never collide
+                    Box(
+                        modifier = Modifier.size(width = 96.dp, height = 84.dp),
+                        contentAlignment = Alignment.CenterEnd,
+                    ) {
+                        val tile = row.featuredTile
+                        when (tile.kind) {
+                            LibraryKind.Album -> AlbumSleeve(
+                                hue = tile.hue,
+                                seed = tile.seed,
+                                monogramText = tile.monogramText,
+                                artist = tile.artist,
+                                albumName = tile.album.ifBlank { tile.title },
+                                cornerRadius = 10.dp,
+                                fontSize = 18.sp,
+                                borderless = false,
+                                modifier = Modifier.size(76.dp),
+                            )
+                            LibraryKind.Movie, LibraryKind.Series -> PosterArt(
+                                title = tile.title,
+                                year = tile.year,
+                                seed = tile.seed,
+                                kindLabel = posterKindLabel(tile.kind),
+                                imdb = tile.imdb,
+                                cornerRadius = 8.dp,
+                                borderless = false,
+                                modifier = Modifier.size(width = 56.dp, height = 84.dp),
+                            )
+                            LibraryKind.Clip -> WideTitleArt(
+                                title = tile.title,
+                                seed = tile.seed,
+                                kindLabel = posterKindLabel(tile.kind),
+                                imdb = tile.imdb,
+                                showTitleOverlay = false,
+                                borderless = false,
+                                modifier = Modifier.size(width = 96.dp, height = 54.dp),
+                            )
+                        }
+                    }
+                }
+                if (idx < shownRows.lastIndex) {
+                    HorizontalDivider(
+                        color = Line.copy(alpha = 0.42f),
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
+                }
+            }
+        }
     }
 }

@@ -7,6 +7,8 @@ pub mod api;
 pub mod catalog;
 pub mod external_api;
 pub mod keychain;
+pub mod liked_songs;
+pub mod mini_drag;
 pub mod playback;
 pub mod search_rank;
 pub mod settings;

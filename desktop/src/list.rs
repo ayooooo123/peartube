@@ -223,7 +223,12 @@ impl PearTube {
             || !self.catalog.series.is_empty()
             || !self.catalog.clips.is_empty();
         let self_scrolling = self.detail.is_none()
-            && ((has_any_music && !self.listen_discover_mode && matches!(self.room, Room::Listen(_)))
+            && ((has_any_music
+                && !self.listen_discover_mode
+                && matches!(
+                    self.room,
+                    Room::Listen(ListenTab::Albums | ListenTab::Artists | ListenTab::Tracks)
+                ))
                 || (has_any_videos
                     && matches!(
                         self.room,
@@ -688,7 +693,7 @@ impl PearTube {
                                 Lucide::Music,
                                 "Listen",
                                 matches!(active_nav, Room::Listen(_)),
-                                Room::Listen(ListenTab::Albums),
+                                Room::Listen(ListenTab::ForYou),
                                 false,
                                 cx,
                             ))

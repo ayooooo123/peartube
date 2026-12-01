@@ -5,6 +5,7 @@ enum AppRoute: Hashable {
     case artist(String)
     case title(String)
     case shelf(String)
+    case likedSongs
     case catalogTitle(String, String)
     case creatorChannel(url: String, source: String, name: String, creatorId: String)
 }
@@ -44,6 +45,8 @@ struct MainShellView: View {
                     TitleScreen(tileKey: key, model: model)
                 case .shelf(let peer):
                     ShelfScreen(peer: peer, model: model)
+                case .likedSongs:
+                    LikedSongsScreen(model: model, music: music) { path.append($0) }
                 case .catalogTitle(let imdbId, let type):
                     CatalogTitleDetailScreen(imdbId: imdbId, mediaType: type, model: model)
                 case .creatorChannel(let url, let source, let name, let creatorId):
@@ -192,6 +195,9 @@ struct MainShellView: View {
                         .accessibilityLabel(room == .search ? "Find" : room.label)
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .accessibilityIdentifier("nav.\(room.rawValue)")
+                        .contextMenu {
+                            tabHoldMenu(for: room)
+                        }
                     }
                 }
                 .padding(4)
@@ -219,6 +225,115 @@ struct MainShellView: View {
                 .shadow(color: .black.opacity(0.42), radius: 16, y: 8)
                 .accessibilityLabel("Menu")
                 .accessibilityIdentifier(PTContractID.navMenu)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func tabHoldMenu(for room: Room) -> some View {
+        switch room {
+        case .home:
+            Button {
+                model.room = .home
+                path = NavigationPath()
+                path.append(AppRoute.likedSongs)
+            } label: {
+                Label("Liked Songs", systemImage: "heart.fill")
+            }
+            Button {
+                model.showAdd = true
+            } label: {
+                Label("Add to library", systemImage: "plus.circle")
+            }
+            Button {
+                model.showSettings = true
+            } label: {
+                Label("Settings", systemImage: "gearshape")
+            }
+
+        case .watch:
+            Button {
+                model.watchKindFilter = .all
+                model.room = .watch
+                path = NavigationPath()
+            } label: {
+                Label("All Video", systemImage: "film")
+            }
+            Button {
+                model.watchKindFilter = .movies
+                model.room = .watch
+                path = NavigationPath()
+            } label: {
+                Label("Movies", systemImage: "movieclapper")
+            }
+            Button {
+                model.watchKindFilter = .series
+                model.room = .watch
+                path = NavigationPath()
+            } label: {
+                Label("TV Shows", systemImage: "tv")
+            }
+            Button {
+                model.watchKindFilter = .clips
+                model.room = .watch
+                path = NavigationPath()
+            } label: {
+                Label("Clips", systemImage: "play.rectangle")
+            }
+
+        case .listen:
+            Button {
+                model.room = .listen
+                path = NavigationPath()
+                path.append(AppRoute.likedSongs)
+            } label: {
+                Label("Liked Songs", systemImage: "heart.fill")
+            }
+            Button {
+                model.listenSection = .forYou
+                model.room = .listen
+                path = NavigationPath()
+            } label: {
+                Label("For You", systemImage: "sparkles")
+            }
+            Button {
+                model.listenSection = .albums
+                model.room = .listen
+                path = NavigationPath()
+            } label: {
+                Label("Albums", systemImage: "square.stack")
+            }
+            Button {
+                model.listenSection = .artists
+                model.room = .listen
+                path = NavigationPath()
+            } label: {
+                Label("Artists", systemImage: "person.2")
+            }
+            Button {
+                model.listenSection = .tracks
+                model.room = .listen
+                path = NavigationPath()
+            } label: {
+                Label("Tracks", systemImage: "music.note")
+            }
+
+        case .search, .discover:
+            Button {
+                model.openSearch()
+            } label: {
+                Label("Search library & web", systemImage: "magnifyingglass")
+            }
+            Button {
+                model.room = .discover
+                path = NavigationPath()
+            } label: {
+                Label("Discover catalogs", systemImage: "safari")
+            }
+            Button {
+                model.showAdd = true
+            } label: {
+                Label("Add link", systemImage: "plus.circle")
             }
         }
     }

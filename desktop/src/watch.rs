@@ -1073,7 +1073,58 @@ impl PearTube {
                     .child(
                         v_flex()
                             .gap_2()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child(rows_heading))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child(rows_heading))
+                                    .when(tile.kind == VideoKind::Series && tile.items.len() > 1, |row| {
+                                        let blur_on = self.blur_unwatched_spoilers;
+                                        row.child(
+                                            h_flex()
+                                                .id("title-spoiler-blur-toggle")
+                                                .h(px(28.))
+                                                .px_3()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .rounded(px(99.))
+                                                .bg(if blur_on {
+                                                    hsla(256. / 360., 0.85, 0.72, 0.20)
+                                                } else {
+                                                    hsla(0., 0., 1., 0.05)
+                                                })
+                                                .border_1()
+                                                .border_color(if blur_on {
+                                                    hsla(256. / 360., 0.85, 0.72, 0.46)
+                                                } else {
+                                                    crate::sleeves::optical_hairline_color()
+                                                })
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if blur_on { rgb(BRAND_HOVER) } else { rgb(DIM) })
+                                                .cursor_pointer()
+                                                .hover(|s| s.text_color(rgb(PEARL)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.blur_unwatched_spoilers = !this.blur_unwatched_spoilers;
+                                                    if !this.blur_unwatched_spoilers {
+                                                        this.revealed_spoiler_keys.clear();
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    Icon::new(if blur_on { Lucide::Lock } else { Lucide::LockOpen })
+                                                        .with_size(px(12.))
+                                                        .text_color(if blur_on { rgb(BRAND_HOVER) } else { rgb(DIM) }),
+                                                )
+                                                .child(if blur_on {
+                                                    "Spoilers blurred"
+                                                } else {
+                                                    "Blur unwatched spoilers"
+                                                }),
+                                        )
+                                    }),
+                            )
                             .child(
                                 v_flex()
                                     .border_t_1()
@@ -1142,7 +1193,7 @@ impl PearTube {
         div()
             .relative()
             .w_full()
-            .h(px(420.))
+            .min_h(px(420.))
             .overflow_hidden()
             .bg(rgb(CARD_ELEVATED))
             .when_some(backdrop, |stage, image| {
@@ -1164,12 +1215,13 @@ impl PearTube {
             )
             .child(
                 div()
-                    .absolute()
-                    .inset_0()
+                    .relative()
+                    .w_full()
+                    .min_h(px(420.))
                     .flex()
                     .items_end()
                     .child(
-                        detail_column().pb_8().child(
+                        detail_column().pt(px(110.)).pb_8().child(
                             v_flex()
                                 .max_w(px(640.))
                                 .gap_3()
@@ -1238,10 +1290,120 @@ impl PearTube {
                                                 .child(facts.join(" · ")),
                                         ),
                                 )
-                                .child(self.render_title_detail_actions(tile, target, cx)),
+                                .child(self.render_title_detail_actions(tile, target, cx))
+                                .child(self.render_title_provenance(tile, cx)),
                         ),
                     ),
             )
+    }
+
+    /// Wave 1 Calm Provenance Truth Line (`12px` tabular) under primary CTA with anchored
+    /// 3-row provenance popover (Law 6: zero codec soup or BitTorrent debugger noise).
+    fn render_title_provenance(&self, tile: &VideoTile, cx: &mut Context<Self>) -> Div {
+        let total_items = tile.items.len();
+        let total_bytes: u64 = tile.items.iter().map(|i| i.entry.size).sum();
+        let cached_bytes: u64 = tile
+            .items
+            .iter()
+            .map(|i| {
+                if i.entry.local {
+                    i.entry.size
+                } else {
+                    i.entry.cached_bytes.min(i.entry.size)
+                }
+            })
+            .sum();
+        let origin_name = tile
+            .items
+            .first()
+            .map(|i| i.entry.source.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|src| {
+                let is_own = self
+                    .status
+                    .as_ref()
+                    .is_some_and(|st| st.channel.eq_ignore_ascii_case(src));
+                if is_own {
+                    "Your library".to_string()
+                } else {
+                    format!("{}'s library", self.channel_display_name(src))
+                }
+            })
+            .unwrap_or_else(|| "On the network".to_string());
+
+        let state_word = if tile.saved == total_items && total_items > 0 {
+            "On device".to_string()
+        } else if tile.saved > 0 {
+            format!("{} of {} on device", tile.saved, total_items)
+        } else {
+            origin_name.clone()
+        };
+        let truth_line = if total_bytes > 0 {
+            format!("{state_word} · {} ▾", format_bytes(total_bytes))
+        } else {
+            format!("{state_word} ▾")
+        };
+        let has_private = tile.items.iter().any(|i| i.entry.is_private);
+        let open = self.provenance_popover_open;
+
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .id("title-provenance-trigger")
+                    .items_center()
+                    .gap_1p5()
+                    .py_1()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(0., 0., 1., 0.68))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(PEARL)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.provenance_popover_open = !this.provenance_popover_open;
+                        cx.notify();
+                    }))
+                    .child(truth_line),
+            )
+            .when(open, |col| {
+                let row = |label_txt: &'static str, val: String| {
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_4()
+                        .text_xs()
+                        .child(div().text_color(rgb(DIM)).child(label_txt))
+                        .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(PEARL)).child(val))
+                };
+                col.child(
+                    v_flex()
+                        .max_w(px(360.))
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(12.))
+                        .bg(hsla(228. / 360., 0.24, 0.09, 0.94))
+                        .border_1()
+                        .border_color(crate::sleeves::optical_hairline_color())
+                        .shadow_lg()
+                        .child(row("Origin", origin_name))
+                        .child(row(
+                            "Cached locally",
+                            if total_bytes > 0 {
+                                format!("{} / {}", format_bytes(cached_bytes), format_bytes(total_bytes))
+                            } else {
+                                tile.state_label()
+                            },
+                        ))
+                        .child(row(
+                            "Access",
+                            if has_private {
+                                "Private channel pass".to_string()
+                            } else {
+                                format!("{} · Public swarm", plural(total_items, "file", "files"))
+                            },
+                        )),
+                )
+            })
     }
 
     fn render_title_season_pills(
@@ -1418,8 +1580,16 @@ impl PearTube {
             let tot = d.total.max(entry.size);
             (got, tot)
         });
+        let ep_code = label(entry);
+        let is_watched = watch_progress_for(&self.watch_history, entry)
+            .is_some_and(|p| p.position_ms > 0);
+        let hide_spoiler = is_series
+            && self.blur_unwatched_spoilers
+            && !is_watched
+            && !self.revealed_spoiler_keys.contains(&entry.key);
+        let reveal_key = entry.key.clone();
         let row_title = if is_series {
-            format!("{} · {}", label(entry), entry.title)
+            format!("{ep_code} · {}", entry.title)
         } else {
             entry.title.clone()
         };
@@ -1467,7 +1637,45 @@ impl PearTube {
                     .flex_1()
                     .min_w_0()
                     .gap_0p5()
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(row_title))
+                    .child(if hide_spoiler {
+                        h_flex()
+                            .id(SharedString::from(format!("spoiler-reveal-{idx}-{}", entry.key)))
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.revealed_spoiler_keys.insert(reveal_key.clone());
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(PEARL))
+                                    .child(ep_code),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .bg(hsla(0., 0., 1., 0.06))
+                                    .border_1()
+                                    .border_color(hsla(0., 0., 1., 0.08))
+                                    .text_xs()
+                                    .text_color(Hsla::from(rgb(DIM)).opacity(0.75))
+                                    .child("Episode title hidden · Click to reveal"),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(row_title)
+                            .into_any_element()
+                    })
                     .child(
                         h_flex()
                             .items_center()

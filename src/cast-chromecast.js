@@ -122,14 +122,15 @@ export function createChromecastController ({
     }
   }
 
-  async function discover ({ timeoutMs = 2000, host = '', port = 8009 } = {}) {
+  async function discover ({ timeoutMs = 2000, host = '', hosts = [], port = 8009 } = {}) {
     if (host) {
       const dev = await probeHostFn(host, { port: Number(port) || 8009 })
       deviceMap.set(dev.id, dev)
       notify()
       return devices()
     }
-    const found = await discoverFn({ timeoutMs: Number(timeoutMs) || 2000 })
+    const extraHosts = Array.isArray(hosts) ? hosts.map(h => String(h || '').trim()).filter(Boolean) : []
+    const found = await discoverFn({ timeoutMs: Number(timeoutMs) || 2000, hosts: extraHosts })
     for (const dev of found) {
       deviceMap.set(dev.id, dev)
     }

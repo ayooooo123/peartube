@@ -1394,6 +1394,173 @@ data class ChromecastStatus(
     }
 }
 
+data class EntryMediaVideo(
+    val codec: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val hdr: String = "",
+) {
+    val resolutionTier: String?
+        get() = when {
+            width >= 3800 || height >= 2100 -> "4K"
+            width >= 1900 || height >= 1000 -> "1080p"
+            width >= 1200 || height >= 700 -> "720p"
+            width > 0 && height > 0 -> "${height}p"
+            else -> null
+        }
+
+    companion object {
+        fun from(json: JSONObject): EntryMediaVideo = EntryMediaVideo(
+            codec = optCleanString(json, "codec"),
+            width = json.optInt("width", 0).coerceAtLeast(0),
+            height = json.optInt("height", 0).coerceAtLeast(0),
+            hdr = optCleanString(json, "hdr"),
+        )
+    }
+}
+
+data class EntryMediaAudio(
+    val codec: String = "",
+    val channels: Int = 0,
+    val rate: Int = 0,
+    val depth: Int = 0,
+    val language: String = "",
+    val name: String = "",
+) {
+    val isLossless: Boolean
+        get() {
+            val c = codec.trim().lowercase(Locale.ROOT)
+            return c.startsWith("flac") || c.startsWith("alac") || c.startsWith("pcm") ||
+                c == "wav" || c == "truehd" || c == "mlp" || c == "ape" || c == "wavpack" || c.startsWith("dsd")
+        }
+
+    companion object {
+        fun from(json: JSONObject): EntryMediaAudio = EntryMediaAudio(
+            codec = optCleanString(json, "codec"),
+            channels = json.optInt("channels", 0).coerceAtLeast(0),
+            rate = json.optInt("rate", 0).coerceAtLeast(0),
+            depth = json.optInt("depth", 0).coerceAtLeast(0),
+            language = optCleanString(json, "language"),
+            name = optCleanString(json, "name"),
+        )
+    }
+}
+
+data class EntryMediaInfo(
+    val container: String = "",
+    val durationSec: Double? = null,
+    val video: List<EntryMediaVideo> = emptyList(),
+    val audio: List<EntryMediaAudio> = emptyList(),
+) {
+    val primaryVideo: EntryMediaVideo? get() = video.firstOrNull()
+    val primaryAudio: EntryMediaAudio? get() = audio.firstOrNull()
+    val isLosslessAudio: Boolean get() = primaryAudio?.isLossless == true || container.equals("flac", ignoreCase = true)
+
+    fun audioFitSummary(): String {
+        val a = primaryAudio
+        val parts = mutableListOf<String>()
+        val codecName = a?.codec?.takeIf { it.isNotBlank() }
+            ?: container.takeIf { it.isNotBlank() }?.uppercase(Locale.ROOT)
+        if (codecName != null) parts.add(codecName)
+        if (a != null && a.depth > 0 && a.rate > 0) {
+            val khz = if (a.rate % 1000 == 0) "${a.rate / 1000} kHz" else String.format(Locale.ROOT, "%.1f kHz", a.rate / 1000.0)
+            parts.add("${a.depth}-bit / $khz")
+        } else if (a != null && a.rate > 0) {
+            val khz = if (a.rate % 1000 == 0) "${a.rate / 1000} kHz" else String.format(Locale.ROOT, "%.1f kHz", a.rate / 1000.0)
+            parts.add(khz)
+        }
+        if (a != null && a.channels > 0) {
+            parts.add(
+                when (a.channels) {
+                    1 -> "Mono"
+                    2 -> "Stereo"
+                    6 -> "5.1"
+                    8 -> "7.1"
+                    else -> "${a.channels} ch"
+                },
+            )
+        }
+        return parts.joinToString(" · ")
+    }
+
+    fun videoFitSummary(): String {
+        val v = primaryVideo
+        val a = primaryAudio
+        val parts = mutableListOf<String>()
+        v?.resolutionTier?.let { parts.add(it) }
+        v?.codec?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+        v?.hdr?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+        if (parts.isEmpty() && container.isNotBlank()) {
+            parts.add(container.uppercase(Locale.ROOT))
+        }
+        val audioCodec = a?.codec?.takeIf { it.isNotBlank() }
+        if (audioCodec != null) {
+            val ch = when (a.channels) {
+                6 -> " 5.1"
+                8 -> " 7.1"
+                else -> ""
+            }
+            parts.add("$audioCodec$ch")
+        }
+        return parts.joinToString(" · ")
+    }
+
+    companion object {
+        fun from(json: JSONObject?): EntryMediaInfo? {
+            if (json == null) return null
+            val vArr = json.optJSONArray("video")
+            val videos = if (vArr == null) {
+                emptyList()
+            } else {
+                (0 until vArr.length()).mapNotNull { idx ->
+                    vArr.optJSONObject(idx)?.let(EntryMediaVideo::from)
+                }
+            }
+            val aArr = json.optJSONArray("audio")
+            val audios = if (aArr == null) {
+                emptyList()
+            } else {
+                (0 until aArr.length()).mapNotNull { idx ->
+                    aArr.optJSONObject(idx)?.let(EntryMediaAudio::from)
+                }
+            }
+            val dur = if (json.has("duration") && !json.isNull("duration")) {
+                json.optDouble("duration", -1.0).takeIf { it.isFinite() && it > 0.0 }
+            } else {
+                null
+            }
+            return EntryMediaInfo(
+                container = optCleanString(json, "container"),
+                durationSec = dur,
+                video = videos,
+                audio = audios,
+            )
+        }
+    }
+}
+
+data class EntryInfoResult(
+    val media: EntryMediaInfo? = null,
+    val mediaDeferred: Boolean = false,
+    val healthPeers: Int? = null,
+) {
+    companion object {
+        fun from(json: JSONObject): EntryInfoResult {
+            val health = json.optJSONObject("health")
+            val peers = if (health != null && health.has("peers") && !health.isNull("peers")) {
+                health.optInt("peers", -1).takeIf { it >= 0 }
+            } else {
+                null
+            }
+            return EntryInfoResult(
+                media = EntryMediaInfo.from(json.optJSONObject("media")),
+                mediaDeferred = json.optBoolean("mediaDeferred", false),
+                healthPeers = peers,
+            )
+        }
+    }
+}
+
 class LoopbackApiException(message: String, val statusCode: Int? = null) : IOException(message)
 
 /**
@@ -1958,12 +2125,21 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         ).mapCatching { MetaSourcesState.from(it) }.getOrThrow()
     }
 
-    suspend fun chromecastDiscover(timeoutMs: Int = 2_500): Result<List<ChromecastDevice>> = requestJson(
-        method = "POST",
-        path = "/v1/chromecast/discover",
-        body = JSONObject().put("timeoutMs", timeoutMs),
-        readTimeoutMs = timeoutMs + 8_000,
-    ).map { ChromecastDevice.listFrom(it.optJSONArray("devices")) }
+    suspend fun chromecastDiscover(
+        timeoutMs: Int = 2_500,
+        hosts: List<String> = emptyList(),
+    ): Result<List<ChromecastDevice>> {
+        val body = JSONObject().put("timeoutMs", timeoutMs)
+        if (hosts.isNotEmpty()) {
+            body.put("hosts", JSONArray(hosts))
+        }
+        return requestJson(
+            method = "POST",
+            path = "/v1/chromecast/discover",
+            body = body,
+            readTimeoutMs = timeoutMs + 8_000,
+        ).map { ChromecastDevice.listFrom(it.optJSONArray("devices")) }
+    }
 
     suspend fun chromecastDevices(): Result<List<ChromecastDevice>> = requestJson(
         method = "GET",
@@ -2007,6 +2183,27 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         body = JSONObject(),
         readTimeoutMs = 15_000,
     ).map { }
+
+    /**
+     * Reads `/v1/entries/info?key=...` (and optional `&read=1` when the user explicitly requests
+     * `Check sources`). Never call with `read = true` automatically on scroll or screen open.
+     */
+    suspend fun entryInfo(
+        key: String,
+        read: Boolean = false,
+    ): Result<EntryInfoResult> {
+        val cleanKey = key.trim()
+        if (cleanKey.isEmpty()) {
+            return Result.failure(LoopbackApiException("Entry key is required."))
+        }
+        val encoded = URLEncoder.encode(cleanKey, "UTF-8").replace("+", "%20")
+        val suffix = if (read) "&read=1" else ""
+        return requestJson(
+            method = "GET",
+            path = "/v1/entries/info?key=$encoded$suffix",
+            readTimeoutMs = if (read) 12_000 else 6_000,
+        ).map { EntryInfoResult.from(it) }
+    }
 
     internal suspend fun requestJson(
         method: String,

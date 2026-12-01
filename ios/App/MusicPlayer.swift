@@ -325,6 +325,7 @@ final class MusicController: ObservableObject {
     var soundfontPath: (() -> String?)?
     var onSaveState: ((PersistedMusicState) -> Void)?
     var onNotice: ((String) -> Void)?
+    var onTrackStarted: ((TrackRow) -> Void)?
 
     init() {
         let surface = PlayerUIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
@@ -606,6 +607,7 @@ final class MusicController: ObservableObject {
         audioPlayer.open(track.entry, at: parkedPositionMs, paused: false, soundfont: soundfontPath?())
         isPlaying = true
         isBuffering = true
+        onTrackStarted?(track)
         syncPublished()
         persist(force: true)
     }

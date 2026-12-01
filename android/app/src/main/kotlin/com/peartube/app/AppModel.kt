@@ -11,6 +11,8 @@ import android.graphics.Rect
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
@@ -45,6 +47,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.URL
 import java.net.URLEncoder
 import java.text.Normalizer
@@ -2893,6 +2896,136 @@ class AppModel(private val app: Application) {
         )
     }
 
+    private fun mergeChromecastDevices(
+        existing: List<ChromecastDevice>,
+        incoming: List<ChromecastDevice>,
+    ): List<ChromecastDevice> {
+        if (incoming.isEmpty()) return existing
+        val byKey = LinkedHashMap<String, ChromecastDevice>()
+        for (dev in existing) {
+            val key = dev.host.ifBlank { dev.id }.lowercase(Locale.ROOT)
+            if (key.isNotBlank()) byKey[key] = dev
+        }
+        for (dev in incoming) {
+            val key = dev.host.ifBlank { dev.id }.lowercase(Locale.ROOT)
+            if (key.isNotBlank()) byKey[key] = dev
+        }
+        return byKey.values.toList()
+    }
+
+    private fun nsdInfoToChromecast(info: NsdServiceInfo): ChromecastDevice? {
+        val attrs = info.attributes.orEmpty()
+        fun attr(key: String): String = attrs[key]?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        val hostAddr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            info.hostAddresses.firstOrNull { it is Inet4Address }?.hostAddress
+                ?: info.hostAddresses.firstOrNull()?.hostAddress
+        } else {
+            @Suppress("DEPRECATION")
+            info.host?.hostAddress
+        }?.trim().orEmpty()
+        if (hostAddr.isBlank()) return null
+        val port = info.port.takeIf { it > 0 } ?: 8009
+        val name = attr("fn").ifBlank { info.serviceName?.trim().orEmpty() }.ifBlank { hostAddr }
+        val model = attr("md").ifBlank { "Chromecast" }
+        val id = attr("id").ifBlank { "cast-${hostAddr.replace('.', '-')}-$port" }
+        val is4k = listOf(model, name).any { s ->
+            val low = s.lowercase(Locale.ROOT)
+            "ultra" in low || "google tv" in low || "4k" in low || "shield" in low
+        }
+        val profile = if (is4k) {
+            ChromecastProfile(
+                id = "chromecast-ultra-4k",
+                name = "Chromecast 4K",
+                containers = listOf("mp4", "mkv", "webm"),
+                video = listOf("h264", "hevc", "vp9"),
+                audio = listOf("aac", "opus", "ac3", "eac3"),
+                maxHeight = 2160,
+                hls = true,
+            )
+        } else {
+            ChromecastProfile()
+        }
+        return ChromecastDevice(
+            id = id,
+            name = name,
+            host = hostAddr,
+            port = port,
+            model = model,
+            profile = profile,
+            online = true,
+        )
+    }
+
+    private suspend fun scanAndroidNsdChromecasts(
+        durationMs: Long = 1_400L,
+        onFound: (ChromecastDevice) -> Unit,
+    ): List<ChromecastDevice> = withContext(Dispatchers.IO) {
+        val nsd = runCatching { app.getSystemService(NsdManager::class.java) }.getOrNull()
+            ?: return@withContext emptyList()
+        val found = ConcurrentHashMap<String, ChromecastDevice>()
+        val seenServices = ConcurrentHashMap.newKeySet<String>()
+        val callbacks = mutableListOf<Any>()
+
+        val discoveryListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                val svcName = serviceInfo.serviceName ?: return
+                if (!seenServices.add(svcName)) return
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val cb = object : NsdManager.ServiceInfoCallback {
+                        override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {}
+                        override fun onServiceLost() {}
+                        override fun onServiceInfoCallbackUnregistered() {}
+                        override fun onServiceUpdated(info: NsdServiceInfo) {
+                            val dev = nsdInfoToChromecast(info) ?: return
+                            found[dev.host] = dev
+                            onFound(dev)
+                        }
+                    }
+                    synchronized(callbacks) { callbacks.add(cb) }
+                    runCatching { nsd.registerServiceInfoCallback(serviceInfo, { r -> r.run() }, cb) }
+                } else {
+                    @Suppress("DEPRECATION")
+                    runCatching {
+                        nsd.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
+                            override fun onServiceResolved(info: NsdServiceInfo) {
+                                val dev = nsdInfoToChromecast(info) ?: return
+                                found[dev.host] = dev
+                                onFound(dev)
+                            }
+                        })
+                    }
+                }
+            }
+        }
+
+        val started = runCatching {
+            nsd.discoverServices("_googlecast._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+            true
+        }.getOrDefault(false)
+        if (!started) return@withContext emptyList()
+
+        try {
+            delay(durationMs)
+        } finally {
+            runCatching { nsd.stopServiceDiscovery(discoveryListener) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val toUnregister = synchronized(callbacks) { callbacks.toList() }
+                for (cb in toUnregister) {
+                    (cb as? NsdManager.ServiceInfoCallback)?.let {
+                        runCatching { nsd.unregisterServiceInfoCallback(it) }
+                    }
+                }
+            }
+        }
+        found.values.toList()
+    }
+
     fun discoverChromecasts(force: Boolean = false) {
         val nowMs = System.currentTimeMillis()
         if (!force && chromecastDevices.value.isNotEmpty() && nowMs - lastChromecastScanMs < 45_000L) {
@@ -2902,30 +3035,53 @@ class AppModel(private val app: Application) {
         chromecastScanning.value = true
         chromecastError.value = null
         scope.launch {
+            val heldBefore = runCatching { multicastLock.isHeld }.getOrDefault(false)
+            if (!heldBefore) {
+                runCatching { multicastLock.acquire() }
+            }
             try {
-                // Hydrate cached Chromecasts immediately (<5ms) before active mDNS/SSDP scan.
+                // Hydrate cached Chromecasts immediately (<5ms) before active scan.
                 if (chromecastDevices.value.isEmpty()) {
                     loopbackApi.chromecastDevices().onSuccess { cached ->
                         if (cached.isNotEmpty()) {
-                            chromecastDevices.value = cached
+                            chromecastDevices.value = mergeChromecastDevices(chromecastDevices.value, cached)
                         }
                     }
                 }
-                loopbackApi.chromecastDiscover(1_800)
+                // Run native Android NsdManager _googlecast._tcp discovery so devices populate
+                // instantaneously even when Wi-Fi multicast filtering drops raw worklet packets.
+                val nsdDevices = scanAndroidNsdChromecasts(durationMs = 1_400L) { dev ->
+                    chromecastDevices.value = mergeChromecastDevices(chromecastDevices.value, listOf(dev))
+                }
+                val nsdHosts = nsdDevices.mapNotNull { it.host.takeIf { h -> h.isNotBlank() } }.distinct()
+                loopbackApi.chromecastDiscover(timeoutMs = 1_800, hosts = nsdHosts)
                     .onSuccess { devs ->
                         lastChromecastScanMs = System.currentTimeMillis()
-                        if (devs.isNotEmpty() || chromecastDevices.value.isEmpty()) {
-                            chromecastDevices.value = devs
+                        val merged = mergeChromecastDevices(nsdDevices, devs)
+                        if (merged.isNotEmpty() || chromecastDevices.value.isEmpty()) {
+                            chromecastDevices.value = merged
                         }
                     }
                     .onFailure {
-                        loopbackApi.chromecastDevices().onSuccess { devs ->
-                            if (devs.isNotEmpty()) {
-                                chromecastDevices.value = devs
+                        lastChromecastScanMs = System.currentTimeMillis()
+                        if (nsdDevices.isNotEmpty()) {
+                            chromecastDevices.value = mergeChromecastDevices(chromecastDevices.value, nsdDevices)
+                        } else {
+                            loopbackApi.chromecastDevices().onSuccess { devs ->
+                                if (devs.isNotEmpty()) {
+                                    chromecastDevices.value = mergeChromecastDevices(chromecastDevices.value, devs)
+                                }
                             }
                         }
                     }
             } finally {
+                if (!heldBefore) {
+                    runCatching {
+                        if (multicastLock.isHeld) {
+                            multicastLock.release()
+                        }
+                    }
+                }
                 chromecastScanning.value = false
             }
         }

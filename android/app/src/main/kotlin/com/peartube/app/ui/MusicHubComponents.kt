@@ -371,11 +371,12 @@ internal fun QuickPickTrackRow(
             .padding(start = 2.dp, end = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val artShape = RoundedCornerShape(8.dp)
         Box(
             modifier = Modifier
                 .size(46.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .border(0.75.dp, if (isPlaying) BrandHover else GlassHighlight, RoundedCornerShape(8.dp)),
+                .clip(artShape)
+                .then(if (isPlaying) Modifier.border(1.dp, BrandHover, artShape) else Modifier.opticalFrame(artShape)),
         ) {
             AlbumSleeve(
                 hue = song.hue,
@@ -450,11 +451,12 @@ internal fun RecentSongShelfCard(
             .clickable(onClick = onPlay),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        val artShape = RoundedCornerShape(10.dp)
         Box(
             modifier = Modifier
                 .size(136.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .border(0.75.dp, if (isPlaying) BrandHover else GlassHighlight, RoundedCornerShape(10.dp)),
+                .clip(artShape)
+                .then(if (isPlaying) Modifier.border(1.dp, BrandHover, artShape) else Modifier.opticalFrame(artShape)),
         ) {
             AlbumSleeve(
                 hue = song.hue,
@@ -563,25 +565,18 @@ internal fun DiscoverAlbumShelfCard(
         ),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .border(0.75.dp, GlassHighlight, RoundedCornerShape(12.dp)),
-        ) {
-            AlbumSleeve(
-                hue = hue,
-                seed = seed,
-                monogramText = album.title.take(2).uppercase(),
-                artist = album.artist,
-                albumName = album.title,
-                artUrl = album.artUrl.takeIf { it.isNotBlank() },
-                cornerRadius = 12.dp,
-                fontSize = 24.sp,
-                borderless = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
+        AlbumSleeve(
+            hue = hue,
+            seed = seed,
+            monogramText = album.title.take(2).uppercase(),
+            artist = album.artist,
+            albumName = album.title,
+            artUrl = album.artUrl.takeIf { it.isNotBlank() },
+            cornerRadius = 12.dp,
+            fontSize = 24.sp,
+            borderless = false,
+            modifier = Modifier.fillMaxWidth(),
+        )
         Text(
             text = album.title,
             color = Ink,

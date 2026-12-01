@@ -3,6 +3,7 @@ package com.peartube.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -27,12 +28,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -108,6 +111,13 @@ val PearlRim = Color(0xFF474B59)
 val MiniScrim = Color(0x9906070A)
 val MiniButtonBg = Color(0x9912151F)
 val OverlayPanelBg = Color(0xF20B0D14)
+val OpticalFrameDarkHairline = Color(0x2E8C91A0) // rgba(140, 145, 160, 0.18)
+val OpticalFrameDarkHighlightTop = Color(0x36FFFFFF) // #FFFFFF subtle top light roll-off on OLED
+val OpticalFrameDarkHighlightMid = Color(0x24EBEBEB) // #EBEBEB mid roll-off into neutral hairline
+val OpticalFrameLightHairline = Color(0x1A0D1016) // rgba(13, 16, 22, 0.10)
+val ScrubberTrack = Color(0xFF222634)
+val ScrubberBufferGlow = Color(0x47EAE6DD) // 28% Pearl buffered/cached-ahead glow
+val ScrubberBufferEdge = Color(0x70EAE6DD) // subtle luminous weave crest for >=3:1 visibility
 
 val ControlShape = RoundedCornerShape(10.dp)
 val HeroButtonShape = RoundedCornerShape(12.dp)
@@ -115,6 +125,37 @@ val CardShape = RoundedCornerShape(14.dp)
 val PanelShape = RoundedCornerShape(18.dp)
 val HeroShape = RoundedCornerShape(22.dp)
 val PillShape = RoundedCornerShape(999.dp)
+
+/**
+ * Law 1 — Optical Frame: crisp physical 1px bidirectional hairline strictly bound to the artwork rect.
+ * Dark OLED uses rgba(140,145,160,0.18) with a subtle #FFFFFF -> #EBEBEB top highlight roll-off;
+ * Light mode uses rgba(13,16,22,0.10) with zero roll-off.
+ */
+@Composable
+fun Modifier.opticalFrame(
+    shape: Shape,
+    isDark: Boolean = true,
+): Modifier {
+    val hairline = (1f / LocalDensity.current.density).dp
+    return if (isDark) {
+        this.border(
+            width = hairline,
+            brush = Brush.verticalGradient(
+                0.0f to OpticalFrameDarkHighlightTop,
+                0.18f to OpticalFrameDarkHighlightMid,
+                0.36f to OpticalFrameDarkHairline,
+                1.0f to OpticalFrameDarkHairline,
+            ),
+            shape = shape,
+        )
+    } else {
+        this.border(
+            width = hairline,
+            color = OpticalFrameLightHairline,
+            shape = shape,
+        )
+    }
+}
 
 fun Modifier.ditheredCubicScrim(
     baseColor: Color = Bg,
@@ -184,6 +225,20 @@ internal fun CinemaIcon(
 ) {
     IconButton(onClick = onClick, modifier = Modifier.size(44.dp)) {
         Icon(icon, description, tint = tint, modifier = Modifier.size(22.dp))
+    }
+}
+
+@Composable
+internal fun CompactCinemaIcon(
+    icon: ImageVector,
+    description: String,
+    tint: Color = Dim,
+    size: Dp = 36.dp,
+    iconSize: Dp = 20.dp,
+    onClick: () -> Unit,
+) {
+    IconButton(onClick = onClick, modifier = Modifier.size(size)) {
+        Icon(icon, description, tint = tint, modifier = Modifier.size(iconSize))
     }
 }
 

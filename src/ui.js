@@ -22,10 +22,11 @@ export const page = `<!doctype html>
 <script>try{document.documentElement.dataset.theme=localStorage.getItem('peartube-theme')||'system'}catch(e){document.documentElement.dataset.theme='system'}</script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%239147ff'/%3E%3Cpath d='M12 9l12 7-12 7z' fill='white'/%3E%3C/svg%3E">
 <style>
-  /* design/tokens.json, hand-kept here because the relay must ship without a build step.
-     Brand: violet (#9147ff) — the Mac, Android and TV surfaces already wear it. */
-  :root { color-scheme: dark; --bg:#08090c; --surface:#101218; --raised:#171a22; --line:#232733; --text:#f2f4f8; --dim:#98a0b3;
-    --brand:#9147ff; --brand-hover:#a866ff; --brand-soft:rgba(145,71,255,.16); --ring:#b98bff; --on-brand:#fff;
+  /* design/tokens.json (LUMEN Cinema v2), kept inline because the relay ships without a build step
+     and checked in CI by npm run tokens:check. */
+  :root { color-scheme: dark; --bg:#06070a; --surface:#0e1017; --raised:#161923; --line:#222634; --text:#f4f5f7; --dim:#959cb0;
+    --pearl:#eae6dd; --pearl-ink:#0b0c10;
+    --brand:#9b7bff; --brand-hover:#b096ff; --brand-soft:rgba(155,123,255,.16); --ring:#c2adff; --on-brand:#fff;
     --ok:#45d08a; --warn:#e8b45c; --bad:#ff7d7d; --focus:var(--ring);
     --on-media:#f7f8fb; --on-media-dim:rgba(247,248,251,.74); --on-media-line:rgba(255,255,255,.3);
     --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:24px; --s6:32px; --s7:48px;
@@ -204,7 +205,7 @@ export const page = `<!doctype html>
   .chip .count { opacity: .7; font-size: 12px; font-variant-numeric: tabular-nums; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 24px 16px; }
   .tile { display: flex; flex-direction: column; gap: 2px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; }
-  .tile .poster { width: 100%; height: auto; aspect-ratio: 2 / 3; border-radius: var(--r-card); font-size: 40px; margin-bottom: 8px; background: linear-gradient(160deg, var(--raised), var(--line)); box-shadow: 0 0 0 1px var(--line); transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease); }
+  .tile .poster { width: 100%; height: auto; aspect-ratio: 2 / 3; border-radius: var(--r-card); font-size: 40px; margin-bottom: 8px; background: linear-gradient(160deg, var(--raised), var(--line)); box-shadow: 0 10px 24px rgba(0,0,0,.35); transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease); }
   .grid > .empty { grid-column: 1 / -1; }
   .tile:hover .poster { transform: translateY(-4px); box-shadow: 0 22px 44px rgba(0,0,0,.45), 0 0 0 1px color-mix(in srgb, var(--ring) 35%, transparent); }
   .tile:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; border-radius: var(--r-card); }
@@ -909,8 +910,10 @@ export const page = `<!doctype html>
   .tonight-card { min-height: 248px; padding: 22px 24px; border-radius: 18px; }
   .home-hero::before, .watch-hero::before, .tonight-card::before { content: ''; position: absolute; z-index: -1; right: -6%; top: -30%; width: 58%; aspect-ratio: 1; border-radius: 50%; pointer-events: none; background: radial-gradient(circle at 35% 35%, hsl(calc(var(--h, 258) + 165) 84% 66% / .88), hsl(calc(var(--h, 258) + 120) 80% 40% / .14) 70%); }
   .home-hero.music::before { display: none; }
-  .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: repeating-linear-gradient(118deg, transparent 0 46px, hsl(0 0% 100% / .045) 46px 48px), linear-gradient(90deg, rgb(0 0 0 / .48), transparent 72%); }
-  .home-hero .eyebrow, .watch-hero .eyebrow, .tonight-card .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: .13em; text-transform: uppercase; color: rgb(255 255 255 / .8); }
+  .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: linear-gradient(90deg, color-mix(in srgb, var(--bg) 82%, transparent), transparent 68%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.38) 54%, rgba(6,7,10,.74) 80%, rgba(6,7,10,.96) 100%); }
+  .hero-backdrop { position: absolute; z-index: -2; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+  .hero-logo { max-width: min(320px, 72%); max-height: 76px; width: auto; height: auto; object-fit: contain; object-position: left bottom; filter: drop-shadow(0 2px 10px rgba(0,0,0,.85)); display: block; }
+  .home-hero .eyebrow, .watch-hero .eyebrow, .tonight-card .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: .13em; text-transform: uppercase; color: color-mix(in srgb, var(--pearl) 84%, transparent); }
   .home-hero .hero-title, .watch-hero .hero-title { margin: 0; font-size: clamp(30px, 4.2vw, 56px); font-weight: 800; line-height: .95; letter-spacing: -.03em; text-transform: uppercase; max-width: 15ch; text-wrap: balance; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
   .home-hero .hero-title.long, .watch-hero .hero-title.long { font-size: clamp(22px, 2.8vw, 36px); max-width: 24ch; }
   .tonight-card h3 { margin: 0; font-size: clamp(22px, 2.4vw, 30px); font-weight: 800; line-height: 1.02; letter-spacing: -.025em; text-transform: uppercase; max-width: 18ch; }
@@ -922,8 +925,8 @@ export const page = `<!doctype html>
   .home-hero .hero-acts, .watch-hero .hero-acts, .tonight-card .hero-acts { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
   .home-hero .btn, .watch-hero .btn, .tonight-card .btn { min-height: 44px; padding: 0 20px; border-radius: 12px; background: rgb(255 255 255 / .16); border-color: rgb(255 255 255 / .28); color: #fff; backdrop-filter: blur(6px); font-weight: 650; }
   .home-hero .btn:hover:not(:disabled), .watch-hero .btn:hover:not(:disabled), .tonight-card .btn:hover:not(:disabled) { background: rgb(255 255 255 / .26); border-color: rgb(255 255 255 / .4); }
-  .home-hero .btn.primary, .watch-hero .btn.primary, .tonight-card .btn.primary { background: #fff; color: #111; border-color: transparent; }
-  .home-hero .btn.primary:hover:not(:disabled), .watch-hero .btn.primary:hover:not(:disabled), .tonight-card .btn.primary:hover:not(:disabled) { background: #e8e3f7; }
+  .home-hero .btn.primary, .watch-hero .btn.primary, .tonight-card .btn.primary { background: var(--pearl); color: var(--pearl-ink); border-color: transparent; }
+  .home-hero .btn.primary:hover:not(:disabled), .watch-hero .btn.primary:hover:not(:disabled), .tonight-card .btn.primary:hover:not(:disabled) { background: #fff; }
   .btn .h-ic { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
   .home-collage { position: absolute; z-index: -1; right: 18px; top: 18px; display: grid; grid-template-columns: repeat(2, 84px); gap: 8px; transform: rotate(6deg); opacity: .95; pointer-events: none; }
   .home-collage .sleeve, .home-collage img { width: 84px; height: 84px; border-radius: 10px; object-fit: cover; box-shadow: 0 8px 22px rgb(0 0 0 / .42); }
@@ -1110,9 +1113,6 @@ export const page = `<!doctype html>
   <section id="tab-watch" data-panel="watch" hidden>
     <div class="view-head" id="watchHead" hidden>
       <h2 class="view-title" id="watchTitle">Watch</h2>
-      <div class="view-end">
-        <div class="seg" id="watchModes" role="group" aria-label="Watch view"></div>
-      </div>
     </div>
     <div id="watchHero" hidden></div>
     <div class="room-ctl" id="watchCtl" hidden>
@@ -2773,6 +2773,22 @@ function heroIcon (kind) {
   span.innerHTML = '<svg class="h-ic" viewBox="0 0 24 24">' + (paths[kind] || '') + '</svg>'
   return span.firstChild
 }
+function heroBackdropEl (imdb) {
+  if (!imdb) return null
+  const img = h('img', { class: 'hero-backdrop', alt: '', loading: 'eager', src: '/v1/backdrop/' + imdb })
+  img.onerror = () => img.remove()
+  return img
+}
+function heroTitleEl (imdb, title, isLong) {
+  const heading = h('h2', { class: 'hero-title' + (isLong ? ' long' : '') }, title)
+  if (!imdb) return heading
+  const wrap = h('div', { class: 'hero-title-wrap' }, heading)
+  const logo = h('img', { class: 'hero-logo', alt: title, loading: 'eager', hidden: true, src: '/v1/logo/' + imdb + '?optional=1' })
+  logo.onload = () => { heading.hidden = true; logo.hidden = false }
+  logo.onerror = () => logo.remove()
+  wrap.appendChild(logo)
+  return wrap
+}
 function renderHomeHero (albums, videos) {
   const box = $('homeHero')
   if (!albums.length && !videos.length) { box.hidden = true; box.replaceChildren(); return }
@@ -2817,10 +2833,13 @@ function renderHomeHero (albums, videos) {
     }
     const acts = []
     if (first) acts.push(h('button', { class: 'btn primary', type: 'button', onclick: () => play(first.i.e) }, heroIcon('play'), 'Continue'))
-    acts.push(h('button', { class: first ? 'btn' : 'btn primary', type: 'button', onclick: () => playSurpriseVideo(videos) }, heroIcon('dice'), 'Play something'))
+    else if (featured) acts.push(h('button', { class: 'btn primary', type: 'button', onclick: () => play(nextUp(featured).i.e) }, heroIcon('play'), 'Play'))
+    acts.push(h('a', { class: 'btn', href: '#watch' }, 'Browse Watch'))
+    const heroImdb = first ? first.t.imdb : (videos[0] && videos[0].imdb)
     cards.push(h('div', { class: 'home-hero', style: '--h:' + watchHue },
+      heroBackdropEl(heroImdb),
       h('span', { class: 'eyebrow' }, 'Watch'),
-      h('h2', { class: 'hero-title' + (watchTitle.length > 22 ? ' long' : '') }, watchTitle),
+      heroTitleEl(heroImdb, watchTitle, watchTitle.length > 22),
       h('div', { class: 'hero-facts' }, h('span', null, watchSub)),
       first ? h('span', { class: 'hero-prog', 'aria-hidden': 'true' }, h('i', { style: 'width:' + Math.max(3, Math.round(first.pct * 100)) + '%' })) : null,
       h('div', { class: 'hero-acts' }, ...acts)))
@@ -3063,12 +3082,12 @@ function renderWatchHero (all, keep) {
   const sub = first ? [feat.kind === 'show' && first.i.season ? epWords(first.i) : '', timeLeft(first.w.dur - first.w.at)].filter(Boolean).join(' · ') : tileLine(feat)
   const acts = [
     h('button', { class: 'btn primary', type: 'button', onclick: () => play(up.i.e) }, heroIcon('play'), first ? 'Continue' : 'Play'),
-    h('button', { class: 'btn', type: 'button', onclick: () => playSurpriseVideo(all) }, heroIcon('dice'), 'Play something'),
     h('a', { class: 'btn', href: '#title/' + encodeURIComponent(feat.key) }, 'Details')
   ]
   box.replaceChildren(h('div', { class: 'watch-hero', style: '--h:' + hueOf(feat.title) },
+    heroBackdropEl(feat.imdb),
     h('span', { class: 'eyebrow' }, first ? 'Continue' : (savedHere ? 'On this relay' : 'Featured')),
-    h('h2', { class: 'hero-title' + (feat.title.length > 24 ? ' long' : '') }, feat.title),
+    heroTitleEl(feat.imdb, feat.title, feat.title.length > 24),
     h('div', { class: 'hero-facts' },
       h('span', null, sub),
       h('span', { class: 'hero-saved-dot' + (savedHere ? '' : ' away'), 'aria-hidden': 'true' }),
@@ -3091,20 +3110,13 @@ function renderLibrary (force) {
   if (!force && signature === libSignature) return
   libSignature = signature
   $('watchHead').hidden = !every.length
-  const watchTitles = { rows: 'Watch', tonight: 'Tonight', shelf: 'Video store', channels: 'Channels' }
-  $('watchTitle').textContent = watchTitles[mode] || 'Watch'
-  $('watchCtl').hidden = every.length < 2 || mode !== 'rows'
-  $('libKinds').hidden = mode !== 'rows'
+  $('watchTitle').textContent = 'Watch'
+  $('watchCtl').hidden = every.length < 2
+  $('libKinds').hidden = false
   $('libKinds').replaceChildren(...KINDS.map(([k, label, view]) => {
     const n = k === 'all' ? all.length : all.filter(t => t.kind === k).length
     return n || k === 'all' ? h('button', { class: 'chip', 'aria-pressed': String(kind === k), onclick: () => { libShown = 60; location.replace('#watch' + (view ? '/' + view : '')) } }, label + ' ', h('span', { class: 'count' }, String(n))) : null
   }).filter(Boolean))
-  $('watchModes').replaceChildren(...WATCH_MODES.map(([id, label, arg]) => h('button', {
-    class: 'seg-btn',
-    type: 'button',
-    'aria-pressed': String(mode === id),
-    onclick: () => location.replace('#watch' + (arg ? '/' + arg : ''))
-  }, label)))
   $('watchSaved').setAttribute('aria-pressed', String(watchSaved))
   if (!every.length) {
     $('watchHero').hidden = true
@@ -3116,9 +3128,6 @@ function renderLibrary (force) {
     $('entries').replaceChildren(h('div', { class: 'empty' }, watchSaved ? 'Nothing here is saved on this relay.' : 'Nothing in this view.'))
     return
   }
-  if (mode === 'tonight') { $('watchHero').hidden = true; $('entries').replaceChildren(...renderWatchTonight(all)); return }
-  if (mode === 'shelf') { $('watchHero').hidden = true; $('entries').replaceChildren(...renderWatchStore(all)); return }
-  if (mode === 'channels') { $('watchHero').hidden = true; $('entries').replaceChildren(...renderWatchChannels(all)); return }
   if (kind === 'all') renderWatchHero(all, keep)
   else $('watchHero').hidden = true
   if (!list.length) {

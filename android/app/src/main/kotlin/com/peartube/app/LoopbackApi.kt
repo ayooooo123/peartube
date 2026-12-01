@@ -678,6 +678,96 @@ data class SoulseekPeerSettings(
     }
 }
 
+data class RelayUrlItem(
+    val ref: String,
+    val label: String,
+)
+
+data class RelayPeerSettings(
+    val globalSearch: Boolean = false,
+    val directory: Boolean = false,
+    val publishChannel: Boolean = true,
+    val replicate: Boolean = false,
+    val replicateFreeGb: Int = 20,
+    val replicateMbps: Int = 80,
+    val cacheMaxGb: Int = 0,
+    val acquireConcurrency: Int = 4,
+    val rechunk: Boolean = false,
+    val p2pOnlyMetadata: Boolean = false,
+    val seedFullMetadata: Boolean = false,
+    val autoMirrorMetadata: Boolean = false,
+    val cinemetaUrl: String = "",
+    val metaSources: List<String> = emptyList(),
+    val allowedPeers: List<String> = emptyList(),
+    val feeds: List<RelayUrlItem> = emptyList(),
+    val hiverelays: List<RelayUrlItem> = emptyList(),
+    val hiverelayApiKeySet: Boolean = false,
+    val hiverelayDiscover: Boolean = false,
+    val hiverelayReplicas: Int = 3,
+    val hiverelayUploadMbps: Int = 50,
+    val slskServer: String = "vps.slsknet.org:2271",
+    val slskListenPort: Int = 50300,
+    val slskShareMaxFiles: Int = 2000,
+    val restartNeeded: List<String> = emptyList(),
+) {
+    companion object {
+        fun from(json: JSONObject): RelayPeerSettings {
+            val map = json.optJSONObject("settings") ?: json
+            fun boolOf(key: String, def: Boolean): Boolean =
+                map.optJSONObject(key)?.optBoolean("value", def) ?: def
+            fun intOf(key: String, def: Int): Int =
+                map.optJSONObject(key)?.optInt("value", def) ?: def
+            fun strOf(key: String, def: String = ""): String =
+                map.optJSONObject(key)?.optString("value", def)?.ifBlank { def } ?: def
+            fun listOfStrings(key: String): List<String> {
+                val arr = map.optJSONObject(key)?.optJSONArray("value") ?: return emptyList()
+                return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+            }
+            fun listOfUrls(key: String): List<RelayUrlItem> {
+                val arr = map.optJSONObject(key)?.optJSONArray("value") ?: return emptyList()
+                return (0 until arr.length()).mapNotNull { i ->
+                    val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+                    val ref = obj.optString("ref").takeIf(String::isNotBlank) ?: return@mapNotNull null
+                    RelayUrlItem(ref = ref, label = obj.optString("label").ifBlank { ref })
+                }
+            }
+            val restartArr = json.optJSONArray("restartNeeded")
+            val restart = if (restartArr != null) {
+                (0 until restartArr.length()).mapNotNull { restartArr.optString(it).takeIf(String::isNotBlank) }
+            } else {
+                emptyList()
+            }
+            return RelayPeerSettings(
+                globalSearch = boolOf("globalSearch", false),
+                directory = boolOf("directory", false),
+                publishChannel = boolOf("publishChannel", true),
+                replicate = boolOf("replicate", false),
+                replicateFreeGb = intOf("replicateFreeGb", 20),
+                replicateMbps = intOf("replicateMbps", 80),
+                cacheMaxGb = intOf("cacheMaxGb", 0),
+                acquireConcurrency = intOf("acquireConcurrency", 4),
+                rechunk = boolOf("rechunk", false),
+                p2pOnlyMetadata = boolOf("p2pOnlyMetadata", false),
+                seedFullMetadata = boolOf("seedFullMetadata", false),
+                autoMirrorMetadata = boolOf("autoMirrorMetadata", false),
+                cinemetaUrl = strOf("cinemetaUrl"),
+                metaSources = listOfStrings("metaSources"),
+                allowedPeers = listOfStrings("allowedPeers"),
+                feeds = listOfUrls("feeds"),
+                hiverelays = listOfUrls("hiverelays"),
+                hiverelayApiKeySet = map.optJSONObject("hiverelayApiKey")?.optBoolean("set", false) ?: false,
+                hiverelayDiscover = boolOf("hiverelayDiscover", false),
+                hiverelayReplicas = intOf("hiverelayReplicas", 3),
+                hiverelayUploadMbps = intOf("hiverelayUploadMbps", 50),
+                slskServer = strOf("slskServer", "vps.slsknet.org:2271"),
+                slskListenPort = intOf("slskListenPort", 50300),
+                slskShareMaxFiles = intOf("slskShareMaxFiles", 2000),
+                restartNeeded = restart,
+            )
+        }
+    }
+}
+
 data class YouTubeTrackInput(
     val videoId: String,
     val title: String,
@@ -702,6 +792,7 @@ data class DiscoverCreator(
     val channelId: String = "",
     val avatar: String = "",
     val subscriberText: String = "",
+    val verified: Boolean = false,
     val followedAt: Long = 0L,
     val followed: Boolean = false,
 ) {
@@ -728,6 +819,7 @@ data class DiscoverCreator(
                 channelId = optCleanString(json, "channelId"),
                 avatar = optCleanString(json, "avatar").ifBlank { optCleanString(json, "avatarUrl") },
                 subscriberText = optCleanString(json, "subscriberText").ifBlank { optCleanString(json, "subscribers") },
+                verified = json.optBoolean("verified", false),
                 followedAt = followedAt,
                 followed = followed,
             )
@@ -741,6 +833,7 @@ data class DiscoverItem(
     val kind: String = "video",
     val itemId: String = "",
     val title: String = "",
+    val description: String = "",
     val creatorId: String = "",
     val creatorName: String = "",
     val creatorUrl: String = "",
@@ -748,6 +841,14 @@ data class DiscoverItem(
     val thumbnail: String = "",
     val durationSec: Long? = null,
     val publishedAt: Long = 0L,
+    val publishedText: String = "",
+    val viewCount: Long? = null,
+    val viewsText: String = "",
+    val likeCount: Long? = null,
+    val commentCount: Long? = null,
+    val height: Int? = null,
+    val isLive: Boolean = false,
+    val watchingNow: Long? = null,
     val acquireId: String = "",
     val audioOnly: Boolean = false,
     val music: MusicMeta? = null,
@@ -779,6 +880,7 @@ data class DiscoverItem(
                 kind = kind,
                 itemId = itemId,
                 title = title,
+                description = optCleanString(json, "description"),
                 creatorId = optCleanString(json, "creatorId"),
                 creatorName = creatorName,
                 creatorUrl = optCleanString(json, "creatorUrl"),
@@ -786,6 +888,14 @@ data class DiscoverItem(
                 thumbnail = optCleanString(json, "thumbnail").ifBlank { optCleanString(json, "thumb") },
                 durationSec = optPositiveLong(json, "duration") ?: optPositiveLong(json, "length"),
                 publishedAt = optPositiveLong(json, "publishedAt") ?: 0L,
+                publishedText = optCleanString(json, "publishedText"),
+                viewCount = optPositiveLong(json, "viewCount"),
+                viewsText = optCleanString(json, "viewsText"),
+                likeCount = optPositiveLong(json, "likeCount"),
+                commentCount = optPositiveLong(json, "commentCount"),
+                height = optPositiveLong(json, "height")?.toInt(),
+                isLive = json.optBoolean("isLive", false),
+                watchingNow = optPositiveLong(json, "watchingNow"),
                 acquireId = optCleanString(json, "acquireId"),
                 audioOnly = audioOnly,
                 music = music,
@@ -1442,6 +1552,19 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         ).mapCatching { SoulseekPeerSettings.from(it) }
     }
 
+    suspend fun getRelaySettings(): Result<RelayPeerSettings> = requestJson(
+        method = "GET",
+        path = "/v1/settings",
+        readTimeoutMs = 10_000,
+    ).mapCatching { RelayPeerSettings.from(it) }
+
+    suspend fun updateRelaySettings(payload: JSONObject): Result<RelayPeerSettings> = requestJson(
+        method = "PUT",
+        path = "/v1/settings",
+        body = payload,
+        readTimeoutMs = 15_000,
+    ).mapCatching { RelayPeerSettings.from(it) }
+
     suspend fun listDiscoverCreators(): Result<List<DiscoverCreator>> = requestJson(
         method = "GET",
         path = "/v1/discover/creators",
@@ -1559,11 +1682,15 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         url: String = "",
         source: String = "",
         creatorId: String = "",
+        tab: String = "",
+        cursor: String = "",
     ): Result<DiscoverChannelResult> {
         val payload = JSONObject()
             .put("url", url.trim())
             .put("source", source.trim().lowercase(Locale.ROOT))
             .put("creatorId", creatorId.trim())
+        if (tab.isNotBlank()) payload.put("tab", tab.trim().lowercase(Locale.ROOT))
+        if (cursor.isNotBlank()) payload.put("cursor", cursor.trim())
         return requestJson(
             method = "POST",
             path = "/v1/discover/channel",

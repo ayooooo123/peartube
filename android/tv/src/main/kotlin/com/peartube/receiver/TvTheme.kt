@@ -38,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
@@ -46,6 +47,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -66,32 +69,65 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
 
-val TvBg = Color(0xFF0A0C10)
-val TvSurface = Color(0xFF10141D)
-val TvCard = Color(0xFF151A25)
-val TvCardElevated = Color(0xFF1E2535)
-val TvLine = Color(0xFF262E40)
-val TvInk = Color(0xFFF3F5FA)
-val TvDim = Color(0xFF939DB2)
-val TvMuted = Color(0xFF667085)
-val TvBrand = Color(0xFF9147FF)
-val TvBrandSoft = Color(0xFF2A1C46)
-val TvAccent = Color(0xFF4ADE80)
-val TvAccentSoft = Color(0xFF143523)
-val TvWarn = Color(0xFFFBBF24)
-val TvWarnSoft = Color(0xFF3A2C10)
-val TvDanger = Color(0xFFFF6B6B)
-val TvDangerSoft = Color(0xFF3B161B)
-val TvInfo = Color(0xFF60A5FA)
-val TvInfoSoft = Color(0xFF162844)
-val TvWhite = Color(0xFFFFFFFF)
-val TvBlack = Color(0xFF000000)
-
+// BEGIN GENERATED TOKENS — do not edit by hand; run `node scripts/gen-tokens.mjs`
+val TvBg = Color(0xFF06070A)
+val TvSurface = Color(0xFF0E1017)
+val TvCard = Color(0xFF0E1017)
+val TvCardElevated = Color(0xFF161923)
+val TvLine = Color(0xFF222634)
+val TvInk = Color(0xFFF4F5F7)
+val TvDim = Color(0xFF959CB0)
+val TvPearl = Color(0xFFEAE6DD)
+val TvPearlInk = Color(0xFF0B0C10)
+val TvBrand = Color(0xFF9B7BFF)
+val TvBrandHover = Color(0xFFB096FF)
+val TvBrandRing = Color(0xFFC2ADFF)
+val TvAccent = Color(0xFF45D08A)
+val TvWarn = Color(0xFFE8B45C)
+val TvDanger = Color(0xFFFF7D7D)
 val TvSourceYoutube = Color(0xFFE05252)
 val TvSourceSoundCloud = Color(0xFFFF7A33)
 val TvSourceRumble = Color(0xFF7FD14B)
 val TvSourceOdysee = Color(0xFFEF1970)
 val TvSourcePeerTube = Color(0xFFF1680D)
+val TvHeroBottomScrimStops = floatArrayOf(0f, 0.018f, 0.048f, 0.09f, 0.139f, 0.198f, 0.27f, 0.35f, 0.435f, 0.53f, 0.66f, 0.81f, 1f)
+val TvHeroBottomScrimAlphas = floatArrayOf(0f, 0.002f, 0.008f, 0.021f, 0.042f, 0.075f, 0.126f, 0.194f, 0.278f, 0.382f, 0.541f, 0.738f, 1f)
+
+object TvContractIds {
+    const val navHome = "nav.home"
+    const val navWatch = "nav.watch"
+    const val navListen = "nav.listen"
+    const val navSearch = "nav.search"
+    const val navMenu = "nav.menu"
+    const val searchField = "search.field"
+    const val librarySettings = "library.settings"
+    const val libraryHood = "library.hood"
+    const val filtersAll = "filters.all"
+    const val filtersMovies = "filters.movies"
+    const val filtersSeries = "filters.series"
+    const val filtersClips = "filters.clips"
+    const val playerSurface = "player.surface"
+    const val playerPause = "player.pause"
+    const val playerBack = "player.back"
+    const val playerClock = "player.clock"
+    const val playerCast = "player.cast"
+    const val castRemote = "cast.remote"
+    const val settingsClose = "settings.close"
+    const val settingsSave = "settings.save"
+    const val settingsCacheMaxGb = "settings.cacheMaxGb"
+    const val settingsRelayMode = "settings.relayMode"
+}
+// END GENERATED TOKENS
+
+val TvMuted = Color(0xFF667085)
+val TvBrandSoft = Color(0xFF2A1C46)
+val TvAccentSoft = Color(0xFF143523)
+val TvWarnSoft = Color(0xFF3A2C10)
+val TvDangerSoft = Color(0xFF3B161B)
+val TvInfo = Color(0xFF60A5FA)
+val TvInfoSoft = Color(0xFF162844)
+val TvWhite = Color(0xFFFFFFFF)
+val TvBlack = Color(0xFF000000)
 
 fun tvSourceAccentColor(source: String): Color = when (source.trim().lowercase()) {
     "youtube" -> TvSourceYoutube
@@ -123,6 +159,31 @@ val TvHeroScrim = Brush.horizontalGradient(
     0.55f to TvBg.copy(alpha = 0.78f),
     1f to TvBg.copy(alpha = 0.35f),
 )
+
+fun Modifier.ditheredCubicScrim(
+    baseColor: Color = TvBg,
+    maxAlpha: Float = 1f,
+): Modifier = drawWithCache {
+    val colors = IntArray(TvHeroBottomScrimAlphas.size) { i ->
+        baseColor.copy(alpha = TvHeroBottomScrimAlphas[i] * maxAlpha).toArgb()
+    }
+    val paint = android.graphics.Paint(android.graphics.Paint.DITHER_FLAG).apply {
+        isDither = true
+        isAntiAlias = true
+        shader = android.graphics.LinearGradient(
+            0f,
+            0f,
+            0f,
+            size.height,
+            colors,
+            TvHeroBottomScrimStops,
+            android.graphics.Shader.TileMode.CLAMP,
+        )
+    }
+    onDrawBehind {
+        drawContext.canvas.nativeCanvas.drawRect(0f, 0f, size.width, size.height, paint)
+    }
+}
 
 private val TvSleeveColors = listOf(
     Color(0xFF2B2248),
@@ -188,17 +249,17 @@ fun TvFocusButton(
     val bg by animateColorAsState(
         when {
             !enabled -> TvCard
-            focused && primary -> TvBrand
+            focused && primary -> TvPearl
             focused -> TvCardElevated
-            primary -> TvBrand.copy(alpha = 0.86f)
+            primary -> TvPearl.copy(alpha = 0.92f)
             else -> TvCard
         },
         label = "tvBtnBg",
     )
     val border by animateColorAsState(
         when {
-            focused -> TvAccent
-            primary -> TvBrand
+            focused -> TvBrandRing
+            primary -> TvPearl
             else -> TvLine
         },
         label = "tvBtnBorder",
@@ -221,7 +282,7 @@ fun TvFocusButton(
     ) {
         if (busy) {
             CircularProgressIndicator(
-                color = if (primary) TvWhite else accent,
+                color = if (primary) TvPearlInk else accent,
                 strokeWidth = 2.dp,
                 modifier = Modifier.size(16.dp),
             )
@@ -230,7 +291,8 @@ fun TvFocusButton(
             text = label,
             color = when {
                 !enabled -> TvMuted
-                focused || primary -> TvWhite
+                primary -> TvPearlInk
+                focused -> TvWhite
                 else -> accent
             },
             fontSize = 15.sp,

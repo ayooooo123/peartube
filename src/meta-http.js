@@ -3,7 +3,7 @@ import { canonicalMetaId } from './meta-wire.js'
 
 const HEX64_LOWER = /^[0-9a-f]{64}$/
 const ART_HASH_PATH = /^\/v1\/art\/([0-9a-f]{64})$/
-const LEGACY_ART_PATH = /^\/v1\/(poster|backdrop)\/(tt\d{5,10})$/
+const LEGACY_ART_PATH = /^\/v1\/(poster|backdrop|logo)\/(tt\d{5,10})$/
 const META_CARD_PATH = /^\/v1\/meta\/card\/(.+)$/
 const META_DETAIL_PATH = /^\/v1\/meta\/detail\/(.+)$/
 const META_LIST_PATH = /^\/v1\/meta\/list\/([^/]+)\/(.+)$/
@@ -138,7 +138,12 @@ export async function handleLegacyArtRequest (req, res, url, state, cors) {
     void err
     card = null
   }
-  let hash = kind === 'poster' ? card?.posterHash : (card?.backdropHash || '')
+  const hashes = {
+    poster: card?.posterHash || '',
+    backdrop: card?.backdropHash || '',
+    logo: card?.logoHash || ''
+  }
+  let hash = hashes[kind] || ''
   if (kind === 'backdrop' && !hash && state.node?.meta?.getDetail) {
     try {
       const detail = await state.node.meta.getDetail(`imdb:${tt}`)
@@ -153,12 +158,14 @@ export async function handleLegacyArtRequest (req, res, url, state, cors) {
     res.end()
     return true
   }
+  const missingStatus = url.searchParams?.get('optional') === '1' ? 204 : 404
   if (isClearnetMetaBlocked(state)) {
-    res.writeHead(404, cors)
+    res.writeHead(missingStatus, cors)
     res.end()
     return true
   }
-  const lookup = kind === 'poster' ? state.posterUrl : state.backdropUrl
+  const lookups = { poster: state.posterUrl, backdrop: state.backdropUrl, logo: state.logoUrl }
+  const lookup = lookups[kind]
   let art = null
   if (lookup) {
     try {
@@ -182,7 +189,7 @@ export async function handleLegacyArtRequest (req, res, url, state, cors) {
   }
   const canRedirect = typeof art === 'string' && /^https?:\/\//i.test(art) && !/[\x00-\x1f\x7f-\uffff]/.test(art)
   const headers = canRedirect ? { ...cors, location: art, 'cache-control': 'max-age=86400' } : cors
-  res.writeHead(canRedirect ? 302 : 404, headers)
+  res.writeHead(canRedirect ? 302 : missingStatus, headers)
   res.end()
   return true
 }

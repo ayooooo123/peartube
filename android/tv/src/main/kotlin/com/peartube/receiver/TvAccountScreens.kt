@@ -23,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,9 +35,13 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.peartube.app.LoopbackApi
+import com.peartube.app.RelayPeerSettings
 import com.peartube.shared.QrCodeView
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 @Composable
 fun TvAccountScreen(model: TvModel) {
@@ -45,13 +50,29 @@ fun TvAccountScreen(model: TvModel) {
     val vaultStatus by model.vaultStatus.collectAsState()
     val settings by model.settings.collectAsState()
     val status by model.status.collectAsState()
+    val apiUrl by model.apiUrl.collectAsState()
+    val scope = rememberCoroutineScope()
 
     var lanDiscovery by remember(settings) { mutableStateOf(settings.lanDiscovery) }
     var privateRouting by remember(settings) { mutableStateOf(settings.privateRouting) }
     var p2pOnlyMeta by remember(settings) { mutableStateOf(settings.p2pOnlyMetadata) }
-    var cacheMaxGb by remember(settings) { mutableIntStateOf(settings.cacheMaxGb.coerceIn(1, 500)) }
+    var cacheMaxGb by remember(settings) { mutableIntStateOf(settings.cacheMaxGb.coerceIn(0, 500)) }
     var renameKey by remember { mutableStateOf<String?>(null) }
     var renameDraft by remember { mutableStateOf("") }
+    var showRelayAdvanced by remember { mutableStateOf(false) }
+    var relayDraft by remember { mutableStateOf(RelayPeerSettings()) }
+    var relayBusy by remember { mutableStateOf(false) }
+    var relayMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(showRelayAdvanced, apiUrl) {
+        val base = apiUrl?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (!showRelayAdvanced) return@LaunchedEffect
+        relayBusy = true
+        LoopbackApi { base }.getRelaySettings()
+            .onSuccess { relayDraft = it }
+            .onFailure { relayMessage = it.message }
+        relayBusy = false
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -254,12 +275,13 @@ fun TvAccountScreen(model: TvModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Cache Ceiling: $cacheMaxGb GB", color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        val ceilingText = if (cacheMaxGb == 0) "Unlimited (Relay)" else "$cacheMaxGb GB"
+                        Text("Cache Ceiling: $ceilingText", color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         val usedTxt = status?.let { "Using ${formatBytes(it.cachedBytes)} of ${formatBytes(it.cacheMaxBytes)}" } ?: ""
                         if (usedTxt.isNotEmpty()) Text(usedTxt, color = TvDim, fontSize = 12.sp)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TvFocusButton("-1 GB", onClick = { cacheMaxGb = (cacheMaxGb - 1).coerceAtLeast(1) })
+                        TvFocusButton("-5 GB", onClick = { cacheMaxGb = (cacheMaxGb - 5).coerceAtLeast(0) })
                         TvFocusButton("+5 GB", onClick = { cacheMaxGb = (cacheMaxGb + 5).coerceAtMost(500) })
                         TvFocusButton("Clear Cache", accent = TvWarn, onClick = model::clearCache)
                     }
@@ -272,6 +294,105 @@ fun TvAccountScreen(model: TvModel) {
                         cacheMaxGb = cacheMaxGb,
                     )
                 })
+            }
+        }
+
+        // Progressive Disclosure: Full Relay & Advanced Mode
+        item {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(TvCard)
+                    .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Relay & Advanced Mode", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Optionally run this TV as a full PearTube relay: answer global searches, mirror channels, and seed P2P metadata.",
+                            color = TvDim,
+                            fontSize = 13.sp,
+                        )
+                    }
+                    TvFocusButton(
+                        label = if (showRelayAdvanced) "Hide Advanced" else "Configure Relay",
+                        onClick = { showRelayAdvanced = !showRelayAdvanced },
+                    )
+                }
+
+                if (showRelayAdvanced) {
+                    TvSwitchRow(
+                        title = "Answer Global Searches",
+                        subtitle = "Offer verified media held on this TV to other PearTube peers.",
+                        checked = relayDraft.globalSearch,
+                        onToggle = { relayDraft = relayDraft.copy(globalSearch = it) },
+                    )
+                    TvSwitchRow(
+                        title = "List Followed Channels in Directory",
+                        subtitle = "Publish followed channels so other peers can discover them.",
+                        checked = relayDraft.directory,
+                        onToggle = { relayDraft = relayDraft.copy(directory = it) },
+                    )
+                    TvSwitchRow(
+                        title = "Mirror & Replicate Channels",
+                        subtitle = "Keep followed libraries seeded in the background (${relayDraft.replicateMbps} Mbps cap).",
+                        checked = relayDraft.replicate,
+                        onToggle = { relayDraft = relayDraft.copy(replicate = it) },
+                    )
+                    TvSwitchRow(
+                        title = "Seed Full P2P Metadata & Artwork",
+                        subtitle = "Share posters, backdrops, and metadata graphs with other peers.",
+                        checked = relayDraft.seedFullMetadata,
+                        onToggle = { relayDraft = relayDraft.copy(seedFullMetadata = it) },
+                    )
+                    TvSwitchRow(
+                        title = "Auto-Rechunk Legacy Blobs",
+                        subtitle = "Convert older shared blob slots into uniform 512 KiB cores.",
+                        checked = relayDraft.rechunk,
+                        onToggle = { relayDraft = relayDraft.copy(rechunk = it) },
+                    )
+                    relayMessage?.let { msg ->
+                        Text(msg, color = TvAccent, fontSize = 13.sp)
+                    }
+                    TvFocusButton(
+                        label = "Apply Relay Settings",
+                        primary = true,
+                        busy = relayBusy,
+                        onClick = {
+                            val base = apiUrl?.takeIf { it.isNotBlank() } ?: return@TvFocusButton
+                            scope.launch {
+                                relayBusy = true
+                                relayMessage = null
+                                val payload = JSONObject()
+                                    .put("globalSearch", relayDraft.globalSearch)
+                                    .put("directory", relayDraft.directory)
+                                    .put("replicate", relayDraft.replicate)
+                                    .put("seedFullMetadata", relayDraft.seedFullMetadata)
+                                    .put("rechunk", relayDraft.rechunk)
+                                LoopbackApi { base }.updateRelaySettings(payload)
+                                    .onSuccess { updated ->
+                                        relayDraft = updated
+                                        relayMessage = if (updated.restartNeeded.isEmpty()) {
+                                            "Relay settings applied live."
+                                        } else {
+                                            "Saved. Reconnect required for: ${updated.restartNeeded.joinToString(", ")}"
+                                        }
+                                    }
+                                    .onFailure { err ->
+                                        relayMessage = err.message ?: "Failed to update relay settings."
+                                    }
+                                relayBusy = false
+                            }
+                        },
+                    )
+                }
             }
         }
     }

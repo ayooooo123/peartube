@@ -93,6 +93,8 @@
     "start": "./node_modules/.bin/bare bin/relay.js",
     "test": "node --test --test-force-exit test/*.test.js",
     "lint": "oxlint",
+    "tokens:gen": "node scripts/gen-tokens.mjs",
+    "tokens:check": "node scripts/gen-tokens.mjs --check",
     "schema": "node spec/build.mjs",
     "test:desktop": "node --test --test-force-exit test/desktop.e2e.js",
     "test:cast": "node --test test/cast.e2e.js",

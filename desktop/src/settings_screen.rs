@@ -47,6 +47,15 @@ pub struct SettingsForm {
     pub private_routing: bool,
     cache_max_gb: u32,
     advanced_open: bool,
+    relay_open: bool,
+    relay_global_search: bool,
+    relay_directory: bool,
+    relay_replicate: bool,
+    relay_rechunk: bool,
+    relay_auto_mirror_meta: bool,
+    relay_busy: bool,
+    relay_notice: Option<SharedString>,
+    relay_error: Option<SharedString>,
     error: Option<SharedString>,
 }
 
@@ -124,6 +133,15 @@ impl SettingsForm {
             private_routing: settings.private_routing,
             cache_max_gb: settings.cache_max_gb,
             advanced_open,
+            relay_open: false,
+            relay_global_search: false,
+            relay_directory: false,
+            relay_replicate: false,
+            relay_rechunk: false,
+            relay_auto_mirror_meta: false,
+            relay_busy: false,
+            relay_notice: None,
+            relay_error: None,
             error: None,
         }
     }
@@ -486,6 +504,7 @@ impl PearTube {
                                     )
                                 }),
                         )
+                        .child(self.render_relay_advanced_card(form, cx))
                 ),
             )
             .child(
@@ -1017,6 +1036,205 @@ impl PearTube {
                         Err(err) => {
                             form.meta_error = Some(err.into());
                             form.meta_notice = None;
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_relay_advanced_card(&self, form: &SettingsForm, cx: &mut Context<Self>) -> Div {
+        let open = form.relay_open;
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex().child(
+                    Button::new("toggle-relay-advanced")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(if open { Lucide::ChevronDown } else { Lucide::ChevronRight }))
+                        .label("Relay & Advanced Mode")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let mut should_load = false;
+                            if let Screen::Settings(f) = &mut this.screen {
+                                f.relay_open = !f.relay_open;
+                                should_load = f.relay_open;
+                            }
+                            if should_load {
+                                this.load_relay_settings(window, cx);
+                            }
+                            cx.notify();
+                        })),
+                ),
+            )
+            .when(open, |this| {
+                this.child(
+                    v_flex()
+                        .p_5()
+                        .gap_3()
+                        .rounded(px(16.))
+                        .bg(rgb(CARD))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(DIM))
+                                .child("Every PearTube device runs the same core node and can act as a full relay. Turn on only what you want this Mac to serve."),
+                        )
+                        .child(
+                            Checkbox::new("relay-global-search")
+                                .checked(form.relay_global_search)
+                                .label("Answer global searches from other relays")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Screen::Settings(f) = &mut this.screen {
+                                        f.relay_global_search = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Checkbox::new("relay-directory")
+                                .checked(form.relay_directory)
+                                .label("List followed channels in public directory")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Screen::Settings(f) = &mut this.screen {
+                                        f.relay_directory = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Checkbox::new("relay-replicate")
+                                .checked(form.relay_replicate)
+                                .label("Mirror & replicate followed channels in background")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Screen::Settings(f) = &mut this.screen {
+                                        f.relay_replicate = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Checkbox::new("relay-auto-mirror-meta")
+                                .checked(form.relay_auto_mirror_meta)
+                                .label("Auto-mirror library metadata to P2P channel")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Screen::Settings(f) = &mut this.screen {
+                                        f.relay_auto_mirror_meta = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Checkbox::new("relay-rechunk")
+                                .checked(form.relay_rechunk)
+                                .label("Auto-rechunk legacy blobs into 512 KiB cores")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Screen::Settings(f) = &mut this.screen {
+                                        f.relay_rechunk = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .when_some(form.relay_notice.clone(), |el, msg| {
+                            el.child(div().text_xs().text_color(rgb(ACCENT)).child(msg))
+                        })
+                        .when_some(form.relay_error.clone(), |el, err| {
+                            el.child(div().text_xs().text_color(rgb(DANGER)).child(err))
+                        })
+                        .child(
+                            h_flex().pt_1().child(
+                                Button::new("relay-advanced-save")
+                                    .primary()
+                                    .small()
+                                    .disabled(form.relay_busy)
+                                    .label(if form.relay_busy { "Applying…" } else { "Apply Relay Settings" })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_relay_settings(window, cx);
+                                    })),
+                            ),
+                        ),
+                )
+            })
+    }
+
+    pub fn load_relay_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let res = run_blocking(move || client.get_relay_settings()).await;
+            let Ok(Ok(relay)) = res else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if let Screen::Settings(form) = &mut this.screen {
+                    form.relay_global_search = relay.global_search;
+                    form.relay_directory = relay.directory;
+                    form.relay_replicate = relay.replicate;
+                    form.relay_rechunk = relay.rechunk;
+                    form.relay_auto_mirror_meta = relay.auto_mirror_metadata;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_relay_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else {
+            if let Screen::Settings(form) = &mut self.screen {
+                form.relay_error = Some("Local engine is still starting — wait a moment and try again.".into());
+                cx.notify();
+            }
+            return;
+        };
+        let patch = {
+            let Screen::Settings(form) = &mut self.screen else {
+                return;
+            };
+            form.relay_busy = true;
+            form.relay_error = None;
+            form.relay_notice = None;
+            json!({
+                "globalSearch": form.relay_global_search,
+                "directory": form.relay_directory,
+                "replicate": form.relay_replicate,
+                "rechunk": form.relay_rechunk,
+                "autoMirrorMetadata": form.relay_auto_mirror_meta
+            })
+        };
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = run_blocking(move || client.save_relay_settings(&patch)).await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if let Screen::Settings(form) = &mut this.screen {
+                    form.relay_busy = false;
+                    match outcome {
+                        Ok(updated) => {
+                            form.relay_global_search = updated.global_search;
+                            form.relay_directory = updated.directory;
+                            form.relay_replicate = updated.replicate;
+                            form.relay_rechunk = updated.rechunk;
+                            form.relay_auto_mirror_meta = updated.auto_mirror_metadata;
+                            form.relay_error = None;
+                            form.relay_notice = Some(if updated.restart_needed.is_empty() {
+                                "Relay settings applied live.".into()
+                            } else {
+                                format!("Saved. Reconnect required for: {}.", updated.restart_needed.join(", ")).into()
+                            });
+                        }
+                        Err(err) => {
+                            form.relay_error = Some(err.into());
+                            form.relay_notice = None;
                         }
                     }
                     cx.notify();

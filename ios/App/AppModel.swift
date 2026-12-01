@@ -254,8 +254,19 @@ final class AppModel: ObservableObject {
     @Published var catalogSeries: [CatalogItem] = []
     @Published var catalogSearchQuery = ""
     @Published var catalogSearchItems: [CatalogItem] = []
+    @Published var catalogSearchBusy = false
+    @Published var searchCreatorsQuery = ""
+    @Published var searchCreators: [DiscoverCreator] = []
+    @Published var searchCreatorsBusy = false
+    @Published var listenDiscoverGenre = "Featured"
+    @Published var listenDiscoverTracks: [SourceCandidate] = []
+    @Published var listenDiscoverBusy = false
     @Published var catalogBusy = false
     @Published var catalogError: String?
+
+    var searchAnyBusy: Bool {
+        sourceSearchBusy || catalogSearchBusy || searchCreatorsBusy || unifiedSearchBusy || globalBusy
+    }
     // MARK: Unified Video Playback Queue State
     @Published var videoQueue: [VideoQueueItem] = []
     @Published var videoQueueIndex: Int?
@@ -634,6 +645,10 @@ final class AppModel: ObservableObject {
     func backdropURL(imdb: String?) -> URL? {
         guard let imdb, !imdb.isEmpty, let apiBaseURL else { return nil }
         return apiBaseURL.appendingPathComponent("v1/backdrop/\(imdb)")
+    }
+    func logoURL(imdb: String?) -> URL? {
+        guard let imdb, !imdb.isEmpty, let apiBaseURL else { return nil }
+        return apiBaseURL.appendingPathComponent("v1/logo/\(imdb)")
     }
     func discoverImageURL(_ path: String) -> URL? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1615,8 +1630,97 @@ final class AppModel: ObservableObject {
         async let globalTask: Void = searchGlobal(q)
         async let sourceTask: Void = searchSources(q)
         async let catalogTask: Void = searchCatalog(q)
+        async let creatorsTask: Void = searchDiscoverCreators(q)
         async let unifiedTask: Void = searchUnifiedStreams(q)
-        _ = await (globalTask, sourceTask, catalogTask, unifiedTask)
+        _ = await (globalTask, sourceTask, catalogTask, creatorsTask, unifiedTask)
+    }
+
+    func searchDiscoverCreators(_ raw: String) async {
+        let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.count >= 2 else {
+            searchCreatorsQuery = ""
+            searchCreators = []
+            searchCreatorsBusy = false
+            return
+        }
+        guard !settings.privateRouting else {
+            searchCreatorsQuery = q
+            searchCreators = []
+            searchCreatorsBusy = false
+            return
+        }
+        searchCreatorsQuery = q
+        searchCreatorsBusy = true
+        defer { if searchCreatorsQuery == q { searchCreatorsBusy = false } }
+        do {
+            let api = try await ensureLoopback()
+            let res = try await api.browseDiscover(
+                query: q,
+                sources: ["youtube", "rumble", "odysee", "peertube"],
+                limit: 8
+            )
+            guard searchCreatorsQuery == q else { return }
+            let followedSet = Set(discoverCreators.map { $0.url.lowercased() })
+            searchCreators = res.creators.sorted { a, b in
+                let sa = SearchRanking.relevanceScore(query: q, primary: a.displayName, secondary: a.handle)
+                    + SearchRanking.creatorPopularityBonus(creator: a, followed: (a.followed ?? false) || followedSet.contains(a.url.lowercased()), query: q)
+                let sb = SearchRanking.relevanceScore(query: q, primary: b.displayName, secondary: b.handle)
+                    + SearchRanking.creatorPopularityBonus(creator: b, followed: (b.followed ?? false) || followedSet.contains(b.url.lowercased()), query: q)
+                return sa > sb
+            }
+        } catch {
+            if searchCreatorsQuery == q {
+                searchCreators = []
+            }
+        }
+    }
+
+    func loadListenDiscover(genre: String? = nil, force: Bool = false) async {
+        let targetGenre = (genre ?? listenDiscoverGenre).trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeGenre = targetGenre.isEmpty ? "Featured" : targetGenre
+        if !force && listenDiscoverGenre == activeGenre && !listenDiscoverTracks.isEmpty {
+            return
+        }
+        listenDiscoverGenre = activeGenre
+        guard !settings.privateRouting else {
+            listenDiscoverTracks = []
+            listenDiscoverBusy = false
+            return
+        }
+        let query: String = {
+            switch activeGenre {
+            case "Featured": return "top electronic indie music"
+            case "Rock": return "alternative rock songs"
+            case "Hip-Hop": return "hip hop beats tracks"
+            case "Electronic": return "electronic house synthwave"
+            case "Jazz": return "classic jazz instrumental"
+            case "Lo-Fi": return "lofi hip hop chill beats"
+            case "Ambient": return "ambient downtempo music"
+            default: return "\(activeGenre) music"
+            }
+        }()
+        listenDiscoverBusy = true
+        defer { if listenDiscoverGenre == activeGenre { listenDiscoverBusy = false } }
+        do {
+            let api = try await ensureLoopback()
+            let resp = try await api.searchSources(query: query, sources: [.soundcloud, .youtube])
+            guard listenDiscoverGenre == activeGenre else { return }
+            let sc = resp.results(for: .soundcloud).prefix(8)
+            let yt = resp.results(for: .youtube).filter { ($0.length ?? 0) <= 900 }.prefix(6)
+            var merged: [SourceCandidate] = []
+            let maxCount = max(sc.count, yt.count)
+            let scArr = Array(sc)
+            let ytArr = Array(yt)
+            for idx in 0..<maxCount {
+                if idx < scArr.count { merged.append(scArr[idx]) }
+                if idx < ytArr.count { merged.append(ytArr[idx]) }
+            }
+            listenDiscoverTracks = merged
+        } catch {
+            if listenDiscoverGenre == activeGenre && listenDiscoverTracks.isEmpty {
+                listenDiscoverTracks = []
+            }
+        }
     }
 
     func searchUnifiedStreams(_ raw: String) async {
@@ -1652,16 +1756,41 @@ final class AppModel: ObservableObject {
         sourceSearchError = nil
         if selected.isEmpty {
             sourceSearchResponse = SourceSearchResponse(query: q)
-            sourceSearchError = "Select at least one source above to search."
+            sourceSearchError = "Select at least one source to search."
             return
         }
         sourceSearchBusy = true
+        sourceSearchResponse = SourceSearchResponse(query: q, sources: selected.map(\.rawValue))
         defer { if sourceSearchQuery == q { sourceSearchBusy = false } }
         do {
             let api = try await ensureLoopback()
-            let response = try await api.searchSources(query: q, sources: selected)
-            if sourceSearchQuery == q {
-                sourceSearchResponse = response
+            await withTaskGroup(of: (MediaSourceKind, SourceSearchResponse?, String?).self) { group in
+                for source in selected {
+                    group.addTask {
+                        do {
+                            let part = try await api.searchSources(query: q, sources: [source])
+                            return (source, part, nil)
+                        } catch {
+                            return (source, nil, error.localizedDescription)
+                        }
+                    }
+                }
+                for await (source, part, errMessage) in group {
+                    guard sourceSearchQuery == q else { continue }
+                    var merged = sourceSearchResponse ?? SourceSearchResponse(query: q, sources: selected.map(\.rawValue))
+                    if let part {
+                        let items = part.results(for: source)
+                        if !items.isEmpty {
+                            merged.grouped[source.rawValue] = items
+                        }
+                        if let srcErr = part.errors[source.rawValue], !srcErr.isEmpty {
+                            merged.errors[source.rawValue] = srcErr
+                        }
+                    } else if let errMessage, !errMessage.isEmpty {
+                        merged.errors[source.rawValue] = errMessage
+                    }
+                    sourceSearchResponse = merged
+                }
             }
         } catch {
             if sourceSearchQuery == q {
@@ -1743,6 +1872,96 @@ final class AppModel: ObservableObject {
             notice = "Saving \(audio ? "audio" : "video"): \(candidate.title)"
         } catch {
             saveStates[stateKey] = .failed(error.localizedDescription)
+        }
+    }
+
+    func loadCreatorChannel(
+        url: String,
+        source: String? = nil,
+        creatorId: String? = nil,
+        tab: String? = nil,
+        cursor: String? = nil
+    ) async throws -> CreatorChannelPage {
+        let api = try await ensureLoopback()
+        return try await api.creatorChannel(url: url, source: source, creatorId: creatorId, tab: tab, cursor: cursor)
+    }
+
+    func playDiscoverItem(_ item: DiscoverItem) async {
+        let src: MediaSourceKind = {
+            switch item.source.lowercased() {
+            case "soundcloud": return .soundcloud
+            case "rumble": return .rumble
+            default: return .youtube
+            }
+        }()
+        let candidate = SourceCandidate(
+            source: item.source,
+            title: item.title,
+            url: item.url,
+            artist: item.creatorName,
+            channel: item.creatorName,
+            length: item.duration,
+            thumbnail: item.thumbnail
+        )
+        await playSourceCandidate(candidate, source: src, audioOnly: item.audioOnly)
+    }
+
+    func playSourceCandidate(_ candidate: SourceCandidate, source: MediaSourceKind, audioOnly: Bool = false) async {
+        let targetURL: String = {
+            if let direct = candidate.url?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+                return direct
+            }
+            if source == .youtube, let vid = candidate.videoId, !vid.isEmpty {
+                return "https://www.youtube.com/watch?v=\(vid)"
+            }
+            return ""
+        }()
+        guard !targetURL.isEmpty else {
+            self.error = "No playable URL available for \(candidate.title)."
+            return
+        }
+        externalPlayBusy = true
+        defer { externalPlayBusy = false }
+        do {
+            let api = try await ensureLoopback()
+            let resolved = try await api.watchDiscover(url: targetURL, source: source.rawValue, audioOnly: audioOnly)
+            let displayTitle = resolved.title.isEmpty ? candidate.title : resolved.title
+            let entry = MediaEntry(
+                key: "disc:\(source.rawValue):\(candidate.id)",
+                mediaID: "clip:\(candidate.id)",
+                title: displayTitle,
+                size: 0,
+                streamURL: resolved.streamUrl,
+                source: source.label,
+                baseTitle: displayTitle
+            )
+            if audioOnly || source == .soundcloud {
+                let hash = CatalogText.sleeveHash(displayTitle)
+                let row = TrackRow(
+                    entry: entry,
+                    albumKey: "disc:\(source.rawValue)",
+                    albumTitle: source.label,
+                    artist: candidate.displayAuthor.isEmpty ? source.label : candidate.displayAuthor,
+                    title: displayTitle,
+                    number: "1",
+                    disc: 1,
+                    track: 1,
+                    hue: Int(hash % 360),
+                    seed: hash,
+                    monogramText: CatalogText.monogram(displayTitle),
+                    copies: 1,
+                    alts: []
+                )
+                music.playTrackList([row], startIndex: 0, sourceLabel: source.label, shuffleOn: false)
+                showMusicPlayer = true
+            } else {
+                music.pauseForVideo()
+                showMusicPlayer = false
+                let sf2 = soundfontPresent ? storage?.soundfont.path : nil
+                player.open(entry, at: 0, soundfont: sf2)
+            }
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 
@@ -2086,9 +2305,12 @@ final class AppModel: ObservableObject {
         guard q.count >= 2 else {
             catalogSearchQuery = ""
             catalogSearchItems = []
+            catalogSearchBusy = false
             return
         }
         catalogSearchQuery = q
+        catalogSearchBusy = true
+        defer { if catalogSearchQuery == q { catalogSearchBusy = false } }
         do {
             let api = try await ensureLoopback()
             async let moviesRes = api.browseCatalog(type: "movie", list: "top", query: q)

@@ -26,8 +26,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -35,10 +38,57 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-// LUMEN v4.5 Obsidian & Pearl palette tokens
+// LUMEN Cinema v2 Obsidian & Pearl palette tokens
+// BEGIN GENERATED TOKENS — do not edit by hand; run `node scripts/gen-tokens.mjs`
 val Bg = Color(0xFF06070A)
 val CardBg = Color(0xFF0E1017)
 val CardElevated = Color(0xFF161923)
+val Pearl = Color(0xFFEAE6DD)
+val PearlInk = Color(0xFF0B0C10)
+val Line = Color(0xFF222634)
+val Ink = Color(0xFFF4F5F7)
+val Dim = Color(0xFF959CB0)
+val Brand = Color(0xFF9B7BFF)
+val BrandHover = Color(0xFFB096FF)
+val BrandRing = Color(0xFFC2ADFF)
+val Accent = Color(0xFF45D08A)
+val Warn = Color(0xFFE8B45C)
+val Danger = Color(0xFFFF7D7D)
+val HeroPrimaryInk = Color(0xFF0B0C10)
+val SourceYoutube = Color(0xFFE05252)
+val SourceSoundCloud = Color(0xFFFF7A33)
+val SourceRumble = Color(0xFF7FD14B)
+val SourceOdysee = Color(0xFFEF1970)
+val SourcePeerTube = Color(0xFFF1680D)
+val HeroBottomScrimStops = floatArrayOf(0f, 0.018f, 0.048f, 0.09f, 0.139f, 0.198f, 0.27f, 0.35f, 0.435f, 0.53f, 0.66f, 0.81f, 1f)
+val HeroBottomScrimAlphas = floatArrayOf(0f, 0.002f, 0.008f, 0.021f, 0.042f, 0.075f, 0.126f, 0.194f, 0.278f, 0.382f, 0.541f, 0.738f, 1f)
+
+object ContractIds {
+    const val navHome = "nav.home"
+    const val navWatch = "nav.watch"
+    const val navListen = "nav.listen"
+    const val navSearch = "nav.search"
+    const val navMenu = "nav.menu"
+    const val searchField = "search.field"
+    const val librarySettings = "library.settings"
+    const val libraryHood = "library.hood"
+    const val filtersAll = "filters.all"
+    const val filtersMovies = "filters.movies"
+    const val filtersSeries = "filters.series"
+    const val filtersClips = "filters.clips"
+    const val playerSurface = "player.surface"
+    const val playerPause = "player.pause"
+    const val playerBack = "player.back"
+    const val playerClock = "player.clock"
+    const val playerCast = "player.cast"
+    const val castRemote = "cast.remote"
+    const val settingsClose = "settings.close"
+    const val settingsSave = "settings.save"
+    const val settingsCacheMaxGb = "settings.cacheMaxGb"
+    const val settingsRelayMode = "settings.relayMode"
+}
+// END GENERATED TOKENS
+
 val GlassBg = Color(0xCC12151F)
 val GlassBorder = Color(0x24FFFFFF)
 val GlassHighlight = Color(0x18FFFFFF)
@@ -52,29 +102,12 @@ val BottomScrimStrong = Color(0xF006070A)
 val AmbientPearlGlow = Color(0x1AEAE6DD)
 val AmbientBrandGlow = Color(0x1C9B7BFF)
 val AmbientAccentGlow = Color(0x1645D08A)
-val Pearl = Color(0xFFEAE6DD)
 val PearlHighlight = Color(0xFFFFFDF8)
 val PearlMid = Color(0xFFDAD3C5)
 val PearlRim = Color(0xFF474B59)
-val PearlInk = Color(0xFF0B0C10)
 val MiniScrim = Color(0x9906070A)
 val MiniButtonBg = Color(0x9912151F)
-val Line = Color(0xFF222634)
-val Ink = Color(0xFFF4F5F7)
-val Dim = Color(0xFF959CB0)
-val Brand = Color(0xFF9B7BFF)
-val BrandHover = Color(0xFFB096FF)
-val BrandRing = Color(0xFFC2ADFF)
-val Accent = Color(0xFF45D08A)
-val Warn = Color(0xFFE8B45C)
-val Danger = Color(0xFFFF7D7D)
-val HeroPrimaryInk = Color(0xFF0B0C10)
 val OverlayPanelBg = Color(0xF20B0D14)
-val SourceYoutube = Color(0xFFE05252)
-val SourceSoundCloud = Color(0xFFFF7A33)
-val SourceRumble = Color(0xFF7FD14B)
-val SourceOdysee = Color(0xFFEF1970)
-val SourcePeerTube = Color(0xFFF1680D)
 
 val ControlShape = RoundedCornerShape(10.dp)
 val HeroButtonShape = RoundedCornerShape(12.dp)
@@ -82,6 +115,31 @@ val CardShape = RoundedCornerShape(14.dp)
 val PanelShape = RoundedCornerShape(18.dp)
 val HeroShape = RoundedCornerShape(22.dp)
 val PillShape = RoundedCornerShape(999.dp)
+
+fun Modifier.ditheredCubicScrim(
+    baseColor: Color = Bg,
+    maxAlpha: Float = 1f,
+): Modifier = drawWithCache {
+    val colors = IntArray(HeroBottomScrimAlphas.size) { i ->
+        baseColor.copy(alpha = HeroBottomScrimAlphas[i] * maxAlpha).toArgb()
+    }
+    val paint = android.graphics.Paint(android.graphics.Paint.DITHER_FLAG).apply {
+        isDither = true
+        isAntiAlias = true
+        shader = android.graphics.LinearGradient(
+            0f,
+            0f,
+            0f,
+            size.height,
+            colors,
+            HeroBottomScrimStops,
+            android.graphics.Shader.TileMode.CLAMP,
+        )
+    }
+    onDrawBehind {
+        drawContext.canvas.nativeCanvas.drawRect(0f, 0f, size.width, size.height, paint)
+    }
+}
 
 @Composable
 fun PearTubeTheme(content: @Composable () -> Unit) {

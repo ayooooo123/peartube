@@ -19,7 +19,7 @@ use crate::api::{
     YoutubeCandidate, detect_direct_video_url, discover_source_label, format_duration,
     group_soulseek_candidates, is_web_url, unwrap_peartube_add,
 };
-use crate::app::{DetailView, DiscoverItemStatus, DiscoverTab, PearTube};
+use crate::app::{DesktopSearchTab, DetailView, DiscoverItemStatus, DiscoverTab, PearTube};
 use crate::catalog::{AlbumTile, TrackRow, VideoTile, monogram, plural, sleeve_hash};
 use crate::external_api::{ExternalCandidate, ExternalSearchResult};
 use crate::external_ui::{
@@ -1893,7 +1893,6 @@ impl PearTube {
     pub fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let raw = self.search.read(cx).value().to_string();
         let trimmed = raw.trim();
-        let query = trimmed.to_lowercase();
 
         if trimmed.is_empty() {
             return self.render_search_empty(cx);
@@ -1902,18 +1901,32 @@ impl PearTube {
         let web_link = looks_like_web_link(trimmed);
         let is_pt_link = looks_like_peartube_link_or_key(trimmed);
         let is_any_link = web_link.is_some() || is_pt_link;
-        let ask_query = trimmed.to_string();
 
-        // Collect ranked matches across Library, Movies & TV Catalog, and External Videos
+        // If pre-flight spell correction rewrote the submitted query, evaluate results against
+        // the corrected query while offering a one-click "Search instead for <raw>" escape hatch.
+        let corrected_from = self
+            .search_corrected_from
+            .as_deref()
+            .filter(|orig| orig.eq_ignore_ascii_case(trimmed))
+            .map(str::to_string);
+        let effective: &str = if corrected_from.is_some() && !self.search_effective_query.is_empty() {
+            self.search_effective_query.as_str()
+        } else {
+            trimmed
+        };
+        let ask_query = effective.to_string();
+
+        // Collect ranked matches across Library, Movies & TV Catalog, Creators, and Videos
         let (matched_albums, matched_tracks, matched_ms, matched_clips) =
-            self.rank_library_matches(trimmed);
-        let ranked_catalog = self.rank_catalog_matches(trimmed);
-        let ranked_videos = self.rank_search_videos(trimmed);
+            self.rank_library_matches(effective);
+        let ranked_catalog = self.rank_catalog_matches(effective);
+        let ranked_creators = self.rank_search_creators(effective);
+        let ranked_videos = self.rank_search_videos(effective);
 
-        let did_you_mean = if is_any_link {
+        let did_you_mean = if is_any_link || corrected_from.is_some() {
             None
         } else {
-            let mut pool: Vec<String> = Vec::with_capacity(48);
+            let mut pool: Vec<String> = Vec::with_capacity(56);
             for v in matched_ms.iter().take(6) {
                 pool.push(v.title.clone());
             }
@@ -1926,65 +1939,81 @@ impl PearTube {
             for c in ranked_catalog.iter().take(10) {
                 pool.push(c.0.title.clone());
             }
+            for (cr, _) in ranked_creators.iter().take(8) {
+                if !cr.name.is_empty() {
+                    pool.push(cr.name.clone());
+                }
+            }
             for v in ranked_videos.iter().take(8) {
                 if !v.0.creator_name.is_empty() {
                     pool.push(v.0.creator_name.clone());
                 }
             }
-            crate::search_rank::did_you_mean(trimmed, &pool)
+            crate::search_rank::did_you_mean(effective, &pool)
         };
 
         let top_result = if is_any_link {
             None
         } else {
-            self.select_desktop_top_result(trimmed, &matched_ms, &matched_albums, &ranked_catalog, &ranked_videos)
+            self.select_desktop_top_result(
+                effective,
+                &matched_ms,
+                &matched_albums,
+                &ranked_catalog,
+                &ranked_creators,
+                &ranked_videos,
+            )
         };
 
+        let lib_count = matched_albums.len() + matched_tracks.len() + matched_ms.len() + matched_clips.len();
+        let cat_count = ranked_catalog.len();
+        let creator_count = ranked_creators.len();
+        let vid_count = ranked_videos.len();
+
         // Score primary sections so the strongest matching category leads on Desktop too
+        let intent = crate::search_rank::detect_query_intent(effective);
         let lib_score = matched_ms
             .first()
-            .map(|v| crate::search_rank::text_relevance(trimmed, &v.title, "") + 18.0)
+            .map(|v| crate::search_rank::text_relevance(effective, &v.title, "") + 18.0)
             .unwrap_or(0.0)
             .max(
                 matched_albums
                     .first()
-                    .map(|a| crate::search_rank::text_relevance(trimmed, &a.album, &a.artist) + 16.0)
+                    .map(|a| crate::search_rank::text_relevance(effective, &a.album, &a.artist) + 16.0)
                     .unwrap_or(0.0),
             )
             .max(
                 matched_tracks
                     .first()
-                    .map(|t| crate::search_rank::text_relevance(trimmed, &t.track_name, &t.artist) + 14.0)
+                    .map(|t| crate::search_rank::text_relevance(effective, &t.track_name, &t.artist) + 14.0)
                     .unwrap_or(0.0),
             )
             .max(
                 matched_clips
                     .first()
-                    .map(|v| crate::search_rank::text_relevance(trimmed, &v.title, "") + 14.0)
+                    .map(|v| crate::search_rank::text_relevance(effective, &v.title, "") + 14.0)
                     .unwrap_or(0.0),
             );
-        let cat_score = ranked_catalog.first().map(|(_, s)| *s).unwrap_or(0.0);
+        let cat_score = ranked_catalog.first().map(|(_, s)| *s).unwrap_or(0.0)
+            + if intent == crate::search_rank::QueryIntent::MovieOrTv { 18.0 } else { 0.0 };
+        let creator_score = ranked_creators.first().map(|(_, s)| *s).unwrap_or(0.0);
         let vid_score = ranked_videos.first().map(|(_, s)| *s).unwrap_or(0.0);
-        let mut section_order: [(&'static str, f64); 3] = [
-            ("library", lib_score),
+
+        let mut section_order: [(&'static str, f64); 4] = [
+            ("creators", creator_score),
             ("catalog", cat_score),
             ("videos", vid_score),
+            ("library", lib_score),
         ];
         section_order.sort_by(|a, b| b.1.total_cmp(&a.1));
 
+        let ranked_creator_items: Vec<DiscoverCreator> = ranked_creators.into_iter().map(|(c, _)| c).collect();
         let ranked_vid_items: Vec<DiscoverItem> = ranked_videos.into_iter().map(|(v, _)| v).collect();
 
         let mut col = column()
             .py_6()
-            .gap_6()
+            .gap_5()
             .child(self.render_search_link_cards(web_link, is_pt_link, trimmed, cx));
-
-        if let Some(suggestion) = did_you_mean {
-            col = col.child(self.render_search_did_you_mean(suggestion, cx));
-        }
-        if let Some(hero) = top_result {
-            col = col.child(self.render_search_top_result(hero, cx));
-        }
 
         if is_any_link {
             return col
@@ -1999,53 +2028,309 @@ impl PearTube {
                 .into_any_element();
         }
 
-        for (kind, _) in section_order {
-            match kind {
-                "library" => {
-                    col = col.child(self.render_search_library_ranked(
-                        trimmed,
-                        &matched_albums,
-                        &matched_tracks,
-                        &matched_ms,
-                        &matched_clips,
-                        cx,
-                    ));
+        // Calm 1-line spell-correction notice when auto-corrected
+        if let Some(orig) = corrected_from {
+            col = col.child(self.render_search_corrected_banner(effective.to_string(), orig, cx));
+        } else if let Some(suggestion) = did_you_mean {
+            col = col.child(self.render_search_did_you_mean(suggestion, cx));
+        }
+
+        // Clean human category tabs (hiding raw P2P / Soulseek / Relay plumbing behind "Explore more")
+        col = col.child(self.render_search_tab_bar(cat_count, vid_count, creator_count, lib_count, cx));
+
+        match self.search_tab {
+            DesktopSearchTab::All => {
+                if let Some(hero) = top_result {
+                    col = col.child(self.render_search_top_result(hero, cx));
                 }
-                "catalog" => {
-                    col = col.child(self.render_catalog_search_section(trimmed, cx));
-                }
-                "videos" => {
-                    if !ranked_vid_items.is_empty() {
-                        col = col.child(self.render_search_top_videos_section(&ranked_vid_items, cx));
+
+                for (kind, _) in section_order {
+                    match kind {
+                        "creators" => {
+                            if !ranked_creator_items.is_empty() {
+                                col = col.child(self.render_search_creators_section(
+                                    &ranked_creator_items,
+                                    4,
+                                    true,
+                                    cx,
+                                ));
+                            }
+                        }
+                        "catalog" => {
+                            if cat_count > 0 || self.external_catalog.search_loading {
+                                col = col.child(self.render_catalog_search_section(effective, cx));
+                            }
+                        }
+                        "videos" => {
+                            if !ranked_vid_items.is_empty() {
+                                col = col.child(self.render_search_top_videos_section(
+                                    &ranked_vid_items,
+                                    4,
+                                    true,
+                                    cx,
+                                ));
+                            }
+                        }
+                        "library" => {
+                            if lib_count > 0 {
+                                col = col.child(self.render_search_library_ranked(
+                                    effective,
+                                    &matched_albums,
+                                    &matched_tracks,
+                                    &matched_ms,
+                                    &matched_clips,
+                                    cx,
+                                ));
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
+
+                // Quiet footer row for power-user exploration (Streams, Soulseek & P2P relays)
+                col = col.child(self.render_search_explore_more_row(cx));
+            }
+            DesktopSearchTab::MoviesTv => {
+                col = col.child(self.render_catalog_search_section(effective, cx));
+            }
+            DesktopSearchTab::Videos => {
+                if !ranked_vid_items.is_empty() {
+                    col = col.child(self.render_search_top_videos_section(
+                        &ranked_vid_items,
+                        16,
+                        false,
+                        cx,
+                    ));
+                } else if self.search_video_browse_loading {
+                    col = col.child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(rgb(DIM))
+                            .child(Spinner::new().small())
+                            .child(format!("Searching videos for “{effective}”…")),
+                    );
+                } else {
+                    col = col.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(DIM))
+                            .child(format!("No videos found for “{effective}”. Press Enter to search online.")),
+                    );
+                }
+            }
+            DesktopSearchTab::Creators => {
+                if !ranked_creator_items.is_empty() {
+                    col = col.child(self.render_search_creators_section(
+                        &ranked_creator_items,
+                        24,
+                        false,
+                        cx,
+                    ));
+                } else if self.search_video_browse_loading {
+                    col = col.child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(rgb(DIM))
+                            .child(Spinner::new().small())
+                            .child(format!("Searching creators across Rumble, YouTube, Odysee & PeerTube…")),
+                    );
+                } else {
+                    col = col.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(DIM))
+                            .child(format!("No creators found for “{effective}”. Press Enter to search online.")),
+                    );
+                }
+            }
+            DesktopSearchTab::Library => {
+                col = col.child(self.render_search_library_ranked(
+                    effective,
+                    &matched_albums,
+                    &matched_tracks,
+                    &matched_ms,
+                    &matched_clips,
+                    cx,
+                ));
+            }
+            DesktopSearchTab::More => {
+                col = col
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Streams, Soulseek & P2P Relays"),
+                            )
+                            .child(
+                                Button::new("search-more-back")
+                                    .ghost()
+                                    .small()
+                                    .label("← Back to All")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_tab = DesktopSearchTab::All;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(self.render_unified_streams_section(effective, cx))
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap_6()
+                            .pt_4()
+                            .border_t_1()
+                            .border_color(rgb(LINE))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.render_sources_section(effective, ask_query.clone(), cx)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.render_other_relays_section(effective, ask_query, cx)),
+                            ),
+                    );
             }
         }
 
-        let _ = query;
-        col.child(self.render_unified_streams_section(trimmed, cx))
+        col.into_any_element()
+    }
+
+    fn render_search_tab_bar(
+        &self,
+        cat_count: usize,
+        vid_count: usize,
+        creator_count: usize,
+        lib_count: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tabs: [(DesktopSearchTab, &'static str, Option<usize>); 5] = [
+            (DesktopSearchTab::All, "All", None),
+            (DesktopSearchTab::MoviesTv, "Movies & TV", (cat_count > 0).then_some(cat_count)),
+            (DesktopSearchTab::Videos, "Videos", (vid_count > 0).then_some(vid_count)),
+            (DesktopSearchTab::Creators, "Creators", (creator_count > 0).then_some(creator_count)),
+            (DesktopSearchTab::Library, "Library", (lib_count > 0).then_some(lib_count)),
+        ];
+        h_flex()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .children(tabs.into_iter().map(|(tab, label, count)| {
+                let active = self.search_tab == tab;
+                let text = match count {
+                    Some(n) => format!("{label} · {n}"),
+                    None => label.to_string(),
+                };
+                div()
+                    .id(SharedString::from(format!("search-tab-{label}")))
+                    .px_3p5()
+                    .py_1p5()
+                    .rounded(px(99.))
+                    .text_sm()
+                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .cursor_pointer()
+                    .bg(rgb(if active { BRAND } else { CARD_ELEVATED }))
+                    .text_color(rgb(if active { BG } else { INK }))
+                    .border_1()
+                    .border_color(if active { Hsla::from(rgb(BRAND)) } else { GLASS_BORDER })
+                    .hover(move |s| {
+                        if active {
+                            s.bg(rgb(BRAND_HOVER))
+                        } else {
+                            s.bg(rgb(CARD))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.search_tab = tab;
+                        cx.notify();
+                    }))
+                    .child(text)
+            }))
+    }
+
+    fn render_search_corrected_banner(
+        &self,
+        corrected: String,
+        original: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let orig_click = original.clone();
+        h_flex()
+            .items_center()
+            .gap_2()
+            .px_3p5()
+            .py_2()
+            .rounded(px(10.))
+            .bg(rgb(CARD_ELEVATED))
+            .border_1()
+            .border_color(GLASS_BORDER)
+            .text_sm()
+            .child(div().text_color(rgb(DIM)).child("Showing results for"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).child(corrected))
+            .child(div().text_color(rgb(DIM)).child("·"))
+            .child(
+                div()
+                    .id("search-instead-raw")
+                    .cursor_pointer()
+                    .text_color(rgb(BRAND))
+                    .font_weight(FontWeight::MEDIUM)
+                    .hover(|s| s.text_color(rgb(BRAND_HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_search_query(orig_click.clone(), false, cx);
+                    }))
+                    .child(format!("Search instead for “{original}”")),
+            )
+    }
+
+    fn render_search_explore_more_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .id("search-explore-more-row")
+            .items_center()
+            .justify_between()
+            .px_4()
+            .py_3()
+            .mt_2()
+            .rounded(px(12.))
+            .bg(rgb(CARD_ELEVATED))
+            .border_1()
+            .border_color(GLASS_BORDER)
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(CARD)).border_color(rgb(BRAND)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.search_tab = DesktopSearchTab::More;
+                cx.notify();
+            }))
             .child(
                 h_flex()
-                    .items_start()
-                    .gap_6()
-                    .pt_4()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(Lucide::Compass).small().text_color(rgb(DIM)))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.render_sources_section(trimmed, ask_query.clone(), cx)),
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(INK))
+                            .child("Explore more"),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.render_other_relays_section(trimmed, ask_query, cx)),
+                            .text_sm()
+                            .text_color(rgb(DIM))
+                            .child("· Streams, Soulseek & P2P relays"),
                     ),
             )
-            .into_any_element()
+            .child(Icon::new(Lucide::ChevronRight).small().text_color(rgb(DIM)))
     }
 
     fn rank_library_matches(
@@ -2151,8 +2436,49 @@ impl PearTube {
         scored
     }
 
+    fn rank_search_creators(&self, trimmed: &str) -> Vec<(DiscoverCreator, f64)> {
+        if !self.search_video_browse_query.eq_ignore_ascii_case(trimmed) {
+            return Vec::new();
+        }
+        let Some(browse) = self.search_video_browse.as_ref() else {
+            return Vec::new();
+        };
+        let mut scored: Vec<(DiscoverCreator, f64)> = browse
+            .creators
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let clean_handle = c.handle.trim_start_matches('@');
+                let rel = crate::search_rank::text_relevance(trimmed, c.display_name(), clean_handle)
+                    .max(crate::search_rank::text_relevance(trimmed, clean_handle, c.display_name()));
+                let base_rel = if rel > 0.0 {
+                    rel
+                } else {
+                    (28.0 - (idx as f64) * 2.0).max(12.0)
+                };
+                let followed = c.followed.unwrap_or(false)
+                    || self.discover_creators.iter().any(|fc| {
+                        fc.id == c.id
+                            || (!fc.url.is_empty() && fc.url.eq_ignore_ascii_case(&c.url))
+                    });
+                let bonus = crate::search_rank::creator_popularity_bonus(
+                    trimmed,
+                    c.display_name(),
+                    &c.handle,
+                    c.subscriber_text.as_deref().unwrap_or(""),
+                    c.verified,
+                    !c.avatar.is_empty(),
+                    followed,
+                );
+                (c.clone(), base_rel + bonus - (idx as f64) * 0.35)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored
+    }
+
     fn rank_search_videos(&self, trimmed: &str) -> Vec<(DiscoverItem, f64)> {
-        if self.search_video_browse_query != trimmed {
+        if !self.search_video_browse_query.eq_ignore_ascii_case(trimmed) {
             return Vec::new();
         }
         let Some(browse) = self.search_video_browse.as_ref() else {
@@ -2169,7 +2495,11 @@ impl PearTube {
                 } else {
                     (32.0 - (idx as f64) * 1.5).max(16.0)
                 };
-                let mut bonus = 0.0;
+                let mut bonus = crate::search_rank::soundtrack_penalty(
+                    trimmed,
+                    &item.title,
+                    &item.creator_name,
+                );
                 if !item.thumbnail.is_empty() {
                     bonus += 4.0;
                 }
@@ -2192,6 +2522,7 @@ impl PearTube {
         matched_ms: &[&VideoTile],
         matched_albums: &[&AlbumTile],
         ranked_catalog: &[(&crate::external_api::CatalogBrowseItem, f64)],
+        ranked_creators: &[(DiscoverCreator, f64)],
         ranked_videos: &[(DiscoverItem, f64)],
     ) -> Option<DesktopTopResult> {
         let mut best: Option<(f64, DesktopTopResult)> = None;
@@ -2218,6 +2549,14 @@ impl PearTube {
             let rel = crate::search_rank::text_relevance(trimmed, &cat.title, &yr);
             if rel >= 40.0 {
                 consider(*score, DesktopTopResult::Catalog((*cat).clone()));
+            }
+        }
+        if let Some((creator, score)) = ranked_creators.first() {
+            let clean_handle = creator.handle.trim_start_matches('@');
+            let rel = crate::search_rank::text_relevance(trimmed, creator.display_name(), clean_handle)
+                .max(crate::search_rank::text_relevance(trimmed, clean_handle, creator.display_name()));
+            if rel >= 45.0 {
+                consider(*score, DesktopTopResult::Creator(creator.clone()));
             }
         }
         if let Some((vid, score)) = ranked_videos.first() {
@@ -2288,6 +2627,26 @@ impl PearTube {
                 let action = if cat.media_type == "series" { "Episodes" } else { "Open" };
                 (badge, cat.title.clone(), sub, action)
             }
+            DesktopTopResult::Creator(creator) => {
+                let badge = if creator.verified {
+                    format!("{} · Verified Creator", creator.source_label())
+                } else {
+                    format!("{} · Creator", creator.source_label())
+                };
+                let mut parts: Vec<String> = Vec::new();
+                if !creator.handle.trim().is_empty() {
+                    parts.push(creator.handle.trim().to_string());
+                }
+                if let Some(subs) = creator.subscriber_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(subs.to_string());
+                }
+                (
+                    badge,
+                    creator.display_name().to_string(),
+                    parts.join(" · "),
+                    "Open Channel",
+                )
+            }
             DesktopTopResult::Video(vid) => {
                 let badge = vid.source_label().to_string();
                 let dur = vid.duration.filter(|&d| d > 0).map(format_duration);
@@ -2301,6 +2660,39 @@ impl PearTube {
             }
         };
 
+        let hero_avatar: Option<AnyElement> = match &hero {
+            DesktopTopResult::Creator(creator) => {
+                let img = self.discover_thumbs.get(&creator.avatar).cloned();
+                Some(match img {
+                    Some(image) => div()
+                        .flex_none()
+                        .size(px(52.))
+                        .rounded(px(99.))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(GLASS_BORDER)
+                        .child(gpui::img(image).size(px(52.)).object_fit(ObjectFit::Cover))
+                        .into_any_element(),
+                    None => div()
+                        .flex_none()
+                        .size(px(52.))
+                        .rounded(px(99.))
+                        .bg(rgb(CARD))
+                        .border_1()
+                        .border_color(GLASS_BORDER)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(PEARL))
+                        .child(monogram(creator.display_name()))
+                        .into_any_element(),
+                })
+            }
+            _ => None,
+        };
+
         let hero_click = hero.clone();
         v_flex()
             .gap_2()
@@ -2309,7 +2701,7 @@ impl PearTube {
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(BRAND))
-                    .child("TOP RESULT"),
+                    .child("BEST MATCH"),
             )
             .child(
                 h_flex()
@@ -2333,6 +2725,15 @@ impl PearTube {
                         DesktopTopResult::Catalog(cat) => {
                             this.open_catalog_title(cat.imdb_id.clone(), cat.media_type.clone(), cx);
                         }
+                        DesktopTopResult::Creator(creator) => {
+                            this.open_creator_channel(
+                                creator.source.clone(),
+                                creator.url.clone(),
+                                creator.display_name().to_string(),
+                                (!creator.id.is_empty()).then(|| creator.id.clone()),
+                                cx,
+                            );
+                        }
                         DesktopTopResult::Video(vid) => {
                             this.open_external_video(
                                 vid.url.clone(),
@@ -2343,6 +2744,7 @@ impl PearTube {
                             );
                         }
                     }))
+                    .when_some(hero_avatar, |row, av| row.child(av))
                     .child(
                         v_flex()
                             .flex_1()
@@ -2381,6 +2783,15 @@ impl PearTube {
                                 DesktopTopResult::Catalog(cat) => {
                                     this.open_catalog_title(cat.imdb_id.clone(), cat.media_type.clone(), cx);
                                 }
+                                DesktopTopResult::Creator(creator) => {
+                                    this.open_creator_channel(
+                                        creator.source.clone(),
+                                        creator.url.clone(),
+                                        creator.display_name().to_string(),
+                                        (!creator.id.is_empty()).then(|| creator.id.clone()),
+                                        cx,
+                                    );
+                                }
                                 DesktopTopResult::Video(vid) => {
                                     this.open_external_video(
                                         vid.url.clone(),
@@ -2395,19 +2806,200 @@ impl PearTube {
             )
     }
 
-    fn render_search_top_videos_section(&self, rows: &[DiscoverItem], cx: &mut Context<Self>) -> Div {
+    fn render_search_creators_section(
+        &self,
+        creators: &[DiscoverCreator],
+        limit: usize,
+        show_see_all: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         v_flex()
             .gap_3()
             .pt_4()
             .border_t_1()
             .border_color(rgb(LINE))
             .child(
-                div()
-                    .text_base()
-                    .font_weight(FontWeight::BOLD)
-                    .child(format!("Videos ({})", rows.len())),
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .child(format!("Creators ({})", creators.len())),
+                    )
+                    .when(show_see_all && creators.len() > limit, |row| {
+                        row.child(
+                            Button::new("search-creators-see-all")
+                                .ghost()
+                                .small()
+                                .label("See all ›")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_tab = DesktopSearchTab::Creators;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
-            .child(self.render_odysee_peertube_results(rows.iter().take(6).cloned().collect(), cx))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .children(creators.iter().take(limit).enumerate().map(|(idx, c)| {
+                        let open_src = c.source.clone();
+                        let open_url = c.url.clone();
+                        let open_name = c.display_name().to_string();
+                        let open_cid = (!c.id.is_empty()).then(|| c.id.clone());
+                        let is_followed = c.followed.unwrap_or(false)
+                            || self.discover_creators.iter().any(|fc| {
+                                fc.id == c.id
+                                    || (!fc.url.is_empty() && fc.url.eq_ignore_ascii_case(&c.url))
+                            });
+                        let follow_req = DiscoverFollowRequest {
+                            url: c.url.clone(),
+                            source: Some(c.source.clone()),
+                            name: Some(c.display_name().to_string()),
+                            handle: (!c.handle.is_empty()).then(|| c.handle.clone()),
+                            channel_id: (!c.channel_id.is_empty()).then(|| c.channel_id.clone()),
+                        };
+                        let avatar_el: AnyElement = match self.discover_thumbs.get(&c.avatar).cloned() {
+                            Some(image) => div()
+                                .flex_none()
+                                .size(px(40.))
+                                .rounded(px(99.))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(GLASS_BORDER)
+                                .child(gpui::img(image).size(px(40.)).object_fit(ObjectFit::Cover))
+                                .into_any_element(),
+                            None => div()
+                                .flex_none()
+                                .size(px(40.))
+                                .rounded(px(99.))
+                                .bg(rgb(CARD))
+                                .border_1()
+                                .border_color(GLASS_BORDER)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(PEARL))
+                                .child(monogram(c.display_name()))
+                                .into_any_element(),
+                        };
+                        let mut meta_parts: Vec<String> = vec![c.source_label().to_string()];
+                        if !c.handle.trim().is_empty() {
+                            meta_parts.push(c.handle.trim().to_string());
+                        }
+                        if let Some(subs) = c.subscriber_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            meta_parts.push(subs.to_string());
+                        }
+                        let title_label = if c.verified {
+                            format!("{} ✓", c.display_name())
+                        } else {
+                            c.display_name().to_string()
+                        };
+                        h_flex()
+                            .id(SharedString::from(format!("search-creator-{idx}-{}", c.id)))
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .px_3p5()
+                            .py_2p5()
+                            .rounded(px(12.))
+                            .bg(rgb(CARD_ELEVATED))
+                            .border_1()
+                            .border_color(GLASS_BORDER)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(CARD)).border_color(rgb(BRAND)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_creator_channel(
+                                    open_src.clone(),
+                                    open_url.clone(),
+                                    open_name.clone(),
+                                    open_cid.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(avatar_el)
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .truncate()
+                                                    .child(title_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(DIM))
+                                                    .truncate()
+                                                    .child(meta_parts.join(" · ")),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("search-creator-follow-{idx}")))
+                                    .ghost()
+                                    .small()
+                                    .label(if is_followed { "Following" } else { "Follow" })
+                                    .disabled(is_followed)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.follow_discover_creator(follow_req.clone(), false, cx);
+                                    })),
+                            )
+                    })),
+            )
+    }
+
+    fn render_search_top_videos_section(
+        &self,
+        rows: &[DiscoverItem],
+        limit: usize,
+        show_see_all: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        v_flex()
+            .gap_3()
+            .pt_4()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .child(format!("Videos ({})", rows.len())),
+                    )
+                    .when(show_see_all && rows.len() > limit, |row| {
+                        row.child(
+                            Button::new("search-videos-see-all")
+                                .ghost()
+                                .small()
+                                .label("See all ›")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_tab = DesktopSearchTab::Videos;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(self.render_odysee_peertube_results(rows.iter().take(limit).cloned().collect(), cx))
     }
 
     fn render_search_empty(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -4111,5 +4703,6 @@ enum DesktopTopResult {
     LibraryVideo(VideoTile),
     LibraryAlbum(AlbumTile),
     Catalog(crate::external_api::CatalogBrowseItem),
+    Creator(DiscoverCreator),
     Video(DiscoverItem),
 }

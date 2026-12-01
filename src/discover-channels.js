@@ -6,8 +6,19 @@ import { extractYoutubeVideoId, fetchYoutubeInnerTubePlayer } from './discover-p
 const YT_WEB_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 const YT_WEB_CLIENT = { clientName: 'WEB', clientVersion: '2.20250101.00.00', hl: 'en', gl: 'US' }
 const YT_VIDEOS_TAB_PARAMS = 'EgZ2aWRlb3PyBgQKAjoA'
+const YT_STREAMS_TAB_PARAMS = 'EgdzdHJlYW1z8gYECgJ6AA=='
+const YT_SHORTS_TAB_PARAMS = 'EgZzaG9ydHPyBgUKA5oBAA=='
 const TIMEOUT_MS = 12_000
 const RUMBLE_CF_MSG = 'Rumble search and channel pages are gated by a Cloudflare challenge. Paste or share any Rumble video link to play it directly.'
+
+function parseCompactCount (raw) {
+  const token = String(raw || '').trim().split(/\s+/)[0] || ''
+  const clean = token.replace(/,/g, '')
+  const m = /^(\d+(?:\.\d+)?)([KMB])?$/i.exec(clean)
+  if (!m) return null
+  const mult = m[2] ? ({ k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] || 1) : 1
+  return Math.round(Number(m[1]) * mult)
+}
 
 function safeJson (body) {
   try { return JSON.parse(asText(body)) } catch { return null }
@@ -73,11 +84,12 @@ function parseYtChannelRenderer (c, registerThumb) {
   else if (/subscriber/i.test(subCountText)) subscriberText = subCountText
   const thumbs = c?.thumbnail?.thumbnails || []
   const rawAvatar = fixUrl(thumbs[thumbs.length - 1]?.url || '')
+  const verified = Array.isArray(c?.ownerBadges) && c.ownerBadges.some(b => /VERIFIED/i.test(String(b?.metadataBadgeRenderer?.style || '')))
   return {
     id: `youtube:${cid}`, source: 'youtube', handle, name,
     url: `https://www.youtube.com/channel/${cid}`, channelId: cid,
     avatar: rawAvatar && registerThumb ? registerThumb(rawAvatar) : '',
-    subscriberText, followedAt: 0, followed: false
+    subscriberText, verified, followedAt: 0, followed: false
   }
 }
 
@@ -92,12 +104,16 @@ function parseYtVideoRenderer (v, registerThumb, fallbackCreator = null) {
   const rawThumb = fixUrl(thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`)
   const url = `https://www.youtube.com/watch?v=${vid}`
   const creatorUrl = /^UC[A-Za-z0-9_-]{20,30}$/.test(cid) ? `https://www.youtube.com/channel/${cid}` : (fallbackCreator?.url || url)
+  const viewsText = textRuns(v.shortViewCountText || v.viewCountText).trim()
+  const publishedText = textRuns(v.publishedTimeText).trim()
+  const isLive = /watching/i.test(viewsText) || (Array.isArray(v.badges) && v.badges.some(b => /LIVE/i.test(String(b?.metadataBadgeRenderer?.style || ''))))
   return {
     id: `youtube:${vid}`, source: 'youtube', kind: 'video', itemId: vid, title,
     creatorId: cid ? `youtube:${cid}` : (fallbackCreator?.id || ''), creatorName: author, creatorUrl, url,
     thumbnail: registerThumb ? registerThumb(rawThumb) : '',
     duration: parseClockToSec(textRuns(v.lengthText)),
-    publishedAt: 0, acquireId: acquireIdFor('youtube', url), audioOnly: false, music: null, inLibrary: false
+    publishedAt: 0, publishedText, viewCount: parseCompactCount(viewsText), viewsText, isLive,
+    acquireId: acquireIdFor('youtube', url), audioOnly: false, music: null, inLibrary: false
   }
 }
 
@@ -109,22 +125,32 @@ function parseYtChannelLockup (lm, registerThumb, creator) {
   const title = String(meta?.title?.content || '').trim().slice(0, 300) || vid
   const sources = lm.contentImage?.thumbnailViewModel?.image?.sources || []
   const rawThumb = fixUrl(sources[sources.length - 1]?.url || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`)
-  let durText = ''
+  let durText = '', isLive = false, viewsText = '', publishedText = ''
   for (const ov of lm.contentImage?.thumbnailViewModel?.overlays || []) {
     const badges = ov?.thumbnailBottomOverlayViewModel?.badges || ov?.thumbnailOverlayBadgeViewModel?.thumbnailBadges || []
     for (const b of badges) {
       const t = String(b?.thumbnailBadgeViewModel?.text || '').trim()
-      if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(t)) { durText = t; break }
+      if (!durText && /^\d{1,2}:\d{2}(:\d{2})?$/.test(t)) durText = t
+      if (/^live$/i.test(t)) isLive = true
     }
-    if (durText) break
   }
+  for (const row of meta?.metadata?.contentMetadataViewModel?.metadataRows || []) {
+    for (const part of row?.metadataParts || []) {
+      const txt = String(part?.text?.content || '').trim()
+      if (!viewsText && /view|watching/i.test(txt)) { viewsText = txt; if (/watching/i.test(txt)) isLive = true }
+      else if (!publishedText && /ago|streamed|premiered|scheduled/i.test(txt)) publishedText = txt
+    }
+  }
+  const parsedCount = parseCompactCount(viewsText)
   const url = `https://www.youtube.com/watch?v=${vid}`
   return {
     id: `youtube:${vid}`, source: 'youtube', kind: 'video', itemId: vid, title,
     creatorId: creator.id, creatorName: creator.name, creatorUrl: creator.url, url,
     thumbnail: registerThumb ? registerThumb(rawThumb) : '',
     duration: parseClockToSec(durText),
-    publishedAt: 0, acquireId: acquireIdFor('youtube', url), audioOnly: false, music: null, inLibrary: false
+    publishedAt: 0, publishedText, viewCount: isLive ? null : parsedCount, viewsText, isLive,
+    watchingNow: isLive ? parsedCount : null,
+    acquireId: acquireIdFor('youtube', url), audioOnly: false, music: null, inLibrary: false
   }
 }
 
@@ -183,9 +209,14 @@ function extractPageHeaderMeta (data) {
   return { bannerUrl, handle, subscriberText }
 }
 
-export async function fetchYoutubeChannelPage (rawInput, fetchBytes, registerThumb, { limit = 30, apiBase = 'https://www.youtube.com' } = {}) {
+export async function fetchYoutubeChannelPage (rawInput, fetchBytes, registerThumb, { limit = 30, apiBase = 'https://www.youtube.com', tab = '', cursor = '' } = {}) {
   const channelId = await resolveYoutubeChannelIdInnerTube(rawInput, fetchBytes, { apiBase })
-  const data = await ytPost('browse', { browseId: channelId, params: YT_VIDEOS_TAB_PARAMS }, fetchBytes, apiBase)
+  const tabKey = String(tab || '').trim().toLowerCase()
+  let params = YT_VIDEOS_TAB_PARAMS
+  if (tabKey === 'streams' || tabKey === 'live' || tabKey === 'livestreams') params = YT_STREAMS_TAB_PARAMS
+  else if (tabKey === 'shorts') params = YT_SHORTS_TAB_PARAMS
+  const reqBody = String(cursor || '').trim() ? { continuation: String(cursor).trim() } : { browseId: channelId, params }
+  const data = await ytPost('browse', reqBody, fetchBytes, apiBase)
   const meta = data?.metadata?.channelMetadataRenderer || {}
   const hdr = extractPageHeaderMeta(data)
   const vanity = String(meta.vanityChannelUrl || '')
@@ -200,23 +231,31 @@ export async function fetchYoutubeChannelPage (rawInput, fetchBytes, registerThu
     description: String(meta.description || '').trim().slice(0, 2000),
     subscriberText: hdr.subscriberText
   }
-  const tabs = data?.contents?.twoColumnBrowseResultsRenderer?.tabs || []
   const items = []
   const seen = new Set()
-  for (const tab of tabs) {
-    const grid = tab?.tabRenderer?.content?.richGridRenderer?.contents || []
+  let nextCursor = null
+  const collect = grid => {
     for (const entry of grid) {
+      const tok = String(entry?.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token || '').trim()
+      if (tok) { nextCursor = tok; continue }
       const c = entry?.richItemRenderer?.content
       const item = parseYtChannelLockup(c?.lockupViewModel, registerThumb, creator) ||
         parseYtVideoRenderer(c?.videoRenderer || c?.gridVideoRenderer, registerThumb, creator)
       if (!item || seen.has(item.itemId)) continue
       seen.add(item.itemId)
-      items.push(item)
-      if (items.length >= limit) break
+      if (items.length < limit) items.push(item)
     }
-    if (items.length) break
   }
-  return { creator, items }
+  for (const act of data?.onResponseReceivedActions || []) {
+    collect(act?.appendContinuationItemsAction?.continuationItems || [])
+  }
+  if (!items.length) {
+    for (const t of data?.contents?.twoColumnBrowseResultsRenderer?.tabs || []) {
+      collect(t?.tabRenderer?.content?.richGridRenderer?.contents || [])
+      if (items.length) break
+    }
+  }
+  return { creator, items, nextCursor, hasMore: Boolean(nextCursor), tabs: ['videos', 'streams', 'shorts'] }
 }
 
 export async function resolveRumbleVideo (rawUrl, fetchBytes, { siteOrigin = 'https://rumble.com' } = {}) {

@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "shell": {
+    "rooms": [
+      { "id": "home", "label": "Home", "testId": "nav.home" },
+      { "id": "watch", "label": "Watch", "testId": "nav.watch" },
+      { "id": "listen", "label": "Listen", "testId": "nav.listen" },
+      { "id": "discover", "label": "Discover", "testId": "nav.search" }
+    ],
+    "primaryTabsMobile": ["home", "watch", "listen"],
+    "menu": {
+      "testId": "nav.menu",
+      "label": "Menu",
+      "items": [
+        { "id": "search", "label": "Search & Discover", "testId": "nav.search" },
+        { "id": "add", "label": "Add Link", "testId": "menu.add" },
+        { "id": "downloads", "label": "Downloads & Activity", "testId": "menu.downloads" },
+        { "id": "cast", "label": "TVs & Cast", "testId": "menu.cast" },
+        { "id": "devices", "label": "Devices & Pairing", "testId": "menu.devices" },
+        { "id": "hood", "label": "Under the Hood", "testId": "library.hood" },
+        { "id": "settings", "label": "Settings & Vault", "testId": "library.settings" }
+      ]
+    },
+    "maxFloatingBottomPills": 2,
+    "maxTopBarItems": 2
+  },
+  "media": {
+    "artEndpoints": {
+      "poster": "/v1/poster/{tt}",
+      "backdrop": "/v1/backdrop/{tt}",
+      "logo": "/v1/logo/{tt}",
+      "p2pArt": "/v1/art/{hash}"
+    },
+    "invariants": {
+      "borderlessCards": true,
+      "noCornerPlayOverlayOnPosters": true,
+      "noRawFilenameInTitleHeader": true,
+      "clearLogoFallbackToTypography": true,
+      "logoNeverFallsBackToPoster": true,
+      "privateRoutingDisablesGlobalRelays": true,
+      "privateRoutingBlocksClearnetArt": true,
+      "videoPausesMusicUntilUserPlays": true,
+      "mediaDeferredRequiresCheckSources": true,
+      "copySpecificDeleteUsesArmedConfirmation": true,
+      "youtubeJobsOmitPercentProgress": true,
+      "tvOverlaysStayInTreeWithFocusRestore": true
+    }
+  },
+  "testIds": {
+    "navHome": "nav.home",
+    "navWatch": "nav.watch",
+    "navListen": "nav.listen",
+    "navSearch": "nav.search",
+    "navMenu": "nav.menu",
+    "searchField": "search.field",
+    "librarySettings": "library.settings",
+    "libraryHood": "library.hood",
+    "filtersAll": "filters.all",
+    "filtersMovies": "filters.movies",
+    "filtersSeries": "filters.series",
+    "filtersClips": "filters.clips",
+    "playerSurface": "player.surface",
+    "playerPause": "player.pause",
+    "playerBack": "player.back",
+    "playerClock": "player.clock",
+    "playerCast": "player.cast",
+    "castRemote": "cast.remote",
+    "settingsClose": "settings.close",
+    "settingsSave": "settings.save",
+    "settingsCacheMaxGb": "settings.cacheMaxGb",
+    "settingsRelayMode": "settings.relayMode"
+  }
+}

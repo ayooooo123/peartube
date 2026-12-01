@@ -5,7 +5,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -29,7 +31,8 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.ThumbHash
 import com.peartube.app.extractImdbId
-import com.peartube.app.imdbBackdropUrl
+import com.peartube.app.imdbHeroBackdropUrl
+import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
 import java.util.Locale
 
@@ -87,7 +90,56 @@ object TvImageCache {
         if (failClosed) {
             return if (base.isNotEmpty()) "$base/v1/backdrop/$tt" else ""
         }
-        return if (base.isNotEmpty()) "$base/v1/backdrop/$tt" else imdbBackdropUrl(tt).orEmpty()
+        return if (base.isNotEmpty()) "$base/v1/backdrop/$tt" else imdbHeroBackdropUrl(tt).orEmpty()
+    }
+
+    fun resolveLogoUrl(
+        imdbOrId: String?,
+        apiUrl: String?,
+        failClosed: Boolean,
+    ): String {
+        val tt = extractImdbId(imdbOrId) ?: return ""
+        val base = apiUrl?.trim()?.trimEnd('/').orEmpty()
+        if (failClosed) {
+            return if (base.isNotEmpty()) "$base/v1/logo/$tt" else ""
+        }
+        return if (base.isNotEmpty()) "$base/v1/logo/$tt" else imdbLogoUrl(tt).orEmpty()
+    }
+}
+
+@Composable
+fun TvClearLogo(
+    logoUrl: String,
+    fallbackTitle: String,
+    modifier: Modifier = Modifier,
+) {
+    val metaEpoch by ExternalDiscoveryApi.localMetaEpoch.collectAsState()
+    var image by remember(logoUrl, metaEpoch) {
+        mutableStateOf<ImageBitmap?>(if (logoUrl.isNotBlank()) ExternalImageCache.get(logoUrl) else null)
+    }
+    LaunchedEffect(logoUrl, metaEpoch) {
+        image = if (logoUrl.isNotBlank()) ExternalImageCache.load(logoUrl) else null
+    }
+    val loaded = image
+    if (loaded != null) {
+        Image(
+            bitmap = loaded,
+            contentDescription = fallbackTitle,
+            contentScale = ContentScale.Fit,
+            alignment = Alignment.CenterStart,
+            modifier = modifier.widthIn(max = 360.dp).heightIn(max = 92.dp),
+        )
+    } else {
+        Text(
+            text = fallbackTitle,
+            color = TvInk,
+            fontSize = 34.sp,
+            lineHeight = 38.sp,
+            fontWeight = FontWeight.ExtraBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier,
+        )
     }
 }
 

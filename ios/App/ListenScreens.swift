@@ -80,142 +80,314 @@ struct ListenScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 10) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
                     Text("Listen")
                         .font(.title2.weight(.bold))
                         .foregroundStyle(PTColor.ink)
-                    if hasMusic {
-                        Text(countLabel)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(PTColor.dim)
-                            .lineLimit(1)
-                    }
                     Spacer(minLength: 8)
-                    if hasMusic || savedOnly {
-                        PTChipButton(title: "Saved here", selected: savedOnly, identifier: "listen.saved") {
-                            savedOnly.toggle()
-                        }
-                    }
-                }
-
-                Picker("Listen", selection: $section) {
-                    ForEach(ListenSection.allCases) { item in
-                        Text(item.rawValue).tag(item)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("listen.picker")
-
-                if hasMusic {
-                    HStack(spacing: 8) {
-                        if let waiting = waitingPausedTrack {
-                            Button {
+                    if hasMusic {
+                        Button {
+                            if waitingPausedTrack != nil {
                                 music.togglePlayPause()
-                            } label: {
-                                Label("Resume", systemImage: "play.fill")
-                                    .lineLimit(1)
-                            }
-                            .buttonStyle(PTPrimaryButtonStyle(compact: true))
-                            .accessibilityLabel("Resume \(waiting.title)")
-                            .accessibilityIdentifier("listen.playAll")
-                        } else {
-                            Button {
+                            } else {
                                 music.playTrackList(activePlayList, startIndex: 0, sourceLabel: activeSourceLabel, shuffleOn: false)
-                            } label: {
-                                Label("Play all", systemImage: "play.fill")
-                                    .lineLimit(1)
                             }
-                            .buttonStyle(PTPrimaryButtonStyle(compact: true))
-                            .disabled(activePlayList.isEmpty)
-                            .accessibilityIdentifier("listen.playAll")
+                        } label: {
+                            Image(systemName: "play.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(PTColor.pearlInk)
+                                .frame(width: 34, height: 34)
+                                .background(PTColor.pearl, in: Circle())
                         }
+                        .buttonStyle(.plain)
+                        .disabled(activePlayList.isEmpty && waitingPausedTrack == nil)
+                        .accessibilityLabel(waitingPausedTrack != nil ? "Resume" : "Play all")
+                        .accessibilityIdentifier("listen.playAll")
 
                         Button {
                             music.playTrackList(activePlayList, startIndex: nil, sourceLabel: activeSourceLabel, shuffleOn: true)
                         } label: {
-                            Label("Shuffle", systemImage: "shuffle")
-                                .lineLimit(1)
+                            Image(systemName: "shuffle")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PTColor.ink)
+                                .frame(width: 34, height: 34)
+                                .background(PTColor.surface, in: Circle())
+                                .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
                         }
-                        .buttonStyle(PTQuietButtonStyle(compact: true))
+                        .buttonStyle(.plain)
                         .disabled(activePlayList.isEmpty)
+                        .accessibilityLabel("Shuffle")
                         .accessibilityIdentifier("listen.shuffle")
 
-                        Spacer(minLength: 0)
+                        Button {
+                            savedOnly.toggle()
+                        } label: {
+                            Image(systemName: savedOnly ? "arrow.down.circle.fill" : "arrow.down.circle")
+                                .font(.body)
+                                .foregroundStyle(savedOnly ? PTColor.brandRing : PTColor.dim)
+                                .frame(width: 34, height: 34)
+                                .background(PTColor.surface, in: Circle())
+                                .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Saved on this device")
+                        .accessibilityIdentifier("listen.saved")
+                    }
+                    PTStatusDotButton(model: model)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+
+                if hasMusic {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(ListenSection.allCases) { item in
+                                PTChipButton(
+                                    title: item.rawValue,
+                                    selected: section == item,
+                                    identifier: "listen.section.\(item.rawValue.lowercased())"
+                                ) {
+                                    section = item
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
+                    }
+                } else if !model.settings.privateRouting {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(listenDiscoverGenres, id: \.self) { genre in
+                                PTChipButton(
+                                    title: genre,
+                                    selected: model.listenDiscoverGenre == genre,
+                                    identifier: "listen.discover.genre.\(genre.lowercased())"
+                                ) {
+                                    Task { await model.loadListenDiscover(genre: genre, force: true) }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
                     }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
 
             PTDivider()
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    switch section {
-                    case .albums:
-                        if filteredAlbums.isEmpty {
-                            emptyListenState(savedOnly ? "No albums are saved on this device yet." : "No albums in your library yet.")
-                        } else {
-                            LazyVGrid(columns: twoColumns, spacing: 18) {
-                                ForEach(filteredAlbums) { album in
-                                    AlbumTileCard(album: album, model: model, music: music, width: nil, onNavigate: onNavigate)
-                                }
-                            }
-                        }
-                    case .artists:
-                        if filteredArtists.isEmpty {
-                            emptyListenState(savedOnly ? "No artists with saved albums yet." : "No artists in your library yet.")
-                        } else {
-                            LazyVGrid(columns: twoColumns, spacing: 18) {
-                                ForEach(filteredArtists) { artist in
-                                    Button { onNavigate(.artist(artist.name)) } label: {
-                                        VStack(alignment: .leading, spacing: 8) {
-                                            ArtistSleeveStack(albums: artist.albums)
-                                            Text(artist.name)
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(PTColor.ink)
-                                                .lineLimit(1)
-                                            Text(plural(artist.albums.count, "album", "albums"))
-                                                .font(.caption)
-                                                .foregroundStyle(PTColor.dim)
-                                                .lineLimit(1)
-                                        }
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    if hasMusic {
+                        switch section {
+                        case .albums:
+                            if filteredAlbums.isEmpty {
+                                emptyListenState(savedOnly ? "No albums are saved on this device yet." : "No albums in your library yet.")
+                            } else {
+                                LazyVGrid(columns: twoColumns, spacing: 18) {
+                                    ForEach(filteredAlbums) { album in
+                                        AlbumTileCard(album: album, model: model, music: music, width: nil, onNavigate: onNavigate)
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityIdentifier("listen.artist.\(artist.id)")
+                                }
+                            }
+                        case .artists:
+                            if filteredArtists.isEmpty {
+                                emptyListenState(savedOnly ? "No artists with saved albums yet." : "No artists in your library yet.")
+                            } else {
+                                LazyVGrid(columns: twoColumns, spacing: 18) {
+                                    ForEach(filteredArtists) { artist in
+                                        Button { onNavigate(.artist(artist.name)) } label: {
+                                            VStack(alignment: .leading, spacing: 8) {
+                                                ArtistSleeveStack(albums: artist.albums)
+                                                Text(artist.name)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(PTColor.ink)
+                                                    .lineLimit(1)
+                                                Text(plural(artist.albums.count, "album", "albums"))
+                                                    .font(.caption)
+                                                    .foregroundStyle(PTColor.dim)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityIdentifier("listen.artist.\(artist.id)")
+                                    }
+                                }
+                            }
+                        case .tracks:
+                            tracksToolbar
+                            if filteredTracks.isEmpty {
+                                emptyListenState(trackFilter.isEmpty ? "No tracks in your library yet." : "No tracks match \"\(trackFilter)\".")
+                            } else {
+                                let list = filteredTracks
+                                LazyVStack(spacing: 0) {
+                                    ForEach(Array(list.enumerated()), id: \.element.id) { idx, row in
+                                        ListenTrackRow(
+                                            row: row,
+                                            index: idx,
+                                            list: list,
+                                            sourceLabel: trackFilter.isEmpty ? "All tracks" : "Tracks · \(trackFilter)",
+                                            music: music,
+                                            onOpenAlbum: { onNavigate(.album(row.albumKey)) }
+                                        )
+                                        PTDivider()
+                                    }
                                 }
                             }
                         }
-                    case .tracks:
-                        if hasMusic {
-                            tracksToolbar
-                        }
-                        if filteredTracks.isEmpty {
-                            emptyListenState(trackFilter.isEmpty ? "No tracks in your library yet." : "No tracks match \"\(trackFilter)\".")
-                        } else {
-                            let list = filteredTracks
-                            LazyVStack(spacing: 0) {
-                                ForEach(Array(list.enumerated()), id: \.element.id) { idx, row in
-                                    ListenTrackRow(
-                                        row: row,
-                                        index: idx,
-                                        list: list,
-                                        sourceLabel: trackFilter.isEmpty ? "All tracks" : "Tracks · \(trackFilter)",
-                                        music: music,
-                                        onOpenAlbum: { onNavigate(.album(row.albumKey)) }
-                                    )
-                                    PTDivider()
-                                }
+                    } else if model.settings.privateRouting {
+                        emptyListenState("No music in your library yet.")
+                    }
+
+                    if !model.settings.privateRouting {
+                        listenDiscoverySection
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 120)
+            }
+            .background(PTColor.bg)
+            .task(id: model.apiBaseURL) {
+                guard model.apiBaseURL != nil else { return }
+                await model.loadListenDiscover(force: false)
+            }
+            .refreshable {
+                await model.refresh()
+                await model.loadListenDiscover(force: true)
+            }
+        }
+        .background(PTColor.bg)
+    }
+
+    private let listenDiscoverGenres = ["Featured", "Rock", "Hip-Hop", "Electronic", "Jazz", "Lo-Fi", "Ambient"]
+
+    private var listenDiscoverySection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if hasMusic {
+                PTSectionHeader(title: "Discover Music")
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(listenDiscoverGenres, id: \.self) { genre in
+                            PTChipButton(
+                                title: genre,
+                                selected: model.listenDiscoverGenre == genre,
+                                identifier: "listen.discover.genre.\(genre.lowercased())"
+                            ) {
+                                Task { await model.loadListenDiscover(genre: genre, force: true) }
                             }
                         }
                     }
                 }
-                .padding(16)
             }
-            .background(PTColor.bg)
-            .refreshable { await model.refresh() }
+
+            if model.listenDiscoverBusy && model.listenDiscoverTracks.isEmpty {
+                HStack(spacing: 10) {
+                    ProgressView().tint(PTColor.brandRing)
+                    Text("Loading \(model.listenDiscoverGenre.lowercased()) picks…")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                }
+                .padding(.vertical, 16)
+            } else if model.listenDiscoverTracks.isEmpty {
+                emptyListenState("No music recommendations available right now.")
+            } else {
+                LazyVStack(spacing: 0) {
+                    ForEach(model.listenDiscoverTracks.prefix(14)) { track in
+                        listenDiscoverRow(track)
+                        PTDivider()
+                    }
+                }
+            }
         }
-        .background(PTColor.bg)
+    }
+
+    private func listenDiscoverRow(_ track: SourceCandidate) -> some View {
+        let isSoundCloud = track.source.lowercased() == "soundcloud"
+        let sourceKind: MediaSourceKind = isSoundCloud ? .soundcloud : .youtube
+        let state = model.saveStates[track.id] ?? .idle
+        let thumbURL: URL? = {
+            guard let raw = track.thumbnail, !raw.isEmpty else { return nil }
+            if raw.hasPrefix("/") {
+                return model.apiBaseURL?.appendingPathComponent(String(raw.dropFirst()))
+            }
+            return URL(string: raw)
+        }()
+        return HStack(spacing: 12) {
+            Button {
+                Task { await model.playSourceCandidate(track, source: sourceKind, audioOnly: true) }
+            } label: {
+                HStack(spacing: 12) {
+                    Group {
+                        if let thumbURL {
+                            AsyncImage(url: thumbURL) { phase in
+                                if case .success(let img) = phase {
+                                    img.resizable().scaledToFill()
+                                } else {
+                                    PTColor.raised
+                                }
+                            }
+                        } else {
+                            ZStack {
+                                PTColor.raised
+                                Image(systemName: "music.note").foregroundStyle(PTColor.dim)
+                            }
+                        }
+                    }
+                    .frame(width: 46, height: 46)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(track.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(1)
+                        let parts = [
+                            track.displayAuthor.isEmpty ? nil : track.displayAuthor,
+                            track.length.flatMap { $0 > 0 ? clock($0 * 1000) : nil }
+                        ].compactMap { $0 }
+                        Text(parts.isEmpty ? sourceKind.label : parts.joined(separator: " · "))
+                            .font(.caption)
+                            .foregroundStyle(PTColor.dim)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.externalPlayBusy)
+
+            Menu {
+                Button("Play now", systemImage: "play.fill") {
+                    Task { await model.playSourceCandidate(track, source: sourceKind, audioOnly: true) }
+                }
+                Button(state == .saving ? "Saving…" : "Save to library", systemImage: "arrow.down.circle") {
+                    Task {
+                        if isSoundCloud {
+                            await model.mirrorSoundCloudTrack(track)
+                        } else {
+                            await model.mirrorYouTubeTrack(track)
+                        }
+                    }
+                }
+                .disabled(state == .saving)
+            } label: {
+                Group {
+                    if state == .saving {
+                        ProgressView().controlSize(.mini).tint(PTColor.brandHover)
+                    } else if case .saved = state {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(PTColor.ok)
+                    } else {
+                        Image(systemName: "ellipsis").foregroundStyle(PTColor.dim)
+                    }
+                }
+                .frame(width: 34, height: 40)
+            }
+            .accessibilityLabel("Options for \(track.title)")
+        }
+        .accessibilityIdentifier("listen.discover.\(track.id)")
     }
 
     private var tracksToolbar: some View {

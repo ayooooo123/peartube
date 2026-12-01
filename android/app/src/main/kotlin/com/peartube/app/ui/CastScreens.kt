@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
@@ -378,11 +379,14 @@ fun CastRemoteBar(model: AppModel) {
     val title = state.entry?.title?.ifBlank { session.receiverName } ?: session.receiverName
     val density = LocalDensity.current
     val upThresholdPx = remember(density) { with(density) { 40.dp.toPx() } }
+    val pillShape = RoundedCornerShape(20.dp)
     Row(
         Modifier
             .fillMaxWidth()
-            .background(CardBg)
-            .border(1.dp, Line)
+            .padding(horizontal = 14.dp, vertical = 4.dp)
+            .clip(pillShape)
+            .background(CardBg.copy(alpha = 0.94f), pillShape)
+            .border(0.5.dp, Ink.copy(alpha = 0.08f), pillShape)
             .pointerInput(upThresholdPx) {
                 var dragUp = 0f
                 var opened = false

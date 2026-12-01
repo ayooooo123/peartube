@@ -193,6 +193,7 @@ final class ParityTests: XCTestCase {
         let movie = try XCTUnwrap(fixture["movieKey"] as? String)
         let receiver = try XCTUnwrap(fixture["receiverId"] as? String)
         XCTAssertTrue(element("library.entry.\(movie)").waitForExistence(timeout: 150))
+        if !element("library.settings").exists { try tap("nav.menu") }
         try tap("library.settings")
         XCTAssertTrue(element("settings.tracker").waitForExistence(timeout: 10))
         XCTAssertEqual(element("settings.tracker").value as? String, fixture["tracker"] as? String)
@@ -264,6 +265,7 @@ final class ParityTests: XCTestCase {
         }
         defer { eventTask.cancel() }
         wait(for: [streamOpened], timeout: 15)
+        if !element("library.settings").exists { try tap("nav.menu") }
         try tap("library.settings")
         try tap("settings.save")
         XCTAssertTrue(element("library.entry.\(movie)").waitForExistence(timeout: 150), "Saving settings with an attached cast and API event subscriber must restart the node")
@@ -453,7 +455,9 @@ final class FirstRunTests: XCTestCase {
         requireApp()
         if !back.isHittable { picture.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.22)).tap() }
         back.tap()
-        requireApp(); app.buttons["library.settings"].tap()
+        requireApp()
+        if !app.buttons["library.settings"].exists { app.buttons["nav.menu"].tap() }
+        app.buttons["library.settings"].tap()
         let save = app.buttons["settings.save"]
         scrollTo(save); save.tap()
         XCTAssertTrue(closeSettings.waitForNonExistence(timeout: 10) && !app.alerts.firstMatch.exists &&

@@ -34,10 +34,7 @@ struct SleeveView: View {
         }
         .aspectRatio(1, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-        .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-        )
+        .shadow(color: .black.opacity(0.28), radius: 6, y: 3)
         .accessibilityHidden(true)
     }
 
@@ -370,7 +367,7 @@ struct PosterView: View {
     let year: String?
     var kind: TileKind? = nil
     let url: URL?
-    var cornerRadius: CGFloat = 10
+    var cornerRadius: CGFloat = PTRadius.card
 
     private var kindLabel: String { posterKindLabel(for: kind, defaultLabel: "FILM") }
 
@@ -390,10 +387,7 @@ struct PosterView: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius)
-                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
-            )
+            .shadow(color: .black.opacity(0.32), radius: 8, y: 4)
     }
 }
 

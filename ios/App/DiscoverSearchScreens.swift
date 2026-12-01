@@ -38,23 +38,7 @@ struct DiscoverScreen: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 26) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Discover")
-                        .font(.title2.weight(.bold))
-                        .foregroundStyle(PTColor.ink)
-                    Text("Browse movies and TV shows, follow YouTube, SoundCloud, and Rumble creators, or search sources and relays.")
-                        .font(.subheadline)
-                        .foregroundStyle(PTColor.dim)
-                    Button {
-                        model.openSearch()
-                    } label: {
-                        Label("Search sources & relays", systemImage: "magnifyingglass")
-                    }
-                    .buttonStyle(PTPrimaryButtonStyle())
-                    .accessibilityIdentifier("discover.searchRelays")
-                }
-
+            LazyVStack(alignment: .leading, spacing: 24) {
                 // Movies & TV Cinema Catalog
                 cinemaCatalogSection
 
@@ -190,7 +174,9 @@ struct DiscoverScreen: View {
                     }
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 120)
         }
         .background(PTColor.bg)
         .task(id: model.apiBaseURL) {
@@ -734,6 +720,55 @@ struct DiscoverScreen: View {
 
 // MARK: - Search Room
 
+private enum SearchScope: String, CaseIterable, Identifiable {
+    case all
+    case moviesAndTV
+    case videos
+    case music
+    case library
+    case streams
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "All"
+        case .moviesAndTV: return "Movies & TV"
+        case .videos: return "Videos"
+        case .music: return "Music"
+        case .library: return "Library"
+        case .streams: return "Streams"
+        }
+    }
+}
+
+private enum TopSearchMatch {
+    case libraryVideo(LibraryTile)
+    case libraryAlbum(LibraryTile)
+    case libraryTrack(TrackRow, [TrackRow], Int)
+    case catalog(CatalogItem)
+    case creator(DiscoverCreator)
+    case source(MediaSourceKind, SourceCandidate)
+
+    var uniqueKey: String {
+        switch self {
+        case .libraryVideo(let tile): return "libv:\(tile.key)"
+        case .libraryAlbum(let album): return "liba:\(album.key)"
+        case .libraryTrack(let row, _, _): return "libt:\(row.entry.key)"
+        case .catalog(let item): return "cat:\(item.imdbId)"
+        case .creator(let c): return "cr:\(c.id)"
+        case .source(let src, let item): return "src:\(src.rawValue):\(item.id)"
+        }
+    }
+}
+
+private struct RankedSourceHit: Identifiable {
+    let source: MediaSourceKind
+    let item: SourceCandidate
+    let score: Double
+    var id: String { "\(source.rawValue):\(item.id)" }
+}
+
 @MainActor
 struct SearchScreen: View {
     @ObservedObject var model: AppModel
@@ -741,14 +776,194 @@ struct SearchScreen: View {
     let onNavigate: (AppRoute) -> Void
 
     @FocusState private var fieldFocused: Bool
+    @State private var scope: SearchScope = .all
+    @State private var debounceTask: Task<Void, Never>?
+
+    private var trimmedQuery: String {
+        model.query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Single search field
+            searchBar
+
+            if !model.contextualQuery && trimmedQuery.isEmpty {
+                PTDivider()
+                emptyFindContent
+            } else if model.contextualQuery {
+                PTDivider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Button { Task { await model.openURI(model.query) } } label: {
+                            HStack {
+                                Label(isHTTPURL(model.query) ? "Identify & add link" : "Open link", systemImage: "link")
+                                Spacer()
+                                Image(systemName: "arrow.right")
+                            }
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(PTColor.pearlInk)
+                            .padding(14)
+                            .background(PTColor.pearl, in: RoundedRectangle(cornerRadius: PTRadius.control))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("search.open")
+                    }
+                    .padding(16)
+                }
+                .background(PTColor.bg)
+            } else {
+                let local = model.catalog.search(model.query)
+                scopeFilterBar(local: local)
+                PTDivider()
+                searchResultsBody(local: local)
+            }
+        }
+        .background(PTColor.bg)
+        .onChange(of: model.focusSearchTrigger) { _, _ in
+            fieldFocused = true
+        }
+        .onChange(of: model.query) { _, next in
+            debounceTask?.cancel()
+            let cleaned = next.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.isEmpty {
+                scope = .all
+                return
+            }
+            guard !model.contextualQuery, cleaned.count >= 2 else { return }
+            debounceTask = Task {
+                try? await Task.sleep(nanoseconds: 360_000_000)
+                guard !Task.isCancelled else { return }
+                let latest = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard latest == cleaned, !model.contextualQuery else { return }
+                if model.sourceSearchQuery != latest || model.catalogSearchQuery != latest {
+                    await model.searchAll(latest)
+                }
+            }
+        }
+        .onDisappear {
+            debounceTask?.cancel()
+        }
+    }
+
+    private let quickTopics = ["Music", "Tech", "Science", "Podcasts", "Gaming", "Documentary"]
+    private let threePosterCols = [
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12)
+    ]
+
+    private var emptyFindContent: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 24) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(quickTopics, id: \.self) { topic in
+                            PTChipButton(title: topic, selected: false, identifier: "find.topic.\(topic.lowercased())") {
+                                model.query = topic
+                                Task { await model.searchAll(topic) }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+
+                if !model.catalogMovies.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        PTSectionHeader(title: "Trending Movies")
+                        LazyVGrid(columns: threePosterCols, spacing: 16) {
+                            ForEach(model.catalogMovies.prefix(12)) { item in
+                                findPosterTile(item)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+
+                if !model.catalogSeries.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        PTSectionHeader(title: "Popular TV Shows")
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(alignment: .top, spacing: 12) {
+                                ForEach(model.catalogSeries.prefix(14)) { item in
+                                    findPosterTile(item)
+                                        .frame(width: 118)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
+                    .padding(.horizontal, 0)
+                }
+            }
+            .padding(.top, 12)
+            .padding(.bottom, 120)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .background(PTColor.bg)
+        .task(id: model.apiBaseURL) {
+            guard model.apiBaseURL != nil else { return }
+            await model.loadCatalogShelves(force: false)
+        }
+    }
+
+    private func findPosterTile(_ item: CatalogItem) -> some View {
+        Button {
+            onNavigate(.catalogTitle(item.imdbId, item.type))
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                PosterView(
+                    title: item.title,
+                    year: item.year.map(String.init),
+                    kind: item.isSeries ? .show : .movie,
+                    url: model.discoverImageURL(item.poster),
+                    cornerRadius: 10
+                )
+                Text(item.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PTColor.ink)
+                    .lineLimit(1)
+                if let yr = item.year {
+                    Text(item.rating.isEmpty ? "\(yr)" : "\(yr) · ★ \(item.rating)")
+                        .font(.caption2)
+                        .foregroundStyle(PTColor.dim)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if !item.isSeries {
+                Button("Play now", systemImage: "play.fill") {
+                    Task {
+                        await model.playAnyTitle(
+                            id: item.id,
+                            imdbId: item.imdbId,
+                            type: item.type,
+                            title: item.title,
+                            year: item.year
+                        )
+                    }
+                }
+            }
+            Button("Sources", systemImage: "list.bullet") {
+                model.openExternalSources(
+                    id: item.id,
+                    imdbId: item.imdbId,
+                    type: item.type,
+                    title: item.title,
+                    year: item.year
+                )
+            }
+        }
+        .accessibilityIdentifier("find.poster.\(item.imdbId)")
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(PTColor.dim)
-                TextField("Search · Blue Train", text: $model.query)
+                TextField("Search movies, music, or links", text: $model.query)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .foregroundStyle(PTColor.ink)
@@ -756,6 +971,7 @@ struct SearchScreen: View {
                     .focused($fieldFocused)
                     .accessibilityIdentifier("search.field")
                     .onSubmit {
+                        debounceTask?.cancel()
                         Task {
                             if model.contextualQuery { await model.openURI(model.query) }
                             else { await model.searchAll(model.query) }
@@ -763,7 +979,9 @@ struct SearchScreen: View {
                     }
                 if !model.query.isEmpty {
                     IconButton(title: "Clear search", icon: "xmark.circle.fill", identifier: "search.clear") {
+                        debounceTask?.cancel()
                         model.query = ""
+                        scope = .all
                     }
                     .foregroundStyle(PTColor.dim)
                 }
@@ -772,209 +990,898 @@ struct SearchScreen: View {
                 }
                 .foregroundStyle(PTColor.dim)
             }
-            .padding(.leading, 14)
-            .padding(.trailing, 4)
+            .padding(.leading, 12)
+            .padding(.trailing, 2)
             .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
             .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(fieldFocused ? PTColor.brand : PTColor.line, lineWidth: 1))
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
 
-            PTDivider()
-
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 20) {
-                    if model.contextualQuery {
-                        Button { Task { await model.openURI(model.query) } } label: {
-                            HStack {
-                                Label(isHTTPURL(model.query) ? "Identify & add link" : "Open link", systemImage: "link")
-                                Spacer()
-                                Image(systemName: "arrow.right")
-                            }
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(PTColor.bg)
-                            .padding(14)
-                            .background(PTColor.ink, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("search.open")
-                    } else if model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        emptySearchPrompt
-                    } else {
-                        let local = model.catalog.search(model.query)
-                        inYourLibrarySection(local)
-                        catalogSearchSection
-                        unifiedSearchSection
-                        fromYourSourcesSection
-                        onOtherRelaysSection
-                    }
-                }
-                .padding(16)
-            }
-            .background(PTColor.bg)
+            PTStatusDotButton(model: model)
         }
-        .background(PTColor.bg)
-        .onChange(of: model.focusSearchTrigger) { _, _ in
-            fieldFocused = true
-        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
     }
 
-    private var emptySearchPrompt: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Search your library, sources, and relays")
-                    .font(.headline)
-                    .foregroundStyle(PTColor.ink)
-                Text("Type a title, album, artist, or paste a web or PearTube link. Press Search to ask your sources and other relays.")
-                    .font(.subheadline)
-                    .foregroundStyle(PTColor.dim)
-            }
+    private func scopeFilterBar(local: LibrarySearchResults) -> some View {
+        let localCount = local.albums.count + local.tracks.count + local.moviesAndSeries.count + local.clips.count
+        let catalogCount = model.catalogSearchQuery == trimmedQuery ? model.catalogSearchItems.count : 0
+        let videoCount = sourceItems(for: [.youtube, .rumble]).count
+        let musicCount = sourceItems(for: [.soundcloud, .soulseek]).count
+        let streamsCount = unifiedHitCount + (model.globalQuery == trimmedQuery ? model.globalRows.count : 0)
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Sources")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(PTColor.dim)
-                sourceChipsRow
+        return HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(SearchScope.allCases) { tab in
+                        let badge: Int? = {
+                            switch tab {
+                            case .all: return nil
+                            case .moviesAndTV: return catalogCount > 0 ? catalogCount : nil
+                            case .videos: return videoCount > 0 ? videoCount : nil
+                            case .music: return musicCount > 0 ? musicCount : nil
+                            case .library: return localCount > 0 ? localCount : nil
+                            case .streams: return streamsCount > 0 ? streamsCount : nil
+                            }
+                        }()
+                        PTChipButton(
+                            title: tab.label,
+                            count: badge,
+                            selected: scope == tab,
+                            identifier: "search.scope.\(tab.rawValue)"
+                        ) {
+                            scope = tab
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
             }
+            if model.searchAnyBusy {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(PTColor.brandRing)
+                    .padding(.trailing, 14)
+            }
+        }
+        .padding(.bottom, 8)
+    }
 
-            if !model.catalog.artists.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Artists in your library")
-                        .font(.caption.weight(.semibold))
+    private var unifiedHitCount: Int {
+        guard model.unifiedSearchQuery == trimmedQuery, let res = model.unifiedSearchResult else { return 0 }
+        return res.peartubeHits.count + res.candidates.count
+    }
+
+    private func sourceItems(for kinds: [MediaSourceKind]) -> [RankedSourceHit] {
+        guard model.sourceSearchQuery == trimmedQuery, let resp = model.sourceSearchResponse else { return [] }
+        var out: [RankedSourceHit] = []
+        for kind in kinds where model.enabledSources.contains(kind) {
+            for (idx, item) in resp.results(for: kind).enumerated() {
+                let rel = SearchRanking.relevanceScore(query: trimmedQuery, primary: item.title, secondary: item.displayAuthor)
+                let qual = SearchRanking.mediaQualityBonus(
+                    title: item.title,
+                    author: item.displayAuthor,
+                    durationSeconds: item.length,
+                    query: trimmedQuery
+                )
+                let posDecay = Double(min(idx, 12)) * 0.8
+                out.append(RankedSourceHit(source: kind, item: item, score: rel + qual - posDecay))
+            }
+        }
+        return out.sorted { $0.score > $1.score }
+    }
+
+    private var activeCreators: [DiscoverCreator] {
+        guard model.searchCreatorsQuery == trimmedQuery else { return [] }
+        return model.searchCreators
+    }
+
+    private func isCreatorFollowed(_ creator: DiscoverCreator) -> Bool {
+        if creator.followed == true { return true }
+        let target = creator.url.lowercased()
+        return model.discoverCreators.contains { $0.url.lowercased() == target || $0.id == creator.id }
+    }
+
+    private func bestTopMatch(local: LibrarySearchResults) -> TopSearchMatch? {
+        var best: (match: TopSearchMatch, score: Double)?
+        func consider(_ match: TopSearchMatch, _ score: Double) {
+            guard score >= 42.0 else { return }
+            if let current = best, current.score >= score { return }
+            best = (match, score)
+        }
+
+        if let tile = local.moviesAndSeries.first ?? local.clips.first {
+            let rel = SearchRanking.relevanceScore(query: trimmedQuery, primary: tile.title, secondary: tile.lineText)
+            consider(.libraryVideo(tile), rel + 18.0)
+        }
+        if let album = local.albums.first {
+            let rel = SearchRanking.relevanceScore(query: trimmedQuery, primary: album.displayName, secondary: album.artist)
+            consider(.libraryAlbum(album), rel + 16.0)
+        }
+        if let track = local.tracks.first {
+            let rel = SearchRanking.relevanceScore(query: trimmedQuery, primary: track.title, secondary: track.displayArtist)
+            consider(.libraryTrack(track, local.tracks, 0), rel + 14.0)
+        }
+
+        if model.catalogSearchQuery == trimmedQuery {
+            for (idx, item) in model.catalogSearchItems.prefix(6).enumerated() {
+                let rel = SearchRanking.relevanceScore(query: trimmedQuery, primary: item.title, secondary: item.subtitleText)
+                if rel >= 65.0 {
+                    let pop = SearchRanking.catalogPopularityBonus(item: item, inLibrary: item.inLibrary)
+                    consider(.catalog(item), rel + pop - Double(idx) * 2.0)
+                }
+            }
+        }
+
+        for creator in activeCreators.prefix(5) {
+            let rel = SearchRanking.relevanceScore(query: trimmedQuery, primary: creator.displayName, secondary: creator.handle)
+            if rel >= 72.0 {
+                let bonus = SearchRanking.creatorPopularityBonus(
+                    creator: creator,
+                    followed: isCreatorFollowed(creator),
+                    query: trimmedQuery
+                )
+                consider(.creator(creator), rel + bonus)
+            }
+        }
+
+        let playableSources: [MediaSourceKind] = [.youtube, .soundcloud, .rumble]
+        for hit in sourceItems(for: playableSources).prefix(12) {
+            let sourceBoost: Double = hit.source == .youtube ? 5.0 : (hit.source == .soundcloud ? 4.0 : 2.0)
+            consider(.source(hit.source, hit.item), hit.score + sourceBoost)
+        }
+
+        return best?.match
+    }
+
+    private func searchResultsBody(local: LibrarySearchResults) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 18) {
+                switch scope {
+                case .all:
+                    allResultsContent(local: local)
+                case .moviesAndTV:
+                    catalogSearchSection(showAll: true, excludeImdbId: nil)
+                case .videos:
+                    sourceScopeSection(title: "Videos", kinds: [.youtube, .rumble])
+                case .music:
+                    sourceScopeSection(title: "Music", kinds: [.soundcloud, .soulseek])
+                case .library:
+                    inYourLibrarySection(local, showEmptyMessage: true)
+                case .streams:
+                    unifiedSearchSection(forceVisible: true)
+                    onOtherRelaysSection(forceVisible: true)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 120)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .clipped()
+        .background(PTColor.bg)
+    }
+
+    @ViewBuilder
+    private func allResultsContent(local: LibrarySearchResults) -> some View {
+        let top = bestTopMatch(local: local)
+        let catalogItems = model.catalogSearchQuery == trimmedQuery ? model.catalogSearchItems : []
+        let creators = activeCreators
+        let rankedPlayables = sourceItems(for: [.youtube, .soundcloud, .rumble])
+        let soulseekItems = model.sourceSearchQuery == trimmedQuery ? (model.sourceSearchResponse?.results(for: .soulseek) ?? []) : []
+        let hasStreams = unifiedHitCount > 0 || (model.globalQuery == trimmedQuery && !model.globalRows.isEmpty)
+        let hasAnyHit = top != nil
+            || !local.isEmpty
+            || !catalogItems.isEmpty
+            || !creators.isEmpty
+            || !rankedPlayables.isEmpty
+            || !soulseekItems.isEmpty
+            || hasStreams
+
+        let libraryBest: Double = local.isEmpty ? 0 : 90
+        let catalogBest: Double = catalogItems.first.map {
+            SearchRanking.relevanceScore(query: trimmedQuery, primary: $0.title, secondary: $0.subtitleText)
+                + SearchRanking.catalogPopularityBonus(item: $0, inLibrary: $0.inLibrary)
+        } ?? 0
+        let creatorsBest: Double = creators.first.map {
+            SearchRanking.relevanceScore(query: trimmedQuery, primary: $0.displayName, secondary: $0.handle)
+                + SearchRanking.creatorPopularityBonus(creator: $0, followed: isCreatorFollowed($0), query: trimmedQuery)
+        } ?? 0
+        let mediaBest: Double = rankedPlayables.first?.score ?? (soulseekItems.isEmpty ? 0 : 60)
+        let streamsBest: Double = hasStreams ? 55 : 0
+
+        let orderedSections = SearchRanking.rankSections(
+            libraryBest: libraryBest,
+            catalogBest: catalogBest,
+            creatorsBest: creatorsBest,
+            mediaBest: mediaBest,
+            streamsBest: streamsBest
+        )
+
+        let excludedImdb: String? = {
+            if case .catalog(let item) = top { return item.imdbId }
+            return nil
+        }()
+        let excludedCreatorId: String? = {
+            if case .creator(let c) = top { return c.id }
+            return nil
+        }()
+        let excludedSourceKey: String? = {
+            if case .source(let src, let item) = top { return "\(src.rawValue):\(item.id)" }
+            return nil
+        }()
+
+        if let top {
+            topResultCard(top)
+        }
+
+        ForEach(orderedSections, id: \.self) { sec in
+            switch sec {
+            case .library:
+                if !local.isEmpty {
+                    inYourLibrarySection(local, showEmptyMessage: false)
+                }
+            case .catalog:
+                if !catalogItems.isEmpty {
+                    catalogSearchSection(showAll: false, excludeImdbId: excludedImdb)
+                }
+            case .creators:
+                let remainingCreators = creators.filter { $0.id != excludedCreatorId }
+                if !remainingCreators.isEmpty {
+                    creatorsSearchSection(remainingCreators)
+                }
+            case .media:
+                let remainingPlayables = rankedPlayables.filter { $0.id != excludedSourceKey }
+                if !remainingPlayables.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Videos & Music")
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(PTColor.ink)
+                            Spacer()
+                            if remainingPlayables.count > 10 {
+                                Button("See all") { scope = .videos }
+                                    .buttonStyle(PTQuietButtonStyle(compact: true))
+                            }
+                        }
+                        ForEach(remainingPlayables.prefix(10)) { hit in
+                            sourceCard(source: hit.source, item: hit.item)
+                        }
+                    }
+                }
+                if !soulseekItems.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Soulseek Albums")
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(PTColor.ink)
+                            Spacer()
+                            Button("See all") { scope = .music }
+                                .buttonStyle(PTQuietButtonStyle(compact: true))
+                        }
+                        ForEach(SoulseekAlbumGroup.group(soulseekItems).prefix(4)) { group in
+                            soulseekGroupCard(group)
+                        }
+                    }
+                }
+            case .streams:
+                if unifiedHitCount > 0 {
+                    unifiedSearchSection(forceVisible: false)
+                }
+                if model.globalQuery == trimmedQuery && !model.globalRows.isEmpty {
+                    onOtherRelaysSection(forceVisible: false)
+                }
+            }
+        }
+
+        if !hasAnyHit {
+            if model.searchAnyBusy || trimmedQuery.count < 2 {
+                HStack(spacing: 10) {
+                    if model.searchAnyBusy {
+                        ProgressView().tint(PTColor.brand)
+                    }
+                    Text(trimmedQuery.count < 2 ? "Type at least 2 characters to search." : "Finding best matches for \"\(trimmedQuery)\"…")
+                        .font(.subheadline)
                         .foregroundStyle(PTColor.dim)
-                    ScrollView(.horizontal, showsIndicators: false) {
+                }
+                .padding(.vertical, 24)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No matches for \"\(trimmedQuery)\"")
+                        .font(.headline)
+                        .foregroundStyle(PTColor.ink)
+                    Text("Try a different title, artist, or paste a direct link.")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                }
+                .padding(.vertical, 16)
+            }
+        }
+
+        quietSourceNoticesFooter
+    }
+
+    // MARK: - Top Result Hero Card
+
+    @ViewBuilder
+    private func topResultCard(_ match: TopSearchMatch) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("TOP RESULT")
+                .font(.caption2.weight(.bold))
+                .tracking(1.0)
+                .foregroundStyle(PTColor.brandRing)
+
+            switch match {
+            case .libraryVideo(let tile):
+                let entry = tile.kind == .show ? model.seriesNext(tile.items.map(\.entry)) : tile.firstEntry
+                HStack(spacing: 14) {
+                    PosterView(title: tile.title, year: tile.year, kind: tile.kind, url: model.posterURL(imdb: tile.imdb), cornerRadius: 8)
+                        .frame(width: 64)
+                    VStack(alignment: .leading, spacing: 5) {
+                        badgePill("In your library", tint: PTColor.ok)
+                        Text(tile.title)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(2)
+                        Text(tile.lineText)
+                            .font(.caption)
+                            .foregroundStyle(PTColor.dim)
+                            .lineLimit(1)
                         HStack(spacing: 8) {
-                            ForEach(model.catalog.artists.prefix(8)) { artist in
-                                PTChipButton(title: artist.name) {
-                                    model.query = artist.name
-                                    Task { await model.searchAll(artist.name) }
+                            if let entry, !entry.locked {
+                                Button { model.play(entry) } label: {
+                                    Label("Play", systemImage: "play.fill")
+                                }
+                                .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                            }
+                            Button("Details") { onNavigate(.title(tile.key)) }
+                                .buttonStyle(PTQuietButtonStyle(compact: true))
+                        }
+                        .padding(.top, 2)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(14)
+                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+
+            case .libraryAlbum(let album):
+                HStack(spacing: 14) {
+                    SleeveView(hue: album.hue, seed: album.seed, monogram: album.monogramText, cornerRadius: 10)
+                        .frame(width: 68, height: 68)
+                    VStack(alignment: .leading, spacing: 5) {
+                        badgePill("Album · In your library", tint: PTColor.ok)
+                        Text(album.displayName)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(2)
+                        Text(album.artist.isEmpty ? album.lineText : "\(album.artist) · \(album.lineText)")
+                            .font(.caption)
+                            .foregroundStyle(PTColor.dim)
+                            .lineLimit(1)
+                        Button { onNavigate(.album(album.key)) } label: {
+                            Label("Open Album", systemImage: "play.fill")
+                        }
+                        .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                        .padding(.top, 2)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(14)
+                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+
+            case .libraryTrack(let row, let list, let idx):
+                HStack(spacing: 14) {
+                    SleeveView(hue: row.hue, seed: row.seed, monogram: row.monogramText, cornerRadius: 10)
+                        .frame(width: 64, height: 64)
+                    VStack(alignment: .leading, spacing: 5) {
+                        badgePill("Track · In your library", tint: PTColor.ok)
+                        Text(row.title)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(2)
+                        Text("\(row.displayArtist) · \(row.albumTitle)")
+                            .font(.caption)
+                            .foregroundStyle(PTColor.dim)
+                            .lineLimit(1)
+                        Button {
+                            music.playTrackList(list, startIndex: idx, sourceLabel: "Search · \(model.query)")
+                        } label: {
+                            Label("Play", systemImage: "play.fill")
+                        }
+                        .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                        .padding(.top, 2)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(14)
+                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+
+            case .catalog(let item):
+                HStack(spacing: 14) {
+                    PosterView(
+                        title: item.title,
+                        year: item.year.map(String.init),
+                        kind: item.isSeries ? .show : .movie,
+                        url: model.discoverImageURL(item.poster),
+                        cornerRadius: 8
+                    )
+                    .frame(width: 68)
+                    VStack(alignment: .leading, spacing: 5) {
+                        badgePill(item.isSeries ? "Series" : "Movie", tint: PTColor.brandRing)
+                        Text(item.title)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(2)
+                        if !item.subtitleText.isEmpty {
+                            Text(item.subtitleText)
+                                .font(.caption)
+                                .foregroundStyle(PTColor.dim)
+                                .lineLimit(1)
+                        }
+                        HStack(spacing: 8) {
+                            if item.isSeries {
+                                Button {
+                                    onNavigate(.catalogTitle(item.imdbId, item.type))
+                                } label: {
+                                    Label("Episodes", systemImage: "tv")
+                                }
+                                .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                            } else {
+                                Button {
+                                    Task {
+                                        await model.playAnyTitle(
+                                            id: item.id,
+                                            imdbId: item.imdbId,
+                                            type: item.type,
+                                            title: item.title,
+                                            year: item.year
+                                        )
+                                    }
+                                } label: {
+                                    Label("Play", systemImage: "play.fill")
+                                }
+                                .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                                .disabled(model.externalPlayBusy)
+
+                                Button("Sources") {
+                                    model.openExternalSources(
+                                        id: item.id,
+                                        imdbId: item.imdbId,
+                                        type: item.type,
+                                        title: item.title,
+                                        year: item.year
+                                    )
+                                }
+                                .buttonStyle(PTQuietButtonStyle(compact: true))
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(14)
+                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                .onTapGesture {
+                    onNavigate(.catalogTitle(item.imdbId, item.type))
+                }
+
+            case .creator(let creator):
+                let followed = isCreatorFollowed(creator)
+                HStack(spacing: 14) {
+                    creatorAvatar(creator, size: 62)
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            badgePill(creator.sourceBadge, tint: PTColor.brandRing)
+                            if creator.verified {
+                                Image(systemName: "checkmark.seal.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(PTColor.ok)
+                            }
+                        }
+                        Text(creator.displayName)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(1)
+                        let subLine = [creator.handle.isEmpty ? nil : creator.handle, creator.subscriberText.isEmpty ? nil : creator.subscriberText]
+                            .compactMap { $0 }
+                            .joined(separator: " · ")
+                        if !subLine.isEmpty {
+                            Text(subLine)
+                                .font(.caption)
+                                .foregroundStyle(PTColor.dim)
+                                .lineLimit(1)
+                        }
+                        HStack(spacing: 8) {
+                            Button("Browse") {
+                                onNavigate(.creatorChannel(
+                                    url: creator.url,
+                                    source: creator.source,
+                                    name: creator.displayName,
+                                    creatorId: creator.id
+                                ))
+                            }
+                            .buttonStyle(PTPrimaryButtonStyle(compact: true))
+
+                            Button(followed ? "Following" : "Follow") {
+                                Task {
+                                    if followed {
+                                        await model.unfollowDiscoverCreator(id: creator.id)
+                                    } else {
+                                        _ = await model.followDiscoverCreator(url: creator.url, name: creator.displayName)
+                                    }
                                 }
                             }
+                            .buttonStyle(PTQuietButtonStyle(compact: true))
                         }
+                        .padding(.top, 2)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(14)
+                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                .onTapGesture {
+                    onNavigate(.creatorChannel(
+                        url: creator.url,
+                        source: creator.source,
+                        name: creator.displayName,
+                        creatorId: creator.id
+                    ))
+                }
+
+            case .source(let source, let item):
+                let audioOnly = source == .soundcloud
+                let stateKey = source == .rumble ? "\(item.id):video" : item.id
+                let saveState = model.saveStates[stateKey] ?? .idle
+                HStack(spacing: 14) {
+                    sourceThumb(item.thumbnail, width: 96, height: 64)
+                    VStack(alignment: .leading, spacing: 5) {
+                        badgePill(source.label, tint: sourceTint(source))
+                        Text(item.title)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(2)
+                        Text(mediaMetaLine(author: item.displayAuthor, duration: item.length, extra: ""))
+                            .font(.caption)
+                            .foregroundStyle(PTColor.dim)
+                            .lineLimit(1)
+                        HStack(spacing: 8) {
+                            Button {
+                                Task { await model.playSourceCandidate(item, source: source, audioOnly: audioOnly) }
+                            } label: {
+                                Label("Play", systemImage: "play.fill")
+                            }
+                            .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                            .disabled(model.externalPlayBusy)
+
+                            Button {
+                                Task {
+                                    switch source {
+                                    case .youtube: await model.mirrorYouTubeTrack(item)
+                                    case .soundcloud: await model.mirrorSoundCloudTrack(item)
+                                    case .rumble: await model.mirrorRumbleItem(item, audio: false)
+                                    case .soulseek: break
+                                    }
+                                }
+                            } label: {
+                                saveButtonLabel("Save", state: saveState)
+                            }
+                            .buttonStyle(PTQuietButtonStyle(compact: true))
+                            .disabled(saveState == .saving)
+                        }
+                        .padding(.top, 2)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(14)
+                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+            }
+        }
+        .accessibilityIdentifier("search.topResult")
+    }
+
+    private func creatorsSearchSection(_ creators: [DiscoverCreator]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Creators & Channels")
+                .font(.title3.weight(.bold))
+                .foregroundStyle(PTColor.ink)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(creators.prefix(8)) { creator in
+                        let followed = isCreatorFollowed(creator)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button {
+                                onNavigate(.creatorChannel(
+                                    url: creator.url,
+                                    source: creator.source,
+                                    name: creator.displayName,
+                                    creatorId: creator.id
+                                ))
+                            } label: {
+                                HStack(spacing: 10) {
+                                    creatorAvatar(creator, size: 42)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 4) {
+                                            Text(creator.displayName)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(PTColor.ink)
+                                                .lineLimit(1)
+                                            if creator.verified {
+                                                Image(systemName: "checkmark.seal.fill")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(PTColor.ok)
+                                            }
+                                        }
+                                        Text(creator.subscriberText.isEmpty ? creator.sourceBadge : "\(creator.sourceBadge) · \(creator.subscriberText)")
+                                            .font(.caption2)
+                                            .foregroundStyle(PTColor.dim)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Button(followed ? "Following" : "Follow") {
+                                Task {
+                                    if followed {
+                                        await model.unfollowDiscoverCreator(id: creator.id)
+                                    } else {
+                                        _ = await model.followDiscoverCreator(url: creator.url, name: creator.displayName)
+                                    }
+                                }
+                            }
+                            .buttonStyle(PTQuietButtonStyle(compact: true))
+                        }
+                        .padding(12)
+                        .frame(width: 210, alignment: .leading)
+                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
                     }
                 }
             }
         }
-        .padding(.vertical, 12)
     }
 
-    private var sourceChipsRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+    @ViewBuilder
+    private func creatorAvatar(_ creator: DiscoverCreator, size: CGFloat) -> some View {
+        if let url = model.discoverImageURL(creator.avatar) {
+            AsyncImage(url: url) { phase in
+                if case .success(let img) = phase {
+                    img.resizable().scaledToFill()
+                } else {
+                    creatorAvatarFallback(creator)
+                }
+            }
+            .frame(width: size, height: size)
+            .clipShape(Circle())
+        } else {
+            creatorAvatarFallback(creator)
+                .frame(width: size, height: size)
+                .clipShape(Circle())
+        }
+    }
+
+    private func creatorAvatarFallback(_ creator: DiscoverCreator) -> some View {
+        ZStack {
+            PTColor.raised
+            Text(String(creator.displayName.prefix(1)).uppercased())
+                .font(.headline.weight(.bold))
+                .foregroundStyle(PTColor.brandRing)
+        }
+    }
+
+    private func badgePill(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.14), in: Capsule())
+    }
+
+    private func sourceTint(_ source: MediaSourceKind) -> Color {
+        switch source {
+        case .youtube: return PTColor.sourceYoutube
+        case .soundcloud: return PTColor.sourceSoundCloud
+        case .rumble: return PTColor.sourceRumble
+        case .soulseek: return PTColor.brandRing
+        }
+    }
+
+    @ViewBuilder
+    private var quietSourceNoticesFooter: some View {
+        if model.sourceSearchQuery == trimmedQuery, let resp = model.sourceSearchResponse, !resp.errors.isEmpty {
+            let needsSoulseekSetup = resp.errors[MediaSourceKind.soulseek.rawValue]?.localizedCaseInsensitiveContains("config") == true
+            let otherCount = resp.errors.filter { $0.key != MediaSourceKind.soulseek.rawValue }.count
+            HStack(spacing: 10) {
+                Image(systemName: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(PTColor.dim)
+                if needsSoulseekSetup && otherCount == 0 {
+                    Text("Soulseek is not set up on this device.")
+                        .font(.caption)
+                        .foregroundStyle(PTColor.dim)
+                } else {
+                    Text("\(plural(resp.errors.count, "source", "sources")) could not be reached.")
+                        .font(.caption)
+                        .foregroundStyle(PTColor.dim)
+                }
+                Spacer()
+                if needsSoulseekSetup {
+                    Button("Settings") { model.showSettings = true }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PTColor.brandRing)
+                }
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    // MARK: - Scoped Videos / Music Views
+
+    @ViewBuilder
+    private func sourceScopeSection(title: String, kinds: [MediaSourceKind]) -> some View {
+        let items = sourceItems(for: kinds)
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                ForEach(MediaSourceKind.allCases) { source in
+                ForEach(kinds) { src in
                     let count: Int? = {
-                        guard model.sourceSearchQuery == model.query.trimmingCharacters(in: .whitespacesAndNewlines),
-                              let resp = model.sourceSearchResponse else { return nil }
-                        let n = resp.results(for: source).count
+                        guard model.sourceSearchQuery == trimmedQuery, let resp = model.sourceSearchResponse else { return nil }
+                        let n = resp.results(for: src).count
                         return n > 0 ? n : nil
                     }()
                     PTChipButton(
-                        title: source.label,
+                        title: src.label,
                         count: count,
-                        selected: model.enabledSources.contains(source),
-                        identifier: "search.source.\(source.rawValue)"
+                        selected: model.enabledSources.contains(src),
+                        identifier: "search.source.\(src.rawValue)"
                     ) {
-                        model.toggleSource(source)
+                        model.toggleSource(src)
+                        if model.enabledSources.contains(src), trimmedQuery.count >= 2 {
+                            Task { await model.searchSources(trimmedQuery) }
+                        }
                     }
                 }
+                Spacer()
             }
+
+            if kinds.contains(.soulseek),
+               model.sourceSearchQuery == trimmedQuery,
+               let slsk = model.sourceSearchResponse?.results(for: .soulseek),
+               !slsk.isEmpty {
+                ForEach(SoulseekAlbumGroup.group(slsk).prefix(20)) { group in
+                    soulseekGroupCard(group)
+                }
+            }
+
+            let nonSoulseek = items.filter { $0.source != .soulseek }
+            if !nonSoulseek.isEmpty {
+                ForEach(nonSoulseek.prefix(30)) { hit in
+                    sourceCard(source: hit.source, item: hit.item)
+                }
+            } else if model.sourceSearchBusy {
+                HStack(spacing: 8) {
+                    ProgressView().tint(PTColor.brand)
+                    Text("Searching \(title.lowercased())…")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                }
+                .padding(.vertical, 12)
+            } else if items.isEmpty {
+                Text("No \(title.lowercased()) matched \"\(trimmedQuery)\".")
+                    .font(.subheadline)
+                    .foregroundStyle(PTColor.dim)
+                    .padding(.vertical, 8)
+            }
+
+            quietSourceNoticesFooter
+        }
+    }
+
+    @ViewBuilder
+    private func sourceCard(source: MediaSourceKind, item: SourceCandidate) -> some View {
+        switch source {
+        case .youtube: youtubeCard(item)
+        case .soundcloud: soundcloudCard(item)
+        case .rumble: rumbleCard(item)
+        case .soulseek: EmptyView()
         }
     }
 
     // MARK: - In your library
 
     @ViewBuilder
-    private func inYourLibrarySection(_ results: LibrarySearchResults) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            PTSectionHeader(title: "In your library")
+    private func inYourLibrarySection(_ results: LibrarySearchResults, showEmptyMessage: Bool) -> some View {
+        if !results.isEmpty || showEmptyMessage {
+            VStack(alignment: .leading, spacing: 14) {
+                PTSectionHeader(title: "In your library")
 
-            if results.isEmpty {
-                Text("Nothing in your library matches \"\(model.query.trimmingCharacters(in: .whitespacesAndNewlines))\".")
-                    .font(.subheadline)
-                    .foregroundStyle(PTColor.dim)
-            } else {
-                if !results.albums.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Albums").font(.caption.weight(.semibold)).foregroundStyle(PTColor.dim)
-                        ForEach(results.albums) { album in
-                            Button { onNavigate(.album(album.key)) } label: {
-                                HStack(spacing: 12) {
-                                    SleeveView(hue: album.hue, seed: album.seed, monogram: album.monogramText, cornerRadius: 8)
-                                        .frame(width: 46, height: 46)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(album.displayName).font(.subheadline.weight(.semibold)).foregroundStyle(PTColor.ink).lineLimit(1)
-                                        Text("\(album.artist.isEmpty ? "Unknown artist" : album.artist) · \(album.lineText)")
-                                            .font(.caption).foregroundStyle(PTColor.dim).lineLimit(1)
-                                    }
-                                    Spacer()
-                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(PTColor.dim)
-                                }
-                                .padding(.vertical, 8)
-                            }
-                            .buttonStyle(.plain)
-                            PTDivider()
-                        }
-                    }
-                }
-
-                if !results.tracks.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Tracks").font(.caption.weight(.semibold)).foregroundStyle(PTColor.dim)
-                        ForEach(Array(results.tracks.prefix(20).enumerated()), id: \.element.id) { idx, row in
-                            let isCurrent = music.isCurrentTrack(row.entry.key)
-                            HStack(spacing: 12) {
-                                Button {
-                                    if isCurrent { music.togglePlayPause() }
-                                    else { music.playTrackList(results.tracks, startIndex: idx, sourceLabel: "Search · \(model.query)") }
-                                } label: {
+                if results.isEmpty {
+                    Text("Nothing in your library matches \"\(trimmedQuery)\".")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                } else {
+                    if !results.albums.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Albums").font(.caption.weight(.semibold)).foregroundStyle(PTColor.dim)
+                            ForEach(results.albums) { album in
+                                Button { onNavigate(.album(album.key)) } label: {
                                     HStack(spacing: 12) {
-                                        SleeveView(hue: row.hue, seed: row.seed, monogram: row.monogramText, cornerRadius: 6)
-                                            .frame(width: 40, height: 40)
+                                        SleeveView(hue: album.hue, seed: album.seed, monogram: album.monogramText, cornerRadius: 8)
+                                            .frame(width: 46, height: 46)
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(row.title)
-                                                .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                                                .foregroundStyle(isCurrent ? PTColor.brandRing : PTColor.ink)
-                                                .lineLimit(1)
-                                            Text("\(row.displayArtist) · \(row.albumTitle)")
+                                            Text(album.displayName).font(.subheadline.weight(.semibold)).foregroundStyle(PTColor.ink).lineLimit(1)
+                                            Text("\(album.artist.isEmpty ? "Unknown artist" : album.artist) · \(album.lineText)")
                                                 .font(.caption).foregroundStyle(PTColor.dim).lineLimit(1)
                                         }
                                         Spacer()
-                                        if isCurrent {
-                                            Image(systemName: music.isPlaying ? "waveform" : "pause.fill")
-                                                .font(.caption).foregroundStyle(PTColor.brand)
-                                        }
+                                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(PTColor.dim)
                                     }
                                     .padding(.vertical, 8)
                                 }
                                 .buttonStyle(.plain)
-                                Menu {
-                                    Button("Play next", systemImage: "text.insert") { music.playNext([row], sourceLabel: row.albumTitle) }
-                                    Button("Play last", systemImage: "text.append") { music.playLast([row], sourceLabel: row.albumTitle) }
-                                    Button("Open album", systemImage: "square.stack") { onNavigate(.album(row.albumKey)) }
-                                } label: {
-                                    Image(systemName: "ellipsis").foregroundStyle(PTColor.dim).frame(width: 34, height: 40)
-                                }
+                                PTDivider()
                             }
-                            PTDivider()
                         }
                     }
-                }
 
-                if !results.moviesAndSeries.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Movies and series").font(.caption.weight(.semibold)).foregroundStyle(PTColor.dim)
-                        ForEach(results.moviesAndSeries) { tile in
-                            searchVideoRow(tile)
-                            PTDivider()
+                    if !results.tracks.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Tracks").font(.caption.weight(.semibold)).foregroundStyle(PTColor.dim)
+                            ForEach(Array(results.tracks.prefix(20).enumerated()), id: \.element.id) { idx, row in
+                                let isCurrent = music.isCurrentTrack(row.entry.key)
+                                HStack(spacing: 12) {
+                                    Button {
+                                        if isCurrent { music.togglePlayPause() }
+                                        else { music.playTrackList(results.tracks, startIndex: idx, sourceLabel: "Search · \(model.query)") }
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            SleeveView(hue: row.hue, seed: row.seed, monogram: row.monogramText, cornerRadius: 6)
+                                                .frame(width: 40, height: 40)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(row.title)
+                                                    .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                                    .foregroundStyle(isCurrent ? PTColor.brandRing : PTColor.ink)
+                                                    .lineLimit(1)
+                                                Text("\(row.displayArtist) · \(row.albumTitle)")
+                                                    .font(.caption).foregroundStyle(PTColor.dim).lineLimit(1)
+                                            }
+                                            Spacer()
+                                            if isCurrent {
+                                                Image(systemName: music.isPlaying ? "waveform" : "pause.fill")
+                                                    .font(.caption).foregroundStyle(PTColor.brand)
+                                            }
+                                        }
+                                        .padding(.vertical, 8)
+                                    }
+                                    .buttonStyle(.plain)
+                                    Menu {
+                                        Button("Play next", systemImage: "text.insert") { music.playNext([row], sourceLabel: row.albumTitle) }
+                                        Button("Play last", systemImage: "text.append") { music.playLast([row], sourceLabel: row.albumTitle) }
+                                        Button("Open album", systemImage: "square.stack") { onNavigate(.album(row.albumKey)) }
+                                    } label: {
+                                        Image(systemName: "ellipsis").foregroundStyle(PTColor.dim).frame(width: 34, height: 40)
+                                    }
+                                }
+                                PTDivider()
+                            }
                         }
                     }
-                }
 
-                if !results.clips.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Clips").font(.caption.weight(.semibold)).foregroundStyle(PTColor.dim)
-                        ForEach(results.clips) { tile in
-                            searchVideoRow(tile)
-                            PTDivider()
+                    if !results.moviesAndSeries.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Movies and series").font(.caption.weight(.semibold)).foregroundStyle(PTColor.dim)
+                            ForEach(results.moviesAndSeries) { tile in
+                                searchVideoRow(tile)
+                                PTDivider()
+                            }
+                        }
+                    }
+
+                    if !results.clips.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Clips").font(.caption.weight(.semibold)).foregroundStyle(PTColor.dim)
+                            ForEach(results.clips) { tile in
+                                searchVideoRow(tile)
+                                PTDivider()
+                            }
                         }
                     }
                 }
@@ -1021,43 +1928,47 @@ struct SearchScreen: View {
 
     // MARK: - Movies & TV Catalog Search
 
-    private var catalogSearchSection: some View {
-        let typed = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let asked = model.catalogSearchQuery == typed
+    @ViewBuilder
+    private func catalogSearchSection(showAll: Bool, excludeImdbId: String?) -> some View {
+        let asked = model.catalogSearchQuery == trimmedQuery
+        let filtered = asked ? model.catalogSearchItems.filter { $0.imdbId != excludeImdbId } : []
+        let shown = showAll ? filtered : Array(filtered.prefix(4))
 
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Movies & TV")
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(PTColor.ink)
-                Spacer()
-                if typed.count >= 2 && !asked {
-                    Button("Search catalog") {
-                        Task { await model.searchCatalog(typed) }
-                    }
-                    .buttonStyle(PTQuietButtonStyle(compact: true))
-                    .accessibilityIdentifier("search.askCatalog")
-                }
-            }
-
-            if asked && !model.catalogSearchItems.isEmpty {
-                VStack(spacing: 0) {
-                    ForEach(model.catalogSearchItems) { item in
-                        catalogSearchRow(item)
-                        PTDivider()
+        if !shown.isEmpty || showAll {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Movies & TV")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(PTColor.ink)
+                    Spacer()
+                    if !showAll && filtered.count > 4 {
+                        Button("See all") { scope = .moviesAndTV }
+                            .buttonStyle(PTQuietButtonStyle(compact: true))
                     }
                 }
-            } else if asked {
-                Text("No matching movies or shows found in the catalog.")
-                    .font(.subheadline)
-                    .foregroundStyle(PTColor.dim)
-            } else {
-                Text("Press Search to find movies and series to play from PearTube or configured streaming providers.")
-                    .font(.subheadline)
-                    .foregroundStyle(PTColor.dim)
+
+                if !shown.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(shown) { item in
+                            catalogSearchRow(item)
+                            PTDivider()
+                        }
+                    }
+                } else if model.catalogSearchBusy {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(PTColor.brand)
+                        Text("Searching movies & series…")
+                            .font(.subheadline)
+                            .foregroundStyle(PTColor.dim)
+                    }
+                    .padding(.vertical, 8)
+                } else {
+                    Text("No movies or series matched \"\(trimmedQuery)\".")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                }
             }
         }
-        .padding(.top, 4)
     }
 
     private func catalogSearchRow(_ item: CatalogItem) -> some View {
@@ -1100,14 +2011,35 @@ struct SearchScreen: View {
             }
             .buttonStyle(.plain)
 
-            if item.isSeries {
-                Button("Episodes") {
-                    onNavigate(.catalogTitle(item.imdbId, item.type))
+            Menu {
+                if item.isSeries {
+                    Button("Browse episodes", systemImage: "tv") {
+                        onNavigate(.catalogTitle(item.imdbId, item.type))
+                    }
+                    Button("Play from S01E01", systemImage: "play.fill") {
+                        Task {
+                            await model.startCatalogSeriesQueue(
+                                imdbId: item.imdbId,
+                                title: item.title,
+                                year: item.year,
+                                shuffle: false
+                            )
+                        }
+                    }
+                } else {
+                    Button("Play now", systemImage: "play.fill") {
+                        Task {
+                            await model.playAnyTitle(
+                                id: item.id,
+                                imdbId: item.imdbId,
+                                type: item.type,
+                                title: item.title,
+                                year: item.year
+                            )
+                        }
+                    }
                 }
-                .buttonStyle(PTQuietButtonStyle(compact: true))
-                .accessibilityIdentifier("search.catalog.episodes.\(item.imdbId)")
-            } else {
-                Button("Sources") {
+                Button("Choose source", systemImage: "list.bullet") {
                     model.openExternalSources(
                         id: item.id,
                         imdbId: item.imdbId,
@@ -1116,24 +2048,13 @@ struct SearchScreen: View {
                         year: item.year
                     )
                 }
-                .buttonStyle(PTQuietButtonStyle(compact: true))
-                .accessibilityIdentifier("search.catalog.sources.\(item.imdbId)")
-
-                Button("Play") {
-                    Task {
-                        await model.playAnyTitle(
-                            id: item.id,
-                            imdbId: item.imdbId,
-                            type: item.type,
-                            title: item.title,
-                            year: item.year
-                        )
-                    }
-                }
-                .buttonStyle(PTPrimaryButtonStyle(compact: true))
-                .disabled(model.externalPlayBusy)
-                .accessibilityIdentifier("search.catalog.play.\(item.imdbId)")
+            } label: {
+                Image(systemName: "ellipsis")
+                    .foregroundStyle(PTColor.dim)
+                    .frame(width: 34, height: 40)
             }
+            .accessibilityLabel("Options for \(item.title)")
+            .accessibilityIdentifier(item.isSeries ? "search.catalog.episodes.\(item.imdbId)" : "search.catalog.play.\(item.imdbId)")
         }
         .contextMenu {
             if item.isSeries {
@@ -1186,282 +2107,125 @@ struct SearchScreen: View {
 
     // MARK: - Unified Streams & Magnets
 
-    private var unifiedSearchSection: some View {
-        let typed = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
+    @ViewBuilder
+    private func unifiedSearchSection(forceVisible: Bool) -> some View {
+        let typed = trimmedQuery
         let asked = model.unifiedSearchQuery == typed
+        let hasUnifiedHits: Bool = {
+            guard asked, let res = model.unifiedSearchResult else { return false }
+            return !res.peartubeHits.isEmpty || !res.candidates.isEmpty
+        }()
 
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Streams & Magnets")
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(PTColor.ink)
-                Spacer()
-                if typed.count >= 2 && (!asked || !model.unifiedSearchBusy) {
-                    Button(asked ? "Search again" : "Search") {
-                        Task { await model.searchUnifiedStreams(typed) }
-                    }
-                    .buttonStyle(PTQuietButtonStyle(compact: true))
-                    .accessibilityIdentifier("search.askUnified")
-                }
-            }
-
-            if !asked {
-                Text("Press Search to find PearTube P2P streams, magnet links, and external releases for movies, shows, or episodes.")
-                    .font(.subheadline)
-                    .foregroundStyle(PTColor.dim)
-            } else if model.unifiedSearchBusy && model.unifiedSearchResult == nil {
-                HStack(spacing: 8) {
-                    ProgressView().tint(PTColor.brand)
-                    Text("Searching streams & magnets…")
-                        .font(.subheadline)
-                        .foregroundStyle(PTColor.dim)
-                }
-                .padding(.vertical, 6)
-            } else if let err = model.unifiedSearchError, !err.isEmpty {
-                Text(err)
-                    .font(.subheadline)
-                    .foregroundStyle(PTColor.bad)
-            } else if let res = model.unifiedSearchResult {
-                if res.counts.peartube > 0 || res.counts.p2pMagnets > 0 || res.counts.externalIndexers > 0 {
-                    Text("\(plural(res.counts.peartube, "PearTube hit", "PearTube hits")) · \(plural(res.counts.p2pMagnets, "P2P magnet", "P2P magnets")) · \(plural(res.counts.externalIndexers, "indexer release", "indexer releases"))")
-                        .font(.caption)
-                        .foregroundStyle(PTColor.dim)
-                        .accessibilityIdentifier("search.unified.counts")
-                }
-
-                let extraWarnings = res.warnings.filter { w in
-                    !w.isEmpty && !res.errors.contains { !$0.message.isEmpty && w.contains($0.message) }
-                }
-                if !res.errors.isEmpty || !extraWarnings.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(res.errors) { ixErr in
-                            Text("\(ixErr.indexer): \(ixErr.message)")
-                                .font(.caption)
-                                .foregroundStyle(PTColor.warn)
+        if forceVisible || hasUnifiedHits {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Streams & Magnets")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(PTColor.ink)
+                    Spacer()
+                    if typed.count >= 2 && !model.unifiedSearchBusy {
+                        Button("Refresh") {
+                            Task { await model.searchUnifiedStreams(typed) }
                         }
-                        ForEach(extraWarnings, id: \.self) { warning in
-                            Text(warning)
-                                .font(.caption)
-                                .foregroundStyle(PTColor.warn)
-                        }
+                        .buttonStyle(PTQuietButtonStyle(compact: true))
+                        .accessibilityIdentifier("search.askUnified")
                     }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.warn.opacity(0.4), lineWidth: 1))
                 }
 
-                if res.peartubeHits.isEmpty && res.candidates.isEmpty {
-                    Text("No PearTube streams or magnet links matched \"\(typed)\".")
+                if model.unifiedSearchBusy && model.unifiedSearchResult == nil {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(PTColor.brand)
+                        Text("Searching streams & magnets…")
+                            .font(.subheadline)
+                            .foregroundStyle(PTColor.dim)
+                    }
+                    .padding(.vertical, 6)
+                } else if let err = model.unifiedSearchError, !err.isEmpty {
+                    Text(err)
                         .font(.subheadline)
-                        .foregroundStyle(PTColor.dim)
-                } else {
-                    ForEach(res.peartubeHits.prefix(8)) { hit in
-                        if let entry = hit.entry {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text("PearTube")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(PTColor.bg)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 3)
-                                            .background(PTColor.ok, in: Capsule())
-                                        Text(whereLabel(for: entry))
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(PTColor.dim)
+                        .foregroundStyle(PTColor.bad)
+                } else if let res = model.unifiedSearchResult, asked {
+                    if res.peartubeHits.isEmpty && res.candidates.isEmpty {
+                        Text("No PearTube streams or magnet links matched \"\(typed)\".")
+                            .font(.subheadline)
+                            .foregroundStyle(PTColor.dim)
+                    } else {
+                        ForEach(res.peartubeHits.prefix(8)) { hit in
+                            if let entry = hit.entry {
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            badgePill("PearTube", tint: PTColor.ok)
+                                            Text(whereLabel(for: entry))
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(PTColor.dim)
+                                        }
+                                        Text(entry.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(PTColor.ink)
+                                            .lineLimit(2)
+                                        if entry.size > 0 {
+                                            Text(bytes(entry.size))
+                                                .font(.caption)
+                                                .foregroundStyle(PTColor.dim)
+                                        }
                                     }
-                                    Text(entry.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(PTColor.ink)
-                                        .lineLimit(2)
-                                    if entry.size > 0 {
-                                        Text(bytes(entry.size))
+                                    Spacer(minLength: 8)
+                                    Button("Play") { model.play(entry) }
+                                        .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                                        .accessibilityIdentifier("search.unified.peartube.play.\(entry.key)")
+                                }
+                                .padding(12)
+                                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                            } else if let gHit = hit.globalHit {
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        badgePill("PearTube P2P", tint: PTColor.brandRing)
+                                        Text(gHit.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(PTColor.ink)
+                                            .lineLimit(2)
+                                        Text("\(bytes(gHit.size)) · \(plural(max(1, gHit.relays), "relay", "relays"))")
                                             .font(.caption)
                                             .foregroundStyle(PTColor.dim)
                                     }
+                                    Spacer(minLength: 8)
+                                    Button("Play") { Task { await model.openURI(gHit.magnetUrl) } }
+                                        .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                                        .disabled(gHit.magnetUrl.isEmpty)
+                                        .accessibilityIdentifier("search.unified.global.play.\(gHit.id)")
                                 }
-                                Spacer(minLength: 8)
-                                Button("Play") {
-                                    model.play(entry)
-                                }
-                                .buttonStyle(PTPrimaryButtonStyle(compact: true))
-                                .accessibilityIdentifier("search.unified.peartube.play.\(entry.key)")
+                                .padding(12)
+                                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
                             }
-                            .padding(12)
-                            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-                            .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.ok.opacity(0.45), lineWidth: 1))
-                        } else if let gHit = hit.globalHit {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("PearTube P2P")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(PTColor.brandRing)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 3)
-                                        .background(PTColor.brand.opacity(0.22), in: Capsule())
-                                    Text(gHit.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(PTColor.ink)
-                                        .lineLimit(2)
-                                    Text("\(bytes(gHit.size)) · \(plural(max(1, gHit.relays), "relay", "relays"))")
-                                        .font(.caption)
-                                        .foregroundStyle(PTColor.dim)
-                                }
-                                Spacer(minLength: 8)
-                                Button("Play") {
-                                    Task { await model.openURI(gHit.magnetUrl) }
-                                }
-                                .buttonStyle(PTPrimaryButtonStyle(compact: true))
-                                .disabled(gHit.magnetUrl.isEmpty)
-                                .accessibilityIdentifier("search.unified.global.play.\(gHit.id)")
-                            }
-                            .padding(12)
-                            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-                            .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
                         }
-                    }
 
-                    ForEach(res.candidates.prefix(15)) { candidate in
-                        let meta = ExternalSourcesRequest(
-                            mediaId: res.id.isEmpty ? nil : res.id,
-                            imdbId: res.imdbId.isEmpty ? nil : res.imdbId,
-                            type: res.type.isEmpty ? "movie" : res.type,
-                            title: candidate.title,
-                            year: nil,
-                            season: res.season,
-                            episode: res.episode,
-                            query: typed
-                        )
-                        ExternalCandidateCardView(
-                            candidate: candidate,
-                            homeRelayConfigured: res.homeRelayConfigured,
-                            meta: meta,
-                            model: model,
-                            identifierPrefix: "search.unified.candidate"
-                        )
-                    }
-                }
-            }
-        }
-        .padding(.top, 4)
-    }
-
-    // MARK: - From your sources
-
-    private var fromYourSourcesSection: some View {
-        let typed = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let asked = model.sourceSearchQuery == typed
-        let selectedSources = MediaSourceKind.allCases.filter { model.enabledSources.contains($0) }
-
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("From your sources")
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(PTColor.ink)
-                Spacer()
-                if typed.count >= 2 && (!asked || !model.sourceSearchBusy) {
-                    Button(asked ? "Search again" : "Search sources") {
-                        Task { await model.searchSources(typed) }
-                    }
-                    .buttonStyle(PTQuietButtonStyle(compact: true))
-                    .accessibilityIdentifier("search.askSources")
-                }
-            }
-
-            sourceChipsRow
-
-            if !asked {
-                Text("Press Search or tap Search sources to look across \(selectedSources.isEmpty ? "your sources" : selectedSources.map(\.label).joined(separator: ", ")).")
-                    .font(.subheadline)
-                    .foregroundStyle(PTColor.dim)
-            } else if model.sourceSearchBusy {
-                HStack(spacing: 8) {
-                    ProgressView().tint(PTColor.brand)
-                    Text("Searching \(selectedSources.map(\.label).joined(separator: ", "))…")
-                        .font(.subheadline)
-                        .foregroundStyle(PTColor.dim)
-                }
-                .padding(.vertical, 6)
-            } else if let err = model.sourceSearchError {
-                Text(err)
-                    .font(.subheadline)
-                    .foregroundStyle(PTColor.bad)
-            } else if let response = model.sourceSearchResponse {
-                if response.totalResults == 0 && response.errors.isEmpty {
-                    Text("No results from the selected sources.")
-                        .font(.subheadline)
-                        .foregroundStyle(PTColor.dim)
-                } else {
-                    ForEach(selectedSources) { source in
-                        let items = response.results(for: source)
-                        let err = response.errors[source.rawValue]
-                        if !items.isEmpty || err != nil {
-                            sourceGroupView(source: source, items: items, error: err)
+                        ForEach(res.candidates.prefix(15)) { candidate in
+                            let meta = ExternalSourcesRequest(
+                                mediaId: res.id.isEmpty ? nil : res.id,
+                                imdbId: res.imdbId.isEmpty ? nil : res.imdbId,
+                                type: res.type.isEmpty ? "movie" : res.type,
+                                title: candidate.title,
+                                year: nil,
+                                season: res.season,
+                                episode: res.episode,
+                                query: typed
+                            )
+                            ExternalCandidateCardView(
+                                candidate: candidate,
+                                homeRelayConfigured: res.homeRelayConfigured,
+                                meta: meta,
+                                model: model,
+                                identifierPrefix: "search.unified.candidate"
+                            )
                         }
                     }
                 }
             }
         }
-        .padding(.top, 4)
     }
 
-    @ViewBuilder
-    private func sourceGroupView(source: MediaSourceKind, items: [SourceCandidate], error: String?) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: source.icon)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(PTColor.brandRing)
-                Text(source.label)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(PTColor.ink)
-                if !items.isEmpty {
-                    Text("(\(source == .soulseek ? SoulseekAlbumGroup.group(items).count : items.count))")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(PTColor.dim)
-                }
-                Spacer()
-            }
-
-            if let error {
-                HStack(spacing: 10) {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(PTColor.warn)
-                    Spacer()
-                    if source == .soulseek && error.localizedCaseInsensitiveContains("config") {
-                        Button("Settings") { model.showSettings = true }
-                            .buttonStyle(PTQuietButtonStyle(compact: true))
-                    }
-                }
-                .padding(10)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
-            }
-
-            switch source {
-            case .soulseek:
-                let groups = SoulseekAlbumGroup.group(items)
-                ForEach(groups.prefix(20)) { group in
-                    soulseekGroupCard(group)
-                }
-            case .youtube:
-                ForEach(items.prefix(15)) { item in
-                    youtubeCard(item)
-                }
-            case .soundcloud:
-                ForEach(items.prefix(15)) { item in
-                    soundcloudCard(item)
-                }
-            case .rumble:
-                ForEach(items.prefix(15)) { item in
-                    rumbleCard(item)
-                }
-            }
-        }
-        .padding(.top, 4)
-    }
+    // MARK: - Source Cards
 
     private func soulseekGroupCard(_ group: SoulseekAlbumGroup) -> some View {
         let stateKey = "slsk:\(group.id)"
@@ -1523,7 +2287,6 @@ struct SearchScreen: View {
         }
         .padding(12)
         .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
     }
 
     private func soulseekMetaLine(_ group: SoulseekAlbumGroup) -> String {
@@ -1535,123 +2298,173 @@ struct SearchScreen: View {
 
     private func youtubeCard(_ item: SourceCandidate) -> some View {
         let state = model.saveStates[item.id] ?? .idle
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                sourceThumb(item.thumbnail)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(item.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(PTColor.ink)
-                        .lineLimit(2)
-                    Text(mediaMetaLine(author: item.displayAuthor, duration: item.length, extra: "AAC · 128 kbps"))
-                        .font(.caption)
-                        .foregroundStyle(PTColor.dim)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-            }
-            HStack(spacing: 8) {
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 12) {
                 Button {
-                    Task { await model.mirrorYouTubeTrack(item) }
+                    Task { await model.playSourceCandidate(item, source: .youtube, audioOnly: false) }
                 } label: {
-                    saveButtonLabel("Save track", state: state)
+                    HStack(spacing: 12) {
+                        sourceThumb(item.thumbnail)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PTColor.ink)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Text(mediaMetaLine(author: item.displayAuthor, duration: item.length, extra: "YouTube"))
+                                .font(.caption)
+                                .foregroundStyle(PTColor.dim)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(PTPrimaryButtonStyle(compact: true))
-                .disabled(state == .saving)
+                .buttonStyle(.plain)
+                .disabled(model.externalPlayBusy)
+                .accessibilityIdentifier("source.youtube.play.\(item.videoId ?? item.id)")
+
+                Menu {
+                    Button("Play now", systemImage: "play.fill") {
+                        Task { await model.playSourceCandidate(item, source: .youtube, audioOnly: false) }
+                    }
+                    Button(state == .saving ? "Saving…" : "Save to library", systemImage: "arrow.down.circle") {
+                        Task { await model.mirrorYouTubeTrack(item) }
+                    }
+                    .disabled(state == .saving)
+                } label: {
+                    rowTrailingIcon(state: state)
+                }
+                .accessibilityLabel("Options for \(item.title)")
                 .accessibilityIdentifier("source.youtube.save.\(item.videoId ?? item.id)")
-                Spacer()
             }
             inlineErrorView(state)
+            PTDivider()
         }
-        .padding(12)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
     }
 
     private func soundcloudCard(_ item: SourceCandidate) -> some View {
         let state = model.saveStates[item.id] ?? .idle
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                sourceThumb(item.thumbnail)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(item.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(PTColor.ink)
-                        .lineLimit(2)
-                    Text(mediaMetaLine(author: item.displayAuthor, duration: item.length, extra: "SoundCloud"))
-                        .font(.caption)
-                        .foregroundStyle(PTColor.dim)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-            }
-            HStack(spacing: 8) {
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 12) {
                 Button {
-                    Task { await model.mirrorSoundCloudTrack(item) }
+                    Task { await model.playSourceCandidate(item, source: .soundcloud, audioOnly: true) }
                 } label: {
-                    saveButtonLabel("Save track", state: state)
+                    HStack(spacing: 12) {
+                        sourceThumb(item.thumbnail)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PTColor.ink)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Text(mediaMetaLine(author: item.displayAuthor, duration: item.length, extra: "SoundCloud"))
+                                .font(.caption)
+                                .foregroundStyle(PTColor.dim)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(PTPrimaryButtonStyle(compact: true))
-                .disabled(state == .saving)
+                .buttonStyle(.plain)
+                .disabled(model.externalPlayBusy)
+                .accessibilityIdentifier("source.soundcloud.play.\(item.trackId ?? item.id)")
+
+                Menu {
+                    Button("Play now", systemImage: "play.fill") {
+                        Task { await model.playSourceCandidate(item, source: .soundcloud, audioOnly: true) }
+                    }
+                    Button(state == .saving ? "Saving…" : "Save to library", systemImage: "arrow.down.circle") {
+                        Task { await model.mirrorSoundCloudTrack(item) }
+                    }
+                    .disabled(state == .saving)
+                } label: {
+                    rowTrailingIcon(state: state)
+                }
+                .accessibilityLabel("Options for \(item.title)")
                 .accessibilityIdentifier("source.soundcloud.save.\(item.trackId ?? item.id)")
-                Spacer()
             }
             inlineErrorView(state)
+            PTDivider()
         }
-        .padding(12)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
     }
 
     private func rumbleCard(_ item: SourceCandidate) -> some View {
         let videoState = model.saveStates["\(item.id):video"] ?? .idle
         let audioState = model.saveStates["\(item.id):audio"] ?? .idle
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                sourceThumb(item.thumbnail)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(item.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(PTColor.ink)
-                        .lineLimit(2)
-                    Text(mediaMetaLine(author: item.displayAuthor, duration: item.length, extra: "Rumble"))
-                        .font(.caption)
-                        .foregroundStyle(PTColor.dim)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-            }
-            HStack(spacing: 8) {
+        let displayState: InlineSaveState = videoState != .idle ? videoState : audioState
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 12) {
                 Button {
-                    Task { await model.mirrorRumbleItem(item, audio: false) }
+                    Task { await model.playSourceCandidate(item, source: .rumble, audioOnly: false) }
                 } label: {
-                    saveButtonLabel("Save video", state: videoState)
+                    HStack(spacing: 12) {
+                        sourceThumb(item.thumbnail)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PTColor.ink)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Text(mediaMetaLine(author: item.displayAuthor, duration: item.length, extra: "Rumble"))
+                                .font(.caption)
+                                .foregroundStyle(PTColor.dim)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(PTPrimaryButtonStyle(compact: true))
-                .disabled(videoState == .saving)
+                .buttonStyle(.plain)
+                .disabled(model.externalPlayBusy)
+                .accessibilityIdentifier("source.rumble.play.\(item.rumbleId ?? item.id)")
+
+                Menu {
+                    Button("Play now", systemImage: "play.fill") {
+                        Task { await model.playSourceCandidate(item, source: .rumble, audioOnly: false) }
+                    }
+                    Button("Save video", systemImage: "film") {
+                        Task { await model.mirrorRumbleItem(item, audio: false) }
+                    }
+                    .disabled(videoState == .saving)
+                    Button("Save audio", systemImage: "music.note") {
+                        Task { await model.mirrorRumbleItem(item, audio: true) }
+                    }
+                    .disabled(audioState == .saving)
+                } label: {
+                    rowTrailingIcon(state: displayState)
+                }
+                .accessibilityLabel("Options for \(item.title)")
                 .accessibilityIdentifier("source.rumble.saveVideo.\(item.rumbleId ?? item.id)")
-
-                Button {
-                    Task { await model.mirrorRumbleItem(item, audio: true) }
-                } label: {
-                    saveButtonLabel("Save audio", state: audioState)
-                }
-                .buttonStyle(PTQuietButtonStyle(compact: true))
-                .disabled(audioState == .saving)
-                .accessibilityIdentifier("source.rumble.saveAudio.\(item.rumbleId ?? item.id)")
-
-                Spacer()
             }
             inlineErrorView(videoState)
             inlineErrorView(audioState)
+            PTDivider()
         }
-        .padding(12)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
     }
 
     @ViewBuilder
-    private func sourceThumb(_ raw: String?) -> some View {
+    private func rowTrailingIcon(state: InlineSaveState) -> some View {
+        Group {
+            if state == .saving {
+                ProgressView().controlSize(.mini).tint(PTColor.brandHover)
+            } else if case .saved = state {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(PTColor.ok)
+            } else {
+                Image(systemName: "ellipsis")
+                    .foregroundStyle(PTColor.dim)
+            }
+        }
+        .frame(width: 34, height: 40)
+    }
+
+    @ViewBuilder
+    private func sourceThumb(_ raw: String?, width: CGFloat = 56, height: CGFloat = 42) -> some View {
         let resolvedURL: URL? = {
             guard let raw, !raw.isEmpty else { return nil }
             if raw.hasPrefix("/") {
@@ -1667,9 +2480,13 @@ struct SearchScreen: View {
                     PTColor.raised
                 }
             }
-            .frame(width: 56, height: 42)
+            .frame(width: width, height: height)
             .clipShape(RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(PTColor.line, lineWidth: 1))
+        } else {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(PTColor.raised)
+                .frame(width: width, height: height)
+                .overlay(Image(systemName: "play.rectangle").font(.caption).foregroundStyle(PTColor.dim))
         }
     }
 
@@ -1707,67 +2524,63 @@ struct SearchScreen: View {
 
     // MARK: - On other relays
 
-    private var onOtherRelaysSection: some View {
-        let typed = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
+    @ViewBuilder
+    private func onOtherRelaysSection(forceVisible: Bool) -> some View {
+        let typed = trimmedQuery
         let asked = model.globalQuery == typed
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("On other relays")
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(PTColor.ink)
-                Spacer()
-                if typed.count >= 2 && (!asked || !model.globalBusy) {
-                    Button(asked ? "Ask again" : "Ask other relays") {
-                        Task { await model.searchGlobal(typed) }
-                    }
-                    .buttonStyle(PTQuietButtonStyle(compact: true))
-                    .accessibilityIdentifier("search.askRelays")
-                }
-            }
-
-            if !asked {
-                Text("Press Search or tap Ask other relays to look on relays you do not follow.")
-                    .font(.subheadline)
-                    .foregroundStyle(PTColor.dim)
-            } else if let err = model.globalError {
-                Text(err).font(.subheadline).foregroundStyle(PTColor.bad)
-            } else if model.globalRows.isEmpty {
-                HStack(spacing: 8) {
-                    if model.globalBusy { ProgressView().tint(PTColor.brand) }
-                    Text(model.globalBusy ? "Asking relays…" : "No relay has it yet. Answers can take a few seconds.")
-                        .font(.subheadline)
-                        .foregroundStyle(PTColor.dim)
-                }
-            }
-
-            if asked {
-                VStack(spacing: 0) {
-                    ForEach(model.globalRows, id: \.selfKey) { row in
-                        let relays = Int(row.number("relays"))
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(row.string("title"))
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(PTColor.ink)
-                                    .lineLimit(2)
-                                Text("\(bytes(row.number("size"))) · \(plural(relays, "relay", "relays"))")
-                                    .font(.caption)
-                                    .foregroundStyle(PTColor.dim)
-                            }
-                            Spacer()
-                            Button("Play") {
-                                Task { await model.openURI(row.string("magnetUrl")) }
-                            }
-                            .buttonStyle(PTPrimaryButtonStyle(compact: true))
-                            .accessibilityIdentifier("global.play.\(row.selfKey)")
+        if forceVisible || (asked && !model.globalRows.isEmpty) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("On other relays")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(PTColor.ink)
+                    Spacer()
+                    if typed.count >= 2 && (!asked || !model.globalBusy) {
+                        Button(asked ? "Ask again" : "Ask other relays") {
+                            Task { await model.searchGlobal(typed) }
                         }
-                        .padding(.vertical, 10)
-                        PTDivider()
+                        .buttonStyle(PTQuietButtonStyle(compact: true))
+                        .accessibilityIdentifier("search.askRelays")
+                    }
+                }
+
+                if let err = model.globalError {
+                    Text(err).font(.subheadline).foregroundStyle(PTColor.bad)
+                } else if asked && model.globalRows.isEmpty {
+                    HStack(spacing: 8) {
+                        if model.globalBusy { ProgressView().tint(PTColor.brand) }
+                        Text(model.globalBusy ? "Asking relays…" : "No relay has it yet.")
+                            .font(.subheadline)
+                            .foregroundStyle(PTColor.dim)
+                    }
+                } else if asked {
+                    VStack(spacing: 0) {
+                        ForEach(model.globalRows, id: \.selfKey) { row in
+                            let relays = Int(row.number("relays"))
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(row.string("title"))
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(PTColor.ink)
+                                        .lineLimit(2)
+                                    Text("\(bytes(row.number("size"))) · \(plural(relays, "relay", "relays"))")
+                                        .font(.caption)
+                                        .foregroundStyle(PTColor.dim)
+                                }
+                                Spacer()
+                                Button("Play") {
+                                    Task { await model.openURI(row.string("magnetUrl")) }
+                                }
+                                .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                                .accessibilityIdentifier("global.play.\(row.selfKey)")
+                            }
+                            .padding(.vertical, 10)
+                            PTDivider()
+                        }
                     }
                 }
             }
         }
-        .padding(.top, 8)
     }
 }
 
@@ -1857,7 +2670,9 @@ struct ShelfScreen: View {
                     }
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 120)
         }
         .background(PTColor.bg)
         .navigationTitle("Shelf")

@@ -326,17 +326,20 @@ impl PearTube {
         let title_px = if title.chars().count() > 22 { 22. } else { 30. };
         let display_title = title.to_uppercase();
 
-        let surprise_btn: AnyElement = {
-            let on_click = cx.listener(|this, _, window, cx| this.play_something(window, cx));
-            if !has_resume && is_primary {
-                hero_primary_btn("home-hero-watch-surprise", Some(Lucide::Sparkles), "Play something")
+        let browse_watch_btn: Option<AnyElement> = if !has_resume {
+            let on_click = cx.listener(|this, _, _, cx| this.open_room(Room::Watch(WatchKind::All), cx));
+            let btn = if is_primary {
+                hero_primary_btn("home-hero-watch-open", Some(Lucide::Film), "Browse Watch")
                     .on_click(on_click)
                     .into_any_element()
             } else {
-                hero_secondary_btn("home-hero-watch-surprise", Some(Lucide::Sparkles), "Play something")
+                hero_secondary_btn("home-hero-watch-open", Some(Lucide::Film), "Browse Watch")
                     .on_click(on_click)
                     .into_any_element()
-            }
+            };
+            Some(btn)
+        } else {
+            None
         };
 
         let hero_imdb: Option<&str> = unfinished
@@ -415,7 +418,7 @@ impl PearTube {
                                 };
                                 row.child(btn)
                             })
-                            .child(surprise_btn),
+                            .when_some(browse_watch_btn, |row, btn| row.child(btn)),
                     ),
             )
     }
@@ -578,37 +581,53 @@ impl PearTube {
             };
             let meta = format!("{} · {}", label(&entry), format_time_left(first.remaining_ms));
             let ratio = first.ratio;
-            hero_el = v_flex()
+            let keep_imdb = self
+                .catalog
+                .movies
+                .iter()
+                .chain(self.catalog.series.iter())
+                .find(|t| t.items.iter().any(|i| i.entry.key == entry.key || i.entry.id == entry.id))
+                .and_then(|t| t.imdb.as_deref());
+            let keep_poster = self.video_backdrop_image(keep_imdb);
+            hero_el = h_flex()
                 .id("keep-hero-video")
                 .flex_1()
-                .min_w(px(320.))
-                .p_5()
-                .gap_3()
-                .rounded(px(14.))
+                .min_w(px(360.))
+                .p_4()
+                .gap_4()
+                .items_center()
+                .rounded(px(16.))
                 .bg(rgb(CARD))
                 .border_1()
                 .border_color(rgb(LINE))
-                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child("Video"))
-                .child(div().text_xl().font_weight(FontWeight::BOLD).truncate().child(title))
-                .child(div().text_sm().text_color(rgb(DIM)).child(meta))
+                .child(video_art_with_poster(&title, Some("VIDEO"), keep_poster, 156., 96.))
                 .child(
-                    div()
-                        .h(px(3.))
-                        .w_full()
-                        .rounded(px(2.))
-                        .bg(hsla(0., 0., 1., 0.08))
-                        .child(div().h_full().rounded(px(2.)).w(relative(ratio)).bg(rgb(BRAND))),
-                )
-                .child(
-                    h_flex().gap_2().child(
-                        Button::new("keep-hero-resume")
-                            .primary()
-                            .small()
-                            .label("Play")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.activate_entry(entry.clone(), Some(pos), window, cx);
-                            })),
-                    ),
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child("Continue watching"))
+                        .child(div().text_lg().font_weight(FontWeight::BOLD).truncate().child(title))
+                        .child(div().text_sm().text_color(rgb(DIM)).child(meta))
+                        .child(
+                            div()
+                                .h(px(3.))
+                                .w_full()
+                                .rounded(px(2.))
+                                .bg(hsla(0., 0., 1., 0.08))
+                                .child(div().h_full().rounded(px(2.)).w(relative(ratio)).bg(rgb(BRAND))),
+                        )
+                        .child(
+                            h_flex().gap_2().pt_1().child(
+                                Button::new("keep-hero-resume")
+                                    .primary()
+                                    .small()
+                                    .label("Resume")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.activate_entry(entry.clone(), Some(pos), window, cx);
+                                    })),
+                            ),
+                        ),
                 )
                 .into_any_element();
 

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -35,6 +36,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -42,6 +45,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -77,8 +81,12 @@ import androidx.compose.ui.window.Dialog
 import com.peartube.app.AppModel
 import com.peartube.app.CatalogEpisode
 import com.peartube.app.CatalogTitleDetail
+import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.CinemaEpisodeMeta
 import com.peartube.app.CinemaTitleMeta
+import com.peartube.app.CreatorSuggestion
+import com.peartube.app.DiscoverCreator
+import com.peartube.app.DiscoverItem
 import com.peartube.app.DownloadProgress
 import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
@@ -86,6 +94,7 @@ import com.peartube.app.ExternalImageCache
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
+import com.peartube.app.PeekTarget
 import com.peartube.app.Screen
 import com.peartube.app.VideoQueueItem
 import com.peartube.app.VideoResumeInfo
@@ -105,25 +114,29 @@ import com.peartube.app.primaryEntryForVideo
 import com.peartube.app.sortTitleKey
 import com.peartube.app.tileFactsLine
 import com.peartube.app.tileStateLabel
+import com.peartube.shared.clock
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.Locale
 
-private enum class WatchView(val label: String) {
-    Rows("Rows"),
-    Tonight("Tonight"),
-    Store("Store"),
-    Channels("Channels"),
-}
-
 private enum class WatchFilter(val label: String) {
     All("All"),
     Movies("Movies"),
     Series("TV Shows"),
-    Clips("Videos"),
+    Creators("Creators"),
+    Clips("Clips"),
 }
+
+private val WATCH_CREATOR_SOURCES = listOf(
+    "" to "All",
+    "youtube" to "YouTube",
+    "rumble" to "Rumble",
+    "odysee" to "Odysee",
+    "peertube" to "PeerTube",
+    "soundcloud" to "SoundCloud",
+)
 
 @Composable
 fun WatchScreen(
@@ -131,17 +144,41 @@ fun WatchScreen(
     catalog: LibraryCatalog,
     onOpenTitle: (String) -> Unit,
     embedded: Boolean = false,
+    topPadding: Dp = 0.dp,
     bottomPadding: Dp = 24.dp,
 ) {
     val status by model.status.collectAsState()
     val history by model.watchHistory.collectAsState()
     val downloads by model.downloads.collectAsState()
+    val settings by model.settings.collectAsState()
+    val cinemaData by model.cinemaDiscoverData.collectAsState()
+    val cinemaLoading by model.cinemaDiscoverLoading.collectAsState()
+    val discoverCreators by model.discoverCreators.collectAsState()
+    val discoverFeed by model.discoverFeed.collectAsState()
+    val discoverLoading by model.discoverLoading.collectAsState()
+    val discoverFollowBusy by model.discoverFollowBusy.collectAsState()
+    val discoverSourceFilter by model.discoverSourceFilter.collectAsState()
+    val featuredCreators by model.featuredCreators.collectAsState()
 
-    var view by rememberSaveable { mutableStateOf(WatchView.Rows) }
+    LaunchedEffect(settings.privateRouting, cinemaData) {
+        if (!settings.privateRouting && cinemaData == null && !cinemaLoading) {
+            model.loadCinemaDiscover()
+        }
+    }
+
     var filter by rememberSaveable { mutableStateOf(WatchFilter.All) }
     var savedOnly by rememberSaveable { mutableStateOf(false) }
     var sourceKey by rememberSaveable { mutableStateOf<String?>(null) }
-    var coverTile by remember { mutableStateOf<LibraryTile?>(null) }
+    var showFollowDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(filter, settings.privateRouting) {
+        if (filter == WatchFilter.Creators) {
+            model.loadDiscoverCreators(autoLoadFeed = true)
+            if (!settings.privateRouting) {
+                model.loadFeaturedCreatorsIfNeeded()
+            }
+        }
+    }
 
     val allVideos = remember(catalog.videos, savedOnly, sourceKey) {
         catalog.videos.filter { tile ->
@@ -158,6 +195,7 @@ fun WatchScreen(
             WatchFilter.All -> allVideos
             WatchFilter.Movies -> allVideos.filter { it.kind == LibraryKind.Movie }
             WatchFilter.Series -> allVideos.filter { it.kind == LibraryKind.Series }
+            WatchFilter.Creators -> emptyList()
             WatchFilter.Clips -> allVideos.filter { it.kind == LibraryKind.Clip }
         }
     }
@@ -183,99 +221,68 @@ fun WatchScreen(
         }.sortedByDescending { it.second.second.updatedAt }
     }
 
-    if (catalog.videos.isEmpty()) {
-        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(
-                    modifier = Modifier
-                        .size(72.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(CardElevated),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(WatchIcon, null, tint = Dim, modifier = Modifier.size(34.dp))
-                }
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    if (catalog.albums.isNotEmpty()) "No video yet. Your albums are in Listen." else "Nothing in your library yet.",
-                    color = Ink,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.height(4.dp))
-                PrimaryBrandButton("Add to library", onClick = { model.pushScreen(Screen.Settings) })
-            }
-        }
-        return
-    }
-
-    val sources = status?.sources.orEmpty()
+    val discoverMovies = cinemaData?.movies.orEmpty()
+    val discoverSeries = cinemaData?.series.orEmpty()
     val films = remember(shown) { shown.filter { it.kind != LibraryKind.Clip } }
     val clips = remember(shown) { shown.filter { it.kind == LibraryKind.Clip } }
 
-    Column(Modifier.fillMaxSize()) {
-        if (!embedded) {
-            // Watch display header + count / quick surprise action
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = "Watch",
-                    color = Ink,
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = (-0.5).sp,
-                    modifier = Modifier.weight(1f),
-                )
-                if (view == WatchView.Store || view == WatchView.Channels) {
-                    QuietActionButton(
-                        text = "Play something",
-                        icon = DiceIcon,
-                        onClick = { model.playSurpriseVideo(allVideos.ifEmpty { catalog.videos }) },
-                    )
-                } else {
+    Column(Modifier.fillMaxSize().padding(top = topPadding)) {
+        // Single quiet LUMEN pill bar: All | Movies | TV Shows | Creators | Clips | Saved
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val pills = buildList {
+                add(WatchFilter.All)
+                add(WatchFilter.Movies)
+                add(WatchFilter.Series)
+                add(WatchFilter.Creators)
+                if (clipCount > 0) add(WatchFilter.Clips)
+            }
+            items(pills, key = { it.name }) { kind ->
+                val selected = filter == kind
+                Box(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(if (selected) Pearl else GlassBg)
+                        .then(
+                            if (selected) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
+                        )
+                        .clickable { filter = kind }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Text(
-                        text = plural(catalog.videos.size, "title", "titles"),
-                        color = Dim,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
+                        text = kind.label,
+                        color = if (selected) PearlInk else Dim,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
                     )
                 }
             }
-        }
-
-        if (!embedded) {
-            // Segmented view switcher: Rows / Tonight / Store / Channels
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp)
-                    .clip(ControlShape)
-                    .background(CardBg)
-                    .border(1.dp, Line, ControlShape)
-                    .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                WatchView.entries.forEach { item ->
-                    val selected = view == item
+            if (catalog.videos.isNotEmpty() && filter != WatchFilter.Creators) {
+                item(key = "saved-pill") {
                     Box(
                         modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (selected) CardElevated else Color.Transparent)
-                            .clickable { view = item }
-                            .padding(vertical = 8.dp),
+                            .clip(PillShape)
+                            .background(if (savedOnly) Brand.copy(alpha = 0.22f) else GlassBg)
+                            .border(
+                                width = 0.75.dp,
+                                color = if (savedOnly) Brand.copy(alpha = 0.65f) else GlassBorder,
+                                shape = PillShape,
+                            )
+                            .clickable { savedOnly = !savedOnly }
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = item.label,
-                            color = if (selected) Ink else Dim,
+                            text = "Saved",
+                            color = if (savedOnly) Ink else Dim,
                             fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            fontWeight = if (savedOnly) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,
                         )
                     }
@@ -283,186 +290,235 @@ fun WatchScreen(
             }
         }
 
-        val effectiveView = if (embedded) WatchView.Rows else view
-        when (effectiveView) {
-            WatchView.Rows -> {
-                if (embedded) {
-                    // Streamlined single quiet pill filter row: All | Films | Series | Clips (if any) | Saved
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        val pills = buildList {
-                            add(WatchFilter.All to "All")
-                            if (movieCount > 0) add(WatchFilter.Movies to "Movies")
-                            if (seriesCount > 0) add(WatchFilter.Series to "TV Shows")
-                            if (clipCount > 0) add(WatchFilter.Clips to "Videos")
-                        }
-                        items(pills, key = { it.first.name }) { (kind, label) ->
-                            val selected = filter == kind
-                            Box(
-                                modifier = Modifier
-                                    .clip(PillShape)
-                                    .background(if (selected) Pearl else GlassBg)
-                                    .then(
-                                        if (selected) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
-                                    )
-                                    .clickable { filter = kind }
-                                    .padding(horizontal = 14.dp, vertical = 7.dp),
-                                contentAlignment = Alignment.Center,
+        if (filter == WatchFilter.Creators) {
+            WatchCreatorsBrowser(
+                model = model,
+                creators = discoverCreators,
+                feedItems = discoverFeed.items,
+                loading = discoverLoading,
+                followBusy = discoverFollowBusy,
+                sourceFilter = discoverSourceFilter,
+                featured = if (settings.privateRouting) emptyList() else featuredCreators,
+                bottomPadding = bottomPadding,
+                onOpenFollowDialog = { showFollowDialog = true },
+            )
+            if (showFollowDialog) {
+                WatchFollowChannelDialog(
+                    busy = discoverFollowBusy,
+                    onDismiss = { showFollowDialog = false },
+                    onFollow = { input ->
+                        model.followDiscoverCreator(
+                            input = input,
+                            onFollowed = { showFollowDialog = false },
+                        )
+                    },
+                )
+            }
+            return
+        }
+
+        if (shown.isEmpty()) {
+            val showMovies = !settings.privateRouting && (filter == WatchFilter.All || filter == WatchFilter.Movies)
+            val showSeries = !settings.privateRouting && (filter == WatchFilter.All || filter == WatchFilter.Series)
+            val hasDiscover = (showMovies && discoverMovies.isNotEmpty()) ||
+                (showSeries && discoverSeries.isNotEmpty()) ||
+                (!settings.privateRouting && cinemaLoading && (showMovies || showSeries))
+            if (hasDiscover && !savedOnly) {
+                LazyColumn(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(top = 12.dp, bottom = bottomPadding),
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
+                    if (cinemaLoading && discoverMovies.isEmpty() && discoverSeries.isEmpty()) {
+                        item(key = "watch-discover-loading") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Text(
-                                    text = label,
-                                    color = if (selected) PearlInk else Dim,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                        item(key = "saved-pill") {
-                            Box(
-                                modifier = Modifier
-                                    .clip(PillShape)
-                                    .background(if (savedOnly) Brand.copy(alpha = 0.22f) else GlassBg)
-                                    .border(
-                                        width = 0.75.dp,
-                                        color = if (savedOnly) Brand.copy(alpha = 0.65f) else GlassBorder,
-                                        shape = PillShape,
-                                    )
-                                    .clickable { savedOnly = !savedOnly }
-                                    .padding(horizontal = 14.dp, vertical = 7.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = "Saved",
-                                    color = if (savedOnly) Ink else Dim,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (savedOnly) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = 1,
-                                )
+                                CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                Text("Loading movies & shows…", color = Dim, fontSize = 14.sp)
                             }
                         }
                     }
-                } else {
-                    LazyRow(
-                        Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        val chips = listOf(
-                            WatchFilter.All to allVideos.size,
-                            WatchFilter.Movies to movieCount,
-                            WatchFilter.Series to seriesCount,
-                            WatchFilter.Clips to clipCount,
-                        ).filter { it.first == WatchFilter.All || it.second > 0 }
+                    if (showMovies && discoverMovies.isNotEmpty()) {
+                        item(key = "watch-discover-movies") {
+                            WatchDiscoverCinemaRail(
+                                title = "Trending Movies",
+                                items = discoverMovies,
+                                onSelect = { model.openPeek(PeekTarget.DiscoverCinema(it)) },
+                            )
+                        }
+                    }
+                    if (showSeries && discoverSeries.isNotEmpty()) {
+                        item(key = "watch-discover-series") {
+                            WatchDiscoverCinemaRail(
+                                title = "Popular TV Shows",
+                                items = discoverSeries,
+                                onSelect = { model.openPeek(PeekTarget.DiscoverCinema(it)) },
+                            )
+                        }
+                    }
+                }
+            } else {
+                Box(Modifier.weight(1f).fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(72.dp)
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(CardElevated),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(WatchIcon, null, tint = Dim, modifier = Modifier.size(34.dp))
+                        }
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            when {
+                                savedOnly -> "Nothing here is saved on this device."
+                                catalog.albums.isNotEmpty() -> "No video yet. Your albums are in Listen."
+                                else -> "Nothing in your library yet."
+                            },
+                            color = Ink,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        PrimaryBrandButton("Add to library", onClick = { model.openAddSheet() })
+                    }
+                }
+            }
+            return
+        }
 
-                        items(chips, key = { it.first.name }) { (kind, count) ->
-                            FilterChip(
-                                selected = filter == kind,
-                                onClick = { filter = kind },
-                                label = { Text("${kind.label} $count", fontSize = 12.sp) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Brand.copy(alpha = 0.22f),
-                                    selectedLabelColor = Ink,
-                                ),
-                            )
+        if (embedded) {
+            // Airy 2-column real IMDb poster grid (3 columns on tablets), zero nested heroes or heavy card boxes
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val columns = if (maxWidth >= 540.dp) 3 else 2
+                val filmRows = remember(films, columns) { films.chunked(columns) }
+
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(top = 12.dp, bottom = bottomPadding),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    if (filmRows.isNotEmpty()) {
+                        items(filmRows.size, key = { idx -> "watch-grid-row-$idx" }) { rowIdx ->
+                            val rowTiles = filmRows[rowIdx]
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                rowTiles.forEach { tile ->
+                                    LibraryPosterGridCard(
+                                        tile = tile,
+                                        onOpen = { onOpenTitle(tile.key) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                repeat(columns - rowTiles.size) {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                            }
                         }
-                        item(key = "saved-here") {
-                            FilterChip(
-                                selected = savedOnly,
-                                onClick = { savedOnly = !savedOnly },
-                                label = { Text("Saved here", fontSize = 12.sp) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Brand.copy(alpha = 0.22f),
-                                    selectedLabelColor = Ink,
-                                ),
-                            )
+                    }
+
+                    if (clips.isNotEmpty()) {
+                        if (filmRows.isNotEmpty()) {
+                            item(key = "embedded-clips-head") {
+                                SectionHeader(title = "Clips", modifier = Modifier.padding(top = 8.dp))
+                            }
                         }
-                        if (sources.size > 1) {
-                            items(sources, key = { "src-${it.key}" }) { ch ->
-                                FilterChip(
-                                    selected = sourceKey == ch.key,
-                                    onClick = {
-                                        val next = if (sourceKey == ch.key) null else ch.key
-                                        sourceKey = next
-                                        if (next != null) model.focusSource(next)
-                                    },
-                                    label = { Text(ch.alias.ifBlank { "Channel ${ch.key.take(6)}" }, fontSize = 12.sp) },
+                        items(clips, key = { "embedded-clip-${it.key}" }) { tile ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp)
+                                    .clickable { onOpenTitle(tile.key) },
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                WideTitleArt(
+                                    title = tile.title,
+                                    seed = tile.seed,
+                                    kindLabel = posterKindLabel(tile.kind),
+                                    imdb = tile.imdb,
+                                    showTitleOverlay = false,
+                                    borderless = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Text(
+                                    text = tile.title,
+                                    color = Ink,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = tileFactsLine(tile),
+                                    color = Dim,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
                     }
                 }
-
-                if (shown.isEmpty()) {
-                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                        Text(
-                            if (savedOnly) "Nothing here is saved on this device." else "Nothing in this view.",
-                            color = Dim,
-                            fontSize = 14.sp,
+            }
+        } else {
+            val heroStarted = startedVideos.firstOrNull()
+            val heroFeatured = featuredLocal ?: shown.firstOrNull()
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(top = 6.dp, bottom = bottomPadding),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                if (filter == WatchFilter.All && (heroStarted != null || heroFeatured != null)) {
+                    item(key = "watch-featured-hero") {
+                        WatchFeaturedHero(
+                            started = heroStarted,
+                            featured = heroFeatured,
+                            onContinue = { info -> model.playEntry(info.entry) },
+                            onPlayFeatured = { tile ->
+                                val entry = primaryEntryForVideo(tile, history)
+                                if (entry != null) model.playEntry(entry) else onOpenTitle(tile.key)
+                            },
+                            onDetails = { tileKey -> onOpenTitle(tileKey) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
                         )
                     }
-                } else if (embedded) {
-                    // Airy 2-column real IMDb poster grid (3 columns on tablets), zero nested heroes or heavy card boxes
-                    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                        val columns = if (maxWidth >= 540.dp) 3 else 2
-                        val filmRows = remember(films, columns) { films.chunked(columns) }
+                }
 
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(top = 12.dp, bottom = bottomPadding),
-                            verticalArrangement = Arrangement.spacedBy(18.dp),
-                        ) {
-                            if (filmRows.isNotEmpty()) {
-                                items(filmRows.size, key = { idx -> "watch-grid-row-$idx" }) { rowIdx ->
-                                    val rowTiles = filmRows[rowIdx]
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 20.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                    ) {
-                                        rowTiles.forEach { tile ->
-                                            LibraryPosterGridCard(
-                                                tile = tile,
-                                                onOpen = { onOpenTitle(tile.key) },
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                        }
-                                        repeat(columns - rowTiles.size) {
-                                            Spacer(Modifier.weight(1f))
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (clips.isNotEmpty()) {
-                                if (filmRows.isNotEmpty()) {
-                                    item(key = "embedded-clips-head") {
-                                        SectionHeader(title = "Clips", modifier = Modifier.padding(top = 8.dp))
-                                    }
-                                }
-                                items(clips, key = { "embedded-clip-${it.key}" }) { tile ->
+                if (keepWatching.isNotEmpty()) {
+                    item(key = "keep-watching") {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SectionHeader("Keep watching")
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                items(keepWatching, key = { it.second.first.key }) { (tile, triple) ->
+                                    val (entry, prog, pct) = triple
                                     Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 20.dp)
-                                            .clickable { onOpenTitle(tile.key) },
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        Modifier.width(210.dp).clickable { model.playEntry(entry) },
+                                        verticalArrangement = Arrangement.spacedBy(5.dp),
                                     ) {
                                         WideTitleArt(
                                             title = tile.title,
                                             seed = tile.seed,
+                                            badge = if (tile.kind == LibraryKind.Series) entry.episodeLabel else null,
+                                            progress = pct,
                                             kindLabel = posterKindLabel(tile.kind),
                                             imdb = tile.imdb,
-                                            showTitleOverlay = false,
-                                            borderless = true,
                                             modifier = Modifier.fillMaxWidth(),
                                         )
                                         Text(
-                                            text = tile.title,
+                                            text = if (tile.kind == LibraryKind.Series) "${tile.title} · ${entry.episodeLabel}" else tile.title,
                                             color = Ink,
                                             fontSize = 14.sp,
                                             fontWeight = FontWeight.Medium,
@@ -470,175 +526,503 @@ fun WatchScreen(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         Text(
-                                            text = tileFactsLine(tile),
+                                            text = if (prog.durationMs > 0L) formatTimeLeft(prog.durationMs - prog.positionMs) else "In progress",
                                             color = Dim,
                                             fontSize = 12.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }
                             }
                         }
                     }
-                } else {
-                    val heroStarted = startedVideos.firstOrNull()
-                    val heroFeatured = featuredLocal ?: shown.firstOrNull()
-                    LazyColumn(
-                        modifier = Modifier.weight(1f).fillMaxWidth(),
-                        contentPadding = PaddingValues(top = 6.dp, bottom = bottomPadding),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        if (filter == WatchFilter.All && (heroStarted != null || heroFeatured != null)) {
-                            item(key = "watch-featured-hero") {
-                                WatchFeaturedHero(
-                                    started = heroStarted,
-                                    featured = heroFeatured,
-                                    onContinue = { info -> model.playEntry(info.entry) },
-                                    onPlaySomething = { model.playSurpriseVideo(allVideos.ifEmpty { catalog.videos }) },
-                                    onDetails = { tileKey -> onOpenTitle(tileKey) },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp),
-                                )
-                            }
-                        }
+                }
 
-                        if (keepWatching.isNotEmpty()) {
-                            item(key = "keep-watching") {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    SectionHeader("Keep watching")
-                                    LazyRow(
-                                        contentPadding = PaddingValues(horizontal = 16.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    ) {
-                                        items(keepWatching, key = { it.second.first.key }) { (tile, triple) ->
-                                            val (entry, prog, pct) = triple
-                                            Column(
-                                                Modifier.width(210.dp).clickable { model.playEntry(entry) },
-                                                verticalArrangement = Arrangement.spacedBy(5.dp),
-                                            ) {
-                                                WideTitleArt(
-                                                    title = tile.title,
-                                                    seed = tile.seed,
-                                                    badge = if (tile.kind == LibraryKind.Series) entry.episodeLabel else null,
-                                                    progress = pct,
-                                                    kindLabel = posterKindLabel(tile.kind),
-                                                    imdb = tile.imdb,
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                )
-                                                Text(
-                                                    text = if (tile.kind == LibraryKind.Series) "${tile.title} · ${entry.episodeLabel}" else tile.title,
-                                                    color = Ink,
-                                                    fontSize = 14.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                                Text(
-                                                    text = if (prog.durationMs > 0L) formatTimeLeft(prog.durationMs - prog.positionMs) else "In progress",
-                                                    color = Dim,
-                                                    fontSize = 12.sp,
-                                                )
-                                            }
-                                        }
-                                    }
+                if (films.isNotEmpty()) {
+                    if (keepWatching.isNotEmpty() || clips.isNotEmpty()) {
+                        item(key = "films-head") { SectionHeader("Movies & TV") }
+                    }
+                    items(films, key = { it.key }) { tile ->
+                        WatchVideoCard(
+                            model = model,
+                            tile = tile,
+                            history = history,
+                            downloads = downloads,
+                            onOpen = { onOpenTitle(tile.key) },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                    }
+                }
+
+                if (clips.isNotEmpty()) {
+                    if (films.isNotEmpty() || keepWatching.isNotEmpty()) {
+                        item(key = "clips-head") { SectionHeader("Clips") }
+                    }
+                    items(clips, key = { it.key }) { tile ->
+                        ClipCard(
+                            tile = tile,
+                            onOpen = { onOpenTitle(tile.key) },
+                            onQueue = tile.items.firstOrNull()?.entry?.takeUnless { it.locked }?.let { clipEntry ->
+                                {
+                                    model.enqueueVideo(
+                                        VideoQueueItem.fromEntry(
+                                            entry = clipEntry,
+                                            showTitle = tile.title,
+                                            imdbId = tile.imdb.orEmpty(),
+                                        ),
+                                    )
                                 }
-                            }
-                        }
+                            },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                    }
+                }
 
-                        if (films.isNotEmpty()) {
-                            if (keepWatching.isNotEmpty() || clips.isNotEmpty()) {
-                                item(key = "films-head") { SectionHeader("Movies and series") }
-                            }
-                            items(films, key = { it.key }) { tile ->
-                                WatchVideoCard(
-                                    model = model,
-                                    tile = tile,
-                                    history = history,
-                                    downloads = downloads,
-                                    onOpen = { onOpenTitle(tile.key) },
-                                    modifier = Modifier.padding(horizontal = 16.dp),
-                                )
-                            }
-                        }
+                if (!settings.privateRouting && (filter == WatchFilter.All || filter == WatchFilter.Movies) && discoverMovies.isNotEmpty()) {
+                    item(key = "watch-discover-movies-tail") {
+                        WatchDiscoverCinemaRail(
+                            title = "Trending Movies",
+                            items = discoverMovies,
+                            onSelect = { model.openPeek(PeekTarget.DiscoverCinema(it)) },
+                        )
+                    }
+                }
 
-                        if (clips.isNotEmpty()) {
-                            if (films.isNotEmpty() || keepWatching.isNotEmpty()) {
-                                item(key = "clips-head") { SectionHeader("Clips") }
-                            }
-                            items(clips, key = { it.key }) { tile ->
-                                ClipCard(
-                                    tile = tile,
-                                    onOpen = { onOpenTitle(tile.key) },
-                                    onQueue = tile.items.firstOrNull()?.entry?.takeUnless { it.locked }?.let { clipEntry ->
-                                        {
-                                            model.enqueueVideo(
-                                                VideoQueueItem.fromEntry(
-                                                    entry = clipEntry,
-                                                    showTitle = tile.title,
-                                                    imdbId = tile.imdb.orEmpty(),
-                                                ),
-                                            )
-                                        }
+                if (!settings.privateRouting && (filter == WatchFilter.All || filter == WatchFilter.Series) && discoverSeries.isNotEmpty()) {
+                    item(key = "watch-discover-series-tail") {
+                        WatchDiscoverCinemaRail(
+                            title = "Popular TV Shows",
+                            items = discoverSeries,
+                            onSelect = { model.openPeek(PeekTarget.DiscoverCinema(it)) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchCreatorsBrowser(
+    model: AppModel,
+    creators: List<DiscoverCreator>,
+    feedItems: List<DiscoverItem>,
+    loading: Boolean,
+    followBusy: Boolean,
+    sourceFilter: String,
+    featured: List<CreatorSuggestion>,
+    bottomPadding: Dp,
+    onOpenFollowDialog: () -> Unit,
+) {
+    val filteredItems = remember(feedItems, sourceFilter) {
+        if (sourceFilter.isBlank()) feedItems
+        else feedItems.filter { it.source.equals(sourceFilter, ignoreCase = true) }
+    }
+    val followedUrls = remember(creators) { creators.map { it.url.lowercase(Locale.ROOT) }.toSet() }
+    val followedIds = remember(creators) { creators.map { it.id }.toSet() }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = 8.dp, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        // Followed channels avatar rail + Follow CTA
+        item(key = "watch-creators-rail") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (creators.isEmpty()) "Channels" else "Following",
+                        color = Ink,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .clip(PillShape)
+                            .background(Pearl)
+                            .clickable(enabled = !followBusy, onClick = onOpenFollowDialog)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(AddIcon, null, tint = PearlInk, modifier = Modifier.size(14.dp))
+                        Text("Follow channel", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (creators.isNotEmpty()) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        items(creators, key = { it.id.ifBlank { it.url } }) { creator ->
+                            Column(
+                                modifier = Modifier
+                                    .width(72.dp)
+                                    .clickable {
+                                        model.openCreatorChannel(
+                                            url = creator.url,
+                                            source = creator.source,
+                                            name = creator.displayName,
+                                            creatorId = creator.id,
+                                        )
                                     },
-                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                ExternalArtwork(
+                                    url = creator.avatar,
+                                    title = creator.displayName,
+                                    cornerRadius = 28.dp,
+                                    modifier = Modifier.size(56.dp),
+                                )
+                                Text(
+                                    text = creator.displayName,
+                                    color = Ink,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
                     }
                 }
             }
-            WatchView.Tonight -> {
-                WatchTonightView(
-                    model = model,
-                    videos = catalog.videos,
-                    history = history,
-                    onOpenTitle = onOpenTitle,
-                    bottomPadding = bottomPadding,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
+        }
+
+        // Source filter chips when there are followed creators or feed items
+        if (creators.isNotEmpty() || feedItems.isNotEmpty()) {
+            item(key = "watch-creators-sources") {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(WATCH_CREATOR_SOURCES, key = { it.first }) { (src, label) ->
+                        val active = sourceFilter.equals(src, ignoreCase = true)
+                        Box(
+                            modifier = Modifier
+                                .clip(PillShape)
+                                .background(if (active) Brand.copy(alpha = 0.22f) else GlassBg)
+                                .border(
+                                    width = 0.75.dp,
+                                    color = if (active) Brand.copy(alpha = 0.65f) else GlassBorder,
+                                    shape = PillShape,
+                                )
+                                .clickable { model.setDiscoverSourceFilter(src) }
+                                .padding(horizontal = 13.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (active) Ink else Dim,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Latest feed rows from followed YouTube / Rumble / Odysee / PeerTube creators
+        if (loading && filteredItems.isEmpty()) {
+            item(key = "watch-creators-loading") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                    Text("Loading channel feed…", color = Dim, fontSize = 14.sp)
+                }
+            }
+        } else if (filteredItems.isNotEmpty()) {
+            item(key = "watch-creators-feed-head") {
+                SectionHeader("Latest videos")
+            }
+            items(filteredItems.take(30), key = { "wcf-${it.id}" }) { item ->
+                WatchCreatorFeedRow(
+                    item = item,
+                    onPlay = {
+                        model.openExternalVideo(
+                            url = item.url,
+                            source = item.source,
+                            title = item.title,
+                        )
+                    },
+                    onOpenChannel = {
+                        model.openCreatorChannel(
+                            url = item.creatorUrl,
+                            source = item.source,
+                            name = item.creatorName,
+                            creatorId = item.creatorId,
+                        )
+                    },
+                    onSave = { model.addDiscoverItemToLibrary(item) },
                 )
             }
-            WatchView.Store -> {
-                WatchStoreView(
-                    catalog = catalog,
-                    history = history,
-                    onInspect = { coverTile = it },
-                    bottomPadding = bottomPadding,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
+        }
+
+        // Suggested YouTube & Rumble channels to browse right away
+        if (featured.isNotEmpty()) {
+            item(key = "watch-creators-featured-head") {
+                SectionHeader(if (creators.isEmpty()) "Browse YouTube & Rumble Channels" else "Discover more channels")
+            }
+            items(featured.take(12), key = { "wfeat-${it.id.ifBlank { it.url }}" }) { suggestion ->
+                val isFollowed = suggestion.id in followedIds || suggestion.url.lowercase(Locale.ROOT) in followedUrls
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .clip(CardShape)
+                        .background(CardBg)
+                        .clickable {
+                            model.openCreatorChannel(
+                                url = suggestion.url,
+                                source = suggestion.source,
+                                name = suggestion.name,
+                                creatorId = suggestion.id,
+                            )
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    ExternalArtwork(
+                        url = suggestion.avatarUrl,
+                        title = suggestion.name,
+                        cornerRadius = 22.dp,
+                        modifier = Modifier.size(44.dp),
+                    )
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = suggestion.name,
+                            color = Ink,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = listOf(
+                                suggestion.source.replaceFirstChar { it.uppercase() },
+                                suggestion.subscribers,
+                            ).filter { it.isNotBlank() }.joinToString(" · "),
+                            color = Dim,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(PillShape)
+                            .background(if (isFollowed) GlassBg else Pearl)
+                            .clickable(enabled = !followBusy && !isFollowed) {
+                                model.followDiscoverCreator(
+                                    input = suggestion.url,
+                                    name = suggestion.name,
+                                    source = suggestion.source,
+                                    channelId = suggestion.id,
+                                    handle = suggestion.handle,
+                                )
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = if (isFollowed) "Following" else "Follow",
+                            color = if (isFollowed) Dim else PearlInk,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchCreatorFeedRow(
+    item: DiscoverItem,
+    onPlay: () -> Unit,
+    onOpenChannel: () -> Unit,
+    onSave: () -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val metaLine = remember(item) {
+        listOf(
+            item.creatorName,
+            item.source.replaceFirstChar { it.uppercase() },
+            item.durationSec?.takeIf { it > 0L }?.let { clock(it) }.orEmpty(),
+            item.publishedText,
+        ).filter { it.isNotBlank() }.joinToString(" · ")
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .clip(CardShape)
+            .background(CardBg)
+            .clickable(onClick = onPlay)
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        ExternalArtwork(
+            url = item.thumbnail,
+            title = item.title,
+            cornerRadius = 8.dp,
+            modifier = Modifier
+                .width(112.dp)
+                .aspectRatio(16f / 9f),
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = item.title,
+                color = Ink,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (metaLine.isNotBlank()) {
+                Text(
+                    text = metaLine,
+                    color = Dim,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            WatchView.Channels -> {
-                WatchChannelsView(
-                    model = model,
-                    catalog = catalog,
-                    history = history,
-                    onInspect = { coverTile = it },
-                    bottomPadding = bottomPadding,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
+        }
+        Box {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .clickable { menuOpen = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(MoreVertIcon, contentDescription = "More actions", tint = Dim, modifier = Modifier.size(18.dp))
+            }
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                if (item.creatorUrl.isNotBlank() || item.creatorId.isNotBlank()) {
+                    DropdownMenuItem(
+                        text = { Text("Open channel") },
+                        onClick = {
+                            menuOpen = false
+                            onOpenChannel()
+                        },
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text("Save to library") },
+                    onClick = {
+                        menuOpen = false
+                        onSave()
+                    },
                 )
             }
         }
     }
+}
 
-    coverTile?.let { tile ->
-        VideoCoverDialog(
-            tile = tile,
-            history = history,
-            onDismiss = { coverTile = null },
-            onPlay = { entry ->
-                coverTile = null
-                model.playEntry(entry)
-            },
-            onDetails = {
-                coverTile = null
-                onOpenTitle(tile.key)
-            },
-        )
+@Composable
+private fun WatchFollowChannelDialog(
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onFollow: (String) -> Unit,
+) {
+    var input by rememberSaveable { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardElevated,
+        title = { Text("Follow channel", color = Ink, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Paste a YouTube (@handle or URL), Rumble (c/channel or URL), Odysee, or PeerTube channel link.",
+                    color = Dim,
+                    fontSize = 13.sp,
+                )
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    placeholder = { Text("@veritasium or https://rumble.com/c/...") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = input.trim().isNotEmpty() && !busy,
+                onClick = { onFollow(input.trim()) },
+            ) {
+                Text(if (busy) "Following…" else "Follow", color = BrandHover, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = Dim)
+            }
+        },
+    )
+}
+
+@Composable
+internal fun WatchDiscoverCinemaRail(
+    title: String,
+    items: List<CinemaDiscoverItem>,
+    onSelect: (CinemaDiscoverItem) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SectionHeader(title)
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(items.take(16), key = { it.imdbId }) { item ->
+                Column(
+                    modifier = Modifier
+                        .width(126.dp)
+                        .clickable { onSelect(item) },
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ExternalArtwork(
+                        url = item.posterUrl,
+                        title = item.title,
+                        cornerRadius = 10.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(2f / 3f),
+                    )
+                    Text(
+                        text = item.title,
+                        color = Ink,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (item.year.isNotBlank()) {
+                        Text(
+                            text = item.year,
+                            color = Dim,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
-// ---- Featured hero banner for Watch Rows
+// ---- Featured hero banner for Watch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -646,7 +1030,7 @@ private fun WatchFeaturedHero(
     started: VideoResumeInfo?,
     featured: LibraryTile?,
     onContinue: (VideoResumeInfo) -> Unit,
-    onPlaySomething: () -> Unit,
+    onPlayFeatured: (LibraryTile) -> Unit,
     onDetails: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -745,916 +1129,17 @@ private fun WatchFeaturedHero(
                     icon = PlayIcon,
                     onClick = { onContinue(started) },
                 )
-                HeroGlassButton(
-                    text = "Play something",
-                    icon = DiceIcon,
-                    onClick = onPlaySomething,
-                )
             } else {
                 HeroPrimaryButton(
-                    text = "Play something",
-                    icon = DiceIcon,
-                    onClick = onPlaySomething,
+                    text = "Play",
+                    icon = PlayIcon,
+                    onClick = { onPlayFeatured(heroTile) },
                 )
             }
             HeroGlassButton(
                 text = "Details",
                 onClick = { onDetails(heroTile.key) },
             )
-        }
-    }
-}
-
-// ---- Tonight view: three decision cards + A-Z jump strip & alphabetical index
-
-@Composable
-private fun WatchTonightView(
-    model: AppModel,
-    videos: List<LibraryTile>,
-    history: Map<String, WatchProgress>,
-    onOpenTitle: (String) -> Unit,
-    bottomPadding: Dp = 28.dp,
-    modifier: Modifier = Modifier,
-) {
-    val started = remember(videos, history) { findStartedVideos(videos, history) }
-    val startedByTile = remember(started) { started.associateBy { it.tile.key } }
-    val continueInfo = remember(started) { started.firstOrNull { it.progress.positionMs > 0L } }
-    val nextSeriesCard = remember(videos, history, started, continueInfo) {
-        val fromStarted = started.firstOrNull { it.tile.kind == LibraryKind.Series && it.tile.key != continueInfo?.tile?.key }
-        if (fromStarted != null) {
-            fromStarted.tile to fromStarted.entry
-        } else {
-            val activeSeries = videos.firstOrNull { tile ->
-                tile.kind == LibraryKind.Series &&
-                    tile.key != continueInfo?.tile?.key &&
-                    tile.items.any { history.containsKey(it.entry.key) }
-            }
-            activeSeries?.let { s -> nextEpisodeForSeries(s, history)?.let { ep -> s to ep } }
-        }
-    }
-
-    var surpriseKey by rememberSaveable { mutableStateOf<String?>(null) }
-    val surpriseTile = remember(videos, history, surpriseKey) {
-        videos.firstOrNull { it.key == surpriseKey } ?: pickSurpriseVideo(videos, history)
-    }
-
-    val sortedVideos = remember(videos) {
-        videos.sortedWith(compareBy<LibraryTile>({ sortTitleKey(it.title) }, { it.title.lowercase(Locale.ROOT) }))
-    }
-    val grouped = remember(sortedVideos) {
-        val map = LinkedHashMap<Char, MutableList<LibraryTile>>()
-        for (tile in sortedVideos) {
-            map.getOrPut(indexLetter(tile.title)) { mutableListOf() }.add(tile)
-        }
-        map.entries.map { it.key to it.value.toList() }
-    }
-    val letters = remember(grouped) { grouped.map { it.first } }
-
-    // Precompute LazyColumn item indices for each letter header.
-    val headerCountBeforeIndex = (if (continueInfo != null) 1 else 0) +
-        (if (nextSeriesCard != null) 1 else 0) +
-        (if (surpriseTile != null) 1 else 0) +
-        (if (letters.isNotEmpty()) 1 else 0)
-    val letterOffsets = remember(grouped, headerCountBeforeIndex) {
-        val offsets = HashMap<Char, Int>()
-        var cursor = headerCountBeforeIndex
-        for ((letter, groupTiles) in grouped) {
-            offsets[letter] = cursor
-            cursor += 1 + groupTiles.size
-        }
-        offsets
-    }
-
-    val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
-
-    LazyColumn(
-        state = listState,
-        modifier = modifier,
-        contentPadding = PaddingValues(top = 6.dp, bottom = bottomPadding),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        if (continueInfo != null) {
-            item(key = "tonight-continue") {
-                val epLabel = if (continueInfo.tile.kind == LibraryKind.Series && continueInfo.entry.isEpisode) {
-                    "${continueInfo.entry.episodeLabel} · "
-                } else {
-                    ""
-                }
-                val timePart = if (continueInfo.progress.durationMs > 0L) {
-                    formatTimeLeft(continueInfo.progress.durationMs - continueInfo.progress.positionMs)
-                } else {
-                    "In progress"
-                }
-                TonightDecisionCard(
-                    eyebrow = "Continue",
-                    tile = continueInfo.tile,
-                    subtitle = "$epLabel$timePart",
-                    progress = if (continueInfo.progress.durationMs > 0L) continueInfo.fraction else null,
-                    primary = true,
-                    onPlay = { model.playEntry(continueInfo.entry) },
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                )
-            }
-        }
-
-        if (nextSeriesCard != null) {
-            item(key = "tonight-next") {
-                val (seriesTile, nextEp) = nextSeriesCard
-                val epProg = history[nextEp.key]?.takeIf { it.partial }
-                val sub = if (epProg != null && epProg.durationMs > 0L) {
-                    "${nextEp.episodeLabel} · ${formatTimeLeft(epProg.durationMs - epProg.positionMs)}"
-                } else {
-                    "${nextEp.episodeLabel} · ${tileFactsLine(seriesTile)}"
-                }
-                val frac = epProg?.takeIf { it.durationMs > 0L }?.let { it.positionMs.toFloat() / it.durationMs }
-                TonightDecisionCard(
-                    eyebrow = "Next episode",
-                    tile = seriesTile,
-                    subtitle = sub,
-                    progress = frac,
-                    primary = continueInfo == null,
-                    onPlay = { model.playEntry(nextEp) },
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                )
-            }
-        }
-
-        if (surpriseTile != null) {
-            item(key = "tonight-surprise") {
-                val entry = primaryEntryForVideo(surpriseTile, history)
-                TonightDecisionCard(
-                    eyebrow = "Surprise me",
-                    tile = surpriseTile,
-                    subtitle = tileFactsLine(surpriseTile),
-                    progress = null,
-                    primary = continueInfo == null && nextSeriesCard == null,
-                    onPlay = { entry?.let { model.playEntry(it) } },
-                    secondaryLabel = "Another",
-                    secondaryIcon = DiceIcon,
-                    onSecondary = {
-                        val next = pickSurpriseVideo(videos, history, excludeKey = surpriseTile.key)
-                        surpriseKey = next?.key
-                    },
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                )
-            }
-        }
-
-        if (letters.isNotEmpty()) {
-            item(key = "az-strip") {
-                LazyRow(
-                    Modifier.fillMaxWidth().padding(top = 6.dp),
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    items(letters, key = { "az-btn-$it" }) { ch ->
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(CardBg)
-                                .border(1.dp, Line, RoundedCornerShape(8.dp))
-                                .clickable {
-                                    val targetIdx = letterOffsets[ch] ?: return@clickable
-                                    scope.launch { listState.animateScrollToItem(targetIdx) }
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(ch.toString(), color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                }
-            }
-        }
-
-        grouped.forEach { (letter, groupTiles) ->
-            item(key = "az-head-$letter") {
-                Text(
-                    text = letter.toString(),
-                    color = Dim,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp),
-                )
-            }
-            items(groupTiles, key = { "az-row-${it.key}" }) { tile ->
-                val resume = startedByTile[tile.key]
-                val (_, isOk) = tileStateLabel(tile)
-                val hue = normalizeHue(tile.seed).toFloat()
-                val sub = if (resume != null) {
-                    val epPrefix = if (tile.kind == LibraryKind.Series && resume.entry.isEpisode) "${resume.entry.episodeLabel} · " else ""
-                    val leftPart = if (resume.progress.durationMs > 0L) formatTimeLeft(resume.progress.durationMs - resume.progress.positionMs) else "In progress"
-                    "$epPrefix$leftPart"
-                } else {
-                    tileFactsLine(tile)
-                }
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { onOpenTitle(tile.key) }
-                        .padding(horizontal = 16.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Box(
-                        Modifier
-                            .width(4.dp)
-                            .height(26.dp)
-                            .clip(PillShape)
-                            .background(Color.hsl(hue, 0.55f, 0.50f)),
-                    )
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(tile.title, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(sub, color = Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    Box(
-                        Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(if (isOk) Accent else if (tile.saved > 0 || tile.partial) Warn else Line),
-                    )
-                }
-                HorizontalDivider(color = Line.copy(alpha = 0.45f), modifier = Modifier.padding(horizontal = 16.dp))
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun TonightDecisionCard(
-    eyebrow: String,
-    tile: LibraryTile,
-    subtitle: String,
-    progress: Float?,
-    primary: Boolean,
-    onPlay: () -> Unit,
-    modifier: Modifier = Modifier,
-    secondaryLabel: String? = null,
-    secondaryIcon: androidx.compose.ui.graphics.vector.ImageVector? = null,
-    onSecondary: (() -> Unit)? = null,
-) {
-    val (stateText, isOk) = tileStateLabel(tile)
-    val isLong = tile.title.length > 24
-    HeroPanel(
-        hue = normalizeHue(tile.seed),
-        small = true,
-        showOrb = true,
-        backdropImdb = tile.imdb,
-        modifier = modifier.fillMaxWidth(),
-    ) {
-        Text(
-            text = eyebrow.uppercase(Locale.ROOT),
-            color = Color.White.copy(alpha = 0.80f),
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 1.5.sp,
-        )
-        Text(
-            text = tile.title.uppercase(Locale.ROOT),
-            color = Color.White,
-            fontSize = if (isLong) 20.sp else 24.sp,
-            lineHeight = if (isLong) 22.sp else 25.sp,
-            fontWeight = FontWeight.ExtraBold,
-            letterSpacing = (-0.5).sp,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                text = subtitle,
-                color = Color.White.copy(alpha = 0.90f),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-            Text(
-                text = "· $stateText",
-                color = if (isOk) Accent else Color.White.copy(alpha = 0.78f),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-            )
-        }
-        if (progress != null && progress > 0f) {
-            LinearProgressIndicator(
-                progress = { progress.coerceIn(0.03f, 1f) },
-                modifier = Modifier.fillMaxWidth().height(4.dp).clip(PillShape),
-                color = BrandHover,
-                trackColor = Color.White.copy(alpha = 0.30f),
-            )
-        }
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (primary) {
-                HeroPrimaryButton(text = "Play", icon = PlayIcon, onClick = onPlay)
-            } else {
-                HeroGlassButton(text = "Play", icon = PlayIcon, onClick = onPlay)
-            }
-            if (secondaryLabel != null && onSecondary != null) {
-                HeroGlassButton(text = secondaryLabel, icon = secondaryIcon, onClick = onSecondary)
-            }
-        }
-    }
-}
-
-// ---- Video store view: horizontal shelves of vertical spines + cover dialog
-
-@Composable
-private fun WatchStoreView(
-    catalog: LibraryCatalog,
-    history: Map<String, WatchProgress>,
-    onInspect: (LibraryTile) -> Unit,
-    bottomPadding: Dp = 28.dp,
-    modifier: Modifier = Modifier,
-) {
-    val startedKeys = remember(catalog.videos, history) {
-        findStartedVideos(catalog.videos, history).map { it.tile.key }.toSet()
-    }
-    val shelves = remember(catalog) {
-        buildList {
-            if (catalog.series.isNotEmpty()) add("Series" to catalog.series)
-            if (catalog.movies.isNotEmpty()) add("Films" to catalog.movies)
-            if (catalog.clips.isNotEmpty()) add("Clips" to catalog.clips.take(120))
-        }
-    }
-
-    LazyColumn(
-        modifier = modifier,
-        contentPadding = PaddingValues(top = 6.dp, bottom = bottomPadding),
-        verticalArrangement = Arrangement.spacedBy(22.dp),
-    ) {
-        shelves.forEach { (heading, tiles) ->
-            item(key = "store-shelf-$heading") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionHeader(title = heading)
-                    Column {
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.Bottom,
-                        ) {
-                            items(tiles, key = { "spine-${it.key}" }) { tile ->
-                                VideoSpine(
-                                    tile = tile,
-                                    inProgress = tile.key in startedKeys,
-                                    onClick = { onInspect(tile) },
-                                )
-                            }
-                        }
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp)
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(bottomStart = 4.dp, bottomEnd = 4.dp))
-                                .background(CardElevated)
-                                .border(1.dp, Line, RoundedCornerShape(bottomStart = 4.dp, bottomEnd = 4.dp)),
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun Modifier.verticalSpineText(): Modifier = layout { measurable, constraints ->
-    val placeable = measurable.measure(
-        constraints.copy(
-            minWidth = constraints.minHeight,
-            maxWidth = constraints.maxHeight,
-            minHeight = constraints.minWidth,
-            maxHeight = constraints.maxWidth,
-        ),
-    )
-    layout(placeable.height, placeable.width) {
-        placeable.place(
-            x = (placeable.height - placeable.width) / 2,
-            y = (placeable.width - placeable.height) / 2,
-        )
-    }
-}.rotate(-90f)
-
-@Composable
-private fun VideoSpine(
-    tile: LibraryTile,
-    inProgress: Boolean,
-    onClick: () -> Unit,
-) {
-    val seasons = remember(tile) {
-        if (tile.kind == LibraryKind.Series) {
-            tile.items.mapNotNull { it.season }.distinct().size.coerceAtLeast(1)
-        } else {
-            1
-        }
-    }
-    val widthDp = when (tile.kind) {
-        LibraryKind.Series -> (46 + 8 * seasons.coerceAtMost(5)).dp
-        LibraryKind.Movie -> 44.dp
-        LibraryKind.Clip -> 34.dp
-        LibraryKind.Album -> 40.dp
-    }
-    val heightDp = (164 + (normalizeHue(tile.seed) % 5) * 6).dp
-    val hue = normalizeHue(tile.seed).toFloat()
-    val bodyTop = Color.hsl(hue, 0.42f, 0.24f)
-    val bodyBottom = Color.hsl((hue + 14f) % 360f, 0.36f, 0.14f)
-    val edge = Color.hsl(hue, 0.48f, 0.38f)
-    val shape = RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp, bottomStart = 2.dp, bottomEnd = 2.dp)
-
-    Column(
-        modifier = Modifier
-            .width(widthDp)
-            .height(heightDp)
-            .clip(shape)
-            .background(Brush.verticalGradient(listOf(bodyTop, bodyBottom)))
-            .border(1.dp, if (inProgress) Brand else edge.copy(alpha = 0.55f), shape)
-            .clickable(onClick = onClick)
-            .padding(vertical = 7.dp, horizontal = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween,
-    ) {
-        if (tile.kind == LibraryKind.Series) {
-            Text(
-                text = "×${tile.items.size}",
-                color = Ink.copy(alpha = 0.85f),
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-            )
-        } else {
-            Spacer(Modifier.height(6.dp))
-        }
-
-        Box(
-            modifier = Modifier.weight(1f).fillMaxWidth().padding(vertical = 4.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = tile.title,
-                color = Ink,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.verticalSpineText(),
-            )
-        }
-
-        Box(
-            Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(
-                    when {
-                        tile.allSaved -> Accent
-                        tile.saved > 0 || tile.partial -> Warn
-                        else -> Color.White.copy(alpha = 0.25f)
-                    },
-                ),
-        )
-    }
-}
-
-// ---- Channels view: 3 deterministic pseudo-live channels + 4-hour guide
-
-private const val FALLBACK_EPISODE_SEC = 42L * 60L
-private const val FALLBACK_MOVIE_SEC = 100L * 60L
-private const val FALLBACK_CLIP_SEC = 20L * 60L
-private const val GUIDE_SPAN_SEC = 4L * 3600L
-
-private data class ChannelProgramme(
-    val tile: LibraryTile,
-    val entry: Entry,
-    val sub: String,
-    val durationSec: Long,
-)
-
-private data class ChannelBlock(
-    val item: ChannelProgramme,
-    val fromSec: Long,
-    val toSec: Long,
-    val intoSec: Long,
-    val isLive: Boolean,
-)
-
-private data class LaidChannel(
-    val number: Int,
-    val name: String,
-    val blocks: List<ChannelBlock>,
-    val live: ChannelBlock,
-)
-
-private fun formatHhMm(secOfDay: Long): String {
-    val norm = ((secOfDay % 86400L) + 86400L) % 86400L
-    val h = norm / 3600L
-    val m = (norm % 3600L) / 60L
-    return "%02d:%02d".format(Locale.ROOT, h, m)
-}
-
-private fun buildChannelProgrammes(
-    tiles: List<LibraryTile>,
-    kind: LibraryKind,
-    history: Map<String, WatchProgress>,
-): List<ChannelProgramme> {
-    val saved = tiles.filter { it.saved > 0 || it.allSaved }
-    val source = if (saved.isNotEmpty()) saved else tiles
-    return when (kind) {
-        LibraryKind.Series -> source.flatMap { tile ->
-            tile.items.take(6).map { item ->
-                val knownSec = history[item.entry.key]?.durationMs?.takeIf { it > 0L }?.div(1000L)
-                ChannelProgramme(
-                    tile = tile,
-                    entry = item.entry,
-                    sub = item.entry.episodeLabel,
-                    durationSec = (knownSec ?: FALLBACK_EPISODE_SEC).coerceAtLeast(60L),
-                )
-            }
-        }
-        LibraryKind.Movie -> source.mapNotNull { tile ->
-            val entry = tile.items.firstOrNull()?.entry ?: return@mapNotNull null
-            val knownSec = history[entry.key]?.durationMs?.takeIf { it > 0L }?.div(1000L)
-            val dur = (knownSec ?: FALLBACK_MOVIE_SEC).coerceAtLeast(60L)
-            ChannelProgramme(
-                tile = tile,
-                entry = entry,
-                sub = formatDurationWords(dur),
-                durationSec = dur,
-            )
-        }
-        LibraryKind.Clip -> source.mapNotNull { tile ->
-            val entry = tile.items.firstOrNull()?.entry ?: return@mapNotNull null
-            val knownSec = history[entry.key]?.durationMs?.takeIf { it > 0L }?.div(1000L)
-            val dur = (knownSec ?: FALLBACK_CLIP_SEC).coerceAtLeast(60L)
-            ChannelProgramme(
-                tile = tile,
-                entry = entry,
-                sub = formatDurationWords(dur),
-                durationSec = dur,
-            )
-        }
-        LibraryKind.Album -> emptyList()
-    }
-}
-
-private fun layoutChannel(
-    number: Int,
-    name: String,
-    programmes: List<ChannelProgramme>,
-    startSec: Long,
-    nowSec: Long,
-): LaidChannel? {
-    if (programmes.isEmpty()) return null
-    val total = programmes.sumOf { it.durationSec }.coerceAtLeast(60L)
-    var at = ((startSec % total) + total) % total
-    var idx = 0
-    while (at >= programmes[idx].durationSec) {
-        at -= programmes[idx].durationSec
-        idx = (idx + 1) % programmes.size
-    }
-    val blocks = mutableListOf<ChannelBlock>()
-    var cursor = startSec
-    val endLimit = startSec + GUIDE_SPAN_SEC
-    while (cursor < endLimit) {
-        val item = programmes[idx]
-        val remaining = (item.durationSec - at).coerceAtLeast(60L)
-        val to = minOf(cursor + remaining, endLimit)
-        val live = nowSec >= cursor && nowSec < cursor + remaining
-        blocks.add(ChannelBlock(item = item, fromSec = cursor, toSec = to, intoSec = at, isLive = live))
-        cursor += remaining
-        at = 0L
-        idx = (idx + 1) % programmes.size
-    }
-    val liveBlock = blocks.firstOrNull { it.isLive } ?: blocks.first()
-    return LaidChannel(number = number, name = name, blocks = blocks, live = liveBlock)
-}
-
-@Composable
-private fun WatchChannelsView(
-    model: AppModel,
-    catalog: LibraryCatalog,
-    history: Map<String, WatchProgress>,
-    onInspect: (LibraryTile) -> Unit,
-    bottomPadding: Dp = 28.dp,
-    modifier: Modifier = Modifier,
-) {
-    var clockTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(30_000L)
-            clockTick = System.currentTimeMillis()
-        }
-    }
-
-    val schedule = remember(catalog, history, clockTick) {
-        val cal = Calendar.getInstance().apply { timeInMillis = clockTick }
-        val nowSec = cal.get(Calendar.HOUR_OF_DAY) * 3600L + cal.get(Calendar.MINUTE) * 60L + cal.get(Calendar.SECOND)
-        val startSec = (nowSec / 1800L) * 1800L
-        val channels = listOfNotNull(
-            layoutChannel(1, "Series", buildChannelProgrammes(catalog.series, LibraryKind.Series, history), startSec, nowSec),
-            layoutChannel(2, "Films", buildChannelProgrammes(catalog.movies, LibraryKind.Movie, history), startSec, nowSec),
-            layoutChannel(3, "Clips", buildChannelProgrammes(catalog.clips, LibraryKind.Clip, history), startSec, nowSec),
-        )
-        Triple(startSec, nowSec, channels)
-    }
-    val (startSec, nowSec, channels) = schedule
-
-    if (channels.isEmpty()) {
-        Box(modifier.padding(24.dp), contentAlignment = Alignment.Center) {
-            Text("No video channels available yet.", color = Dim, fontSize = 14.sp)
-        }
-        return
-    }
-
-    val dpPerMin = 4.dp
-    val channelColWidth = 84.dp
-    val guideScroll = rememberScrollState()
-
-    LazyColumn(
-        modifier = modifier,
-        contentPadding = PaddingValues(top = 6.dp, bottom = bottomPadding),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item(key = "on-now-head") { SectionHeader("On now") }
-
-        items(channels, key = { "on-now-${it.number}" }) { ch ->
-            val live = ch.live
-            val liveInto = (live.intoSec + (nowSec - live.fromSec)).coerceIn(0L, live.item.durationSec - 1L)
-            val leftSec = (live.item.durationSec - liveInto).coerceAtLeast(1L)
-            val pct = (liveInto.toFloat() / live.item.durationSec.toFloat()).coerceIn(0.02f, 1f)
-            val isLong = live.item.tile.title.length > 24
-
-            HeroPanel(
-                hue = normalizeHue(live.item.tile.seed),
-                small = true,
-                showOrb = true,
-                backdropImdb = live.item.tile.imdb,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-            ) {
-                Text(
-                    text = "CH ${ch.number} · ${ch.name.uppercase(Locale.ROOT)} · ON NOW",
-                    color = Color.White.copy(alpha = 0.80f),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.4.sp,
-                )
-                Text(
-                    text = live.item.tile.title.uppercase(Locale.ROOT),
-                    color = Color.White,
-                    fontSize = if (isLong) 20.sp else 24.sp,
-                    lineHeight = if (isLong) 22.sp else 25.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = (-0.5).sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val subPrefix = if (live.item.tile.kind == LibraryKind.Series) "${live.item.sub} · " else ""
-                Text(
-                    text = "$subPrefix${formatTimeLeft(leftSec * 1000L)}",
-                    color = Color.White.copy(alpha = 0.90f),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                LinearProgressIndicator(
-                    progress = { pct },
-                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(PillShape),
-                    color = BrandHover,
-                    trackColor = Color.White.copy(alpha = 0.30f),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    HeroPrimaryButton(
-                        text = "Watch",
-                        icon = PlayIcon,
-                        onClick = { model.playEntry(live.item.entry, startPositionMs = liveInto * 1000L) },
-                    )
-                    HeroGlassButton(
-                        text = "Info",
-                        onClick = { onInspect(live.item.tile) },
-                    )
-                }
-            }
-        }
-
-        item(key = "guide-head") {
-            SectionHeader("4-hour guide", modifier = Modifier.padding(top = 6.dp))
-        }
-
-        item(key = "guide-grid") {
-            val totalGuideWidth = channelColWidth + dpPerMin * 240f
-            val nowOffsetDp = channelColWidth + dpPerMin * ((nowSec - startSec).coerceAtLeast(0L) / 60f)
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .clip(CardShape)
-                    .background(CardBg)
-                    .border(1.dp, Line, CardShape)
-                    .horizontalScroll(guideScroll)
-                    .padding(vertical = 10.dp),
-            ) {
-                Column(
-                    modifier = Modifier.width(totalGuideWidth),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    // Time ruler row
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Today",
-                            color = Dim,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(channelColWidth).padding(start = 10.dp),
-                        )
-                        for (slot in 0 until 8) {
-                            Text(
-                                text = formatHhMm(startSec + slot * 1800L),
-                                color = Dim,
-                                fontSize = 11.sp,
-                                modifier = Modifier.width(dpPerMin * 30f),
-                            )
-                        }
-                    }
-
-                    HorizontalDivider(color = Line, modifier = Modifier.width(totalGuideWidth))
-
-                    // Channel rows
-                    channels.forEach { ch ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.height(54.dp),
-                        ) {
-                            Column(
-                                modifier = Modifier.width(channelColWidth).padding(horizontal = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                Text("CH ${ch.number}", color = Dim, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                                Text(ch.name, color = Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                            }
-                            ch.blocks.forEach { block ->
-                                val mins = ((block.toSec - block.fromSec).toFloat() / 60f).coerceAtLeast(12f)
-                                val blockWidth = (dpPerMin * mins - 4.dp).coerceAtLeast(52.dp)
-                                val hue = normalizeHue(block.item.tile.seed).toFloat()
-                                val bg = Color.hsl(hue, 0.34f, if (block.isLive) 0.22f else 0.14f)
-                                Column(
-                                    modifier = Modifier
-                                        .padding(end = 4.dp)
-                                        .width(blockWidth)
-                                        .fillMaxHeight()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(bg)
-                                        .border(
-                                            width = if (block.isLive) 1.5.dp else 1.dp,
-                                            color = if (block.isLive) Brand else Line,
-                                            shape = RoundedCornerShape(8.dp),
-                                        )
-                                        .clickable { onInspect(block.item.tile) }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                                    verticalArrangement = Arrangement.Center,
-                                ) {
-                                    Text(
-                                        text = block.item.tile.title,
-                                        color = Ink,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    val sub = if (block.item.tile.kind == LibraryKind.Series) {
-                                        "${block.item.sub} · ${formatHhMm(block.fromSec)}"
-                                    } else {
-                                        formatHhMm(block.fromSec)
-                                    }
-                                    Text(
-                                        text = sub,
-                                        color = Dim,
-                                        fontSize = 10.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Vertical live "now" marker
-                Box(Modifier.matchParentSize()) {
-                    Box(
-                        Modifier
-                            .offset(x = nowOffsetDp)
-                            .width(2.dp)
-                            .fillMaxHeight()
-                            .background(Brand.copy(alpha = 0.8f)),
-                    )
-                }
-            }
-        }
-    }
-}
-
-// ---- Cover modal dialog (used by Video store spines and Channels guide blocks)
-
-@Composable
-private fun VideoCoverDialog(
-    tile: LibraryTile,
-    history: Map<String, WatchProgress>,
-    onDismiss: () -> Unit,
-    onPlay: (Entry) -> Unit,
-    onDetails: () -> Unit,
-) {
-    val primaryEntry = remember(tile, history) { primaryEntryForVideo(tile, history) }
-    val prog = primaryEntry?.let { history[it.key]?.takeIf { p -> p.partial } }
-    val (stateText, isOk) = tileStateLabel(tile)
-    val facts = listOfNotNull(
-        tileFactsLine(tile).takeIf { it.isNotBlank() },
-        tile.totalSize.takeIf { it > 0L }?.let { formatBytes(it) },
-    ).joinToString(" · ")
-
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(PanelShape)
-                .background(CardBg)
-                .border(1.dp, Line, PanelShape)
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = tile.title,
-                    color = Ink,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                CinemaIcon(CloseIcon, "Close", Ink, onClick = onDismiss)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (tile.kind == LibraryKind.Clip) {
-                    WideTitleArt(
-                        title = tile.title,
-                        seed = tile.seed,
-                        kindLabel = posterKindLabel(tile.kind),
-                        imdb = tile.imdb,
-                        modifier = Modifier.width(126.dp),
-                    )
-                } else {
-                    PosterArt(
-                        title = tile.title,
-                        year = tile.year,
-                        seed = tile.seed,
-                        kindLabel = posterKindLabel(tile.kind),
-                        imdb = tile.imdb,
-                        modifier = Modifier.width(90.dp),
-                    )
-                }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (facts.isNotBlank()) {
-                        Text(facts, color = Dim, fontSize = 13.sp)
-                    }
-                    Text(stateText, color = if (isOk) Accent else Dim, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    if (prog != null) {
-                        val epPrefix = if (tile.kind == LibraryKind.Series && primaryEntry.isEpisode) "${primaryEntry.episodeLabel} · " else ""
-                        val timeText = if (prog.durationMs > 0L) formatTimeLeft(prog.durationMs - prog.positionMs) else "In progress"
-                        Text("$epPrefix$timeText", color = Ink, fontSize = 12.sp)
-                        if (prog.durationMs > 0L) {
-                            LinearProgressIndicator(
-                                progress = { (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0.03f, 1f) },
-                                modifier = Modifier.fillMaxWidth().height(3.dp).clip(PillShape),
-                                color = Brand,
-                                trackColor = Line,
-                            )
-                        }
-                    }
-                }
-            }
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (primaryEntry != null) {
-                    PrimaryLightButton(
-                        text = if (prog != null) "Continue" else "Play",
-                        icon = PlayIcon,
-                        onClick = { onPlay(primaryEntry) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                QuietActionButton(
-                    text = "Details",
-                    onClick = onDetails,
-                )
-            }
         }
     }
 }

@@ -1,0 +1,556 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		098493B392B59E1B25F84DD1 /* TvPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3DA165BE73EAFB14E2B2DFC /* TvPlayerView.swift */; };
+		1FB18ABC5FE71088114632AC /* PearTubeTVUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C726FED61E5EA6D2055AE283 /* PearTubeTVUITests.swift */; };
+		21831505684190D0DC13ADAA /* TvScreens.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB7BE0FB9B76E07C87AC72E0 /* TvScreens.swift */; };
+		22EA6077A357007D55ABE92F /* TvCinemaLogicTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B848AFD4892DCBD752BDB3C3 /* TvCinemaLogicTests.swift */; };
+		4718C8776752F13059B7D214 /* TvAppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8007FBD0739382F1A6497DC /* TvAppModel.swift */; };
+		51A6652A18975388985F4ECB /* TvCinemaComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85CB8D0F87D0EDEAED887A12 /* TvCinemaComponents.swift */; };
+		88EAF2D5152E23CD0313F599 /* TvTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E9348DA5FB9A7C402A96582 /* TvTheme.swift */; };
+		9F52D4BA04A6DCD48A9C7EA9 /* TvCinemaLogic.swift in Sources */ = {isa = PBXBuildFile; fileRef = F41B37312FDBBB923BA09D05 /* TvCinemaLogic.swift */; };
+		BC7A5A911016E91E46F626FD /* TvMediaClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19BE2F1C79A3FDA1D895C5DC /* TvMediaClient.swift */; };
+		BE273EF78DCB45585EC8C0C7 /* GeneratedTokens.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEF2359140EF62C3FE83E653 /* GeneratedTokens.swift */; };
+		CA43C80811776AE5DA341C05 /* PearTubeTVApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A72381D61FF324E80535120 /* PearTubeTVApp.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		3B4339206BB6C4D651EA15B3 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = D7B4D96DED528126ADF0D4E3 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 44A5FE269EE0151C0E077DD1;
+			remoteInfo = PearTubeTV;
+		};
+		8BB3242B544951BF1FADB931 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = D7B4D96DED528126ADF0D4E3 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 44A5FE269EE0151C0E077DD1;
+			remoteInfo = PearTubeTV;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		19BE2F1C79A3FDA1D895C5DC /* TvMediaClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvMediaClient.swift; sourceTree = "<group>"; };
+		1E9348DA5FB9A7C402A96582 /* TvTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvTheme.swift; sourceTree = "<group>"; };
+		4D5EE57A4BB8118F246CE98D /* PearTubeTVTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PearTubeTVTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		7A72381D61FF324E80535120 /* PearTubeTVApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PearTubeTVApp.swift; sourceTree = "<group>"; };
+		85CB8D0F87D0EDEAED887A12 /* TvCinemaComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvCinemaComponents.swift; sourceTree = "<group>"; };
+		A3DA165BE73EAFB14E2B2DFC /* TvPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvPlayerView.swift; sourceTree = "<group>"; };
+		B0E746EF93B076966A9BE391 /* PearTubeTV.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = PearTubeTV.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B8007FBD0739382F1A6497DC /* TvAppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvAppModel.swift; sourceTree = "<group>"; };
+		B848AFD4892DCBD752BDB3C3 /* TvCinemaLogicTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvCinemaLogicTests.swift; sourceTree = "<group>"; };
+		BB7BE0FB9B76E07C87AC72E0 /* TvScreens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvScreens.swift; sourceTree = "<group>"; };
+		C726FED61E5EA6D2055AE283 /* PearTubeTVUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PearTubeTVUITests.swift; sourceTree = "<group>"; };
+		EA317E7E479A671298CA90C3 /* PearTubeTVUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PearTubeTVUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		F41B37312FDBBB923BA09D05 /* TvCinemaLogic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvCinemaLogic.swift; sourceTree = "<group>"; };
+		FEF2359140EF62C3FE83E653 /* GeneratedTokens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = GeneratedTokens.swift; path = ../ios/App/GeneratedTokens.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		1E1159E5A2568E02120EA03D /* SharedTokens */ = {
+			isa = PBXGroup;
+			children = (
+				FEF2359140EF62C3FE83E653 /* GeneratedTokens.swift */,
+			);
+			name = SharedTokens;
+			sourceTree = "<group>";
+		};
+		431DD6B80557AC41F53AA8D7 /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				B848AFD4892DCBD752BDB3C3 /* TvCinemaLogicTests.swift */,
+			);
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		58D406118CC88CA33D5BBBF6 = {
+			isa = PBXGroup;
+			children = (
+				B7AEA3A2F98EB1B7FB152239 /* App */,
+				1E1159E5A2568E02120EA03D /* SharedTokens */,
+				431DD6B80557AC41F53AA8D7 /* Tests */,
+				933BD9D8C8BCD5FACA70B038 /* UITests */,
+				BD27A40157B9347622415488 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		933BD9D8C8BCD5FACA70B038 /* UITests */ = {
+			isa = PBXGroup;
+			children = (
+				C726FED61E5EA6D2055AE283 /* PearTubeTVUITests.swift */,
+			);
+			path = UITests;
+			sourceTree = "<group>";
+		};
+		B7AEA3A2F98EB1B7FB152239 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				7A72381D61FF324E80535120 /* PearTubeTVApp.swift */,
+				B8007FBD0739382F1A6497DC /* TvAppModel.swift */,
+				85CB8D0F87D0EDEAED887A12 /* TvCinemaComponents.swift */,
+				F41B37312FDBBB923BA09D05 /* TvCinemaLogic.swift */,
+				19BE2F1C79A3FDA1D895C5DC /* TvMediaClient.swift */,
+				A3DA165BE73EAFB14E2B2DFC /* TvPlayerView.swift */,
+				BB7BE0FB9B76E07C87AC72E0 /* TvScreens.swift */,
+				1E9348DA5FB9A7C402A96582 /* TvTheme.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		BD27A40157B9347622415488 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				B0E746EF93B076966A9BE391 /* PearTubeTV.app */,
+				4D5EE57A4BB8118F246CE98D /* PearTubeTVTests.xctest */,
+				EA317E7E479A671298CA90C3 /* PearTubeTVUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		18209D2D51734985F8838342 /* PearTubeTVUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A623F419647E6AD1A38C0F18 /* Build configuration list for PBXNativeTarget "PearTubeTVUITests" */;
+			buildPhases = (
+				B54668E0E6FA1246F2EC5E8B /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				4EA4FAA4184A71172A44B4D2 /* PBXTargetDependency */,
+			);
+			name = PearTubeTVUITests;
+			packageProductDependencies = (
+			);
+			productName = PearTubeTVUITests;
+			productReference = EA317E7E479A671298CA90C3 /* PearTubeTVUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		44A5FE269EE0151C0E077DD1 /* PearTubeTV */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 40BFC3BFD2562AAFB8EFF22E /* Build configuration list for PBXNativeTarget "PearTubeTV" */;
+			buildPhases = (
+				9918272C334ABE9BA0CFE90C /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = PearTubeTV;
+			packageProductDependencies = (
+			);
+			productName = PearTubeTV;
+			productReference = B0E746EF93B076966A9BE391 /* PearTubeTV.app */;
+			productType = "com.apple.product-type.application";
+		};
+		58ACC8245176D76498971372 /* PearTubeTVTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F410D02E139736856D3DA7C8 /* Build configuration list for PBXNativeTarget "PearTubeTVTests" */;
+			buildPhases = (
+				8223659FD7EB84EC85B0C3DD /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				D61C06C5E9201126E95E42D5 /* PBXTargetDependency */,
+			);
+			name = PearTubeTVTests;
+			packageProductDependencies = (
+			);
+			productName = PearTubeTVTests;
+			productReference = 4D5EE57A4BB8118F246CE98D /* PearTubeTVTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		D7B4D96DED528126ADF0D4E3 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					18209D2D51734985F8838342 = {
+						ProvisioningStyle = Automatic;
+						TestTargetID = 44A5FE269EE0151C0E077DD1;
+					};
+					44A5FE269EE0151C0E077DD1 = {
+						ProvisioningStyle = Automatic;
+					};
+					58ACC8245176D76498971372 = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 27EB405A285735E944204063 /* Build configuration list for PBXProject "PearTubeTV" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 58D406118CC88CA33D5BBBF6;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = BD27A40157B9347622415488 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				44A5FE269EE0151C0E077DD1 /* PearTubeTV */,
+				58ACC8245176D76498971372 /* PearTubeTVTests */,
+				18209D2D51734985F8838342 /* PearTubeTVUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		8223659FD7EB84EC85B0C3DD /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				22EA6077A357007D55ABE92F /* TvCinemaLogicTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9918272C334ABE9BA0CFE90C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BE273EF78DCB45585EC8C0C7 /* GeneratedTokens.swift in Sources */,
+				CA43C80811776AE5DA341C05 /* PearTubeTVApp.swift in Sources */,
+				4718C8776752F13059B7D214 /* TvAppModel.swift in Sources */,
+				51A6652A18975388985F4ECB /* TvCinemaComponents.swift in Sources */,
+				9F52D4BA04A6DCD48A9C7EA9 /* TvCinemaLogic.swift in Sources */,
+				BC7A5A911016E91E46F626FD /* TvMediaClient.swift in Sources */,
+				098493B392B59E1B25F84DD1 /* TvPlayerView.swift in Sources */,
+				21831505684190D0DC13ADAA /* TvScreens.swift in Sources */,
+				88EAF2D5152E23CD0313F599 /* TvTheme.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B54668E0E6FA1246F2EC5E8B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1FB18ABC5FE71088114632AC /* PearTubeTVUITests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		4EA4FAA4184A71172A44B4D2 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 44A5FE269EE0151C0E077DD1 /* PearTubeTV */;
+			targetProxy = 3B4339206BB6C4D651EA15B3 /* PBXContainerItemProxy */;
+		};
+		D61C06C5E9201126E95E42D5 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 44A5FE269EE0151C0E077DD1 /* PearTubeTV */;
+			targetProxy = 8BB3242B544951BF1FADB931 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		26D5070C888AB6967FAAFFB7 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				ASSETCATALOG_COMPILER_LAUNCHIMAGE_NAME = LaunchImage;
+				INFOPLIST_FILE = build/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework AVFoundation",
+					"-framework AVKit",
+					"-framework CoreMedia",
+					"-framework Foundation",
+					"-framework SwiftUI",
+					"-framework UIKit",
+				);
+				SDKROOT = appletvos;
+				TARGETED_DEVICE_FAMILY = 3;
+			};
+			name = Debug;
+		};
+		30A3E8111D2A0F69D84D76F9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 0.5.0;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MARKETING_VERSION = 0.5.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.peartube.tv.dev;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = appletvos;
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 17.0;
+			};
+			name = Release;
+		};
+		417EF76786DCC9B400D6AD86 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				ASSETCATALOG_COMPILER_LAUNCHIMAGE_NAME = LaunchImage;
+				INFOPLIST_FILE = build/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework AVFoundation",
+					"-framework AVKit",
+					"-framework CoreMedia",
+					"-framework Foundation",
+					"-framework SwiftUI",
+					"-framework UIKit",
+				);
+				SDKROOT = appletvos;
+				TARGETED_DEVICE_FAMILY = 3;
+			};
+			name = Release;
+		};
+		84E8F43A245B02497AD3E27C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.peartube.tv.dev.uitests;
+				SDKROOT = appletvos;
+				TARGETED_DEVICE_FAMILY = 3;
+				TEST_TARGET_NAME = PearTubeTV;
+			};
+			name = Debug;
+		};
+		DC9025DCCD7C2770F6FB4102 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 0.5.0;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MARKETING_VERSION = 0.5.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.peartube.tv.dev;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = appletvos;
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 17.0;
+			};
+			name = Debug;
+		};
+		E85237A4425F371C9A1602D3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.peartube.tv.dev.uitests;
+				SDKROOT = appletvos;
+				TARGETED_DEVICE_FAMILY = 3;
+				TEST_TARGET_NAME = PearTubeTV;
+			};
+			name = Release;
+		};
+		F9B84755FBAC1471F8AF7999 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.peartube.tv.dev.tests;
+				SDKROOT = appletvos;
+				TARGETED_DEVICE_FAMILY = 3;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/PearTubeTV.app/PearTubeTV";
+			};
+			name = Debug;
+		};
+		FE50447661264C773BF3A338 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.peartube.tv.dev.tests;
+				SDKROOT = appletvos;
+				TARGETED_DEVICE_FAMILY = 3;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/PearTubeTV.app/PearTubeTV";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		27EB405A285735E944204063 /* Build configuration list for PBXProject "PearTubeTV" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				DC9025DCCD7C2770F6FB4102 /* Debug */,
+				30A3E8111D2A0F69D84D76F9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		40BFC3BFD2562AAFB8EFF22E /* Build configuration list for PBXNativeTarget "PearTubeTV" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				26D5070C888AB6967FAAFFB7 /* Debug */,
+				417EF76786DCC9B400D6AD86 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A623F419647E6AD1A38C0F18 /* Build configuration list for PBXNativeTarget "PearTubeTVUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				84E8F43A245B02497AD3E27C /* Debug */,
+				E85237A4425F371C9A1602D3 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F410D02E139736856D3DA7C8 /* Build configuration list for PBXNativeTarget "PearTubeTVTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F9B84755FBAC1471F8AF7999 /* Debug */,
+				FE50447661264C773BF3A338 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = D7B4D96DED528126ADF0D4E3 /* Project object */;
+}

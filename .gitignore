@@ -121,6 +121,12 @@ ios/project.generated.json
 ios/PearTube.xcodeproj/xcuserdata/
 ios/PearTube.xcodeproj/project.xcworkspace/xcuserdata/
 
+# tvOS app: generated project specification, build products, and user state
+tvos/build/
+tvos/project.generated.json
+tvos/PearTubeTV.xcodeproj/xcuserdata/
+tvos/PearTubeTV.xcodeproj/project.xcworkspace/xcuserdata/
+
 # WebAssembly player build artifacts (compiled assets live in web/assets/)
 web/target/
 

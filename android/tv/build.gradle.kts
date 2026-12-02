@@ -230,6 +230,7 @@ val sharedAppTask = tasks.register<TvSharedAppTask>("syncSharedAppModels") {
         sharedAppDir.resolve("LoopbackApi.kt"),
         sharedAppDir.resolve("ExternalStreamingApi.kt"),
         sharedAppDir.resolve("ExternalDiscoveryApi.kt"),
+        sharedAppDir.resolve("StreamRecovery.kt"),
         sharedAppDir.resolve("SearchRanking.kt"),
         sharedAppDir.resolve("ThumbHash.kt"),
         sharedAppDir.resolve("MusicPlayer.kt"),

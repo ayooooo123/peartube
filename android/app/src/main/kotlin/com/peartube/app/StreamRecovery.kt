@@ -2,16 +2,16 @@ package com.peartube.app
 
 import java.util.Locale
 
-internal const val MAX_STREAM_CONNECTION_RETRIES = 2
-internal const val MAX_STREAM_FALLBACK_CANDIDATES = 3
+const val MAX_STREAM_CONNECTION_RETRIES = 2
+const val MAX_STREAM_FALLBACK_CANDIDATES = 3
 
-internal enum class PlaybackFailureKind {
+enum class PlaybackFailureKind {
     Connection,
     MediaFormat,
     Unknown,
 }
 
-internal sealed class StreamRecoveryAction {
+sealed class StreamRecoveryAction {
     data class RetryCurrent(
         val attempt: Int,
         val maxAttempts: Int,
@@ -29,7 +29,7 @@ internal sealed class StreamRecoveryAction {
     data object Exhausted : StreamRecoveryAction()
 }
 
-internal fun connectionRetryDelayMs(attemptIndex: Int): Long = when {
+fun connectionRetryDelayMs(attemptIndex: Int): Long = when {
     attemptIndex <= 0 -> 1_200L
     attemptIndex == 1 -> 2_500L
     else -> 3_500L
@@ -63,6 +63,9 @@ private val CONNECTION_ERROR_HINTS = listOf(
     "failed to open source",
     "waiting for peers",
     "upstream",
+    "torbox",
+    "debrid",
+    "not cached",
 )
 
 private val FORMAT_ERROR_HINTS = listOf(
@@ -76,7 +79,7 @@ private val FORMAT_ERROR_HINTS = listOf(
     "codec",
 )
 
-internal fun classifyPlaybackError(error: String?): PlaybackFailureKind {
+fun classifyPlaybackError(error: String?): PlaybackFailureKind {
     val text = error?.trim()?.lowercase(Locale.ROOT).orEmpty()
     if (text.isEmpty()) return PlaybackFailureKind.Unknown
     if (CONNECTION_ERROR_HINTS.any { text.contains(it) }) {
@@ -91,14 +94,14 @@ internal fun classifyPlaybackError(error: String?): PlaybackFailureKind {
     return PlaybackFailureKind.Unknown
 }
 
-internal fun nextUntriedFallbackCandidate(
+fun nextUntriedFallbackCandidate(
     candidates: List<ExternalCandidate>,
     triedCandidateIds: Set<String>,
 ): ExternalCandidate? = candidates.firstOrNull { cand ->
     !cand.rejected && cand.id.isNotBlank() && cand.id !in triedCandidateIds
 }
 
-internal fun nextStreamRecoveryAction(
+fun nextStreamRecoveryAction(
     error: String?,
     isExternal: Boolean,
     retryAttempt: Int,

@@ -8,6 +8,7 @@ import com.peartube.app.AcquireJob
 import com.peartube.app.CatalogBrowseItem
 import com.peartube.app.CatalogEpisode
 import com.peartube.app.CatalogTitleDetail
+import com.peartube.app.DebridProviderType
 import com.peartube.app.DiscoverBrowseResult
 import com.peartube.app.DiscoverChannelResult
 import com.peartube.app.DiscoverCreator
@@ -36,6 +37,7 @@ import com.peartube.app.PendingLocalMigration
 import com.peartube.app.Settings
 import com.peartube.app.SourceSpec
 import com.peartube.app.Status
+import com.peartube.app.StreamRecoveryAction
 import com.peartube.app.TrackRow
 import com.peartube.app.VaultStatus
 import com.peartube.app.VideoQualityOption
@@ -47,6 +49,8 @@ import com.peartube.app.getExternalConfig
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
 import com.peartube.app.playExternalTitle
+import com.peartube.app.nextStreamRecoveryAction
+import com.peartube.app.refreshExternalStream
 import com.peartube.app.resolveExternalCandidate
 import com.peartube.app.saveExternalStream
 import com.peartube.app.searchExternalStreams
@@ -156,6 +160,14 @@ enum class TvPlaybackKind {
     External,
 }
 
+private const val TV_MAX_STREAM_FALLBACK_CANDIDATES = 5
+
+data class TvPlaybackRecoveryState(
+    val active: Boolean = false,
+    val statusText: String = "",
+    val exhausted: Boolean = false,
+)
+
 data class ActiveExternalPlayback(
     val token: String = "",
     val id: String = "",
@@ -167,7 +179,20 @@ data class ActiveExternalPlayback(
     val saved: Boolean = false,
     val savedTarget: String? = null,
     val discoverUrl: String = "",
-)
+    val imdbId: String = "",
+    val mediaType: String = "movie",
+    val season: Int? = null,
+    val episode: Int? = null,
+    val currentCandidateId: String = "",
+    val fallbackCandidates: List<ExternalCandidate> = emptyList(),
+    val triedCandidateIds: Set<String> = emptySet(),
+    val searchedForFallbacks: Boolean = false,
+    val retryAttempt: Int = 0,
+    val fallbackAttempt: Int = 0,
+) {
+    val hasSearchTarget: Boolean
+        get() = discoverUrl.isBlank() && (imdbId.isNotBlank() || id.isNotBlank() || title.isNotBlank())
+}
 
 data class TvActivePlayback(
     val kind: TvPlaybackKind,
@@ -1389,6 +1414,9 @@ class TvModel(
     private val _activePlayback = MutableStateFlow<TvActivePlayback?>(null)
     val activePlayback: StateFlow<TvActivePlayback?> = _activePlayback.asStateFlow()
 
+    private val _playbackRecovery = MutableStateFlow(TvPlaybackRecoveryState())
+    val playbackRecovery: StateFlow<TvPlaybackRecoveryState> = _playbackRecovery.asStateFlow()
+
     private val _videoQueue = MutableStateFlow(TvVideoQueueState())
     val videoQueue: StateFlow<TvVideoQueueState> = _videoQueue.asStateFlow()
 
@@ -1417,6 +1445,8 @@ class TvModel(
     private var titleDetailJob: Job? = null
     private var searchJob: Job? = null
     private var externalPlayJob: Job? = null
+    private var playbackRecoveryJob: Job? = null
+    private var localRetryAttempt: Int = 0
     private var externalSourcesJob: Job? = null
     private var prewarmJob: Job? = null
     private var lastPrewarmedKey: String? = null
@@ -2295,6 +2325,8 @@ class TvModel(
         if (activeQualityId.isNotBlank()) {
             _externalVideoQuality.value = activeQualityId
         }
+        cancelPlaybackRecovery()
+        localRetryAttempt = 0
         stopMusic()
         val cleanTitle = watch.title.ifBlank { "External video" }
         val sourceTag = watch.source.ifBlank { "external" }
@@ -2869,6 +2901,7 @@ class TvModel(
                         fallbackImdbId = imdbId,
                         fallbackTitle = title,
                         fallbackYear = year,
+                        mediaType = type,
                         season = season,
                         episode = episode,
                         fromQueue = fromQueue,
@@ -2961,6 +2994,11 @@ class TvModel(
 
     fun playExternalCandidate(candidate: ExternalCandidate, usePickerTarget: Boolean = true) {
         val target = if (usePickerTarget) _externalSearchState.value.target else null
+        val siblingCandidates = if (usePickerTarget) {
+            _externalSearchState.value.result?.candidates.orEmpty()
+        } else {
+            _catalogSearch.value.externalCandidates
+        }
         externalPlayJob?.cancel()
         _externalPlayBusy.value = true
         _resolvingCandidateId.value = candidate.id
@@ -2978,10 +3016,13 @@ class TvModel(
                         fallbackImdbId = target?.imdbId.orEmpty(),
                         fallbackTitle = target?.title.orEmpty().ifBlank { candidate.displayTitle },
                         fallbackYear = target?.year,
+                        mediaType = target?.type.orEmpty().ifBlank { if (target?.season != null) "series" else "movie" },
                         season = target?.season,
                         episode = target?.episode,
                         fromQueue = _videoQueue.value.isActive,
                         resumeIfPartial = true,
+                        extraCandidates = siblingCandidates,
+                        triedCandidateIds = setOf(candidate.id),
                     )
                 }.onFailure { err ->
                     val msg = err.message ?: "Could not resolve release."
@@ -3055,6 +3096,8 @@ class TvModel(
             _notice.value = "Entry has no playable stream URL."
             return
         }
+        cancelPlaybackRecovery()
+        localRetryAttempt = 0
         stopMusic()
         val resumeMs = if (resumeIfPartial) {
             _watchHistory.value[entry.key]?.takeIf { it.partial }?.positionMs
@@ -3338,7 +3381,15 @@ class TvModel(
         syncStreamingFlag()
     }
 
+    fun cancelPlaybackRecovery() {
+        playbackRecoveryJob?.cancel()
+        playbackRecoveryJob = null
+        _playbackRecovery.value = TvPlaybackRecoveryState()
+    }
+
     fun clearActivePlayback() {
+        cancelPlaybackRecovery()
+        localRetryAttempt = 0
         _activePlayback.value = null
         if (_videoQueue.value.isActive) {
             prewarmJob?.cancel()
@@ -3349,18 +3400,224 @@ class TvModel(
         syncStreamingFlag()
     }
 
+    fun openSourcesForActivePlayback(playback: TvActivePlayback) {
+        val ext = playback.external ?: return
+        if (!ext.hasSearchTarget) return
+        val baseTitle = ext.title.replace(Regex("\\s+S\\d{2}E\\d{2}$", RegexOption.IGNORE_CASE), "").trim()
+        val cleanImdb = ext.imdbId.ifBlank {
+            ext.id.removePrefix("imdb:").substringBefore(':').takeIf { it.startsWith("tt", ignoreCase = true) }.orEmpty()
+        }
+        cancelPlaybackRecovery()
+        openSourcesPicker(
+            id = ext.id,
+            imdbId = cleanImdb,
+            type = ext.mediaType.ifBlank { if (ext.season != null) "series" else "movie" },
+            title = baseTitle.ifBlank { ext.title },
+            year = ext.year,
+            season = ext.season,
+            episode = ext.episode,
+        )
+    }
+
+    fun recoverFromPlaybackError(
+        playback: TvActivePlayback,
+        errorText: String,
+        resumePositionMs: Long,
+        manualRetry: Boolean = false,
+    ) {
+        if (playback.kind == TvPlaybackKind.Cast) return
+        val sessionId = playback.sessionId
+        if (_activePlayback.value?.sessionId != sessionId) return
+        if (_playbackRecovery.value.active && !manualRetry) return
+        playbackRecoveryJob?.cancel()
+
+        val initialExt = playback.external
+        val isExternal = playback.kind == TvPlaybackKind.External && initialExt != null && initialExt.discoverUrl.isBlank()
+        var currentExt = if (manualRetry && initialExt != null) {
+            initialExt.copy(retryAttempt = 0, fallbackAttempt = 0)
+        } else {
+            initialExt
+        }
+        if (manualRetry) {
+            localRetryAttempt = 0
+            if (currentExt != null) {
+                _activePlayback.value = _activePlayback.value?.takeIf { it.sessionId == sessionId }?.copy(external = currentExt)
+            }
+        }
+
+        val effectiveError = if (manualRetry) "Manual connection retry" else errorText
+        playbackRecoveryJob = scope.launch {
+            try {
+                var exhausted = false
+                while (!exhausted) {
+                    if (_activePlayback.value?.sessionId != sessionId) return@launch
+                    val ext = currentExt
+                    val action = nextStreamRecoveryAction(
+                        error = effectiveError,
+                        isExternal = isExternal && ext != null,
+                        retryAttempt = if (ext != null) ext.retryAttempt else localRetryAttempt,
+                        fallbackAttempt = ext?.fallbackAttempt ?: 0,
+                        fallbackCandidates = ext?.fallbackCandidates.orEmpty(),
+                        triedCandidateIds = ext?.triedCandidateIds.orEmpty(),
+                        searchedForFallbacks = ext?.searchedForFallbacks ?: true,
+                        hasSearchTarget = ext?.hasSearchTarget ?: false,
+                        maxFallbackStreams = TV_MAX_STREAM_FALLBACK_CANDIDATES,
+                    )
+                    when (action) {
+                        is StreamRecoveryAction.RetryCurrent -> {
+                            _playbackRecovery.value = TvPlaybackRecoveryState(
+                                active = true,
+                                statusText = "Reconnecting stream (${action.attempt}/${action.maxAttempts})…",
+                            )
+                            if (!manualRetry && action.delayMs > 0L) {
+                                delay(action.delayMs)
+                            }
+                            if (_activePlayback.value?.sessionId != sessionId) return@launch
+                            var nextUrl = playback.streamUrl
+                            if (ext != null && ext.token.isNotBlank()) {
+                                val refreshed = loopbackApi.refreshExternalStream(ext.token).getOrNull()
+                                val refreshedUrl = refreshed?.playbackUrl.orEmpty()
+                                if (refreshedUrl.isNotBlank()) {
+                                    nextUrl = refreshedUrl
+                                }
+                            }
+                            if (_activePlayback.value?.sessionId != sessionId) return@launch
+                            val updatedExt = ext?.copy(retryAttempt = action.attempt)
+                            if (ext == null) localRetryAttempt = action.attempt
+                            _playbackRecovery.value = TvPlaybackRecoveryState()
+                            _activePlayback.value = playback.copy(
+                                streamUrl = nextUrl,
+                                startPositionMs = resumePositionMs.coerceAtLeast(0L),
+                                entry = playback.entry?.copy(streamUrl = nextUrl),
+                                external = updatedExt,
+                                sessionId = TvStateLogic.nextPlaybackSessionId(),
+                            )
+                            syncStreamingFlag()
+                            return@launch
+                        }
+
+                        is StreamRecoveryAction.FetchMoreCandidates -> {
+                            if (ext == null) {
+                                exhausted = true
+                                continue
+                            }
+                            _playbackRecovery.value = TvPlaybackRecoveryState(
+                                active = true,
+                                statusText = "Finding alternate sources…",
+                            )
+                            val baseTitle = ext.title.replace(Regex("\\s+S\\d{2}E\\d{2}$", RegexOption.IGNORE_CASE), "").trim()
+                            val cleanImdb = ext.imdbId.ifBlank {
+                                ext.id.removePrefix("imdb:").substringBefore(':').takeIf { it.startsWith("tt", ignoreCase = true) }.orEmpty()
+                            }
+                            val searchRes = loopbackApi.searchExternalStreams(
+                                id = ext.id,
+                                imdbId = cleanImdb,
+                                type = ext.mediaType.ifBlank { if (ext.season != null) "series" else "movie" },
+                                title = baseTitle.ifBlank { ext.title },
+                                year = ext.year,
+                                season = ext.season,
+                                episode = ext.episode,
+                            )
+                            if (_activePlayback.value?.sessionId != sessionId) return@launch
+                            val fetched = searchRes.getOrNull()?.candidates.orEmpty()
+                                .filterNot { it.rejected || it.id.isBlank() }
+                            val updated = ext.copy(
+                                fallbackCandidates = (ext.fallbackCandidates + fetched).distinctBy { it.id },
+                                searchedForFallbacks = true,
+                            )
+                            currentExt = updated
+                            _activePlayback.value = _activePlayback.value?.takeIf { it.sessionId == sessionId }?.copy(external = updated)
+                        }
+
+                        is StreamRecoveryAction.FallbackCandidate -> {
+                            if (ext == null) {
+                                exhausted = true
+                                continue
+                            }
+                            val nextCand = action.candidate
+                            _playbackRecovery.value = TvPlaybackRecoveryState(
+                                active = true,
+                                statusText = "Switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…",
+                            )
+                            val updatedTried = ext.triedCandidateIds + nextCand.id
+                            val remaining = ext.fallbackCandidates.filterNot { it.id == nextCand.id }
+                            val resolved = loopbackApi.resolveExternalCandidate(nextCand.id)
+                            if (_activePlayback.value?.sessionId != sessionId) return@launch
+                            val playResult = resolved.getOrNull()
+                            if (playResult != null && (playResult.isPearTube || playResult.playbackUrl.isNotBlank())) {
+                                _playbackRecovery.value = TvPlaybackRecoveryState()
+                                val providerLabel = DebridProviderType.labelFor(
+                                    playResult.provider.ifBlank { nextCand.indexers.firstOrNull().orEmpty().ifBlank { "external" } },
+                                )
+                                _notice.value = "Switched to alternate stream ($providerLabel)."
+                                launchExternalPlayResult(
+                                    result = playResult,
+                                    fallbackId = ext.id,
+                                    fallbackImdbId = ext.imdbId,
+                                    fallbackTitle = ext.title,
+                                    fallbackYear = ext.year,
+                                    mediaType = ext.mediaType,
+                                    season = ext.season,
+                                    episode = ext.episode,
+                                    fromQueue = _videoQueue.value.isActive,
+                                    resumeIfPartial = false,
+                                    explicitStartPositionMs = resumePositionMs.coerceAtLeast(0L),
+                                    extraCandidates = remaining,
+                                    triedCandidateIds = updatedTried,
+                                    fallbackAttempt = action.fallbackIndex,
+                                    searchedForFallbacks = ext.searchedForFallbacks,
+                                    isRecovery = true,
+                                )
+                                return@launch
+                            }
+                            val afterMiss = ext.copy(
+                                fallbackCandidates = remaining,
+                                triedCandidateIds = updatedTried,
+                                fallbackAttempt = action.fallbackIndex,
+                            )
+                            currentExt = afterMiss
+                            _activePlayback.value = _activePlayback.value?.takeIf { it.sessionId == sessionId }?.copy(external = afterMiss)
+                        }
+
+                        is StreamRecoveryAction.Exhausted -> {
+                            exhausted = true
+                        }
+                    }
+                }
+                if (_activePlayback.value?.sessionId == sessionId) {
+                    _playbackRecovery.value = TvPlaybackRecoveryState(active = false, statusText = "", exhausted = true)
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (_activePlayback.value?.sessionId == sessionId) {
+                    _playbackRecovery.value = TvPlaybackRecoveryState(active = false, statusText = "", exhausted = true)
+                }
+            }
+        }
+    }
+
     private fun launchExternalPlayResult(
         result: ExternalPlayResult,
         fallbackId: String,
         fallbackImdbId: String,
         fallbackTitle: String,
         fallbackYear: Int?,
+        mediaType: String = "movie",
         season: Int?,
         episode: Int?,
         fromQueue: Boolean = false,
         resumeIfPartial: Boolean = true,
         explicitStartPositionMs: Long? = null,
+        extraCandidates: List<ExternalCandidate> = emptyList(),
+        triedCandidateIds: Set<String> = emptySet(),
+        fallbackAttempt: Int = 0,
+        searchedForFallbacks: Boolean = false,
+        isRecovery: Boolean = false,
     ) {
+        if (!isRecovery) {
+            cancelPlaybackRecovery()
+            localRetryAttempt = 0
+        }
         if (result.isPearTube) {
             val ptEntry = result.entry
             if (ptEntry != null && ptEntry.streamUrl.isNotBlank()) {
@@ -3398,6 +3655,16 @@ class TvModel(
         }
         val effectiveToken = result.token.ifBlank { result.streamToken }
         val tokenKey = effectiveToken.ifBlank { ExternalImageCache.sha256Hex(streamUrl).take(16) }
+        val currentCandId = result.candidate?.id.orEmpty().trim()
+        val allTried = buildSet {
+            addAll(triedCandidateIds)
+            if (currentCandId.isNotEmpty()) add(currentCandId)
+        }
+        val fallbackPool = (result.candidates + extraCandidates)
+            .asSequence()
+            .filter { !it.rejected && it.id.isNotBlank() && it.id !in allTried }
+            .distinctBy { it.id }
+            .toList()
         val synthEntry = Entry(
             key = "ext-stream:$tokenKey",
             id = canonicalId.ifBlank { "ext:$tokenKey" },
@@ -3413,6 +3680,12 @@ class TvModel(
             baseTitle = fallbackTitle.trim().ifBlank { cleanTitle },
             year = fallbackYear?.toString(),
         )
+        val extImdb = fallbackImdbId.trim().ifBlank {
+            canonicalId.removePrefix("imdb:").substringBefore(':').takeIf { it.startsWith("tt", ignoreCase = true) }.orEmpty()
+        }
+        val resolvedMediaType = mediaType.trim().lowercase(Locale.ROOT).ifBlank {
+            if (season != null || canonicalId.contains(":s", ignoreCase = true)) "series" else "movie"
+        }
         val session = ActiveExternalPlayback(
             token = effectiveToken,
             id = canonicalId,
@@ -3421,9 +3694,18 @@ class TvModel(
             provider = result.provider,
             canSaveToPearTube = (result.canSaveToPearTube || result.canSave) && effectiveToken.isNotBlank(),
             homeRelayConfigured = result.homeRelayConfigured,
+            imdbId = extImdb,
+            mediaType = resolvedMediaType,
+            season = season,
+            episode = episode,
+            currentCandidateId = currentCandId,
+            fallbackCandidates = fallbackPool,
+            triedCandidateIds = allTried,
+            searchedForFallbacks = searchedForFallbacks,
+            retryAttempt = 0,
+            fallbackAttempt = fallbackAttempt,
         )
         _navState.value = TvStateLogic.dismissOverlay(_navState.value)
-        val extImdb = session.id.removePrefix("imdb:").substringBefore(':').takeIf { it.startsWith("tt", ignoreCase = true) }.orEmpty()
         val recentId = if (extImdb.isNotEmpty()) "cat:$extImdb" else "ext:${session.id.ifBlank { cleanTitle }}"
         val resolvedStartMs = when {
             explicitStartPositionMs != null -> explicitStartPositionMs.coerceAtLeast(0L)
@@ -3436,25 +3718,27 @@ class TvModel(
             )
             else -> 0L
         }
-        recordRecentWatch(
-            TvRecentWatchItem(
-                id = recentId,
-                kind = "catalog",
-                title = cleanTitle,
-                subtitle = listOfNotNull(
-                    if (season != null && episode != null) "S%02dE%02d".format(Locale.ROOT, season, episode) else fallbackYear?.toString(),
-                    result.provider.takeIf { it.isNotBlank() },
-                ).joinToString(" · "),
-                imdbId = extImdb,
-                mediaType = if (season != null || session.id.contains(":s", ignoreCase = true)) "series" else "movie",
-                year = fallbackYear,
-                season = season,
-                episode = episode,
-                positionMs = resolvedStartMs,
-                durationMs = 0L,
-                watchedAtMs = System.currentTimeMillis(),
-            ),
-        )
+        if (!isRecovery) {
+            recordRecentWatch(
+                TvRecentWatchItem(
+                    id = recentId,
+                    kind = "catalog",
+                    title = cleanTitle,
+                    subtitle = listOfNotNull(
+                        if (season != null && episode != null) "S%02dE%02d".format(Locale.ROOT, season, episode) else fallbackYear?.toString(),
+                        result.provider.takeIf { it.isNotBlank() },
+                    ).joinToString(" · "),
+                    imdbId = extImdb,
+                    mediaType = resolvedMediaType,
+                    year = fallbackYear,
+                    season = season,
+                    episode = episode,
+                    positionMs = resolvedStartMs,
+                    durationMs = 0L,
+                    watchedAtMs = System.currentTimeMillis(),
+                ),
+            )
+        }
         _activePlayback.value = TvActivePlayback(
             kind = TvPlaybackKind.External,
             title = cleanTitle,

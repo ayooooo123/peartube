@@ -424,6 +424,82 @@ struct TvRecentWatchItem: Identifiable, Codable, Hashable {
 enum TvRecentWatchLogic {
     static let maxItems = 200
 
+    static func normalizeImdbId(_ raw: String) -> String {
+        var clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if clean.hasPrefix("imdb:") {
+            clean = String(clean.dropFirst("imdb:".count))
+        }
+        if let colon = clean.firstIndex(of: ":") {
+            clean = String(clean[..<colon])
+        }
+        return clean.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func stripEpisodeSuffix(_ title: String) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let stripped = trimmed.replacingOccurrences(
+            of: #"\s+S\d{1,2}E\d{1,3}\s*$"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? trimmed : stripped
+    }
+
+    static func isResumable(positionMs: Int64, durationMs: Int64) -> Bool {
+        guard positionMs >= 5_000 else { return false }
+        if durationMs <= 0 { return true }
+        return positionMs < durationMs - 30_000 && (Double(positionMs) / Double(durationMs)) < 0.96
+    }
+
+    static func resumePositionMs(item: TvRecentWatchItem?) -> Int64 {
+        guard let item else { return 0 }
+        return isResumable(positionMs: item.positionMs, durationMs: item.durationMs) ? item.positionMs : 0
+    }
+
+    static func resumePositionMs(
+        items: [TvRecentWatchItem],
+        id: String = "",
+        imdbId: String = "",
+        season: Int? = nil,
+        episode: Int? = nil,
+        entryKey: String = "",
+        externalUrl: String = ""
+    ) -> Int64 {
+        let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanImdb = normalizeImdbId(imdbId)
+        let cleanEntryKey = entryKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanExtUrl = externalUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched = items.first { item in
+            let episodeMatches = (season == nil && episode == nil) || (item.season == season && item.episode == episode)
+            if !cleanEntryKey.isEmpty && item.entryKey == cleanEntryKey { return true }
+            if !cleanExtUrl.isEmpty && item.externalUrl.caseInsensitiveCompare(cleanExtUrl) == .orderedSame { return true }
+            if !cleanId.isEmpty && item.id == cleanId && episodeMatches { return true }
+            if !cleanImdb.isEmpty && normalizeImdbId(item.imdbId) == cleanImdb && episodeMatches { return true }
+            return false
+        }
+        return resumePositionMs(item: matched)
+    }
+
+    static func latestWatchedForImdb(_ items: [TvRecentWatchItem], imdbId: String) -> TvRecentWatchItem? {
+        let clean = normalizeImdbId(imdbId)
+        guard !clean.isEmpty else { return nil }
+        return items.first { normalizeImdbId($0.imdbId) == clean }
+    }
+
+    static func resolveResumeEpisode(
+        routeSeason: Int?,
+        routeEpisode: Int?,
+        recent: TvRecentWatchItem?,
+        localSeason: Int? = nil,
+        localEpisode: Int? = nil
+    ) -> (season: Int?, episode: Int?) {
+        if let rs = routeSeason, let re = routeEpisode { return (rs, re) }
+        if let rs = recent?.season, let re = recent?.episode { return (rs, re) }
+        if let ls = localSeason, let le = localEpisode { return (ls, le) }
+        return (routeSeason ?? recent?.season ?? localSeason, routeEpisode ?? recent?.episode ?? localEpisode)
+    }
+
     static func upsert(
         existing: [TvRecentWatchItem],
         incoming: TvRecentWatchItem,
@@ -433,6 +509,9 @@ enum TvRecentWatchLogic {
         guard !cleanId.isEmpty else { return existing }
         let merged: TvRecentWatchItem
         if let prev = existing.first(where: { $0.id == cleanId }) {
+            let episodeChanged = (incoming.season != nil || incoming.episode != nil)
+                && (prev.season != nil || prev.episode != nil)
+                && (incoming.season != prev.season || incoming.episode != prev.episode)
             merged = TvRecentWatchItem(
                 id: cleanId,
                 kind: incoming.kind.isEmpty ? prev.kind : incoming.kind,
@@ -448,8 +527,8 @@ enum TvRecentWatchLogic {
                 year: incoming.year ?? prev.year,
                 season: incoming.season ?? prev.season,
                 episode: incoming.episode ?? prev.episode,
-                positionMs: incoming.positionMs > 0 ? incoming.positionMs : prev.positionMs,
-                durationMs: incoming.durationMs > 0 ? incoming.durationMs : prev.durationMs,
+                positionMs: (episodeChanged || incoming.positionMs > 0) ? incoming.positionMs : prev.positionMs,
+                durationMs: (episodeChanged || incoming.durationMs > 0) ? incoming.durationMs : prev.durationMs,
                 watchedAtMs: incoming.watchedAtMs > 0 ? incoming.watchedAtMs : prev.watchedAtMs
             )
         } else {

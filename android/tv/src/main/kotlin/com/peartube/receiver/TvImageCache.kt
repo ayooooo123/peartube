@@ -34,6 +34,8 @@ import com.peartube.app.extractImdbId
 import com.peartube.app.imdbHeroBackdropUrl
 import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 /**
@@ -42,6 +44,15 @@ import java.util.Locale
  * and [ThumbHash] fallback placeholders.
  */
 object TvImageCache {
+    const val POSTER_MAX_W = 320
+    const val POSTER_MAX_H = 480
+    const val THUMB_16_9_MAX_W = 560
+    const val THUMB_16_9_MAX_H = 315
+    const val BACKDROP_MAX_W = 1280
+    const val BACKDROP_MAX_H = 720
+    const val LOGO_MAX_W = 640
+    const val LOGO_MAX_H = 240
+
     fun init(context: Context) {
         ExternalImageCache.init(context)
     }
@@ -130,10 +141,25 @@ fun TvClearLogo(
 ) {
     val metaEpoch by ExternalDiscoveryApi.localMetaEpoch.collectAsState()
     var image by remember(logoUrl, metaEpoch) {
-        mutableStateOf<ImageBitmap?>(if (logoUrl.isNotBlank()) ExternalImageCache.get(logoUrl) else null)
+        mutableStateOf<ImageBitmap?>(
+            if (logoUrl.isNotBlank()) {
+                ExternalImageCache.get(logoUrl, TvImageCache.LOGO_MAX_W, TvImageCache.LOGO_MAX_H)
+            } else {
+                null
+            },
+        )
     }
     LaunchedEffect(logoUrl, metaEpoch) {
-        image = if (logoUrl.isNotBlank()) ExternalImageCache.load(logoUrl) else null
+        image = if (logoUrl.isNotBlank()) {
+            ExternalImageCache.load(
+                rawUrl = logoUrl,
+                maxWidthPx = TvImageCache.LOGO_MAX_W,
+                maxHeightPx = TvImageCache.LOGO_MAX_H,
+                opaque = false,
+            )
+        } else {
+            null
+        }
     }
     val loaded = image
     if (loaded != null) {
@@ -170,24 +196,45 @@ fun TvPosterImage(
     modifier: Modifier = Modifier,
     thumbLookupKey: String = "",
     contentScale: ContentScale = ContentScale.Crop,
+    maxWidthPx: Int = TvImageCache.POSTER_MAX_W,
+    maxHeightPx: Int = TvImageCache.POSTER_MAX_H,
+    opaque: Boolean = true,
 ) {
     val metaEpoch by ExternalDiscoveryApi.localMetaEpoch.collectAsState()
-    var image by remember(url, metaEpoch) {
-        mutableStateOf<ImageBitmap?>(if (url.isNotBlank()) ExternalImageCache.get(url) else null)
-    }
-    val thumbPreview = remember(url, thumbLookupKey) {
-        val tt = extractImdbId(thumbLookupKey)
-        ThumbHash.previewBitmapFor(
-            url.takeIf { it.isNotBlank() },
-            thumbLookupKey.takeIf { it.isNotBlank() },
-            tt?.let { "imdb:$it" },
-            tt,
+    var image by remember(url, metaEpoch, maxWidthPx, maxHeightPx) {
+        mutableStateOf<ImageBitmap?>(
+            if (url.isNotBlank()) ExternalImageCache.get(url, maxWidthPx, maxHeightPx) else null,
         )
     }
+    var thumbPreview by remember(url, thumbLookupKey) {
+        mutableStateOf<ImageBitmap?>(null)
+    }
 
-    LaunchedEffect(url, metaEpoch) {
+    LaunchedEffect(url, thumbLookupKey, image == null) {
+        if (image != null) return@LaunchedEffect
+        if (url.isBlank() && thumbLookupKey.isBlank()) {
+            thumbPreview = null
+            return@LaunchedEffect
+        }
+        thumbPreview = withContext(Dispatchers.Default) {
+            val tt = extractImdbId(thumbLookupKey)
+            ThumbHash.previewBitmapFor(
+                url.takeIf { it.isNotBlank() },
+                thumbLookupKey.takeIf { it.isNotBlank() },
+                tt?.let { "imdb:$it" },
+                tt,
+            )
+        }
+    }
+
+    LaunchedEffect(url, metaEpoch, maxWidthPx, maxHeightPx, opaque) {
         if (url.isNotBlank()) {
-            image = ExternalImageCache.load(url)
+            image = ExternalImageCache.load(
+                rawUrl = url,
+                maxWidthPx = maxWidthPx,
+                maxHeightPx = maxHeightPx,
+                opaque = opaque,
+            )
         } else {
             image = null
         }
@@ -201,6 +248,7 @@ fun TvPosterImage(
         contentAlignment = Alignment.Center,
     ) {
         val loaded = image
+        val preview = thumbPreview
         when {
             loaded != null -> {
                 Image(
@@ -210,9 +258,9 @@ fun TvPosterImage(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
-            thumbPreview != null -> {
+            preview != null -> {
                 Image(
-                    bitmap = thumbPreview,
+                    bitmap = preview,
                     contentDescription = fallbackTitle,
                     contentScale = contentScale,
                     modifier = Modifier.fillMaxSize(),

@@ -43,13 +43,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
@@ -75,6 +75,8 @@ import com.peartube.shared.QrCodeView
 import com.peartube.shared.clock
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -103,7 +105,6 @@ fun TvRootScreen(model: TvModel) {
     val status by model.status.collectAsState()
     val notice by model.notice.collectAsState()
     val errorBanner by model.errorBanner.collectAsState()
-    val musicState by model.musicState.collectAsState()
     val videoQueue by model.videoQueue.collectAsState()
     val externalPlayBusy by model.externalPlayBusy.collectAsState()
     val view = LocalView.current
@@ -290,17 +291,7 @@ fun TvRootScreen(model: TvModel) {
                     }
                 }
 
-                if (musicState.isActive) {
-                    Box(Modifier.padding(horizontal = 44.dp, vertical = 10.dp)) {
-                        TvMusicMiniBar(
-                            state = musicState,
-                            onTogglePlay = model::toggleMusicPlayPause,
-                            onPrev = model::prevMusicTrack,
-                            onNext = model::nextMusicTrack,
-                            onStop = model::stopMusic,
-                        )
-                    }
-                }
+                TvMusicMiniBarHost(model = model)
             }
         }
 
@@ -343,6 +334,32 @@ fun TvRootScreen(model: TvModel) {
             TvOverlay.PendingMigration -> TvPendingMigrationOverlay(model = model)
         }
     }
+}
+
+private data class TvBackdropTarget(
+    val backdropUrl: String,
+    val fallbackPosterUrl: String = "",
+    val title: String = "",
+    val seed: Long = 0L,
+)
+
+@Composable
+private fun rememberDebouncedBackdrop(
+    target: TvBackdropTarget,
+    delayMs: Long = 220L,
+): TvBackdropTarget {
+    var settled by remember { mutableStateOf(target) }
+    LaunchedEffect(target) {
+        if (settled.backdropUrl == target.backdropUrl && settled.fallbackPosterUrl == target.fallbackPosterUrl) {
+            settled = target
+        } else if (settled.backdropUrl.isEmpty() && settled.fallbackPosterUrl.isEmpty()) {
+            settled = target
+        } else {
+            delay(delayMs)
+            settled = target
+        }
+    }
+    return settled
 }
 
 private fun stageForResume(
@@ -501,7 +518,11 @@ private fun TvRecentWatchCard(
     Column(
         modifier = modifier
             .then(if (cardWidth != null) Modifier.width(cardWidth) else Modifier)
-            .scale(if (focused) 1.04f else 1f)
+            .graphicsLayer {
+                val s = if (focused) 1.04f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .tvClickable(
                 onFocused = onFocused,
                 onFocusChange = { focused = it },
@@ -532,6 +553,8 @@ private fun TvRecentWatchCard(
                 monogram = item.title.take(2).uppercase(Locale.ROOT),
                 seed = item.id.hashCode().toLong(),
                 thumbLookupKey = item.imdbId.ifBlank { item.id },
+                maxWidthPx = TvImageCache.THUMB_16_9_MAX_W,
+                maxHeightPx = TvImageCache.THUMB_16_9_MAX_H,
                 modifier = Modifier.fillMaxSize(),
             )
             Box(
@@ -597,7 +620,11 @@ private fun TvWatchHistorySeeAllCard(
     Column(
         modifier = modifier
             .width(210.dp)
-            .scale(if (focused) 1.04f else 1f)
+            .graphicsLayer {
+                val s = if (focused) 1.04f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,
@@ -754,7 +781,7 @@ private fun TvHomeScreen(
         if (settledStage.key == target.key) {
             settledStage = target
         } else {
-            delay(100)
+            delay(200)
             settledStage = target
         }
     }
@@ -1021,7 +1048,8 @@ private fun TvHomeScreen(
                                                         title = item.title,
                                                         subtitle = item.subtitle.ifBlank { "Recently watched" },
                                                         actions = listOf(
-                                                            TvQuickAction("Resume / Open", primary = true) { model.openRecentWatch(item) },
+                                                            TvQuickAction("Resume", primary = true) { model.openRecentWatch(item) },
+                                                            TvQuickAction("Open Details") { model.openRecentWatchDetails(item) },
                                                             TvQuickAction("View Full Watch History") { model.openWatchHistory() },
                                                             TvQuickAction("Remove from Recently Watched") { model.removeRecentWatch(item.id) },
                                                         ),
@@ -1252,11 +1280,20 @@ private fun TvLibraryScreen(
         runCatching { initialLibraryFocus.requestFocus() }
     }
 
+    val settledBackdrop = rememberDebouncedBackdrop(
+        TvBackdropTarget(
+            backdropUrl = backdropUrl,
+            title = focusedTile?.title.orEmpty(),
+            seed = focusedTile?.seed ?: 3L,
+        ),
+        delayMs = 220L,
+    )
+
     Box(Modifier.fillMaxSize()) {
         TvFullBleedBackdrop(
-            backdropUrl = backdropUrl,
-            fallbackTitle = focusedTile?.title.orEmpty(),
-            seed = focusedTile?.seed ?: 3L,
+            backdropUrl = settledBackdrop.backdropUrl,
+            fallbackTitle = settledBackdrop.title,
+            seed = settledBackdrop.seed,
             bottomScrimAlpha = 0.98f,
         )
 
@@ -1299,6 +1336,7 @@ private fun TvLibraryScreen(
                     failClosed = failClosed,
                     onFocusedItem = { focusedHistoryItem = it },
                     onOpenItem = model::openRecentWatch,
+                    onOpenDetails = model::openRecentWatchDetails,
                     onRemoveItem = model::removeRecentWatch,
                     onClearAll = model::clearRecentWatchHistory,
                     onQuickMenu = onQuickMenu,
@@ -1474,13 +1512,23 @@ private fun TvDiscoverScreen(
         runCatching { initialDiscoverFocus.requestFocus() }
     }
 
+    val settledBackdrop = rememberDebouncedBackdrop(
+        TvBackdropTarget(
+            backdropUrl = backdropUrl,
+            fallbackPosterUrl = fallbackPosterUrl,
+            title = focusedItem?.title.orEmpty(),
+            seed = focusedItem?.imdbId?.hashCode()?.toLong() ?: 11L,
+        ),
+        delayMs = 220L,
+    )
+
     Box(Modifier.fillMaxSize()) {
         if (discoverType != "videos") {
             TvFullBleedBackdrop(
-                backdropUrl = backdropUrl,
-                fallbackPosterUrl = fallbackPosterUrl,
-                fallbackTitle = focusedItem?.title.orEmpty(),
-                seed = focusedItem?.imdbId?.hashCode()?.toLong() ?: 11L,
+                backdropUrl = settledBackdrop.backdropUrl,
+                fallbackPosterUrl = settledBackdrop.fallbackPosterUrl,
+                fallbackTitle = settledBackdrop.title,
+                seed = settledBackdrop.seed,
                 bottomScrimAlpha = 0.98f,
             )
         }
@@ -1867,12 +1915,22 @@ private fun TvShelfBrowseScreen(
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
-        TvFullBleedBackdrop(
+    val settledBackdrop = rememberDebouncedBackdrop(
+        TvBackdropTarget(
             backdropUrl = backdropUrl,
             fallbackPosterUrl = fallbackPosterUrl,
-            fallbackTitle = focusedItem?.title ?: route.title,
+            title = focusedItem?.title ?: route.title,
             seed = focusedItem?.imdbId?.hashCode()?.toLong() ?: route.shelfId.hashCode().toLong(),
+        ),
+        delayMs = 220L,
+    )
+
+    Box(Modifier.fillMaxSize()) {
+        TvFullBleedBackdrop(
+            backdropUrl = settledBackdrop.backdropUrl,
+            fallbackPosterUrl = settledBackdrop.fallbackPosterUrl,
+            fallbackTitle = settledBackdrop.title,
+            seed = settledBackdrop.seed,
             bottomScrimAlpha = 0.98f,
         )
 
@@ -2070,11 +2128,20 @@ private fun TvWatchHistoryScreen(
         runCatching { firstFocus.requestFocus() }
     }
 
+    val settledBackdrop = rememberDebouncedBackdrop(
+        TvBackdropTarget(
+            backdropUrl = backdropUrl,
+            title = activeItem?.title ?: "Watch History",
+            seed = activeItem?.id?.hashCode()?.toLong() ?: 19L,
+        ),
+        delayMs = 220L,
+    )
+
     Box(Modifier.fillMaxSize()) {
         TvFullBleedBackdrop(
-            backdropUrl = backdropUrl,
-            fallbackTitle = activeItem?.title ?: "Watch History",
-            seed = activeItem?.id?.hashCode()?.toLong() ?: 19L,
+            backdropUrl = settledBackdrop.backdropUrl,
+            fallbackTitle = settledBackdrop.title,
+            seed = settledBackdrop.seed,
             bottomScrimAlpha = 0.98f,
         )
 
@@ -2122,6 +2189,7 @@ private fun TvWatchHistoryScreen(
                 firstItemFocusRequester = firstFocus,
                 onFocusedItem = { focusedItem = it },
                 onOpenItem = model::openRecentWatch,
+                onOpenDetails = model::openRecentWatchDetails,
                 onRemoveItem = model::removeRecentWatch,
                 onClearAll = model::clearRecentWatchHistory,
                 onQuickMenu = onQuickMenu,
@@ -2139,6 +2207,7 @@ private fun TvWatchHistoryGridBody(
     failClosed: Boolean,
     onFocusedItem: (TvRecentWatchItem?) -> Unit,
     onOpenItem: (TvRecentWatchItem) -> Unit,
+    onOpenDetails: (TvRecentWatchItem) -> Unit,
     onRemoveItem: (String) -> Unit,
     onClearAll: () -> Unit,
     onQuickMenu: (TvQuickActionMenu) -> Unit,
@@ -2295,7 +2364,8 @@ private fun TvWatchHistoryGridBody(
                                             title = item.title,
                                             subtitle = cardMeta.ifBlank { "Watch history" },
                                             actions = listOf(
-                                                TvQuickAction("Resume / Open", primary = true) { onOpenItem(item) },
+                                                TvQuickAction("Resume", primary = true) { onOpenItem(item) },
+                                                TvQuickAction("Open Details") { onOpenDetails(item) },
                                                 TvQuickAction("Remove from History") { onRemoveItem(item.id) },
                                                 TvQuickAction("Clear All Watch History") { onClearAll() },
                                             ),
@@ -2766,6 +2836,7 @@ private fun TvTitleDetailScreen(
     val detailState by model.titleDetailState.collectAsState()
     val catalog by model.catalog.collectAsState()
     val watchHistory by model.watchHistory.collectAsState()
+    val recentlyWatched by model.recentlyWatched.collectAsState()
     val apiUrl by model.apiUrl.collectAsState()
     val settings by model.settings.collectAsState()
     val failClosed = settings.privateRouting || settings.p2pOnlyMetadata
@@ -2818,8 +2889,34 @@ private fun TvTitleDetailScreen(
     val resumeLocalEp = remember(localTile, watchHistory, isSeries) {
         if (isSeries && localTile != null) nextEpisodeForSeries(localTile, watchHistory) else null
     }
-    val isSeriesResumePartial = resumeLocalEp != null && watchHistory[resumeLocalEp.key]?.partial == true
-    val seriesStartIdx = remember(showQueueItems, resumeLocalEp) {
+    val recentForTitle = remember(recentlyWatched, route.imdbId) {
+        TvRecentWatchLogic.latestWatchedForImdb(recentlyWatched, route.imdbId)
+    }
+    val (targetSeason, targetEpisode) = remember(route.initialSeason, route.initialEpisode, recentForTitle, resumeLocalEp) {
+        TvRecentWatchLogic.resolveResumeEpisode(
+            routeSeason = route.initialSeason,
+            routeEpisode = route.initialEpisode,
+            recent = recentForTitle,
+            localSeason = resumeLocalEp?.season,
+            localEpisode = resumeLocalEp?.episode,
+        )
+    }
+    val recentSeriesResumeMs = if (isSeries && recentForTitle != null &&
+        recentForTitle.season == targetSeason && recentForTitle.episode == targetEpisode
+    ) {
+        TvRecentWatchLogic.resumePositionMs(recentForTitle)
+    } else {
+        0L
+    }
+    val isSeriesResumePartial = (resumeLocalEp != null && watchHistory[resumeLocalEp.key]?.partial == true) ||
+        recentSeriesResumeMs > 0L
+    val seriesStartIdx = remember(showQueueItems, targetSeason, targetEpisode, resumeLocalEp) {
+        if (targetSeason != null && targetEpisode != null) {
+            val matched = showQueueItems.indexOfFirst {
+                it.season == targetSeason && it.episode == targetEpisode
+            }
+            if (matched >= 0) return@remember matched
+        }
         if (resumeLocalEp == null) {
             0
         } else {
@@ -2838,10 +2935,9 @@ private fun TvTitleDetailScreen(
         }
         raw.filter { it > 0 } + raw.filter { it == 0 }
     }
-    var selectedSeason by remember(route.imdbId, route.initialSeason, seasons) {
+    var selectedSeason by remember(route.imdbId, targetSeason, seasons) {
         mutableIntStateOf(
-            route.initialSeason?.takeIf { it in seasons }
-                ?: resumeLocalEp?.season?.takeIf { it in seasons }
+            targetSeason?.takeIf { it in seasons }
                 ?: seasons.firstOrNull { it > 0 }
                 ?: seasons.firstOrNull()
                 ?: 1,
@@ -2854,7 +2950,7 @@ private fun TvTitleDetailScreen(
         mutableStateOf<CatalogEpisode?>(null)
     }
     val stageEpisode = focusedEpisode
-        ?: route.initialEpisode?.takeIf { route.initialSeason == null || route.initialSeason == selectedSeason }
+        ?: targetEpisode?.takeIf { targetSeason == null || targetSeason == selectedSeason }
             ?.let { epNum -> seasonEpisodes.firstOrNull { it.episode == epNum } }
         ?: seasonEpisodes.firstOrNull()
 
@@ -2869,25 +2965,42 @@ private fun TvTitleDetailScreen(
 
     val localMovieEntry = if (!isSeries) localTile?.items?.firstOrNull()?.entry else null
     val localMovieProgress = localMovieEntry?.let { watchHistory[it.key] }
-    val isMovieResumePartial = localMovieProgress?.partial == true
+    val recentMovieResumeMs = if (!isSeries) TvRecentWatchLogic.resumePositionMs(recentForTitle) else 0L
+    val isMovieResumePartial = localMovieProgress?.partial == true || recentMovieResumeMs > 0L
     val runtimeMs = TvClockLogic.parseRuntimeMs(detail?.runtime)
         ?: localMovieProgress?.durationMs?.takeIf { it > 0L }
-    val remainingMs = if (localMovieProgress != null && localMovieProgress.partial && localMovieProgress.durationMs > 0L) {
-        (localMovieProgress.durationMs - localMovieProgress.positionMs).coerceAtLeast(60_000L)
-    } else {
-        runtimeMs
+        ?: recentForTitle?.durationMs?.takeIf { it > 0L }
+    val remainingMs = when {
+        localMovieProgress != null && localMovieProgress.partial && localMovieProgress.durationMs > 0L ->
+            (localMovieProgress.durationMs - localMovieProgress.positionMs).coerceAtLeast(60_000L)
+        !isSeries && recentForTitle?.remainingMs != null -> recentForTitle.remainingMs
+        else -> runtimeMs
     }
 
     val startItem = showQueueItems.getOrNull(seriesStartIdx)
-    val playSeason = if (isSeries) stageEpisode?.season ?: startItem?.season ?: sortedEpisodes.firstOrNull()?.season ?: 1 else null
-    val playEpisode = if (isSeries) stageEpisode?.episode ?: startItem?.episode ?: sortedEpisodes.firstOrNull()?.episode ?: 1 else null
+    val playSeason = if (isSeries) stageEpisode?.season ?: startItem?.season ?: targetSeason ?: sortedEpisodes.firstOrNull()?.season ?: 1 else null
+    val playEpisode = if (isSeries) stageEpisode?.episode ?: startItem?.episode ?: targetEpisode ?: sortedEpisodes.firstOrNull()?.episode ?: 1 else null
+    val stageEpResumeMs = if (isSeries && stageEpisode != null &&
+        recentForTitle?.season == stageEpisode.season && recentForTitle.episode == stageEpisode.episode
+    ) {
+        TvRecentWatchLogic.resumePositionMs(recentForTitle)
+    } else if (isSeries && stageEpisode == null) {
+        recentSeriesResumeMs
+    } else {
+        0L
+    }
     val primaryLabel = when {
+        isSeries && stageEpisode != null && stageEpResumeMs > 0L ->
+            "Continue ${stageEpisode.codeLabel} · ${clock(stageEpResumeMs)}"
         isSeries && stageEpisode != null -> "Play ${stageEpisode.codeLabel}"
         isSeries && playSeason != null && playEpisode != null -> {
             val verb = if (isSeriesResumePartial) "Continue" else "Play"
             "$verb S%02dE%02d".format(Locale.ROOT, playSeason, playEpisode)
         }
-        isMovieResumePartial -> "Resume"
+        isMovieResumePartial -> {
+            val pos = localMovieProgress?.takeIf { it.partial }?.positionMs ?: recentMovieResumeMs
+            if (pos > 0L) "Resume · ${clock(pos)}" else "Resume"
+        }
         else -> "Play"
     }
 
@@ -3653,7 +3766,12 @@ private fun TvLibraryVideoDetailScreen(model: TvModel, tileKey: String) {
 @Composable
 private fun TvAlbumDetailScreen(model: TvModel, tileKey: String) {
     val catalog by model.catalog.collectAsState()
-    val musicState by model.musicState.collectAsState()
+    val playingTrackInfo by remember(model) {
+        model.musicState
+            .map { (it.currentTrack?.entry?.key) to it.playing }
+            .distinctUntilChanged()
+    }.collectAsState(initial = null to false)
+    val (currentTrackKey, isMusicPlaying) = playingTrackInfo
     val album = catalog.albumByKey(tileKey)
     val primaryActionFocus = remember { FocusRequester() }
 
@@ -3735,7 +3853,7 @@ private fun TvAlbumDetailScreen(model: TvModel, tileKey: String) {
             }
             itemsIndexed(album.items, key = { idx, it -> "${idx}_${it.entry.key}" }) { idx, item ->
                 val e = item.entry
-                val isCurrent = musicState.currentTrack?.entry?.key == e.key
+                val isCurrent = currentTrackKey == e.key
                 TvFocusableCard(onClick = { model.playAlbumTracks(album, idx) }) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         Text(
@@ -3754,12 +3872,27 @@ private fun TvAlbumDetailScreen(model: TvModel, tileKey: String) {
                         }
                         Text(formatBytes(e.size), color = TvDim, fontSize = 13.sp)
                         if (isCurrent) {
-                            TvBadge(if (musicState.playing) "Playing" else "Paused", color = TvBrandHover, background = TvBrandSoft)
+                            TvBadge(if (isMusicPlaying) "Playing" else "Paused", color = TvBrandHover, background = TvBrandSoft)
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TvMusicMiniBarHost(model: TvModel) {
+    val musicState by model.musicState.collectAsState()
+    if (!musicState.isActive) return
+    Box(Modifier.padding(horizontal = 44.dp, vertical = 10.dp)) {
+        TvMusicMiniBar(
+            state = musicState,
+            onTogglePlay = model::toggleMusicPlayPause,
+            onPrev = model::prevMusicTrack,
+            onNext = model::nextMusicTrack,
+            onStop = model::stopMusic,
+        )
     }
 }
 
@@ -3827,7 +3960,11 @@ private fun TvCinemaPosterCard(
     var focused by remember { mutableStateOf(false) }
     Column(
         modifier = modifier
-            .scale(if (focused) 1.05f else 1f)
+            .graphicsLayer {
+                val s = if (focused) 1.05f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .tvClickable(
                 onFocused = onFocused,
                 onFocusChange = { focused = it },
@@ -3929,7 +4066,11 @@ private fun TvWideResumeCard(
     Column(
         modifier = modifier
             .width(254.dp)
-            .scale(if (focused) 1.04f else 1f)
+            .graphicsLayer {
+                val s = if (focused) 1.04f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .tvClickable(
                 onFocused = onFocused,
                 onFocusChange = { focused = it },
@@ -3960,6 +4101,8 @@ private fun TvWideResumeCard(
                 monogram = item.tile.monogramText,
                 seed = item.tile.seed,
                 thumbLookupKey = item.tile.imdb ?: item.entry.key,
+                maxWidthPx = TvImageCache.THUMB_16_9_MAX_W,
+                maxHeightPx = TvImageCache.THUMB_16_9_MAX_H,
                 modifier = Modifier.fillMaxSize(),
             )
             Box(
@@ -4016,7 +4159,11 @@ private fun TvEpisodeBackdropCard(
     Column(
         modifier = Modifier
             .width(236.dp)
-            .scale(if (focused) 1.04f else 1f)
+            .graphicsLayer {
+                val s = if (focused) 1.04f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .tvClickable(
                 onFocused = onFocused,
                 onFocusChange = { focused = it },
@@ -4046,6 +4193,8 @@ private fun TvEpisodeBackdropCard(
                 fallbackTitle = title,
                 monogram = badge,
                 seed = seed,
+                maxWidthPx = TvImageCache.THUMB_16_9_MAX_W,
+                maxHeightPx = TvImageCache.THUMB_16_9_MAX_H,
                 modifier = Modifier.fillMaxSize(),
             )
             Box(

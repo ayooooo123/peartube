@@ -202,12 +202,17 @@ function audioTrackScore (f) {
   const trackId = String(track?.id || '').toLowerCase()
   const display = String(track?.displayName || f?.formatNote || f?.note || '').toLowerCase()
   const lang = String(f?.lang || f?.language || '').toLowerCase()
+  const isOriginal = /\boriginal\b|\borig\b/.test(display) || /orig/.test(lang) || trackId.endsWith('.4')
+  const isDubbed = track?.isAutoDubbed === true || trackId.endsWith('.10') || /\bdubbed\b|\bdescriptive\b/.test(display)
   if (track?.audioIsDefault === true || f?.isDefault === true) score += 1000
-  if (/\boriginal\b|\borig\b/.test(display) || /orig/.test(lang) || trackId.endsWith('.4')) score += 500
-  if (/\bdubbed\b|\bdescriptive\b/.test(display)) score -= 400
-  else if (track?.audioIsDefault === false && !trackId.endsWith('.4') && !/\boriginal\b/.test(display)) score -= 250
-  if (!track && !lang) score += 200
+  if (isOriginal) score += 500
+  if (isDubbed) score -= 400
+  else if ((track?.audioIsDefault === false || f?.isDefault === false) && !isOriginal) score -= 250
+  if (!track && !lang && f?.isDefault == null) score += 200
   if (/^en\b/.test(lang) || /^en\b/.test(trackId) || /\benglish\b/.test(display)) score += 100
+  const xtags = String(f?.xtags || '').toLowerCase()
+  const url = String(f?.url || '')
+  if (f?.isDrc === true || xtags.includes('drc') || url.includes('drc=1') || url.includes('drc%3D1')) score -= 20
   return score
 }
 

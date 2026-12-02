@@ -41,7 +41,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -55,6 +54,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
@@ -120,6 +120,73 @@ enum class TvWatchHistoryFilter(val label: String) {
 
 object TvRecentWatchLogic {
     const val MAX_ITEMS = 200
+    private val TRAILING_EPISODE_RE = Regex("""\s+S\d{1,2}E\d{1,3}\s*$""", RegexOption.IGNORE_CASE)
+
+    fun normalizeImdbId(raw: String): String =
+        raw.trim().removePrefix("imdb:").substringBefore(':').trim().lowercase(Locale.ROOT)
+
+    fun stripEpisodeSuffix(title: String): String =
+        title.trim().replace(TRAILING_EPISODE_RE, "").trim().ifBlank { title.trim() }
+
+    fun isResumable(positionMs: Long, durationMs: Long): Boolean {
+        if (positionMs < 5_000L) return false
+        if (durationMs <= 0L) return true
+        return positionMs < durationMs - 30_000L && (positionMs.toFloat() / durationMs.toFloat()) < 0.96f
+    }
+
+    fun resumePositionMs(item: TvRecentWatchItem?): Long {
+        if (item == null) return 0L
+        return if (isResumable(item.positionMs, item.durationMs)) item.positionMs else 0L
+    }
+
+    fun resumePositionMs(
+        items: List<TvRecentWatchItem>,
+        id: String = "",
+        imdbId: String = "",
+        season: Int? = null,
+        episode: Int? = null,
+        entryKey: String = "",
+        externalUrl: String = "",
+    ): Long {
+        val cleanId = id.trim()
+        val cleanImdb = normalizeImdbId(imdbId)
+        val cleanEntryKey = entryKey.trim()
+        val cleanExtUrl = externalUrl.trim()
+        val matched = items.firstOrNull { item ->
+            val episodeMatches = (season == null && episode == null) ||
+                (item.season == season && item.episode == episode)
+            when {
+                cleanEntryKey.isNotEmpty() && item.entryKey == cleanEntryKey -> true
+                cleanExtUrl.isNotEmpty() && item.externalUrl.equals(cleanExtUrl, ignoreCase = true) -> true
+                cleanId.isNotEmpty() && item.id == cleanId && episodeMatches -> true
+                cleanImdb.isNotEmpty() && normalizeImdbId(item.imdbId) == cleanImdb && episodeMatches -> true
+                else -> false
+            }
+        }
+        return resumePositionMs(matched)
+    }
+
+    fun latestWatchedForImdb(
+        items: List<TvRecentWatchItem>,
+        imdbId: String,
+    ): TvRecentWatchItem? {
+        val clean = normalizeImdbId(imdbId)
+        if (clean.isEmpty()) return null
+        return items.firstOrNull { normalizeImdbId(it.imdbId) == clean }
+    }
+
+    fun resolveResumeEpisode(
+        routeSeason: Int?,
+        routeEpisode: Int?,
+        recent: TvRecentWatchItem?,
+        localSeason: Int?,
+        localEpisode: Int?,
+    ): Pair<Int?, Int?> {
+        if (routeSeason != null && routeEpisode != null) return routeSeason to routeEpisode
+        if (recent?.season != null && recent.episode != null) return recent.season to recent.episode
+        if (localSeason != null && localEpisode != null) return localSeason to localEpisode
+        return (routeSeason ?: recent?.season ?: localSeason) to (routeEpisode ?: recent?.episode ?: localEpisode)
+    }
 
     fun filter(
         items: List<TvRecentWatchItem>,
@@ -149,8 +216,7 @@ object TvRecentWatchLogic {
             days == 1L -> "Yesterday"
             days < 7L -> "${days}d ago"
             else -> {
-                val fmt = SimpleDateFormat("MMM d", locale).apply { this.timeZone = timeZone }
-                fmt.format(Date(watchedAtMs))
+                TvClockLogic.formatWithPattern(watchedAtMs, "MMM d", timeZone, locale)
             }
         }
     }
@@ -164,6 +230,9 @@ object TvRecentWatchLogic {
         if (cleanId.isEmpty()) return existing
         val prev = existing.firstOrNull { it.id == cleanId }
         val merged = if (prev != null) {
+            val episodeChanged = (incoming.season != null || incoming.episode != null) &&
+                (prev.season != null || prev.episode != null) &&
+                (incoming.season != prev.season || incoming.episode != prev.episode)
             incoming.copy(
                 title = incoming.title.ifBlank { prev.title },
                 subtitle = incoming.subtitle.ifBlank { prev.subtitle },
@@ -177,8 +246,8 @@ object TvRecentWatchLogic {
                 year = incoming.year ?: prev.year,
                 season = incoming.season ?: prev.season,
                 episode = incoming.episode ?: prev.episode,
-                positionMs = if (incoming.positionMs > 0L) incoming.positionMs else prev.positionMs,
-                durationMs = if (incoming.durationMs > 0L) incoming.durationMs else prev.durationMs,
+                positionMs = if (episodeChanged || incoming.positionMs > 0L) incoming.positionMs else prev.positionMs,
+                durationMs = if (episodeChanged || incoming.durationMs > 0L) incoming.durationMs else prev.durationMs,
             )
         } else {
             incoming
@@ -518,6 +587,25 @@ object TvClockLogic {
         }
     }
 
+    private val dateFormatCache = object : ThreadLocal<HashMap<String, SimpleDateFormat>>() {
+        override fun initialValue(): HashMap<String, SimpleDateFormat> = HashMap(4)
+    }
+
+    internal fun formatWithPattern(
+        millis: Long,
+        pattern: String,
+        timeZone: TimeZone = TimeZone.getDefault(),
+        locale: Locale = Locale.US,
+    ): String {
+        val map = dateFormatCache.get() ?: HashMap<String, SimpleDateFormat>(4).also { dateFormatCache.set(it) }
+        val key = "$pattern|${locale.toLanguageTag()}"
+        val fmt = map.getOrPut(key) { SimpleDateFormat(pattern, locale) }
+        if (fmt.timeZone != timeZone) {
+            fmt.timeZone = timeZone
+        }
+        return fmt.format(Date(millis))
+    }
+
     /** Formats wall-clock time like "8:42 PM" (12h) or "20:42" (24h). */
     fun formatWallClock(
         nowMillis: Long,
@@ -526,8 +614,7 @@ object TvClockLogic {
         locale: Locale = Locale.US,
     ): String {
         val pattern = if (is24Hour) "HH:mm" else "h:mm a"
-        val fmt = SimpleDateFormat(pattern, locale).apply { this.timeZone = timeZone }
-        return fmt.format(Date(nowMillis))
+        return formatWithPattern(nowMillis, pattern, timeZone, locale)
     }
 
     /**
@@ -599,9 +686,9 @@ fun ProvideTvClock(content: @Composable () -> Unit) {
     val state = remember(is24Hour) { TvClockState(System.currentTimeMillis(), is24Hour) }
     LaunchedEffect(state) {
         while (isActive) {
-            state.nowMs = System.currentTimeMillis()
-            val msIntoMinute = state.nowMs % 60_000L
-            val waitMs = (60_000L - msIntoMinute).coerceIn(1_000L, 15_000L)
+            val now = System.currentTimeMillis()
+            state.nowMs = now
+            val waitMs = (60_000L - (now % 60_000L)).coerceIn(1_000L, 60_000L)
             delay(waitMs)
         }
     }
@@ -1156,7 +1243,11 @@ private fun TvTopNavPillItem(
     }
     Box(
         modifier = modifier
-            .scale(if (focused) 1.04f else 1f)
+            .graphicsLayer {
+                val s = if (focused) 1.04f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .clip(CircleShape)
             .background(bg)
             .tvClickable(
@@ -1190,7 +1281,11 @@ private fun TvTopNavIconPill(
     val fg = if (focused) TvPearlInk else tint
     Row(
         modifier = modifier
-            .scale(if (focused) 1.06f else 1f)
+            .graphicsLayer {
+                val s = if (focused) 1.06f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .clip(CircleShape)
             .background(bg)
             .border(1.dp, if (focused) TvBrandRing else TvWhite.copy(alpha = 0.14f), CircleShape)
@@ -1247,18 +1342,40 @@ fun TvFullBleedBackdrop(
         ) { (url, posterFallback, curSeed) ->
             var loadedBackdrop by remember(url) {
                 mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(
-                    if (url.isNotBlank()) com.peartube.app.ExternalImageCache.get(url) else null,
+                    if (url.isNotBlank()) {
+                        com.peartube.app.ExternalImageCache.get(url, TvImageCache.BACKDROP_MAX_W, TvImageCache.BACKDROP_MAX_H)
+                    } else {
+                        null
+                    },
                 )
             }
             var loadedFallback by remember(posterFallback) {
                 mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(
-                    if (posterFallback.isNotBlank()) com.peartube.app.ExternalImageCache.get(posterFallback) else null,
+                    if (posterFallback.isNotBlank()) {
+                        com.peartube.app.ExternalImageCache.get(posterFallback, TvImageCache.POSTER_MAX_W, TvImageCache.POSTER_MAX_H)
+                    } else {
+                        null
+                    },
                 )
             }
             LaunchedEffect(url, posterFallback) {
-                loadedBackdrop = if (url.isNotBlank()) com.peartube.app.ExternalImageCache.load(url) else null
+                loadedBackdrop = if (url.isNotBlank()) {
+                    com.peartube.app.ExternalImageCache.load(
+                        rawUrl = url,
+                        maxWidthPx = TvImageCache.BACKDROP_MAX_W,
+                        maxHeightPx = TvImageCache.BACKDROP_MAX_H,
+                        opaque = true,
+                    )
+                } else {
+                    null
+                }
                 if (loadedBackdrop == null && posterFallback.isNotBlank()) {
-                    loadedFallback = com.peartube.app.ExternalImageCache.load(posterFallback)
+                    loadedFallback = com.peartube.app.ExternalImageCache.load(
+                        rawUrl = posterFallback,
+                        maxWidthPx = TvImageCache.POSTER_MAX_W,
+                        maxHeightPx = TvImageCache.POSTER_MAX_H,
+                        opaque = true,
+                    )
                 }
             }
             val bmp = loadedBackdrop ?: loadedFallback
@@ -1624,7 +1741,11 @@ fun TvCircleActionButton(
     var focused by remember { mutableStateOf(false) }
     Row(
         modifier = modifier
-            .scale(if (focused) 1.05f else 1f)
+            .graphicsLayer {
+                val s = if (focused) 1.05f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .clip(CircleShape)
             .background(if (focused) TvPearl else TvSurface.copy(alpha = 0.86f))
             .border(if (focused) 2.5.dp else 1.dp, if (focused) TvBrandRing else TvLine, CircleShape)
@@ -1700,7 +1821,11 @@ fun TvSeeAllPosterCard(
     var focused by remember { mutableStateOf(false) }
     Box(
         modifier = modifier
-            .scale(if (focused) 1.05f else 1f)
+            .graphicsLayer {
+                val s = if (focused) 1.05f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .aspectRatio(2f / 3f)
             .clip(RoundedCornerShape(8.dp))
             .background(if (focused) TvPearl else TvSurface.copy(alpha = 0.74f))

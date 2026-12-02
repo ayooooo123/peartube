@@ -420,3 +420,80 @@ test('discover: Rumble ubit HLS-TS streams serve HEAD, cross-segment Range, and 
   assert.equal(unbBuf[1], 0x41)
   assert.equal(unbBuf[377], 0x42)
 })
+
+test('YouTube watch rejects isAutoDubbed/.10 audio tracks, avoids DRC duplicates, and exposes 60fps VP9 (itag 303)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-yt-autodub-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const vWebm = makeMiniWebm('V_VP9', 21, 0x22)
+  const autoDubAudio = makeMiniWebm('A_OPUS', 22, 0x44)
+  const drcAudio = makeMiniWebm('A_OPUS', 23, 0x55)
+  const origAudio = makeMiniWebm('A_OPUS', 24, 0x88)
+
+  const upstream = http.createServer((req, res) => {
+    let src = origAudio.full
+    if (req.url === '/v303.webm') src = vWebm.full
+    else if (req.url === '/a-ar-autodub.webm') src = autoDubAudio.full
+    else if (req.url === '/a-en-drc.webm') src = drcAudio.full
+    const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '')
+    if (m) {
+      const s = Number(m[1])
+      const e = Math.min(src.byteLength - 1, Number(m[2]))
+      res.writeHead(206, { 'content-type': 'video/webm', 'content-range': `bytes ${s}-${e}/${src.byteLength}`, 'content-length': String(e - s + 1) })
+      res.end(src.subarray(s, e + 1))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'video/webm', 'content-length': String(src.byteLength) })
+    res.end(src)
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => upstream.close(resolve)))
+  const upBase = `http://127.0.0.1:${upstream.address().port}`
+
+  const fetchBytes = async url => {
+    if (url.includes('/youtubei/v1/player')) {
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: b4a.from(JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          videoDetails: { videoId: 'zZpzJ1TN5z8', title: '60fps Pickleball', author: 'Coach', lengthSeconds: '653' },
+          streamingData: {
+            adaptiveFormats: [
+              { itag: 303, width: 1920, height: 1080, fps: 60, url: `${upBase}/v303.webm`, contentLength: String(vWebm.full.byteLength), indexRange: { start: '10', end: String(vWebm.indexEnd) }, mimeType: 'video/webm; codecs="vp9"' },
+              { itag: 251, bitrate: 165000, url: `${upBase}/a-ar-autodub.webm`, contentLength: String(autoDubAudio.full.byteLength), indexRange: { start: '10', end: String(autoDubAudio.indexEnd) }, mimeType: 'audio/webm; codecs="opus"', audioTrack: { id: 'ar.10', displayName: 'Arabic', audioIsDefault: false, isAutoDubbed: true } },
+              { itag: 251, bitrate: 146362, url: `${upBase}/a-en-drc.webm`, contentLength: String(drcAudio.full.byteLength), indexRange: { start: '10', end: String(drcAudio.indexEnd) }, mimeType: 'audio/webm; codecs="opus"', isDrc: true, audioTrack: { id: 'en-US.4', displayName: 'English (US) original', audioIsDefault: true } },
+              { itag: 251, bitrate: 146357, url: `${upBase}/a-en-orig.webm`, contentLength: String(origAudio.full.byteLength), indexRange: { start: '10', end: String(origAudio.indexEnd) }, mimeType: 'audio/webm; codecs="opus"', audioTrack: { id: 'en-US.4', displayName: 'English (US) original', audioIsDefault: true } }
+            ]
+          }
+        }))
+      }
+    }
+    if (url.includes('/youtubei/v1/next')) return { status: 200, headers: { 'content-type': 'application/json' }, body: b4a.from('{}') }
+    return { status: 404, headers: {}, body: b4a.from('') }
+  }
+
+  const discover = createDiscover({ storage: dir, fetchBytes, allowPrivateUrls: true })
+  const srv = createApi({ node: null, discover, fallbackStatus: { peers: 0 } })
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => srv.close(resolve)))
+  const base = `http://127.0.0.1:${srv.address().port}`
+
+  const ytRes = await fetch(`${base}/v1/discover/watch`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=zZpzJ1TN5z8' })
+  })
+  assert.equal(ytRes.status, 200)
+  const yt = await ytRes.json()
+  assert.equal(yt.selectedQuality, '1080p')
+  assert.ok(yt.qualities.some(q => q.id === '1080p' && q.label === '1080p60' && q.codec === 'vp9+opus'), 'exposes 1080p60 VP9')
+
+  const head = await fetch(`${base}${yt.streamUrl}`, { method: 'HEAD' })
+  const totalLen = Number(head.headers.get('content-length'))
+  const stream = await fetch(`${base}${yt.streamUrl}`, { headers: { range: `bytes=0-${totalLen - 1}` } })
+  const muxed = b4a.from(await stream.arrayBuffer())
+  assert.ok(muxed.includes(b4a.from([0x82, 0x00, 0x00, 0x80, 0x88])), 'uses non-DRC original English audio payload (0x88)')
+  assert.ok(!muxed.includes(b4a.from([0x82, 0x00, 0x00, 0x80, 0x44])), 'does not pick auto-dubbed Arabic payload (0x44)')
+  assert.ok(!muxed.includes(b4a.from([0x82, 0x00, 0x00, 0x80, 0x55])), 'does not pick DRC duplicate over standard original (0x55)')
+})

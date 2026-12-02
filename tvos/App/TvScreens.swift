@@ -219,7 +219,8 @@ struct TvHomeView: View {
                                                             title: item.title,
                                                             subtitle: item.subtitle.isEmpty ? "Recently watched" : item.subtitle,
                                                             actions: [
-                                                                TvQuickAction("Resume / Open", primary: true) { model.openRecentWatch(item) },
+                                                                TvQuickAction("Resume", primary: true) { model.openRecentWatch(item) },
+                                                                TvQuickAction("Open Details") { model.openRecentWatchDetails(item) },
                                                                 TvQuickAction("View Full Watch History") { model.openWatchHistory() },
                                                                 TvQuickAction("Remove from Recently Watched") { model.removeRecentWatch(item.id) }
                                                             ]
@@ -827,7 +828,8 @@ struct TvWatchHistoryGridBody: View {
                                         title: item.title,
                                         subtitle: cardMeta.isEmpty ? "Watch history" : cardMeta,
                                         actions: [
-                                            TvQuickAction("Resume / Open", primary: true) { model.openRecentWatch(item) },
+                                            TvQuickAction("Resume", primary: true) { model.openRecentWatch(item) },
+                                            TvQuickAction("Open Details") { model.openRecentWatchDetails(item) },
                                             TvQuickAction("Remove from History") { model.removeRecentWatch(item.id) },
                                             TvQuickAction("Clear All Watch History") { model.clearRecentWatchHistory() }
                                         ]
@@ -1184,6 +1186,18 @@ struct TvTitleDetailView: View {
     private var isSeries: Bool { (detail?.type ?? type).lowercased() == "series" }
     private var displayTitle: String { detail?.title ?? fallbackTitle }
 
+    private var recentForTitle: TvRecentWatchItem? {
+        TvRecentWatchLogic.latestWatchedForImdb(model.recentlyWatched, imdbId: imdbId)
+    }
+
+    private var effectiveResumeEpisode: (season: Int?, episode: Int?) {
+        TvRecentWatchLogic.resolveResumeEpisode(
+            routeSeason: initialSeason,
+            routeEpisode: initialEpisode,
+            recent: recentForTitle
+        )
+    }
+
     private var seasons: [Int] {
         let raw = Array(Set((detail?.episodes ?? []).map(\.season))).sorted()
         return raw.filter { $0 > 0 } + raw.filter { $0 == 0 }
@@ -1195,11 +1209,41 @@ struct TvTitleDetailView: View {
 
     private var stageEpisode: TvCatalogEpisode? {
         if let focusedEpisode { return focusedEpisode }
-        if let ep = initialEpisode, initialSeason == nil || initialSeason == selectedSeason,
+        let target = effectiveResumeEpisode
+        if let ep = target.episode, target.season == nil || target.season == selectedSeason,
            let matched = seasonEpisodes.first(where: { $0.episode == ep }) {
             return matched
         }
         return seasonEpisodes.first
+    }
+
+    private var playTargetSeason: Int? {
+        guard isSeries else { return nil }
+        return stageEpisode?.season ?? effectiveResumeEpisode.season ?? selectedSeason
+    }
+
+    private var playTargetEpisode: Int? {
+        guard isSeries else { return nil }
+        return stageEpisode?.episode ?? effectiveResumeEpisode.episode ?? 1
+    }
+
+    private var stageResumeMs: Int64 {
+        TvRecentWatchLogic.resumePositionMs(
+            items: model.recentlyWatched,
+            imdbId: imdbId,
+            season: playTargetSeason,
+            episode: playTargetEpisode
+        )
+    }
+
+    private func applyInitialSeasonIfNeeded() {
+        guard !didApplyInitialSeason, !seasons.isEmpty else { return }
+        didApplyInitialSeason = true
+        if let targetSeason = effectiveResumeEpisode.season, seasons.contains(targetSeason) {
+            selectedSeason = targetSeason
+        } else {
+            selectedSeason = seasons.first(where: { $0 > 0 }) ?? seasons.first ?? 1
+        }
     }
 
     var body: some View {
@@ -1281,17 +1325,34 @@ struct TvTitleDetailView: View {
                             )
 
                             HStack(spacing: 18) {
-                                let playLabel = (isSeries && stageEpisode != nil)
-                                    ? "Play \(stageEpisode?.codeLabel ?? "S01E01")"
-                                    : "Play"
+                                let resumeMs = stageResumeMs
+                                let targetCode: String = {
+                                    if let ep = stageEpisode { return ep.codeLabel }
+                                    if let s = playTargetSeason, let e = playTargetEpisode {
+                                        return String(format: "S%02dE%02d", s, e)
+                                    }
+                                    return "S01E01"
+                                }()
+                                let playLabel: String = {
+                                    if isSeries {
+                                        if resumeMs > 0 {
+                                            return "Continue \(targetCode) · \(TvClockLogic.formatClock(resumeMs))"
+                                        }
+                                        return "Play \(targetCode)"
+                                    }
+                                    if resumeMs > 0 {
+                                        return "Resume · \(TvClockLogic.formatClock(resumeMs))"
+                                    }
+                                    return "Play"
+                                }()
                                 Button(playLabel) {
                                     model.playCatalogTitle(
                                         imdbId: imdbId,
                                         type: isSeries ? "series" : "movie",
                                         title: displayTitle,
                                         year: detail?.year ?? year,
-                                        season: isSeries ? (stageEpisode?.season ?? selectedSeason) : nil,
-                                        episode: isSeries ? (stageEpisode?.episode ?? 1) : nil,
+                                        season: playTargetSeason,
+                                        episode: playTargetEpisode,
                                         backdropUrl: effectiveBackdrop
                                     )
                                 }
@@ -1303,8 +1364,8 @@ struct TvTitleDetailView: View {
                                         type: isSeries ? "series" : "movie",
                                         title: displayTitle,
                                         year: detail?.year ?? year,
-                                        season: isSeries ? (stageEpisode?.season ?? selectedSeason) : nil,
-                                        episode: isSeries ? (stageEpisode?.episode ?? 1) : nil
+                                        season: playTargetSeason,
+                                        episode: playTargetEpisode
                                     )
                                 }
                                 .buttonStyle(TvActionPillButtonStyle())
@@ -1387,8 +1448,8 @@ struct TvTitleDetailView: View {
                             type: isSeries ? "series" : "movie",
                             title: displayTitle,
                             year: detail?.year ?? year,
-                            season: isSeries ? (stageEpisode?.season ?? selectedSeason) : nil,
-                            episode: isSeries ? (stageEpisode?.episode ?? 1) : nil,
+                            season: playTargetSeason,
+                            episode: playTargetEpisode,
                             backdropUrl: effectiveBackdrop,
                             candidateId: cand.id,
                             directStreamUrl: cand.streamUrl.isEmpty ? nil : cand.streamUrl,
@@ -1399,15 +1460,11 @@ struct TvTitleDetailView: View {
                 )
             }
         }
+        .onAppear {
+            applyInitialSeasonIfNeeded()
+        }
         .onChange(of: detail?.episodes.count ?? 0) { _, _ in
-            if !didApplyInitialSeason && !seasons.isEmpty {
-                didApplyInitialSeason = true
-                if let initS = initialSeason, seasons.contains(initS) {
-                    selectedSeason = initS
-                } else {
-                    selectedSeason = seasons.first(where: { $0 > 0 }) ?? seasons.first ?? 1
-                }
-            }
+            applyInitialSeasonIfNeeded()
         }
     }
 }

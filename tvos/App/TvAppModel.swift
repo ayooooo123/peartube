@@ -1,0 +1,933 @@
+import Foundation
+import SwiftUI
+
+// MARK: - Navigation & Stage Models
+
+enum TvTab: String, CaseIterable, Identifiable, Hashable {
+    case home = "Home"
+    case library = "Library"
+    case discover = "Discover"
+    case search = "Search"
+    case providers = "Providers"
+    case account = "Account"
+
+    var id: String { rawValue }
+    var label: String { rawValue }
+}
+
+enum TvLibraryFilter: String, CaseIterable, Identifiable {
+    case movies = "Movies"
+    case shows = "TV Shows"
+    case clips = "Clips"
+    case music = "Music"
+    case history = "History"
+
+    var id: String { rawValue }
+    var label: String { rawValue }
+}
+
+enum TvRoute: Hashable {
+    case titleDetail(
+        imdbId: String,
+        type: String,
+        fallbackTitle: String,
+        year: Int?,
+        posterUrl: String,
+        backdropUrl: String,
+        initialSeason: Int? = nil,
+        initialEpisode: Int? = nil
+    )
+    case shelfBrowse(
+        shelfId: String,
+        title: String,
+        type: String,
+        list: String,
+        genre: String
+    )
+    case watchHistory
+}
+
+struct TvStagePreview: Hashable {
+    var key: String
+    var title: String
+    var eyebrow: String = ""
+    var subtitle: String = ""
+    var year: Int? = nil
+    var runtimeMs: Int64? = nil
+    var remainingMs: Int64? = nil
+    var rating: String = ""
+    var genres: [String] = []
+    var description: String = ""
+    var backdropUrl: String = ""
+    var fallbackPosterUrl: String = ""
+    var logoUrl: String = ""
+    var seed: Int = 7
+    var badge: String = ""
+}
+
+struct TvQuickAction: Identifiable {
+    let id = UUID()
+    let label: String
+    let primary: Bool
+    let action: () -> Void
+
+    init(_ label: String, primary: Bool = false, action: @escaping () -> Void) {
+        self.label = label
+        self.primary = primary
+        self.action = action
+    }
+}
+
+struct TvQuickActionMenu: Identifiable {
+    let id = UUID()
+    let title: String
+    let subtitle: String
+    let actions: [TvQuickAction]
+}
+
+struct TvPlaybackSession: Identifiable, Hashable {
+    let id = UUID()
+    let recentWatchId: String
+    let kind: String // "library" | "catalog" | "external_video"
+    let title: String
+    let subtitle: String
+    let imdbId: String
+    let mediaType: String
+    let year: Int?
+    let season: Int?
+    let episode: Int?
+    let provider: String
+    let streamUrl: String
+    let backdropUrl: String
+    let startPositionMs: Int64
+}
+
+// MARK: - Live Wall-Clock Ticker
+
+@MainActor
+final class TvClockTicker: ObservableObject {
+    @Published private(set) var now: Date = Date()
+    private var timer: Timer?
+
+    var is24Hour: Bool {
+        let fmt = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: .current) ?? ""
+        return !fmt.contains("a")
+    }
+
+    var wallClockText: String {
+        TvClockLogic.formatWallClock(date: now, is24Hour: is24Hour)
+    }
+
+    func endsAtText(remainingMs: Int64?) -> String? {
+        guard let remainingMs, remainingMs > 0 else { return nil }
+        return TvClockLogic.formatEndsAt(now: now, remainingMs: remainingMs, is24Hour: is24Hour)
+    }
+
+    init() {
+        timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.now = Date()
+            }
+        }
+    }
+
+    deinit {
+        timer?.invalidate()
+    }
+}
+
+// MARK: - Main tvOS App ViewModel
+
+@MainActor
+final class TvAppModel: ObservableObject {
+    // Navigation
+    @Published var activeTab: TvTab = .home
+    @Published var routeStack: [TvRoute] = []
+    @Published var quickMenu: TvQuickActionMenu?
+    @Published var activePlayback: TvPlaybackSession?
+
+    // Banners & Notices
+    @Published var notice: String?
+    @Published var playBusy: Bool = false
+
+    // Relay & Library
+    @Published var relayUrl: String = ""
+    @Published private(set) var detectedLocalRelayUrl: String?
+    @Published var relayStatus = TvRelayStatus(connected: false, peers: 0, version: "", debridCount: 0, indexerCount: 0)
+    @Published var libraryEntries: [TvLibraryEntry] = []
+    @Published var libraryFilter: TvLibraryFilter = .movies
+    let relayDiscovery = TvRelayDiscovery()
+
+    // Home 20 Curated Zero-Duplicate Shelves
+    @Published var homeShelves: [TvCatalogShelf] = []
+    @Published var homeLoading: Bool = false
+
+    // Discover (16 Movie / 14 Series Shelves + 7-Column Infinite Grid)
+    @Published var discoverType: String = "movie"
+    @Published var discoverList: String = "top"
+    @Published var discoverGenre: String = ""
+    @Published var discoverMovieShelves: [TvCatalogShelf] = []
+    @Published var discoverSeriesShelves: [TvCatalogShelf] = []
+    @Published var discoverGridItems: [TvCatalogItem] = []
+    @Published var discoverGridBusy: Bool = false
+    @Published var discoverGridLoadingMore: Bool = false
+    @Published var discoverGridHasMore: Bool = true
+    private var discoverGridSkip: Int = 0
+
+    // Shelf Browse ("See All" 7-Column Infinite Grid)
+    @Published var shelfBrowseTitle: String = ""
+    @Published var shelfBrowseItems: [TvCatalogItem] = []
+    @Published var shelfBrowseBusy: Bool = false
+    @Published var shelfBrowseLoadingMore: Bool = false
+    @Published var shelfBrowseHasMore: Bool = true
+    private var shelfBrowseMeta: (id: String, type: String, list: String, genre: String, nextSkip: Int) = ("", "movie", "top", "", 0)
+
+    // Title Detail & Sources
+    @Published var detailLoading: Bool = false
+    @Published var detailData: TvCatalogDetail?
+    @Published var sourcesCandidates: [TvStreamCandidate] = []
+    @Published var sourcesBusy: Bool = false
+    @Published var showSourcesSheet: Bool = false
+
+    // Search & Persistent Search History (40 items)
+    @Published var searchQuery: String = ""
+    @Published var searchResults: [TvCatalogItem] = []
+    @Published var searchBusy: Bool = false
+    @Published private(set) var searchHistory: [TvSearchHistoryEntry] = []
+
+    // Extensive Persistent Watch History (200 items)
+    @Published private(set) var recentlyWatched: [TvRecentWatchItem] = []
+
+    private let client = TvMediaClient()
+    private let storageDir: URL
+    private var noticeTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
+    private var homeRefreshTask: Task<Void, Never>?
+    private var discoverRefreshTask: Task<Void, Never>?
+    private var loadingHomeShelfIds = Set<String>()
+    private var loadingDiscoverShelfIds = Set<String>()
+
+    var currentRoute: TvRoute? { routeStack.last }
+
+    init() {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        self.storageDir = base.appendingPathComponent("PearTubeTV", isDirectory: true)
+        try? FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+
+        self.relayUrl = UserDefaults.standard.string(forKey: "peartube.tv.relayUrl") ?? ""
+        self.recentlyWatched = loadRecentlyWatched()
+        self.searchHistory = loadSearchHistory()
+
+        relayDiscovery.start()
+        Task {
+            await bootstrap()
+        }
+    }
+
+    func bootstrap() async {
+        await refreshRelayAndLibrary()
+        await refreshHomeShelves(force: false)
+    }
+
+    // MARK: Navigation
+
+    func selectTab(_ tab: TvTab) {
+        activeTab = tab
+        routeStack.removeAll()
+        if tab == .discover {
+            Task { await refreshDiscover(force: false) }
+        } else if tab == .library {
+            Task { await refreshRelayAndLibrary() }
+        }
+    }
+
+    func pushRoute(_ route: TvRoute) {
+        routeStack.append(route)
+    }
+
+    @discardableResult
+    func navigateBack() -> Bool {
+        if showSourcesSheet {
+            showSourcesSheet = false
+            return true
+        }
+        if quickMenu != nil {
+            quickMenu = nil
+            return true
+        }
+        if !routeStack.isEmpty {
+            routeStack.removeLast()
+            return true
+        }
+        if activeTab != .home {
+            activeTab = .home
+            return true
+        }
+        return false
+    }
+
+    func showToast(_ text: String) {
+        notice = text
+        noticeTask?.cancel()
+        noticeTask = Task {
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if !Task.isCancelled {
+                notice = nil
+            }
+        }
+    }
+
+    // MARK: Relay & Library
+
+    func saveRelayUrl(_ raw: String) {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        relayUrl = clean
+        UserDefaults.standard.set(clean, forKey: "peartube.tv.relayUrl")
+        Task {
+            await refreshRelayAndLibrary()
+            await refreshHomeShelves(force: true)
+            showToast(relayStatus.connected ? "Connected to PearTube Relay" : (clean.isEmpty ? "Using public catalog mode" : "Relay unreachable — using public catalog"))
+        }
+    }
+
+    func refreshRelayAndLibrary() async {
+        var candidates: [String] = []
+        if !relayUrl.isEmpty { candidates.append(relayUrl) }
+        if let bonjourUrl = relayDiscovery.discoveredRelays.first?.url { candidates.append(bonjourUrl) }
+        #if targetEnvironment(simulator)
+        candidates.append("http://127.0.0.1:8174")
+        #endif
+
+        var connectedStatus = TvRelayStatus(connected: false, peers: 0, version: "", debridCount: 0, indexerCount: 0)
+        var activeUrl: String?
+        for url in candidates {
+            let status = await client.fetchRelayStatus(relayUrl: url)
+            if status.connected {
+                connectedStatus = status
+                activeUrl = url
+                break
+            }
+        }
+        detectedLocalRelayUrl = activeUrl
+        relayStatus = connectedStatus
+        if connectedStatus.connected, let activeUrl {
+            libraryEntries = await client.fetchLibraryEntries(relayUrl: activeUrl)
+        } else {
+            libraryEntries = []
+        }
+    }
+
+    var effectiveRelayUrl: String? {
+        if !relayUrl.isEmpty { return relayUrl }
+        if let detectedLocalRelayUrl { return detectedLocalRelayUrl }
+        return relayDiscovery.discoveredRelays.first?.url
+    }
+
+    // MARK: Home 20 Curated Zero-Duplicate Shelves
+
+    func refreshHomeShelves(force: Bool) async {
+        if !force && !homeShelves.isEmpty { return }
+        homeRefreshTask?.cancel()
+        homeLoading = homeShelves.isEmpty
+        let relay = effectiveRelayUrl
+        let specs = TvShelfLogic.homeShelfSpecs
+
+        homeRefreshTask = Task {
+            var collected: [String: [TvCatalogItem]] = [:]
+            let batchSize = 4
+            for start in stride(from: 0, to: specs.count, by: batchSize) {
+                if Task.isCancelled { return }
+                let batch = Array(specs[start..<min(start + batchSize, specs.count)])
+                let results = await withTaskGroup(of: (String, [TvCatalogItem]).self) { group in
+                    for spec in batch {
+                        group.addTask { [client] in
+                            let items = await client.browseCatalog(
+                                relayUrl: relay,
+                                type: spec.type,
+                                list: spec.list,
+                                genre: spec.genre,
+                                skip: 0
+                            )
+                            return (spec.id, items)
+                        }
+                    }
+                    var batchOut: [(String, [TvCatalogItem])] = []
+                    for await pair in group {
+                        batchOut.append(pair)
+                    }
+                    return batchOut
+                }
+                for (id, items) in results {
+                    collected[id] = items
+                }
+                let rawShelves = specs.compactMap { spec -> TvCatalogShelf? in
+                    guard let items = collected[spec.id], !items.isEmpty else { return nil }
+                    return TvCatalogShelf(
+                        id: spec.id,
+                        title: spec.title,
+                        type: spec.type,
+                        list: spec.list,
+                        genre: spec.genre,
+                        items: items,
+                        hasMore: items.count >= 20,
+                        nextSkip: items.count
+                    )
+                }
+                self.homeShelves = TvShelfLogic.deduplicateShelves(rawShelves).filter { !$0.items.isEmpty }
+                self.homeLoading = false
+            }
+        }
+        await homeRefreshTask?.value
+    }
+
+    func loadMoreHomeShelf(_ shelfId: String) {
+        guard !loadingHomeShelfIds.contains(shelfId),
+              let idx = homeShelves.firstIndex(where: { $0.id == shelfId }) else { return }
+        let shelf = homeShelves[idx]
+        guard shelf.hasMore && !shelf.loadingMore else { return }
+        loadingHomeShelfIds.insert(shelfId)
+        homeShelves[idx].loadingMore = true
+        let relay = effectiveRelayUrl
+
+        Task {
+            defer { loadingHomeShelfIds.remove(shelfId) }
+            let incoming = await client.browseCatalog(
+                relayUrl: relay,
+                type: shelf.type,
+                list: shelf.list,
+                genre: shelf.genre,
+                skip: shelf.nextSkip
+            )
+            guard let curIdx = homeShelves.firstIndex(where: { $0.id == shelfId }) else { return }
+            let otherIds = Set(
+                homeShelves
+                    .filter { $0.id != shelfId }
+                    .flatMap { $0.items.map(TvShelfLogic.normalizedKey) }
+            )
+            let merged = TvShelfLogic.mergePageItems(
+                existing: homeShelves[curIdx].items,
+                incoming: incoming,
+                globalExcludedIds: otherIds
+            )
+            homeShelves[curIdx].items = merged
+            homeShelves[curIdx].loadingMore = false
+            homeShelves[curIdx].hasMore = !incoming.isEmpty && merged.count > shelf.items.count
+            homeShelves[curIdx].nextSkip = shelf.nextSkip + incoming.count
+        }
+    }
+
+    // MARK: Discover (16 Movie / 14 Series Shelves + 7-Column Infinite Grid)
+
+    var showDiscoverShelves: Bool {
+        discoverGenre.isEmpty && discoverList == "top"
+    }
+
+    func setDiscoverFilter(type: String? = nil, list: String? = nil, genre: String? = nil) {
+        if let type { discoverType = type }
+        if let list { discoverList = list }
+        if let genre { discoverGenre = genre }
+        Task { await refreshDiscover(force: true) }
+    }
+
+    func refreshDiscover(force: Bool) async {
+        if showDiscoverShelves {
+            await refreshDiscoverShelves(type: discoverType, force: force)
+        } else {
+            await refreshDiscoverGrid()
+        }
+    }
+
+    func refreshDiscoverShelves(type: String, force: Bool) async {
+        let existing = type == "series" ? discoverSeriesShelves : discoverMovieShelves
+        if !force && !existing.isEmpty { return }
+        discoverRefreshTask?.cancel()
+        let relay = effectiveRelayUrl
+        let specs = type == "series" ? TvShelfLogic.discoverSeriesShelfSpecs : TvShelfLogic.discoverMovieShelfSpecs
+
+        discoverRefreshTask = Task {
+            var collected: [String: [TvCatalogItem]] = [:]
+            for start in stride(from: 0, to: specs.count, by: 4) {
+                if Task.isCancelled { return }
+                let batch = Array(specs[start..<min(start + 4, specs.count)])
+                let results = await withTaskGroup(of: (String, [TvCatalogItem]).self) { group in
+                    for spec in batch {
+                        group.addTask { [client] in
+                            let items = await client.browseCatalog(
+                                relayUrl: relay,
+                                type: spec.type,
+                                list: spec.list,
+                                genre: spec.genre,
+                                skip: 0
+                            )
+                            return (spec.id, items)
+                        }
+                    }
+                    var out: [(String, [TvCatalogItem])] = []
+                    for await pair in group { out.append(pair) }
+                    return out
+                }
+                for (id, items) in results { collected[id] = items }
+                let raw = specs.compactMap { spec -> TvCatalogShelf? in
+                    guard let items = collected[spec.id], !items.isEmpty else { return nil }
+                    return TvCatalogShelf(
+                        id: spec.id,
+                        title: spec.title,
+                        type: spec.type,
+                        list: spec.list,
+                        genre: spec.genre,
+                        items: items,
+                        hasMore: items.count >= 20,
+                        nextSkip: items.count
+                    )
+                }
+                let deduped = TvShelfLogic.deduplicateShelves(raw).filter { !$0.items.isEmpty }
+                if type == "series" {
+                    self.discoverSeriesShelves = deduped
+                } else {
+                    self.discoverMovieShelves = deduped
+                }
+            }
+        }
+        await discoverRefreshTask?.value
+    }
+
+    func loadMoreDiscoverShelf(type: String, shelfId: String) {
+        guard !loadingDiscoverShelfIds.contains(shelfId) else { return }
+        let shelves = type == "series" ? discoverSeriesShelves : discoverMovieShelves
+        guard let idx = shelves.firstIndex(where: { $0.id == shelfId }) else { return }
+        let shelf = shelves[idx]
+        guard shelf.hasMore && !shelf.loadingMore else { return }
+        loadingDiscoverShelfIds.insert(shelfId)
+        if type == "series" {
+            discoverSeriesShelves[idx].loadingMore = true
+        } else {
+            discoverMovieShelves[idx].loadingMore = true
+        }
+        let relay = effectiveRelayUrl
+        Task {
+            defer { loadingDiscoverShelfIds.remove(shelfId) }
+            let incoming = await client.browseCatalog(
+                relayUrl: relay,
+                type: shelf.type,
+                list: shelf.list,
+                genre: shelf.genre,
+                skip: shelf.nextSkip
+            )
+            var current = type == "series" ? discoverSeriesShelves : discoverMovieShelves
+            guard let curIdx = current.firstIndex(where: { $0.id == shelfId }) else { return }
+            let otherIds = Set(current.filter { $0.id != shelfId }.flatMap { $0.items.map(TvShelfLogic.normalizedKey) })
+            let merged = TvShelfLogic.mergePageItems(existing: current[curIdx].items, incoming: incoming, globalExcludedIds: otherIds)
+            current[curIdx].items = merged
+            current[curIdx].loadingMore = false
+            current[curIdx].hasMore = !incoming.isEmpty && merged.count > shelf.items.count
+            current[curIdx].nextSkip = shelf.nextSkip + incoming.count
+            if type == "series" {
+                discoverSeriesShelves = current
+            } else {
+                discoverMovieShelves = current
+            }
+        }
+    }
+
+    func refreshDiscoverGrid() async {
+        discoverGridBusy = true
+        discoverGridSkip = 0
+        discoverGridHasMore = true
+        let items = await client.browseCatalog(
+            relayUrl: effectiveRelayUrl,
+            type: discoverType,
+            list: discoverList == "popular" ? "top" : discoverList,
+            genre: discoverGenre,
+            skip: 0
+        )
+        discoverGridItems = TvShelfLogic.mergePageItems(existing: [], incoming: items)
+        discoverGridSkip = items.count
+        discoverGridHasMore = items.count >= 20
+        discoverGridBusy = false
+    }
+
+    func loadMoreDiscoverGrid() {
+        guard !discoverGridBusy, !discoverGridLoadingMore, discoverGridHasMore else { return }
+        discoverGridLoadingMore = true
+        let skip = discoverGridSkip
+        let type = discoverType
+        let list = discoverList == "popular" ? "top" : discoverList
+        let genre = discoverGenre
+        let relay = effectiveRelayUrl
+        Task {
+            let incoming = await client.browseCatalog(relayUrl: relay, type: type, list: list, genre: genre, skip: skip)
+            let merged = TvShelfLogic.mergePageItems(existing: discoverGridItems, incoming: incoming)
+            discoverGridHasMore = !incoming.isEmpty && merged.count > discoverGridItems.count
+            discoverGridItems = merged
+            discoverGridSkip = skip + incoming.count
+            discoverGridLoadingMore = false
+        }
+    }
+
+    // MARK: Shelf Browse ("See All")
+
+    func openShelfBrowse(shelf: TvCatalogShelf) {
+        shelfBrowseTitle = shelf.title
+        shelfBrowseItems = shelf.items
+        shelfBrowseBusy = shelf.items.isEmpty
+        shelfBrowseLoadingMore = false
+        shelfBrowseHasMore = true
+        shelfBrowseMeta = (shelf.id, shelf.type, shelf.list, shelf.genre, shelf.nextSkip)
+        pushRoute(.shelfBrowse(shelfId: shelf.id, title: shelf.title, type: shelf.type, list: shelf.list, genre: shelf.genre))
+        if shelf.items.count < 40 {
+            loadMoreShelfBrowse()
+        }
+    }
+
+    func loadMoreShelfBrowse() {
+        guard !shelfBrowseLoadingMore, shelfBrowseHasMore else { return }
+        shelfBrowseLoadingMore = true
+        let meta = shelfBrowseMeta
+        let relay = effectiveRelayUrl
+        Task {
+            let incoming = await client.browseCatalog(
+                relayUrl: relay,
+                type: meta.type,
+                list: meta.list,
+                genre: meta.genre,
+                skip: meta.nextSkip
+            )
+            let merged = TvShelfLogic.mergePageItems(existing: shelfBrowseItems, incoming: incoming)
+            shelfBrowseHasMore = !incoming.isEmpty && merged.count > shelfBrowseItems.count
+            shelfBrowseItems = merged
+            shelfBrowseMeta.nextSkip = meta.nextSkip + incoming.count
+            shelfBrowseBusy = false
+            shelfBrowseLoadingMore = false
+        }
+    }
+
+    // MARK: Title Detail & Playback
+
+    func openTitleDetail(
+        item: TvCatalogItem,
+        initialSeason: Int? = nil,
+        initialEpisode: Int? = nil
+    ) {
+        detailData = nil
+        detailLoading = true
+        sourcesCandidates = []
+        pushRoute(
+            .titleDetail(
+                imdbId: item.imdbId,
+                type: item.type,
+                fallbackTitle: item.title,
+                year: item.year,
+                posterUrl: item.poster,
+                backdropUrl: item.backdrop,
+                initialSeason: initialSeason,
+                initialEpisode: initialEpisode
+            )
+        )
+        let relay = effectiveRelayUrl
+        Task {
+            let loaded = await client.fetchTitleDetail(relayUrl: relay, imdbId: item.imdbId, type: item.type)
+            detailData = loaded
+            detailLoading = false
+        }
+    }
+
+    func openSourcesPicker(
+        imdbId: String,
+        type: String,
+        title: String,
+        year: Int?,
+        season: Int?,
+        episode: Int?
+    ) {
+        showSourcesSheet = true
+        sourcesBusy = true
+        sourcesCandidates = []
+        let relay = effectiveRelayUrl
+        Task {
+            sourcesCandidates = await client.searchSources(
+                relayUrl: relay,
+                imdbId: imdbId,
+                type: type,
+                title: title,
+                year: year,
+                season: season,
+                episode: episode
+            )
+            sourcesBusy = false
+        }
+    }
+
+    func playCatalogTitle(
+        imdbId: String,
+        type: String,
+        title: String,
+        year: Int?,
+        season: Int?,
+        episode: Int?,
+        backdropUrl: String,
+        candidateId: String? = nil,
+        directStreamUrl: String? = nil,
+        providerOverride: String? = nil
+    ) {
+        let epSuffix = (season != nil && episode != nil)
+            ? String(format: "S%02dE%02d", season ?? 1, episode ?? 1)
+            : nil
+        let displayTitle = epSuffix.map { "\(title) \($0)" } ?? title
+        let recentId = "cat:\(imdbId)"
+        let resumeMs = recentlyWatched.first(where: { $0.id == recentId && $0.season == season && $0.episode == episode })?.positionMs ?? 0
+
+        if let direct = directStreamUrl, !direct.isEmpty {
+            startPlaybackSession(
+                TvPlaybackSession(
+                    recentWatchId: recentId,
+                    kind: "catalog",
+                    title: displayTitle,
+                    subtitle: [epSuffix, providerOverride].compactMap { $0 }.joined(separator: " · "),
+                    imdbId: imdbId,
+                    mediaType: type,
+                    year: year,
+                    season: season,
+                    episode: episode,
+                    provider: providerOverride ?? "Relay",
+                    streamUrl: direct,
+                    backdropUrl: backdropUrl,
+                    startPositionMs: resumeMs
+                )
+            )
+            return
+        }
+
+        // Check local library entry match first
+        if let local = libraryEntries.first(where: {
+            TvArtworkURL.extractImdbId($0.mediaId) == TvArtworkURL.extractImdbId(imdbId)
+                && (season == nil || $0.season == season)
+                && (episode == nil || $0.episode == episode)
+        }) {
+            playLibraryEntry(local)
+            return
+        }
+
+        playBusy = true
+        let relay = effectiveRelayUrl
+        Task {
+            defer { playBusy = false }
+            if let resolved = await client.resolveStreamPlay(
+                relayUrl: relay,
+                imdbId: imdbId,
+                type: type,
+                title: title,
+                year: year,
+                season: season,
+                episode: episode,
+                candidateId: candidateId
+            ) {
+                startPlaybackSession(
+                    TvPlaybackSession(
+                        recentWatchId: recentId,
+                        kind: "catalog",
+                        title: displayTitle,
+                        subtitle: [epSuffix, resolved.provider].compactMap { $0 }.joined(separator: " · "),
+                        imdbId: imdbId,
+                        mediaType: type,
+                        year: year,
+                        season: season,
+                        episode: episode,
+                        provider: resolved.provider,
+                        streamUrl: resolved.streamUrl,
+                        backdropUrl: backdropUrl,
+                        startPositionMs: resumeMs
+                    )
+                )
+            } else {
+                showToast("Connect a PearTube Relay in Account or Providers to stream this title.")
+            }
+        }
+    }
+
+    func playLibraryEntry(_ entry: TvLibraryEntry) {
+        let recentId = "lib:\(entry.key)"
+        let resumeMs = recentlyWatched.first(where: { $0.id == recentId })?.positionMs ?? 0
+        let imdb = TvArtworkURL.extractImdbId(entry.mediaId) ?? ""
+        startPlaybackSession(
+            TvPlaybackSession(
+                recentWatchId: recentId,
+                kind: "library",
+                title: entry.title,
+                subtitle: entry.episodeLabel.isEmpty ? entry.year : entry.episodeLabel,
+                imdbId: imdb,
+                mediaType: entry.isSeries ? "series" : "movie",
+                year: Int(entry.year),
+                season: entry.season,
+                episode: entry.episode,
+                provider: "Library",
+                streamUrl: entry.streamUrl,
+                backdropUrl: TvArtworkURL.backdropURL(rawUrl: nil, imdbOrId: imdb, relayUrl: effectiveRelayUrl),
+                startPositionMs: resumeMs
+            )
+        )
+    }
+
+    func startPlaybackSession(_ session: TvPlaybackSession) {
+        showSourcesSheet = false
+        recordRecentWatch(
+            TvRecentWatchItem(
+                id: session.recentWatchId,
+                kind: session.kind,
+                title: session.title,
+                subtitle: session.subtitle,
+                imdbId: session.imdbId,
+                mediaType: session.mediaType,
+                backdropUrl: session.backdropUrl,
+                year: session.year,
+                season: session.season,
+                episode: session.episode,
+                positionMs: session.startPositionMs,
+                durationMs: 0,
+                watchedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0)
+            )
+        )
+        activePlayback = session
+    }
+
+    func updatePlaybackProgress(session: TvPlaybackSession, positionMs: Int64, durationMs: Int64) {
+        recordRecentWatch(
+            TvRecentWatchItem(
+                id: session.recentWatchId,
+                kind: session.kind,
+                title: session.title,
+                subtitle: session.subtitle,
+                imdbId: session.imdbId,
+                mediaType: session.mediaType,
+                backdropUrl: session.backdropUrl,
+                year: session.year,
+                season: session.season,
+                episode: session.episode,
+                positionMs: max(0, positionMs),
+                durationMs: max(0, durationMs),
+                watchedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0)
+            )
+        )
+    }
+
+    func stopPlayback() {
+        activePlayback = nil
+    }
+
+    // MARK: Search & Search History
+
+    func submitSearch(_ rawQuery: String? = nil) {
+        let q = (rawQuery ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
+        searchQuery = q
+        searchTask?.cancel()
+        guard !q.isEmpty else {
+            searchResults = []
+            searchBusy = false
+            return
+        }
+        recordSearchHistory(q)
+        searchBusy = true
+        let relay = effectiveRelayUrl
+        searchTask = Task {
+            async let movies = client.browseCatalog(relayUrl: relay, type: "movie", list: "top", query: q)
+            async let series = client.browseCatalog(relayUrl: relay, type: "series", list: "top", query: q)
+            let combined = await (movies + series)
+            if !Task.isCancelled {
+                searchResults = TvShelfLogic.mergePageItems(existing: [], incoming: combined)
+                searchBusy = false
+            }
+        }
+    }
+
+    func clearSearchQuery() {
+        searchTask?.cancel()
+        searchQuery = ""
+        searchResults = []
+        searchBusy = false
+    }
+
+    func recordSearchHistory(_ rawQuery: String) {
+        let next = TvSearchHistoryLogic.record(existing: searchHistory, rawQuery: rawQuery)
+        if next != searchHistory {
+            searchHistory = next
+            saveSearchHistory(next)
+        }
+    }
+
+    func removeSearchHistory(_ query: String) {
+        let next = TvSearchHistoryLogic.remove(existing: searchHistory, query: query)
+        searchHistory = next
+        saveSearchHistory(next)
+    }
+
+    func clearSearchHistory() {
+        searchHistory = []
+        saveSearchHistory([])
+        showToast("Search history cleared")
+    }
+
+    // MARK: Extensive Watch History (200 items)
+
+    func recordRecentWatch(_ item: TvRecentWatchItem) {
+        let next = TvRecentWatchLogic.upsert(existing: recentlyWatched, incoming: item)
+        recentlyWatched = next
+        saveRecentlyWatched(next)
+    }
+
+    func removeRecentWatch(_ id: String) {
+        let next = TvRecentWatchLogic.remove(existing: recentlyWatched, id: id)
+        recentlyWatched = next
+        saveRecentlyWatched(next)
+    }
+
+    func clearRecentWatchHistory() {
+        recentlyWatched = []
+        saveRecentlyWatched([])
+        showToast("Watch history cleared")
+    }
+
+    func openWatchHistory() {
+        pushRoute(.watchHistory)
+    }
+
+    func openRecentWatch(_ item: TvRecentWatchItem) {
+        if item.kind == "library", let matched = libraryEntries.first(where: { $0.key == item.entryKey }) {
+            playLibraryEntry(matched)
+            return
+        }
+        if !item.imdbId.isEmpty {
+            let synthetic = TvCatalogItem(
+                id: "imdb:\(item.imdbId)",
+                imdbId: item.imdbId,
+                type: item.mediaType.lowercased() == "series" ? "series" : "movie",
+                title: item.title,
+                year: item.year,
+                backdrop: item.backdropUrl
+            )
+            openTitleDetail(item: synthetic, initialSeason: item.season, initialEpisode: item.episode)
+        }
+    }
+
+    // MARK: Disk Persistence
+
+    private var recentWatchFile: URL { storageDir.appendingPathComponent("recently-watched.json") }
+    private var searchHistoryFile: URL { storageDir.appendingPathComponent("search-history.json") }
+
+    private func loadRecentlyWatched() -> [TvRecentWatchItem] {
+        TvRecentWatchLogic.decodeJSON(try? Data(contentsOf: recentWatchFile))
+    }
+
+    private func saveRecentlyWatched(_ items: [TvRecentWatchItem]) {
+        guard let data = TvRecentWatchLogic.encodeJSON(items) else { return }
+        try? data.write(to: recentWatchFile, options: .atomic)
+    }
+
+    private func loadSearchHistory() -> [TvSearchHistoryEntry] {
+        TvSearchHistoryLogic.decodeJSON(try? Data(contentsOf: searchHistoryFile))
+    }
+
+    private func saveSearchHistory(_ items: [TvSearchHistoryEntry]) {
+        guard let data = TvSearchHistoryLogic.encodeJSON(items) else { return }
+        try? data.write(to: searchHistoryFile, options: .atomic)
+    }
+}

@@ -1,0 +1,444 @@
+import AVFoundation
+import SwiftUI
+import UIKit
+
+/// Hardware-accelerated full-screen tvOS AVPlayer surface with YouTube TV / Apple TV+ Quick-Seek Overlay,
+/// progressive Siri Remote step acceleration, live `Ends at` HUD, and Stream & Decoder Info sheet.
+struct TvPlayerView: View {
+    let session: TvPlaybackSession
+    @ObservedObject var clock: TvClockTicker
+    let onProgress: (Int64, Int64) -> Void
+    let onClose: (Int64, Int64) -> Void
+
+    @StateObject private var controller = TvPlayerController()
+    @State private var hudVisible = true
+    @State private var showInfoSheet = false
+    @State private var quickSeekDeltaMs: Int64 = 0
+    @State private var quickSeekTargetMs: Int64 = 0
+    @State private var quickSeekVisible = false
+    @State private var quickSeekTapCount = 0
+    @State private var quickSeekCommitTask: Task<Void, Never>?
+    @State private var hudAutoHideTask: Task<Void, Never>?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            TvAVPlayerLayerView(player: controller.player)
+                .ignoresSafeArea()
+
+            // Quick-Seek Overlay (shown when tapping Left/Right while full HUD is hidden)
+            if quickSeekVisible && !hudVisible {
+                VStack {
+                    Spacer()
+                    VStack(spacing: 14) {
+                        Text(TvClockLogic.formatSeekDelta(quickSeekDeltaMs))
+                            .font(.system(size: 32, weight: .heavy, design: .rounded))
+                            .foregroundStyle(TvColor.pearlInk)
+                            .padding(.horizontal, 26)
+                            .padding(.vertical, 10)
+                            .background(TvColor.pearl, in: Capsule())
+
+                        let dur = max(1, controller.durationMs)
+                        let frac = min(1.0, max(0.0, Double(quickSeekTargetMs) / Double(dur)))
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.white.opacity(0.24))
+                                Capsule()
+                                    .fill(TvColor.pearl)
+                                    .frame(width: max(12, geo.size.width * frac))
+                            }
+                        }
+                        .frame(height: 8)
+
+                        HStack {
+                            Text("\(TvClockLogic.formatClock(quickSeekTargetMs)) / \(TvClockLogic.formatClock(controller.durationMs))")
+                                .font(.system(size: 22, weight: .bold))
+                                .foregroundStyle(.white)
+                            Spacer()
+                            if let ends = clock.endsAtText(remainingMs: max(0, controller.durationMs - quickSeekTargetMs)) {
+                                Text(ends)
+                                    .font(.system(size: 22, weight: .semibold))
+                                    .foregroundStyle(TvColor.ink.opacity(0.9))
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 80)
+                    .padding(.bottom, 54)
+                }
+                .transition(.opacity)
+            }
+
+            // Full Translucent Apple TV+ Player HUD
+            if hudVisible {
+                VStack {
+                    // Top header bar
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(session.title)
+                                .font(.system(size: 36, weight: .heavy))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            if !controller.codecSummary.isEmpty {
+                                Text(controller.codecSummary)
+                                    .font(.system(size: 20, weight: .medium))
+                                    .foregroundStyle(TvColor.dim)
+                            }
+                        }
+                        Spacer()
+                        HStack(spacing: 18) {
+                            VStack(alignment: .trailing, spacing: 4) {
+                                Text(clock.wallClockText)
+                                    .font(.system(size: 26, weight: .bold))
+                                    .foregroundStyle(.white)
+                                if let ends = clock.endsAtText(remainingMs: max(0, controller.durationMs - controller.positionMs)) {
+                                    Text(ends)
+                                        .font(.system(size: 20, weight: .semibold))
+                                        .foregroundStyle(TvColor.ink.opacity(0.86))
+                                }
+                            }
+                            Text("STREAM · \(session.provider.uppercased())")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(TvColor.ink)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 8)
+                                .background(TvColor.surface.opacity(0.76), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+                        }
+                    }
+                    .padding(.horizontal, 80)
+                    .padding(.top, 46)
+
+                    Spacer()
+
+                    // Bottom timeline + transport & secondary controls
+                    VStack(spacing: 18) {
+                        let dur = max(1, controller.durationMs)
+                        let frac = min(1.0, max(0.0, Double(controller.positionMs) / Double(dur)))
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.white.opacity(0.22))
+                                Capsule()
+                                    .fill(TvColor.pearl)
+                                    .frame(width: max(8, geo.size.width * frac))
+                            }
+                        }
+                        .frame(height: 8)
+
+                        HStack {
+                            Text("\(TvClockLogic.formatClock(controller.positionMs)) / \(TvClockLogic.formatClock(controller.durationMs))")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(.white)
+                            Spacer()
+                            let remaining = max(0, controller.durationMs - controller.positionMs)
+                            Text("-\(TvClockLogic.formatClock(remaining))")
+                                .font(.system(size: 22, weight: .medium))
+                                .foregroundStyle(TvColor.dim)
+                        }
+
+                        HStack(spacing: 16) {
+                            Button(controller.isPlaying ? "Pause" : "Play") {
+                                controller.togglePlayPause()
+                                scheduleHudAutoHide()
+                            }
+                            .buttonStyle(TvActionPillButtonStyle(primary: true, compact: true))
+
+                            Button("-10s") {
+                                controller.seekBy(deltaMs: -10_000)
+                                scheduleHudAutoHide()
+                            }
+                            .buttonStyle(TvActionPillButtonStyle(compact: true))
+
+                            Button("+10s") {
+                                controller.seekBy(deltaMs: 10_000)
+                                scheduleHudAutoHide()
+                            }
+                            .buttonStyle(TvActionPillButtonStyle(compact: true))
+
+                            Spacer()
+
+                            Button("Info") {
+                                showInfoSheet = true
+                            }
+                            .buttonStyle(TvActionPillButtonStyle(compact: true))
+
+                            Button("Stop") {
+                                closePlayer()
+                            }
+                            .buttonStyle(TvActionPillButtonStyle(compact: true))
+                        }
+                    }
+                    .padding(.horizontal, 80)
+                    .padding(.bottom, 48)
+                }
+                .background(
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.black.opacity(0.72), location: 0.0),
+                            .init(color: .clear, location: 0.28),
+                            .init(color: .clear, location: 0.65),
+                            .init(color: Color.black.opacity(0.84), location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea()
+                )
+            }
+
+            if showInfoSheet {
+                TvPlayerInfoOverlay(
+                    session: session,
+                    controller: controller,
+                    onDismiss: { showInfoSheet = false }
+                )
+            }
+        }
+        .focusable(!hudVisible && !showInfoSheet)
+        .onMoveCommand { direction in
+            guard !hudVisible && !showInfoSheet else { return }
+            switch direction {
+            case .right:
+                triggerQuickSeek(forward: true)
+            case .left:
+                triggerQuickSeek(forward: false)
+            case .down, .up:
+                commitQuickSeekNow()
+                hudVisible = true
+                scheduleHudAutoHide()
+            @unknown default:
+                break
+            }
+        }
+        .onPlayPauseCommand {
+            if quickSeekVisible {
+                commitQuickSeekNow()
+            } else {
+                controller.togglePlayPause()
+                hudVisible = true
+                scheduleHudAutoHide()
+            }
+        }
+        .onExitCommand {
+            if showInfoSheet {
+                showInfoSheet = false
+            } else if quickSeekVisible {
+                quickSeekCommitTask?.cancel()
+                quickSeekVisible = false
+                quickSeekDeltaMs = 0
+                quickSeekTapCount = 0
+            } else if hudVisible {
+                hudVisible = false
+            } else {
+                closePlayer()
+            }
+        }
+        .onAppear {
+            controller.open(urlString: session.streamUrl, startPositionMs: session.startPositionMs) { pos, dur in
+                onProgress(pos, dur)
+            }
+            scheduleHudAutoHide()
+        }
+        .onDisappear {
+            quickSeekCommitTask?.cancel()
+            hudAutoHideTask?.cancel()
+            controller.stop()
+        }
+    }
+
+    private func triggerQuickSeek(forward: Bool) {
+        let basePos = quickSeekVisible ? quickSeekTargetMs : controller.positionMs
+        let step = TvClockLogic.seekStepMs(repeatCount: quickSeekTapCount)
+        let signedStep = forward ? step : -step
+        let clamped = max(0, min(max(controller.durationMs, basePos), basePos + signedStep))
+        quickSeekTargetMs = clamped
+        quickSeekDeltaMs = clamped - controller.positionMs
+        quickSeekTapCount += 1
+        quickSeekVisible = true
+
+        quickSeekCommitTask?.cancel()
+        quickSeekCommitTask = Task {
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            if !Task.isCancelled {
+                commitQuickSeekNow()
+            }
+        }
+    }
+
+    private func commitQuickSeekNow() {
+        quickSeekCommitTask?.cancel()
+        guard quickSeekVisible else { return }
+        let target = quickSeekTargetMs
+        quickSeekVisible = false
+        quickSeekDeltaMs = 0
+        quickSeekTapCount = 0
+        controller.seekTo(positionMs: target)
+    }
+
+    private func scheduleHudAutoHide() {
+        hudAutoHideTask?.cancel()
+        hudAutoHideTask = Task {
+            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            if !Task.isCancelled && controller.isPlaying && !showInfoSheet {
+                hudVisible = false
+            }
+        }
+    }
+
+    private func closePlayer() {
+        let pos = controller.positionMs
+        let dur = controller.durationMs
+        controller.stop()
+        onClose(pos, dur)
+    }
+}
+
+private struct TvPlayerInfoOverlay: View {
+    let session: TvPlaybackSession
+    @ObservedObject var controller: TvPlayerController
+    let onDismiss: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.75).ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 20) {
+                HStack {
+                    Text("Stream & Decoder Info")
+                        .font(.system(size: 32, weight: .bold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Button("Close", action: onDismiss)
+                        .buttonStyle(TvActionPillButtonStyle(compact: true))
+                }
+                infoRow("Title", session.title)
+                infoRow("Picture", controller.resolutionText.isEmpty ? "Hardware VideoToolbox" : controller.resolutionText)
+                infoRow("Decoder", "AVPlayer · Hardware Accelerated")
+                infoRow("Source", "STREAM · \(session.provider.uppercased())")
+                infoRow("Position", "\(TvClockLogic.formatClock(controller.positionMs)) / \(TvClockLogic.formatClock(controller.durationMs))")
+            }
+            .padding(40)
+            .frame(maxWidth: 880)
+            .background(TvColor.surface.opacity(0.96), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1.5))
+        }
+        .onExitCommand(perform: onDismiss)
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 22, weight: .medium))
+                .foregroundStyle(TvColor.dim)
+            Spacer()
+            Text(value)
+                .font(.system(size: 22, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+    }
+}
+
+// MARK: - AVPlayer Controller & Layer Bridge
+
+@MainActor
+final class TvPlayerController: ObservableObject {
+    let player = AVPlayer()
+    @Published var isPlaying = false
+    @Published var positionMs: Int64 = 0
+    @Published var durationMs: Int64 = 0
+    @Published var resolutionText: String = ""
+    @Published var codecSummary: String = ""
+
+    private var timeObserver: Any?
+    private var tickCount = 0
+
+    func open(urlString: String, startPositionMs: Int64, onPeriodicProgress: @escaping (Int64, Int64) -> Void) {
+        guard let url = URL(string: urlString) else { return }
+        let item = AVPlayerItem(url: url)
+        player.replaceCurrentItem(with: item)
+        if startPositionMs > 0 {
+            let target = CMTime(value: startPositionMs, timescale: 1000)
+            player.seek(to: target)
+        }
+        player.play()
+        isPlaying = true
+
+        let interval = CMTime(value: 500, timescale: 1000)
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor in
+                guard let self else { return }
+                let posSec = time.seconds.isFinite ? max(0, time.seconds) : 0
+                self.positionMs = Int64(posSec * 1000.0)
+                if let dur = self.player.currentItem?.duration, dur.seconds.isFinite && dur.seconds > 0 {
+                    self.durationMs = Int64(dur.seconds * 1000.0)
+                }
+                if let size = self.player.currentItem?.presentationSize, size.width > 0 && size.height > 0 {
+                    let text = "\(Int(size.width)) × \(Int(size.height))"
+                    if self.resolutionText != text {
+                        self.resolutionText = text
+                        self.codecSummary = "\(text) · AVPlayer Hardware"
+                    }
+                }
+                self.isPlaying = self.player.rate > 0.01
+                self.tickCount += 1
+                if self.tickCount % 16 == 0 && self.positionMs > 0 {
+                    onPeriodicProgress(self.positionMs, self.durationMs)
+                }
+            }
+        }
+    }
+
+    func togglePlayPause() {
+        if player.rate > 0.01 {
+            player.pause()
+            isPlaying = false
+        } else {
+            player.play()
+            isPlaying = true
+        }
+    }
+
+    func seekTo(positionMs target: Int64) {
+        let clamped = max(0, target)
+        positionMs = clamped
+        player.seek(to: CMTime(value: clamped, timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    func seekBy(deltaMs: Int64) {
+        let target = max(0, min(durationMs > 0 ? durationMs : positionMs + deltaMs, positionMs + deltaMs))
+        seekTo(positionMs: target)
+    }
+
+    func stop() {
+        if let obs = timeObserver {
+            player.removeTimeObserver(obs)
+            timeObserver = nil
+        }
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        isPlaying = false
+    }
+}
+
+private struct TvAVPlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+
+    func makeUIView(context: Context) -> PlayerContainerView {
+        let view = PlayerContainerView()
+        view.playerLayer.player = player
+        view.playerLayer.videoGravity = .resizeAspect
+        return view
+    }
+
+    func updateUIView(_ uiView: PlayerContainerView, context: Context) {
+        uiView.playerLayer.player = player
+    }
+
+    final class PlayerContainerView: UIView {
+        override static var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer {
+            // swiftlint:disable:next force_cast
+            (layer as? AVPlayerLayer) ?? AVPlayerLayer()
+        }
+    }
+}

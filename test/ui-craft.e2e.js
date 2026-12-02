@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -229,10 +229,12 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     await node.append(ep2)
 
     const settings = createSettings(storage, { PEARTUBE_LAN: '0', PEARTUBE_TOKEN: TOKEN })
+    let statusOverride = null
     apiSrv = createApi({
       node,
       token: TOKEN,
       settings,
+      extraStatus: () => statusOverride || {},
       cast: { status: () => ({ receivers: [], active: null }) },
       chromecast: { devices: () => [], status: () => ({ active: null }) },
       external: { getConfig: () => ({ capabilities: { ready: false }, providers: [], indexers: [] }) },
@@ -246,24 +248,33 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     browser = await launchBrowser()
     const { send, evaluate, waitFor, issues } = browser
 
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] })
     await send('Page.navigate', { url: base + '/#listen' })
     await waitFor(`document.readyState === 'complete' && !!$('authForm')`, 'page loaded')
     await evaluate(`localStorage.setItem('peartube.token', ${JSON.stringify(TOKEN)}); location.reload(); true`)
     await waitFor(`document.body?.classList.contains('loaded') && document.querySelectorAll('#albums .album-card').length === 1`, 'album card rendered on Listen')
 
-    // 1. Optical Frame styling & zero resting corner play buttons on album cards
-    const frameCheck = await evaluate(`(() => {
+    // 1. Optical Frame styling & zero resting corner play buttons on album cards (both dark & light color schemes)
+    const readSleeveFrame = () => evaluate(`(() => {
       const sleeve = document.querySelector('#albums .album-card .sleeve')
       const shadow = getComputedStyle(sleeve).boxShadow
       const afterShadow = getComputedStyle(sleeve, '::after').boxShadow
       const cornerPlays = document.querySelectorAll('#albums .album-card .album-play').length
       return { shadow, afterShadow, cornerPlays }
     })()`)
+    const frameCheck = await readSleeveFrame()
     assert.equal(frameCheck.cornerPlays, 0, 'no resting corner play badges on album cards')
     assert.ok(
       frameCheck.shadow.includes('140, 145, 160') || frameCheck.afterShadow.includes('140, 145, 160'),
       'optical hairline frame present on album sleeve: ' + JSON.stringify(frameCheck)
     )
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] })
+    const lightFrameCheck = await readSleeveFrame()
+    assert.ok(
+      lightFrameCheck.shadow.includes('13, 16, 22') || lightFrameCheck.afterShadow.includes('13, 16, 22'),
+      'light optical hairline frame present on album sleeve: ' + JSON.stringify(lightFrameCheck)
+    )
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] })
 
     // Open album detail page
     await evaluate(`document.querySelector('#albums .album-card .album-open').click(); true`)
@@ -362,7 +373,268 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     await evaluate(`$('spoilerBlurBtn').click(); true`)
     await waitFor(`$('spoilerBlurBtn')?.getAttribute('aria-pressed') === 'true' && document.querySelectorAll('#detail .spoiler-row').length === 2`, 'unwatched episodes blurred when spoiler pill toggled')
 
-    // 5. Zero uncaught page errors or console errors
+    const shotsDir = process.env.PEARTUBE_CRAFT_SHOTS_DIR
+    if (shotsDir) mkdirSync(shotsDir, { recursive: true })
+    const saveShot = async name => {
+      if (!shotsDir) return
+      const { data } = await send('Page.captureScreenshot', { format: 'png' })
+      writeFileSync(join(shotsDir, name), Buffer.from(data, 'base64'))
+    }
+
+    // 5. Work item A: Top bar keeps #srcInput visible, usable, and inside the window across middle widths (701–1099 px),
+    // both in the plain bar and with status pills showing (offline, read-only, restart needed, active add), on Home and Search.
+    await evaluate(`location.hash = '#home'; true`)
+    await waitFor(`!$('tab-home').hidden`, 'back on Home before middle-width check')
+    const measureBar = () => evaluate(`(() => {
+      const input = $('srcInput')
+      const rooms = document.querySelector('.rooms')
+      const netPill = $('netPill')
+      const moreBtn = $('moreBtn')
+      const pills = $('pills')
+      const top = document.querySelector('.bar')
+      const spark = document.querySelector('.net-pill-spark')
+      const r = input.getBoundingClientRect()
+      const rr = rooms.getBoundingClientRect()
+      const nr = netPill.getBoundingClientRect()
+      const mr = moreBtn.getBoundingClientRect()
+      const pr = pills.getBoundingClientRect()
+      const tr = top.getBoundingClientRect()
+      return {
+        visible: input.offsetParent !== null,
+        testId: input.dataset.testid || '',
+        left: r.left,
+        right: r.right,
+        width: r.width,
+        roomsRight: rr.right,
+        netPillLeft: nr.left,
+        moreRight: mr.right,
+        pillsRight: pr.right,
+        pillsVisible: pills.offsetParent !== null,
+        sparkDisplay: getComputedStyle(spark).display,
+        barHeight: tr.height,
+        overflowX: document.documentElement.scrollWidth - window.innerWidth
+      }
+    })()`)
+
+    for (const width of [701, 760, 768, 820, 860, 861, 900, 1099]) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height: 720, deviceScaleFactor: 1, mobile: false })
+      await waitFor(`window.innerWidth === ${width}`, `viewport resized to ${width}px`)
+      const bar = await measureBar()
+      assert.equal(bar.visible, true, `#srcInput must stay visible at ${width}px`)
+      assert.equal(bar.testId, 'search.field', '#srcInput carries data-testid="search.field"')
+      assert.equal(bar.sparkDisplay, 'none', `.net-pill-spark hidden at ${width}px`)
+      assert.ok(bar.width >= 120, `#srcInput must stay usable (>= 120px wide) at ${width}px, got ${bar.width}`)
+      assert.ok(bar.left >= bar.roomsRight - 1 && bar.right <= bar.netPillLeft + 1, `#srcInput must sit between rooms and #netPill at ${width}px: ${JSON.stringify(bar)}`)
+      assert.ok(bar.moreRight <= width + 0.5 && bar.overflowX <= 0, `top bar must stay inside window at ${width}px: ${JSON.stringify(bar)}`)
+      assert.ok(bar.barHeight <= 72, `plain top bar must remain a single row at ${width}px, got height ${bar.barHeight}`)
+      if (width === 900) await saveShot('middle-width-900.png')
+    }
+
+    // Pause the page's 4 s background poll timer so deterministic refresh() calls never race with it during
+    // the status-pill and /v1/status P2P statistics checks.
+    await evaluate(`for (let i = 1, max = setInterval(() => {}, 99999); i <= max; i++) clearInterval(i); true`)
+
+    // Draw all four real status-pill states through the page's own renderPills() (with 128 peers from GET /v1/status).
+    statusOverride = { peers: 128, routes: { lan: { peers: 8 }, public: { peers: 112 }, private: { peers: 8 } } }
+    await evaluate('refresh()')
+    await waitFor(`$('netPillPeers')?.textContent === '128 peers'`, '128 peers loaded from GET /v1/status')
+    const pillCases = [
+      { name: 'offline', expect: 'The relay cannot be reached', setup: 'S.offline = true; S.jobs = []; S.settings = null; needsToken = false; token = tok' },
+      { name: 'adding', expect: 'Adding 45%', setup: 'S.offline = false; S.jobs = [{ plugin: "soulseek", status: "transferring", bytes: 45, total: 100 }]; S.settings = null; needsToken = false; token = tok' },
+      { name: 'restart', expect: 'Restart to apply 1 change', setup: 'S.offline = false; S.jobs = []; S.settings = { restartNeeded: ["lan"] }; needsToken = false; token = tok' },
+      { name: 'readonly', expect: 'Read-only until you sign in', setup: 'S.offline = false; S.jobs = []; S.settings = null; needsToken = true; token = ""' },
+      { name: 'combined', expect: 'Adding 45%', setup: 'S.offline = false; S.jobs = [{ plugin: "soulseek", status: "transferring", bytes: 45, total: 100 }]; S.settings = { restartNeeded: ["lan"] }; needsToken = false; token = tok' }
+    ]
+    for (const route of ['#home', '#search']) {
+      await evaluate(`location.hash = ${JSON.stringify(route)}; true`)
+      await waitFor(route === '#home' ? `!$('tab-home').hidden` : `!$('tab-search').hidden`, `opened ${route} for status-pill check`)
+      for (const width of [701, 768, 820, 861, 900]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height: 720, deviceScaleFactor: 1, mobile: false })
+        await waitFor(`window.innerWidth === ${width}`, `viewport ${width}px on ${route} with status pill`)
+        for (const pc of pillCases) {
+          const bar = await evaluate(`(() => {
+            const prev = { offline: S.offline, jobs: S.jobs, settings: S.settings, needsToken, token }
+            const tok = prev.token
+            try {
+              ${pc.setup}
+              renderPills()
+              const input = $('srcInput')
+              const moreBtn = $('moreBtn')
+              const pills = $('pills')
+              const r = input.getBoundingClientRect()
+              const mr = moreBtn.getBoundingClientRect()
+              const pr = pills.getBoundingClientRect()
+              return {
+                visible: input.offsetParent !== null,
+                width: r.width,
+                moreRight: mr.right,
+                pillsRight: pr.right,
+                pillsVisible: pills.offsetParent !== null,
+                pillsText: pills.textContent || '',
+                overflowX: document.documentElement.scrollWidth - window.innerWidth
+              }
+            } finally {
+              S.offline = prev.offline; S.jobs = prev.jobs; S.settings = prev.settings
+              needsToken = prev.needsToken; token = prev.token
+              renderPills()
+            }
+          })()`)
+          assert.equal(bar.visible, true, `#srcInput visible on ${route} (${pc.name}) at ${width}px`)
+          assert.equal(bar.pillsVisible, true, `status pill (${pc.name}) visible on ${route} at ${width}px`)
+          assert.ok(bar.pillsText.includes(pc.expect), `renderPills() drew ${pc.name} pill on ${route} at ${width}px: ${bar.pillsText}`)
+          assert.ok(bar.width >= 120, `#srcInput usable (>= 120px) on ${route} (${pc.name}) at ${width}px, got ${bar.width}`)
+          assert.ok(bar.moreRight <= width + 0.5, `#moreBtn stays on-screen on ${route} (${pc.name}) at ${width}px: ${JSON.stringify(bar)}`)
+          assert.ok(bar.pillsRight <= width + 0.5 && bar.overflowX <= 0, `no sideways overflow on ${route} (${pc.name}) at ${width}px: ${JSON.stringify(bar)}`)
+        }
+      }
+    }
+    statusOverride = null
+    await evaluate(`location.hash = '#home'; refresh()`)
+    await waitFor(`!$('tab-home').hidden && $('netPillPeers')?.textContent === '0 peers'`, 'restored Home after status-pill check')
+
+    // Verify #srcInput is actively usable at 900 px via a real pointer click and real keyboard input
+    await send('Emulation.setDeviceMetricsOverride', { width: 900, height: 720, deviceScaleFactor: 1, mobile: false })
+    await waitFor(`window.innerWidth === 900`, 'viewport 900px for typing check')
+    const box = await evaluate(`(() => { const r = $('srcInput').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 })
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 })
+    for (const ch of 'First Light') {
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', text: ch, unmodifiedText: ch, key: ch })
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch })
+    }
+    await waitFor(`!$('tab-search').hidden && $('findLib').textContent.includes('First Light')`, 'typing real keys into middle-width #srcInput filters the library')
+    for (let i = 0; i < 'First Light'.length; i++) {
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 })
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 })
+    }
+    await waitFor(`$('srcInput').value === ''`, 'clearing #srcInput with Backspace')
+
+    // 6. Work item B: P2P statistics v1 ("Connections, not locations") alongside existing Globe/Swarm/Flow views on #sharing
+    await send('Emulation.setDeviceMetricsOverride', { width: 1200, height: 980, deviceScaleFactor: 1, mobile: false })
+    await evaluate(`$('netPill').click(); true`)
+    await waitFor(`!$('tab-sharing').hidden && !!$('p2pStats') && !!document.querySelector('#netSection canvas.net-canvas')`, 'P2P statistics v1 panel and Globe view rendered on #sharing')
+
+    const stats = await evaluate(`(() => {
+      const panel = $('p2pStats')
+      const section = $('netSection')
+      const bands = [...panel.querySelectorAll('.p2p-band')].map(el => ({ route: el.dataset.route, text: el.textContent }))
+      const views = [...section.querySelectorAll('.net-head .seg-btn')].map(el => el.textContent.trim())
+      const sparkLines = panel.querySelectorAll('#p2pSpark path.line').length
+      const meter = $('p2pMeter')
+      return {
+        text: section.textContent,
+        canvases: section.querySelectorAll('canvas.net-canvas').length,
+        hasNetCards: Boolean(section.querySelector('.net-cards')),
+        views,
+        bands,
+        sparkLines,
+        hasMeter: Boolean(meter && meter.querySelector('.give') && meter.querySelector('.take')),
+        peersText: $('p2pPeersText')?.textContent || '',
+        downRate: $('p2pDownRate')?.textContent || '',
+        upRate: $('p2pUpRate')?.textContent || '',
+        rxTotal: $('p2pRxTotal')?.textContent || '',
+        txTotal: $('p2pTxTotal')?.textContent || ''
+      }
+    })()`)
+    assert.equal(stats.canvases, 1, 'existing Globe canvas view remains rendered alongside P2P statistics v1')
+    assert.equal(stats.hasNetCards, true, 'existing Network sparkline/reciprocity/route cards remain intact')
+    assert.deepEqual(stats.views, ['Globe', 'Swarm', 'Flow'], 'Globe, Swarm, and Flow view switcher preserved')
+    assert.ok(stats.text.includes('Connections, not locations'), 'panel shows Connections, not locations')
+    assert.ok(stats.peersText.includes('peer'), 'panel shows connected peer count: ' + stats.peersText)
+    assert.ok(stats.downRate.length > 0 && stats.upRate.length > 0, 'panel shows receive and share rates')
+    assert.ok(stats.rxTotal.includes('total') && stats.txTotal.includes('total'), 'panel shows receive and share byte totals')
+    assert.equal(stats.sparkLines, 2, 'speed line SVG renders both Receiving and Sharing series')
+    assert.equal(stats.hasMeter, true, 'give-and-take meter renders send and receive segments')
+    assert.deepEqual(stats.bands.map(b => b.route), ['lan', 'public', 'private'], 'route bands cover LAN, public, and private')
+    assert.ok(stats.bands[0].text.includes('Home network') && stats.bands[1].text.includes('Internet') && stats.bands[2].text.includes('Private route'), 'route bands show plain names')
+
+    // Drive P2P statistics v1 through the real GET /v1/status endpoint (via extraStatus + refresh()), zero S.status writes
+    await evaluate(`p2pHist.down.length = 0; p2pHist.up.length = 0; p2pHist.ts.length = 0; netHist.down.length = 0; netHist.up.length = 0; true`)
+    const statusSamples = [
+      { peers: 6, lanPeers: 2, downBps: 420_000, upBps: 180_000, rxBytes: 42_000_000, txBytes: 50_000_000 },
+      { peers: 6, lanPeers: 2, downBps: 1_250_000, upBps: 640_000, rxBytes: 96_000_000, txBytes: 112_000_000 },
+      { peers: 6, lanPeers: 2, downBps: 980_000, upBps: 920_000, rxBytes: 140_000_000, txBytes: 180_000_000 },
+      {
+        peers: 6,
+        lanPeers: 2,
+        downBps: 1_840_000,
+        upBps: 1_120_000,
+        rxBytes: 184_000_000,
+        txBytes: 248_000_000,
+        cachedBytes: 512_000_000,
+        cacheMaxBytes: 4_000_000_000,
+        reciprocity: { ratio: 1.35 },
+        routes: {
+          lan: { peers: 2, downBps: 1_100_000, upBps: 720_000, rxBytes: 112_000_000, txBytes: 164_000_000 },
+          public: { peers: 3, downBps: 620_000, upBps: 340_000, rxBytes: 60_000_000, txBytes: 72_000_000 },
+          private: { peers: 1, downBps: 120_000, upBps: 60_000, rxBytes: 12_000_000, txBytes: 12_000_000 }
+        }
+      }
+    ]
+    for (const s of statusSamples) {
+      statusOverride = s
+      await evaluate('refresh()')
+    }
+    const activeStats = await evaluate(`(() => {
+      const lineDs = [...document.querySelectorAll('#p2pSpark path.line')].map(el => el.getAttribute('d') || '')
+      return {
+        peersText: $('p2pPeersText').textContent,
+        pillPeers: $('netPillPeers').textContent,
+        pillTitle: $('netPill').title,
+        downRate: $('p2pDownRate').textContent,
+        rxTotal: $('p2pRxTotal').textContent,
+        upRate: $('p2pUpRate').textContent,
+        txTotal: $('p2pTxTotal').textContent,
+        peak: $('p2pPeak').textContent,
+        span: $('p2pSpan').textContent,
+        kept: $('p2pKept').textContent,
+        ratio: $('p2pRatio').textContent,
+        meterKey: $('p2pMeterKey').textContent,
+        giveW: document.querySelector('#p2pMeter .give').style.width,
+        takeW: document.querySelector('#p2pMeter .take').style.width,
+        lineDs,
+        bandPeers: [...document.querySelectorAll('#p2pStats .p2p-band-peers')].map(el => el.textContent),
+        bandBars: [...document.querySelectorAll('#p2pStats .p2p-band-bar i')].map(el => parseFloat(el.style.width) || 0),
+        bandRates: [...document.querySelectorAll('#p2pStats .p2p-band-rate')].map(el => el.textContent),
+        bandBytes: [...document.querySelectorAll('#p2pStats .p2p-band-bytes')].map(el => el.textContent)
+      }
+    })()`)
+    assert.equal(activeStats.peersText, '6 peers connected', 'panel reflects live connected peer total from GET /v1/status')
+    assert.equal(activeStats.pillPeers, '6 peers', 'top bar pill reflects live peer total from GET /v1/status')
+    assert.equal(activeStats.pillTitle, 'Network and sharing', '#netPill keeps its original static title')
+    assert.equal(activeStats.downRate, '1.8 MB/s', 'Receiving rate matches status.downBps')
+    assert.equal(activeStats.rxTotal, '184.0 MB total', 'Receiving total matches status.rxBytes')
+    assert.equal(activeStats.upRate, '1.1 MB/s', 'Sharing rate matches status.upBps')
+    assert.equal(activeStats.txTotal, '248.0 MB total', 'Sharing total matches status.txBytes')
+    assert.equal(activeStats.peak, 'Peak 1.8 MB/s', 'Peak speed matches highest sample')
+    assert.ok(activeStats.span === '4 samples' || /^Last \d+ s$/.test(activeStats.span), 'Speed caption reflects real sample count/span: ' + activeStats.span)
+    assert.equal(activeStats.kept, 'Kept 512.0 MB of 4.0 GB', 'Kept line matches cached/max bytes')
+    assert.equal(activeStats.ratio, '1.35x', 'give-and-take ratio renders cleanly')
+    assert.ok(activeStats.meterKey.includes('Shared 248.0 MB') && activeStats.meterKey.includes('Received 184.0 MB'), 'meter key renders Shared and Received totals')
+    assert.ok(parseFloat(activeStats.giveW) > 50 && parseFloat(activeStats.takeW) > 30, 'give-and-take meter reflects send/receive balance: ' + JSON.stringify(activeStats))
+    assert.ok(activeStats.lineDs.every(d => d.startsWith('M') && new Set(d.split(/[ML]/).filter(Boolean).map(p => p.split(' ')[1])).size >= 3), 'both speed sparkline paths plot varying sample points: ' + JSON.stringify(activeStats.lineDs))
+    assert.deepEqual(activeStats.bandPeers, ['2 peers', '3 peers', '1 peer'], 'route bands display per-band peer counts')
+    assert.ok(activeStats.bandBars[1] > activeStats.bandBars[0] && activeStats.bandBars[0] > activeStats.bandBars[2] && activeStats.bandBars[2] > 0, 'route band bars reflect peer proportions: ' + JSON.stringify(activeStats.bandBars))
+    assert.ok(activeStats.bandRates[0].includes('1.1 MB/s') && activeStats.bandBytes[0].includes('112.0 MB'), 'route band renders per-band rate and byte totals')
+
+    // Hidden-tab pause guard & separate history caps (existing sparklines stay 40; P2P panel caps at 75)
+    const spanAndCaps = await evaluate(`(() => {
+      const now = Date.now()
+      p2pHist.ts = [now - 3_600_000, now - 8000, now - 4000, now]
+      const afterHiddenTab = p2pHistSpanLabel()
+      p2pHist.ts = Array.from({ length: 46 }, (_, i) => now - (45 - i) * 4000)
+      const contiguous3Min = p2pHistSpanLabel()
+      for (let i = 0; i < 85; i++) recordNetSample({ downBps: 1000 * i, upBps: 500 * i })
+      return { afterHiddenTab, contiguous3Min, oldCap: netHist.down.length, p2pCap: p2pHist.down.length }
+    })()`)
+    assert.equal(spanAndCaps.afterHiddenTab, '4 samples', 'hidden-tab gap describes sample count instead of misleading Last 60 min')
+    assert.equal(spanAndCaps.contiguous3Min, 'Last 3 min', 'contiguous 4 s samples show measured elapsed span')
+    assert.equal(spanAndCaps.oldCap, 40, 'existing network sparkline history stays capped at 40 samples')
+    assert.equal(spanAndCaps.p2pCap, 75, 'P2P statistics panel history caps at 75 samples')
+    statusOverride = null
+    await saveShot('p2p-stats-v1.png')
+
+    // 7. Zero uncaught page errors or console errors
     assert.deepEqual(issues, [], 'zero uncaught page or console errors')
   } finally {
     if (browser) await browser.close()

@@ -102,6 +102,9 @@ jobs:
       - run: node --test --test-name-pattern='one library' test/ui.e2e.js
         env:
           PUPPETEER_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
+      - run: node test/ui-craft.e2e.js
+        env:
+          PUPPETEER_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

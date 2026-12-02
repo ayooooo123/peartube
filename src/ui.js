@@ -45,8 +45,8 @@ export const page = `<!doctype html>
   /* ==== Places: the top bar with the rooms and the search field; on a narrow screen the rooms are the row at the
      bottom. One nav element per group serves both layouts. No blur and no shadow on the page's own chrome.
      Each width range gives up one more thing (design/unified-library.md, section 2): 1399 px folds the relay's
-     pages into More, 1099 px drops the words of PearTube and Add, 820 px turns the field into a button, and 700 px
-     moves the rooms to the bottom. ==== */
+     pages into More, 1099 px drops the words of PearTube and Add and tightens spacing so the search field stays
+     visible and usable down to 701 px, and 700 px moves the rooms to the bottom. ==== */
   :root { --nav-h: 0px; }
   .top { position: sticky; top: 0; z-index: 20; background: var(--bg); border-bottom: 1px solid var(--line); }
   @media (min-width: 701px) { .top { background: color-mix(in srgb, var(--bg) 90%, transparent); backdrop-filter: blur(14px); } }
@@ -82,14 +82,13 @@ export const page = `<!doctype html>
   .net-pill-rate { color: var(--dim); text-align: right; }
   .net-pill-rate:empty { display: none; }
   @media (max-width: 1279px) { .net-pill-rate { display: none; } }
-  @media (max-width: 899px) { .net-pill-spark { display: none; } }
+  @media (max-width: 1099px) { .net-pill-spark { display: none; } }
   @media (max-width: 700px) { .net-pill { height: 40px; padding: 0 10px; gap: 6px; font-size: 12.5px; } }
   .pills { display: flex; gap: 6px; align-items: center; }
   .bar-right { flex: none; display: flex; align-items: center; gap: 12px; }
   .btn.icon-btn { position: relative; width: 40px; padding: 0; justify-content: center; }
   .bar .icon-btn { min-height: 38px; }
   .icon-btn svg { flex: none; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-  .bar .find-btn { display: none; }
   .tv-dot { position: absolute; top: 6px; right: 6px; width: 9px; height: 9px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 2px var(--bg); }
   .bar .add-link { min-height: 38px; gap: 6px; padding: 0 12px 0 10px; }
   .add-link svg { flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
@@ -109,13 +108,29 @@ export const page = `<!doctype html>
     .bar .add-link { width: 40px; padding: 0; justify-content: center; }
     .add-link span, .brand-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   }
-  @media (max-width: 820px) {
-    .find-box { display: none; }
-    .bar .find-btn { display: inline-flex; margin-left: auto; }
-    /* On Search the field takes a row of its own under the bar. */
-    body.at-search .bar { flex-wrap: wrap; }
-    body.at-search .find-box { display: block; order: 10; flex: 0 0 100%; max-width: none; margin: 0 0 10px; }
-    body.at-search .find-btn { display: none; }
+  @media (max-width: 1099px) and (min-width: 701px) {
+    .bar { padding: 0 16px; gap: 8px; flex-wrap: nowrap; }
+    .bar:has(.pills:not(:empty)) { flex-wrap: wrap; padding-top: 12px; padding-bottom: 10px; row-gap: 8px; }
+    .rooms { margin-left: 4px; gap: 2px; }
+    .rooms a { padding: 0 10px; font-size: 14px; }
+    .find-box { flex: 1 1 0; min-width: 120px; }
+    .bar-right { display: contents; }
+    .bar .pills { order: 10; flex: 0 0 100%; justify-content: center; flex-wrap: wrap; }
+    .bar .pills:empty { display: none; }
+    .net-pill, .bar .add-link, #tvBtn, .bar .more-wrap { flex: none; }
+    .net-pill { padding: 0 10px; gap: 6px; font-size: 12.5px; }
+    .bar .more-btn { padding: 0 9px; }
+  }
+  @media (max-width: 860px) and (min-width: 701px) {
+    .bar { padding: 0 10px; gap: 5px; }
+    .rooms { margin-left: 2px; gap: 1px; }
+    .rooms a { padding: 0 6px; font-size: 13px; }
+    .find-box { flex: 1 1 0; min-width: 120px; }
+    .find-box svg { left: 11px; }
+    .find-box input[type=search] { padding-left: 34px; font-size: 13.5px; }
+    .net-pill { padding: 0 7px; gap: 4px; font-size: 12px; }
+    .bar .add-link, #tvBtn { width: 36px; }
+    .bar .more-btn { padding: 0 7px; font-size: 13px; }
   }
   .pill { font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: var(--r-pill); background: var(--raised); color: var(--dim); white-space: nowrap; }
   .pill b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -432,7 +447,6 @@ export const page = `<!doctype html>
     .brand-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
     .place-name { position: static; width: auto; height: auto; clip: auto; flex: 0 1 auto; min-width: 0; text-overflow: ellipsis; }
     .find-box { display: none; max-width: none; margin: 0; }
-    .bar .find-btn { display: none; }
     /* On Search the field takes the first row, so what the bar has to say (a stopped relay, an album being added)
        goes under it. */
     body.at-search .find-box { display: block; order: 0; flex: 1 1 0; margin: 0; }
@@ -995,6 +1009,43 @@ export const page = `<!doctype html>
   .net-wrap { margin-bottom: 24px; }
   .net-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
   .net-head h2 { margin: 0; font-size: 32px; line-height: 1.08; letter-spacing: -.025em; font-weight: 800; }
+  .net-head-right { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .net-sub { margin-top: 3px; font-size: 13px; color: var(--dim); font-weight: 500; }
+  .net-peers-badge { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: var(--r-pill); border: 1px solid var(--line); background: var(--surface); font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .net-peers-badge .state-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
+  .net-peers-badge[data-peers='0'] .state-dot { background: var(--dim); }
+  .p2p-panel { margin-bottom: 18px; border: 1px solid var(--line); border-radius: var(--r-panel); background: var(--surface); overflow: hidden; }
+  .p2p-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .p2p-kpi { padding: 14px 18px; min-width: 0; }
+  .p2p-kpi + .p2p-kpi { border-left: 1px solid var(--line); }
+  .p2p-k { font-size: 12px; font-weight: 650; color: var(--dim); letter-spacing: .01em; }
+  .p2p-v { font-size: 24px; font-weight: 800; letter-spacing: -.02em; font-variant-numeric: tabular-nums; margin: 4px 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .p2p-note { font-size: 12.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .p2p-mid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); border-top: 1px solid var(--line); }
+  .p2p-block { padding: 14px 18px; min-width: 0; }
+  .p2p-block + .p2p-block { border-left: 1px solid var(--line); }
+  .p2p-row-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; font-size: 12.5px; font-weight: 700; color: var(--dim); }
+  .p2p-legends { display: inline-flex; align-items: center; gap: 12px; font-weight: 600; }
+  .p2p-leg { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dim); }
+  .p2p-leg i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .p2p-spark { width: 100%; height: 60px; display: block; overflow: visible; }
+  .p2p-spark .grid { stroke: var(--line); stroke-width: 1; }
+  .p2p-spark .grid.mid { stroke-dasharray: 3 4; }
+  .p2p-spark path.line { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .p2p-spark path.area { stroke: none; opacity: .14; }
+  .p2p-foot { display: flex; justify-content: space-between; gap: 10px; margin-top: 8px; font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .p2p-ratio { font-size: 12px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; padding: 2px 8px; border-radius: var(--r-pill); background: var(--raised); }
+  .p2p-bands { padding: 14px 18px 16px; border-top: 1px solid var(--line); }
+  .p2p-band-list { display: grid; gap: 8px; }
+  .p2p-band { display: grid; grid-template-columns: 10px 180px minmax(64px, 1fr) 70px 172px 156px; align-items: center; gap: 6px 12px; min-height: 30px; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+  .p2p-band.off { color: var(--dim); }
+  .p2p-band i.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex: none; }
+  .p2p-band-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-weight: 600; }
+  .p2p-tag { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: var(--r-pill); background: var(--raised); color: var(--dim); }
+  .p2p-band-bar { height: 6px; border-radius: var(--r-pill); background: var(--raised); overflow: hidden; }
+  .p2p-band-bar i { display: block; height: 100%; border-radius: var(--r-pill); }
+  .p2p-band-peers { font-weight: 700; text-align: right; white-space: nowrap; }
+  .p2p-band-rate, .p2p-band-bytes { font-size: 12.5px; color: var(--dim); text-align: right; white-space: nowrap; }
   .net-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr); gap: 20px; align-items: start; }
   .net-scene { position: relative; min-height: 360px; border: 1px solid var(--line); border-radius: 22px; background: radial-gradient(circle at 50% 42%, color-mix(in srgb, var(--brand) 16%, var(--surface)), var(--surface) 62%); overflow: hidden; }
   .net-canvas, .net-flow { width: 100%; aspect-ratio: 4 / 3; min-height: 360px; display: block; }
@@ -1018,6 +1069,8 @@ export const page = `<!doctype html>
   .c-up { color: var(--ok); }
   .net-say { font-size: 16px; font-weight: 700; letter-spacing: -.01em; margin-bottom: 10px; }
   .net-meter { display: flex; height: 14px; border-radius: 7px; overflow: hidden; background: var(--raised); }
+  .p2p-panel .net-say { font-size: 15px; }
+  .p2p-panel .net-meter { height: 12px; border-radius: var(--r-pill); }
   .net-meter .give { background: var(--ok); }
   .net-meter .take { background: var(--brand-hover); }
   .net-meter-key { display: flex; justify-content: space-between; gap: 10px; margin-top: 8px; font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
@@ -1026,6 +1079,13 @@ export const page = `<!doctype html>
   .net-route .rate { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
   @media (prefers-reduced-motion: reduce) { .net-flow path.dash { animation: none; } }
   @media (max-width: 1100px) { .net-grid { grid-template-columns: 1fr; } }
+  @media (max-width: 820px) {
+    .p2p-kpis, .p2p-mid { grid-template-columns: 1fr; }
+    .p2p-kpi + .p2p-kpi, .p2p-block + .p2p-block { border-left: 0; border-top: 1px solid var(--line); }
+    .p2p-band { grid-template-columns: 10px minmax(0, 1fr) auto; }
+    .p2p-band-bar, .p2p-band-bytes { display: none; }
+    .p2p-band-rate { grid-column: 2 / -1; text-align: left; }
+  }
   @media (max-width: 900px) { .home-pair, .tonight-grid, .onnow-grid { grid-template-columns: 1fr; } .az-list { columns: 1; } }
   @media (max-width: 700px) {
     .home-hero, .watch-hero { padding: 20px; min-height: 200px; border-radius: 18px; }
@@ -1195,9 +1255,8 @@ export const page = `<!doctype html>
     </nav>
     <div class="find-box">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
-      <input id="srcInput" form="srcForm" type="search" aria-label="Search" spellcheck="false" autocomplete="off" placeholder="Blue Train" required>
+      <input id="srcInput" data-testid="search.field" form="srcForm" type="search" aria-label="Search" spellcheck="false" autocomplete="off" placeholder="Blue Train" required>
     </div>
-    <a class="btn quiet icon-btn find-btn" id="findBtn" href="#search" aria-label="Search" title="Search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></a>
     <div class="bar-right">
       <div class="pills" id="pills"></div>
       <a class="net-pill" id="netPill" href="#sharing" data-tab="sharing" data-peers="0" aria-label="Network and sharing" title="Network and sharing"><span class="state-dot" aria-hidden="true"></span><span id="netPillPeers">0 peers</span><svg class="net-pill-spark" viewBox="0 0 54 18" aria-hidden="true"><path id="netPillPath" d=""></path></svg><span class="net-pill-rate" id="netPillRate"></span></a>
@@ -7811,17 +7870,62 @@ function renderChannels () {
     h('div', { class: 'acts' }, h('button', { class: 'btn', onclick: e => act(e.currentTarget, async () => { await api('/v1/sources', { body: { key: d.key, kind: 'channel', alias: d.title } }); refresh() }) }, 'Follow')))))
 }
 
-// ---- Network visualizations (Globe, Swarm, Flow) & Sharing
-const NET_ROUTES = [['lan', 'Home network', '--ok'], ['public', 'Internet', '--brand-hover'], ['private', 'Private route', '--warn']]
+// ---- Network visualizations (Globe, Swarm, Flow) & P2P statistics v1 ("Connections, not locations")
+const NET_ROUTES = [
+  ['lan', 'Home network', '--ok', 'LAN'],
+  ['public', 'Internet', '--brand-hover', 'Public'],
+  ['private', 'Private route', '--warn', 'Private']
+]
 const NET_VIEWS = [['globe', 'Globe'], ['swarm', 'Swarm'], ['flow', 'Flow']]
+const P2P_HIST_MAX = 75
+const P2P_GAP_MS = 15_000
 const netHist = { down: [], up: [] }
+const p2pHist = { down: [], up: [], ts: [] }
 let netMode = 'globe'
 let netActive = null
+function normRoutes (st) {
+  const r = (st && st.routes) || {}
+  const pick = k => {
+    const v = r[k] || {}
+    return {
+      peers: Number(v.peers) || 0,
+      downBps: Number(v.downBps) || 0,
+      upBps: Number(v.upBps) || 0,
+      rxBytes: Number(v.rxBytes) || 0,
+      txBytes: Number(v.txBytes) || 0
+    }
+  }
+  const lan = pick('lan')
+  if (!lan.peers && st && st.lanPeers) lan.peers = Number(st.lanPeers) || 0
+  return { lan, public: pick('public'), private: pick('private') }
+}
+function totalPeerCount (st, routes) {
+  const routeSum = routes.lan.peers + routes.public.peers + routes.private.peers
+  const rawPeers = Number(st && st.peers) || 0
+  return Math.max(rawPeers, routeSum)
+}
+function p2pHistSpanLabel () {
+  const n = p2pHist.ts.length
+  if (n < 2) return 'Live'
+  for (let i = 1; i < n; i++) {
+    if (p2pHist.ts[i] - p2pHist.ts[i - 1] > P2P_GAP_MS) return plural(n, 'sample', 'samples')
+  }
+  const spanMs = Math.max(0, p2pHist.ts[n - 1] - p2pHist.ts[0])
+  if (spanMs < 5000) return plural(n, 'sample', 'samples')
+  if (spanMs < 90_000) return 'Last ' + Math.round(spanMs / 1000) + ' s'
+  return 'Last ' + Math.max(1, Math.round(spanMs / 60_000)) + ' min'
+}
 function recordNetSample (st) {
   if (!st) return
-  netHist.down.push(Number(st.downBps) || 0)
-  netHist.up.push(Number(st.upBps) || 0)
+  const down = Number(st.downBps) || 0
+  const up = Number(st.upBps) || 0
+  netHist.down.push(down)
+  netHist.up.push(up)
   if (netHist.down.length > 40) { netHist.down.shift(); netHist.up.shift() }
+  p2pHist.down.push(down)
+  p2pHist.up.push(up)
+  p2pHist.ts.push(Date.now())
+  if (p2pHist.down.length > P2P_HIST_MAX) { p2pHist.down.shift(); p2pHist.up.shift(); p2pHist.ts.shift() }
   renderNetPill()
 }
 function renderNetPill () {
@@ -7829,7 +7933,7 @@ function renderNetPill () {
   if (!pill) return
   const st = S.status || {}
   const routes = normRoutes(st)
-  const peers = routes.lan.peers + routes.public.peers + routes.private.peers
+  const peers = totalPeerCount(st, routes)
   pill.dataset.peers = String(peers)
   $('netPillPeers').textContent = plural(peers, 'peer', 'peers')
   const down = Number(st.downBps) || 0
@@ -7864,15 +7968,31 @@ function sparkPath (list) {
   const top = Math.max(1, ...pts)
   return pts.map((v, i) => (i ? 'L' : 'M') + (i * (200 / Math.max(1, pts.length - 1))).toFixed(1) + ' ' + (32 - (v / top) * 30).toFixed(1)).join('')
 }
-function normRoutes (st) {
-  const r = (st && st.routes) || {}
-  const pick = k => {
-    const v = r[k] || {}
-    return { peers: Number(v.peers) || 0, downBps: Number(v.downBps) || 0, upBps: Number(v.upBps) || 0, rxBytes: Number(v.rxBytes) || 0, txBytes: Number(v.txBytes) || 0 }
-  }
-  const lan = pick('lan')
-  if (!lan.peers && st && st.lanPeers) lan.peers = Number(st.lanPeers) || 0
-  return { lan, public: pick('public'), private: pick('private') }
+function speedPaths (list, top) {
+  let pts = list
+  if (pts.length === 0) pts = [0, 0]
+  else if (pts.length === 1) pts = [pts[0], pts[0]]
+  const cap = Math.max(1, top)
+  const step = 320 / Math.max(1, pts.length - 1)
+  const coords = pts.map((v, i) => [+(i * step).toFixed(1), +(56 - (v / cap) * 48).toFixed(1)])
+  const line = coords.map(([x, y], i) => (i ? 'L' : 'M') + x + ' ' + y).join('')
+  const area = line + 'L320 58L0 58Z'
+  return { line, area }
+}
+function balanceCopy (rx, tx, ratio) {
+  if (rx + tx <= 0) return 'Nothing moved yet.'
+  if (ratio >= 1) return 'You gave more than you took. Thank you.'
+  if (ratio >= 0.1) return 'You shared ' + Math.round(ratio * 10) + ' GB for every 10 GB you got.'
+  if (tx > 0) return 'You mostly receive now. Peers take when they ask.'
+  return 'You only received so far.'
+}
+function peersSummaryNote (routes, totalPeers) {
+  if (totalPeers === 0) return 'No peers now. Library plays from this relay.'
+  const parts = []
+  if (routes.lan.peers) parts.push(routes.lan.peers + ' LAN')
+  if (routes.public.peers) parts.push(routes.public.peers + ' public')
+  if (routes.private.peers) parts.push(routes.private.peers + ' private')
+  return parts.length ? parts.join(' · ') : plural(totalPeers, 'connection', 'connections')
 }
 function mountNetCanvas (kind, getStatus) {
   const canvas = h('canvas', { class: 'net-canvas', role: 'img' })
@@ -8042,33 +8162,141 @@ function renderNetFlow (st) {
     netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(cached) + ' kept'))
   return netSvg('svg', { class: 'net-flow', viewBox: '0 0 800 600', role: 'img', 'aria-label': 'Network traffic flow' }, ...kids)
 }
+function createP2pStatsPanel () {
+  const peersCountEl = h('div', { class: 'p2p-v', id: 'p2pPeersCount' }, '0')
+  const peersNoteEl = h('div', { class: 'p2p-note', id: 'p2pPeersNote' })
+  const downRateEl = h('div', { class: 'p2p-v c-down', id: 'p2pDownRate' }, '0 B/s')
+  const rxTotalEl = h('div', { class: 'p2p-note', id: 'p2pRxTotal' }, '0 B total')
+  const upRateEl = h('div', { class: 'p2p-v c-up', id: 'p2pUpRate' }, '0 B/s')
+  const txTotalEl = h('div', { class: 'p2p-note', id: 'p2pTxTotal' }, '0 B total')
+
+  const kpis = h('div', { class: 'p2p-kpis' },
+    h('div', { class: 'p2p-kpi' }, h('div', { class: 'p2p-k' }, 'Peers connected'), peersCountEl, peersNoteEl),
+    h('div', { class: 'p2p-kpi' }, h('div', { class: 'p2p-k' }, 'Receiving'), downRateEl, rxTotalEl),
+    h('div', { class: 'p2p-kpi' }, h('div', { class: 'p2p-k' }, 'Sharing'), upRateEl, txTotalEl))
+
+  const downArea = netSvg('path', { class: 'area', fill: 'var(--brand-hover)' })
+  const downLine = netSvg('path', { class: 'line', stroke: 'var(--brand-hover)' })
+  const upArea = netSvg('path', { class: 'area', fill: 'var(--ok)' })
+  const upLine = netSvg('path', { class: 'line', stroke: 'var(--ok)' })
+  const sparkSvg = netSvg('svg', { class: 'p2p-spark', id: 'p2pSpark', viewBox: '0 0 320 60', preserveAspectRatio: 'none', role: 'img', 'aria-label': 'Speed line over recent minutes' },
+    netSvg('line', { class: 'grid mid', x1: 0, y1: 30, x2: 320, y2: 30 }),
+    netSvg('line', { class: 'grid', x1: 0, y1: 58, x2: 320, y2: 58 }),
+    downArea, upArea, downLine, upLine)
+  const spanEl = h('span', { id: 'p2pSpan' }, 'Live')
+  const peakEl = h('span', { id: 'p2pPeak' }, 'Peak 0 B/s')
+  const speedBlock = h('div', { class: 'p2p-block', id: 'p2pSpeed' },
+    h('div', { class: 'p2p-row-head' },
+      h('span', null, 'Speed'),
+      h('span', { class: 'p2p-legends' },
+        h('span', { class: 'p2p-leg' }, h('i', { style: 'background:var(--brand-hover)' }), 'Receiving'),
+        h('span', { class: 'p2p-leg' }, h('i', { style: 'background:var(--ok)' }), 'Sharing'))),
+    sparkSvg,
+    h('div', { class: 'p2p-foot' }, spanEl, peakEl))
+
+  const ratioEl = h('span', { class: 'p2p-ratio', id: 'p2pRatio' }, '—')
+  const sayEl = h('div', { class: 'net-say', id: 'p2pSay' })
+  const giveEl = h('i', { class: 'give' })
+  const takeEl = h('i', { class: 'take' })
+  const meterKey = h('div', { class: 'net-meter-key', id: 'p2pMeterKey' })
+  const balanceBlock = h('div', { class: 'p2p-block', id: 'p2pBalance' },
+    h('div', { class: 'p2p-row-head' }, h('span', null, 'Give and take'), ratioEl),
+    sayEl,
+    h('div', { class: 'net-meter', id: 'p2pMeter', role: 'img', 'aria-label': 'Send against receive' }, giveEl, takeEl),
+    meterKey)
+
+  const keptEl = h('span', { class: 'meta', id: 'p2pKept' })
+  const bandListEl = h('div', { class: 'p2p-band-list', id: 'p2pBandList' })
+  const bandsBlock = h('div', { class: 'p2p-bands', id: 'p2pBands' },
+    h('div', { class: 'p2p-row-head' }, h('span', null, 'Routes'), keptEl),
+    bandListEl)
+
+  const el = h('div', { class: 'p2p-panel', id: 'p2pStats', role: 'region', 'aria-label': 'P2P statistics' },
+    kpis,
+    h('div', { class: 'p2p-mid' }, speedBlock, balanceBlock),
+    bandsBlock)
+
+  return {
+    el,
+    update: (curSt, routes, totalPeers, sayText, share, rx, tx, ratio) => {
+      const down = Number(curSt.downBps) || 0
+      const up = Number(curSt.upBps) || 0
+      peersCountEl.textContent = String(totalPeers)
+      peersNoteEl.textContent = peersSummaryNote(routes, totalPeers)
+      downRateEl.textContent = rate(down)
+      rxTotalEl.textContent = size(rx) + ' total'
+      upRateEl.textContent = rate(up)
+      txTotalEl.textContent = size(tx) + ' total'
+
+      const peakBps = Math.max(0, down, up, ...p2pHist.down, ...p2pHist.up)
+      const dp = speedPaths(p2pHist.down, peakBps)
+      const upP = speedPaths(p2pHist.up, peakBps)
+      downLine.setAttribute('d', dp.line)
+      downArea.setAttribute('d', dp.area)
+      upLine.setAttribute('d', upP.line)
+      upArea.setAttribute('d', upP.area)
+      spanEl.textContent = p2pHistSpanLabel()
+      peakEl.textContent = 'Peak ' + rate(peakBps)
+
+      ratioEl.textContent = rx + tx > 0 ? ratio.toFixed(2) + 'x' : '—'
+      sayEl.textContent = sayText
+      giveEl.style.width = (share * 100).toFixed(1) + '%'
+      takeEl.style.width = ((rx + tx > 0 ? 1 - share : 0) * 100).toFixed(1) + '%'
+      meterKey.replaceChildren(
+        h('span', { class: 'c-up' }, 'Shared ' + size(tx)),
+        h('span', { class: 'c-down' }, 'Received ' + size(rx)))
+
+      const denom = Math.max(1, totalPeers)
+      bandListEl.replaceChildren(...NET_ROUTES.map(([key, label, token, shortTag]) => {
+        const v = routes[key]
+        const pct = v.peers > 0 ? Math.max(8, Math.round((v.peers / denom) * 100)) : 0
+        const rateTxt = '↓ ' + rate(v.downBps) + ' · ↑ ' + rate(v.upBps)
+        const bytesTxt = '↓ ' + size(v.rxBytes) + ' · ↑ ' + size(v.txBytes)
+        return h('div', { class: 'p2p-band' + (v.peers ? '' : ' off'), 'data-route': key },
+          h('i', { class: 'dot', style: 'background:var(' + token + ')' }),
+          h('span', { class: 'p2p-band-name' }, label, h('span', { class: 'p2p-tag' }, shortTag)),
+          h('span', { class: 'p2p-band-bar', 'aria-hidden': 'true' }, h('i', { style: 'width:' + pct + '%;background:var(' + token + ')' })),
+          h('span', { class: 'p2p-band-peers' }, plural(v.peers, 'peer', 'peers')),
+          h('span', { class: 'p2p-band-rate' }, rateTxt),
+          h('span', { class: 'p2p-band-bytes' }, bytesTxt))
+      }))
+
+      const cached = Number(curSt.cachedBytes) || 0
+      const maxB = Number(curSt.cacheMaxBytes) || 0
+      keptEl.textContent = maxB > 0 ? 'Kept ' + size(cached) + ' of ' + size(maxB) : 'Kept ' + size(cached)
+    }
+  }
+}
 function renderNetworkViz () {
   if (placeArg === 'swarm' || placeArg === 'flow' || placeArg === 'globe') netMode = placeArg
   const st = S.status || {}
   const routes = normRoutes(st)
-  const totalPeers = routes.lan.peers + routes.public.peers + routes.private.peers
+  const totalPeers = totalPeerCount(st, routes)
   const rx = Number(st.rxBytes) || 0
   const tx = Number(st.txBytes) || 0
   const share = rx + tx > 0 ? tx / (rx + tx) : 0
   const ratio = st.reciprocity && typeof st.reciprocity.ratio === 'number' ? st.reciprocity.ratio : (rx > 0 ? tx / rx : 0)
-  let sayText = 'Nothing moved yet.'
-  if (rx + tx > 0) {
-    if (ratio >= 1) sayText = 'You gave more than you took. Thank you.'
-    else if (ratio >= 0.1) sayText = 'You shared ' + Math.round(ratio * 10) + ' GB for every 10 GB you got.'
-    else if (tx > 0) sayText = 'You mostly receive now. Peers take when they ask.'
-    else sayText = 'You only received so far.'
-  }
+  const sayText = balanceCopy(rx, tx, ratio)
   const box = $('netSection')
+  if (!box) return
   if (!netActive || netActive.mode !== netMode || !box.firstChild) {
     stopNetScene()
+    const peersBadge = h('span', { class: 'net-peers-badge', id: 'p2pPeersBadge', 'data-peers': '0' },
+      h('span', { class: 'state-dot', 'aria-hidden': 'true' }),
+      h('span', { id: 'p2pPeersText' }, '0 peers connected'))
     const head = h('div', { class: 'net-head' },
-      h('h2', { style: 'margin:0' }, 'Network'),
-      h('div', { class: 'seg', role: 'group', 'aria-label': 'Network view' }, NET_VIEWS.map(([id, label]) => h('button', {
-        type: 'button',
-        class: 'seg-btn',
-        'aria-pressed': String(netMode === id),
-        onclick: () => { netMode = id; renderNetworkViz() }
-      }, label))))
+      h('div', null,
+        h('h2', { style: 'margin:0' }, 'Network'),
+        h('div', { class: 'net-sub' }, 'Connections, not locations')),
+      h('div', { class: 'net-head-right' },
+        peersBadge,
+        h('div', { class: 'seg', role: 'group', 'aria-label': 'Network view' }, NET_VIEWS.map(([id, label]) => h('button', {
+          type: 'button',
+          class: 'seg-btn',
+          'aria-pressed': String(netMode === id),
+          onclick: () => { netMode = id; renderNetworkViz() }
+        }, label)))))
+    const statsPanel = createP2pStatsPanel()
     const sceneHost = h('div', { class: 'net-scene' })
     const keyEl = h('div', { class: 'net-scene-key' })
     const capEl = h('div', { class: 'net-scene-cap' })
@@ -8097,12 +8325,15 @@ function renderNetworkViz () {
         h('div', { class: 'c-up' }, h('div', { class: 'meta' }, 'Sharing'), upNum, netSvg('svg', { class: 'net-spark', viewBox: '0 0 200 34', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, upSpark)))),
       h('div', { class: 'card' }, sayEl, h('div', { class: 'net-meter', 'aria-hidden': 'true' }, giveEl, takeEl), meterKey),
       h('div', { class: 'card' }, h('div', { class: 'meta', style: 'margin-bottom:6px;font-weight:700' }, 'Routes'), routesEl, keptEl))
-    box.replaceChildren(head, h('div', { class: 'net-grid' }, sceneHost, cards))
+    box.replaceChildren(head, statsPanel.el, h('div', { class: 'net-grid' }, sceneHost, cards))
     if (canvasCtrl) canvasCtrl.start()
     netActive = {
       mode: netMode,
       stop: () => { if (canvasCtrl) canvasCtrl.stop() },
-      update: (curSt, curRoutes, peers, curSay, curShare, curRx, curTx) => {
+      update: (curSt, curRoutes, peers, curSay, curShare, curRx, curTx, curRatio) => {
+        peersBadge.dataset.peers = String(peers)
+        $('p2pPeersText').textContent = plural(peers, 'peer', 'peers') + ' connected'
+        statsPanel.update(curSt, curRoutes, peers, curSay, curShare, curRx, curTx, curRatio)
         if (flowSlot) flowSlot.replaceChildren(renderNetFlow(curSt))
         if (canvasCtrl) canvasCtrl.update()
         keyEl.replaceChildren(...NET_ROUTES.map(r => h('span', { class: curRoutes[r[0]].peers ? '' : 'meta' }, h('i', { style: 'background:var(' + r[2] + ')' }), r[1] + ' · ' + curRoutes[r[0]].peers)))
@@ -8132,7 +8363,7 @@ function renderNetworkViz () {
       }
     }
   }
-  netActive.update(st, routes, totalPeers, sayText, share, rx, tx)
+  netActive.update(st, routes, totalPeers, sayText, share, rx, tx, ratio)
 }
 const stat = (v, k) => h('div', { class: 'stat' }, h('div', { class: 'v' }, v), h('div', { class: 'k' }, k))
 function renderSharing () {

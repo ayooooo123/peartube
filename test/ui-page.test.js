@@ -76,4 +76,14 @@ test('inline scripts parse cleanly and honor UI page invariants', async () => {
   for (const [idx, m] of sheets.entries()) {
     assert.ok(m[1].includes('data-close'), `sheet dialog #${idx} must include a data-close control`)
   }
+
+  // Work item A: top bar keeps the search field visible at middle widths, carries data-testid, and drops dead #findBtn.
+  assert.ok(!/@media\s*\(max-width:\s*820px\)\s*\{[^}]*\.find-box\s*\{\s*display:\s*none/.test(page), 'middle widths (701–1099 px) must not collapse .find-box to display: none')
+  assert.ok(page.includes('id="srcInput" data-testid="search.field"'), '#srcInput carries data-testid="search.field"')
+  assert.ok(!page.includes('id="findBtn"'), 'dead #findBtn markup removed')
+
+  // Work item B: P2P statistics v1 ("Connections, not locations") ships alongside the existing Globe/Swarm/Flow views.
+  assert.ok(page.includes('Connections, not locations'), 'P2P statistics v1 panel includes the Connections, not locations header')
+  assert.ok(page.includes('id: \'p2pStats\'') && page.includes('id: \'p2pSpark\'') && page.includes('id: \'p2pMeter\''), 'P2P statistics v1 panel defines stats, speed sparkline, and give-and-take meter')
+  assert.ok(page.includes('NET_VIEWS') && page.includes('mountNetCanvas') && page.includes('renderNetFlow'), 'existing Globe/Swarm/Flow network views remain intact')
 })

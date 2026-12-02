@@ -275,6 +275,22 @@ fun VideoSessionHost(
         }
     }
 
+    // Sync foreground/background video surface availability with NativePlayer so locking the screen
+    // drains video packets in background audio-only mode with zero audio buffering or recovery seek.
+    DisposableEffect(handle) {
+        val h = handle
+        if (h != 0L) {
+            host.setBackgroundAudioListener { bg ->
+                if (handle == h) {
+                    runCatching { NativePlayer.setBackgroundAudio(h, bg) }
+                }
+            }
+        } else {
+            host.setBackgroundAudioListener(null)
+        }
+        onDispose { host.setBackgroundAudioListener(null) }
+    }
+
     // Background playback policy: keep playing videos decoding audio seamlessly across screen lock
     // and app switching (MediaPlaybackService keeps AAudio, WakeLock, and P2P blob server alive).
     // Only suspend the native player on ON_STOP when the user had already paused playback.

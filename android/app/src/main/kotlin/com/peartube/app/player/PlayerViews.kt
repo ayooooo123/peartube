@@ -66,6 +66,21 @@ class PlayerHost(private val activity: Activity) {
     private var readPosition = Long.MIN_VALUE
     // Bumped whenever the picture changes, so a read-back of the last one is dropped.
     private var generation = 0
+    private var backgroundAudio = false
+    private var backgroundAudioListener: ((Boolean) -> Unit)? = null
+
+    /** Observes whether the video surface is absent in background audio mode; fires immediately with current state. */
+    fun setBackgroundAudioListener(listener: ((Boolean) -> Unit)?) {
+        backgroundAudioListener = listener
+        listener?.invoke(backgroundAudio)
+    }
+
+    internal fun setBackgroundAudio(enabled: Boolean) {
+        if (backgroundAudio != enabled) {
+            backgroundAudio = enabled
+            backgroundAudioListener?.invoke(enabled)
+        }
+    }
 
     /** Requests fresh views; old ones stay attached until native retirement is proved. */
     fun open() {
@@ -73,6 +88,10 @@ class PlayerHost(private val activity: Activity) {
         wanted = true
         aspect = 0f
         frameRate = 0f
+        val interactive = runCatching {
+            activity.getSystemService(PowerManager::class.java)?.isInteractive != false
+        }.getOrDefault(true)
+        setBackgroundAudio(!interactive)
         forgetPicture()
         beginRetirement()
         advance()
@@ -221,6 +240,7 @@ class PlayerHost(private val activity: Activity) {
     fun close() {
         wanted = false
         hasFrame = false
+        setBackgroundAudio(false)
         stopVsyncSampling()
         restoreDisplayMode()
         beginRetirement()
@@ -460,13 +480,9 @@ private class SurfaceCallback(
     private var admissionError = "Player Surface is unavailable"
     private var desiredFps = 0f
     private val retry = Runnable { admit() }
-    private var bgSurface: BackgroundVideoSurface? = null
-    private var bgBindingId = 0L
-    private val retiringBg = mutableListOf<Pair<Long, BackgroundVideoSurface>>()
-    private val bgRetirementPoll = Runnable { pollBgRetirements() }
     private val bgFallbackCheck = Runnable {
-        if (role == 1 && !closed && holder == null && bindingId == 0L && bgBindingId == 0L) {
-            activateBackgroundSurface()
+        if (role == 1 && !closed && holder == null && bindingId == 0L) {
+            host.setBackgroundAudio(true)
         }
     }
 
@@ -511,66 +527,12 @@ private class SurfaceCallback(
         if (this.holder !== holder) return
         this.holder = null
         handler.removeCallbacks(retry)
-        // Keep video decoding smoothly into an off-screen surface when the screen locks or the
-        // app backgrounds while playback is still active, so interleaved streams (e.g. Rumble
-        // MPEG-TS) never stall the demuxer and pause audio.
+        // Switch the native player into background audio-only drain mode BEFORE retiring the
+        // SurfaceView so MediaCodec releases cleanly while AAudio plays with zero buffering.
         if (role == 1 && !closed) {
-            activateBackgroundSurface()
+            host.setBackgroundAudio(true)
         }
         retire(abandonReceipt = false, forced = true)
-    }
-
-    private fun activateBackgroundSurface() {
-        if (role != 1 || closed || bgBindingId != 0L) return
-        val bg = BackgroundVideoSurface.create() ?: return
-        val id = runCatching { NativePlayer.registerSurface(bg.surface, role) }.getOrDefault(0L)
-        if (id <= 0L) {
-            bg.release()
-            return
-        }
-        val err = runCatching { NativePlayer.surfaceRegistrationError(id) }.getOrNull()
-        if (err != null) {
-            retiringBg.add(id to bg)
-            runCatching { NativePlayer.retireSurface(id, true) }
-            pollBgRetirements()
-            return
-        }
-        bgSurface = bg
-        bgBindingId = id
-    }
-
-    private fun retireBackgroundSurface(abandonReceipt: Boolean) {
-        val id = bgBindingId
-        val bg = bgSurface
-        bgBindingId = 0L
-        bgSurface = null
-        if (id == 0L || bg == null) return
-        val status = runCatching { NativePlayer.retireSurface(id, !abandonReceipt) }.getOrDefault(2)
-        if (status == 1 || abandonReceipt) {
-            bg.release()
-        } else {
-            retiringBg.add(id to bg)
-            pollBgRetirements()
-        }
-    }
-
-    private fun pollBgRetirements() {
-        handler.removeCallbacks(bgRetirementPoll)
-        val it = retiringBg.iterator()
-        while (it.hasNext()) {
-            val (id, bg) = it.next()
-            val status = runCatching { NativePlayer.surfaceRetirementStatus(id) }.getOrDefault(2)
-            if (status == 1) {
-                bg.release()
-                it.remove()
-            } else if (status == 2) {
-                // Failed observation: drop native tracking without releasing a potentially leased surface early.
-                it.remove()
-            }
-        }
-        if (retiringBg.isNotEmpty()) {
-            handler.postDelayed(bgRetirementPoll, 50L)
-        }
     }
 
     private fun admit() {
@@ -600,7 +562,9 @@ private class SurfaceCallback(
                     bindingId = id
                     val error = NativePlayer.surfaceRegistrationError(id)
                     if (error == null) {
-                        retireBackgroundSurface(abandonReceipt = false)
+                        if (role == 1) {
+                            host.setBackgroundAudio(false)
+                        }
                         return
                     }
                     admissionError = error
@@ -673,16 +637,7 @@ private class SurfaceCallback(
         }
     }
 
-    fun retirementStatus(): Int {
-        val viewStatus = viewRetirementStatus()
-        pollBgRetirements()
-        val bgDone = bgBindingId == 0L && retiringBg.isEmpty()
-        return when {
-            viewStatus == 2 -> 2
-            viewStatus == 1 && bgDone -> 1
-            else -> 0
-        }
-    }
+    fun retirementStatus(): Int = viewRetirementStatus()
 
     fun close(abandonReceipt: Boolean = false) {
         closed = true
@@ -690,14 +645,5 @@ private class SurfaceCallback(
         handler.removeCallbacks(bgFallbackCheck)
         holder = null
         retire(abandonReceipt)
-        retireBackgroundSurface(abandonReceipt)
-        if (abandonReceipt) {
-            handler.removeCallbacks(bgRetirementPoll)
-            for ((id, bg) in retiringBg) {
-                runCatching { NativePlayer.retireSurface(id, false) }
-                bg.release()
-            }
-            retiringBg.clear()
-        }
     }
 }

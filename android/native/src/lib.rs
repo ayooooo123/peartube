@@ -144,6 +144,18 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_resume(_env: JN
     player(handle).resume();
 }
 
+/// Drains video packets paced to the clock without requiring a video surface,
+/// letting audio continue uninterrupted with zero buffering across screen lock.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_peartube_app_player_NativePlayer_setBackgroundAudio(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    player(handle).set_background_audio(enabled != 0);
+}
+
 /// The player's state as JSON (see PlayerState.kt).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_peartube_app_player_NativePlayer_state(env: JNIEnv, _class: JClass, handle: jlong) -> jstring {

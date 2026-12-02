@@ -1,0 +1,23 @@
+id: ui-no-nonzero-findbox-basis
+snapshots:
+  ? |
+    export const page = `.find-box { flex: 1 1 180px; min-width: 120px; }`
+  : labels:
+    - source: '.find-box { flex: 1 1 180px; min-width: 120px; }'
+      style: primary
+      start: 21
+      end: 69
+  ? |
+    export const page = `@media (max-width: 860px) { .find-box { flex: 1 1 140px; min-width: 110px; } }`
+  : labels:
+    - source: '@media (max-width: 860px) { .find-box { flex: 1 1 140px; min-width: 110px; } }'
+      style: primary
+      start: 21
+      end: 99
+  ? |
+    export const page = `@media (min-width: 701px) and (max-width: 1099px) { .bar { flex-wrap: wrap; } .find-box { flex: 1 1 180px; min-width: 120px; } }`
+  : labels:
+    - source: '@media (min-width: 701px) and (max-width: 1099px) { .bar { flex-wrap: wrap; } .find-box { flex: 1 1 180px; min-width: 120px; } }'
+      style: primary
+      start: 21
+      end: 149

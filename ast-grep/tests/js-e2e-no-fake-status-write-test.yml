@@ -1,0 +1,11 @@
+id: js-e2e-no-fake-status-write
+valid:
+  - |
+    await evaluate(`await refresh(); true`)
+  - |
+    const ok = await evaluate(`Boolean(S.status && S.status.peers === 2)`)
+invalid:
+  - |
+    await evaluate(`S.status = { peers: 2 }; renderPills()`)
+  - |
+    await evaluate(`S.status = Object.assign({}, S.status, { readOnly: true })`)

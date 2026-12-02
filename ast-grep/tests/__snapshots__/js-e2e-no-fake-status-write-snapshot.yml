@@ -1,0 +1,16 @@
+id: js-e2e-no-fake-status-write
+snapshots:
+  ? |
+    await evaluate(`S.status = Object.assign({}, S.status, { readOnly: true })`)
+  : labels:
+    - source: '`S.status = Object.assign({}, S.status, { readOnly: true })`'
+      style: primary
+      start: 15
+      end: 75
+  ? |
+    await evaluate(`S.status = { peers: 2 }; renderPills()`)
+  : labels:
+    - source: '`S.status = { peers: 2 }; renderPills()`'
+      style: primary
+      start: 15
+      end: 55

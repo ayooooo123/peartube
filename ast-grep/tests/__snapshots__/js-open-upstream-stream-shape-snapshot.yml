@@ -1,0 +1,87 @@
+id: js-open-upstream-stream-shape
+snapshots:
+  ? |
+    const { body, status } = await openUpstreamStream(url)
+  : labels:
+    - source: '{ body, status } = await openUpstreamStream(url)'
+      style: primary
+      start: 6
+      end: 54
+    - source: body
+      style: secondary
+      start: 8
+      end: 12
+    - source: '{ body, status }'
+      style: secondary
+      start: 6
+      end: 22
+    - source: openUpstreamStream
+      style: secondary
+      start: 31
+      end: 49
+    - source: openUpstreamStream(url)
+      style: secondary
+      start: 31
+      end: 54
+    - source: await openUpstreamStream(url)
+      style: secondary
+      start: 25
+      end: 54
+  ? |
+    const { status, stream } = await openUpstreamStream(url)
+  : labels:
+    - source: '{ status, stream } = await openUpstreamStream(url)'
+      style: primary
+      start: 6
+      end: 56
+    - source: stream
+      style: secondary
+      start: 16
+      end: 22
+    - source: '{ status, stream }'
+      style: secondary
+      start: 6
+      end: 24
+    - source: openUpstreamStream
+      style: secondary
+      start: 33
+      end: 51
+    - source: openUpstreamStream(url)
+      style: secondary
+      start: 33
+      end: 56
+    - source: await openUpstreamStream(url)
+      style: secondary
+      start: 27
+      end: 56
+  ? |
+    const { stream: upstream } = await openUpstreamStream(url)
+  : labels:
+    - source: '{ stream: upstream } = await openUpstreamStream(url)'
+      style: primary
+      start: 6
+      end: 58
+    - source: stream
+      style: secondary
+      start: 8
+      end: 14
+    - source: 'stream: upstream'
+      style: secondary
+      start: 8
+      end: 24
+    - source: '{ stream: upstream }'
+      style: secondary
+      start: 6
+      end: 26
+    - source: openUpstreamStream
+      style: secondary
+      start: 35
+      end: 53
+    - source: openUpstreamStream(url)
+      style: secondary
+      start: 35
+      end: 58
+    - source: await openUpstreamStream(url)
+      style: secondary
+      start: 29
+      end: 58

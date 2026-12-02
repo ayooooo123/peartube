@@ -13,11 +13,13 @@
 		22EA6077A357007D55ABE92F /* TvCinemaLogicTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B848AFD4892DCBD752BDB3C3 /* TvCinemaLogicTests.swift */; };
 		4718C8776752F13059B7D214 /* TvAppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8007FBD0739382F1A6497DC /* TvAppModel.swift */; };
 		51A6652A18975388985F4ECB /* TvCinemaComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85CB8D0F87D0EDEAED887A12 /* TvCinemaComponents.swift */; };
+		619E3F7328730EAA37843D09 /* TvPlaybackContinuityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 230E13C5A077193DEDBA19ED /* TvPlaybackContinuityTests.swift */; };
 		88EAF2D5152E23CD0313F599 /* TvTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E9348DA5FB9A7C402A96582 /* TvTheme.swift */; };
 		9F52D4BA04A6DCD48A9C7EA9 /* TvCinemaLogic.swift in Sources */ = {isa = PBXBuildFile; fileRef = F41B37312FDBBB923BA09D05 /* TvCinemaLogic.swift */; };
 		BC7A5A911016E91E46F626FD /* TvMediaClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19BE2F1C79A3FDA1D895C5DC /* TvMediaClient.swift */; };
 		BE273EF78DCB45585EC8C0C7 /* GeneratedTokens.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEF2359140EF62C3FE83E653 /* GeneratedTokens.swift */; };
 		CA43C80811776AE5DA341C05 /* PearTubeTVApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A72381D61FF324E80535120 /* PearTubeTVApp.swift */; };
+		DC8DDE38B8582C0379A18252 /* TvPlaybackContinuity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7490C5C2E8062D1BF206EDD5 /* TvPlaybackContinuity.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -40,7 +42,9 @@
 /* Begin PBXFileReference section */
 		19BE2F1C79A3FDA1D895C5DC /* TvMediaClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvMediaClient.swift; sourceTree = "<group>"; };
 		1E9348DA5FB9A7C402A96582 /* TvTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvTheme.swift; sourceTree = "<group>"; };
+		230E13C5A077193DEDBA19ED /* TvPlaybackContinuityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvPlaybackContinuityTests.swift; sourceTree = "<group>"; };
 		4D5EE57A4BB8118F246CE98D /* PearTubeTVTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PearTubeTVTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		7490C5C2E8062D1BF206EDD5 /* TvPlaybackContinuity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvPlaybackContinuity.swift; sourceTree = "<group>"; };
 		7A72381D61FF324E80535120 /* PearTubeTVApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PearTubeTVApp.swift; sourceTree = "<group>"; };
 		85CB8D0F87D0EDEAED887A12 /* TvCinemaComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvCinemaComponents.swift; sourceTree = "<group>"; };
 		A3DA165BE73EAFB14E2B2DFC /* TvPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvPlayerView.swift; sourceTree = "<group>"; };
@@ -67,6 +71,7 @@
 			isa = PBXGroup;
 			children = (
 				B848AFD4892DCBD752BDB3C3 /* TvCinemaLogicTests.swift */,
+				230E13C5A077193DEDBA19ED /* TvPlaybackContinuityTests.swift */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -98,6 +103,7 @@
 				85CB8D0F87D0EDEAED887A12 /* TvCinemaComponents.swift */,
 				F41B37312FDBBB923BA09D05 /* TvCinemaLogic.swift */,
 				19BE2F1C79A3FDA1D895C5DC /* TvMediaClient.swift */,
+				7490C5C2E8062D1BF206EDD5 /* TvPlaybackContinuity.swift */,
 				A3DA165BE73EAFB14E2B2DFC /* TvPlayerView.swift */,
 				BB7BE0FB9B76E07C87AC72E0 /* TvScreens.swift */,
 				1E9348DA5FB9A7C402A96582 /* TvTheme.swift */,
@@ -219,6 +225,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				22EA6077A357007D55ABE92F /* TvCinemaLogicTests.swift in Sources */,
+				619E3F7328730EAA37843D09 /* TvPlaybackContinuityTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -232,6 +239,7 @@
 				51A6652A18975388985F4ECB /* TvCinemaComponents.swift in Sources */,
 				9F52D4BA04A6DCD48A9C7EA9 /* TvCinemaLogic.swift in Sources */,
 				BC7A5A911016E91E46F626FD /* TvMediaClient.swift in Sources */,
+				DC8DDE38B8582C0379A18252 /* TvPlaybackContinuity.swift in Sources */,
 				098493B392B59E1B25F84DD1 /* TvPlayerView.swift in Sources */,
 				21831505684190D0DC13ADAA /* TvScreens.swift in Sources */,
 				88EAF2D5152E23CD0313F599 /* TvTheme.swift in Sources */,

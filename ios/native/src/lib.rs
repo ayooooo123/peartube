@@ -101,10 +101,15 @@ pub extern "C" fn peartube_player_state(ptr: *mut PearTubePlayer) -> *mut c_char
             "stream": t.stream, "kind": match t.kind { TrackKind::Audio => "audio", TrackKind::Video => "video", TrackKind::Subtitle => "subtitle" },
             "codec": t.codec, "language": t.language, "title": t.title, "default": t.default,
         })).collect();
+        let chapters: Vec<_> = st.chapters.iter().enumerate().map(|(i, c)| json!({
+            "title": c.title.clone().unwrap_or_else(|| format!("Chapter {}", i + 1)),
+            "startMs": c.start.as_millis() as u64,
+            "endMs": c.end.map(|e| e.as_millis() as u64),
+        })).collect();
         string(json!({
             "positionMs": st.position.as_millis() as u64, "durationMs": st.duration.map(|d| d.as_millis() as u64),
             "playing": st.playing, "buffering": st.buffering, "ended": st.ended, "error": st.error,
-            "tracks": tracks, "audio": st.audio, "subtitle": st.subtitle,
+            "tracks": tracks, "chapters": chapters, "audio": st.audio, "subtitle": st.subtitle,
             "videoWidth": st.video_size.map(|s| s.0), "videoHeight": st.video_size.map(|s| s.1),
             "videoDecoder": st.video_decoder, "droppedFrames": st.dropped_frames,
         }).to_string())

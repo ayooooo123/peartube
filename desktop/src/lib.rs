@@ -11,6 +11,7 @@ pub mod keychain;
 pub mod liked_songs;
 pub mod mini_drag;
 pub mod playback;
+pub mod playback_continuity;
 pub mod search_rank;
 pub mod settings;
 #[forbid(unsafe_code)]

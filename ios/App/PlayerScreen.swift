@@ -10,7 +10,53 @@ struct PlayerScreen: View {
     @State private var info = false
     @State private var showQueue = false
     @State private var hideTask: Task<Void, Never>?
+    @State private var dismissedSkipKeys: Set<String> = []
     private var entry: MediaEntry? { player.entry }
+
+    private var isCurrentEpisode: Bool {
+        guard let entry else { return false }
+        if entry.seasonNumber != nil && entry.episodeNumber != nil { return true }
+        if let queued = model.currentQueuedVideo, queued.season != nil && queued.episode != nil { return true }
+        if let matched = CatalogText.matchIMDb(entry.mediaID), matched.season != nil && matched.episode != nil { return true }
+        return false
+    }
+
+    private var isCurrentExternalVideo: Bool {
+        guard let entry else { return false }
+        return entry.key.hasPrefix("disc:") || (model.currentQueuedVideo?.isDiscoverVideo == true)
+    }
+
+    private var activeSkipPrompt: SkipPrompt? {
+        guard player.state.error.isEmpty,
+              !player.state.ended,
+              model.pendingAutoAdvanceItem == nil,
+              player.state.durationMs > 0 else { return nil }
+        let chapters = PlaybackContinuity.normalizeChapters(
+            containerChapters: player.state.chapters,
+            discoverChapters: isCurrentExternalVideo ? model.activeDiscoverChapters : [],
+            durationMs: player.state.durationMs
+        )
+        if let intro = PlaybackContinuity.detectSkipIntroPrompt(
+            positionMs: player.state.positionMs,
+            durationMs: player.state.durationMs,
+            chapters: chapters,
+            isEpisode: isCurrentEpisode
+        ), !dismissedSkipKeys.contains(intro.key) {
+            return intro
+        }
+        if let credits = PlaybackContinuity.detectSkipCreditsOrNextPrompt(
+            positionMs: player.state.positionMs,
+            durationMs: player.state.durationMs,
+            chapters: chapters,
+            isEpisode: isCurrentEpisode,
+            isExternalVideo: isCurrentExternalVideo,
+            hasNext: model.hasNextQueuedVideo,
+            nextTitle: model.nextQueuedVideo?.title
+        ), !dismissedSkipKeys.contains(credits.key) {
+            return credits
+        }
+        return nil
+    }
     var body: some View {
         ZStack {
             PlayerSurface(player: player).ignoresSafeArea()
@@ -30,6 +76,18 @@ struct PlayerScreen: View {
                 playbackControls
                     .transition(.opacity)
                     .simultaneousGesture(TapGesture().onEnded { reveal() })
+            }
+            if let prompt = activeSkipPrompt {
+                VStack {
+                    Spacer(minLength: 0)
+                    HStack {
+                        Spacer(minLength: 0)
+                        skipPromptPill(prompt)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, (controls || !player.state.playing) ? 116 : 36)
+                }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -64,6 +122,7 @@ struct PlayerScreen: View {
             reveal()
         }
         .onChange(of: player.entry?.key) { _, _ in
+            dismissedSkipKeys = []
             model.cancelVideoAutoAdvance(resetEndedKey: true)
             reveal()
         }
@@ -197,6 +256,50 @@ struct PlayerScreen: View {
         .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 20)
         .foregroundStyle(.white)
         .background(LinearGradient(colors: [.black.opacity(0.65), .clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom).allowsHitTesting(false))
+    }
+
+    private func skipPromptPill(_ prompt: SkipPrompt) -> some View {
+        HStack(spacing: 4) {
+            Button {
+                if prompt.actionIsNext {
+                    model.playNextInVideoQueue()
+                } else if let targetMs = prompt.targetMs {
+                    dismissedSkipKeys.insert(prompt.key)
+                    player.seek(targetMs)
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: prompt.actionIsNext ? "forward.end.fill" : "forward.fill")
+                        .font(.caption.weight(.bold))
+                    Text(prompt.label)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.white)
+                .padding(.leading, 14)
+                .padding(.trailing, 8)
+                .padding(.vertical, 10)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("player.skipPrompt")
+
+            Button {
+                dismissedSkipKeys.insert(prompt.key)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .frame(width: 30, height: 34)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss \(prompt.label)")
+            .accessibilityIdentifier("player.skipPrompt.dismiss")
+            .padding(.trailing, 4)
+        }
+        .background(Color.black.opacity(0.76), in: Capsule())
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 1))
+        .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
     }
 
     private func upNextBanner(_ item: VideoQueueItem) -> some View {
@@ -450,9 +553,15 @@ struct VideoQueueSheet: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(PTColor.ink)
                             .lineLimit(2)
+                        let sourceBadge: String = {
+                            if item.isDiscoverVideo {
+                                return (item.discoverSource?.isEmpty == false ? (item.discoverSource ?? "Video") : "Video").capitalized
+                            }
+                            return item.isExternal ? "External / PearTube" : "Library"
+                        }()
                         let metaParts = [
                             item.subtitle.isEmpty ? nil : item.subtitle,
-                            item.isExternal ? "External / PearTube" : "Library"
+                            sourceBadge
                         ].compactMap { $0 }
                         Text(metaParts.joined(separator: " · "))
                             .font(.caption)

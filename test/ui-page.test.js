@@ -100,3 +100,72 @@ test('Discover page preserves tested IDs and tucks follow form behind disclosure
     assert.ok(discSection.includes(`id="${id}"`), `Discover preserves tested #${id}`)
   }
 })
+
+test('player includes interactive Up Next, Skip Intro/Credits, and auto-dismissing notifications', async () => {
+  const { page } = await import('../src/ui.js')
+
+  for (const id of ['pSkipPrompt', 'pSkipActBtn', 'pSkipDismissBtn', 'pUpNext', 'pUpNextText', 'pUpNextPlayBtn', 'pUpNextCancelBtn']) {
+    assert.ok(page.includes(`id="${id}"`), `player markup defines #${id}`)
+  }
+
+  for (const token of [
+    'function detectSkipIntro',
+    'function detectSkipCredits',
+    'function clearVideoQueue',
+    'function startVideoAutoAdvance',
+    'const sayTimers = new Map()',
+    'function dismissToast'
+  ]) {
+    assert.ok(page.includes(token), `inline script defines ${token}`)
+  }
+
+  const scripts = [...page.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(m => m[1]).filter(s => s.trim())
+  const mainScript = scripts.find(s => s.includes('function detectSkipIntro'))
+  assert.ok(mainScript, 'found inline script containing skip helpers')
+
+  const startIdx = mainScript.indexOf('const SKIP_INTRO_RE')
+  const endIdx = mainScript.indexOf('function hideSkipPrompt')
+  assert.ok(startIdx >= 0 && endIdx > startIdx, 'skip helper block is contiguous')
+  const skipBlock = mainScript.slice(startIdx, endIdx)
+  const { detectSkipIntro, detectSkipCredits } = new Function(`${skipBlock}\nreturn { detectSkipIntro, detectSkipCredits }`)()
+
+  // Chapter-based intro & recap detection
+  const introChapters = [
+    { title: 'Previously on', start: 0, end: 40 },
+    { title: 'Opening Theme', start: 40, end: 130 }
+  ]
+  const recap = detectSkipIntro(15, 2400, introChapters, true)
+  assert.equal(recap?.kind, 'recap')
+  assert.equal(recap?.label, 'Skip Recap')
+  assert.equal(recap?.targetSec, 40)
+
+  const intro = detectSkipIntro(60, 2400, introChapters, true)
+  assert.equal(intro?.kind, 'intro')
+  assert.equal(intro?.label, 'Skip Intro')
+  assert.equal(intro?.targetSec, 130)
+  assert.equal(detectSkipIntro(129, 2400, introChapters, true), null, 'intro hides within 1.5s of chapter end')
+  assert.equal(detectSkipIntro(140, 2400, introChapters, true), null, 'does not trigger fallback when intro chapter exists')
+
+  // Time fallback for episodes without intro chapters
+  const fallbackIntro = detectSkipIntro(20, 2400, [], true)
+  assert.equal(fallbackIntro?.kind, 'intro')
+  assert.equal(fallbackIntro?.label, 'Skip Intro')
+  assert.equal(fallbackIntro?.targetSec, 105)
+  assert.equal(detectSkipIntro(20, 2400, [], false), null, 'movies do not trigger episode intro fallback')
+
+  // Chapter-based and time-fallback credits / Next Episode detection
+  const creditChapters = [{ title: 'End Credits', start: 2280, end: 2400 }]
+  const chCredits = detectSkipCredits(2295, 2400, creditChapters, true, true, 'Show · S01E02')
+  assert.equal(chCredits?.kind, 'credits')
+  assert.equal(chCredits?.nextTitle, 'Show · S01E02')
+  assert.equal(detectSkipCredits(2295, 2400, creditChapters, true, false, ''), null, 'credits prompt requires hasNext')
+
+  const fbCredits = detectSkipCredits(2355, 2400, [], true, true, 'Show · S01E02')
+  assert.equal(fbCredits?.kind, 'credits')
+  assert.equal(fbCredits?.label, 'Next Episode')
+  assert.equal(fbCredits?.nextTitle, 'Show · S01E02')
+
+  const shortFbCredits = detectSkipCredits(280, 300, [], true, true, 'Short · S01E02')
+  assert.equal(shortFbCredits?.kind, 'credits')
+  assert.equal(detectSkipCredits(100, 2400, [], true, true, 'Show · S01E02'), null, 'credits prompt inactive mid-episode')
+})

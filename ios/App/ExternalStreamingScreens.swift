@@ -187,15 +187,13 @@ struct CatalogTitleDetailScreen: View {
         selectedSeason ?? seasons.first ?? 1
     }
 
-    private func orderedEpisodes(for detail: CatalogTitleDetail) -> [CatalogEpisode] {
-        detail.episodes.sorted { a, b in
-            if a.season != b.season {
-                if a.season == 0 { return false }
-                if b.season == 0 { return true }
-                return a.season < b.season
-            }
-            return a.episode < b.episode
-        }
+    private func orderedEpisodes(for detail: CatalogTitleDetail, startingSeason: Int? = nil) -> [CatalogEpisode] {
+        PlaybackContinuity.orderedSeriesEpisodes(
+            detail.episodes,
+            startingSeason: startingSeason,
+            seasonOf: \.season,
+            episodeOf: \.episode
+        )
     }
 
     private var seasonEpisodes: [CatalogEpisode] {
@@ -304,8 +302,8 @@ struct CatalogTitleDetailScreen: View {
             Spacer(minLength: 0)
         }
 
-        let allOrdered = detail.isSeries ? orderedEpisodes(for: detail) : []
-        let primaryEpisode = detail.isSeries ? (seasonEpisodes.first ?? allOrdered.first) : nil
+        let primaryEpisode = detail.isSeries ? (seasonEpisodes.first ?? orderedEpisodes(for: detail).first) : nil
+        let allOrdered = detail.isSeries ? orderedEpisodes(for: detail, startingSeason: primaryEpisode?.season) : []
 
         PTWrapLayout(spacing: 10, rowSpacing: 8) {
             Button {
@@ -412,7 +410,6 @@ struct CatalogTitleDetailScreen: View {
 
     @ViewBuilder
     private func episodesSection(_ detail: CatalogTitleDetail) -> some View {
-        let allOrdered = orderedEpisodes(for: detail)
         VStack(alignment: .leading, spacing: 12) {
             PTSectionHeader(title: "Episodes")
 
@@ -435,8 +432,9 @@ struct CatalogTitleDetailScreen: View {
             LazyVStack(spacing: 0) {
                 ForEach(seasonEpisodes) { ep in
                     let playEpisode = {
-                        let items = allOrdered.map { VideoQueueItem.fromCatalogEpisode(detail: detail, episode: $0) }
-                        let startIdx = allOrdered.firstIndex(of: ep) ?? 0
+                        let ordered = orderedEpisodes(for: detail, startingSeason: ep.season)
+                        let items = ordered.map { VideoQueueItem.fromCatalogEpisode(detail: detail, episode: $0) }
+                        let startIdx = ordered.firstIndex(of: ep) ?? 0
                         model.startVideoQueue(items, startIndex: startIdx, shuffle: false, label: detail.title)
                     }
                     VStack(alignment: .leading, spacing: 8) {

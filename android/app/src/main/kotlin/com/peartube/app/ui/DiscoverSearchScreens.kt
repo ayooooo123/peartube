@@ -88,6 +88,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
 import com.peartube.app.CINEMA_GENRES
+import com.peartube.app.ERROR_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.CatalogBrowseItem
 import com.peartube.app.CatalogEpisode
 import com.peartube.app.CatalogTitleDetail
@@ -439,6 +440,15 @@ fun DiscoverScreen(
     val loading by model.discoverLoading.collectAsState()
     val followBusy by model.discoverFollowBusy.collectAsState()
     val discoverError by model.discoverError.collectAsState()
+    LaunchedEffect(discoverError) {
+        val err = discoverError ?: return@LaunchedEffect
+        if (err.isNotBlank()) {
+            delay(ERROR_BANNER_AUTO_DISMISS_MS)
+            if (model.discoverError.value == err) {
+                model.discoverError.value = null
+            }
+        }
+    }
     val sourceFilter by model.discoverSourceFilter.collectAsState()
     val creatorFilter by model.discoverCreatorFilter.collectAsState()
     val activeTopic by model.discoverActiveTopic.collectAsState()

@@ -22,14 +22,14 @@ use std::time::{Duration, Instant};
 
 use futures_channel::mpsc::unbounded;
 use futures_util::StreamExt;
-use gpui_kit::assets::{Assets, icon_assets};
+use gpui_kit::assets::{Assets, IconName as Lucide, icon_assets};
 use gpui_kit::base::Root;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::api::{ApiClient, fetch_art_bytes, imdb_poster_url, run_blocking};
@@ -39,11 +39,15 @@ use peartube::external_api::{
     debrid_label, indexer_label,
 };
 use peartube::playback::{CODECS, FULLSCREEN_COOLDOWN, SKIP, clock, track_label};
+use peartube::playback_continuity::{
+    ERROR_AUTO_DISMISS_MS, NOTICE_AUTO_DISMISS_MS, SkipPrompt, detect_skip_credits_or_next_prompt,
+    detect_skip_intro_prompt, is_persistent_notice, normalize_chapters,
+};
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::video_queue::{
     VideoQueueItem, VideoQueueSnapshot, VideoQueueSource, build_catalog_series_queue,
-    build_library_series_queue, fisher_yates_shuffle, random_seed,
+    build_library_series_queue, extract_imdb_id, fisher_yates_shuffle, random_seed,
 };
 use peartube::worker::{
     AccountState, AccountSyncStatus, CastEntryMeta, Entry, Event as WorkerEvent, GlobalHit,
@@ -137,6 +141,8 @@ pub(crate) struct TvReceiverApp {
     pub(crate) cached_vault_passphrase: Option<String>,
     pub(crate) notice: Option<SharedString>,
     pub(crate) error: Option<SharedString>,
+    pub(crate) notice_dismiss_task: Option<Task<()>>,
+    pub(crate) error_dismiss_task: Option<Task<()>>,
     pub(crate) discover_type: String,
     pub(crate) discover_list: String,
     pub(crate) discover_items: Vec<CatalogBrowseItem>,
@@ -203,6 +209,7 @@ pub(crate) struct TvReceiverApp {
     pub(crate) video_queue_shuffle: bool,
     pub(crate) video_queue_label: String,
     pub(crate) video_queue_play_seq: u64,
+    pub(crate) dismissed_skip_keys: HashSet<String>,
     pub(crate) play_mode: String,
     pub(crate) player: Option<Arc<Player>>,
     pub(crate) video: Option<VideoView>,
@@ -319,6 +326,8 @@ impl TvReceiverApp {
             cached_vault_passphrase: None,
             notice: None,
             error: None,
+            notice_dismiss_task: None,
+            error_dismiss_task: None,
             discover_type: "movie".into(),
             discover_list: "top".into(),
             discover_items: Vec::new(),
@@ -338,6 +347,7 @@ impl TvReceiverApp {
             video_queue_shuffle: false,
             video_queue_label: String::new(),
             video_queue_play_seq: 0,
+            dismissed_skip_keys: HashSet::new(),
             poster_cache: HashMap::new(),
             poster_pending: HashSet::new(),
             poster_failed: HashSet::new(),
@@ -416,8 +426,7 @@ impl TvReceiverApp {
             Ok(w) => w,
             Err(err) => {
                 let _ = this.update(cx, |this, cx| {
-                    this.error = Some(err.into());
-                    cx.notify();
+                    this.set_error(err, cx);
                 });
                 return;
             }
@@ -440,8 +449,7 @@ impl TvReceiverApp {
                 }
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.error = Some(err.into());
-                        cx.notify();
+                        this.set_error(err, cx);
                     });
                 }
             }
@@ -452,8 +460,7 @@ impl TvReceiverApp {
                 }
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.error = Some(err.into());
-                        cx.notify();
+                        this.set_error(err, cx);
                     });
                 }
             }
@@ -506,10 +513,57 @@ impl TvReceiverApp {
                 self.pending_cmds.push(cmd);
             }
             WorkerEvent::Fatal(err) => {
-                self.error = Some(err.into());
+                self.set_error(err, cx);
             }
             WorkerEvent::Exited => {}
         }
+        cx.notify();
+    }
+
+    pub(crate) fn set_notice(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let message: SharedString = msg.into();
+        let persistent = is_persistent_notice(message.as_ref());
+        self.notice = Some(message);
+        self.notice_dismiss_task = None;
+        if !persistent {
+            self.notice_dismiss_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(NOTICE_AUTO_DISMISS_MS))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = None;
+                    this.notice_dismiss_task = None;
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_notice(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.notice_dismiss_task = None;
+        cx.notify();
+    }
+
+    pub(crate) fn set_error(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.error = Some(msg.into());
+        self.error_dismiss_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(ERROR_AUTO_DISMISS_MS))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.error = None;
+                this.error_dismiss_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn clear_error(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        self.error_dismiss_task = None;
         cx.notify();
     }
 
@@ -816,12 +870,12 @@ impl TvReceiverApp {
                 match res {
                     Ok(open) => {
                         if let Some(entry) = open.entry {
-                            this.play_local_entry(entry, 0, None, window, cx);
+                            this.play_standalone_entry(entry, 0, None, window, cx);
                         }
                     }
                     Err(err) => {
                         this.hud_until = Instant::now() + SHOW_HUD;
-                        this.error = Some(err.into());
+                        this.set_error(err, cx);
                     }
                 }
                 cx.notify();
@@ -837,8 +891,33 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.prepare_standalone_video_queue(VideoQueueItem::from_external(req.clone(), meta.clone(), None));
+        self.set_standalone_single_video_queue(VideoQueueItem::from_external(req.clone(), meta.clone(), None));
+        let ep_expand = meta.season.zip(meta.episode).and_then(|(s, e)| {
+            req.imdb_id
+                .clone()
+                .or_else(|| extract_imdb_id(&meta.id))
+                .map(|tt| (tt, s, e))
+        });
+        if let Some((tt, s, e)) = &ep_expand
+            && let Some(detail) = self.title_detail.as_ref().and_then(|d| d.detail.as_ref())
+            && detail.imdb_id.eq_ignore_ascii_case(tt)
+            && !detail.episodes.is_empty()
+        {
+            let (items, start_idx) = build_catalog_series_queue(detail, None, Some((*s, *e)));
+            if !items.is_empty() {
+                self.video_queue = items;
+                self.video_queue_index = Some(start_idx);
+                self.video_queue_shuffle = false;
+                self.video_queue_label = detail.title.clone();
+            }
+        }
         self.play_external_target_preserving_queue(req, meta, 0, window, cx);
+        if let Some((tt, s, e)) = ep_expand
+            && self.video_queue.len() <= 1
+        {
+            let seq = self.video_queue_play_seq;
+            self.expand_series_queue_from_catalog(tt, (s, e), None, seq, cx);
+        }
     }
 
     fn play_external_target_preserving_queue(
@@ -850,15 +929,13 @@ impl TvReceiverApp {
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.api_client() else {
-            self.error = Some("Local peer API is still starting.".into());
-            cx.notify();
+            self.set_error("Local peer API is still starting.", cx);
             return;
         };
         self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
         let seq = self.video_queue_play_seq;
         self.play_busy = true;
-        self.error = None;
-        cx.notify();
+        self.clear_error(cx);
 
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.external_play(&req)?.into_playable(&meta, &client)).await;
@@ -875,8 +952,7 @@ impl TvReceiverApp {
                         this.prewarm_next_queued_video(cx);
                     }
                     Err(err) => {
-                        this.error = Some(err.into());
-                        cx.notify();
+                        this.set_error(err, cx);
                     }
                 }
             });
@@ -907,16 +983,16 @@ impl TvReceiverApp {
                 match outcome {
                     Ok((entry, ext_ctx)) => {
                         this.overlay = None;
-                        this.play_local_entry(entry, 0, ext_ctx, window, cx);
+                        this.play_standalone_entry(entry, 0, ext_ctx, window, cx);
                     }
                     Err(err) => {
                         if let Some(TvOverlay::SourcesPicker(p)) = &mut this.overlay {
                             p.resolving_id = None;
                             p.error = Some(err.into());
+                            cx.notify();
                         } else {
-                            this.error = Some(err.into());
+                            this.set_error(err, cx);
                         }
-                        cx.notify();
                     }
                 }
             });
@@ -989,18 +1065,18 @@ impl TvReceiverApp {
                             p.saving_id = None;
                             p.notice = Some(msg.clone().into());
                         }
-                        this.notice = Some(msg.into());
+                        this.set_notice(msg, cx);
                     }
                     Err(e) => {
                         if let Some(TvOverlay::SourcesPicker(p)) = &mut this.overlay {
                             p.saving_id = None;
                             p.error = Some(e.into());
+                            cx.notify();
                         } else {
-                            this.error = Some(e.into());
+                            this.set_error(e, cx);
                         }
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -1039,7 +1115,7 @@ impl TvReceiverApp {
                                 format!("Saving \"{}\" to PearTube.", saved.title)
                             };
                             ext.saved_notice = Some(msg.clone());
-                            this.notice = Some(msg.into());
+                            this.set_notice(msg, cx);
                         }
                         Err(e) => ext.save_error = Some(e),
                     }
@@ -1117,19 +1193,54 @@ impl TvReceiverApp {
             .detach();
     }
 
-    fn prepare_standalone_video_queue(&mut self, item: VideoQueueItem) {
-        if self.video_queue_index.is_none() && !self.video_queue.is_empty() {
-            self.video_queue.insert(0, item);
-            self.video_queue_index = Some(0);
-            if self.video_queue_label.is_empty() {
-                self.video_queue_label = "Up Next".into();
+    fn set_standalone_single_video_queue(&mut self, item: VideoQueueItem) {
+        self.video_queue = vec![item];
+        self.video_queue_index = Some(0);
+        self.video_queue_shuffle = false;
+        self.video_queue_label.clear();
+    }
+
+    fn expand_series_queue_from_catalog(
+        &mut self,
+        imdb_id: String,
+        episode_pos: (u32, u32),
+        current_entry: Option<Entry>,
+        seq: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking(move || client.catalog_title(&imdb_id, Some("series"))).await;
+            let Ok(Ok(detail)) = res else {
+                return;
+            };
+            if detail.episodes.is_empty() {
+                return;
             }
-        } else {
-            self.video_queue = vec![item];
-            self.video_queue_index = Some(0);
-            self.video_queue_shuffle = false;
-            self.video_queue_label.clear();
-        }
+            let (mut items, start_idx) = build_catalog_series_queue(&detail, None, Some(episode_pos));
+            if items.len() <= 1 {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.video_queue_play_seq != seq || items.len() <= this.video_queue.len() {
+                    return;
+                }
+                if let Some(entry) = current_entry
+                    && let Some(slot) = items.get_mut(start_idx)
+                {
+                    *slot = VideoQueueItem::from_entry(entry);
+                }
+                this.video_queue = items;
+                this.video_queue_index = Some(start_idx);
+                this.video_queue_shuffle = false;
+                this.video_queue_label = detail.title;
+                this.prewarm_next_queued_video(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn play_standalone_entry(
@@ -1140,8 +1251,47 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.prepare_standalone_video_queue(VideoQueueItem::from_entry(entry.clone()));
         self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        let seq = self.video_queue_play_seq;
+        let ep_pos = entry
+            .season
+            .zip(entry.episode)
+            .or_else(|| ext_ctx.as_ref().and_then(|e| e.season.zip(e.episode)));
+
+        if let Some((season, episode)) = ep_pos {
+            let imdb_id = extract_imdb_id(&entry.id)
+                .or_else(|| ext_ctx.as_ref().and_then(|e| extract_imdb_id(&e.media_id)));
+            let local_tile = self
+                .catalog
+                .series
+                .iter()
+                .find(|t| {
+                    t.items.iter().any(|i| i.entry.key == entry.key || i.entry.id == entry.id)
+                        || imdb_id
+                            .as_deref()
+                            .is_some_and(|tt| t.imdb.as_deref().is_some_and(|ti| ti.eq_ignore_ascii_case(tt)))
+                        || (!entry.series_key.is_empty()
+                            && t.items.iter().any(|i| i.entry.series_key == entry.series_key))
+                })
+                .cloned();
+            if let Some(tile) = local_tile {
+                let (items, start_idx) = build_library_series_queue(&tile, Some(&entry));
+                self.video_queue = items;
+                self.video_queue_index = Some(start_idx);
+                self.video_queue_shuffle = false;
+                self.video_queue_label = tile.title;
+            } else {
+                self.set_standalone_single_video_queue(VideoQueueItem::from_entry(entry.clone()));
+            }
+            if let Some(tt) = imdb_id
+                && (ext_ctx.is_some() || self.video_queue.len() <= 1)
+            {
+                self.expand_series_queue_from_catalog(tt, (season, episode), Some(entry.clone()), seq, cx);
+            }
+        } else {
+            self.set_standalone_single_video_queue(VideoQueueItem::from_entry(entry.clone()));
+        }
+
         self.play_local_entry(entry, start_ms, ext_ctx, window, cx);
         self.prewarm_next_queued_video(cx);
     }
@@ -1202,12 +1352,14 @@ impl TvReceiverApp {
             self.video_queue_label = "Up Next".into();
         }
         let upcoming = self.video_queue_snapshot().upcoming_count();
-        self.notice = Some(format!(
-            "{} \"{label}\" ({upcoming} in queue).",
-            if play_next { "Playing next:" } else { "Queued" }
-        ).into());
+        self.set_notice(
+            format!(
+                "{} \"{label}\" ({upcoming} in queue).",
+                if play_next { "Playing next:" } else { "Queued" }
+            ),
+            cx,
+        );
         self.prewarm_next_queued_video(cx);
-        cx.notify();
     }
 
     pub(crate) fn play_next_in_video_queue(
@@ -1247,6 +1399,7 @@ impl TvReceiverApp {
             VideoQueueSource::External(req, meta) => {
                 self.play_external_target_preserving_queue(req, meta, pos, window, cx);
             }
+            VideoQueueSource::DiscoverVideo { .. } => {}
         }
     }
 
@@ -1295,7 +1448,8 @@ impl TvReceiverApp {
         self.playback_origin = args.origin;
         self.play_mode = args.mode;
         self.external_ctx = args.ext_ctx;
-        self.error = None;
+        self.dismissed_skip_keys.clear();
+        self.clear_error(cx);
         self.hud_until = Instant::now() + SHOW_HUD;
         self.pending_seek_ms = (args.start_ms > 0).then_some(args.start_ms);
 
@@ -1332,7 +1486,7 @@ impl TvReceiverApp {
                 })
                 .detach();
             }
-            Err(err) => self.error = Some(err.into()),
+            Err(err) => self.set_error(err, cx),
         }
         cx.notify();
     }
@@ -1470,6 +1624,7 @@ impl TvReceiverApp {
         self.cast_entry = None;
         self.external_ctx = None;
         self.pending_seek_ms = None;
+        self.dismissed_skip_keys.clear();
         self.state = State::default();
     }
 
@@ -1862,7 +2017,7 @@ impl TvReceiverApp {
                     Ok(_) => {
                         this.pair_status = PairStatus::default();
                         this.overlay = None;
-                        this.notice = Some("Device approved and linked.".into());
+                        this.set_notice("Device approved and linked.", cx);
                         this.refresh_account_meta(cx);
                     }
                     Err(e) => this.pair_error = Some(e.into()),
@@ -2034,7 +2189,7 @@ impl TvReceiverApp {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.pair_busy = false;
                 this.overlay = None;
-                this.notice = Some("TV linked — Account Sync active.".into());
+                this.set_notice("TV linked — Account Sync active.", cx);
                 this.refresh_library(cx);
                 this.refresh_account_meta(cx);
                 this.sync_from_account(window, cx);
@@ -2195,8 +2350,7 @@ impl TvReceiverApp {
         next.p2p_only_metadata = self.net_p2p_meta;
         next.cache_max_gb = self.net_cache_gb;
         if let Err(err) = next.save_for_vault(self.vault.configured) {
-            self.error = Some(err.into());
-            cx.notify();
+            self.set_error(err, cx);
             return;
         }
         self.settings = next.clone();
@@ -2209,9 +2363,8 @@ impl TvReceiverApp {
             .api_url
             .clone()
             .or_else(|| self.info.as_ref().and_then(|i| i.api_url.clone()));
-        self.error = None;
-        self.notice = None;
-        cx.notify();
+        self.clear_error(cx);
+        self.clear_notice(cx);
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
@@ -2243,22 +2396,20 @@ impl TvReceiverApp {
                                         &next,
                                         true,
                                     );
-                                    this.notice = Some(notice.into());
+                                    this.set_notice(notice, cx);
                                 }
                                 Err(err) => {
-                                    this.error = Some(err.into());
+                                    this.set_error(err, cx);
                                     this.refresh_library(cx);
                                     this.refresh_account_meta(cx);
                                 }
                             }
-                            cx.notify();
                         });
                     }
                     Err(err) => {
                         let _ = this.update(cx, |this, cx| {
-                            this.error = Some(err.into());
+                            this.set_error(err, cx);
                             this.refresh_account_meta(cx);
-                            cx.notify();
                         });
                     }
                 }
@@ -2287,17 +2438,15 @@ impl TvReceiverApp {
                         let _ = this.update_in(cx, |this, window, cx| {
                             this.on_receiver_started(rec, window, cx);
                             if let Err(err) = cache_res {
-                                this.error = Some(err.into());
+                                this.set_error(err, cx);
                             } else {
-                                this.notice = Some(notice.into());
+                                this.set_notice(notice, cx);
                             }
-                            cx.notify();
                         });
                     }
                     Err(err) => {
                         let _ = this.update(cx, |this, cx| {
-                            this.error = Some(err.into());
-                            cx.notify();
+                            this.set_error(err, cx);
                         });
                     }
                 }
@@ -2312,7 +2461,7 @@ impl TvReceiverApp {
                 && w.clear_cache(None).await.is_ok()
             {
                 let _ = this.update(cx, |this, cx| {
-                    this.notice = Some("Playback cache cleared.".into());
+                    this.set_notice("Playback cache cleared.", cx);
                     this.refresh_library(cx);
                 });
             }
@@ -2891,6 +3040,117 @@ impl TvReceiverApp {
         }
     }
 
+    fn active_skip_prompt(&self) -> Option<SkipPrompt> {
+        if self.state.error.is_some() || self.overlay.is_some() {
+            return None;
+        }
+        let duration_ms = self.state.duration.map(|d| d.as_millis() as u64).unwrap_or(0);
+        if duration_ms == 0 {
+            return None;
+        }
+        let position_ms = self.state.position.as_millis() as u64;
+        let chapters = normalize_chapters(&self.state.chapters, &[], duration_ms);
+        let is_episode = self.active_entry.as_ref().is_some_and(|e| e.season.is_some())
+            || self.external_ctx.as_ref().is_some_and(|e| e.season.is_some());
+        let queue_snap = self.video_queue_snapshot();
+        let has_next = self.playback_origin == PlaybackOrigin::LocalOrExternal && queue_snap.has_next();
+        let next_title = queue_snap.next_item().map(|n| n.title.as_str());
+
+        if let Some(prompt) = detect_skip_intro_prompt(position_ms, duration_ms, &chapters, is_episode)
+            && !self.dismissed_skip_keys.contains(&prompt.key)
+        {
+            return Some(prompt);
+        }
+        if let Some(prompt) = detect_skip_credits_or_next_prompt(
+            position_ms,
+            duration_ms,
+            &chapters,
+            is_episode,
+            false,
+            has_next,
+            next_title,
+        ) && !self.dismissed_skip_keys.contains(&prompt.key)
+        {
+            return Some(prompt);
+        }
+        None
+    }
+
+    fn render_tv_skip_prompt_pill(&self, prompt: SkipPrompt, cx: &mut Context<Self>) -> impl IntoElement {
+        let action_key = prompt.key.clone();
+        let dismiss_key = prompt.key.clone();
+        let action_is_next = prompt.action_is_next;
+        let target_ms = prompt.target_ms;
+        let next_caption = if action_is_next {
+            self.video_queue_snapshot().next_item().map(|n| {
+                if n.subtitle.is_empty() {
+                    n.title.clone()
+                } else {
+                    format!("{} · {}", n.subtitle, n.title)
+                }
+            })
+        } else {
+            None
+        };
+
+        h_flex()
+            .id("tv-skip-prompt-pill")
+            .absolute()
+            .right(px(28.))
+            .bottom(px(124.))
+            .items_center()
+            .gap_2()
+            .px_3p5()
+            .py_2()
+            .rounded(px(14.))
+            .bg(hsla(224. / 360., 0.34, 0.08, 0.92))
+            .border_1()
+            .border_color(hsla(0., 0., 1., 0.22))
+            .shadow_xl()
+            .text_color(white())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when_some(next_caption, |pill, caption| {
+                pill.child(
+                    div()
+                        .max_w(px(240.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(hsla(0., 0., 1., 0.7))
+                        .child(caption),
+                )
+            })
+            .child(
+                Button::new("tv-skip-prompt-action")
+                    .primary()
+                    .small()
+                    .icon(Icon::new(Lucide::SkipForward))
+                    .label(prompt.label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.dismissed_skip_keys.insert(action_key.clone());
+                        if action_is_next {
+                            this.play_next_in_video_queue(window, cx);
+                        } else if let (Some(p), Some(ms)) = (&this.player, target_ms) {
+                            p.seek(Duration::from_millis(ms));
+                            this.report_now(cx);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(action_is_next, |pill| {
+                pill.child(
+                    Button::new("tv-skip-prompt-dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Stay on this video")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dismissed_skip_keys.insert(dismiss_key.clone());
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
     fn render_player_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let playing = self.state.playing;
         let has_save_error = self.external_ctx.as_ref().is_some_and(|e| e.save_error.is_some());
@@ -2906,8 +3166,9 @@ impl TvReceiverApp {
         let busy = self.state.buffering && self.state.error.is_none();
         let (placer, mover) = (cx.entity().downgrade(), cx.entity().downgrade());
         let modal_open = self.overlay.is_some();
+        let skip_prompt = self.active_skip_prompt();
         if let Some(video) = &self.video {
-            video.set_overlay_visible(show_hud || busy || modal_open);
+            video.set_overlay_visible(show_hud || busy || modal_open || skip_prompt.is_some());
         }
 
         v_flex()
@@ -2991,7 +3252,8 @@ impl TvReceiverApp {
                         .size_full(),
                     )
                     .when(busy, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().child(Spinner::new().large().color(white()))))
-                    .when(show_hud, |d| d.child(self.render_player_hud(window.is_fullscreen(), cx))),
+                    .when(show_hud, |d| d.child(self.render_player_hud(window.is_fullscreen(), cx)))
+                    .when_some(skip_prompt, |d, prompt| d.child(self.render_tv_skip_prompt_pill(prompt, cx))),
             )
     }
 
@@ -3158,8 +3420,7 @@ impl TvReceiverApp {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DANGER)).child(err))
                         .child(Button::new("tv-hud-err-dismiss").ghost().small().label("Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                            this.error = None;
-                            cx.notify();
+                            this.clear_error(cx);
                         }))),
                 )
             })
@@ -3226,8 +3487,7 @@ impl Render for TvReceiverApp {
                                 .border_color(hsla(0., 0.7, 0.5, 0.45))
                                 .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DANGER)).child(msg))
                                 .child(Button::new("tv-dismiss-error").ghost().small().label("Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                                    this.error = None;
-                                    cx.notify();
+                                    this.clear_error(cx);
                                 }))),
                         )
                     })
@@ -3240,8 +3500,7 @@ impl Render for TvReceiverApp {
                                 .bg(hsla(142. / 360., 0.5, 0.2, 0.45))
                                 .child(div().text_xs().text_color(rgb(ACCENT)).child(msg))
                                 .child(Button::new("tv-dismiss-notice").ghost().small().label("Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                                    this.notice = None;
-                                    cx.notify();
+                                    this.clear_notice(cx);
                                 }))),
                         )
                     })

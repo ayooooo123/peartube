@@ -7,8 +7,9 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::worker::{Entry, Status};
@@ -229,11 +230,7 @@ impl PearTube {
                     self.room,
                     Room::Listen(ListenTab::Albums | ListenTab::Artists | ListenTab::Tracks)
                 ))
-                || (has_any_videos
-                    && matches!(
-                        self.room,
-                        Room::Watch(WatchKind::Movies | WatchKind::Series | WatchKind::Clips)
-                    )));
+                || (has_any_videos && matches!(self.room, Room::Watch(WatchKind::Clips))));
 
         let body: AnyElement = match &self.detail {
             Some(DetailView::Album(key)) => self.render_album_detail(key, cx).into_any_element(),
@@ -241,6 +238,9 @@ impl PearTube {
             Some(DetailView::Title(key)) => self.render_title_detail(key, cx).into_any_element(),
             Some(DetailView::CatalogTitle(imdb, mt)) => {
                 self.render_catalog_title_detail(imdb, mt, cx)
+            }
+            Some(DetailView::CatalogShelf(_)) => {
+                self.render_catalog_shelf_detail(cx).into_any_element()
             }
             Some(DetailView::ExternalVideo(_)) => {
                 self.render_external_video_detail(cx).into_any_element()
@@ -285,12 +285,28 @@ impl PearTube {
                             .into_any_element()
                     } else {
                         div()
-                            .id("main-scroll")
+                            .relative()
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .overflow_y_scrollbar()
-                            .child(body)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("main-scroll")
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_y_scroll()
+                                    .lock_scroll_axis()
+                                    .track_scroll(&self.main_scroll_handle)
+                                    .on_scroll_wheel(cx.listener(
+                                        |this, _ev: &ScrollWheelEvent, _, cx| {
+                                            this.maybe_paginate_main_scroll(cx);
+                                        },
+                                    ))
+                                    .child(body),
+                            )
+                            .child(Scrollbar::vertical(&self.main_scroll_handle))
                             .into_any_element()
                     }),
             )

@@ -184,6 +184,9 @@ struct HomeScreen: View {
             || !model.recentSongs.isEmpty
             || music.currentTrack != nil
             || !model.listenDiscoverTracks.isEmpty
+            || !model.recentWatches.isEmpty
+            || !model.becauseYouWatchedShelves.isEmpty
+            || !model.homeCatalogShelves.isEmpty
             || !model.catalogMovies.isEmpty
             || !model.catalogSeries.isEmpty
     }
@@ -191,7 +194,10 @@ struct HomeScreen: View {
     private var hasVideoSections: Bool {
         showWatch && (
             !model.continueVideos.isEmpty
+                || !model.recentWatches.isEmpty
                 || !model.catalog.allVideos.isEmpty
+                || !model.becauseYouWatchedShelves.isEmpty
+                || !model.homeCatalogShelves.isEmpty
                 || !model.catalogMovies.isEmpty
                 || !model.catalogSeries.isEmpty
         )
@@ -373,6 +379,16 @@ struct HomeScreen: View {
                     }
                 }
 
+                // Recently Watched rail (catalog, library, and external videos)
+                if showWatch && !model.recentWatches.isEmpty {
+                    RecentWatchesRailView(
+                        items: model.recentWatches,
+                        model: model,
+                        horizontalPadding: 16,
+                        onNavigate: onNavigate
+                    )
+                }
+
                 // Library Movies & TV (2:3 optical posters) or Clips
                 if showWatch && !model.catalog.moviesAndSeries.isEmpty {
                     moviesAndSeriesRail
@@ -380,13 +396,37 @@ struct HomeScreen: View {
                     clipsRail
                 }
 
-                // Trending Cinema rails (Watch scope or when library has fewer than 4 videos)
-                if showWatch && !model.settings.privateRouting && (scope == .watch || model.catalog.allVideos.count < 4) {
-                    if !model.catalogMovies.isEmpty {
-                        discoverCatalogRail(title: "Trending Movies", items: model.catalogMovies)
+                // Personalized "Because you watched" + 20 curated zero-duplicate cinema shelves
+                if showWatch && !model.settings.privateRouting {
+                    ForEach(model.becauseYouWatchedShelves) { shelf in
+                        CatalogShelfRowView(
+                            shelf: shelf,
+                            model: model,
+                            horizontalPadding: 16,
+                            posterWidth: 126,
+                            onLoadMore: { model.loadMoreBecauseYouWatchedShelf(shelf.id) },
+                            onNavigate: onNavigate
+                        )
                     }
-                    if !model.catalogSeries.isEmpty {
-                        discoverCatalogRail(title: "Popular TV Shows", items: model.catalogSeries)
+
+                    if !model.homeCatalogShelves.isEmpty {
+                        ForEach(model.homeCatalogShelves) { shelf in
+                            CatalogShelfRowView(
+                                shelf: shelf,
+                                model: model,
+                                horizontalPadding: 16,
+                                posterWidth: 126,
+                                onLoadMore: { model.loadMoreHomeCatalogShelf(shelf.id) },
+                                onNavigate: onNavigate
+                            )
+                        }
+                    } else {
+                        if !model.catalogMovies.isEmpty {
+                            discoverCatalogRail(title: "Trending Movies", items: model.catalogMovies)
+                        }
+                        if !model.catalogSeries.isEmpty {
+                            discoverCatalogRail(title: "Popular TV Shows", items: model.catalogSeries)
+                        }
                     }
                 }
             }

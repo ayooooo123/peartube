@@ -7,6 +7,7 @@ enum AppRoute: Hashable {
     case shelf(String)
     case likedSongs
     case catalogTitle(String, String)
+    case catalogShelf(id: String, title: String, type: String, list: String, genre: String)
     case creatorChannel(url: String, source: String, name: String, creatorId: String)
 }
 
@@ -49,6 +50,15 @@ struct MainShellView: View {
                     LikedSongsScreen(model: model, music: music) { path.append($0) }
                 case .catalogTitle(let imdbId, let type):
                     CatalogTitleDetailScreen(imdbId: imdbId, mediaType: type, model: model)
+                case .catalogShelf(let id, let title, let type, let list, let genre):
+                    CatalogShelfBrowseScreen(
+                        shelfId: id,
+                        title: title,
+                        mediaType: type,
+                        initialList: list,
+                        genre: genre,
+                        model: model
+                    ) { path.append($0) }
                 case .creatorChannel(let url, let source, let name, let creatorId):
                     CreatorChannelScreen(
                         channelURL: url,

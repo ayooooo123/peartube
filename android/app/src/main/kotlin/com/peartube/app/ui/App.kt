@@ -514,6 +514,22 @@ fun App(model: AppModel, player: PlayerHost) {
                                     FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
                                 }
                             }
+                            is Screen.CatalogShelfBrowse -> {
+                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+                                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                                        CatalogShelfBrowseScreen(
+                                            model = model,
+                                            shelfId = current.shelfId,
+                                            title = current.title,
+                                            type = current.type,
+                                            list = current.list,
+                                            genre = current.genre,
+                                            onBack = { model.popScreen() },
+                                        )
+                                    }
+                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                }
+                            }
                             Screen.MusicPlayerFull -> Box(Modifier.fillMaxSize().background(Bg))
                             Screen.LikedSongs -> {
                                 Column(Modifier.fillMaxSize().navigationBarsPadding()) {

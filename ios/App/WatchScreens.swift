@@ -27,6 +27,8 @@ struct WatchScreen: View {
     @ObservedObject var model: AppModel
     let onNavigate: (AppRoute) -> Void
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
     @State private var savedOnly = false
     @State private var showPendingQueue = false
     @State private var showFollowSheet = false
@@ -68,6 +70,37 @@ struct WatchScreen: View {
     }
 
     private let twoColumns = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
+
+    private var adaptiveCatalogColumns: [GridItem] {
+        let count = horizontalSizeClass == .regular ? 3 : 2
+        return Array(repeating: GridItem(.flexible(), spacing: 14), count: count)
+    }
+
+    private var watchCatalogType: String {
+        kind == .series ? "series" : "movie"
+    }
+
+    private var filteredRecentWatches: [RecentWatchItem] {
+        switch kind {
+        case .movies:
+            return model.recentWatches.filter { !$0.isSeries && !$0.isExternalVideo }
+        case .series:
+            return model.recentWatches.filter { $0.isSeries }
+        default:
+            return model.recentWatches
+        }
+    }
+
+    private var filteredBecauseYouWatchedShelves: [CatalogShelf] {
+        switch kind {
+        case .movies:
+            return model.becauseYouWatchedShelves.filter { $0.type == "movie" }
+        case .series:
+            return model.becauseYouWatchedShelves.filter { $0.type == "series" }
+        default:
+            return model.becauseYouWatchedShelves
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -154,7 +187,25 @@ struct WatchScreen: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, (kind == .movies || kind == .series) && !model.settings.privateRouting ? 4 : 10)
+                }
+
+                if (kind == .movies || kind == .series) && !model.settings.privateRouting {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(CatalogShelfLogic.discoverGenres, id: \.id) { genre in
+                                PTChipButton(
+                                    title: genre.label,
+                                    selected: model.watchCatalogGenre == genre.id,
+                                    identifier: "watch.genre.\(genre.id.isEmpty ? "all" : genre.id.lowercased())"
+                                ) {
+                                    model.setWatchCatalogGenre(type: watchCatalogType, genre: genre.id)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
+                    }
                 }
             }
 
@@ -163,6 +214,14 @@ struct WatchScreen: View {
             rowsContent
         }
         .background(PTColor.bg)
+        .onChange(of: model.watchKindFilter) { _, newKind in
+            if newKind == .movies || newKind == .series {
+                let targetType = newKind == .series ? "series" : "movie"
+                model.setWatchCatalogGenre(type: targetType, genre: model.watchCatalogGenre)
+            } else if !model.watchCatalogGenre.isEmpty {
+                model.watchCatalogGenre = ""
+            }
+        }
         .sheet(isPresented: $showPendingQueue) {
             VideoQueueSheet(model: model)
                 .presentationDetents([.medium, .large])
@@ -252,6 +311,12 @@ struct WatchScreen: View {
         }
     }
 
+    private var isShowingGenreGrid: Bool {
+        (kind == .movies || kind == .series)
+            && !model.settings.privateRouting
+            && !model.watchCatalogGenre.isEmpty
+    }
+
     private var rowsContent: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 24) {
@@ -266,10 +331,15 @@ struct WatchScreen: View {
                     )
                 }
 
-                VStack(alignment: .leading, spacing: 24) {
+                if isShowingGenreGrid {
+                    watchGenreGridSection
+                        .padding(.horizontal, 16)
+                        .padding(.top, 16)
+                } else {
                     if kind == .all && !continueVideos.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
                             PTSectionHeader(title: "Keep watching")
+                                .padding(.horizontal, 16)
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(alignment: .top, spacing: 12) {
                                     ForEach(continueVideos.prefix(10), id: \.entry.key) { item in
@@ -303,78 +373,97 @@ struct WatchScreen: View {
                                         .accessibilityIdentifier("library.continue.\(item.entry.key)")
                                     }
                                 }
+                                .padding(.horizontal, 16)
                             }
                         }
+                        .padding(.top, kind == .all && featuredHeroSelection != nil ? 0 : 16)
                     }
 
-                    switch kind {
-                    case .all:
-                        if !moviesAndSeries.isEmpty {
-                            VStack(alignment: .leading, spacing: 12) {
-                                PTSectionHeader(title: "Movies and series")
-                                LazyVGrid(columns: twoColumns, spacing: 18) {
-                                    ForEach(moviesAndSeries) { tile in
-                                        VideoPosterCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
+                    if (kind == .all || kind == .movies || kind == .series) && !filteredRecentWatches.isEmpty {
+                        RecentWatchesRailView(
+                            items: filteredRecentWatches,
+                            model: model,
+                            horizontalPadding: 16,
+                            onNavigate: onNavigate
+                        )
+                        .padding(.top, (kind == .all && (featuredHeroSelection != nil || !continueVideos.isEmpty)) ? 0 : 16)
+                    }
+
+                    VStack(alignment: .leading, spacing: 24) {
+                        switch kind {
+                        case .all:
+                            if !moviesAndSeries.isEmpty {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    PTSectionHeader(title: "Movies and series")
+                                    LazyVGrid(columns: twoColumns, spacing: 18) {
+                                        ForEach(moviesAndSeries) { tile in
+                                            VideoPosterCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if !clips.isEmpty {
-                            VStack(alignment: .leading, spacing: 12) {
-                                PTSectionHeader(title: "Clips")
+                            if !clips.isEmpty {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    PTSectionHeader(title: "Clips")
+                                    ForEach(clips) { tile in
+                                        ClipWideCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
+                                    }
+                                }
+                            }
+                            if moviesAndSeries.isEmpty && clips.isEmpty && !hasWatchDiscovery {
+                                emptyWatchState
+                            }
+                        case .movies:
+                            if !movies.isEmpty {
+                                LazyVGrid(columns: twoColumns, spacing: 18) {
+                                    ForEach(movies) { tile in
+                                        VideoPosterCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
+                                    }
+                                }
+                            } else if model.settings.privateRouting || (model.watchMovieShelves.isEmpty && model.catalogMovies.isEmpty && !model.catalogBusy) {
+                                emptyWatchState
+                            }
+                        case .series:
+                            if !series.isEmpty {
+                                LazyVGrid(columns: twoColumns, spacing: 18) {
+                                    ForEach(series) { tile in
+                                        VideoPosterCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
+                                    }
+                                }
+                            } else if model.settings.privateRouting || (model.watchSeriesShelves.isEmpty && model.catalogSeries.isEmpty && !model.catalogBusy) {
+                                emptyWatchState
+                            }
+                        case .creators:
+                            creatorsWatchSection
+                        case .clips:
+                            if !clips.isEmpty {
                                 ForEach(clips) { tile in
                                     ClipWideCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
                                 }
+                            } else if discoverCreatorVideos.isEmpty {
+                                emptyWatchState
                             }
-                        }
-                        if moviesAndSeries.isEmpty && clips.isEmpty && !hasWatchDiscovery {
-                            emptyWatchState
-                        }
-                    case .movies:
-                        if !movies.isEmpty {
-                            LazyVGrid(columns: twoColumns, spacing: 18) {
-                                ForEach(movies) { tile in
-                                    VideoPosterCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
-                                }
-                            }
-                        } else if model.catalogMovies.isEmpty {
-                            emptyWatchState
-                        }
-                    case .series:
-                        if !series.isEmpty {
-                            LazyVGrid(columns: twoColumns, spacing: 18) {
-                                ForEach(series) { tile in
-                                    VideoPosterCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
-                                }
-                            }
-                        } else if model.catalogSeries.isEmpty {
-                            emptyWatchState
-                        }
-                    case .creators:
-                        creatorsWatchSection
-                    case .clips:
-                        if !clips.isEmpty {
-                            ForEach(clips) { tile in
-                                ClipWideCard(tile: tile, model: model, width: nil, onNavigate: onNavigate)
-                            }
-                        } else if discoverCreatorVideos.isEmpty {
-                            emptyWatchState
                         }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.top, (kind == .all && (featuredHeroSelection != nil || !continueVideos.isEmpty || !filteredRecentWatches.isEmpty)) || ((kind == .movies || kind == .series) && !filteredRecentWatches.isEmpty) ? 0 : 16)
 
                     if kind != .creators {
                         watchDiscoverySection
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, kind == .all && featuredHeroSelection != nil ? 0 : 16)
-                .padding(.bottom, 120)
             }
+            .padding(.bottom, 120)
         }
         .background(PTColor.bg)
-        .task(id: model.apiBaseURL) {
+        .task(id: "\(model.apiBaseURL?.absoluteString ?? "")|\(kind.rawValue)") {
             guard model.apiBaseURL != nil else { return }
             await model.loadCatalogShelves(force: false)
+            if kind == .movies && model.watchCatalogGenre.isEmpty {
+                await model.loadWatchCatalogShelves(type: "movie", force: false)
+            } else if kind == .series && model.watchCatalogGenre.isEmpty {
+                await model.loadWatchCatalogShelves(type: "series", force: false)
+            }
             if model.discoverFeed == nil && !model.discoverLoading {
                 await model.loadDiscoverFeed(refresh: false)
             }
@@ -382,6 +471,68 @@ struct WatchScreen: View {
         .refreshable {
             await model.refresh()
             await model.loadCatalogShelves(force: true)
+            if kind == .movies {
+                if model.watchCatalogGenre.isEmpty {
+                    await model.loadWatchCatalogShelves(type: "movie", force: true)
+                } else {
+                    model.setWatchCatalogGenre(type: "movie", genre: model.watchCatalogGenre)
+                }
+            } else if kind == .series {
+                if model.watchCatalogGenre.isEmpty {
+                    await model.loadWatchCatalogShelves(type: "series", force: true)
+                } else {
+                    model.setWatchCatalogGenre(type: "series", genre: model.watchCatalogGenre)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var watchGenreGridSection: some View {
+        let genreLabel = CatalogShelfLogic.discoverGenres.first(where: { $0.id == model.watchCatalogGenre })?.label ?? model.watchCatalogGenre
+        VStack(alignment: .leading, spacing: 14) {
+            PTSectionHeader(title: "\(genreLabel) \(kind == .series ? "TV Shows" : "Movies")")
+
+            if model.watchCatalogGridBusy && model.watchCatalogGridItems.isEmpty {
+                HStack(spacing: 10) {
+                    ProgressView().tint(PTColor.brand)
+                    Text("Loading \(genreLabel.lowercased()) titles…")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                }
+                .padding(.vertical, 24)
+            } else if model.watchCatalogGridItems.isEmpty {
+                Text("No \(genreLabel.lowercased()) titles available right now.")
+                    .font(.subheadline)
+                    .foregroundStyle(PTColor.dim)
+                    .padding(.vertical, 20)
+            } else {
+                LazyVGrid(columns: adaptiveCatalogColumns, spacing: 18) {
+                    ForEach(Array(model.watchCatalogGridItems.enumerated()), id: \.element.id) { idx, item in
+                        CatalogPosterCard(item: item, model: model, width: nil, onNavigate: onNavigate)
+                            .onAppear {
+                                if idx >= model.watchCatalogGridItems.count - 6 {
+                                    model.loadMoreWatchCatalogGrid(type: watchCatalogType)
+                                }
+                            }
+                    }
+                }
+
+                if model.watchCatalogGridLoadingMore {
+                    HStack {
+                        Spacer()
+                        ProgressView().tint(PTColor.brand)
+                        Spacer()
+                    }
+                    .padding(.vertical, 16)
+                } else if model.watchCatalogGridHasMore {
+                    Color.clear
+                        .frame(height: 1)
+                        .onAppear {
+                            model.loadMoreWatchCatalogGrid(type: watchCatalogType)
+                        }
+                }
+            }
         }
     }
 
@@ -653,28 +804,83 @@ struct WatchScreen: View {
     }
 
     private var hasWatchDiscovery: Bool {
-        !model.catalogMovies.isEmpty || !model.catalogSeries.isEmpty || !discoverCreatorVideos.isEmpty
+        !model.recentWatches.isEmpty
+            || !model.becauseYouWatchedShelves.isEmpty
+            || !model.homeCatalogShelves.isEmpty
+            || !model.watchMovieShelves.isEmpty
+            || !model.watchSeriesShelves.isEmpty
+            || !model.catalogMovies.isEmpty
+            || !model.catalogSeries.isEmpty
+            || !discoverCreatorVideos.isEmpty
     }
 
     @ViewBuilder
     private var watchDiscoverySection: some View {
-        let showMovies = (kind == .all || kind == .movies) && !model.catalogMovies.isEmpty
-        let showSeries = (kind == .all || kind == .series) && !model.catalogSeries.isEmpty
-        let showCreators = (kind == .all || kind == .clips) && !discoverCreatorVideos.isEmpty
+        let allowExternal = !model.settings.privateRouting
+        let showCreators = allowExternal && (kind == .all || kind == .clips) && !discoverCreatorVideos.isEmpty
+        let bywShelves = allowExternal ? filteredBecauseYouWatchedShelves : []
+        let activeShelves: [CatalogShelf] = {
+            guard allowExternal else { return [] }
+            switch kind {
+            case .all: return model.homeCatalogShelves
+            case .movies: return model.watchMovieShelves
+            case .series: return model.watchSeriesShelves
+            case .creators, .clips: return []
+            }
+        }()
 
-        if showMovies || showSeries || showCreators {
-            VStack(alignment: .leading, spacing: 22) {
-                if showMovies {
-                    watchCatalogRail(title: "Trending Movies", items: model.catalogMovies)
+        if !bywShelves.isEmpty || !activeShelves.isEmpty || showCreators || (allowExternal && model.catalogBusy && (kind == .all || kind == .movies || kind == .series)) {
+            LazyVStack(alignment: .leading, spacing: 24) {
+                ForEach(bywShelves) { shelf in
+                    CatalogShelfRowView(
+                        shelf: shelf,
+                        model: model,
+                        horizontalPadding: 16,
+                        posterWidth: 132,
+                        onLoadMore: { model.loadMoreBecauseYouWatchedShelf(shelf.id) },
+                        onNavigate: onNavigate
+                    )
                 }
-                if showSeries {
-                    watchCatalogRail(title: "Popular TV Shows", items: model.catalogSeries)
+
+                ForEach(activeShelves) { shelf in
+                    CatalogShelfRowView(
+                        shelf: shelf,
+                        model: model,
+                        horizontalPadding: 16,
+                        posterWidth: 132,
+                        onLoadMore: {
+                            switch kind {
+                            case .all:
+                                model.loadMoreHomeCatalogShelf(shelf.id)
+                            case .movies:
+                                model.loadMoreWatchCatalogShelf(type: "movie", shelfId: shelf.id)
+                            case .series:
+                                model.loadMoreWatchCatalogShelf(type: "series", shelfId: shelf.id)
+                            case .creators, .clips:
+                                break
+                            }
+                        },
+                        onNavigate: onNavigate
+                    )
                 }
+
+                if activeShelves.isEmpty && allowExternal && model.catalogBusy && (kind == .all || kind == .movies || kind == .series) {
+                    HStack(spacing: 10) {
+                        ProgressView().tint(PTColor.brand)
+                        Text("Loading curated shelves…")
+                            .font(.subheadline)
+                            .foregroundStyle(PTColor.dim)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                }
+
                 if showCreators {
                     VStack(alignment: .leading, spacing: 12) {
                         PTSectionHeader(title: "From Creators", actionTitle: "Browse") {
                             model.room = .search
                         }
+                        .padding(.horizontal, 16)
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(alignment: .top, spacing: 12) {
                                 ForEach(discoverCreatorVideos.prefix(10)) { item in
@@ -721,6 +927,7 @@ struct WatchScreen: View {
                                     .buttonStyle(.plain)
                                 }
                             }
+                            .padding(.horizontal, 16)
                         }
                     }
                 }

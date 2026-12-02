@@ -9,6 +9,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -58,6 +59,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -72,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.peartube.app.player.Chapter
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
@@ -81,6 +86,7 @@ import com.peartube.shared.clock
 import com.peartube.shared.formatBytes
 import com.peartube.shared.prettyCodec
 import com.peartube.shared.setImmersive
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -110,12 +116,14 @@ class ReceiverActivity : ComponentActivity() {
                     onSurface = TvInk,
                 ),
             ) {
-                TvAppRoot(
-                    activity = this,
-                    model = app.model,
-                    worker = app.worker,
-                    host = player,
-                )
+                ProvideTvClock {
+                    TvAppRoot(
+                        activity = this,
+                        model = app.model,
+                        worker = app.worker,
+                        host = player,
+                    )
+                }
             }
         }
         window.decorView.post { ensureComposeFocus() }
@@ -285,21 +293,20 @@ private fun TvHudButton(
 ) {
     var focused by remember { mutableStateOf(false) }
     val bg = when {
-        focused && primary -> TvBrand
-        focused -> TvCardElevated
-        primary -> TvBrand.copy(alpha = 0.84f)
-        else -> TvBlack.copy(alpha = 0.65f)
+        focused -> TvPearl
+        primary -> TvPearl.copy(alpha = 0.88f)
+        else -> TvBlack.copy(alpha = 0.58f)
     }
     val borderCol = when {
-        focused -> TvAccent
-        primary -> TvBrand
-        else -> TvWhite.copy(alpha = 0.20f)
+        focused -> TvWhite
+        primary -> TvPearl.copy(alpha = 0.88f)
+        else -> TvWhite.copy(alpha = 0.18f)
     }
     Box(
         modifier
-            .clip(RoundedCornerShape(14.dp))
+            .clip(CircleShape)
             .background(bg)
-            .border(if (focused) 3.dp else 1.dp, borderCol, RoundedCornerShape(14.dp))
+            .border(if (focused) 2.dp else 1.dp, borderCol, CircleShape)
             .tvClickable(
                 enabled = !busy,
                 onFocused = onInteraction,
@@ -309,13 +316,13 @@ private fun TvHudButton(
                     onClick()
                 },
             )
-            .padding(horizontal = 18.dp, vertical = 11.dp),
+            .padding(horizontal = 18.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             label,
-            color = if (focused && !primary && accent == TvInk) TvWhite else accent,
-            fontSize = 15.sp,
+            color = if (focused || primary) TvPearlInk else accent,
+            fontSize = 14.sp,
             fontWeight = if (focused || primary) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1,
         )
@@ -326,21 +333,28 @@ private fun TvHudButton(
 private fun TvSeekBar(
     positionMs: Long,
     durationMs: Long?,
+    chapters: List<Chapter> = emptyList(),
     onSeek: (Long) -> Unit,
     onInteraction: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var focused by remember { mutableStateOf(false) }
     var barWidthPx by remember { mutableIntStateOf(1) }
+    val clockState = LocalTvClock.current
     val dur = (durationMs ?: 0L).coerceAtLeast(0L)
     val frac = if (dur > 0L) (positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+    val remainingMs = if (dur > 0L) (dur - positionMs).coerceAtLeast(0L) else 0L
+    val endsAt = clockState.endsAtText(remainingMs.takeIf { it > 0L })
+    val activeChapter = remember(chapters, positionMs) {
+        chapters.lastOrNull { it.startMs <= positionMs }?.title?.takeIf { it.isNotBlank() }
+    }
 
     Column(
         modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(if (focused) TvWhite.copy(alpha = 0.08f) else Color.Transparent)
-            .border(if (focused) 1.5.dp else 0.dp, if (focused) TvAccent else Color.Transparent, RoundedCornerShape(12.dp))
+            .border(if (focused) 1.5.dp else 0.dp, if (focused) TvPearl.copy(alpha = 0.85f) else Color.Transparent, RoundedCornerShape(12.dp))
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .onFocusChanged {
                 focused = it.isFocused
@@ -348,15 +362,16 @@ private fun TvSeekBar(
             }
             .onPreviewKeyEvent { ev ->
                 if (!focused || ev.type != KeyEventType.KeyDown || dur <= 0L) return@onPreviewKeyEvent false
+                val stepMs = TvClockLogic.seekStepMs(ev.nativeKeyEvent.repeatCount)
                 when (ev.nativeKeyEvent.keyCode) {
                     KeyEvent.KEYCODE_DPAD_LEFT -> {
                         onInteraction()
-                        onSeek((positionMs - 10_000L).coerceAtLeast(0L))
+                        onSeek((positionMs - stepMs).coerceAtLeast(0L))
                         true
                     }
                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
                         onInteraction()
-                        onSeek((positionMs + 10_000L).coerceAtMost(dur))
+                        onSeek((positionMs + stepMs).coerceAtMost(dur))
                         true
                     }
                     else -> false
@@ -373,41 +388,86 @@ private fun TvSeekBar(
                     }
                 }
             },
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Box(Modifier.fillMaxWidth().height(if (focused) 12.dp else 8.dp), contentAlignment = Alignment.CenterStart) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(if (focused) 8.dp else 6.dp)
-                    .clip(CircleShape)
-                    .background(TvWhite.copy(alpha = 0.24f)),
+        // Track with chapter tick notches and elevated scrubber knob
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (focused) 18.dp else 12.dp),
+        ) {
+            val trackH = if (focused) 7.dp.toPx() else 5.dp.toPx()
+            val cy = size.height / 2f
+            val top = cy - trackH / 2f
+            val radius = CornerRadius(trackH / 2f, trackH / 2f)
+            drawRoundRect(
+                color = TvWhite.copy(alpha = 0.24f),
+                topLeft = Offset(0f, top),
+                size = Size(size.width, trackH),
+                cornerRadius = radius,
             )
-            Box(
-                Modifier
-                    .fillMaxWidth(frac)
-                    .height(if (focused) 8.dp else 6.dp)
-                    .clip(CircleShape)
-                    .background(if (focused) TvAccent else TvBrand),
-            )
+            val fillW = (size.width * frac).coerceIn(0f, size.width)
+            if (fillW > 0f) {
+                drawRoundRect(
+                    color = if (focused) TvPearl else TvBrand,
+                    topLeft = Offset(0f, top),
+                    size = Size(fillW, trackH),
+                    cornerRadius = radius,
+                )
+            }
+            if (dur > 0L && chapters.size > 1) {
+                val tickW = 2.dp.toPx()
+                chapters.forEach { ch ->
+                    val chFrac = (ch.startMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                    if (chFrac in 0.01f..0.99f) {
+                        val x = size.width * chFrac
+                        drawRect(
+                            color = TvBg.copy(alpha = 0.85f),
+                            topLeft = Offset(x - tickW / 2f, top),
+                            size = Size(tickW, trackH),
+                        )
+                    }
+                }
+            }
+            if (focused && dur > 0L) {
+                val knobR = 7.5.dp.toPx()
+                val knobX = fillW.coerceIn(knobR, (size.width - knobR).coerceAtLeast(knobR))
+                drawCircle(color = TvWhite, radius = knobR, center = Offset(knobX, cy))
+            }
         }
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            val timeSummary = buildString {
+                append("${clock(positionMs)} / ${durationMs?.let(::clock) ?: "--:--"}")
+                if (remainingMs > 0L) {
+                    append("  ·  -${clock(remainingMs)}")
+                }
+                if (endsAt != null) {
+                    append("  ·  $endsAt")
+                }
+                if (activeChapter != null) {
+                    append("  ·  $activeChapter")
+                }
+            }
             Text(
-                "${clock(positionMs)} / ${durationMs?.let(::clock) ?: "--:--"}",
+                timeSummary,
                 color = TvWhite,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
             if (focused) {
                 Text(
-                    "◀ / ▶ Scrub ±10s",
-                    color = TvAccent,
+                    "◀ / ▶ Scrub (hold to accelerate)",
+                    color = TvPearl,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 12.dp),
                 )
             }
         }
@@ -447,6 +507,11 @@ private fun TvAppRoot(
     var pendingSeekMs by remember { mutableStateOf<Long?>(null) }
     var hudVisible by remember { mutableStateOf(true) }
     var hudTouches by remember { mutableIntStateOf(0) }
+    var quickSeekTargetMs by remember(handle) { mutableStateOf<Long?>(null) }
+    var quickSeekDeltaMs by remember(handle) { mutableLongStateOf(0L) }
+    var quickSeekTapCount by remember(handle) { mutableIntStateOf(0) }
+    var quickSeekCommitJob by remember(handle) { mutableStateOf<Job?>(null) }
+    var quickSeekHideJob by remember(handle) { mutableStateOf<Job?>(null) }
     var overlaySheet by remember { mutableStateOf<TvOverlaySheet?>(null) }
     var upNextCountdown by remember { mutableStateOf<TvUpNextCountdown?>(null) }
 
@@ -456,11 +521,6 @@ private fun TvAppRoot(
     val countdownPlayNowFocus = remember { FocusRequester() }
 
     val latestHolder = remember(handle) { object { var snap: PlayerState? = null; var reportedTracksSig: String = "" } }
-
-    fun touchHud() {
-        hudVisible = true
-        hudTouches++
-    }
 
     fun syncStateSoon() {
         val h = handle
@@ -479,6 +539,60 @@ private fun TvAppRoot(
         }
     }
 
+    fun clearQuickSeekUi() {
+        quickSeekCommitJob?.cancel()
+        quickSeekHideJob?.cancel()
+        quickSeekTargetMs = null
+        quickSeekDeltaMs = 0L
+        quickSeekTapCount = 0
+    }
+
+    fun commitQuickSeekNow() {
+        val target = quickSeekTargetMs ?: return
+        quickSeekCommitJob?.cancel()
+        if (handle != 0L) {
+            NativePlayer.seek(handle, target)
+            syncStateSoon()
+        }
+        clearQuickSeekUi()
+    }
+
+    fun touchHud() {
+        commitQuickSeekNow()
+        hudVisible = true
+        hudTouches++
+    }
+
+    fun triggerQuickSeek(direction: Int, repeatCount: Int) {
+        val h = handle
+        if (h == 0L) return
+        val basePos = quickSeekTargetMs ?: state.positionMs
+        val stepMs = TvClockLogic.seekStepMs(maxOf(repeatCount, quickSeekTapCount))
+        val rawNext = basePos + direction * stepMs
+        val clamped = state.durationMs?.takeIf { it > 0L }?.let { rawNext.coerceIn(0L, it) }
+            ?: rawNext.coerceAtLeast(0L)
+        val actualDelta = clamped - basePos
+        quickSeekTargetMs = clamped
+        quickSeekDeltaMs += actualDelta
+        quickSeekTapCount = (quickSeekTapCount + 1).coerceAtMost(20)
+        // Debounce native seek so rapid multi-clicks (e.g. Right x5) commit as ONE smooth jump
+        quickSeekCommitJob?.cancel()
+        quickSeekCommitJob = scope.launch {
+            delay(280)
+            if (handle == h) {
+                NativePlayer.seek(h, clamped)
+                syncStateSoon()
+            }
+        }
+        quickSeekHideJob?.cancel()
+        quickSeekHideJob = scope.launch {
+            delay(1600)
+            quickSeekTargetMs = null
+            quickSeekDeltaMs = 0L
+            quickSeekTapCount = 0
+        }
+    }
+
     fun closeStream(clearModelPlayback: Boolean = true, reportCastIdle: Boolean = true) {
         val h = handle
         val closingPlay = loadedPlayback
@@ -492,6 +606,13 @@ private fun TvAppRoot(
         )
         closeAction.saveWatchEntry?.let { entry ->
             model.recordWatchProgress(entry, closeAction.savePositionMs, closeAction.saveDurationMs)
+        }
+        if (closingPlay != null) {
+            model.recordRecentPlaybackProgress(
+                playback = closingPlay,
+                positionMs = lastSnap?.positionMs ?: 0L,
+                durationMs = lastSnap?.durationMs ?: 0L,
+            )
         }
         if (closeAction.reportCastIdle) {
             scope.launch {
@@ -717,6 +838,9 @@ private fun TvAppRoot(
                     if (curPlay.entry != null && curPlay.kind == TvPlaybackKind.Local && ticks % 20 == 0 && snap.positionMs > 0L) {
                         model.recordWatchProgress(curPlay.entry, snap.positionMs, snap.durationMs ?: 0L)
                     }
+                    if (ticks % 24 == 0 && snap.positionMs > 0L) {
+                        model.recordRecentPlaybackProgress(curPlay, snap.positionMs, snap.durationMs ?: 0L)
+                    }
                     val sig = tracksSignature(snap)
                     val includeTracks = sig != latestHolder.reportedTracksSig
                     if (snap.ended) {
@@ -795,6 +919,10 @@ private fun TvAppRoot(
             overlaySheet != null -> {
                 overlaySheet = null
                 touchHud()
+            }
+            quickSeekTargetMs != null -> {
+                clearQuickSeekUi()
+                runCatching { stageFocus.requestFocus() }
             }
             hudVisible && state.playing && state.error == null -> {
                 hudVisible = false
@@ -883,16 +1011,26 @@ private fun TvAppRoot(
                         return@onPreviewKeyEvent true
                     }
                     KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                        touchHud()
-                        NativePlayer.seek(handle, (state.positionMs - 10_000L).coerceAtLeast(0L))
-                        syncStateSoon()
+                        if (!showHud) {
+                            triggerQuickSeek(-1, ev.nativeKeyEvent.repeatCount)
+                        } else {
+                            touchHud()
+                            val stepMs = TvClockLogic.seekStepMs(ev.nativeKeyEvent.repeatCount)
+                            NativePlayer.seek(handle, (state.positionMs - stepMs).coerceAtLeast(0L))
+                            syncStateSoon()
+                        }
                         return@onPreviewKeyEvent true
                     }
                     KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                        touchHud()
-                        val next = state.positionMs + 10_000L
-                        NativePlayer.seek(handle, state.durationMs?.let { next.coerceAtMost(it) } ?: next)
-                        syncStateSoon()
+                        if (!showHud) {
+                            triggerQuickSeek(+1, ev.nativeKeyEvent.repeatCount)
+                        } else {
+                            touchHud()
+                            val stepMs = TvClockLogic.seekStepMs(ev.nativeKeyEvent.repeatCount)
+                            val next = state.positionMs + stepMs
+                            NativePlayer.seek(handle, state.durationMs?.let { next.coerceAtMost(it) } ?: next)
+                            syncStateSoon()
+                        }
                         return@onPreviewKeyEvent true
                     }
                     KeyEvent.KEYCODE_MEDIA_STOP -> {
@@ -913,25 +1051,24 @@ private fun TvAppRoot(
                 if (!showHud && upNextCountdown == null) {
                     when (code) {
                         KeyEvent.KEYCODE_DPAD_LEFT -> {
-                            touchHud()
-                            NativePlayer.seek(handle, (state.positionMs - 10_000L).coerceAtLeast(0L))
-                            syncStateSoon()
+                            triggerQuickSeek(-1, ev.nativeKeyEvent.repeatCount)
                             return@onPreviewKeyEvent true
                         }
                         KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                            touchHud()
-                            val next = state.positionMs + 10_000L
-                            NativePlayer.seek(handle, state.durationMs?.let { next.coerceAtMost(it) } ?: next)
-                            syncStateSoon()
+                            triggerQuickSeek(+1, ev.nativeKeyEvent.repeatCount)
                             return@onPreviewKeyEvent true
                         }
                         KeyEvent.KEYCODE_DPAD_CENTER,
                         KeyEvent.KEYCODE_ENTER,
                         KeyEvent.KEYCODE_NUMPAD_ENTER,
                         KeyEvent.KEYCODE_SPACE -> {
-                            touchHud()
-                            if (state.playing) NativePlayer.pause(handle) else NativePlayer.play(handle)
-                            syncStateSoon()
+                            if (quickSeekTargetMs != null) {
+                                commitQuickSeekNow()
+                            } else {
+                                touchHud()
+                                if (state.playing) NativePlayer.pause(handle) else NativePlayer.play(handle)
+                                syncStateSoon()
+                            }
                             return@onPreviewKeyEvent true
                         }
                         KeyEvent.KEYCODE_DPAD_UP,
@@ -1007,6 +1144,91 @@ private fun TvAppRoot(
                 TvBanner(text = msg, isError = false, onDismiss = model::clearNotice)
             }
         }
+        if (quickSeekTargetMs != null && !showHud && upNextCountdown == null) {
+            val targetPos = quickSeekTargetMs ?: state.positionMs
+            val durMs = state.durationMs?.takeIf { it > 0L }
+            val frac = if (durMs != null) (targetPos.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
+            val remMs = durMs?.let { (it - targetPos).coerceAtLeast(0L) }
+            val qsClock = LocalTvClock.current
+            val qsEndsAt = qsClock.endsAtText(remMs?.takeIf { it > 0L })
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(
+                        androidx.compose.ui.graphics.Brush.verticalGradient(
+                            0f to Color.Transparent,
+                            1f to TvBlack.copy(alpha = 0.88f),
+                        ),
+                    )
+                    .padding(horizontal = 44.dp, vertical = 28.dp),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(TvPearl)
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = TvClockLogic.formatSeekDelta(quickSeekDeltaMs),
+                                color = TvPearlInk,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                            )
+                        }
+                        Text(
+                            text = buildString {
+                                append(clock(targetPos))
+                                if (durMs != null) append(" / ${clock(durMs)}")
+                                if (qsEndsAt != null) append("  ·  $qsEndsAt")
+                            },
+                            color = TvWhite,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(CircleShape)
+                            .background(TvWhite.copy(alpha = 0.24f)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(frac)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .background(TvPearl),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "◀ ▶ Keep tapping to scrub",
+                            color = TvInk.copy(alpha = 0.72f),
+                            fontSize = 12.sp,
+                        )
+                        Text(
+                            text = "OK Jump now  ·  ↓ Controls",
+                            color = TvInk.copy(alpha = 0.72f),
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            }
+        }
         if (showHud) {
             Column(
                 Modifier.fillMaxSize().background(TvPlayerScrim).padding(horizontal = 32.dp, vertical = 24.dp),
@@ -1040,18 +1262,42 @@ private fun TvAppRoot(
                             Text(subLine, color = TvDim, fontSize = 13.sp, maxLines = 1)
                         }
                     }
-                    Text(
-                        badgeTxt,
-                        color = TvAccent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier
-                            .padding(start = 12.dp)
-                            .clip(RoundedCornerShape(99.dp))
-                            .background(TvBlack.copy(alpha = 0.55f))
-                            .border(1.dp, TvAccent, RoundedCornerShape(99.dp))
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
+                    val hudClock = LocalTvClock.current
+                    val hudRemainingMs = state.durationMs?.takeIf { it > 0L }?.let { (it - state.positionMs).coerceAtLeast(0L) }
+                    val hudEndsAt = hudClock.endsAtText(hudRemainingMs?.takeIf { it > 0L })
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(start = 12.dp),
+                    ) {
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                text = hudClock.wallClockText,
+                                color = TvWhite,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (hudEndsAt != null) {
+                                Text(
+                                    text = hudEndsAt,
+                                    color = TvDim,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                        Text(
+                            badgeTxt,
+                            color = TvWhite.copy(alpha = 0.88f),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(TvSurface.copy(alpha = 0.68f))
+                                .border(1.dp, TvWhite.copy(alpha = 0.18f), RoundedCornerShape(99.dp))
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                        )
+                    }
                 }
 
                 Column(
@@ -1061,6 +1307,7 @@ private fun TvAppRoot(
                     TvSeekBar(
                         positionMs = state.positionMs,
                         durationMs = state.durationMs,
+                        chapters = state.chapters,
                         onSeek = { targetMs ->
                             NativePlayer.seek(handle, targetMs)
                             syncStateSoon()
@@ -1068,48 +1315,61 @@ private fun TvAppRoot(
                         onInteraction = ::touchHud,
                     )
                     Row(
-                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        TvHudButton(
-                            label = if (state.playing) "Pause" else "Play",
-                            primary = true,
-                            onInteraction = ::touchHud,
-                            onClick = {
-                                if (state.playing) NativePlayer.pause(handle) else NativePlayer.play(handle)
-                                syncStateSoon()
-                            },
-                            modifier = Modifier.focusRequester(playBtnFocus),
-                        )
-                        TvHudButton(
-                            label = "-10s",
-                            onInteraction = ::touchHud,
-                            onClick = {
-                                NativePlayer.seek(handle, (state.positionMs - 10_000L).coerceAtLeast(0L))
-                                syncStateSoon()
-                            },
-                        )
-                        TvHudButton(
-                            label = "+10s",
-                            onInteraction = ::touchHud,
-                            onClick = {
-                                val next = state.positionMs + 10_000L
-                                NativePlayer.seek(handle, state.durationMs?.let { next.coerceAtMost(it) } ?: next)
-                                syncStateSoon()
-                            },
-                        )
-                        if (currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext) {
+                        // Left hero transport controls (Apple TV+ / Infuse layout)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                             TvHudButton(
-                                label = "Next",
-                                accent = TvAccent,
+                                label = if (state.playing) "Pause" else "Play",
+                                primary = true,
                                 onInteraction = ::touchHud,
                                 onClick = {
-                                    upNextCountdown = null
-                                    model.playNextInVideoQueue()
+                                    if (state.playing) NativePlayer.pause(handle) else NativePlayer.play(handle)
+                                    syncStateSoon()
+                                },
+                                modifier = Modifier.focusRequester(playBtnFocus),
+                            )
+                            TvHudButton(
+                                label = "-10s",
+                                onInteraction = ::touchHud,
+                                onClick = {
+                                    NativePlayer.seek(handle, (state.positionMs - 10_000L).coerceAtLeast(0L))
+                                    syncStateSoon()
                                 },
                             )
+                            TvHudButton(
+                                label = "+10s",
+                                onInteraction = ::touchHud,
+                                onClick = {
+                                    val next = state.positionMs + 10_000L
+                                    NativePlayer.seek(handle, state.durationMs?.let { next.coerceAtMost(it) } ?: next)
+                                    syncStateSoon()
+                                },
+                            )
+                            if (currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext) {
+                                TvHudButton(
+                                    label = "Next",
+                                    accent = TvAccent,
+                                    onInteraction = ::touchHud,
+                                    onClick = {
+                                        upNextCountdown = null
+                                        model.playNextInVideoQueue()
+                                    },
+                                )
+                            }
                         }
+
+                        // Right secondary utility controls
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                         if (currentPlay?.kind != TvPlaybackKind.Cast && (videoQueue.items.size > 1 || videoQueue.hasNext)) {
                             val upNextLabel = buildString {
                                 if (videoQueue.shuffleMode) append("Shuffle · ")
@@ -1209,6 +1469,7 @@ private fun TvAppRoot(
                             onInteraction = ::touchHud,
                             onClick = ::stopPlayback,
                         )
+                        }
                     }
                 }
             }

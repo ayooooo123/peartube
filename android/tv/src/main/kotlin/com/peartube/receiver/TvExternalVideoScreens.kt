@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -516,11 +517,18 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                 val thumbUrl = remember(data.thumbnail, apiUrl) {
                     resolveLoopbackThumbUrl(apiUrl, data.thumbnail).orEmpty()
                 }
+                val videoDetailListState = rememberLazyListState()
+                LaunchedEffect(route.url) {
+                    delay(110)
+                    runCatching { watchBtnFocus.requestFocus() }
+                    videoDetailListState.scrollToItem(0)
+                }
 
                 LazyColumn(
+                    state = videoDetailListState,
                     modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(20.dp),
-                    contentPadding = PaddingValues(bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                    contentPadding = PaddingValues(top = 2.dp, bottom = 28.dp),
                 ) {
                     // Split 10-foot hero
                     item(key = "ext-hero") {
@@ -543,8 +551,8 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                     .scale(if (previewFocused) 1.03f else 1f)
                                     .clip(RoundedCornerShape(16.dp))
                                     .border(
-                                        width = if (previewFocused) 3.dp else 1.dp,
-                                        color = if (previewFocused) TvAccent else TvLine,
+                                        width = if (previewFocused) 2.dp else 1.dp,
+                                        color = if (previewFocused) TvPearl else TvWhite.copy(alpha = 0.12f),
                                         shape = RoundedCornerShape(16.dp),
                                     )
                                     .tvClickable(
@@ -1262,31 +1270,32 @@ fun TvExternalVideoCard(
     val thumbUrl = remember(item.thumbnail, apiUrl) {
         resolveLoopbackThumbUrl(apiUrl, item.thumbnail).orEmpty()
     }
-    val accent = tvSourceAccentColor(item.source)
     var focused by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
             .scale(if (focused) 1.04f else 1f)
-            .clip(RoundedCornerShape(16.dp))
-            .background(if (focused) TvCardElevated else TvCard)
-            .border(
-                width = if (focused) 3.dp else 1.dp,
-                color = if (focused) TvAccent else TvLine,
-                shape = RoundedCornerShape(16.dp),
-            )
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,
-            )
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            ),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(12.dp)),
+                .clip(RoundedCornerShape(12.dp))
+                .then(
+                    if (focused) {
+                        Modifier
+                            .border(2.dp, TvPearl, RoundedCornerShape(12.dp))
+                            .padding(2.5.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                    } else {
+                        Modifier
+                    },
+                ),
         ) {
             TvPosterImage(
                 url = thumbUrl,
@@ -1295,53 +1304,43 @@ fun TvExternalVideoCard(
                 seed = (item.id.ifBlank { item.url }).hashCode().toLong(),
                 modifier = Modifier.fillMaxSize(),
             )
-            TvBadge(
-                text = tvSourceDisplayLabel(item.source),
-                color = accent,
-                background = TvBlack.copy(alpha = 0.78f),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(6.dp),
-            )
-            if (item.inLibrary) {
-                TvBadge(
-                    text = "Saved",
-                    color = TvAccent,
-                    background = TvAccentSoft,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp),
-                )
-            }
             val dur = item.durationSec
             if (dur != null && dur > 0L) {
-                TvBadge(
-                    text = clock(dur * 1000L),
-                    color = TvInk,
-                    background = TvBlack.copy(alpha = 0.84f),
+                Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(6.dp),
-                )
+                        .padding(7.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(TvBlack.copy(alpha = 0.82f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = clock(dur * 1000L),
+                        color = TvInk,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
         }
         Text(
             text = item.title.ifBlank { "Untitled Video" },
-            color = TvInk,
-            fontSize = 14.5.sp,
-            fontWeight = FontWeight.SemiBold,
+            color = if (focused) TvWhite else TvInk.copy(alpha = 0.92f),
+            fontSize = 14.sp,
+            fontWeight = if (focused) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
-            lineHeight = 19.sp,
+            lineHeight = 18.sp,
         )
         val meta = listOfNotNull(
             item.creatorName.takeIf { it.isNotBlank() },
+            tvSourceDisplayLabel(item.source).takeIf { it.isNotBlank() },
             tvFormatRelativeTime(item.publishedAt).takeIf { it.isNotBlank() },
-        ).joinToString(" · ").ifBlank { tvSourceDisplayLabel(item.source) }
+        ).joinToString(" · ")
         Text(
             text = meta,
             color = TvDim,
-            fontSize = 12.5.sp,
+            fontSize = 12.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -1366,10 +1365,10 @@ fun TvCreatorChannelCard(
             .width(280.dp)
             .scale(if (focused) 1.04f else 1f)
             .clip(RoundedCornerShape(16.dp))
-            .background(if (focused) TvCardElevated else TvCard)
+            .background(if (focused) TvCardElevated else TvSurface.copy(alpha = 0.80f))
             .border(
-                width = if (focused) 3.dp else 1.dp,
-                color = if (focused) TvAccent else TvLine,
+                width = if (focused) 2.dp else 1.dp,
+                color = if (focused) TvPearl else TvWhite.copy(alpha = 0.10f),
                 shape = RoundedCornerShape(16.dp),
             )
             .tvClickable(
@@ -1500,10 +1499,10 @@ private fun TvInlineCreatorAction(
             .fillMaxWidth()
             .scale(if (focused) 1.03f else 1f)
             .clip(RoundedCornerShape(12.dp))
-            .background(if (focused) TvCardElevated else TvSurface)
+            .background(if (focused) TvCardElevated else TvSurface.copy(alpha = 0.80f))
             .border(
-                width = if (focused) 3.dp else 1.dp,
-                color = if (focused) TvAccent else TvLine,
+                width = if (focused) 2.dp else 1.dp,
+                color = if (focused) TvPearl else TvWhite.copy(alpha = 0.10f),
                 shape = RoundedCornerShape(12.dp),
             )
             .tvClickable(
@@ -1553,10 +1552,10 @@ private fun TvCreatorChip(
         modifier = Modifier
             .scale(if (focused) 1.05f else 1f)
             .clip(RoundedCornerShape(999.dp))
-            .background(if (focused) TvCardElevated else TvCard)
+            .background(if (focused) TvPearl else TvSurface.copy(alpha = 0.80f))
             .border(
-                width = if (focused) 3.dp else 1.dp,
-                color = if (focused) TvAccent else TvLine,
+                width = if (focused) 2.dp else 1.dp,
+                color = if (focused) TvWhite else TvWhite.copy(alpha = 0.12f),
                 shape = RoundedCornerShape(999.dp),
             )
             .tvClickable(
@@ -1584,7 +1583,7 @@ private fun TvCreatorChip(
         )
         Text(
             text = creator.displayName,
-            color = if (focused) TvWhite else TvInk,
+            color = if (focused) TvPearlInk else TvInk,
             fontSize = 13.5.sp,
             fontWeight = if (focused) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1,
@@ -1592,7 +1591,7 @@ private fun TvCreatorChip(
         )
         Text(
             text = "Channel",
-            color = if (focused) TvAccent else TvMuted,
+            color = if (focused) TvPearlInk.copy(alpha = 0.72f) else TvMuted,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,

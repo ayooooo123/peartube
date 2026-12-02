@@ -49,12 +49,24 @@ object TvImageCache {
     fun resolveLoopbackImageUrl(rawUrl: String?, apiUrl: String?): String {
         val clean = rawUrl?.trim().orEmpty()
         if (clean.isEmpty()) return ""
+        val base = apiUrl?.trim()?.trimEnd('/').orEmpty()
         if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+            if (base.isNotEmpty() && isStaleLoopbackUrl(clean)) {
+                val pathStart = clean.indexOf('/', startIndex = clean.indexOf("://") + 3)
+                if (pathStart >= 0) {
+                    return "$base${clean.substring(pathStart)}"
+                }
+            }
             return clean
         }
-        val base = apiUrl?.trim()?.trimEnd('/').orEmpty()
         if (base.isEmpty()) return clean
         return if (clean.startsWith("/")) "$base$clean" else "$base/$clean"
+    }
+
+    internal fun isStaleLoopbackUrl(url: String): Boolean {
+        val afterScheme = url.substringAfter("://", "")
+        val hostPort = afterScheme.substringBefore('/').lowercase(Locale.ROOT)
+        return hostPort.startsWith("127.0.0.1:") || hostPort.startsWith("localhost:") || hostPort.startsWith("[::1]:")
     }
 
     fun resolvePosterUrl(
@@ -90,7 +102,9 @@ object TvImageCache {
         if (failClosed) {
             return if (base.isNotEmpty()) "$base/v1/backdrop/$tt" else ""
         }
-        return if (base.isNotEmpty()) "$base/v1/backdrop/$tt" else imdbHeroBackdropUrl(tt).orEmpty()
+        return imdbHeroBackdropUrl(tt).orEmpty().ifBlank {
+            if (base.isNotEmpty()) "$base/v1/backdrop/$tt" else ""
+        }
     }
 
     fun resolveLogoUrl(
@@ -103,7 +117,7 @@ object TvImageCache {
         if (failClosed) {
             return if (base.isNotEmpty()) "$base/v1/logo/$tt" else ""
         }
-        return if (base.isNotEmpty()) "$base/v1/logo/$tt" else imdbLogoUrl(tt).orEmpty()
+        return imdbLogoUrl(tt).orEmpty()
     }
 }
 
@@ -112,6 +126,7 @@ fun TvClearLogo(
     logoUrl: String,
     fallbackTitle: String,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
 ) {
     val metaEpoch by ExternalDiscoveryApi.localMetaEpoch.collectAsState()
     var image by remember(logoUrl, metaEpoch) {
@@ -127,14 +142,17 @@ fun TvClearLogo(
             contentDescription = fallbackTitle,
             contentScale = ContentScale.Fit,
             alignment = Alignment.CenterStart,
-            modifier = modifier.widthIn(max = 360.dp).heightIn(max = 92.dp),
+            modifier = modifier
+                .widthIn(max = if (compact) 300.dp else 380.dp)
+                .heightIn(max = if (compact) 56.dp else 82.dp),
         )
     } else {
         Text(
             text = fallbackTitle,
-            color = TvInk,
-            fontSize = 34.sp,
-            lineHeight = 38.sp,
+            color = TvWhite,
+            fontSize = if (compact) 30.sp else 38.sp,
+            lineHeight = if (compact) 34.sp else 42.sp,
+            letterSpacing = (-0.6).sp,
             fontWeight = FontWeight.ExtraBold,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,

@@ -1,0 +1,65 @@
+appId: com.peartube.receiver
+tags:
+  - tv
+  - navigation
+---
+# Verify floating Apple TV+ top pill navigation across every room + multi-shelf Discover + See All
+- extendedWaitUntil:
+    visible: "Hold OK for actions"
+    timeout: 8000
+- tapOn: "Library"
+- extendedWaitUntil:
+    visible: "Movies \\(.*"
+    timeout: 10000
+- takeScreenshot: "07-library-grid"
+# Open Discover via floating top nav pill (10+ curated zero-duplicate shelves!)
+- tapOn: "Discover"
+- extendedWaitUntil:
+    visible: "TV Shows"
+    timeout: 10000
+- extendedWaitUntil:
+    visible: "Trending Movies"
+    timeout: 15000
+- takeScreenshot: "08-discover-shelves"
+# Move Down onto first shelf poster, open Hold-OK Quick Actions -> "See All · Trending Movies" -> 7-column infinite grid
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Menu"
+- extendedWaitUntil:
+    visible: "See All · .*"
+    timeout: 8000
+- tapOn:
+    text: "See All · .*"
+- extendedWaitUntil:
+    visible: ".*titles.*"
+    timeout: 12000
+- takeScreenshot: "08b-see-all-grid"
+- pressKey: "Back"
+- extendedWaitUntil:
+    visible: "TV Shows"
+    timeout: 8000
+# Open Search via floating top nav pill
+- tapOn: "Search"
+- extendedWaitUntil:
+    visible: "Quick Search"
+    timeout: 10000
+- takeScreenshot: "09-search-screen"
+# Open Providers via floating top nav pill (verify unclipped top status + pinned header)
+- tapOn: "Providers"
+- extendedWaitUntil:
+    visible: "Providers & Sources"
+    timeout: 10000
+- assertVisible: "External Streaming Ready"
+- takeScreenshot: "10-providers-screen"
+# Open Account & Settings via floating top nav pill
+- tapOn: "Account"
+- extendedWaitUntil:
+    visible: "Account, Sync & TV Settings"
+    timeout: 10000
+- assertVisible: "Account Sync"
+- takeScreenshot: "11-account-settings"
+# Back from non-Home tab returns cleanly to Home
+- pressKey: "Back"
+- extendedWaitUntil:
+    visible: "Hold OK for actions"
+    timeout: 10000

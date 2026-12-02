@@ -1,0 +1,40 @@
+appId: com.peartube.receiver
+tags:
+  - tv
+  - detail
+---
+# Trigger Velvet/Wholphin Hold-OK / Menu quick action dialog from focused Home poster
+- pressKey: "Remote Menu"
+- extendedWaitUntil:
+    visible: "Open Details"
+    timeout: 6000
+- takeScreenshot: "04-quick-actions"
+- pressKey: "Back"
+- assertNotVisible: "Open Details"
+# Open full-bleed Title Detail screen (Season 1 + ClearLogo + edge-to-edge 16:9 episodes)
+- pressKey: "Remote Dpad Center"
+- extendedWaitUntil:
+    visible: ".*(Play|Resume).*"
+    timeout: 15000
+- assertVisible:
+    text: ".*\\d{1,2}:\\d{2}.*"
+- takeScreenshot: "05-title-detail"
+# Scroll down into episodes and glide right to verify full edge-to-edge episode strip (zero left cutoff bar!)
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- takeScreenshot: "05b-series-episodes-scrolled"
+# Open Sources Picker via Sources button
+- tapOn:
+    text: "Sources.*"
+- extendedWaitUntil:
+    visible: "Sources · .*"
+    timeout: 12000
+- takeScreenshot: "06-sources-picker"
+- pressKey: "Back"
+- assertNotVisible: "Sources · .*"
+# Return to Home cleanly
+- pressKey: "Back"
+- extendedWaitUntil:
+    visible: "Hold OK for actions"
+    timeout: 8000

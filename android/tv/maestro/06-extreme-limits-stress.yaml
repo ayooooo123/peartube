@@ -1,0 +1,176 @@
+appId: com.peartube.receiver
+tags:
+  - tv
+  - stress
+  - extreme
+---
+# Extreme Limits Stress Test
+# Tests cold-restart persistence of Recently Watched, all 20 Home shelves + horizontal pagination,
+# 7-column Discover vertical infinite pagination, rapid Search churn, extreme playback quick-seek
+# underflow/overflow clamping, Info sheet, and clean Recently Watched removal.
+
+# 1. Cold-stop and relaunch app to prove Recently Watched persists cleanly to disk
+- stopApp
+- launchApp:
+    clearState: false
+- extendedWaitUntil:
+    visible: "Recently Watched"
+    timeout: 25000
+- takeScreenshot: "22-extreme-recently-watched-persisted"
+
+# 2. Extreme Home deep-shelf scroll through 18+ shelves + horizontal infinite pagination trigger
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- takeScreenshot: "23-extreme-deep-shelf-paginated"
+
+# 3. Snap to top nav bar via Back, jump to Discover -> Sci-Fi -> mash Down x10 for infinite vertical grid pagination
+- pressKey: "Back"
+- tapOn: "Discover"
+- extendedWaitUntil:
+    visible: "Sci-Fi"
+    timeout: 10000
+- tapOn: "Sci-Fi"
+- extendedWaitUntil:
+    visible: "1 / .*"
+    timeout: 12000
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- takeScreenshot: "24-extreme-grid-paginated"
+
+# 4. Extreme Search rapid filter churn + persistent Search History verification
+- pressKey: "Back"
+- extendedWaitUntil:
+    visible: "Hold OK for actions"
+    timeout: 10000
+- tapOn: "Search"
+- extendedWaitUntil:
+    visible: "Quick Search"
+    timeout: 10000
+- tapOn: "Sci-Fi"
+- extendedWaitUntil:
+    visible: "Clear"
+    timeout: 8000
+- tapOn: "Clear"
+- tapOn: "Action"
+- extendedWaitUntil:
+    visible: "Clear"
+    timeout: 8000
+- tapOn: "Clear"
+- extendedWaitUntil:
+    visible: "Recent Searches"
+    timeout: 8000
+- takeScreenshot: "24b-extreme-search-history"
+- tapOn: "Clear History"
+- assertNotVisible: "Recent Searches"
+- pressKey: "Back"
+- extendedWaitUntil:
+    visible: "Recently Watched"
+    timeout: 10000
+
+# 5. Resume directly from Home Recently Watched + extreme playback scrub torture (Right x7, Left x10 across 0:00, Info sheet, Stop)
+- pressKey: "Remote Dpad Center"
+- extendedWaitUntil:
+    visible: "Watch Now"
+    timeout: 25000
+- tapOn: "Watch Now"
+- extendedWaitUntil:
+    visible: "Stop"
+    timeout: 25000
+- pressKey: "Back"
+- assertNotVisible: "Stop"
+# Scrub forward rapidly x7 then backward x10 past 0:00 to stress-test boundary clamping & debounce
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Left"
+- pressKey: "Remote Dpad Left"
+- pressKey: "Remote Dpad Left"
+- pressKey: "Remote Dpad Left"
+- pressKey: "Remote Dpad Left"
+- pressKey: "Remote Dpad Left"
+- pressKey: "Remote Dpad Left"
+- pressKey: "Remote Dpad Left"
+- pressKey: "Remote Dpad Left"
+- pressKey: "Remote Dpad Left"
+- pressKey: "Remote Dpad Center"
+# Reveal full HUD, open Info sheet, close Info sheet, Stop cleanly
+- pressKey: "Remote Dpad Down"
+- extendedWaitUntil:
+    visible: "Info"
+    timeout: 8000
+- tapOn: "Info"
+- takeScreenshot: "25-extreme-player-info"
+- pressKey: "Back"
+- extendedWaitUntil:
+    visible: "Stop"
+    timeout: 8000
+- tapOn: "Stop"
+- extendedWaitUntil:
+    visible: "Watch Now"
+    timeout: 10000
+- pressKey: "Back"
+- extendedWaitUntil:
+    visible: "Recently Watched"
+    timeout: 10000
+
+# 6. Verify Extensive Watch History screen + Hold-OK Remove from Recently Watched cleans up cleanly
+- pressKey: "Remote Menu"
+- extendedWaitUntil:
+    visible: "View Full Watch History"
+    timeout: 8000
+- takeScreenshot: "26-extreme-recent-quick-actions"
+- tapOn: "View Full Watch History"
+- extendedWaitUntil:
+    visible: "Watch History"
+    timeout: 8000
+- assertVisible: "In Progress.*"
+- takeScreenshot: "26b-extreme-full-watch-history"
+- pressKey: "Back"
+- extendedWaitUntil:
+    visible: "Recently Watched"
+    timeout: 10000
+- pressKey: "Remote Menu"
+- extendedWaitUntil:
+    visible: "Remove from Recently Watched"
+    timeout: 8000
+- tapOn: "Remove from Recently Watched"
+- assertNotVisible: "Remove from Recently Watched"
+- extendedWaitUntil:
+    visible: "Hold OK for actions"
+    timeout: 8000
+- takeScreenshot: "27-extreme-clean-finish"

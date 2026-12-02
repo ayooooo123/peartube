@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -74,20 +75,35 @@ fun TvAccountScreen(model: TvModel) {
         relayBusy = false
     }
 
-    LazyColumn(
+    val syncFocus = remember { FocusRequester() }
+    val accountListState = rememberLazyListState()
+    LaunchedEffect(Unit) {
+        delay(180)
+        runCatching { syncFocus.requestFocus() }
+        accountListState.scrollToItem(0)
+    }
+
+    Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-        contentPadding = PaddingValues(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item {
-            TvSectionHeader(
-                title = "Account, Sync & TV Settings",
-                subtitle = "Link this TV to your PearTube account, approve other devices, or adjust network privacy.",
-                trailing = {
-                    TvFocusButton("Sync Now", onClick = { model.syncFromAccount() })
-                },
-            )
-        }
+        TvSectionHeader(
+            title = "Account, Sync & TV Settings",
+            subtitle = "Link this TV to your PearTube account, approve other devices, or adjust network privacy.",
+            trailing = {
+                TvFocusButton(
+                    label = "Sync Now",
+                    modifier = Modifier.focusRequester(syncFocus),
+                    onClick = { model.syncFromAccount() },
+                )
+            },
+        )
+        LazyColumn(
+            state = accountListState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            contentPadding = PaddingValues(top = 2.dp, bottom = 28.dp),
+        ) {
 
         // Sync & Linking Card
         item {
@@ -394,6 +410,7 @@ fun TvAccountScreen(model: TvModel) {
                     )
                 }
             }
+        }
         }
     }
 }

@@ -229,10 +229,12 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     await node.append(ep2)
 
     const settings = createSettings(storage, { PEARTUBE_LAN: '0', PEARTUBE_TOKEN: TOKEN })
+    let statusOverride = null
     apiSrv = createApi({
       node,
       token: TOKEN,
       settings,
+      extraStatus: () => statusOverride || {},
       cast: { status: () => ({ receivers: [], active: null }) },
       chromecast: { devices: () => [], status: () => ({ active: null }) },
       external: { getConfig: () => ({ capabilities: { ready: false }, providers: [], indexers: [] }) },
@@ -428,36 +430,84 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
       if (width === 900) await saveShot('middle-width-900.png')
     }
 
-    // Status pills (offline, read-only, restart needed, active add + 128 peers) must never push the bar or More off-screen on Home or Search.
+    // Pause the page's 4 s background poll timer so deterministic refresh() calls never race with it during
+    // the status-pill and /v1/status P2P statistics checks.
+    await evaluate(`for (let i = 1, max = setInterval(() => {}, 99999); i <= max; i++) clearInterval(i); true`)
+
+    // Draw all four real status-pill states through the page's own renderPills() (with 128 peers from GET /v1/status).
+    statusOverride = { peers: 128, routes: { lan: { peers: 8 }, public: { peers: 112 }, private: { peers: 8 } } }
+    await evaluate('refresh()')
+    await waitFor(`$('netPillPeers')?.textContent === '128 peers'`, '128 peers loaded from GET /v1/status')
+    const pillCases = [
+      { name: 'offline', expect: 'The relay cannot be reached', setup: 'S.offline = true; S.jobs = []; S.settings = null; needsToken = false; token = tok' },
+      { name: 'adding', expect: 'Adding 45%', setup: 'S.offline = false; S.jobs = [{ plugin: "soulseek", status: "transferring", bytes: 45, total: 100 }]; S.settings = null; needsToken = false; token = tok' },
+      { name: 'restart', expect: 'Restart to apply 1 change', setup: 'S.offline = false; S.jobs = []; S.settings = { restartNeeded: ["lan"] }; needsToken = false; token = tok' },
+      { name: 'readonly', expect: 'Read-only until you sign in', setup: 'S.offline = false; S.jobs = []; S.settings = null; needsToken = true; token = ""' },
+      { name: 'combined', expect: 'Adding 45%', setup: 'S.offline = false; S.jobs = [{ plugin: "soulseek", status: "transferring", bytes: 45, total: 100 }]; S.settings = { restartNeeded: ["lan"] }; needsToken = false; token = tok' }
+    ]
     for (const route of ['#home', '#search']) {
       await evaluate(`location.hash = ${JSON.stringify(route)}; true`)
       await waitFor(route === '#home' ? `!$('tab-home').hidden` : `!$('tab-search').hidden`, `opened ${route} for status-pill check`)
       for (const width of [701, 768, 820, 861, 900]) {
         await send('Emulation.setDeviceMetricsOverride', { width, height: 720, deviceScaleFactor: 1, mobile: false })
         await waitFor(`window.innerWidth === ${width}`, `viewport ${width}px on ${route} with status pill`)
-        await evaluate(`(() => {
-          S.status = Object.assign({}, S.status, { peers: 128, routes: { lan: { peers: 8 }, public: { peers: 112 }, private: { peers: 8 } } })
-          renderNetPill()
-          $('pills').replaceChildren(h('span', { class: 'pill warn' }, 'The relay cannot be reached'))
-          return true
-        })()`)
-        const bar = await measureBar()
-        assert.equal(bar.visible, true, `#srcInput visible on ${route} with status pill at ${width}px`)
-        assert.equal(bar.pillsVisible, true, `status pill visible on ${route} at ${width}px`)
-        assert.ok(bar.width >= 120, `#srcInput usable (>= 120px) on ${route} with status pill at ${width}px, got ${bar.width}`)
-        assert.ok(bar.moreRight <= width + 0.5, `#moreBtn stays on-screen on ${route} with status pill at ${width}px: ${JSON.stringify(bar)}`)
-        assert.ok(bar.pillsRight <= width + 0.5 && bar.overflowX <= 0, `no sideways overflow on ${route} with status pill at ${width}px: ${JSON.stringify(bar)}`)
+        for (const pc of pillCases) {
+          const bar = await evaluate(`(() => {
+            const prev = { offline: S.offline, jobs: S.jobs, settings: S.settings, needsToken, token }
+            const tok = prev.token
+            try {
+              ${pc.setup}
+              renderPills()
+              const input = $('srcInput')
+              const moreBtn = $('moreBtn')
+              const pills = $('pills')
+              const r = input.getBoundingClientRect()
+              const mr = moreBtn.getBoundingClientRect()
+              const pr = pills.getBoundingClientRect()
+              return {
+                visible: input.offsetParent !== null,
+                width: r.width,
+                moreRight: mr.right,
+                pillsRight: pr.right,
+                pillsVisible: pills.offsetParent !== null,
+                pillsText: pills.textContent || '',
+                overflowX: document.documentElement.scrollWidth - window.innerWidth
+              }
+            } finally {
+              S.offline = prev.offline; S.jobs = prev.jobs; S.settings = prev.settings
+              needsToken = prev.needsToken; token = prev.token
+              renderPills()
+            }
+          })()`)
+          assert.equal(bar.visible, true, `#srcInput visible on ${route} (${pc.name}) at ${width}px`)
+          assert.equal(bar.pillsVisible, true, `status pill (${pc.name}) visible on ${route} at ${width}px`)
+          assert.ok(bar.pillsText.includes(pc.expect), `renderPills() drew ${pc.name} pill on ${route} at ${width}px: ${bar.pillsText}`)
+          assert.ok(bar.width >= 120, `#srcInput usable (>= 120px) on ${route} (${pc.name}) at ${width}px, got ${bar.width}`)
+          assert.ok(bar.moreRight <= width + 0.5, `#moreBtn stays on-screen on ${route} (${pc.name}) at ${width}px: ${JSON.stringify(bar)}`)
+          assert.ok(bar.pillsRight <= width + 0.5 && bar.overflowX <= 0, `no sideways overflow on ${route} (${pc.name}) at ${width}px: ${JSON.stringify(bar)}`)
+        }
       }
     }
-    await evaluate(`$('pills').replaceChildren(); S.status = Object.assign({}, S.status, { peers: 0, routes: { lan: { peers: 0 }, public: { peers: 0 }, private: { peers: 0 } } }); renderNetPill(); location.hash = '#home'; true`)
-    await waitFor(`!$('tab-home').hidden`, 'restored Home after status-pill check')
+    statusOverride = null
+    await evaluate(`location.hash = '#home'; refresh()`)
+    await waitFor(`!$('tab-home').hidden && $('netPillPeers')?.textContent === '0 peers'`, 'restored Home after status-pill check')
 
-    // Verify #srcInput is actively usable by typing at 900 px
+    // Verify #srcInput is actively usable at 900 px via a real pointer click and real keyboard input
     await send('Emulation.setDeviceMetricsOverride', { width: 900, height: 720, deviceScaleFactor: 1, mobile: false })
     await waitFor(`window.innerWidth === 900`, 'viewport 900px for typing check')
-    await evaluate(`(() => { const el = $('srcInput'); el.focus(); el.value = 'First Light'; el.dispatchEvent(new Event('input', { bubbles: true })); return true })()`)
-    await waitFor(`!$('tab-search').hidden && $('findLib').textContent.includes('First Light')`, 'typing into middle-width #srcInput filters the library')
-    await evaluate(`(() => { const el = $('srcInput'); el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); return true })()`)
+    const box = await evaluate(`(() => { const r = $('srcInput').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 })
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 })
+    for (const ch of 'First Light') {
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', text: ch, unmodifiedText: ch, key: ch })
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch })
+    }
+    await waitFor(`!$('tab-search').hidden && $('findLib').textContent.includes('First Light')`, 'typing real keys into middle-width #srcInput filters the library')
+    for (let i = 0; i < 'First Light'.length; i++) {
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 })
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 })
+    }
+    await waitFor(`$('srcInput').value === ''`, 'clearing #srcInput with Backspace')
 
     // 6. Work item B: P2P statistics v1 ("Connections, not locations") alongside existing Globe/Swarm/Flow views on #sharing
     await send('Emulation.setDeviceMetricsOverride', { width: 1200, height: 980, deviceScaleFactor: 1, mobile: false })
@@ -498,18 +548,13 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     assert.deepEqual(stats.bands.map(b => b.route), ['lan', 'public', 'private'], 'route bands cover LAN, public, and private')
     assert.ok(stats.bands[0].text.includes('Home network') && stats.bands[1].text.includes('Internet') && stats.bands[2].text.includes('Private route'), 'route bands show plain names')
 
-    // Verify P2P statistics v1 renders exact non-zero rates, byte totals, sparkline geometry, band bars, Kept line, and history cap
-    const activeStats = await evaluate(`(() => {
-      netHist.down.length = 0; netHist.up.length = 0; netHist.ts.length = 0
-      const samples = [
-        { downBps: 420_000, upBps: 180_000 },
-        { downBps: 1_250_000, upBps: 640_000 },
-        { downBps: 980_000, upBps: 920_000 },
-        { downBps: 1_840_000, upBps: 1_120_000 }
-      ]
-      for (const s of samples) recordNetSample(s)
-      netHist.ts[0] = Date.now() - 180_000
-      S.status = Object.assign({}, S.status, {
+    // Drive P2P statistics v1 through the real GET /v1/status endpoint (via extraStatus + refresh()), zero S.status writes
+    await evaluate(`p2pHist.down.length = 0; p2pHist.up.length = 0; p2pHist.ts.length = 0; netHist.down.length = 0; netHist.up.length = 0; true`)
+    const statusSamples = [
+      { peers: 6, lanPeers: 2, downBps: 420_000, upBps: 180_000, rxBytes: 42_000_000, txBytes: 50_000_000 },
+      { peers: 6, lanPeers: 2, downBps: 1_250_000, upBps: 640_000, rxBytes: 96_000_000, txBytes: 112_000_000 },
+      { peers: 6, lanPeers: 2, downBps: 980_000, upBps: 920_000, rxBytes: 140_000_000, txBytes: 180_000_000 },
+      {
         peers: 6,
         lanPeers: 2,
         downBps: 1_840_000,
@@ -524,13 +569,18 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
           public: { peers: 3, downBps: 620_000, upBps: 340_000, rxBytes: 60_000_000, txBytes: 72_000_000 },
           private: { peers: 1, downBps: 120_000, upBps: 60_000, rxBytes: 12_000_000, txBytes: 12_000_000 }
         }
-      })
-      renderNetPill()
-      renderNetworkViz()
+      }
+    ]
+    for (const s of statusSamples) {
+      statusOverride = s
+      await evaluate('refresh()')
+    }
+    const activeStats = await evaluate(`(() => {
       const lineDs = [...document.querySelectorAll('#p2pSpark path.line')].map(el => el.getAttribute('d') || '')
-      const out = {
+      return {
         peersText: $('p2pPeersText').textContent,
         pillPeers: $('netPillPeers').textContent,
+        pillTitle: $('netPill').title,
         downRate: $('p2pDownRate').textContent,
         rxTotal: $('p2pRxTotal').textContent,
         upRate: $('p2pUpRate').textContent,
@@ -548,18 +598,16 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
         bandRates: [...document.querySelectorAll('#p2pStats .p2p-band-rate')].map(el => el.textContent),
         bandBytes: [...document.querySelectorAll('#p2pStats .p2p-band-bytes')].map(el => el.textContent)
       }
-      for (let i = 0; i < 85; i++) recordNetSample({ downBps: 1000 * i, upBps: 500 * i })
-      out.histCap = netHist.down.length
-      return out
     })()`)
-    assert.equal(activeStats.peersText, '6 peers connected', 'panel reflects live connected peer total')
-    assert.equal(activeStats.pillPeers, '6 peers', 'top bar pill reflects live peer total')
+    assert.equal(activeStats.peersText, '6 peers connected', 'panel reflects live connected peer total from GET /v1/status')
+    assert.equal(activeStats.pillPeers, '6 peers', 'top bar pill reflects live peer total from GET /v1/status')
+    assert.equal(activeStats.pillTitle, 'Network and sharing', '#netPill keeps its original static title')
     assert.equal(activeStats.downRate, '1.8 MB/s', 'Receiving rate matches status.downBps')
     assert.equal(activeStats.rxTotal, '184.0 MB total', 'Receiving total matches status.rxBytes')
     assert.equal(activeStats.upRate, '1.1 MB/s', 'Sharing rate matches status.upBps')
     assert.equal(activeStats.txTotal, '248.0 MB total', 'Sharing total matches status.txBytes')
     assert.equal(activeStats.peak, 'Peak 1.8 MB/s', 'Peak speed matches highest sample')
-    assert.equal(activeStats.span, 'Last 3 min', 'Speed caption reflects measured sample span')
+    assert.ok(activeStats.span === '4 samples' || /^Last \d+ s$/.test(activeStats.span), 'Speed caption reflects real sample count/span: ' + activeStats.span)
     assert.equal(activeStats.kept, 'Kept 512.0 MB of 4.0 GB', 'Kept line matches cached/max bytes')
     assert.equal(activeStats.ratio, '1.35x', 'give-and-take ratio renders cleanly')
     assert.ok(activeStats.meterKey.includes('Shared 248.0 MB') && activeStats.meterKey.includes('Received 184.0 MB'), 'meter key renders Shared and Received totals')
@@ -568,7 +616,22 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     assert.deepEqual(activeStats.bandPeers, ['2 peers', '3 peers', '1 peer'], 'route bands display per-band peer counts')
     assert.ok(activeStats.bandBars[1] > activeStats.bandBars[0] && activeStats.bandBars[0] > activeStats.bandBars[2] && activeStats.bandBars[2] > 0, 'route band bars reflect peer proportions: ' + JSON.stringify(activeStats.bandBars))
     assert.ok(activeStats.bandRates[0].includes('1.1 MB/s') && activeStats.bandBytes[0].includes('112.0 MB'), 'route band renders per-band rate and byte totals')
-    assert.equal(activeStats.histCap, 75, 'speed history caps at 75 samples')
+
+    // Hidden-tab pause guard & separate history caps (existing sparklines stay 40; P2P panel caps at 75)
+    const spanAndCaps = await evaluate(`(() => {
+      const now = Date.now()
+      p2pHist.ts = [now - 3_600_000, now - 8000, now - 4000, now]
+      const afterHiddenTab = p2pHistSpanLabel()
+      p2pHist.ts = Array.from({ length: 46 }, (_, i) => now - (45 - i) * 4000)
+      const contiguous3Min = p2pHistSpanLabel()
+      for (let i = 0; i < 85; i++) recordNetSample({ downBps: 1000 * i, upBps: 500 * i })
+      return { afterHiddenTab, contiguous3Min, oldCap: netHist.down.length, p2pCap: p2pHist.down.length }
+    })()`)
+    assert.equal(spanAndCaps.afterHiddenTab, '4 samples', 'hidden-tab gap describes sample count instead of misleading Last 60 min')
+    assert.equal(spanAndCaps.contiguous3Min, 'Last 3 min', 'contiguous 4 s samples show measured elapsed span')
+    assert.equal(spanAndCaps.oldCap, 40, 'existing network sparkline history stays capped at 40 samples')
+    assert.equal(spanAndCaps.p2pCap, 75, 'P2P statistics panel history caps at 75 samples')
+    statusOverride = null
     await saveShot('p2p-stats-v1.png')
 
     // 7. Zero uncaught page errors or console errors

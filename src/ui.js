@@ -1007,7 +1007,7 @@ export const page = `<!doctype html>
   .guide-block small { opacity: .82; font-size: 11px; }
   .guide-now { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--bad); pointer-events: none; z-index: 3; }
   .net-wrap { margin-bottom: 24px; }
-  .net-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+  .net-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
   .net-head h2 { margin: 0; font-size: 32px; line-height: 1.08; letter-spacing: -.025em; font-weight: 800; }
   .net-head-right { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .net-sub { margin-top: 3px; font-size: 13px; color: var(--dim); font-weight: 500; }
@@ -1067,8 +1067,10 @@ export const page = `<!doctype html>
   .net-spark path { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .c-down { color: var(--brand-hover); }
   .c-up { color: var(--ok); }
-  .net-say { font-size: 15px; font-weight: 700; letter-spacing: -.01em; margin-bottom: 10px; }
-  .net-meter { display: flex; height: 12px; border-radius: var(--r-pill); overflow: hidden; background: var(--raised); }
+  .net-say { font-size: 16px; font-weight: 700; letter-spacing: -.01em; margin-bottom: 10px; }
+  .net-meter { display: flex; height: 14px; border-radius: 7px; overflow: hidden; background: var(--raised); }
+  .p2p-panel .net-say { font-size: 15px; }
+  .p2p-panel .net-meter { height: 12px; border-radius: var(--r-pill); }
   .net-meter .give { background: var(--ok); }
   .net-meter .take { background: var(--brand-hover); }
   .net-meter-key { display: flex; justify-content: space-between; gap: 10px; margin-top: 8px; font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
@@ -7875,8 +7877,10 @@ const NET_ROUTES = [
   ['private', 'Private route', '--warn', 'Private']
 ]
 const NET_VIEWS = [['globe', 'Globe'], ['swarm', 'Swarm'], ['flow', 'Flow']]
-const NET_HIST_MAX = 75
-const netHist = { down: [], up: [], ts: [] }
+const P2P_HIST_MAX = 75
+const P2P_GAP_MS = 15_000
+const netHist = { down: [], up: [] }
+const p2pHist = { down: [], up: [], ts: [] }
 let netMode = 'globe'
 let netActive = null
 function normRoutes (st) {
@@ -7900,19 +7904,28 @@ function totalPeerCount (st, routes) {
   const rawPeers = Number(st && st.peers) || 0
   return Math.max(rawPeers, routeSum)
 }
-function netHistSpanLabel () {
-  if (netHist.ts.length < 2) return 'Live'
-  const spanMs = Math.max(0, netHist.ts[netHist.ts.length - 1] - netHist.ts[0])
-  if (spanMs < 5000) return plural(netHist.ts.length, 'sample', 'samples')
+function p2pHistSpanLabel () {
+  const n = p2pHist.ts.length
+  if (n < 2) return 'Live'
+  for (let i = 1; i < n; i++) {
+    if (p2pHist.ts[i] - p2pHist.ts[i - 1] > P2P_GAP_MS) return plural(n, 'sample', 'samples')
+  }
+  const spanMs = Math.max(0, p2pHist.ts[n - 1] - p2pHist.ts[0])
+  if (spanMs < 5000) return plural(n, 'sample', 'samples')
   if (spanMs < 90_000) return 'Last ' + Math.round(spanMs / 1000) + ' s'
   return 'Last ' + Math.max(1, Math.round(spanMs / 60_000)) + ' min'
 }
 function recordNetSample (st) {
   if (!st) return
-  netHist.down.push(Number(st.downBps) || 0)
-  netHist.up.push(Number(st.upBps) || 0)
-  netHist.ts.push(Date.now())
-  if (netHist.down.length > NET_HIST_MAX) { netHist.down.shift(); netHist.up.shift(); netHist.ts.shift() }
+  const down = Number(st.downBps) || 0
+  const up = Number(st.upBps) || 0
+  netHist.down.push(down)
+  netHist.up.push(up)
+  if (netHist.down.length > 40) { netHist.down.shift(); netHist.up.shift() }
+  p2pHist.down.push(down)
+  p2pHist.up.push(up)
+  p2pHist.ts.push(Date.now())
+  if (p2pHist.down.length > P2P_HIST_MAX) { p2pHist.down.shift(); p2pHist.up.shift(); p2pHist.ts.shift() }
   renderNetPill()
 }
 function renderNetPill () {
@@ -7929,7 +7942,6 @@ function renderNetPill () {
   if (down >= up && down > 0) rateLabel = '↓ ' + rate(down)
   else if (up > 0) rateLabel = '↑ ' + rate(up)
   $('netPillRate').textContent = rateLabel
-  pill.title = 'Network · ' + plural(peers, 'peer', 'peers') + ' · ↓ ' + rate(down) + ' · ↑ ' + rate(up)
   const pts = netHist.down.slice(-20).map((v, i) => v + (netHist.up.slice(-20)[i] || 0))
   const list = pts.length >= 2 ? pts : [0, 0]
   const top = Math.max(1, ...list)
@@ -8216,14 +8228,14 @@ function createP2pStatsPanel () {
       upRateEl.textContent = rate(up)
       txTotalEl.textContent = size(tx) + ' total'
 
-      const peakBps = Math.max(0, down, up, ...netHist.down, ...netHist.up)
-      const dp = speedPaths(netHist.down, peakBps)
-      const upP = speedPaths(netHist.up, peakBps)
+      const peakBps = Math.max(0, down, up, ...p2pHist.down, ...p2pHist.up)
+      const dp = speedPaths(p2pHist.down, peakBps)
+      const upP = speedPaths(p2pHist.up, peakBps)
       downLine.setAttribute('d', dp.line)
       downArea.setAttribute('d', dp.area)
       upLine.setAttribute('d', upP.line)
       upArea.setAttribute('d', upP.area)
-      spanEl.textContent = netHistSpanLabel()
+      spanEl.textContent = p2pHistSpanLabel()
       peakEl.textContent = 'Peak ' + rate(peakBps)
 
       ratioEl.textContent = rx + tx > 0 ? ratio.toFixed(2) + 'x' : '—'
@@ -8263,10 +8275,7 @@ function renderNetworkViz () {
   const rx = Number(st.rxBytes) || 0
   const tx = Number(st.txBytes) || 0
   const share = rx + tx > 0 ? tx / (rx + tx) : 0
-  let ratio = 0
-  if (st.reciprocity && typeof st.reciprocity.ratio === 'number') ratio = st.reciprocity.ratio
-  else if (rx > 0) ratio = tx / rx
-  else if (tx > 0) ratio = 1
+  const ratio = st.reciprocity && typeof st.reciprocity.ratio === 'number' ? st.reciprocity.ratio : (rx > 0 ? tx / rx : 0)
   const sayText = balanceCopy(rx, tx, ratio)
   const box = $('netSection')
   if (!box) return

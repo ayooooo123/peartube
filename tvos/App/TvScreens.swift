@@ -14,6 +14,10 @@ struct TvRootView: View {
                 TvPlayerView(
                     session: playback,
                     clock: clock,
+                    nextQueuedItem: model.nextQueuedItem,
+                    onPlayNext: {
+                        model.playNextInQueue()
+                    },
                     onProgress: { pos, dur in
                         model.updatePlaybackProgress(session: playback, positionMs: pos, durationMs: dur)
                     },
@@ -24,6 +28,7 @@ struct TvRootView: View {
                         model.stopPlayback()
                     }
                 )
+                .id(playback.id)
             } else {
                 Group {
                     if let route = model.currentRoute {
@@ -85,17 +90,25 @@ struct TvRootView: View {
             VStack(spacing: 12) {
                 if let notice = model.notice, !notice.isEmpty {
                     HStack(spacing: 14) {
+                        if model.noticeIsError {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 22, weight: .bold))
+                                .foregroundStyle(TvColor.bad)
+                        }
                         Text(notice)
                             .font(.system(size: 22, weight: .semibold))
                             .foregroundStyle(.white)
                         Spacer()
-                        Button("Dismiss") { model.notice = nil }
+                        Button("Dismiss") { model.dismissNotice() }
                             .buttonStyle(TvActionPillButtonStyle(compact: true))
                     }
                     .padding(.horizontal, 28)
                     .padding(.vertical, 16)
                     .background(TvColor.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(model.noticeIsError ? TvColor.bad.opacity(0.65) : Color.white.opacity(0.18), lineWidth: 1.5)
+                    )
                     .padding(.horizontal, 80)
                     .padding(.top, model.currentRoute == nil ? 110 : 28)
                 }

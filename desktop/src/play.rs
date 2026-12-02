@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -25,8 +25,13 @@ use peartube::soundfont;
 use peartube::worker::Entry;
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 
+use crate::api::VideoChapter;
 use crate::external_api::ExternalPlayContext;
 use crate::list::{format_bytes, label, origin};
+use crate::playback_continuity::{
+    NormalizedChapter, SkipPrompt, detect_skip_credits_or_next_prompt, detect_skip_intro_prompt,
+    normalize_chapters,
+};
 use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, LINE};
 use crate::video::VideoView;
 use crate::video_queue::{VideoQueueRow, VideoQueueSnapshot};
@@ -67,6 +72,9 @@ pub struct PlayScreen {
     entry: Entry,
     episodes: Vec<Entry>,
     formats: Vec<Entry>,
+    discover_chapters: Vec<VideoChapter>,
+    dismissed_skip_keys: HashSet<String>,
+    last_skip_prompt_key: Option<String>,
     external_ctx: Option<ExternalPlayContext>,
     queue: VideoQueueSnapshot,
     queue_open: bool,
@@ -147,6 +155,68 @@ impl PlayScreen {
 
     pub fn formats(&self) -> &[Entry] {
         &self.formats
+    }
+
+    pub fn discover_chapters(&self) -> &[VideoChapter] {
+        &self.discover_chapters
+    }
+
+    pub fn set_discover_chapters(&mut self, chapters: Vec<VideoChapter>, cx: &mut Context<Self>) {
+        if self.discover_chapters != chapters {
+            self.discover_chapters = chapters;
+            self.dismissed_skip_keys.clear();
+            self.sync_overlay();
+            cx.notify();
+        }
+    }
+
+    fn normalized_chapters(&self) -> Vec<NormalizedChapter> {
+        let duration_ms = self.state.duration.map(|d| d.as_millis() as u64).unwrap_or(0);
+        normalize_chapters(&self.state.chapters, &self.discover_chapters, duration_ms)
+    }
+
+    fn active_skip_prompt(&self) -> Option<SkipPrompt> {
+        if self.minimized
+            || self.open_error.is_some()
+            || self.state.error.is_some()
+            || self.advancing_label.is_some()
+        {
+            return None;
+        }
+        let duration_ms = self.state.duration.map(|d| d.as_millis() as u64).unwrap_or(0);
+        if duration_ms == 0 {
+            return None;
+        }
+        let position_ms = self.state.position.as_millis() as u64;
+        let chapters = self.normalized_chapters();
+        let is_episode = self.entry.season.is_some()
+            || self.external_ctx.as_ref().is_some_and(|e| e.season.is_some());
+        let is_external_video = self.entry.source_kind == "discover-video"
+            || self
+                .external_ctx
+                .as_ref()
+                .is_some_and(|e| e.provider == "discover-video");
+        let has_next = self.queue.has_next();
+        let next_title = self.queue.next_item().map(|n| n.title.as_str());
+
+        if let Some(prompt) = detect_skip_intro_prompt(position_ms, duration_ms, &chapters, is_episode)
+            && !self.dismissed_skip_keys.contains(&prompt.key)
+        {
+            return Some(prompt);
+        }
+        if let Some(prompt) = detect_skip_credits_or_next_prompt(
+            position_ms,
+            duration_ms,
+            &chapters,
+            is_episode,
+            is_external_video,
+            has_next,
+            next_title,
+        ) && !self.dismissed_skip_keys.contains(&prompt.key)
+        {
+            return Some(prompt);
+        }
+        None
     }
 
     pub fn external_ctx(&self) -> Option<&ExternalPlayContext> {
@@ -300,6 +370,7 @@ impl PlayScreen {
 
     fn sync_overlay(&self) {
         let visible = self.minimized
+            || self.active_skip_prompt().is_some()
             || overlay_needed(
                 self.has_picture(),
                 self.state.buffering,
@@ -358,6 +429,9 @@ impl PlayScreen {
             entry,
             episodes,
             formats,
+            discover_chapters: Vec::new(),
+            dismissed_skip_keys: HashSet::new(),
+            last_skip_prompt_key: None,
             external_ctx: None,
             queue: VideoQueueSnapshot::default(),
             queue_open: false,
@@ -441,6 +515,9 @@ impl PlayScreen {
             peartube::worker::release_unused_memory();
         }
         self.sync_overlay();
+        let next_skip_key = self.active_skip_prompt().map(|p| p.key);
+        let skip_changed = self.last_skip_prompt_key != next_skip_key;
+        self.last_skip_prompt_key = next_skip_key;
         let next = (
             self.has_picture(),
             self.state.buffering,
@@ -452,7 +529,7 @@ impl PlayScreen {
             if self.info_open { self.state.dropped_frames } else { 0 },
             self.state.tracks.len(),
         );
-        if seek_created || prev != next {
+        if seek_created || skip_changed || prev != next {
             cx.notify();
         }
     }
@@ -944,19 +1021,18 @@ impl PlayScreen {
                     .child(h_flex().gap_1p5().flex_wrap().children(am_chips))
                     .child(h_flex().gap_1p5().flex_wrap().children(fr_chips).child(fel_btn))
             })
-            .when(!self.state.chapters.is_empty(), |this| {
+            .when(!self.normalized_chapters().is_empty(), |this| {
                 let pw = player_weak.clone();
-                let pos = self.state.position;
+                let pos_ms = self.state.position.as_millis() as u64;
                 let ch_chips: Vec<_> = self
-                    .state
-                    .chapters
-                    .iter()
+                    .normalized_chapters()
+                    .into_iter()
                     .enumerate()
                     .map(|(idx, ch)| {
-                        let start = ch.start;
-                        let active = pos >= ch.start && ch.end.is_none_or(|e| pos < e);
-                        let title = ch.title.clone().unwrap_or_else(|| format!("Chapter {}", idx + 1));
-                        let lbl = format!("{} · {}", clock(start), title);
+                        let start = Duration::from_millis(ch.start_ms);
+                        let active = pos_ms >= ch.start_ms
+                            && (ch.end_ms <= ch.start_ms || pos_ms < ch.end_ms);
+                        let lbl = format!("{} · {}", clock(start), ch.title);
                         let p = pw.clone();
                         let b = Button::new(SharedString::from(format!("chap-{idx}"))).small().label(lbl);
                         let b = if active { b.primary() } else { b.ghost() };
@@ -1579,6 +1655,82 @@ impl PlayScreen {
                     })),
             )
     }
+
+    fn render_skip_prompt_pill(&self, prompt: SkipPrompt, cx: &mut Context<Self>) -> impl IntoElement {
+        let dismiss_key = prompt.key.clone();
+        let action_key = prompt.key.clone();
+        let action_is_next = prompt.action_is_next;
+        let target_ms = prompt.target_ms;
+        let next_caption = if action_is_next {
+            self.queue.next_item().map(|n| {
+                if n.subtitle.is_empty() {
+                    n.title.clone()
+                } else {
+                    format!("{} · {}", n.subtitle, n.title)
+                }
+            })
+        } else {
+            None
+        };
+
+        fenced(h_flex())
+            .id("hud-skip-prompt-pill")
+            .absolute()
+            .right(px(24.))
+            .bottom(px(88.))
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(px(14.))
+            .bg(hsla(224. / 360., 0.34, 0.08, 0.92))
+            .border_1()
+            .border_color(hsla(0., 0., 1., 0.2))
+            .shadow_xl()
+            .text_color(white())
+            .when_some(next_caption, |pill, caption| {
+                pill.child(
+                    div()
+                        .max_w(px(220.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(caption),
+                )
+            })
+            .child(
+                Button::new("hud-skip-prompt-action")
+                    .primary()
+                    .small()
+                    .icon(Icon::new(Lucide::SkipForward))
+                    .label(prompt.label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dismissed_skip_keys.insert(action_key.clone());
+                        if action_is_next {
+                            cx.emit(PlayEvent::NextInQueue);
+                        } else if let (Some(player), Some(ms)) = (&this.player, target_ms) {
+                            player.seek(Duration::from_millis(ms));
+                            this.state = player.state();
+                        }
+                        this.sync_overlay();
+                        cx.notify();
+                    })),
+            )
+            .when(action_is_next, |pill| {
+                pill.child(
+                    Button::new("hud-skip-prompt-dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Stay on this video")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dismissed_skip_keys.insert(dismiss_key.clone());
+                            this.sync_overlay();
+                            cx.notify();
+                        })),
+                )
+            })
+    }
 }
 
 impl Render for PlayScreen {
@@ -1596,6 +1748,9 @@ impl Render for PlayScreen {
         let (placer, mover) = (cx.entity().downgrade(), cx.entity().downgrade());
 
         let has_pic = self.has_picture();
+        let skip_prompt = (!self.info_open && !self.queue_open && !self.cast_open)
+            .then(|| self.active_skip_prompt())
+            .flatten();
         let slot = div()
             .id("video")
             .relative()
@@ -1627,6 +1782,7 @@ impl Render for PlayScreen {
                 this.child(div().absolute().inset_0().bg(rgb(BG)).flex().items_center().justify_center().child(div().p_4().rounded(px(14.)).bg(rgb(CARD)).text_color(rgb(DANGER)).child(error)))
             })
             .when(self.controls_shown(), |this| this.child(self.render_controls(fullscreen, clock, cx)))
+            .when_some(skip_prompt, |this, prompt| this.child(self.render_skip_prompt_pill(prompt, cx)))
             .when(self.info_open, |this| this.child(self.render_info_drawer(cx)))
             .when(self.queue_open, |this| this.child(self.render_queue_drawer(cx)));
 

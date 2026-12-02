@@ -640,7 +640,11 @@ struct HomeScreen: View {
 
                 HStack(spacing: 10) {
                     Button {
-                        model.play(entry)
+                        if tile.kind == .show {
+                            model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
+                        } else {
+                            model.play(entry)
+                        }
                     } label: {
                         Label("Resume", systemImage: "play.fill")
                     }
@@ -775,7 +779,13 @@ struct HomeScreen: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 14) {
                     ForEach(model.continueVideos.dropFirst().prefix(8), id: \.entry.key) { item in
-                        Button { model.play(item.entry) } label: {
+                        Button {
+                            if item.tile.kind == .show {
+                                model.startShowQueue(for: item.tile, startingAt: item.entry, shuffle: false)
+                            } else {
+                                model.play(item.entry)
+                            }
+                        } label: {
                             VStack(alignment: .leading, spacing: 7) {
                                 WideArtView(
                                     title: item.tile.title,

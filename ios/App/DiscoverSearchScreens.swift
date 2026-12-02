@@ -481,6 +481,12 @@ struct DiscoverScreen: View {
             .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
             .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.bad.opacity(0.45), lineWidth: 1))
             .accessibilityIdentifier("discover.errorBanner")
+            .task(id: err) {
+                try? await Task.sleep(nanoseconds: PlaybackContinuity.errorAutoDismissNs)
+                if !Task.isCancelled && model.discoverError == err {
+                    model.discoverError = nil
+                }
+            }
         }
 
         if !displayedErrors.isEmpty {

@@ -111,10 +111,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.peartube.app.AppModel
 import com.peartube.app.Entry
 import com.peartube.app.Screen
+import com.peartube.app.SkipPrompt
 import com.peartube.app.VideoControlBridge
 import com.peartube.app.VideoDisplayMode
 import com.peartube.app.VideoQueueItem
 import com.peartube.app.VideoQueueState
+import com.peartube.app.detectSkipCreditsOrNextPrompt
+import com.peartube.app.detectSkipIntroPrompt
+import com.peartube.app.normalizePlaybackChapters
 import com.peartube.app.plural
 import com.peartube.shared.formatBytes
 import com.peartube.app.p2pSummary
@@ -207,6 +211,7 @@ fun VideoSessionHost(
     var queueSheetOpen by remember { mutableStateOf(false) }
     var upNextPrompt by remember(liveEntry.key) { mutableStateOf<VideoQueueItem?>(null) }
     var upNextSecondsLeft by remember(liveEntry.key) { mutableIntStateOf(5) }
+    var dismissedSkipKeys by remember(playbackId, liveEntry.key) { mutableStateOf(emptySet<String>()) }
     val isTv = remember(context) {
         (context.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION ||
             context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
@@ -540,6 +545,57 @@ fun VideoSessionHost(
     val visibleError = if (recovering) null else error
     val busy = handle != 0L && state.buffering && error == null && !recovering
     val hasFirstFrame = state.videoWidth != null && (!state.buffering || state.positionMs > 0L)
+    val normalizedChapters = remember(state.chapters, activeExternal?.discoverChapters, state.durationMs) {
+        normalizePlaybackChapters(
+            containerChapters = state.chapters,
+            discoverChapters = activeExternal?.discoverChapters.orEmpty(),
+            durationMs = state.durationMs,
+        )
+    }
+    val isEpisodePlayback = liveEntry.isEpisode ||
+        (activeExternal?.season != null && activeExternal?.episode != null) ||
+        activeExternal?.mediaType.equals("series", ignoreCase = true)
+    val isDiscoverPlayback = activeExternal?.isDiscoverVideo == true
+    val nextQueuedItem = videoQueue.nextItem
+    val activeSkipPrompt = remember(
+        shown,
+        state.durationMs,
+        normalizedChapters,
+        isEpisodePlayback,
+        isDiscoverPlayback,
+        nextQueuedItem,
+        dismissedSkipKeys,
+        upNextPrompt,
+        error,
+        recovering,
+        externalPlayBusy,
+        hasFirstFrame,
+        scrubbing,
+        infoOpen,
+        queueSheetOpen,
+    ) {
+        if (!hasFirstFrame || scrubbing || infoOpen || queueSheetOpen || upNextPrompt != null ||
+            error != null || recovering || externalPlayBusy
+        ) {
+            null
+        } else {
+            val credits = detectSkipCreditsOrNextPrompt(
+                positionMs = shown,
+                durationMs = state.durationMs,
+                chapters = normalizedChapters,
+                isEpisode = isEpisodePlayback,
+                isExternalVideo = isDiscoverPlayback,
+                hasNext = nextQueuedItem != null,
+                nextTitle = nextQueuedItem?.title.orEmpty(),
+            )?.takeIf { it.key !in dismissedSkipKeys }
+            credits ?: detectSkipIntroPrompt(
+                positionMs = shown,
+                durationMs = state.durationMs,
+                chapters = normalizedChapters,
+                isEpisode = isEpisodePlayback,
+            )?.takeIf { it.key !in dismissedSkipKeys }
+        }
+    }
 
     LaunchedEffect(playbackId, error) {
         val errText = error ?: return@LaunchedEffect
@@ -1109,6 +1165,37 @@ fun VideoSessionHost(
                     .padding(start = 20.dp, end = 20.dp, bottom = 96.dp),
             )
         }
+        AnimatedVisibility(
+            visible = activeSkipPrompt != null,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.displayCutout)
+                .padding(
+                    start = 20.dp,
+                    end = 20.dp,
+                    bottom = if (controls) 96.dp else 28.dp,
+                ),
+        ) {
+            activeSkipPrompt?.let { prompt ->
+                SkipPromptPill(
+                    prompt = prompt,
+                    onAction = {
+                        dismissedSkipKeys = dismissedSkipKeys + prompt.key
+                        if (prompt.actionIsNext) {
+                            advanceToNext()
+                        } else {
+                            prompt.targetMs?.let { seekTo(it) }
+                        }
+                    },
+                    onDismiss = {
+                        dismissedSkipKeys = dismissedSkipKeys + prompt.key
+                    },
+                )
+            }
+        }
         if (recovering && videoRecovery.statusText.isNotBlank()) {
             Row(
                 modifier = Modifier
@@ -1219,6 +1306,8 @@ fun VideoSessionHost(
                         }
                         if (queuedIdx >= 0) {
                             model.jumpVideoQueue(queuedIdx)
+                        } else if (!preserveTime && next.isEpisode) {
+                            model.playEntry(next, startPositionMs = null)
                         } else {
                             model.openVideo(next, if (preserveTime) state.positionMs else null)
                         }
@@ -1240,6 +1329,81 @@ fun VideoSessionHost(
                 onRemove = { idx -> model.removeVideoQueueItem(idx) },
                 onShuffleUpcoming = { model.shuffleUpcomingVideoQueue() },
                 onClearUpcoming = { model.clearUpcomingVideoQueue() },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SkipPromptPill(
+    prompt: SkipPrompt,
+    onAction: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isNextAction = prompt.actionIsNext
+    val bg = if (isNextAction) Pearl else OverlayPanelBg
+    val fg = if (isNextAction) PearlInk else Ink
+    val subFg = if (isNextAction) PearlInk.copy(alpha = 0.72f) else Dim
+    val borderColor = if (isNextAction) Pearl else Pearl.copy(alpha = 0.55f)
+    Row(
+        modifier = modifier
+            .widthIn(max = 320.dp)
+            .shadow(10.dp, PillShape)
+            .clip(PillShape)
+            .background(bg)
+            .border(1.dp, borderColor, PillShape),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .clickable(onClick = onAction)
+                .padding(start = 16.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = SkipNextIcon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = prompt.label,
+                    color = fg,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (isNextAction && prompt.subtitle.isNotBlank()) {
+                    Text(
+                        text = prompt.subtitle,
+                        color = subFg,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .padding(end = 6.dp)
+                .size(30.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onDismiss)
+                .semantics { contentDescription = "Dismiss ${prompt.label}" },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = CloseIcon,
+                contentDescription = null,
+                tint = subFg,
+                modifier = Modifier.size(15.dp),
             )
         }
     }

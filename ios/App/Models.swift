@@ -278,8 +278,50 @@ struct PlayerTrack: Identifiable {
     var label: String { [title, language, codec].filter { !$0.isEmpty }.joined(separator: " · ") }
     init(_ j: [String: Any]) { stream = Int(j.number("stream")); kind = j.string("kind"); codec = j.string("codec"); language = j.string("language"); title = j.string("title") }
 }
+struct PlayerChapter: Equatable, Identifiable {
+    let title: String
+    let startMs: Double
+    let endMs: Double?
+    var id: String { "\(Int64(startMs)):\(title)" }
+
+    init(title: String, startMs: Double, endMs: Double? = nil) {
+        self.title = title
+        self.startMs = startMs.isFinite ? max(0, startMs) : 0
+        if let endMs, endMs.isFinite && endMs > 0 {
+            self.endMs = endMs
+        } else {
+            self.endMs = nil
+        }
+    }
+
+    init(_ j: [String: Any], index: Int = 0) {
+        let rawTitle = j.string("title").trimmingCharacters(in: .whitespacesAndNewlines)
+        title = rawTitle.isEmpty ? "Chapter \(index + 1)" : rawTitle
+        let rawStart = j.number("startMs")
+        startMs = rawStart.isFinite ? max(0, rawStart) : 0
+        if let endNum = j["endMs"] as? NSNumber {
+            let v = endNum.doubleValue
+            endMs = (v.isFinite && v > 0) ? v : nil
+        } else {
+            endMs = nil
+        }
+    }
+}
 struct PlaybackState {
-    var json: [String: Any] = [:]
+    var json: [String: Any]
+    var chapters: [PlayerChapter]
+
+    init(json: [String: Any] = [:]) {
+        self.json = json
+        self.chapters = json.objects("chapters").enumerated().map { idx, obj in
+            PlayerChapter(obj, index: idx)
+        }
+    }
+
+    static func parse(_ json: [String: Any]) -> PlaybackState {
+        PlaybackState(json: json)
+    }
+
     var positionMs: Double { json.number("positionMs") }
     var durationMs: Double { json.number("durationMs") }
     var playing: Bool { json.flag("playing") }

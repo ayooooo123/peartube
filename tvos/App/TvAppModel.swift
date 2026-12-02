@@ -149,7 +149,18 @@ final class TvAppModel: ObservableObject {
 
     // Banners & Notices
     @Published var notice: String?
+    @Published var noticeIsError: Bool = false
     @Published var playBusy: Bool = false
+
+    // Continuous Video Playback Queue
+    @Published var videoQueue: [TvVideoQueueItem] = []
+    @Published var videoQueueIndex: Int?
+
+    var hasNextInQueue: Bool { nextQueuedItem != nil }
+    var nextQueuedItem: TvVideoQueueItem? {
+        guard let idx = videoQueueIndex, videoQueue.indices.contains(idx + 1) else { return nil }
+        return videoQueue[idx + 1]
+    }
 
     // Relay & Library
     @Published var relayUrl: String = ""
@@ -202,6 +213,8 @@ final class TvAppModel: ObservableObject {
     private let client = TvMediaClient()
     private let storageDir: URL
     private var noticeTask: Task<Void, Never>?
+    private var noticeToken = UUID()
+    private var seriesQueueHydrationTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var homeRefreshTask: Task<Void, Never>?
     private var discoverRefreshTask: Task<Void, Never>?
@@ -268,15 +281,27 @@ final class TvAppModel: ObservableObject {
         return false
     }
 
-    func showToast(_ text: String) {
-        notice = text
+    func showToast(_ text: String, isError: Bool = false) {
         noticeTask?.cancel()
-        noticeTask = Task {
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
-            if !Task.isCancelled {
-                notice = nil
-            }
+        let token = UUID()
+        noticeToken = token
+        notice = text
+        noticeIsError = isError
+        let durationNs = isError ? TvPlaybackContinuity.errorAutoDismissNs : TvPlaybackContinuity.noticeAutoDismissNs
+        noticeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: durationNs)
+            guard let self, !Task.isCancelled, self.noticeToken == token else { return }
+            self.notice = nil
+            self.noticeIsError = false
         }
+    }
+
+    func dismissNotice() {
+        noticeTask?.cancel()
+        noticeTask = nil
+        noticeToken = UUID()
+        notice = nil
+        noticeIsError = false
     }
 
     // MARK: Relay & Library
@@ -288,7 +313,10 @@ final class TvAppModel: ObservableObject {
         Task {
             await refreshRelayAndLibrary()
             await refreshHomeShelves(force: true)
-            showToast(relayStatus.connected ? "Connected to PearTube Relay" : (clean.isEmpty ? "Using public catalog mode" : "Relay unreachable — using public catalog"))
+            showToast(
+                relayStatus.connected ? "Connected to PearTube Relay" : (clean.isEmpty ? "Using public catalog mode" : "Relay unreachable — using public catalog"),
+                isError: !relayStatus.connected && !clean.isEmpty
+            )
         }
     }
 
@@ -659,6 +687,132 @@ final class TvAppModel: ObservableObject {
         }
     }
 
+    func clearVideoQueue() {
+        seriesQueueHydrationTask?.cancel()
+        seriesQueueHydrationTask = nil
+        videoQueue = []
+        videoQueueIndex = nil
+    }
+
+    private func matchingLocalSeriesEntries(imdbId: String, baseTitle: String) -> [TvLibraryEntry] {
+        let cleanImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
+        let normTitle = TvRecentWatchLogic.stripEpisodeSuffix(baseTitle).lowercased()
+        return libraryEntries.filter { entry in
+            guard entry.isSeries else { return false }
+            if !cleanImdb.isEmpty, let entryImdb = TvArtworkURL.extractImdbId(entry.mediaId) {
+                return TvRecentWatchLogic.normalizeImdbId(entryImdb) == cleanImdb
+            }
+            guard !normTitle.isEmpty else { return false }
+            return TvRecentWatchLogic.stripEpisodeSuffix(entry.title).lowercased() == normTitle
+        }
+    }
+
+    private func configureSeriesQueue(
+        imdbId: String,
+        seriesTitle: String,
+        year: Int?,
+        fallbackBackdrop: String,
+        season: Int,
+        episode: Int,
+        preferredLocalEntry: TvLibraryEntry? = nil
+    ) {
+        let cleanImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
+        let localMatches = matchingLocalSeriesEntries(imdbId: cleanImdb, baseTitle: seriesTitle)
+        let loadedCatalogEpisodes: [TvCatalogEpisode] = {
+            guard let detail = detailData,
+                  !cleanImdb.isEmpty,
+                  TvRecentWatchLogic.normalizeImdbId(detail.imdbId) == cleanImdb else {
+                return []
+            }
+            return detail.episodes
+        }()
+
+        let built = TvPlaybackContinuity.buildSeriesQueue(
+            imdbId: cleanImdb,
+            seriesTitle: seriesTitle,
+            year: year,
+            fallbackBackdrop: fallbackBackdrop,
+            startingSeason: season,
+            startingEpisode: episode,
+            catalogEpisodes: loadedCatalogEpisodes,
+            localEntries: localMatches,
+            preferredCurrentEntry: preferredLocalEntry
+        )
+        videoQueue = built.items
+        videoQueueIndex = built.startIndex
+
+        if !cleanImdb.isEmpty && loadedCatalogEpisodes.isEmpty {
+            hydrateTvSeriesQueue(
+                imdbId: cleanImdb,
+                seriesTitle: seriesTitle,
+                year: year,
+                fallbackBackdrop: fallbackBackdrop,
+                startingSeason: season,
+                startingEpisode: episode,
+                preferredLocalEntry: preferredLocalEntry
+            )
+        }
+    }
+
+    private func hydrateTvSeriesQueue(
+        imdbId: String,
+        seriesTitle: String,
+        year: Int?,
+        fallbackBackdrop: String,
+        startingSeason: Int,
+        startingEpisode: Int,
+        preferredLocalEntry: TvLibraryEntry? = nil
+    ) {
+        seriesQueueHydrationTask?.cancel()
+        let relay = effectiveRelayUrl
+        seriesQueueHydrationTask = Task { [weak self] in
+            guard let self else { return }
+            guard let detail = await self.client.fetchTitleDetail(relayUrl: relay, imdbId: imdbId, type: "series"),
+                  !detail.episodes.isEmpty,
+                  !Task.isCancelled else { return }
+            guard let current = self.activePlayback,
+                  TvRecentWatchLogic.normalizeImdbId(current.imdbId) == imdbId,
+                  current.season == startingSeason,
+                  current.episode == startingEpisode else { return }
+            let localMatches = self.matchingLocalSeriesEntries(imdbId: imdbId, baseTitle: detail.title.isEmpty ? seriesTitle : detail.title)
+            let built = TvPlaybackContinuity.buildSeriesQueue(
+                imdbId: imdbId,
+                seriesTitle: detail.title.isEmpty ? seriesTitle : detail.title,
+                year: detail.year ?? year,
+                fallbackBackdrop: detail.backdrop.isEmpty ? fallbackBackdrop : detail.backdrop,
+                startingSeason: startingSeason,
+                startingEpisode: startingEpisode,
+                catalogEpisodes: detail.episodes,
+                localEntries: localMatches,
+                preferredCurrentEntry: preferredLocalEntry
+            )
+            self.videoQueue = built.items
+            self.videoQueueIndex = built.startIndex
+        }
+    }
+
+    func playNextInQueue() {
+        guard let idx = videoQueueIndex, videoQueue.indices.contains(idx + 1) else { return }
+        let nextIndex = idx + 1
+        videoQueueIndex = nextIndex
+        let next = videoQueue[nextIndex]
+        if let local = next.libraryEntry {
+            playLibraryEntry(local, explicitStartPositionMs: 0, preserveQueue: true)
+            return
+        }
+        playCatalogTitle(
+            imdbId: next.imdbId,
+            type: next.mediaType,
+            title: next.title,
+            year: next.year,
+            season: next.season,
+            episode: next.episode,
+            backdropUrl: next.backdropUrl,
+            explicitStartPositionMs: 0,
+            preserveQueue: true
+        )
+    }
+
     func playCatalogTitle(
         imdbId: String,
         type: String,
@@ -670,9 +824,11 @@ final class TvAppModel: ObservableObject {
         candidateId: String? = nil,
         directStreamUrl: String? = nil,
         providerOverride: String? = nil,
-        explicitStartPositionMs: Int64? = nil
+        explicitStartPositionMs: Int64? = nil,
+        preserveQueue: Bool = false
     ) {
         let baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(title)
+        let isSeries = type.lowercased() == "series" || (season != nil && episode != nil)
         let epSuffix = (season != nil && episode != nil)
             ? String(format: "S%02dE%02d", season ?? 1, episode ?? 1)
             : nil
@@ -686,6 +842,22 @@ final class TvAppModel: ObservableObject {
             season: season,
             episode: episode
         )
+
+        if !preserveQueue {
+            if isSeries, let s = season, let e = episode {
+                configureSeriesQueue(
+                    imdbId: cleanImdb.isEmpty ? imdbId : cleanImdb,
+                    seriesTitle: baseTitle,
+                    year: year,
+                    fallbackBackdrop: backdropUrl,
+                    season: s,
+                    episode: e
+                )
+            } else {
+                // Standalone Movie clears any stale queue so movies stop when finished.
+                clearVideoQueue()
+            }
+        }
 
         if let direct = directStreamUrl, !direct.isEmpty {
             startPlaybackSession(
@@ -714,7 +886,7 @@ final class TvAppModel: ObservableObject {
                 && (season == nil || $0.season == season)
                 && (episode == nil || $0.episode == episode)
         }) {
-            playLibraryEntry(local, explicitStartPositionMs: resumeMs > 0 ? resumeMs : nil)
+            playLibraryEntry(local, explicitStartPositionMs: resumeMs > 0 ? resumeMs : explicitStartPositionMs, preserveQueue: true)
             return
         }
 
@@ -750,14 +922,19 @@ final class TvAppModel: ObservableObject {
                     )
                 )
             } else {
-                showToast("Connect a PearTube Relay in Account or Providers to stream this title.")
+                showToast("Connect a PearTube Relay in Account or Providers to stream this title.", isError: true)
             }
         }
     }
 
-    func playLibraryEntry(_ entry: TvLibraryEntry, explicitStartPositionMs: Int64? = nil) {
+    func playLibraryEntry(
+        _ entry: TvLibraryEntry,
+        explicitStartPositionMs: Int64? = nil,
+        preserveQueue: Bool = false
+    ) {
         let recentId = "lib:\(entry.key)"
         let imdb = TvArtworkURL.extractImdbId(entry.mediaId) ?? ""
+        let backdrop = TvArtworkURL.backdropURL(rawUrl: nil, imdbOrId: imdb, relayUrl: effectiveRelayUrl)
         let resumeMs = explicitStartPositionMs ?? TvRecentWatchLogic.resumePositionMs(
             items: recentlyWatched,
             id: recentId,
@@ -766,6 +943,22 @@ final class TvAppModel: ObservableObject {
             episode: entry.episode,
             entryKey: entry.key
         )
+        if !preserveQueue {
+            if entry.isSeries, let s = entry.season, let e = entry.episode {
+                configureSeriesQueue(
+                    imdbId: imdb,
+                    seriesTitle: entry.title,
+                    year: Int(entry.year),
+                    fallbackBackdrop: backdrop,
+                    season: s,
+                    episode: e,
+                    preferredLocalEntry: entry
+                )
+            } else {
+                // Standalone Movie/Clip clears any stale queue so it stops when finished.
+                clearVideoQueue()
+            }
+        }
         startPlaybackSession(
             TvPlaybackSession(
                 recentWatchId: recentId,
@@ -780,7 +973,7 @@ final class TvAppModel: ObservableObject {
                 episode: entry.episode,
                 provider: "Library",
                 streamUrl: entry.streamUrl,
-                backdropUrl: TvArtworkURL.backdropURL(rawUrl: nil, imdbOrId: imdb, relayUrl: effectiveRelayUrl),
+                backdropUrl: backdrop,
                 startPositionMs: resumeMs
             )
         )
@@ -831,6 +1024,7 @@ final class TvAppModel: ObservableObject {
     }
 
     func stopPlayback() {
+        clearVideoQueue()
         activePlayback = nil
     }
 

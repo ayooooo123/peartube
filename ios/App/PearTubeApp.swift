@@ -78,35 +78,90 @@ struct RootView: View {
         .sheet(isPresented: Binding(get: { model.shareURI != nil }, set: { if !$0 { model.shareURI = nil } })) {
             if let uri = model.shareURI { ShareQR(uri: uri) }
         }
-        .alert("PearTube", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-            Button("OK") { model.error = nil }
-        } message: { Text(model.error ?? "") }
         .overlay(alignment: .top) {
             if model.vaultStatus.configured && model.vaultStatus.locked {
                 EmptyView()
-            } else if model.externalPlayBusy {
-                HStack(spacing: 10) {
-                    ProgressView().controlSize(.small).tint(PTColor.brandRing)
-                    Text("Finding best stream…")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(PTColor.ink)
+            } else {
+                VStack(spacing: 8) {
+                    if let errorMessage = model.error, !errorMessage.isEmpty {
+                        HStack(alignment: .center, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(PTColor.bad)
+                            Text(errorMessage)
+                                .font(.callout)
+                                .foregroundStyle(PTColor.ink)
+                                .lineLimit(3)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                model.error = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(PTColor.dim)
+                                    .frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss error")
+                            .accessibilityIdentifier("banner.error.dismiss")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.bad.opacity(0.6), lineWidth: 1))
+                        .onTapGesture { model.error = nil }
+                        .accessibilityIdentifier("banner.error")
+                        .task(id: errorMessage) {
+                            try? await Task.sleep(nanoseconds: PlaybackContinuity.errorAutoDismissNs)
+                            if !Task.isCancelled && model.error == errorMessage {
+                                model.error = nil
+                            }
+                        }
+                    }
+
+                    if model.externalPlayBusy {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small).tint(PTColor.brandRing)
+                            Text("Finding best stream…")
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(PTColor.ink)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.brand.opacity(0.6), lineWidth: 1))
+                    } else if let notice = model.notice, !notice.isEmpty {
+                        HStack(spacing: 10) {
+                            Text(notice)
+                                .font(.callout)
+                                .foregroundStyle(PTColor.ink)
+                                .lineLimit(3)
+                            Button {
+                                model.notice = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(PTColor.dim)
+                                    .frame(width: 24, height: 24)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss notice")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                        .onTapGesture { model.notice = nil }
+                        .accessibilityIdentifier("banner.notice")
+                        .task(id: notice) {
+                            try? await Task.sleep(nanoseconds: PlaybackContinuity.noticeAutoDismissNs)
+                            if !Task.isCancelled && model.notice == notice {
+                                model.notice = nil
+                            }
+                        }
+                    }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.card))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.brand.opacity(0.6), lineWidth: 1))
                 .padding()
-            } else if let notice = model.notice {
-                Text(notice)
-                    .font(.callout)
-                    .foregroundStyle(PTColor.ink)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.card))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
-                    .padding()
-                    .onTapGesture { model.notice = nil }
-                    .task(id: notice) { try? await Task.sleep(for: .seconds(5)); if model.notice == notice { model.notice = nil } }
             }
         }
     }

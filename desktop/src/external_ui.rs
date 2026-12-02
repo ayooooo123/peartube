@@ -18,7 +18,7 @@ use gpui_kit::*;
 
 use crate::api::{AcquireRequest, fetch_art_bytes, imdb_poster_url, run_blocking};
 use crate::app::{
-    DetailView, DiscoverTab, DownloadNotice, PearTube, Room, Screen, WatchKind,
+    DetailView, DiscoverTab, PearTube, Room, Screen, WatchKind,
     detect_image_format,
 };
 use crate::catalog::{monogram, plural};
@@ -1918,13 +1918,11 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.api_client() else {
-            self.error = Some("Local engine is still starting — wait a moment and try again.".into());
-            cx.notify();
+            self.fail("Local engine is still starting — wait a moment and try again.".into(), cx);
             return;
         };
         self.external_play_busy = true;
-        self.error = None;
-        cx.notify();
+        self.clear_error(cx);
         cx.spawn_in(window, async move |this, cx| {
             let meta_for_resolve = meta.clone();
             let res = run_blocking(move || {
@@ -1941,8 +1939,7 @@ impl PearTube {
                         this.open_cast_sheet(Some(target), window, cx);
                     }
                     Err(err) => {
-                        this.error = Some(err.into());
-                        cx.notify();
+                        this.fail(err, cx);
                     }
                 }
             });
@@ -1957,9 +1954,30 @@ impl PearTube {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.prepare_standalone_video_queue(VideoQueueItem::from_external(req.clone(), meta.clone(), None));
+        self.set_standalone_single_video_queue(VideoQueueItem::from_external(req.clone(), meta.clone(), None));
         self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
         let seq = self.video_queue_play_seq;
+        if let (Some(season), Some(episode)) = (meta.season, meta.episode)
+            && let Some(imdb_id) = req
+                .imdb_id
+                .clone()
+                .or_else(|| crate::video_queue::extract_imdb_id(&meta.id))
+        {
+            if let Some(detail) = self.external_catalog.detail.as_ref()
+                && detail.imdb_id.eq_ignore_ascii_case(&imdb_id)
+                && !detail.episodes.is_empty()
+            {
+                let (items, start_idx) = build_catalog_series_queue(detail, None, Some((season, episode)));
+                if !items.is_empty() {
+                    self.video_queue = items;
+                    self.video_queue_index = Some(start_idx);
+                    self.video_queue_shuffle = false;
+                    self.video_queue_label = detail.title.clone();
+                }
+            } else {
+                self.expand_series_queue_from_catalog(imdb_id, (season, episode), None, seq, cx);
+            }
+        }
         self.resolve_and_play_external(req, meta, seq, window, cx);
     }
 
@@ -1972,8 +1990,7 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.api_client() else {
-            self.error = Some("Local engine is still starting — wait a moment and try again.".into());
-            cx.notify();
+            self.fail("Local engine is still starting — wait a moment and try again.".into(), cx);
             return;
         };
         let loading_label = match (meta.season, meta.episode) {
@@ -1981,7 +1998,7 @@ impl PearTube {
             _ => format!("Loading {}…", meta.title),
         };
         self.external_play_busy = true;
-        self.error = None;
+        self.clear_error(cx);
         self.set_player_advancing(Some(loading_label), cx);
         cx.notify();
 
@@ -2012,8 +2029,7 @@ impl PearTube {
                         }
                     }
                     Err(err) => {
-                        this.error = Some(err.into());
-                        cx.notify();
+                        this.fail(err, cx);
                     }
                 }
             });
@@ -2100,6 +2116,7 @@ impl PearTube {
 
         cx.spawn_in(window, async move |this, cx| {
             let cid = candidate_id.clone();
+            let meta_for_queue = meta.clone();
             let res = run_blocking(move || {
                 let reply = client.external_resolve(&cid)?;
                 reply.into_playable(&meta, &client)
@@ -2113,7 +2130,7 @@ impl PearTube {
                 match outcome {
                     Ok((entry, ext_ctx)) => {
                         this.sources_picker = None;
-                        this.prepare_standalone_video_queue(VideoQueueItem::from_entry(entry.clone()));
+                        this.populate_series_queue_for_playback(&entry, Some(&meta_for_queue), cx);
                         if this.cast.session.is_some() {
                             this.cast_entry_or_sheet(entry, 0, window, cx);
                         } else {
@@ -2171,10 +2188,7 @@ impl PearTube {
                             p.allow_local_fallback_id = None;
                             p.notice = Some(msg.clone().into());
                         }
-                        this.notice = Some(DownloadNotice {
-                            message: msg.into(),
-                            saved_path: None,
-                        });
+                        this.show_notice(msg.into(), cx);
                         this.refresh_jobs(cx);
                     }
                     Err(err) => {
@@ -2243,16 +2257,13 @@ impl PearTube {
                             play_entity.update(cx, |p, cx| {
                                 p.set_external_save_state(false, Some(msg.clone()), None, cx);
                             });
-                            this.notice = Some(DownloadNotice {
-                                message: msg.into(),
-                                saved_path: None,
-                            });
+                            this.show_notice(msg.into(), cx);
                         }
                         Err(err) => {
                             play_entity.update(cx, |p, cx| {
                                 p.set_external_save_state(false, None, Some(err.clone()), cx);
                             });
-                            this.error = Some(err.into());
+                            this.fail(err, cx);
                         }
                     }
                     cx.notify();
@@ -2293,17 +2304,14 @@ impl PearTube {
                         play_entity.update(cx, |p, cx| {
                             p.set_external_save_state(false, Some(msg.clone()), None, cx);
                         });
-                        this.notice = Some(DownloadNotice {
-                            message: msg.into(),
-                            saved_path: None,
-                        });
+                        this.show_notice(msg.into(), cx);
                         this.refresh_jobs(cx);
                     }
                     Err(err) => {
                         play_entity.update(cx, |p, cx| {
                             p.set_external_save_state(false, None, Some(err.clone()), cx);
                         });
-                        this.error = Some(err.into());
+                        this.fail(err, cx);
                     }
                 }
                 cx.notify();
@@ -4183,8 +4191,10 @@ impl PearTube {
                                 .label("Play")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(client) = this.api_client() {
+                                        let picker_meta = this.sources_picker.as_ref().map(|p| p.meta.clone());
                                         let entry = item_clone.clone().into_entry(&client);
                                         this.sources_picker = None;
+                                        this.populate_series_queue_for_playback(&entry, picker_meta.as_ref(), cx);
                                         this.play(entry, 0, window, cx);
                                     }
                                 })),

@@ -45,8 +45,17 @@ struct VideoQueueItem: Identifiable, Hashable {
     var posterUrl: String?
     /// Clean show/movie title sent to external search/prewarm endpoints (without episode suffix).
     var searchTitle: String?
+    /// Discover/external web video metadata (YouTube, Rumble, etc.).
+    var discoverUrl: String? = nil
+    var discoverSource: String? = nil
+    var discoverCreator: String? = nil
+    var discoverThumbnail: String? = nil
 
     var isExternal: Bool { entry == nil }
+    var isDiscoverVideo: Bool {
+        guard let url = discoverUrl else { return false }
+        return !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var episodeCode: String? {
         guard let season, let episode else { return nil }
@@ -147,6 +156,47 @@ struct VideoQueueItem: Identifiable, Hashable {
             episode: nil,
             posterUrl: item.poster.isEmpty ? nil : item.poster,
             searchTitle: item.title
+        )
+    }
+
+    static func fromDiscoverVideo(
+        id: String,
+        url: String,
+        source: String,
+        title: String,
+        creator: String,
+        thumbnail: String
+    ) -> VideoQueueItem {
+        let cleanCreator = creator.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subtitle = cleanCreator.isEmpty ? cleanSource.capitalized : cleanCreator
+        return VideoQueueItem(
+            entry: nil,
+            id: id.isEmpty ? url : id,
+            imdbId: nil,
+            mediaType: "video",
+            title: title.isEmpty ? url : title,
+            subtitle: subtitle,
+            year: nil,
+            season: nil,
+            episode: nil,
+            posterUrl: thumbnail.isEmpty ? nil : thumbnail,
+            searchTitle: title,
+            discoverUrl: url,
+            discoverSource: cleanSource.isEmpty ? "youtube" : cleanSource,
+            discoverCreator: cleanCreator,
+            discoverThumbnail: thumbnail.isEmpty ? nil : thumbnail
+        )
+    }
+
+    static func fromDiscoverRelated(_ item: DiscoverRelatedItem) -> VideoQueueItem {
+        fromDiscoverVideo(
+            id: item.id,
+            url: item.url,
+            source: item.source,
+            title: item.title,
+            creator: item.creatorName,
+            thumbnail: item.thumbnail
         )
     }
 }
@@ -298,6 +348,9 @@ final class AppModel: ObservableObject {
     @Published var videoQueueLabel = ""
     @Published var pendingAutoAdvanceItem: VideoQueueItem?
     @Published var pendingAutoAdvanceSeconds = 0
+    @Published var activeDiscoverChapters: [DiscoverVideoChapter] = []
+    private var watchedDiscoverUrls: Set<String> = []
+    private var seriesQueueHydrationTask: Task<Void, Never>?
     @Published var showMusicPlayer = false
     @Published var showSettings = false
     @Published var showDiagnostics = false
@@ -922,12 +975,28 @@ final class AppModel: ObservableObject {
             }
         }
         cancelVideoAutoAdvance(resetEndedKey: true)
+        let matchedImdb = CatalogText.matchIMDb(entry.mediaID)
+        let entrySeason = entry.seasonNumber ?? matchedImdb?.season
+        let entryEpisode = entry.episodeNumber ?? matchedImdb?.episode
+        let isEpisode = entrySeason != nil && entryEpisode != nil
+        var shouldHydrateImdb: String? = nil
         if !preserveQueue {
-            if videoQueueIndex == nil && !videoQueue.isEmpty {
-                videoQueue.insert(VideoQueueItem.fromEntry(entry), at: 0)
-                videoQueueIndex = 0
+            if isEpisode, let s = entrySeason, let e = entryEpisode {
+                let initial = buildLocalSeriesQueue(for: entry, season: s, episode: e)
+                videoQueueLoadTask?.cancel()
+                videoQueueLoadTask = nil
+                seriesQueueHydrationTask?.cancel()
+                seriesQueueHydrationTask = nil
+                lastPrewarmedSignature = nil
+                videoQueue = initial.items
+                videoQueueIndex = initial.startIndex
                 videoQueueShuffle = false
+                videoQueueLabel = initial.label
+                if let imdb = matchedImdb?.imdb, !imdb.isEmpty {
+                    shouldHydrateImdb = imdb
+                }
             } else {
+                // Standalone Movie or Clip play clears any stale queue so it stops when finished.
                 clearVideoQueueState()
             }
         }
@@ -972,6 +1041,17 @@ final class AppModel: ObservableObject {
         player.open(entry, at: start, soundfont: sf2)
         showSettings = false
         prewarmNextQueuedVideo()
+        if let imdb = shouldHydrateImdb, let s = entrySeason, let e = entryEpisode {
+            hydrateSeriesQueueIfNeeded(
+                imdbId: imdb,
+                title: entry.baseTitle.isEmpty ? entry.title : entry.baseTitle,
+                year: entry.year.flatMap { Int($0.prefix(4)) },
+                currentSeason: s,
+                currentEpisode: e,
+                expectedEntryKey: entry.key,
+                preferredCurrentEntry: entry
+            )
+        }
         writeEvidence(force: true)
     }
 
@@ -1015,6 +1095,7 @@ final class AppModel: ObservableObject {
         activeExternalPlayback = nil
         activeExternalSaveBusy = false
         activeExternalSaved = false
+        activeDiscoverChapters = []
     }
 
     // MARK: - Unified Video Playback Queue
@@ -1049,6 +1130,8 @@ final class AppModel: ObservableObject {
         cancelVideoAutoAdvance(resetEndedKey: true)
         videoQueueLoadTask?.cancel()
         videoQueueLoadTask = nil
+        seriesQueueHydrationTask?.cancel()
+        seriesQueueHydrationTask = nil
         videoQueuePlayToken = UUID()
         lastPrewarmedSignature = nil
         videoQueue = []
@@ -1068,15 +1151,12 @@ final class AppModel: ObservableObject {
                 byEpisode[epKey] = item
             }
         }
-        let ordered = byEpisode.values.sorted { a, b in
-            let sa = a.season ?? a.entry.seasonNumber ?? 0
-            let sb = b.season ?? b.entry.seasonNumber ?? 0
-            if sa != sb { return sa < sb }
-            let ea = a.episode ?? a.entry.episodeNumber ?? 0
-            let eb = b.episode ?? b.entry.episodeNumber ?? 0
-            if ea != eb { return ea < eb }
-            return a.entry.size > b.entry.size
-        }
+        let ordered = PlaybackContinuity.orderedSeriesEpisodes(
+            Array(byEpisode.values),
+            startingSeason: selected?.seasonNumber,
+            seasonOf: { $0.season ?? $0.entry.seasonNumber ?? 0 },
+            episodeOf: { $0.episode ?? $0.entry.episodeNumber ?? 0 }
+        )
         let poster = posterURL(imdb: tile.imdb)?.absoluteString
         return ordered.map { item in
             let code: String? = item.entry.episode ?? {
@@ -1094,6 +1174,150 @@ final class AppModel: ObservableObject {
                 subtitle: subParts.joined(separator: " · "),
                 posterUrl: poster
             )
+        }
+    }
+
+    private func buildLocalSeriesQueue(
+        for entry: MediaEntry,
+        season: Int,
+        episode: Int
+    ) -> (items: [VideoQueueItem], startIndex: Int, label: String) {
+        if let tile = catalog.series.first(where: { $0.items.contains { $0.entry.key == entry.key } })
+            ?? catalog.tile(forKey: entry.groupKey) {
+            let items = showQueueItems(for: tile, preferring: entry)
+            if !items.isEmpty {
+                let idx = items.firstIndex {
+                    $0.entry?.key == entry.key || (!entry.mediaID.isEmpty && $0.entry?.mediaID == entry.mediaID)
+                } ?? 0
+                return (items, idx, tile.title)
+            }
+        }
+        let matchedImdb = CatalogText.matchIMDb(entry.mediaID)?.imdb
+        let matchingEntries = entries.filter { candidate in
+            guard candidate.playable else { return false }
+            let cs = candidate.seasonNumber ?? CatalogText.matchIMDb(candidate.mediaID)?.season
+            let ce = candidate.episodeNumber ?? CatalogText.matchIMDb(candidate.mediaID)?.episode
+            guard cs != nil && ce != nil else { return false }
+            if let imdb = matchedImdb, !imdb.isEmpty {
+                return CatalogText.matchIMDb(candidate.mediaID)?.imdb == imdb
+            }
+            return candidate.groupKey == entry.groupKey
+        }
+        var byEp: [String: MediaEntry] = [:]
+        for cand in matchingEntries {
+            let cs = cand.seasonNumber ?? CatalogText.matchIMDb(cand.mediaID)?.season ?? 0
+            let ce = cand.episodeNumber ?? CatalogText.matchIMDb(cand.mediaID)?.episode ?? 0
+            let key = "\(cs):\(ce)"
+            if cand.key == entry.key || byEp[key] == nil {
+                byEp[key] = cand
+            }
+        }
+        byEp["\(season):\(episode)"] = entry
+        let ordered = PlaybackContinuity.orderedSeriesEpisodes(
+            Array(byEp.values),
+            startingSeason: season,
+            seasonOf: { $0.seasonNumber ?? CatalogText.matchIMDb($0.mediaID)?.season ?? 0 },
+            episodeOf: { $0.episodeNumber ?? CatalogText.matchIMDb($0.mediaID)?.episode ?? 0 }
+        )
+        let label = entry.baseTitle.isEmpty ? entry.title : entry.baseTitle
+        let items = ordered.map { VideoQueueItem.fromEntry($0) }
+        let idx = items.firstIndex { $0.entry?.key == entry.key } ?? 0
+        return (items, idx, label)
+    }
+
+    private func hydrateSeriesQueueIfNeeded(
+        imdbId: String,
+        title: String,
+        year: Int?,
+        currentSeason: Int,
+        currentEpisode: Int,
+        expectedEntryKey: String,
+        preferredCurrentEntry: MediaEntry? = nil
+    ) {
+        let cleanImdb = RecentWatchLogic.normalizeImdbId(imdbId)
+        guard cleanImdb.hasPrefix("tt"), !expectedEntryKey.isEmpty else { return }
+        seriesQueueHydrationTask?.cancel()
+        seriesQueueHydrationTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let detail = try await self.loadCatalogTitleDetail(imdbId: cleanImdb, type: "series")
+                guard !Task.isCancelled else { return }
+                guard self.player.entry?.key == expectedEntryKey else { return }
+                guard !self.videoQueueShuffle else { return }
+
+                let includeSpecials = currentSeason == 0
+                struct EpKey: Hashable { let season: Int; let episode: Int }
+
+                var localByKey: [EpKey: MediaEntry] = [:]
+                for cand in self.entries where cand.playable {
+                    guard CatalogText.matchIMDb(cand.mediaID)?.imdb == cleanImdb else { continue }
+                    guard let s = cand.seasonNumber ?? CatalogText.matchIMDb(cand.mediaID)?.season,
+                          let e = cand.episodeNumber ?? CatalogText.matchIMDb(cand.mediaID)?.episode else { continue }
+                    if !includeSpecials && s == 0 { continue }
+                    let key = EpKey(season: s, episode: e)
+                    if cand.key == preferredCurrentEntry?.key || localByKey[key] == nil {
+                        localByKey[key] = cand
+                    }
+                }
+                if let preferredCurrentEntry {
+                    localByKey[EpKey(season: currentSeason, episode: currentEpisode)] = preferredCurrentEntry
+                }
+
+                var catalogByKey: [EpKey: CatalogEpisode] = [:]
+                for ep in detail.episodes {
+                    if !includeSpecials && ep.season == 0 { continue }
+                    let key = EpKey(season: ep.season, episode: ep.episode)
+                    if catalogByKey[key] == nil {
+                        catalogByKey[key] = ep
+                    }
+                }
+
+                var allKeys = Set(localByKey.keys).union(catalogByKey.keys)
+                allKeys.insert(EpKey(season: currentSeason, episode: currentEpisode))
+                let sortedKeys = allKeys.sorted { a, b in
+                    if a.season != b.season { return a.season < b.season }
+                    return a.episode < b.episode
+                }
+                guard sortedKeys.count > 1 else { return }
+
+                let showTitle = detail.title.isEmpty ? title : detail.title
+                let poster = detail.poster.isEmpty ? self.posterURL(imdb: cleanImdb)?.absoluteString : detail.poster
+                let merged: [VideoQueueItem] = sortedKeys.map { key in
+                    if let local = localByKey[key] {
+                        let code = String(format: "S%02dE%02d", key.season, key.episode)
+                        let epTitle = catalogByKey[key]?.title ?? ""
+                        let displayTitle = epTitle.isEmpty ? "\(showTitle) · \(code)" : "\(showTitle) · \(code) — \(epTitle)"
+                        return VideoQueueItem.fromEntry(local, title: displayTitle, subtitle: code, posterUrl: poster)
+                    }
+                    if let cat = catalogByKey[key] {
+                        return VideoQueueItem.fromCatalogEpisode(detail: detail, episode: cat)
+                    }
+                    let code = String(format: "S%02dE%02d", key.season, key.episode)
+                    return VideoQueueItem(
+                        entry: nil,
+                        id: String(format: "imdb:%@:s%02de%02d", cleanImdb, key.season, key.episode),
+                        imdbId: cleanImdb,
+                        mediaType: "series",
+                        title: "\(showTitle) · \(code)",
+                        subtitle: code,
+                        year: detail.year ?? year,
+                        season: key.season,
+                        episode: key.episode,
+                        posterUrl: poster,
+                        searchTitle: showTitle
+                    )
+                }
+
+                let newIndex = merged.firstIndex {
+                    $0.season == currentSeason && $0.episode == currentEpisode
+                } ?? 0
+                self.videoQueue = merged
+                self.videoQueueIndex = newIndex
+                self.videoQueueLabel = showTitle
+                self.prewarmNextQueuedVideo()
+            } catch {
+                // Non-fatal: background series queue hydration is opportunistic.
+            }
         }
     }
 
@@ -1117,6 +1341,20 @@ final class AppModel: ObservableObject {
             startIdx = 0
         }
         startVideoQueue(items, startIndex: startIdx, shuffle: false, label: tile.title)
+        if let imdb = tile.imdb, !imdb.isEmpty,
+           let active = items[startIdx].entry,
+           let s = items[startIdx].season ?? active.seasonNumber,
+           let e = items[startIdx].episode ?? active.episodeNumber {
+            hydrateSeriesQueueIfNeeded(
+                imdbId: imdb,
+                title: tile.title,
+                year: tile.year.flatMap { Int($0.prefix(4)) },
+                currentSeason: s,
+                currentEpisode: e,
+                expectedEntryKey: active.key,
+                preferredCurrentEntry: active
+            )
+        }
     }
 
     func startCatalogSeriesQueue(imdbId: String, title: String, year: Int? = nil, shuffle: Bool = false) async {
@@ -1125,14 +1363,12 @@ final class AppModel: ObservableObject {
         do {
             let detail = try await loadCatalogTitleDetail(imdbId: imdbId, type: "series")
             externalPlayBusy = false
-            let ordered = detail.episodes.sorted { a, b in
-                if a.season != b.season {
-                    if a.season == 0 { return false }
-                    if b.season == 0 { return true }
-                    return a.season < b.season
-                }
-                return a.episode < b.episode
-            }
+            let ordered = PlaybackContinuity.orderedSeriesEpisodes(
+                detail.episodes,
+                startingSeason: nil,
+                seasonOf: \.season,
+                episodeOf: \.episode
+            )
             if ordered.isEmpty {
                 await playAnyTitle(
                     id: "imdb:\(imdbId):s01e01",
@@ -1304,6 +1540,7 @@ final class AppModel: ObservableObject {
 
     private func prewarmVideoQueueItem(_ item: VideoQueueItem?) {
         guard let item else { return }
+        if item.isDiscoverVideo { return }
         let signature: String
         if let entry = item.entry {
             signature = "entry:\(entry.key)"
@@ -1401,6 +1638,41 @@ final class AppModel: ObservableObject {
         if let entry = item.entry {
             externalPlayBusy = false
             playEntryInternal(entry, at: startPosition, localOnly: false, preserveQueue: true)
+            return
+        }
+
+        if item.isDiscoverVideo, let discoverUrl = item.discoverUrl {
+            if player.entry != nil && player.state.playing {
+                player.pause()
+            }
+            externalPlayBusy = true
+            videoQueueLoadTask = Task { [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.videoQueuePlayToken == token {
+                        self.externalPlayBusy = false
+                        self.videoQueueLoadTask = nil
+                    }
+                }
+                let srcKind: MediaSourceKind = {
+                    switch (item.discoverSource ?? "").lowercased() {
+                    case "rumble": return .rumble
+                    case "soundcloud": return .soundcloud
+                    default: return .youtube
+                    }
+                }()
+                await self.playDiscoverVideoInternal(
+                    targetURL: discoverUrl,
+                    source: srcKind,
+                    fallbackId: item.id,
+                    fallbackTitle: item.title,
+                    fallbackCreator: item.discoverCreator ?? item.subtitle,
+                    fallbackThumbnail: item.discoverThumbnail ?? item.posterUrl ?? "",
+                    preserveDiscoverQueue: true,
+                    startPosition: startPosition,
+                    expectedToken: token
+                )
+            }
             return
         }
 
@@ -2052,22 +2324,22 @@ final class AppModel: ObservableObject {
             self.error = "No playable URL available for \(candidate.title)."
             return
         }
-        externalPlayBusy = true
-        defer { externalPlayBusy = false }
-        do {
-            let api = try await ensureLoopback()
-            let resolved = try await api.watchDiscover(url: targetURL, source: source.rawValue, audioOnly: audioOnly)
-            let displayTitle = resolved.title.isEmpty ? candidate.title : resolved.title
-            let entry = MediaEntry(
-                key: "disc:\(source.rawValue):\(candidate.id)",
-                mediaID: "clip:\(candidate.id)",
-                title: displayTitle,
-                size: 0,
-                streamURL: resolved.streamUrl,
-                source: source.label,
-                baseTitle: displayTitle
-            )
-            if audioOnly || source == .soundcloud {
+        if audioOnly || source == .soundcloud {
+            externalPlayBusy = true
+            defer { externalPlayBusy = false }
+            do {
+                let api = try await ensureLoopback()
+                let resolved = try await api.watchDiscover(url: targetURL, source: source.rawValue, audioOnly: audioOnly)
+                let displayTitle = resolved.title.isEmpty ? candidate.title : resolved.title
+                let entry = MediaEntry(
+                    key: "disc:\(source.rawValue):\(candidate.id)",
+                    mediaID: "clip:\(candidate.id)",
+                    title: displayTitle,
+                    size: 0,
+                    streamURL: resolved.streamUrl,
+                    source: source.label,
+                    baseTitle: displayTitle
+                )
                 let hash = CatalogText.sleeveHash(displayTitle)
                 let row = TrackRow(
                     entry: entry,
@@ -2090,43 +2362,150 @@ final class AppModel: ObservableObject {
                 )
                 music.playTrackList([row], startIndex: 0, sourceLabel: source.label, shuffleOn: false)
                 showMusicPlayer = true
+            } catch {
+                self.error = error.localizedDescription
+            }
+            return
+        }
+
+        externalPlayBusy = true
+        defer { externalPlayBusy = false }
+        await playDiscoverVideoInternal(
+            targetURL: targetURL,
+            source: source,
+            fallbackId: candidate.id,
+            fallbackTitle: candidate.title,
+            fallbackCreator: candidate.displayAuthor,
+            fallbackThumbnail: candidate.thumbnail ?? "",
+            preserveDiscoverQueue: false,
+            startPosition: nil,
+            expectedToken: nil
+        )
+    }
+
+    private func playDiscoverVideoInternal(
+        targetURL: String,
+        source: MediaSourceKind,
+        fallbackId: String,
+        fallbackTitle: String,
+        fallbackCreator: String,
+        fallbackThumbnail: String,
+        preserveDiscoverQueue: Bool,
+        startPosition: Double?,
+        expectedToken: UUID?
+    ) async {
+        do {
+            let api = try await ensureLoopback()
+            if let expectedToken, Task.isCancelled || self.videoQueuePlayToken != expectedToken { return }
+            let resolved = try await api.watchDiscover(url: targetURL, source: source.rawValue, audioOnly: false)
+            if let expectedToken, Task.isCancelled || self.videoQueuePlayToken != expectedToken { return }
+
+            let displayTitle = resolved.title.isEmpty ? fallbackTitle : resolved.title
+            let creatorName = resolved.creatorName.isEmpty ? fallbackCreator : resolved.creatorName
+            let thumb = resolved.thumbnail.isEmpty ? fallbackThumbnail : resolved.thumbnail
+            let webpageUrl = resolved.webpageUrl.isEmpty ? targetURL : resolved.webpageUrl
+            let sourceName = resolved.source.isEmpty ? source.rawValue : resolved.source
+            let canonicalUrl = PlaybackContinuity.canonicalDiscoverUrl(webpageUrl)
+            let canonicalReq = PlaybackContinuity.canonicalDiscoverUrl(targetURL)
+            if !canonicalUrl.isEmpty { watchedDiscoverUrls.insert(canonicalUrl) }
+            if !canonicalReq.isEmpty { watchedDiscoverUrls.insert(canonicalReq) }
+
+            let itemKeySuffix = fallbackId.isEmpty ? canonicalUrl : fallbackId
+            let entry = MediaEntry(
+                key: "disc:\(sourceName):\(itemKeySuffix)",
+                mediaID: "clip:\(itemKeySuffix)",
+                title: displayTitle,
+                size: 0,
+                streamURL: resolved.streamUrl,
+                source: source.label,
+                baseTitle: displayTitle
+            )
+
+            cancelVideoAutoAdvance(resetEndedKey: true)
+            let currentQueueItem = VideoQueueItem.fromDiscoverVideo(
+                id: itemKeySuffix,
+                url: webpageUrl,
+                source: sourceName,
+                title: displayTitle,
+                creator: creatorName,
+                thumbnail: thumb
+            )
+
+            if preserveDiscoverQueue, let idx = videoQueueIndex, videoQueue.indices.contains(idx) {
+                videoQueue[idx] = currentQueueItem
+                let existingUrls = videoQueue.compactMap(\.discoverUrl) + [webpageUrl, targetURL]
+                let unseen = PlaybackContinuity.filterUnseenRelatedVideos(
+                    related: resolved.related,
+                    watchedUrls: watchedDiscoverUrls,
+                    existingQueueUrls: existingUrls,
+                    limit: 12
+                )
+                let upcomingCount = max(0, videoQueue.count - (idx + 1))
+                if !unseen.isEmpty && upcomingCount < 25 {
+                    let room = max(0, 25 - upcomingCount)
+                    videoQueue.append(contentsOf: unseen.prefix(room).map(VideoQueueItem.fromDiscoverRelated))
+                }
             } else {
-                music.pauseForVideo()
-                showMusicPlayer = false
-                recordProgress(force: true)
-                let recentId = "disc:\(source.rawValue):\(candidate.id)"
-                let resumeMs = RecentWatchLogic.resumePositionMs(
+                clearVideoQueueState()
+                let unseen = PlaybackContinuity.filterUnseenRelatedVideos(
+                    related: resolved.related,
+                    watchedUrls: watchedDiscoverUrls,
+                    existingQueueUrls: [webpageUrl, targetURL],
+                    limit: 16
+                )
+                videoQueue = [currentQueueItem] + unseen.map(VideoQueueItem.fromDiscoverRelated)
+                videoQueueIndex = 0
+                videoQueueShuffle = false
+                videoQueueLabel = "Up Next"
+            }
+
+            music.pauseForVideo()
+            showMusicPlayer = false
+            recordProgress(force: true)
+            activeExternalPlayback = nil
+            activeExternalSaveBusy = false
+            activeExternalSaved = false
+            activeDiscoverChapters = resolved.chapters
+
+            let recentId = "disc:\(sourceName):\(itemKeySuffix)"
+            let resumeMs: Int64 = {
+                if let startPosition {
+                    return Int64(max(0, startPosition))
+                }
+                return RecentWatchLogic.resumePositionMs(
                     items: recentWatches,
                     id: recentId,
                     entryKey: entry.key,
-                    externalUrl: targetURL
+                    externalUrl: webpageUrl
                 )
-                let recentItem = RecentWatchItem(
-                    id: recentId,
-                    kind: "external_video",
-                    title: displayTitle,
-                    subtitle: candidate.displayAuthor.isEmpty ? source.label : candidate.displayAuthor,
-                    imdbId: "",
-                    mediaType: "video",
-                    genres: [],
-                    entryKey: entry.key,
-                    externalUrl: targetURL,
-                    source: source.rawValue,
-                    backdropUrl: candidate.thumbnail ?? "",
-                    thumbnailUrl: candidate.thumbnail ?? "",
-                    year: nil,
-                    season: nil,
-                    episode: nil,
-                    positionMs: resumeMs,
-                    durationMs: 0,
-                    watchedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
-                )
-                activeRecentWatchContext = recentItem
-                upsertRecentWatch(recentItem, forcePersist: true)
-                let sf2 = soundfontPresent ? storage?.soundfont.path : nil
-                player.open(entry, at: Double(resumeMs), soundfont: sf2)
-            }
+            }()
+            let recentItem = RecentWatchItem(
+                id: recentId,
+                kind: "external_video",
+                title: displayTitle,
+                subtitle: creatorName.isEmpty ? source.label : creatorName,
+                imdbId: "",
+                mediaType: "video",
+                genres: [],
+                entryKey: entry.key,
+                externalUrl: webpageUrl,
+                source: sourceName,
+                backdropUrl: thumb,
+                thumbnailUrl: thumb,
+                year: nil,
+                season: nil,
+                episode: nil,
+                positionMs: resumeMs,
+                durationMs: Int64((resolved.durationSec ?? 0) * 1000.0),
+                watchedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+            )
+            activeRecentWatchContext = recentItem
+            upsertRecentWatch(recentItem, forcePersist: true)
+            let sf2 = soundfontPresent ? storage?.soundfont.path : nil
+            player.open(entry, at: Double(resumeMs), soundfont: sf2)
+            showSettings = false
         } catch {
+            if let expectedToken, Task.isCancelled || self.videoQueuePlayToken != expectedToken { return }
             self.error = error.localizedDescription
         }
     }
@@ -3673,25 +4052,38 @@ final class AppModel: ObservableObject {
             year: year.map(String.init)
         )
         cancelVideoAutoAdvance(resetEndedKey: true)
+        activeDiscoverChapters = []
+        let rawImdbForQueue = CatalogText.matchIMDb(canonicalId)?.imdb ?? RecentWatchLogic.normalizeImdbId(canonicalId)
+        let queueImdb = rawImdbForQueue.hasPrefix("tt") ? rawImdbForQueue : ""
+        let isSeriesEpisode = season != nil && episode != nil
+        var shouldHydrateSeriesQueue = false
         if !preserveQueue {
-            if videoQueueIndex == nil && !videoQueue.isEmpty {
+            if isSeriesEpisode, let s = season, let e = episode {
+                videoQueueLoadTask?.cancel()
+                videoQueueLoadTask = nil
+                seriesQueueHydrationTask?.cancel()
+                seriesQueueHydrationTask = nil
+                lastPrewarmedSignature = nil
                 let currentItem = VideoQueueItem(
                     entry: nil,
                     id: canonicalId,
-                    imdbId: CatalogText.matchIMDb(canonicalId)?.imdb,
-                    mediaType: (season != nil && episode != nil) ? "series" : "movie",
+                    imdbId: queueImdb.isEmpty ? nil : queueImdb,
+                    mediaType: "series",
                     title: displayTitle,
-                    subtitle: year.map(String.init) ?? (result.provider.isEmpty ? "External" : result.provider),
+                    subtitle: String(format: "S%02dE%02d", s, e),
                     year: year,
-                    season: season,
-                    episode: episode,
+                    season: s,
+                    episode: e,
                     posterUrl: nil,
                     searchTitle: title
                 )
-                videoQueue.insert(currentItem, at: 0)
+                videoQueue = [currentItem]
                 videoQueueIndex = 0
                 videoQueueShuffle = false
+                videoQueueLabel = RecentWatchLogic.stripEpisodeSuffix(title.isEmpty ? displayTitle : title)
+                shouldHydrateSeriesQueue = !queueImdb.isEmpty
             } else {
+                // Standalone Movie clears any stale queue so it stops when finished.
                 clearVideoQueueState()
             }
         }
@@ -3768,6 +4160,16 @@ final class AppModel: ObservableObject {
         player.open(entry, at: Double(resumeMs), soundfont: sf2)
         showSettings = false
         prewarmNextQueuedVideo()
+        if shouldHydrateSeriesQueue, let s = season, let e = episode, !queueImdb.isEmpty {
+            hydrateSeriesQueueIfNeeded(
+                imdbId: queueImdb,
+                title: cleanTitle.isEmpty ? displayTitle : cleanTitle,
+                year: year ?? cached?.year ?? prev?.year,
+                currentSeason: s,
+                currentEpisode: e,
+                expectedEntryKey: entry.key
+            )
+        }
         writeEvidence(force: true)
     }
     /// Asks relays the app does not follow for `raw`. Later answers come back with the next minute's updates.

@@ -444,7 +444,11 @@ export const page = `<!doctype html>
   }
   #castBar { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(16px + var(--nav-h)); z-index: 40; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 8px 10px 8px 16px; box-shadow: 0 8px 28px #0004; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); }
   #castBar .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(84px + var(--nav-h)); z-index: 50; background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 10px; font-size: 14px; max-width: calc(100% - 24px); }
+  #toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(84px + var(--nav-h)); z-index: 50; display: inline-flex; align-items: center; gap: 10px; background: var(--text); color: var(--bg); padding: 10px 14px 10px 16px; border-radius: 10px; font-size: 14px; max-width: calc(100% - 24px); cursor: pointer; }
+  #toast[hidden] { display: none; }
+  .toast-close { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: inherit; opacity: .72; cursor: pointer; }
+  .toast-close:hover { opacity: 1; background: color-mix(in srgb, currentColor 14%, transparent); }
+  .toast-close svg { width: 13px; height: 13px; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; fill: none; }
   .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   @media (max-width: 700px) {
     /* A thumb needs 44 px: the bar's buttons, chips, fields and rows all reach it. */
@@ -521,6 +525,15 @@ export const page = `<!doctype html>
   #pStatus { position: absolute; z-index: 3; display: inline-flex; align-items: center; gap: 10px; padding: 10px 18px; border-radius: 999px; background: rgba(16,18,24,.84); backdrop-filter: blur(14px); border: 1px solid rgba(255,255,255,.14); box-shadow: 0 12px 32px rgba(0,0,0,.55); font-size: 13px; font-weight: 500; color: var(--p-text); pointer-events: none; }
   #pStatus:not(.err)::before { content: ''; width: 14px; height: 14px; border-radius: 50%; border: 2px solid rgba(255,255,255,.22); border-top-color: var(--brand); animation: pSpin .7s linear infinite; flex-shrink: 0; }
   #pStatus.err { border-color: rgba(255,95,95,.45); border-radius: var(--r-control); }
+  #pSkipPrompt, #pUpNext { position: absolute; right: 22px; bottom: 108px; display: inline-flex; align-items: center; pointer-events: auto; backdrop-filter: blur(14px); border: 1px solid rgba(255,255,255,.18); box-shadow: 0 12px 32px rgba(0,0,0,.58); color: var(--p-text); transition: bottom .2s ease; }
+  #pSkipPrompt { z-index: 4; gap: 6px; padding: 5px 6px 5px 7px; border-radius: 999px; background: rgba(16,18,24,.88); }
+  #pUpNext { z-index: 5; gap: 10px; max-width: min(520px, calc(100% - 44px)); padding: 10px 14px; border-radius: 14px; background: rgba(16,18,24,.92); font-size: 13.5px; font-weight: 500; }
+  #pSkipPrompt[hidden], #pUpNext[hidden] { display: none; }
+  #playerModal.chrome-hidden #pSkipPrompt { bottom: 28px; }
+  .p-up-next-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #pSkipPrompt .btn, #pUpNext .btn { min-height: 32px; padding: 0 12px; font-size: 13px; white-space: nowrap; }
+  #pSkipPrompt .p-skip-act { border-radius: 999px; }
+  #pSkipPrompt .p-skip-dismiss { width: 30px; min-width: 30px; padding: 0; border-radius: 50%; font-size: 16px; line-height: 1; }
   .p-bar { position: absolute; z-index: 2; bottom: 0; left: 0; right: 0; padding: 32px 20px 16px; background: linear-gradient(0deg,rgba(0,0,0,.88),rgba(0,0,0,.60) 52%,transparent); transition: opacity .2s; }
   .p-bar .row { justify-content: space-between; }
   .p-bar .row .row { justify-content: flex-start; }
@@ -653,6 +666,8 @@ export const page = `<!doctype html>
   #playerModal.mini .p-mini-controls .clock { margin-left: auto; min-width: 0; }
   #pMiniSeek { width: 100%; accent-color: var(--brand); cursor: pointer; }
   #playerModal.mini #pSubText { bottom: 25%; font-size: 13px; }
+  #playerModal.mini #pSkipPrompt { display: none; }
+  #playerModal.mini #pUpNext { left: 10px; right: 10px; bottom: 56px; padding: 6px 10px; gap: 6px; font-size: 12px; }
   @media (max-width: 650px) {
     #playerModal:not(.mini) .p-top { padding: 10px 12px 25px; }
     #playerModal:not(.mini) .p-bar { padding: 24px 12px 10px; }
@@ -1736,6 +1751,15 @@ export const page = `<!doctype html>
     <canvas id="pSubCanvas"></canvas>
     <div id="pSubText"></div>
     <div id="pStatus"></div>
+    <div id="pSkipPrompt" class="p-skip-prompt" role="region" aria-label="Skip prompt" hidden>
+      <button class="btn primary p-skip-act" id="pSkipActBtn" type="button"></button>
+      <button class="btn quiet p-skip-dismiss" id="pSkipDismissBtn" type="button" aria-label="Dismiss" title="Dismiss">×</button>
+    </div>
+    <div id="pUpNext" class="p-up-next" role="region" aria-label="Up next" hidden>
+      <span class="p-up-next-text" id="pUpNextText"></span>
+      <button class="btn primary p-up-next-play" id="pUpNextPlayBtn" type="button">Play Now</button>
+      <button class="btn quiet p-up-next-cancel" id="pUpNextCancelBtn" type="button">Cancel</button>
+    </div>
   </div>
   <div class="p-bar">
     <input type="range" id="pSeek" min="0" max="1000" value="0" step="1" aria-label="Position">
@@ -1818,27 +1842,64 @@ async function api (path, { method, body } = {}) {
 }
 
 let toastTimer = 0
+function dismissToast () {
+  clearTimeout(toastTimer)
+  toastTimer = 0
+  const t = $('toast')
+  if (t) t.hidden = true
+}
+function toastCloseBtn () {
+  const b = h('button', {
+    class: 'toast-close',
+    'aria-label': 'Dismiss',
+    title: 'Dismiss',
+    onclick: ev => { ev.stopPropagation(); dismissToast() }
+  })
+  b.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>'
+  return b
+}
 function toast (text, action) {
   const t = $('toast')
   clearTimeout(toastTimer)
+  t.onclick = dismissToast
   if (action && action.label && action.onclick) {
     t.classList.add('has-act')
     t.replaceChildren(
       h('span', null, text),
-      h('button', { class: 'toast-act', onclick: () => { t.hidden = true; clearTimeout(toastTimer); action.onclick() } }, action.label))
+      h('button', { class: 'toast-act', onclick: ev => { ev.stopPropagation(); dismissToast(); action.onclick() } }, action.label),
+      toastCloseBtn())
     t.hidden = false
-    toastTimer = setTimeout(() => { t.hidden = true }, 5000)
+    toastTimer = setTimeout(dismissToast, 5500)
     return
   }
   t.classList.remove('has-act')
-  t.textContent = text
+  t.replaceChildren(h('span', null, text), toastCloseBtn())
   t.hidden = false
-  toastTimer = setTimeout(() => { t.hidden = true }, 3500)
+  toastTimer = setTimeout(dismissToast, 4500)
 }
+const sayTimers = new Map()
 function say (id, text, bad) {
   const m = $(id)
-  m.textContent = text || ''
+  if (!m) return
+  const prev = sayTimers.get(id)
+  if (prev) { clearTimeout(prev); sayTimers.delete(id) }
+  const next = text || ''
+  m.textContent = next
   m.classList.toggle('err', Boolean(bad))
+  if (next) {
+    const tokenText = next
+    const delay = bad ? 6500 : 4500
+    const timer = setTimeout(() => {
+      if (sayTimers.get(id) === timer) {
+        sayTimers.delete(id)
+        if (m.textContent === tokenText) {
+          m.textContent = ''
+          m.classList.remove('err')
+        }
+      }
+    }, delay)
+    sayTimers.set(id, timer)
+  }
 }
 // The button is off while its work runs, so it cannot send twice. An off button drops focus, so a keyboard user
 // gets it back when the work ends, unless they moved on.
@@ -6049,8 +6110,71 @@ const resumeAtFor = e => {
   const w = watchStore[watchId(e)]
   return w && w.dur > 0 && w.at / w.dur < 0.95 ? w.at : 0
 }
-function play (e, at) {
+function isMovieEntry (e) {
+  if (!e) return false
+  if (typeof e.id === 'string' && /^imdb:tt[0-9]+$/i.test(e.id)) return true
+  const tiles = libraryTiles()
+  return Boolean(tiles.find(t => t.kind === 'movie' && t.items.some(i => i.e.key === e.key || (e.id && i.e.id === e.id))))
+}
+function findShowTileForEntry (e) {
+  if (!e) return null
+  const tiles = libraryTiles()
+  const byItem = tiles.find(t => t.kind === 'show' && t.items.some(i => i.e.key === e.key || (e.id && i.e.id === e.id)))
+  if (byItem) return byItem
+  const m = typeof e.id === 'string' ? /^imdb:(tt[0-9]+)/i.exec(e.id) : null
+  if (m) return tiles.find(t => t.kind === 'show' && t.imdb && t.imdb.toLowerCase() === m[1].toLowerCase()) || null
+  return null
+}
+function isSeriesEpisodeEntry (e) {
+  if (!e || e.music) return false
+  if (typeof e.id === 'string' && /^imdb:tt[0-9]+:s[0-9]+e[0-9]+/i.test(e.id)) return true
+  return e.season != null && e.episode != null
+}
+function startClipQueue (e, startAt) {
+  const clipTiles = libraryTiles().filter(t => t.kind === 'video')
+  const curIdx = clipTiles.findIndex(t => t.items.some(i => i.e.key === e.key || (e.id && i.e.id === e.id)))
+  if (curIdx < 0) return false
+  const rotated = [...clipTiles.slice(curIdx + 1), ...clipTiles.slice(0, curIdx)]
+  const nextItems = []
+  for (const t of rotated) {
+    const it = t.items.find(i => playable(i.e))
+    if (!it) continue
+    if (it.e.key === e.key || (e.id && it.e.id === e.id)) continue
+    if (isEpisodeWatched(it.e)) continue
+    nextItems.push({ kind: 'entry', entry: it.e, title: t.title || it.e.title || it.e.id, sub: 'Clip', id: it.e.id })
+    if (nextItems.length >= 49) break
+  }
+  if (!nextItems.length) return false
+  const curTile = clipTiles[curIdx]
+  const list = [{ kind: 'entry', entry: e, title: (curTile && curTile.title) || e.title || e.id, sub: 'Clip', id: e.id }, ...nextItems]
+  startVideoQueue(list, 0, { shuffle: false, label: 'Clips', at: startAt == null ? null : startAt })
+  return true
+}
+function play (e, at, fromQueue = false) {
   if (!playable(e)) return toast('This file is not available to play.')
+  if (!fromQueue) {
+    if (isSeriesEpisodeEntry(e)) {
+      const existingIdx = videoQueue.findIndex(q => q && q.kind === 'entry' && q.entry && (q.entry.key === e.key || (e.id && q.id === e.id)))
+      if (existingIdx >= 0) {
+        videoQueueIdx = existingIdx
+        updateVideoQueueControls()
+        prewarmNextVideo()
+      } else {
+        const showTile = findShowTileForEntry(e)
+        if (showTile) {
+          const startItem = showTile.items.find(i => i.e.key === e.key || (e.id && i.e.id === e.id)) || { e, season: e.season, episode: e.episode }
+          startShowQueue(showTile, startItem, false, at)
+          return
+        }
+        clearVideoQueue()
+      }
+    } else if (isMovieEntry(e)) {
+      clearVideoQueue()
+    } else {
+      clearVideoQueue()
+      if (startClipQueue(e, at)) return
+    }
+  }
   openPlayer(e, at == null ? resumeAtFor(e) : at)
 }
 function downloadHref (e, nameOverride) {
@@ -7428,15 +7552,15 @@ function entrySourcesTarget (e, t) {
   const id = imdbId ? ('imdb:' + imdbId + (season != null && episode != null ? ':s' + String(season).padStart(2, '0') + 'e' + String(episode).padStart(2, '0') : '')) : (e.id || '')
   return { id, imdbId, type: isShow ? 'series' : 'movie', title, year: year ? Number(String(year).slice(0, 4)) || null : null, season, episode }
 }
-async function playOrCascade (e, t, btn, at) {
+async function playOrCascade (e, t, btn, at, fromQueue = false) {
   if (!e) return
   const held = Boolean(e.local || (e.size > 0 && e.cachedBytes >= e.size))
-  if (held) return play(e, at)
+  if (held) return play(e, at, fromQueue)
   const target = entrySourcesTarget(e, t)
   if (target && extCfg && extCfg.capabilities && extCfg.capabilities.ready) {
-    return playExternalTitle(target, btn)
+    return playExternalTitle(target, btn, fromQueue)
   }
-  return play(e, at)
+  return play(e, at, fromQueue)
 }
 const SPOILER_KEY = 'peartube.blurSpoilers.v1'
 let blurSpoilers = false
@@ -9049,8 +9173,34 @@ async function ensureExternalConfig () {
   return loadExternalConfig()
 }
 
-async function playExternalTitle (item, btn) {
+async function playExternalTitle (item, btn, fromQueue = false) {
   const run = async () => {
+    if (!fromQueue) {
+      clearVideoQueue()
+      const isMovie = (item.type === 'movie') || (!item.type && item.season == null && item.episode == null)
+      if (!isMovie && Array.isArray(item.related) && item.related.length) {
+        const nextItems = []
+        const seen = new Set([item.id || item.imdbId || item.title])
+        for (const rel of item.related) {
+          if (!rel) continue
+          const rk = rel.id || rel.imdbId || rel.title
+          if (!rk || seen.has(rk)) continue
+          seen.add(rk)
+          if (isEpisodeWatched(rel)) continue
+          nextItems.push({ kind: 'external', item: rel, title: rel.title || rel.id || 'Next video', sub: rel.sub || 'Related', id: rel.id || rk })
+          if (nextItems.length >= 25) break
+        }
+        if (nextItems.length) {
+          const curItem = { kind: 'external', item, title: item.title || item.id || 'Video', sub: item.sub || '', id: item.id || '' }
+          videoQueue = [curItem, ...nextItems]
+          videoQueueIdx = 0
+          videoQueueShuffle = false
+          videoQueueLabel = item.feedTitle || item.title || 'Up next'
+          updateVideoQueueControls()
+          prewarmNextVideo()
+        }
+      }
+    }
     toast('Finding best stream…')
     const r = await api('/v1/external/play', {
       body: {
@@ -9139,6 +9289,7 @@ function externalCandidateRow (c, meta, homeRelayConfigured, msgId, onPlayResolv
         const res = await api('/v1/external/resolve', { body: { candidateId: c.id } })
         const norm = normalizePlayReply(res)
         if (onPlayResolve) await onPlayResolve()
+        if (!(meta && meta.season != null && meta.episode != null)) clearVideoQueue()
         openPlayer({
           key: 'ext:' + norm.token,
           id: itemId,
@@ -9260,7 +9411,41 @@ let videoQueueLabel = ''
 let videoAutoTimer = 0
 
 function cancelVideoAutoAdvance () {
-  if (videoAutoTimer) { clearTimeout(videoAutoTimer); videoAutoTimer = 0 }
+  if (videoAutoTimer) { clearInterval(videoAutoTimer); videoAutoTimer = 0 }
+  const u = $('pUpNext')
+  if (u) u.hidden = true
+}
+
+function clearVideoQueue () {
+  cancelVideoAutoAdvance()
+  videoQueue = []
+  videoQueueIdx = -1
+  videoQueueShuffle = false
+  videoQueueLabel = ''
+  updateVideoQueueControls()
+}
+
+function startVideoAutoAdvance (p, nextTitle) {
+  cancelVideoAutoAdvance()
+  const box = $('pUpNext')
+  const txt = $('pUpNextText')
+  let secsLeft = 5
+  const label = nextTitle || 'Next episode'
+  if (txt) txt.textContent = 'Up next: ' + label + ' · ' + secsLeft + 's'
+  if (box) box.hidden = false
+  videoAutoTimer = setInterval(() => {
+    if (player !== p || !p.ended) {
+      cancelVideoAutoAdvance()
+      return
+    }
+    secsLeft -= 1
+    if (secsLeft <= 0) {
+      cancelVideoAutoAdvance()
+      playNextQueuedVideo()
+      return
+    }
+    if (txt) txt.textContent = 'Up next: ' + label + ' · ' + secsLeft + 's'
+  }, 1000)
 }
 
 function updateVideoQueueControls () {
@@ -9295,12 +9480,12 @@ async function playVideoQueueAt (idx, at = null) {
   updateVideoQueueControls()
   prewarmNextVideo()
   if (q.kind === 'entry' && q.entry) {
-    await playOrCascade(q.entry, null, null, at)
+    await playOrCascade(q.entry, null, null, at, true)
     updateVideoQueueControls()
     return
   }
   if (q.kind === 'external' && q.item) {
-    await playExternalTitle(q.item, null)
+    await playExternalTitle(q.item, null, true)
     updateVideoQueueControls()
   }
 }
@@ -9314,8 +9499,38 @@ function startVideoQueue (items, startIdx = 0, opts = {}) {
   playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at == null ? null : opts.at)
 }
 
-function startShowQueue (t, startItem, doShuffle) {
-  const ordered = t.items.filter(i => playable(i.e)).map(i => ({
+function startShowQueue (t, startItem, doShuffle, startAt) {
+  const startSeason = startItem && startItem.season != null
+    ? Number(startItem.season)
+    : (startItem && startItem.e && startItem.e.season != null ? Number(startItem.e.season) : null)
+  const wantSpecials = startSeason === 0
+  const filtered = t.items.filter(i => {
+    if (!playable(i.e)) return false
+    const s = Number(i.season)
+    return wantSpecials || !Number.isFinite(s) || s > 0
+  })
+  const sorted = (filtered.length ? filtered : t.items.filter(i => playable(i.e))).slice().sort((a, b) => {
+    const sa = Number(a.season) || 0
+    const sb = Number(b.season) || 0
+    if (sa !== sb) return sa - sb
+    return (Number(a.episode) || 0) - (Number(b.episode) || 0)
+  })
+  const seenEp = new Set()
+  const deduped = []
+  for (const i of sorted) {
+    const epKey = String(i.season) + ':' + String(i.episode)
+    if (startItem && i.season === startItem.season && i.episode === startItem.episode && playable(startItem.e)) {
+      if (!seenEp.has(epKey)) {
+        seenEp.add(epKey)
+        deduped.push(startItem)
+      }
+      continue
+    }
+    if (seenEp.has(epKey)) continue
+    seenEp.add(epKey)
+    deduped.push(i)
+  }
+  const ordered = deduped.map(i => ({
     kind: 'entry',
     entry: i.e,
     title: t.title + ' · ' + epCode(i),
@@ -9327,18 +9542,31 @@ function startShowQueue (t, startItem, doShuffle) {
     startVideoQueue(shuffled(ordered), 0, { shuffle: true, label: t.title, at: 0 })
     return
   }
-  const idx = startItem ? Math.max(0, ordered.findIndex(x => x.entry.key === startItem.e.key)) : 0
-  startVideoQueue(ordered, idx, { shuffle: false, label: t.title })
+  const idx = startItem ? Math.max(0, ordered.findIndex(x => x.entry.key === startItem.e.key || (startItem.e.id && x.id === startItem.e.id))) : 0
+  startVideoQueue(ordered, idx, { shuffle: false, label: t.title, at: startAt == null ? null : startAt })
 }
 
 async function startCatalogSeriesQueue (item, doShuffle, btn) {
   const run = async () => {
     const det = await api('/v1/catalog/title/' + encodeURIComponent(item.imdbId) + '?type=series')
-    const eps = (det && det.episodes) || []
-    if (!eps.length) {
+    const rawEps = (det && det.episodes) || []
+    if (!rawEps.length) {
       await playExternalTitle({ ...item, season: 1, episode: 1, id: item.id + ':s01e01' }, null)
       return
     }
+    const wantSpecials = Number(item.season) === 0
+    const filtered = rawEps.filter(ep => {
+      const s = Number(ep.season)
+      const e = Number(ep.episode)
+      if (!Number.isFinite(s) || !Number.isFinite(e)) return false
+      return wantSpecials || s > 0
+    })
+    const eps = (filtered.length ? filtered : rawEps).slice().sort((a, b) => {
+      const sa = Number(a.season) || 0
+      const sb = Number(b.season) || 0
+      if (sa !== sb) return sa - sb
+      return (Number(a.episode) || 0) - (Number(b.episode) || 0)
+    })
     const items = eps.map(ep => {
       const code = 'S' + String(ep.season).padStart(2, '0') + 'E' + String(ep.episode).padStart(2, '0')
       return {
@@ -9349,7 +9577,12 @@ async function startCatalogSeriesQueue (item, doShuffle, btn) {
         id: ep.id
       }
     })
-    startVideoQueue(doShuffle ? shuffled(items) : items, 0, { shuffle: doShuffle, label: item.title, at: 0 })
+    let startIdx = 0
+    if (!doShuffle && item.season != null && item.episode != null) {
+      const found = items.findIndex(x => Number(x.item.season) === Number(item.season) && Number(x.item.episode) === Number(item.episode))
+      if (found >= 0) startIdx = found
+    }
+    startVideoQueue(doShuffle ? shuffled(items) : items, startIdx, { shuffle: doShuffle, label: item.title, at: 0 })
   }
   if (btn) return act(btn, run)
   return run().catch(err => toast(err.message))
@@ -9955,17 +10188,163 @@ let sharedWorker = null
 let workerWarm = false
 let streamBlockBytes = 0
 let maxCacheBlocks = 48
-function showStatus (text, isErr = false) {
+let pStatusTimer = 0
+function showStatus (text, isErr = false, persistent = false) {
   const el = $('pStatus')
+  clearTimeout(pStatusTimer)
+  pStatusTimer = 0
   el.classList.toggle('err', Boolean(isErr))
   el.textContent = text
   el.style.display = 'inline-flex'
+  const isPersistent = persistent || Boolean(isErr) || text === 'Buffering…' || text === 'Opening stream…' || text === 'Loading player…' || text === 'Starting playback…'
+  el.dataset.persistent = isPersistent ? '1' : '0'
+  el.dataset.shownAt = String(Date.now())
+  if (!isPersistent) {
+    const shownText = text
+    pStatusTimer = setTimeout(() => {
+      pStatusTimer = 0
+      const p = player
+      if (p && p.primed && !p.buffering && !p.rebuffering && !p.ended && !p.paused && el.textContent === shownText) {
+        hideStatus()
+      }
+    }, 4500)
+  }
 }
 function hideStatus () {
+  clearTimeout(pStatusTimer)
+  pStatusTimer = 0
   const el = $('pStatus')
   el.classList.remove('err')
   el.style.display = 'none'
+  el.dataset.persistent = '0'
   $('pBackdrop')?.classList.remove('vis')
+}
+
+const SKIP_INTRO_RE = /\\b(intro|opening|theme|title\\s+sequence|op)\\b/i
+const SKIP_RECAP_RE = /\\b(recap|previously\\s+on)\\b/i
+const SKIP_CREDITS_RE = /\\b(credits|outro|ending|end\\s+credits|preview|next\\s+time)\\b/i
+
+function skipChapterBounds (ch, durSec) {
+  if (!ch || typeof ch !== 'object') return null
+  const title = String(ch.title || ch.name || '').trim()
+  const start = Number(ch.start ?? ch.startSec ?? ch.start_sec)
+  let end = Number(ch.end ?? ch.endSec ?? ch.end_sec)
+  if (!Number.isFinite(start) || start < 0) return null
+  if (!Number.isFinite(end) || end <= start) end = durSec > start ? durSec : NaN
+  if (!Number.isFinite(end) || end <= start) return null
+  return { title, start, end }
+}
+
+function detectSkipIntro (posSec, durSec, chapters, isEpisode) {
+  if (!Number.isFinite(posSec) || !Number.isFinite(durSec) || durSec <= 0) return null
+  const list = Array.isArray(chapters) ? chapters : []
+  const maxStart = Math.min(durSec * 0.35, 600)
+  let hasIntroChapter = false
+  for (const ch of list) {
+    const b = skipChapterBounds(ch, durSec)
+    if (!b || !b.title) continue
+    const len = b.end - b.start
+    if (b.start > maxStart || len < 8 || len > 240) continue
+    const isRecap = SKIP_RECAP_RE.test(b.title)
+    const isIntro = !isRecap && SKIP_INTRO_RE.test(b.title)
+    if (!isRecap && !isIntro) continue
+    hasIntroChapter = true
+    if (posSec >= b.start && posSec < b.end - 1.5) {
+      const kind = isRecap ? 'recap' : 'intro'
+      return {
+        kind,
+        label: isRecap ? 'Skip Recap' : 'Skip Intro',
+        targetSec: b.end,
+        key: kind + ':' + Math.round(b.start) + '-' + Math.round(b.end)
+      }
+    }
+  }
+  if (!hasIntroChapter && isEpisode && durSec >= 720 && posSec >= 5 && posSec <= 150) {
+    return {
+      kind: 'intro',
+      label: 'Skip Intro',
+      targetSec: Math.min(posSec + 85, durSec - 30),
+      key: 'intro:fallback'
+    }
+  }
+  return null
+}
+
+function detectSkipCredits (posSec, durSec, chapters, isEpisode, hasNext, nextTitle) {
+  if (!hasNext) return null
+  if (!Number.isFinite(posSec) || !Number.isFinite(durSec) || durSec <= 0) return null
+  const list = Array.isArray(chapters) ? chapters : []
+  const minStart = durSec * 0.65
+  let hasCreditsChapter = false
+  for (const ch of list) {
+    const b = skipChapterBounds(ch, durSec)
+    if (!b || !b.title) continue
+    if (b.start < minStart || b.start >= durSec) continue
+    if (!SKIP_CREDITS_RE.test(b.title)) continue
+    hasCreditsChapter = true
+    if (posSec >= b.start) {
+      return {
+        kind: 'credits',
+        label: 'Skip Credits · Next Episode',
+        nextTitle: nextTitle || '',
+        key: 'credits:' + Math.round(b.start)
+      }
+    }
+  }
+  if (!hasCreditsChapter && isEpisode) {
+    const remaining = durSec - posSec
+    const longHit = durSec >= 900 && remaining <= 60 && posSec >= 60
+    const shortHit = durSec >= 240 && remaining <= 30 && posSec >= 30
+    if (longHit || shortHit) {
+      return {
+        kind: 'credits',
+        label: 'Next Episode',
+        nextTitle: nextTitle || '',
+        key: 'credits:fallback'
+      }
+    }
+  }
+  return null
+}
+
+function hideSkipPrompt () {
+  const box = $('pSkipPrompt')
+  if (box) box.hidden = true
+  if (player) {
+    player.activeSkipPrompt = null
+    player.lastSkipKey = ''
+    player.lastSkipText = ''
+  }
+}
+
+function updateSkipPrompt (p, now) {
+  const box = $('pSkipPrompt')
+  const btn = $('pSkipActBtn')
+  if (!box || !btn || !p) return
+  if (!p.primed || p.ended || !(p.duration > 0)) {
+    if (p.lastSkipKey || !box.hidden) hideSkipPrompt()
+    return
+  }
+  const chapters = (p.manifest && Array.isArray(p.manifest.chapters) && p.manifest.chapters) ||
+    (p.entry && Array.isArray(p.entry.chapters) && p.entry.chapters) || []
+  const hasNext = videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length
+  const nextTitle = hasNext ? (videoQueue[videoQueueIdx + 1].title || 'Next episode') : ''
+  let prompt = detectSkipIntro(now, p.duration, chapters, p.isEpisode)
+  if (!prompt) prompt = detectSkipCredits(now, p.duration, chapters, p.isEpisode, hasNext, nextTitle)
+  if (prompt && p.dismissedSkipKeys && p.dismissedSkipKeys.has(prompt.key)) prompt = null
+  p.activeSkipPrompt = prompt
+  const nextKey = prompt ? prompt.key : ''
+  const nextText = prompt ? prompt.label : ''
+  if (nextKey === p.lastSkipKey && nextText === p.lastSkipText) return
+  p.lastSkipKey = nextKey
+  p.lastSkipText = nextText
+  if (prompt) {
+    btn.textContent = nextText
+    btn.title = prompt.nextTitle ? 'Up next: ' + prompt.nextTitle : nextText
+    box.hidden = false
+  } else {
+    box.hidden = true
+  }
 }
 function nowWallMs () { return (performance.timeOrigin || 0) + performance.now() }
 function getWorker () {
@@ -10022,11 +10401,15 @@ function setMiniPlayer (mini) {
 }
 
 function closePlayer (opts = {}) {
+  cancelVideoAutoAdvance()
+  hideSkipPrompt()
+  if (!opts.keepQueue) clearVideoQueue()
   if (!player) return
   const drop = !opts.keepEntry && history.state && history.state.player === playerState
   const opener = playerOpener
   clearTimeout(seekTimer)
   clearTimeout(chromeTimer)
+  hideStatus()
   $('playerModal').classList.remove('mini', 'chrome-hidden')
   $('playerModal').setAttribute('aria-modal', 'true')
   seekTarget = null
@@ -10064,7 +10447,7 @@ function closePlayer (opts = {}) {
 function openPlayer (entry, at = 0) {
   const wasOpen = Boolean(player)
   const opener = wasOpen ? playerOpener : document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
-  closePlayer({ keepEntry: true })
+  closePlayer({ keepEntry: true, keepQueue: true })
   playerOpener = opener
   // One sound at a time: a film or a clip pauses the album, which stays on its bar to resume after.
   if (audioEl && !audioEl.paused) {
@@ -10183,6 +10566,11 @@ function openPlayer (entry, at = 0) {
     consumedAudioSec: 0,
     subCues: [],
     eof: false,
+    isEpisode: isSeriesEpisodeEntry(entry),
+    dismissedSkipKeys: new Set(),
+    activeSkipPrompt: null,
+    lastSkipKey: '',
+    lastSkipText: '',
     raf: 0
   }
   player = p
@@ -10957,14 +11345,12 @@ function openPlayer (entry, at = 0) {
         syncWorkerClock(now, false)
         $('pPlayBtn').textContent = 'Replay'
         $('pMiniPlay').textContent = 'Replay'
+        hideSkipPrompt()
+        hideStatus()
+        showPlayerChrome()
         if (videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
           const nextTitle = videoQueue[videoQueueIdx + 1].title || 'Next episode'
-          showStatus('Up next: ' + nextTitle)
-          cancelVideoAutoAdvance()
-          videoAutoTimer = setTimeout(() => {
-            videoAutoTimer = 0
-            if (player === p && p.ended) playNextQueuedVideo()
-          }, 2500)
+          startVideoAutoAdvance(p, nextTitle)
         }
       }
     }
@@ -11017,6 +11403,13 @@ function openPlayer (entry, at = 0) {
     // the formatted time actually changes (once a second), not on every animation frame.
     const clockText = fmtClock(now) + ' / ' + fmtClock(p.duration)
     if (clockText !== p.lastClockText) { p.lastClockText = clockText; $('pClock').textContent = clockText; $('pMiniClock').textContent = clockText }
+    updateSkipPrompt(p, now)
+    const stEl = $('pStatus')
+    if (stEl && stEl.style.display !== 'none' && stEl.dataset.persistent !== '1' &&
+        p.primed && !p.buffering && !p.rebuffering && !p.ended && !p.paused &&
+        Date.now() - Number(stEl.dataset.shownAt || 0) >= 4500) {
+      hideStatus()
+    }
     if (p.duration > 0 && playerEntry && Date.now() - lastResumeSave > 4000) {
       lastResumeSave = Date.now()
       saveResume(playerEntry, now, p.duration)
@@ -11106,6 +11499,7 @@ function openPlayer (entry, at = 0) {
 function togglePlay () {
   if (!player) return
   if (player.ended) {
+    cancelVideoAutoAdvance()
     player.ended = false
     player.paused = false
     $('pPlayBtn').textContent = 'Pause'
@@ -11143,6 +11537,7 @@ function togglePlay () {
 function seekTo (targetSecs) {
   if (!player) return
   if (player.ended) {
+    cancelVideoAutoAdvance()
     player.ended = false
     $('pPlayBtn').textContent = 'Pause'
     $('pMiniPlay').textContent = 'Pause'
@@ -11198,6 +11593,48 @@ $('pStage').onclick = () => {
   togglePlay()
 }
 $('pStage').ondblclick = () => $('pFsBtn').click()
+if ($('pSkipPrompt')) {
+  $('pSkipPrompt').onclick = ev => ev.stopPropagation()
+  $('pSkipPrompt').ondblclick = ev => ev.stopPropagation()
+}
+if ($('pSkipActBtn')) {
+  $('pSkipActBtn').onclick = ev => {
+    ev.stopPropagation()
+    if (!player || !player.activeSkipPrompt) return
+    const prompt = player.activeSkipPrompt
+    player.dismissedSkipKeys?.add(prompt.key)
+    hideSkipPrompt()
+    if (prompt.kind === 'credits') {
+      playNextQueuedVideo()
+    } else if (Number.isFinite(prompt.targetSec)) {
+      seekTo(prompt.targetSec)
+    }
+  }
+}
+if ($('pSkipDismissBtn')) {
+  $('pSkipDismissBtn').onclick = ev => {
+    ev.stopPropagation()
+    if (player && player.activeSkipPrompt) player.dismissedSkipKeys?.add(player.activeSkipPrompt.key)
+    hideSkipPrompt()
+  }
+}
+if ($('pUpNext')) {
+  $('pUpNext').onclick = ev => ev.stopPropagation()
+  $('pUpNext').ondblclick = ev => ev.stopPropagation()
+}
+if ($('pUpNextPlayBtn')) {
+  $('pUpNextPlayBtn').onclick = ev => {
+    ev.stopPropagation()
+    cancelVideoAutoAdvance()
+    playNextQueuedVideo()
+  }
+}
+if ($('pUpNextCancelBtn')) {
+  $('pUpNextCancelBtn').onclick = ev => {
+    ev.stopPropagation()
+    cancelVideoAutoAdvance()
+  }
+}
 // Repeated ±10 s presses add up into one seek: each seek restarts the demuxer and its range reads.
 let seekTimer = 0
 let seekTarget = null

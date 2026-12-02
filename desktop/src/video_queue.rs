@@ -7,6 +7,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::api::{DiscoverItem, DiscoverWatchResult, discover_source_label};
 use crate::catalog::{VideoTile, is_saved};
 use crate::external_api::{CatalogTitleDetail, ExternalSearchRequest, PlayTargetMeta};
 use crate::worker::Entry;
@@ -15,6 +16,13 @@ use crate::worker::Entry;
 pub enum VideoQueueSource {
     Library(Entry),
     External(ExternalSearchRequest, PlayTargetMeta),
+    DiscoverVideo {
+        url: String,
+        source: String,
+        title: String,
+        creator: String,
+        thumbnail: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +110,69 @@ impl VideoQueueItem {
         }
     }
 
+    pub fn from_discover_item(item: &DiscoverItem) -> Self {
+        let url = item.url.trim().to_string();
+        let creator = item.creator_name.trim().to_string();
+        let subtitle = if !creator.is_empty() {
+            creator.clone()
+        } else {
+            discover_source_label(&item.source).to_string()
+        };
+        let id = if !url.is_empty() {
+            url.clone()
+        } else {
+            item.id.clone()
+        };
+        Self {
+            id,
+            title: item.title.clone(),
+            subtitle,
+            imdb_id: None,
+            source: VideoQueueSource::DiscoverVideo {
+                url,
+                source: item.source.clone(),
+                title: item.title.clone(),
+                creator,
+                thumbnail: item.thumbnail.clone(),
+            },
+        }
+    }
+
+    pub fn from_discover_watch(video: &DiscoverWatchResult) -> Self {
+        let url = video.webpage_url.trim().to_string();
+        let creator = video.creator.display_name().trim().to_string();
+        let subtitle = if !creator.is_empty() {
+            creator.clone()
+        } else {
+            video.source_label().to_string()
+        };
+        let id = if !url.is_empty() {
+            url.clone()
+        } else {
+            video.id.clone()
+        };
+        Self {
+            id,
+            title: video.title.clone(),
+            subtitle,
+            imdb_id: None,
+            source: VideoQueueSource::DiscoverVideo {
+                url,
+                source: video.source.clone(),
+                title: video.title.clone(),
+                creator,
+                thumbnail: video.thumbnail.clone(),
+            },
+        }
+    }
+
+    pub fn discover_url(&self) -> Option<&str> {
+        match &self.source {
+            VideoQueueSource::DiscoverVideo { url, .. } if !url.trim().is_empty() => Some(url.trim()),
+            _ => None,
+        }
+    }
+
     pub fn display_label(&self) -> String {
         if self.subtitle.is_empty() {
             self.title.clone()
@@ -111,7 +182,10 @@ impl VideoQueueItem {
     }
 
     pub fn is_external(&self) -> bool {
-        matches!(self.source, VideoQueueSource::External(_, _))
+        matches!(
+            self.source,
+            VideoQueueSource::External(_, _) | VideoQueueSource::DiscoverVideo { .. }
+        )
     }
 
     pub fn to_row(&self, index: usize) -> VideoQueueRow {
@@ -167,7 +241,7 @@ impl VideoQueueSnapshot {
     }
 }
 
-fn extract_imdb_id(raw_id: &str) -> Option<String> {
+pub fn extract_imdb_id(raw_id: &str) -> Option<String> {
     let rest = raw_id.strip_prefix("imdb:")?;
     let tt = rest.split(':').next().unwrap_or("");
     if tt.starts_with("tt") && tt.len() > 2 && tt[2..].bytes().all(|b| b.is_ascii_digit()) {
@@ -405,5 +479,23 @@ mod tests {
         assert_eq!(snap.upcoming_count(), 1);
         assert_eq!(snap.current.as_ref().map(|r| r.index), Some(1));
         assert_eq!(snap.next_item().map(|r| r.index), Some(2));
+    }
+
+    #[test]
+    fn discover_video_queue_item_preserves_url_and_marks_external() {
+        let item = DiscoverItem {
+            id: "yt:abc".into(),
+            source: "youtube".into(),
+            title: "Space Documentary".into(),
+            creator_name: "AstroLab".into(),
+            url: "https://youtube.com/watch?v=abc123".into(),
+            thumbnail: "https://example.com/t.jpg".into(),
+            ..DiscoverItem::default()
+        };
+        let q = VideoQueueItem::from_discover_item(&item);
+        assert!(q.is_external());
+        assert_eq!(q.title, "Space Documentary");
+        assert_eq!(q.subtitle, "AstroLab");
+        assert_eq!(q.discover_url(), Some("https://youtube.com/watch?v=abc123"));
     }
 }

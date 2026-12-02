@@ -1440,8 +1440,7 @@ impl PearTube {
                                         .xsmall()
                                         .icon(Icon::new(Lucide::X).with_size(px(12.)).text_color(rgb(DIM)))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.liked_undo = None;
-                                            cx.notify();
+                                            this.dismiss_liked_undo(cx);
                                         })),
                                 ),
                         ),

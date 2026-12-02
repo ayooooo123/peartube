@@ -27,10 +27,12 @@ use crate::app::{ChannelSort, DetailView, DiscoverItemStatus, ExternalPlayLaunch
 use crate::catalog::monogram;
 use crate::external_api::ExternalPlayContext;
 use crate::list::column;
+use crate::playback_continuity::filter_unseen_related;
 use crate::sleeves::video_art;
 use crate::theme::{
     ACCENT, BG, BRAND, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BORDER, INK, LINE, PEARL,
 };
+use crate::video_queue::VideoQueueItem;
 
 fn format_compact_count(n: u64) -> String {
     if n >= 1_000_000_000 {
@@ -161,6 +163,12 @@ fn preview_description(desc: &str, max_chars: usize) -> (String, bool) {
     (format!("{}…", clipped.trim_end()), true)
 }
 
+struct DiscoverPlayOpts {
+    start_ms: u64,
+    quality_override: Option<String>,
+    preserve_queue: bool,
+}
+
 impl PearTube {
     pub fn open_external_video(
         &mut self,
@@ -247,6 +255,35 @@ impl PearTube {
         let Some(video) = self.ext_video.clone() else {
             return;
         };
+        let same_queued = self
+            .video_queue_index
+            .and_then(|idx| self.video_queue.get(idx))
+            .and_then(VideoQueueItem::discover_url)
+            .is_some_and(|u| u == video.webpage_url.trim());
+        self.play_resolved_discover_video(
+            video,
+            DiscoverPlayOpts {
+                start_ms,
+                quality_override,
+                preserve_queue: same_queued,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn play_resolved_discover_video(
+        &mut self,
+        video: DiscoverWatchResult,
+        opts: DiscoverPlayOpts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let DiscoverPlayOpts {
+            start_ms,
+            quality_override,
+            preserve_queue,
+        } = opts;
         let Some(client) = self.api_client() else {
             self.fail("Local engine is not ready yet.".into(), cx);
             return;
@@ -288,6 +325,8 @@ impl PearTube {
             return;
         }
 
+        self.update_discover_video_queue(&video, preserve_queue);
+
         let in_lib = self.ext_video_library_status(&video) == DiscoverItemStatus::InLibrary;
         let ext_ctx = ExternalPlayContext {
             token: video.webpage_url.clone(),
@@ -305,17 +344,140 @@ impl PearTube {
         };
 
         let formats_arg = (!formats.is_empty()).then_some(formats);
-        self.reset_video_queue_state();
         self.play_with_external_formats(
             selected_entry,
             start_ms,
             ExternalPlayLaunch {
                 ctx: Some(ext_ctx),
                 formats: formats_arg,
+                chapters: video.chapters,
             },
             window,
             cx,
         );
+    }
+
+    fn update_discover_video_queue(&mut self, video: &DiscoverWatchResult, preserve_queue: bool) {
+        let cur_url = video.webpage_url.trim();
+        if !cur_url.is_empty() {
+            self.watched_discover_urls.insert(cur_url.to_string());
+        }
+        let ext_url = self.ext_video_url.trim();
+        if !ext_url.is_empty() {
+            self.watched_discover_urls.insert(ext_url.to_string());
+        }
+
+        let unseen = filter_unseen_related(&video.related, &self.watched_discover_urls);
+        if preserve_queue && !self.video_queue.is_empty() {
+            let existing: HashSet<String> = self
+                .video_queue
+                .iter()
+                .filter_map(VideoQueueItem::discover_url)
+                .map(str::to_string)
+                .collect();
+            for item in unseen {
+                let u = item.url.trim();
+                if !existing.contains(u) {
+                    self.video_queue.push(VideoQueueItem::from_discover_item(&item));
+                }
+            }
+            return;
+        }
+
+        let mut items = Vec::with_capacity(1 + unseen.len());
+        items.push(VideoQueueItem::from_discover_watch(video));
+        for item in &unseen {
+            items.push(VideoQueueItem::from_discover_item(item));
+        }
+        self.video_queue = items;
+        self.video_queue_index = Some(0);
+        self.video_queue_shuffle = false;
+        let creator = video.creator.display_name().trim();
+        self.video_queue_label = if creator.is_empty() {
+            "Up Next".to_string()
+        } else {
+            format!("Up Next · {creator}")
+        };
+        self.last_prewarmed_queue_id = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_and_play_discover_video(
+        &mut self,
+        url: String,
+        source: String,
+        title: String,
+        start_ms: u64,
+        seq: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(api_url) = self
+            .status
+            .as_ref()
+            .and_then(|s| s.api_url.clone())
+            .filter(|u| !u.is_empty())
+        else {
+            self.fail("Local engine is still starting — wait a moment and try again.".into(), cx);
+            return;
+        };
+        let label = if title.trim().is_empty() {
+            "Loading next video…".to_string()
+        } else {
+            format!("Loading {}…", title.trim())
+        };
+        self.set_player_advancing(Some(label), cx);
+        let req_url = url.trim().to_string();
+        let req_source = (!source.trim().is_empty()).then(|| source.trim().to_string());
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let fetch_url = req_url.clone();
+            let res = run_blocking(move || {
+                fetch_discover_watch(&api_url, &fetch_url, req_source.as_deref(), None, false)
+            })
+            .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.video_queue_play_seq != seq {
+                    return;
+                }
+                this.set_player_advancing(None, cx);
+                match outcome {
+                    Ok(video) => {
+                        if !req_url.is_empty() {
+                            this.watched_discover_urls.insert(req_url.clone());
+                        }
+                        this.ext_video_url = if !video.webpage_url.trim().is_empty() {
+                            video.webpage_url.clone()
+                        } else {
+                            req_url
+                        };
+                        this.ext_video_quality = Some(video.selected_quality.clone());
+                        this.ext_video_error = None;
+                        this.prefetch_ext_video_thumbs(&video, cx);
+                        this.ext_video = Some(video.clone());
+                        this.play_resolved_discover_video(
+                            video,
+                            DiscoverPlayOpts {
+                                start_ms,
+                                quality_override: None,
+                                preserve_queue: true,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.fail(err, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn cast_external_video(

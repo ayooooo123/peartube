@@ -39,6 +39,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -83,7 +84,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.ERROR_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.MainActivity
+import com.peartube.app.NOTICE_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.Room
 import com.peartube.app.Screen
 import com.peartube.app.Status
@@ -91,6 +94,8 @@ import com.peartube.app.DiscoverTab
 import com.peartube.app.VideoDisplayMode
 import com.peartube.app.findFragmentActivity
 import com.peartube.app.player.PlayerHost
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @Composable
 fun App(model: AppModel, player: PlayerHost) {
@@ -168,20 +173,40 @@ fun App(model: AppModel, player: PlayerHost) {
     var miniCutoutRect by remember { mutableStateOf<MiniCutoutRect?>(null) }
     val musicSheetOpenFraction = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
 
+    val videoFullscreen = activeVideo != null && videoMode == VideoDisplayMode.Fullscreen
+    val videoPip = activeVideo != null && videoMode == VideoDisplayMode.Pip
+    val videoMini = activeVideo != null && videoMode == VideoDisplayMode.Mini
+    val showBrowsing = !videoFullscreen && !videoPip
+
     val snackbar = remember { SnackbarHostState() }
-    LaunchedEffect(notice) {
-        notice?.let { snackbar.showSnackbar(it); model.notice.value = null }
+    LaunchedEffect(notice, showBrowsing) {
+        val msg = notice ?: return@LaunchedEffect
+        if (showBrowsing) {
+            val showJob = launch {
+                snackbar.showSnackbar(msg, duration = SnackbarDuration.Indefinite)
+            }
+            delay(NOTICE_BANNER_AUTO_DISMISS_MS)
+            snackbar.currentSnackbarData?.dismiss()
+            showJob.cancel()
+        } else {
+            delay(NOTICE_BANNER_AUTO_DISMISS_MS)
+        }
+        if (model.notice.value == msg) {
+            model.notice.value = null
+        }
+    }
+    LaunchedEffect(error) {
+        val err = error ?: return@LaunchedEffect
+        delay(ERROR_BANNER_AUTO_DISMISS_MS)
+        if (model.error.value == err) {
+            model.error.value = null
+        }
     }
     LaunchedEffect(videoMode) {
         if (videoMode != VideoDisplayMode.Mini) {
             miniCutoutRect = null
         }
     }
-
-    val videoFullscreen = activeVideo != null && videoMode == VideoDisplayMode.Fullscreen
-    val videoPip = activeVideo != null && videoMode == VideoDisplayMode.Pip
-    val videoMini = activeVideo != null && videoMode == VideoDisplayMode.Mini
-    val showBrowsing = !videoFullscreen && !videoPip
 
     BackHandler(
         enabled = !videoFullscreen && !videoPip && !showMusicPlayer &&
@@ -616,6 +641,54 @@ fun App(model: AppModel, player: PlayerHost) {
                     miniBottomClearance = extraBottomDp,
                     onMiniCutoutChanged = { rect -> miniCutoutRect = rect },
                 )
+            }
+        }
+
+        // Fullscreen video auto-dismissing notice / error overlay pill
+        if (videoFullscreen) {
+            val overlayText = error ?: notice
+            val isErr = error != null
+            AnimatedVisibility(
+                visible = !overlayText.isNullOrBlank(),
+                enter = fadeIn(tween(140)),
+                exit = fadeOut(tween(180)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 56.dp, start = 20.dp, end = 20.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(if (isErr) OverlayPanelBg else FloatingDockBg)
+                        .border(
+                            width = 1.dp,
+                            color = if (isErr) Danger.copy(alpha = 0.6f) else FloatingDockBorder,
+                            shape = PillShape,
+                        )
+                        .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = overlayText.orEmpty(),
+                        color = if (isErr) Danger else Ink,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    CompactCinemaIcon(
+                        icon = CloseIcon,
+                        description = "Dismiss",
+                        tint = if (isErr) Danger else Dim,
+                        size = 28.dp,
+                        iconSize = 16.dp,
+                    ) {
+                        if (isErr) model.error.value = null else model.notice.value = null
+                    }
+                }
             }
         }
     }

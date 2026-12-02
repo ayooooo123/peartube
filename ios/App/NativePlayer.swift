@@ -83,7 +83,7 @@ final class NativePlayer: ObservableObject {
         let data = Data(encoded.utf8)
         do {
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw AppFailure("The player returned invalid state.") }
-            state = PlaybackState(json: json)
+            state = PlaybackState.parse(json)
             lastState = encoded
             if let position = pendingPosition, !state.tracks.isEmpty {
                 pendingPosition = nil

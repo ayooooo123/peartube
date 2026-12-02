@@ -1332,6 +1332,35 @@ struct DiscoverBrowseResult: Codable, Hashable {
     }
 }
 
+struct DiscoverVideoChapter: Equatable, Hashable {
+    let title: String
+    let startSec: Double
+    let endSec: Double?
+}
+
+struct DiscoverRelatedItem: Identifiable, Equatable, Hashable {
+    let id: String
+    let source: String
+    let title: String
+    let creatorName: String
+    let url: String
+    let thumbnail: String
+    let durationSec: Double?
+    let isLive: Bool
+}
+
+struct DiscoverWatchPayload: Equatable {
+    let streamUrl: String
+    let title: String
+    let webpageUrl: String
+    let source: String
+    let creatorName: String
+    let thumbnail: String
+    let durationSec: Double?
+    let chapters: [DiscoverVideoChapter]
+    let related: [DiscoverRelatedItem]
+}
+
 struct DiscoverFollowResponse: Codable, Hashable {
     var creator: DiscoverCreator?
     var creators: [DiscoverCreator]
@@ -1665,7 +1694,7 @@ struct LoopbackApi {
         url: String,
         source: String,
         audioOnly: Bool = false
-    ) async throws -> (streamUrl: String, title: String) {
+    ) async throws -> DiscoverWatchPayload {
         let payload: [String: Any] = [
             "url": url,
             "source": source,
@@ -1681,8 +1710,71 @@ struct LoopbackApi {
             let errMsg = obj["error"] as? String ?? "No playable stream URL returned."
             throw AppFailure(errMsg)
         }
-        let title = obj["title"] as? String ?? ""
-        return (resolved, title)
+        let title = (obj["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawWebpage = (obj["webpageUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let webpageUrl = rawWebpage.isEmpty ? url : rawWebpage
+        let rawSource = (obj["source"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedSource = rawSource.isEmpty ? source : rawSource
+        let creatorObj = obj["creator"] as? [String: Any]
+        let creatorName = ((creatorObj?["name"] as? String) ?? (obj["creatorName"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let thumbnail = (obj["thumbnail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawDuration = (obj["duration"] as? NSNumber)?.doubleValue ?? (obj["durationSec"] as? NSNumber)?.doubleValue
+        let durationSec: Double? = rawDuration.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+
+        let rawChapters = obj["chapters"] as? [[String: Any]] ?? []
+        let chapters: [DiscoverVideoChapter] = rawChapters.enumerated().compactMap { idx, item in
+            let start = (item["startSec"] as? NSNumber)?.doubleValue
+                ?? (item["startTime"] as? NSNumber)?.doubleValue
+                ?? (item["start_time"] as? NSNumber)?.doubleValue
+            guard let start, start.isFinite, start >= 0 else { return nil }
+            let rawEnd = (item["endSec"] as? NSNumber)?.doubleValue
+                ?? (item["endTime"] as? NSNumber)?.doubleValue
+                ?? (item["end_time"] as? NSNumber)?.doubleValue
+            let endSec: Double? = rawEnd.flatMap { ($0.isFinite && $0 > start) ? $0 : nil }
+            let rawTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let chTitle = rawTitle.isEmpty ? "Chapter \(idx + 1)" : rawTitle
+            return DiscoverVideoChapter(title: chTitle, startSec: start, endSec: endSec)
+        }
+
+        let rawRelated = obj["related"] as? [[String: Any]] ?? []
+        let related: [DiscoverRelatedItem] = rawRelated.compactMap { item in
+            let itemUrl = (item["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !itemUrl.isEmpty else { return nil }
+            let itemTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !itemTitle.isEmpty else { return nil }
+            let itemId = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let itemSrc = (item["source"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let relCreatorObj = item["creator"] as? [String: Any]
+            let relCreator = ((item["creatorName"] as? String) ?? (relCreatorObj?["name"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let relThumb = (item["thumbnail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let relDur = (item["duration"] as? NSNumber)?.doubleValue ?? (item["durationSec"] as? NSNumber)?.doubleValue
+            let relDurationSec: Double? = relDur.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+            let isLive = (item["isLive"] as? NSNumber)?.boolValue ?? false
+            return DiscoverRelatedItem(
+                id: (itemId?.isEmpty == false) ? (itemId ?? itemUrl) : itemUrl,
+                source: (itemSrc?.isEmpty == false) ? (itemSrc ?? resolvedSource) : resolvedSource,
+                title: itemTitle,
+                creatorName: relCreator,
+                url: itemUrl,
+                thumbnail: relThumb,
+                durationSec: relDurationSec,
+                isLive: isLive
+            )
+        }
+
+        return DiscoverWatchPayload(
+            streamUrl: resolved,
+            title: title,
+            webpageUrl: webpageUrl,
+            source: resolvedSource,
+            creatorName: creatorName,
+            thumbnail: thumbnail,
+            durationSec: durationSec,
+            chapters: chapters,
+            related: related
+        )
     }
 
     // MARK: - Transport

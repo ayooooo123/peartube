@@ -237,6 +237,7 @@ val sharedAppTask = tasks.register<TvSharedAppTask>("syncSharedAppModels") {
         sharedAppDir.resolve("LocalStreamProxy.kt"),
         sharedAppDir.resolve("SoundFont.kt"),
         sharedAppDir.resolve("SmartAcquire.kt"),
+        sharedAppDir.resolve("PlaybackContinuity.kt"),
     )
     outDir.set(layout.buildDirectory.dir("generated/shared-app/kotlin"))
 }

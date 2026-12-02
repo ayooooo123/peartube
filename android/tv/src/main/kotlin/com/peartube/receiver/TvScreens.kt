@@ -60,9 +60,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.CatalogBrowseItem
 import com.peartube.app.CatalogEpisode
+import com.peartube.app.ERROR_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.Entry
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
+import com.peartube.app.NOTICE_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.VideoResumeInfo
 import com.peartube.app.findStartedVideos
 import com.peartube.app.nextEpisodeForSeries
@@ -164,9 +166,21 @@ fun TvRootScreen(model: TvModel) {
 
     var topNavFocused by remember { mutableStateOf(false) }
     LaunchedEffect(notice) {
-        if (!notice.isNullOrBlank()) {
-            delay(3500)
-            model.clearNotice()
+        val msg = notice ?: return@LaunchedEffect
+        if (msg.isNotBlank()) {
+            delay(NOTICE_BANNER_AUTO_DISMISS_MS)
+            if (model.notice.value == msg) {
+                model.clearNotice()
+            }
+        }
+    }
+    LaunchedEffect(errorBanner) {
+        val err = errorBanner ?: return@LaunchedEffect
+        if (err.isNotBlank()) {
+            delay(ERROR_BANNER_AUTO_DISMISS_MS)
+            if (model.errorBanner.value == err) {
+                model.clearErrorBanner()
+            }
         }
     }
     val hasAnyModal = quickMenu != null || navState.overlay != TvOverlay.None
@@ -4530,7 +4544,11 @@ fun TvVideoQueueOverlay(model: TvModel, onDismiss: () -> Unit) {
                                 item.subtitle.ifBlank { "Now playing" }
                             } else {
                                 item.subtitle.ifBlank {
-                                    if (item.kind == TvVideoQueueItemKind.Local) "Library" else "External / PearTube"
+                                    when (item.kind) {
+                                        TvVideoQueueItemKind.Local -> "Library"
+                                        TvVideoQueueItemKind.DiscoverVideo -> tvSourceDisplayLabel(item.discoverSource)
+                                        TvVideoQueueItemKind.External -> "External / PearTube"
+                                    }
                                 }
                             }
                             Text(sub, color = TvDim, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

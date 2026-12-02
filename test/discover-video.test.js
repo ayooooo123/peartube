@@ -235,3 +235,188 @@ test('Grayjay-style /v1/discover/watch, /stream, /sub, and /channel across YouTu
   assert.equal(od.source, 'odysee')
   assert.equal(od.title, 'Rocket Launch')
 })
+
+test('YouTube watch prefers default/original audio over foreign dubs and retains muxed MP4 at overlapping heights', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-yt-lang-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const vWebm = makeMiniWebm('V_VP9', 11, 0x33)
+  const dubAudio = makeMiniWebm('A_OPUS', 12, 0x55)
+  const origAudio = makeMiniWebm('A_OPUS', 13, 0x77)
+  const mp4Bytes = b4a.from('00000018667479706d703432', 'hex')
+
+  const upstream = http.createServer((req, res) => {
+    let src = mp4Bytes
+    if (req.url === '/yt-v360.webm') src = vWebm.full
+    else if (req.url === '/yt-dub.webm') src = dubAudio.full
+    else if (req.url === '/yt-orig.webm') src = origAudio.full
+    const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '')
+    if (m) {
+      const s = Number(m[1])
+      const e = Math.min(src.byteLength - 1, Number(m[2]))
+      res.writeHead(206, { 'content-type': 'video/webm', 'content-range': `bytes ${s}-${e}/${src.byteLength}`, 'content-length': String(e - s + 1) })
+      res.end(src.subarray(s, e + 1))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(src.byteLength) })
+    res.end(src)
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => upstream.close(resolve)))
+  const upBase = `http://127.0.0.1:${upstream.address().port}`
+
+  const fetchBytes = async url => {
+    if (url.includes('/youtubei/v1/player')) {
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: b4a.from(JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          videoDetails: { videoId: 'AbCdEfGh123', title: 'Multi-Lang Video', author: 'Creator', lengthSeconds: '120' },
+          streamingData: {
+            formats: [{ itag: 18, height: 360, fps: 30, url: `${upBase}/yt-360.mp4`, contentLength: String(mp4Bytes.byteLength), mimeType: 'video/mp4' }],
+            adaptiveFormats: [
+              { itag: 243, height: 360, fps: 30, url: `${upBase}/yt-v360.webm`, contentLength: String(vWebm.full.byteLength), indexRange: { start: '10', end: String(vWebm.indexEnd) }, mimeType: 'video/webm; codecs="vp9"' },
+              { itag: 251, url: `${upBase}/yt-dub.webm`, contentLength: String(dubAudio.full.byteLength), indexRange: { start: '10', end: String(dubAudio.indexEnd) }, mimeType: 'audio/webm; codecs="opus"', audioTrack: { id: 'ar.3', displayName: 'Arabic (dubbed)', audioIsDefault: false } },
+              { itag: 251, url: `${upBase}/yt-orig.webm`, contentLength: String(origAudio.full.byteLength), indexRange: { start: '10', end: String(origAudio.indexEnd) }, mimeType: 'audio/webm; codecs="opus"', audioTrack: { id: 'en.4', displayName: 'English original', audioIsDefault: true } }
+            ]
+          }
+        }))
+      }
+    }
+    if (url.includes('/youtubei/v1/next')) return { status: 200, headers: { 'content-type': 'application/json' }, body: b4a.from('{}') }
+    return { status: 404, headers: {}, body: b4a.from('') }
+  }
+
+  const discover = createDiscover({ storage: dir, fetchBytes, allowPrivateUrls: true })
+  const srv = createApi({ node: null, discover, fallbackStatus: { peers: 0 } })
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => srv.close(resolve)))
+  const base = `http://127.0.0.1:${srv.address().port}`
+
+  const ytRes = await fetch(`${base}/v1/discover/watch`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=AbCdEfGh123' })
+  })
+  assert.equal(ytRes.status, 200)
+  const yt = await ytRes.json()
+  assert.ok(yt.qualities.some(q => q.id === '360p' && q.codec === 'vp9+opus'), 'keeps WebM 360p')
+  assert.ok(yt.qualities.some(q => q.id === '360p-mp4' && q.codec === 'h264+aac' && q.directUrl === `${upBase}/yt-360.mp4`), 'retains overlapping 360p MP4 for Chromecast')
+
+  const head = await fetch(`${base}${yt.streamUrl}`, { method: 'HEAD' })
+  const totalLen = Number(head.headers.get('content-length'))
+  const stream = await fetch(`${base}${yt.streamUrl}`, { headers: { range: `bytes=0-${totalLen - 1}` } })
+  const muxed = b4a.from(await stream.arrayBuffer())
+  assert.ok(muxed.includes(b4a.from([0x82, 0x00, 0x00, 0x80, 0x77])), 'muxes default/original English audio track (0x77)')
+  assert.ok(!muxed.includes(b4a.from([0x82, 0x00, 0x00, 0x80, 0x55])), 'does not mux foreign dubbed audio track (0x55)')
+})
+
+test('discover: Rumble ubit HLS-TS streams serve HEAD, cross-segment Range, and unbounded playlists via openUpstreamStream', async (t) => {
+  const seg0 = b4a.alloc(376, 0x41)
+  const seg1 = b4a.alloc(376, 0x42)
+  seg0[0] = 0x47; seg0[188] = 0x47
+  seg1[0] = 0x47; seg1[188] = 0x47
+
+  const cdn = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1')
+    if (u.pathname === '/ranged.m3u8') {
+      const m3u8 = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-PLAYLIST-TYPE:VOD',
+        '#EXTINF:10.0,',
+        '/media.tar?r_file=media-0.ts&r_range=512-887',
+        '#EXTINF:10.0,',
+        '/media.tar?r_file=media-1.ts&r_range=1024-1399',
+        '#EXT-X-ENDLIST'
+      ].join('\n')
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
+      res.end(m3u8)
+      return
+    }
+    if (u.pathname === '/unbounded.m3u8') {
+      const m3u8 = ['#EXTM3U', '#EXTINF:10.0,', '/seg0.ts', '#EXTINF:10.0,', '/seg1.ts', '#EXT-X-ENDLIST'].join('\n')
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
+      res.end(m3u8)
+      return
+    }
+    const file = u.searchParams.get('r_file') || u.pathname.slice(1)
+    const buf = (file === 'media-0.ts' || file === 'seg0.ts') ? seg0 : (file === 'media-1.ts' || file === 'seg1.ts') ? seg1 : null
+    if (!buf) { res.writeHead(404); res.end(); return }
+    const m = /^bytes=(\d+)-(\d*)$/i.exec(String(req.headers.range || ''))
+    if (m) {
+      const s = Number(m[1])
+      const e = m[2] ? Math.min(buf.length - 1, Number(m[2])) : (buf.length - 1)
+      res.writeHead(206, {
+        'content-type': 'video/mp2t',
+        'content-range': `bytes ${s}-${e}/${buf.length}`,
+        'content-length': String(e - s + 1)
+      })
+      res.end(buf.subarray(s, e + 1))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'video/mp2t', 'content-length': String(buf.length) })
+    res.end(buf)
+  })
+  await new Promise(resolve => cdn.listen(0, '127.0.0.1', resolve))
+  t.after(() => cdn.close())
+  const cdnOrigin = `http://127.0.0.1:${cdn.address().port}`
+
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-rumble-hls-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const ubitInfo = async (url) => ({
+    id: 'v7rumble',
+    site: 'rumble',
+    title: 'Rumble HLS Test',
+    author: 'Creator',
+    duration: 20,
+    webpageURL: url,
+    formats: [
+      { id: 'hls-720p', ext: 'mp4', proto: 'hls', height: 720, vcodec: 'avc1', acodec: 'mp4a', url: `${cdnOrigin}/ranged.m3u8` },
+      { id: 'hls-360p', ext: 'mp4', proto: 'hls', height: 360, vcodec: 'avc1', acodec: 'mp4a', url: `${cdnOrigin}/unbounded.m3u8` }
+    ]
+  })
+  const discover = createDiscover({ storage: dir, fetchBytes: async () => ({ status: 404, headers: {}, body: b4a.from('') }), ubitInfo, allowPrivateUrls: true })
+  const srv = createApi({ node: null, discover, fallbackStatus: { peers: 0 } })
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => srv.close(resolve)))
+  const base = `http://127.0.0.1:${srv.address().port}`
+
+  const watchRes = await fetch(`${base}/v1/discover/watch`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ url: 'https://rumble.com/v7rumble-hls-test.html' })
+  })
+  assert.equal(watchRes.status, 200)
+  const watch = await watchRes.json()
+  const q720 = watch.qualities.find(q => q.height === 720)
+  const q360 = watch.qualities.find(q => q.height === 360)
+  assert.ok(q720 && q360, 'registers both HLS qualities')
+
+  // HEAD on ranged VOD playlist reports full virtual MPEG-TS length
+  const head = await fetch(`${base}${q720.streamUrl}`, { method: 'HEAD' })
+  assert.equal(head.status, 200)
+  assert.equal(head.headers.get('content-type'), 'video/mp2t')
+  assert.equal(Number(head.headers.get('content-length')), 752)
+
+  // Cross-segment Range spans end of seg0 and start of seg1 seamlessly
+  const span = await fetch(`${base}${q720.streamUrl}`, { headers: { Range: 'bytes=188-563' } })
+  assert.equal(span.status, 206)
+  assert.equal(span.headers.get('content-range'), 'bytes 188-563/752')
+  const spanBuf = b4a.from(await span.arrayBuffer())
+  assert.equal(spanBuf.length, 376)
+  assert.equal(spanBuf[0], 0x47, 'first packet sync from seg0')
+  assert.equal(spanBuf[1], 0x41, 'payload byte from seg0')
+  assert.equal(spanBuf[188], 0x47, 'second packet sync from seg1')
+  assert.equal(spanBuf[189], 0x42, 'payload byte from seg1')
+
+  // Unbounded playlist streams concatenated segments
+  const unb = await fetch(`${base}${q360.streamUrl}`)
+  assert.equal(unb.status, 200)
+  assert.equal(unb.headers.get('content-type'), 'video/mp2t')
+  const unbBuf = b4a.from(await unb.arrayBuffer())
+  assert.equal(unbBuf.length, 752)
+  assert.equal(unbBuf[1], 0x41)
+  assert.equal(unbBuf[377], 0x42)
+})

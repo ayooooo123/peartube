@@ -3,9 +3,11 @@
 // so `NativePlayer` (`oxideav-mpegts`) can play and seek HLS VOD streams over `/v1/discover/stream/:token`.
 
 import b4a from 'b4a'
-import { openUpstreamStream } from './external/http-client.js'
+import { createGuardedHttpsAgent, openUpstreamStream } from './external/http-client.js'
 
 const MAX_PARTIAL_BYTES = 4 * 1024 * 1024
+const CACHE_BLOCK_SIZE = 256 * 1024
+const MAX_CACHE_BLOCKS = 32
 const RETRY_DELAYS_MS = [200, 600, 1400]
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -86,75 +88,221 @@ function parseClientRange (header, total) {
   return end >= start ? [start, end] : null
 }
 
-async function fetchText (url, headers, allowPrivate) {
-  const { status, stream } = await openUpstreamStream(url, { headers, allowPrivate, timeoutMs: 15_000 })
+function waitDrainOrClose (res) {
+  return new Promise(resolve => {
+    const done = () => {
+      res.removeListener?.('drain', done)
+      res.removeListener?.('close', done)
+      resolve()
+    }
+    res.once('drain', done)
+    res.once('close', done)
+  })
+}
+
+function makeAbortHook (res) {
+  return fn => {
+    if (res.destroyed) { fn(); return null }
+    res.once('close', fn)
+    return () => res.removeListener?.('close', fn)
+  }
+}
+
+async function fetchText (url, headers, allowPrivate, agent = false) {
+  const { status, req: upReq, res: stream } = await openUpstreamStream(url, { headers, allowPrivate, agent, timeoutMs: 15_000 })
+  if (status < 200 || status >= 300) {
+    stream?.resume?.()
+    upReq?.destroy?.()
+    throw Object.assign(new Error(`HLS playlist returned HTTP ${status}`), { status: 502 })
+  }
   const chunks = []
   let bytes = 0
-  for await (const chunk of stream) {
-    bytes += chunk.length
-    if (bytes > 4 * 1024 * 1024) { stream.destroy(); throw Object.assign(new Error('HLS playlist too large'), { status: 502 }) }
-    chunks.push(chunk)
+  try {
+    for await (const raw of stream) {
+      const chunk = typeof raw === 'string' ? b4a.from(raw) : raw
+      bytes += chunk.length
+      if (bytes > 4 * 1024 * 1024) {
+        stream.destroy?.()
+        upReq?.destroy?.()
+        throw Object.assign(new Error('HLS playlist too large'), { status: 502 })
+      }
+      chunks.push(chunk)
+    }
+  } catch (err) {
+    stream?.destroy?.()
+    upReq?.destroy?.()
+    throw err
   }
-  if (status < 200 || status >= 300) throw Object.assign(new Error(`HLS playlist returned HTTP ${status}`), { status: 502 })
   return b4a.toString(b4a.concat(chunks), 'utf8')
 }
 
-async function drainSliceStream (stream, res, skipBytes, startCursor, segEnd) {
-  let skip = skipBytes, cursor = startCursor
-  for await (const rawChunk of stream) {
-    if (res.destroyed) { stream.destroy(); return cursor }
-    let chunk = rawChunk
-    if (skip > 0) {
-      if (chunk.length <= skip) { skip -= chunk.length; continue }
-      chunk = chunk.subarray(skip)
-      skip = 0
-    }
-    const want = segEnd - cursor + 1
-    if (chunk.length > want) chunk = chunk.subarray(0, want)
-    cursor += chunk.length
-    if (!res.write(chunk)) await new Promise(resolve => res.once('drain', resolve))
-    if (cursor > segEnd) { stream.destroy(); break }
+function findSegmentIndex (segments, offset) {
+  let lo = 0, hi = segments.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    const seg = segments[mid]
+    if (offset < seg.offset) hi = mid - 1
+    else if (offset >= seg.offset + seg.size) lo = mid + 1
+    else return mid
   }
-  return cursor
+  return -1
 }
 
-async function pipeSegmentRange (seg, segStart, segEnd, opts, res) {
-  let cursor = segStart, retry = 0
-  while (cursor <= segEnd && !res.destroyed) {
-    const upStart = seg.upstreamOffset + cursor
-    const upEnd = seg.upstreamOffset + segEnd
-    try {
-      const { status, stream } = await openUpstreamStream(seg.url, {
-        headers: { ...opts.headers, Range: `bytes=${upStart}-${upEnd}` },
-        allowPrivate: opts.allowPrivate,
-        timeoutMs: 20_000
-      })
-      if (status !== 206 && status !== 200) { stream.destroy(); throw new Error(`HLS segment HTTP ${status}`) }
-      cursor = await drainSliceStream(stream, res, status === 200 ? upStart : 0, cursor, segEnd)
-    } catch {
-      if (retry >= RETRY_DELAYS_MS.length) {
-        if (!res.destroyed) res.destroy()
-        return false
-      }
-      await sleep(RETRY_DELAYS_MS[retry++])
-    }
+async function fetchVirtualRange (segments, vStart, vEnd, opts) {
+  const parts = []
+  let idx = findSegmentIndex(segments, vStart)
+  for (; idx >= 0 && idx < segments.length; idx++) {
+    const seg = segments[idx]
+    if (seg.offset > vEnd) break
+    const segStart = Math.max(0, vStart - seg.offset)
+    const segEnd = Math.min(seg.size - 1, vEnd - seg.offset)
+    const buf = await fetchRangeBytes(seg.url, seg.upstreamOffset + segStart, seg.upstreamOffset + segEnd, {
+      headers: opts.headers,
+      allowPrivate: opts.allowPrivate,
+      agent: opts.agent || false,
+      timeoutMs: 20_000
+    })
+    parts.push(buf)
   }
-  return !res.destroyed
+  return parts.length === 1 ? parts[0] : b4a.concat(parts)
 }
 
 async function serveUnbounded (segments, opts, req, res, cors) {
   res.writeHead(200, { ...cors, 'content-type': 'video/mp2t' })
   if (req.method === 'HEAD') { res.end(); return }
+  const onAbort = makeAbortHook(res)
   for (const seg of segments) {
     if (res.destroyed) return
-    const { status, stream } = await openUpstreamStream(seg.url, { headers: opts.headers, allowPrivate: opts.allowPrivate, timeoutMs: 20_000 })
-    if (status < 200 || status >= 300) { stream.destroy(); break }
-    for await (const chunk of stream) {
-      if (res.destroyed) { stream.destroy(); return }
-      if (!res.write(chunk)) await new Promise(resolve => res.once('drain', resolve))
+    const { status, req: upReq, res: stream } = await openUpstreamStream(seg.url, {
+      headers: opts.headers,
+      allowPrivate: opts.allowPrivate,
+      agent: opts.agent || false,
+      onAbort,
+      timeoutMs: 20_000
+    })
+    if (status < 200 || status >= 300) { stream?.resume?.(); upReq?.destroy?.(); break }
+    const onClose = () => { stream.destroy?.(); upReq?.destroy?.() }
+    res.once('close', onClose)
+    try {
+      for await (const raw of stream) {
+        if (res.destroyed) { onClose(); return }
+        const chunk = typeof raw === 'string' ? b4a.from(raw) : raw
+        if (!res.write(chunk)) await waitDrainOrClose(res)
+      }
+    } finally {
+      res.removeListener?.('close', onClose)
     }
   }
   if (!res.destroyed) res.end()
+}
+
+function audioTrackScore (f) {
+  let score = 0
+  const track = f?.audioTrack
+  const trackId = String(track?.id || '').toLowerCase()
+  const display = String(track?.displayName || f?.formatNote || f?.note || '').toLowerCase()
+  const lang = String(f?.lang || f?.language || '').toLowerCase()
+  if (track?.audioIsDefault === true || f?.isDefault === true) score += 1000
+  if (/\boriginal\b|\borig\b/.test(display) || /orig/.test(lang) || trackId.endsWith('.4')) score += 500
+  if (/\bdubbed\b|\bdescriptive\b/.test(display)) score -= 400
+  else if (track?.audioIsDefault === false && !trackId.endsWith('.4') && !/\boriginal\b/.test(display)) score -= 250
+  if (!track && !lang) score += 200
+  if (/^en\b/.test(lang) || /^en\b/.test(trackId) || /\benglish\b/.test(display)) score += 100
+  return score
+}
+
+function describeStreamEntry (entry, token) {
+  if (!entry) return null
+  const streamUrl = `/v1/discover/stream/${token}`
+  if (entry.kind === 'virtual-webm') {
+    return { streamUrl, container: 'webm', video: 'vp9', audio: 'opus', height: Number(entry.height) || 0, hls: false, contentType: 'video/webm' }
+  }
+  if (entry.kind === 'hls-ts') {
+    return { url: entry.directUrl || entry.playlistUrl || streamUrl, streamUrl, container: 'ts', video: 'h264', audio: 'aac', height: Number(entry.height) || 0, hls: true, contentType: 'application/x-mpegURL' }
+  }
+  const ct = String(entry.contentType || 'video/mp4').toLowerCase()
+  const isAudio = ct.startsWith('audio/'), isWebm = ct.includes('webm')
+  let video = isWebm ? 'vp9' : 'h264'
+  if (isAudio) video = 'none'
+  return { url: entry.directUrl || entry.resolved?.url || streamUrl, streamUrl, container: isWebm ? 'webm' : 'mp4', video, audio: isWebm ? 'opus' : 'aac', height: Number(entry.height) || 0, hls: false, contentType: entry.contentType || 'video/mp4' }
+}
+
+function buildRangeRequestTarget (rawUrl, start, end) {
+  try {
+    const u = new URL(rawUrl)
+    if (u.hostname.endsWith('.googlevideo.com') && u.pathname.includes('/videoplayback')) {
+      u.searchParams.set('range', `${start}-${end}`)
+      return { url: u.toString(), useQueryRange: true }
+    }
+  } catch (err) {
+    void err
+  }
+  return { url: rawUrl, useQueryRange: false }
+}
+
+function readStreamChunks (up, needBytes, onAbort = null) {
+  return new Promise(resolve => {
+    const parts = []
+    let got = 0, err = null, settled = false
+    const finish = () => { if (!settled) { settled = true; if (unsub) unsub(); resolve({ buf: b4a.concat(parts), got, err }) } }
+    const unsub = typeof onAbort === 'function' ? onAbort(() => { err = Object.assign(new Error('Aborted'), { aborted: true }); up.req?.destroy?.(); finish() }) : null
+    up.res.on('data', chunk => {
+      if (settled) return
+      const take = Math.min(chunk.byteLength, needBytes - got)
+      if (take > 0) { parts.push(take === chunk.byteLength ? chunk : chunk.subarray(0, take)); got += take }
+      if (got >= needBytes) { up.req?.destroy?.(); finish() }
+    })
+    up.res.once('error', e => { err = e; finish() })
+    up.res.once('end', finish)
+    up.res.once('close', finish)
+  })
+}
+
+async function fetchRangeBytes (getUrl, start, end, { headers = {}, allowPrivate = false, openStream = openUpstreamStream, refresh = null, agent = false, onAbort = null, timeoutMs = 15_000 } = {}) {
+  const expected = end - start + 1, out = []
+  const refreshSt = new Set([401, 403, 404, 410]), retrySt = new Set([408, 425, 429, 500, 502, 503, 504])
+  let cursor = start, attempt = 0, refreshed = false
+  while (cursor <= end) {
+    const { url, useQueryRange } = buildRangeRequestTarget(typeof getUrl === 'function' ? getUrl() : getUrl, cursor, end)
+    const reqHeaders = useQueryRange ? { ...headers } : { ...headers, range: `bytes=${cursor}-${end}` }
+    let up
+    try { up = await openStream(url, { method: 'GET', headers: reqHeaders, allowPrivate, timeoutMs, agent, onAbort }) }
+    catch (err) {
+      if (err?.aborted) throw err
+      if (attempt < RETRY_DELAYS_MS.length) { await sleep(RETRY_DELAYS_MS[attempt++]); continue }
+      throw err
+    }
+    if (refreshSt.has(up.status) && refresh && !refreshed) { up.res?.resume?.(); up.req?.destroy?.(); refreshed = true; await refresh(); continue }
+    if (retrySt.has(up.status) && attempt < RETRY_DELAYS_MS.length) { up.res?.resume?.(); up.req?.destroy?.(); await sleep(RETRY_DELAYS_MS[attempt++]); continue }
+    if (up.status < 200 || up.status >= 300 || (cursor > 0 && !useQueryRange && up.status === 200)) {
+      up.res?.resume?.(); up.req?.destroy?.()
+      if (cursor > 0 && !useQueryRange && up.status === 200 && attempt < RETRY_DELAYS_MS.length) { await sleep(RETRY_DELAYS_MS[attempt++]); continue }
+      throw Object.assign(new Error(`Upstream answered HTTP ${up.status}`), { status: up.status })
+    }
+    const { buf, got, err } = await readStreamChunks(up, end - cursor + 1, onAbort)
+    if (err?.aborted) throw err
+    if (got > 0) { out.push(buf); cursor += got }
+    if (cursor > end) break
+    if (attempt < RETRY_DELAYS_MS.length) { await sleep(RETRY_DELAYS_MS[attempt++]); continue }
+    throw err || new Error(`Upstream truncated (${cursor - start}/${expected} bytes)`)
+  }
+  return b4a.concat(out)
+}
+
+function pickPreferredAudio (list) {
+  if (!Array.isArray(list) || !list.length) return null
+  let best = list[0]
+  let bestScore = audioTrackScore(best)
+  let bestBr = Number(best?.averageBitrate || best?.bitrate || best?.tbr) || 0
+  for (let i = 1; i < list.length; i++) {
+    const cur = list[i]
+    const sc = audioTrackScore(cur)
+    const br = Number(cur?.averageBitrate || cur?.bitrate || cur?.tbr) || 0
+    if (sc > bestScore || (sc === bestScore && br > bestBr)) {
+      best = cur; bestScore = sc; bestBr = br
+    }
+  }
+  return best
 }
 
 function buildUbitQualities (info, registerStream, qualityLabelFor) {
@@ -165,12 +313,14 @@ function buildUbitQualities (info, registerStream, qualityLabelFor) {
   const directMuxed = rawFormats.filter(f => f?.url && !isTimeline(f) && !isHls(f) && f.vcodec !== 'none' && f.acodec !== 'none').sort(byHeight)
   const hlsMuxed = rawFormats.filter(f => f?.url && !isTimeline(f) && isHls(f) && f.vcodec !== 'none' && f.acodec !== 'none').sort(byHeight)
   const audioFmts = rawFormats.filter(f => f?.url && !isTimeline(f) && !isHls(f) && f.vcodec === 'none' && f.acodec !== 'none')
-    .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))
-  const webmAudio = audioFmts.find(f => f.ext === 'webm' && Number(f.filesize) > 0)
+    .sort((a, b) => (audioTrackScore(b) - audioTrackScore(a)) || ((Number(b.bitrate) || 0) - (Number(a.bitrate) || 0)))
+  const webmAudio = pickPreferredAudio(audioFmts.filter(f => f.ext === 'webm' && Number(f.filesize) > 0))
   const webmVideos = webmAudio
     ? rawFormats.filter(f => f?.url && !isTimeline(f) && !isHls(f) && f.ext === 'webm' && f.vcodec !== 'none' && f.acodec === 'none' && Number(f.filesize) > 0 && Number(f.height) > 0).sort(byHeight)
     : []
   const seen = new Set()
+  const seenMp4 = new Set()
+  const seenHls = new Set()
   const qualities = []
   for (const f of webmVideos) {
     const h = Number(f.height) || 0
@@ -181,39 +331,54 @@ function buildUbitQualities (info, registerStream, qualityLabelFor) {
       streamUrl: registerStream({
         kind: 'virtual-webm', videoId: String(info.id || ''), videoItag: Number(f.id) || 0, audioItag: Number(webmAudio.id) || 0,
         videoUrl: f.url, videoSize: Number(f.filesize), videoIndexEnd: 0,
-        audioUrl: webmAudio.url, audioSize: Number(webmAudio.filesize), audioIndexEnd: 0, chapters: [], headers: {}
+        audioUrl: webmAudio.url, audioSize: Number(webmAudio.filesize), audioIndexEnd: 0, chapters: [], headers: {},
+        height: h
       })
     })
   }
   for (const f of directMuxed) {
     const h = Number(f.height) || 720
-    if (seen.has(h)) continue
-    seen.add(h)
     const ext = f.ext === 'webm' ? 'webm' : 'mp4'
+    if (ext === 'webm' && seen.has(h)) continue
+    if (ext === 'mp4' && seenMp4.has(h)) continue
+    if (ext === 'mp4') seenMp4.add(h)
+    const id = seen.has(h) ? `${h}p-mp4` : `${h}p`
+    seen.add(h)
     const resolved = { url: f.url, filename: `${info.id || 'video'}.${ext}`, sizeBytes: Number(f.filesize) || 0 }
-    qualities.push({ id: `${h}p`, label: qualityLabelFor(h, Number(f.fps) || 0), height: h, codec: ext, directUrl: f.url, streamUrl: registerStream({ kind: 'http', resolved, contentType: ext === 'webm' ? 'video/webm' : 'video/mp4', headers: {} }) })
+    const codec = ext === 'mp4' ? 'h264+aac' : 'vp9+opus'
+    const label = id.endsWith('-mp4') ? qualityLabelFor(h, Number(f.fps) || 0, 'MP4') : qualityLabelFor(h, Number(f.fps) || 0)
+    qualities.push({
+      id, label, height: h, codec, directUrl: f.url,
+      streamUrl: registerStream({ kind: 'http', resolved, contentType: ext === 'webm' ? 'video/webm' : 'video/mp4', headers: {}, height: h, directUrl: f.url })
+    })
   }
   for (const f of hlsMuxed) {
     const h = Number(f.height) || 720
-    if (seen.has(h)) continue
+    if (seenHls.has(h)) continue
+    seenHls.add(h)
+    const id = seen.has(h) ? `${h}p-hls` : `${h}p`
     seen.add(h)
-    qualities.push({ id: `${h}p`, label: qualityLabelFor(h, Number(f.fps) || 0), height: h, codec: 'mpegts', streamUrl: registerStream({ kind: 'hls-ts', playlistUrl: f.url, headers: {} }) })
+    qualities.push({
+      id, label: qualityLabelFor(h, Number(f.fps) || 0), height: h, codec: 'mpegts', directUrl: f.url,
+      streamUrl: registerStream({ kind: 'hls-ts', playlistUrl: f.url, headers: {}, height: h, directUrl: f.url })
+    })
   }
   qualities.sort((a, b) => (b.height || 0) - (a.height || 0))
   if (audioFmts[0]) {
-    const m4aHi = audioFmts.find(f => (f.ext === 'm4a' || f.ext === 'mp4') && (Number(f.bitrate) || 0) >= 96_000)
+    const m4aHi = pickPreferredAudio(audioFmts.filter(f => (f.ext === 'm4a' || f.ext === 'mp4') && (Number(f.bitrate) || 0) >= 96_000))
     const af = m4aHi || audioFmts[0]
     const ext = af.ext || 'm4a'
     const resolved = { url: af.url, filename: `${info.id || 'audio'}.${ext}`, sizeBytes: Number(af.filesize) || 0 }
-    qualities.push({ id: 'audio', label: 'Audio only', height: 0, codec: ext, directUrl: af.url, streamUrl: registerStream({ kind: 'http', resolved, contentType: ext === 'webm' ? 'audio/webm' : 'audio/mp4', headers: {} }) })
+    qualities.push({ id: 'audio', label: 'Audio only', height: 0, codec: ext, directUrl: af.url, streamUrl: registerStream({ kind: 'http', resolved, contentType: ext === 'webm' ? 'audio/webm' : 'audio/mp4', headers: {}, directUrl: af.url }) })
   }
   return qualities
 }
 
 async function createHlsTsSession ({ playlistUrl, headers = {}, allowPrivate = false }) {
+  const agent = createGuardedHttpsAgent(allowPrivate)
   let activeUrl = playlistUrl, body = ''
   for (let hop = 0; hop < 2; hop++) {
-    body = await fetchText(activeUrl, headers, allowPrivate)
+    body = await fetchText(activeUrl, headers, allowPrivate, agent)
     if (hop === 0 && body.includes('#EXT-X-STREAM-INF:')) {
       const variant = parseMasterBestVariant(activeUrl, body)
       if (variant) { activeUrl = variant; continue }
@@ -222,7 +387,33 @@ async function createHlsTsSession ({ playlistUrl, headers = {}, allowPrivate = f
   }
   const { segments, totalSize } = parseHlsTsSegments(activeUrl, body)
 
-  const netOpts = { headers, allowPrivate }
+  const netOpts = { headers, allowPrivate, agent }
+  const blockCache = new Map()
+  const inFlight = new Map()
+
+  function getBlock (blockIdx) {
+    if (blockCache.has(blockIdx)) {
+      const hit = blockCache.get(blockIdx)
+      blockCache.delete(blockIdx)
+      blockCache.set(blockIdx, hit)
+      return Promise.resolve(hit)
+    }
+    const existing = inFlight.get(blockIdx)
+    if (existing) return existing
+    const bStart = blockIdx * CACHE_BLOCK_SIZE
+    const bEnd = Math.min(totalSize - 1, bStart + CACHE_BLOCK_SIZE - 1)
+    const p = fetchVirtualRange(segments, bStart, bEnd, netOpts).then(buf => {
+      inFlight.delete(blockIdx)
+      blockCache.set(blockIdx, buf)
+      while (blockCache.size > MAX_CACHE_BLOCKS) blockCache.delete(blockCache.keys().next().value)
+      return buf
+    }, err => {
+      inFlight.delete(blockIdx)
+      throw err
+    })
+    inFlight.set(blockIdx, p)
+    return p
+  }
 
   async function serve (req, res, cors = {}) {
     if (totalSize === 0) return serveUnbounded(segments, netOpts, req, res, cors)
@@ -236,12 +427,26 @@ async function createHlsTsSession ({ playlistUrl, headers = {}, allowPrivate = f
     if (status === 206) outHeaders['content-range'] = `bytes ${start}-${end}/${totalSize}`
     res.writeHead(status, outHeaders)
     if (req.method === 'HEAD') { res.end(); return }
-    let idx = segments.findIndex(seg => seg.offset + seg.size > start)
-    for (; idx >= 0 && idx < segments.length; idx++) {
-      const seg = segments[idx]
-      if (seg.offset > end || res.destroyed) break
-      const ok = await pipeSegmentRange(seg, Math.max(0, start - seg.offset), Math.min(seg.size - 1, end - seg.offset), netOpts, res)
-      if (!ok) return
+    let cursor = start
+    while (cursor <= end && !res.destroyed) {
+      const blkIdx = Math.floor(cursor / CACHE_BLOCK_SIZE)
+      const blkStart = blkIdx * CACHE_BLOCK_SIZE
+      const nextStart = (blkIdx + 1) * CACHE_BLOCK_SIZE
+      if (nextStart < totalSize && end - start + 1 >= CACHE_BLOCK_SIZE && !blockCache.has(blkIdx + 1) && !inFlight.has(blkIdx + 1)) {
+        getBlock(blkIdx + 1).catch(() => {})
+      }
+      let blk
+      try { blk = await getBlock(blkIdx) } catch {
+        if (!res.destroyed) res.destroy()
+        return
+      }
+      if (res.destroyed) return
+      const sliceStart = cursor - blkStart
+      const sliceEnd = Math.min(blk.byteLength - 1, end - blkStart)
+      if (sliceEnd < sliceStart) { if (!res.destroyed) res.destroy(); return }
+      const chunk = sliceStart === 0 && sliceEnd === blk.byteLength - 1 ? blk : blk.subarray(sliceStart, sliceEnd + 1)
+      cursor += chunk.byteLength
+      if (!res.write(chunk)) await waitDrainOrClose(res)
     }
     if (!res.destroyed) res.end()
   }
@@ -249,4 +454,4 @@ async function createHlsTsSession ({ playlistUrl, headers = {}, allowPrivate = f
   return { segments, totalSize, serve }
 }
 
-export { buildUbitQualities, createHlsTsSession, parseHlsTsSegments }
+export { audioTrackScore, buildRangeRequestTarget, buildUbitQualities, createHlsTsSession, describeStreamEntry, fetchRangeBytes, parseHlsTsSegments, pickPreferredAudio }

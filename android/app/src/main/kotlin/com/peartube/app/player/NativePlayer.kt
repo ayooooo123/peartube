@@ -28,6 +28,7 @@ object NativePlayer {
     @JvmStatic external fun selectSubtitle(handle: Long, stream: Int)
     @JvmStatic external fun suspend(handle: Long)
     @JvmStatic external fun resume(handle: Long)
+    @JvmStatic external fun setBackgroundAudio(handle: Long, enabled: Boolean)
     @JvmStatic external fun state(handle: Long): String
 
     /** Admits a surface for [role] (1 video, 2 subtitles); returns its registration id. */

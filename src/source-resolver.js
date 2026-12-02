@@ -10,7 +10,7 @@ export function normalizeContainer (raw, url = '', hls = false) {
   const s = String(raw || '').trim().toLowerCase()
   if (s === 'mp4' || s === 'm4v' || s === 'm4a' || s === 'video/mp4' || s === 'audio/mp4') return 'mp4'
   if (s === 'webm' || s === 'video/webm' || s === 'audio/webm') return 'webm'
-  if (s === 'ts' || s === 'm2ts' || s === 'mp2t' || s === 'mpegts' || s === 'video/mp2t') return 'ts'
+  if (s === 'ts' || s === 'm2ts' || s === 'mp2t' || s === 'mpegts' || s === 'video/mp2t' || s === 'hls' || s === 'm3u8') return 'ts'
   if (s === 'mkv' || s === 'matroska' || s === 'video/x-matroska') return 'mkv'
   if (s === 'mov' || s === 'video/quicktime') return 'mov'
   if (s === 'avi' || s === 'video/x-msvideo') return 'avi'
@@ -167,21 +167,21 @@ function normalizeSingleFormat (f, preferRelayUrl = false) {
   if (container === 'unknown' && shorthand?.container) container = shorthand.container
 
   let video = 'none'
-  if (f.vcodec !== undefined) video = normalizeVideoCodec(f.vcodec)
-  else if (f.video !== undefined) video = normalizeVideoCodec(f.video)
+  if (f.vcodec !== undefined && f.vcodec !== '') video = normalizeVideoCodec(f.vcodec)
+  else if (f.video !== undefined && f.video !== '') video = normalizeVideoCodec(f.video)
   else if (mimeInfo.video) video = mimeInfo.video
   else if (shorthand?.video) video = shorthand.video
   else if (!mimeInfo.isAudioMime && Number(f.height) > 0) video = normalizeVideoCodec(f.codec)
 
   let audio = 'none'
-  if (f.acodec !== undefined) audio = normalizeAudioCodec(f.acodec)
-  else if (f.audio !== undefined) audio = normalizeAudioCodec(f.audio)
-  else if (f.audioCodec !== undefined) audio = normalizeAudioCodec(f.audioCodec)
+  if (f.acodec !== undefined && f.acodec !== '') audio = normalizeAudioCodec(f.acodec)
+  else if (f.audio !== undefined && f.audio !== '') audio = normalizeAudioCodec(f.audio)
+  else if (f.audioCodec !== undefined && f.audioCodec !== '') audio = normalizeAudioCodec(f.audioCodec)
   else if (mimeInfo.audio) audio = mimeInfo.audio
   else if (shorthand?.audio) audio = shorthand.audio
 
   // If a raw format gave a video container without explicit codec strings (e.g. direct URL or simple metadata).
-  if (f.vcodec === undefined && f.acodec === undefined && f.video === undefined && f.audio === undefined && !mimeInfo.video && !mimeInfo.audio && !shorthand) {
+  if (!f.vcodec && !f.acodec && !f.video && !f.audio && !mimeInfo.video && !mimeInfo.audio && !shorthand) {
     const hints = inferCodecsFromFilename(url)
     if (mimeInfo.isAudioMime || url.toLowerCase().endsWith('.m4a')) {
       video = 'none'

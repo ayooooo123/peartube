@@ -204,6 +204,14 @@ export function createChromecastController ({
     if (!rawUrl) throw Object.assign(new Error('url, mediaUrl, key, or formats is required'), { status: 400 })
 
     const explicitMeta = Boolean(payload.media || payload.container || payload.video || payload.audio || payload.contentType)
+    if (!explicitMeta) {
+      const tokMatch = /\/v1\/discover\/stream\/([0-9a-f]{48})\b/i.exec(rawUrl)
+      const tm = tokMatch ? getDiscover()?.describeStreamToken?.(tokMatch[1]) : null
+      if (tm) {
+        const url = makeLanUrl(tm.hls && tm.url ? tm.url : rawUrl, lanHost, apiPort)
+        return { descriptor: { ...tm, url }, title: String(payload.title || 'PearTube Stream'), preferRelayUrl: false }
+      }
+    }
     if (explicitMeta || isDirectMediaUrl(rawUrl)) {
       return {
         descriptor: {

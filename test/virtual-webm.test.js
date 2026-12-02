@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import b4a from 'b4a'
+import * as virtualWebm from '../src/virtual-webm.js'
 import {
   buildVirtualWebmLayout,
   createVirtualWebmSession,
@@ -263,4 +264,43 @@ test('createVirtualWebmSession recovers from mid-slice upstream drop and 403 URL
   assert.ok(buf.includes(b4a.from([0x81, 0x00, 0x00, 0x80, 0x33, 0x33])))
   assert.ok(buf.includes(b4a.from([0x81, 0x00, 0x00, 0x80, 0x44, 0x44])))
   assert.ok(buf.includes(b4a.from([0x82, 0x00, 0x00, 0x80, 0xcc, 0xcc])))
+})
+
+test('buildVirtualWebmLayout aligns CuePoints to covering audio clusters and buildRangeRequestTarget uses query range for googlevideo', () => {
+  const video = makeSyntheticWebm({
+    codecId: 'V_VP9',
+    trackUid: 3001,
+    clusters: [
+      { time: 0, payloadByte: 0x11 },
+      { time: 5000, payloadByte: 0x22 },
+      { time: 10000, payloadByte: 0x33 },
+      { time: 15000, payloadByte: 0x44 }
+    ]
+  })
+  const audio = makeSyntheticWebm({
+    codecId: 'A_OPUS',
+    trackUid: 3002,
+    clusters: [
+      { time: 0, payloadByte: 0xaa },
+      { time: 10000, payloadByte: 0xbb }
+    ]
+  })
+  const layout = buildVirtualWebmLayout({
+    videoParsed: parseWebmInitAndCues(video.full.subarray(0, video.indexEnd + 1), video.full.byteLength),
+    audioParsed: parseWebmInitAndCues(audio.full.subarray(0, audio.indexEnd + 1), audio.full.byteLength)
+  })
+  const parsedOut = parseWebmInitAndCues(layout.headerBuf, layout.totalBytes)
+  const audio0 = layout.segments.find(s => s.kind === 'audio' && s.time === 0)
+  const audio10 = layout.segments.find(s => s.kind === 'audio' && s.time === 10000)
+  // Cues at 0 and 5000 land on audio@0; cues at 10000 and 15000 land on audio@10000 (never skipping covering audio)
+  assert.equal(parsedOut.clusters[0].start, audio0.virtStart)
+  assert.equal(parsedOut.clusters[1].start, audio10.virtStart)
+
+  assert.equal(typeof virtualWebm.buildRangeRequestTarget, 'function')
+  const gv = virtualWebm.buildRangeRequestTarget('https://rr3---sn-ab5l6nzy.googlevideo.com/videoplayback?expire=999&itag=248', 1024, 4095)
+  assert.equal(gv.useQueryRange, true)
+  assert.ok(gv.url.includes('range=1024-4095'))
+  const local = virtualWebm.buildRangeRequestTarget('http://127.0.0.1:8174/video.webm', 1024, 4095)
+  assert.equal(local.useQueryRange, false)
+  assert.equal(local.url, 'http://127.0.0.1:8174/video.webm')
 })

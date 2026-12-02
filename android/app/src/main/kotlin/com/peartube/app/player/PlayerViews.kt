@@ -9,6 +9,7 @@ import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import android.view.Choreographer
@@ -65,6 +66,21 @@ class PlayerHost(private val activity: Activity) {
     private var readPosition = Long.MIN_VALUE
     // Bumped whenever the picture changes, so a read-back of the last one is dropped.
     private var generation = 0
+    private var backgroundAudio = false
+    private var backgroundAudioListener: ((Boolean) -> Unit)? = null
+
+    /** Observes whether the video surface is absent in background audio mode; fires immediately with current state. */
+    fun setBackgroundAudioListener(listener: ((Boolean) -> Unit)?) {
+        backgroundAudioListener = listener
+        listener?.invoke(backgroundAudio)
+    }
+
+    internal fun setBackgroundAudio(enabled: Boolean) {
+        if (backgroundAudio != enabled) {
+            backgroundAudio = enabled
+            backgroundAudioListener?.invoke(enabled)
+        }
+    }
 
     /** Requests fresh views; old ones stay attached until native retirement is proved. */
     fun open() {
@@ -72,6 +88,10 @@ class PlayerHost(private val activity: Activity) {
         wanted = true
         aspect = 0f
         frameRate = 0f
+        val interactive = runCatching {
+            activity.getSystemService(PowerManager::class.java)?.isInteractive != false
+        }.getOrDefault(true)
+        setBackgroundAudio(!interactive)
         forgetPicture()
         beginRetirement()
         advance()
@@ -220,6 +240,7 @@ class PlayerHost(private val activity: Activity) {
     fun close() {
         wanted = false
         hasFrame = false
+        setBackgroundAudio(false)
         stopVsyncSampling()
         restoreDisplayMode()
         beginRetirement()
@@ -285,8 +306,8 @@ class PlayerHost(private val activity: Activity) {
 private class PlayerViews(activity: Activity, host: PlayerHost, private val handler: Handler) {
     private val root = FrameLayout(activity)
     private val video = SurfaceView(activity)
-    private val videoCallback = SurfaceCallback(host, handler, 1)
-    private val subtitleCallback = SurfaceCallback(host, handler, 2)
+    private val videoCallback = SurfaceCallback(activity, host, handler, 1)
+    private val subtitleCallback = SurfaceCallback(activity, host, handler, 2)
 
     // The slot's size, the picture's width over its height (0: unknown, fill the slot), and
     // the part of the frame that is picture rather than encoded bars (null: all of it).
@@ -443,6 +464,7 @@ private class PlayerViews(activity: Activity, host: PlayerHost, private val hand
 private val FULL_FRAME = Crop(0f, 0f, 1f, 1f)
 
 private class SurfaceCallback(
+    private val activity: Activity,
     private val host: PlayerHost,
     private val handler: Handler,
     private val role: Int,
@@ -458,6 +480,20 @@ private class SurfaceCallback(
     private var admissionError = "Player Surface is unavailable"
     private var desiredFps = 0f
     private val retry = Runnable { admit() }
+    private val bgFallbackCheck = Runnable {
+        if (role == 1 && !closed && holder == null && bindingId == 0L) {
+            host.setBackgroundAudio(true)
+        }
+    }
+
+    init {
+        if (role == 1) {
+            val interactive = runCatching {
+                activity.getSystemService(PowerManager::class.java)?.isInteractive != false
+            }.getOrDefault(true)
+            handler.postDelayed(bgFallbackCheck, if (interactive) 250L else 0L)
+        }
+    }
 
     fun setDesiredFrameRate(fps: Float) {
         desiredFps = fps
@@ -478,6 +514,7 @@ private class SurfaceCallback(
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         if (closed) return
+        handler.removeCallbacks(bgFallbackCheck)
         this.holder = holder
         applySurfaceFrameRate()
         admissionDeadline = 0L
@@ -490,6 +527,11 @@ private class SurfaceCallback(
         if (this.holder !== holder) return
         this.holder = null
         handler.removeCallbacks(retry)
+        // Switch the native player into background audio-only drain mode BEFORE retiring the
+        // SurfaceView so MediaCodec releases cleanly while AAudio plays with zero buffering.
+        if (role == 1 && !closed) {
+            host.setBackgroundAudio(true)
+        }
         retire(abandonReceipt = false, forced = true)
     }
 
@@ -497,7 +539,7 @@ private class SurfaceCallback(
         handler.removeCallbacks(retry)
         val source = holder ?: return
         if (closed) return
-        if (retiring && retirementStatus() != 1) {
+        if (retiring && viewRetirementStatus() != 1) {
             if (!cleanupReported && SystemClock.uptimeMillis() >= cleanupDeadline) {
                 cleanupReported = true
                 host.failure("Previous player Surface has not retired")
@@ -519,7 +561,12 @@ private class SurfaceCallback(
                     // else that can throw. Failed binds still own a receipt.
                     bindingId = id
                     val error = NativePlayer.surfaceRegistrationError(id)
-                    if (error == null) return
+                    if (error == null) {
+                        if (role == 1) {
+                            host.setBackgroundAudio(false)
+                        }
+                        return
+                    }
                     admissionError = error
                 } else {
                     admissionError = "Player Surface admission returned no registration"
@@ -563,7 +610,7 @@ private class SurfaceCallback(
             val until = SystemClock.uptimeMillis() + RELEASE_WAIT_MS
             while (status == 0 && SystemClock.uptimeMillis() < until) {
                 Thread.sleep(2)
-                status = retirementStatus()
+                status = viewRetirementStatus()
             }
         }
         if (status == 1 || abandonReceipt) {
@@ -575,7 +622,7 @@ private class SurfaceCallback(
         }
     }
 
-    fun retirementStatus(): Int {
+    private fun viewRetirementStatus(): Int {
         if (bindingId == 0L) return 1
         return try {
             val status = NativePlayer.surfaceRetirementStatus(bindingId)
@@ -590,9 +637,12 @@ private class SurfaceCallback(
         }
     }
 
+    fun retirementStatus(): Int = viewRetirementStatus()
+
     fun close(abandonReceipt: Boolean = false) {
         closed = true
         handler.removeCallbacks(retry)
+        handler.removeCallbacks(bgFallbackCheck)
         holder = null
         retire(abandonReceipt)
     }

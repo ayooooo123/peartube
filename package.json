@@ -97,6 +97,9 @@
     "start": "./node_modules/.bin/bare bin/relay.js",
     "test": "node --test --test-force-exit test/*.test.js",
     "lint": "oxlint",
+    "format": "prettier --write",
+    "format:check": "prettier --check",
+    "format:changed": "node scripts/ci/prettier-changed.mjs --base main",
     "tokens:gen": "node scripts/gen-tokens.mjs",
     "tokens:check": "node scripts/gen-tokens.mjs --check",
     "schema": "node spec/build.mjs",
@@ -167,12 +170,15 @@
     "bare-link": "4.4.0",
     "bare-pack": "3.2.0",
     "bare-stow-protocol": "^0.1.0",
-    "oxlint": "1.93.0"
+    "oxlint": "1.93.0",
+    "prettier": "^3.10.1",
+    "prettier-config-holepunch": "^2.0.0"
   },
   "overrides": {
     "sodium-native": "$sodium-native",
     "hypercore": "$hypercore",
     "corestore": "$corestore"
   },
+  "prettier": "prettier-config-holepunch",
   "private": true
 }

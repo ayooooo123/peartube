@@ -6,6 +6,8 @@ import b4a from 'b4a'
 import { createGuardedHttpsAgent, openUpstreamStream } from './external/http-client.js'
 
 const MAX_PARTIAL_BYTES = 4 * 1024 * 1024
+const CACHE_BLOCK_SIZE = 256 * 1024
+const MAX_CACHE_BLOCKS = 32
 const RETRY_DELAYS_MS = [200, 600, 1400]
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -134,67 +136,35 @@ async function fetchText (url, headers, allowPrivate, agent = false) {
   return b4a.toString(b4a.concat(chunks), 'utf8')
 }
 
-async function drainSliceStream (up, res, { skipBytes, startCursor, segEnd, closeEarly }) {
-  const { res: stream, req: upReq } = up
-  let skip = skipBytes, cursor = startCursor
-  const onClose = () => { stream.destroy?.(); upReq?.destroy?.() }
-  res.once('close', onClose)
-  try {
-    for await (const rawChunk of stream) {
-      if (res.destroyed) { onClose(); return cursor }
-      let chunk = typeof rawChunk === 'string' ? b4a.from(rawChunk) : rawChunk
-      if (skip > 0) {
-        if (chunk.length <= skip) { skip -= chunk.length; continue }
-        chunk = chunk.subarray(skip)
-        skip = 0
-      }
-      const want = segEnd - cursor + 1
-      if (chunk.length > want) chunk = chunk.subarray(0, want)
-      cursor += chunk.length
-      if (!res.write(chunk)) await waitDrainOrClose(res)
-      if (cursor > segEnd) {
-        if (closeEarly) onClose()
-        break
-      }
-    }
-  } finally {
-    res.removeListener?.('close', onClose)
+function findSegmentIndex (segments, offset) {
+  let lo = 0, hi = segments.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    const seg = segments[mid]
+    if (offset < seg.offset) hi = mid - 1
+    else if (offset >= seg.offset + seg.size) lo = mid + 1
+    else return mid
   }
-  return cursor
+  return -1
 }
 
-async function pipeSegmentRange (seg, segStart, segEnd, opts, res) {
-  let cursor = segStart, retry = 0
-  const onAbort = makeAbortHook(res)
-  while (cursor <= segEnd && !res.destroyed) {
-    const upStart = seg.upstreamOffset + cursor
-    const upEnd = seg.upstreamOffset + segEnd
-    try {
-      const up = await openUpstreamStream(seg.url, {
-        headers: { ...opts.headers, Range: `bytes=${upStart}-${upEnd}` },
-        allowPrivate: opts.allowPrivate,
-        agent: opts.agent || false,
-        onAbort,
-        timeoutMs: 20_000
-      })
-      if (up.status !== 206 && up.status !== 200) {
-        up.res?.resume?.()
-        up.req?.destroy?.()
-        throw new Error(`HLS segment HTTP ${up.status}`)
-      }
-      const next = await drainSliceStream(up, res, { skipBytes: up.status === 200 ? upStart : 0, startCursor: cursor, segEnd, closeEarly: up.status === 200 })
-      if (next === cursor && cursor <= segEnd && !res.destroyed) throw new Error('HLS segment truncated')
-      cursor = next
-    } catch (err) {
-      if (err?.aborted || res.destroyed) return false
-      if (retry >= RETRY_DELAYS_MS.length) {
-        if (!res.destroyed) res.destroy()
-        return false
-      }
-      await sleep(RETRY_DELAYS_MS[retry++])
-    }
+async function fetchVirtualRange (segments, vStart, vEnd, opts) {
+  const parts = []
+  let idx = findSegmentIndex(segments, vStart)
+  for (; idx >= 0 && idx < segments.length; idx++) {
+    const seg = segments[idx]
+    if (seg.offset > vEnd) break
+    const segStart = Math.max(0, vStart - seg.offset)
+    const segEnd = Math.min(seg.size - 1, vEnd - seg.offset)
+    const buf = await fetchRangeBytes(seg.url, seg.upstreamOffset + segStart, seg.upstreamOffset + segEnd, {
+      headers: opts.headers,
+      allowPrivate: opts.allowPrivate,
+      agent: opts.agent || false,
+      timeoutMs: 20_000
+    })
+    parts.push(buf)
   }
-  return !res.destroyed
+  return parts.length === 1 ? parts[0] : b4a.concat(parts)
 }
 
 async function serveUnbounded (segments, opts, req, res, cors) {
@@ -418,6 +388,32 @@ async function createHlsTsSession ({ playlistUrl, headers = {}, allowPrivate = f
   const { segments, totalSize } = parseHlsTsSegments(activeUrl, body)
 
   const netOpts = { headers, allowPrivate, agent }
+  const blockCache = new Map()
+  const inFlight = new Map()
+
+  function getBlock (blockIdx) {
+    if (blockCache.has(blockIdx)) {
+      const hit = blockCache.get(blockIdx)
+      blockCache.delete(blockIdx)
+      blockCache.set(blockIdx, hit)
+      return Promise.resolve(hit)
+    }
+    const existing = inFlight.get(blockIdx)
+    if (existing) return existing
+    const bStart = blockIdx * CACHE_BLOCK_SIZE
+    const bEnd = Math.min(totalSize - 1, bStart + CACHE_BLOCK_SIZE - 1)
+    const p = fetchVirtualRange(segments, bStart, bEnd, netOpts).then(buf => {
+      inFlight.delete(blockIdx)
+      blockCache.set(blockIdx, buf)
+      while (blockCache.size > MAX_CACHE_BLOCKS) blockCache.delete(blockCache.keys().next().value)
+      return buf
+    }, err => {
+      inFlight.delete(blockIdx)
+      throw err
+    })
+    inFlight.set(blockIdx, p)
+    return p
+  }
 
   async function serve (req, res, cors = {}) {
     if (totalSize === 0) return serveUnbounded(segments, netOpts, req, res, cors)
@@ -431,12 +427,26 @@ async function createHlsTsSession ({ playlistUrl, headers = {}, allowPrivate = f
     if (status === 206) outHeaders['content-range'] = `bytes ${start}-${end}/${totalSize}`
     res.writeHead(status, outHeaders)
     if (req.method === 'HEAD') { res.end(); return }
-    let idx = segments.findIndex(seg => seg.offset + seg.size > start)
-    for (; idx >= 0 && idx < segments.length; idx++) {
-      const seg = segments[idx]
-      if (seg.offset > end || res.destroyed) break
-      const ok = await pipeSegmentRange(seg, Math.max(0, start - seg.offset), Math.min(seg.size - 1, end - seg.offset), netOpts, res)
-      if (!ok) return
+    let cursor = start
+    while (cursor <= end && !res.destroyed) {
+      const blkIdx = Math.floor(cursor / CACHE_BLOCK_SIZE)
+      const blkStart = blkIdx * CACHE_BLOCK_SIZE
+      const nextStart = (blkIdx + 1) * CACHE_BLOCK_SIZE
+      if (nextStart < totalSize && end - start + 1 >= CACHE_BLOCK_SIZE && !blockCache.has(blkIdx + 1) && !inFlight.has(blkIdx + 1)) {
+        getBlock(blkIdx + 1).catch(() => {})
+      }
+      let blk
+      try { blk = await getBlock(blkIdx) } catch {
+        if (!res.destroyed) res.destroy()
+        return
+      }
+      if (res.destroyed) return
+      const sliceStart = cursor - blkStart
+      const sliceEnd = Math.min(blk.byteLength - 1, end - blkStart)
+      if (sliceEnd < sliceStart) { if (!res.destroyed) res.destroy(); return }
+      const chunk = sliceStart === 0 && sliceEnd === blk.byteLength - 1 ? blk : blk.subarray(sliceStart, sliceEnd + 1)
+      cursor += chunk.byteLength
+      if (!res.write(chunk)) await waitDrainOrClose(res)
     }
     if (!res.destroyed) res.end()
   }

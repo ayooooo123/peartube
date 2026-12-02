@@ -1,0 +1,11 @@
+id: ui-no-nonzero-findbox-basis
+valid:
+  - |
+    export const page = `.find-box { flex: 1 1 260px; min-width: 160px; }`
+  - |
+    export const page = `@media (min-width: 701px) and (max-width: 1099px) { .find-box { flex: 1 1 0; min-width: 120px; } }`
+invalid:
+  - |
+    export const page = `@media (min-width: 701px) and (max-width: 1099px) { .bar { flex-wrap: wrap; } .find-box { flex: 1 1 180px; min-width: 120px; } }`
+  - |
+    export const page = `@media (max-width: 860px) { .find-box { flex: 1 1 140px; min-width: 110px; } }`

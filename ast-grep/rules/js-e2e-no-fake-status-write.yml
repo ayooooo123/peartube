@@ -1,0 +1,13 @@
+id: js-e2e-no-fake-status-write
+language: javascript
+severity: error
+message: Do not mutate S.status directly in browser E2E tests; serve status payloads through GET /v1/status instead.
+note: |
+  Writing S.status = ... inside page.evaluate bypasses the real status fetch, polling, and parsing pipeline.
+  Drive status transitions through the test relay's /v1/status response and wait for the real UI redraw.
+  See docs/code-rules.md#js-e2e-no-fake-status-write.
+files:
+  - test/**/*.e2e.js
+rule:
+  kind: template_string
+  regex: \bS\.status\s*=[^=]

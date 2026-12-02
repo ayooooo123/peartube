@@ -1,0 +1,13 @@
+id: ui-no-nonzero-findbox-basis
+language: javascript
+severity: error
+message: "Inside @media (max-width: ...) blocks, .find-box must use flex: 1 1 0 instead of a pixel flex-basis."
+note: |
+  Under flex-wrap: wrap at middle widths, a non-zero pixel flex-basis (such as flex: 1 1 180px or 140px)
+  wraps the top bar before shrinking toward min-width on wider Linux fonts, even when macOS fonts fit.
+  See docs/code-rules.md#ui-no-nonzero-findbox-basis.
+files:
+  - src/ui.js
+rule:
+  kind: string_fragment
+  regex: "@media[^{]*max-width[^{]*\\{[^@]*\\.find-box\\s*\\{[^}]*\\bflex\\s*:\\s*1\\s+1\\s+[1-9]\\d*px"

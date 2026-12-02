@@ -106,6 +106,10 @@ If a match is correct code, put a comment on the line before it: `// ast-grep-ig
 ### Additional machine-checked hygiene and safety rules
 
 - `no-holepunch-private-api` (JS): use documented Holepunch APIs instead of private underscore fields (`._stream`, `._core`, `._dht`, `._swarm`, `._bee`, `._store`, `._mux`).
+- `js-open-upstream-stream-shape` (JS): `openUpstreamStream` returns `{ req, res, status, headers, url }`, never `{ stream }` or `{ body }`; destructuring `stream` silently broke Rumble HLS playback (PR #656).
+- `js-e2e-no-fake-status-write` (JS, `test/**/*.e2e.js`): never mutate `S.status = ...` directly inside browser E2E scripts; serve status responses through `GET /v1/status` so real polling and UI rendering are exercised (PR #654).
+- `ui-no-nonzero-findbox-basis` (JS, `src/ui.js`): `.find-box` must use `flex: 1 1 0; min-width: ...` rather than a non-zero pixel `flex-basis`, so middle-width top bars shrink instead of wrapping on wider Linux fonts (PR #654).
+- `worklet/build.mjs` `assertNodeModulesInsideRoot`: refuses symlinked or out-of-checkout `node_modules` before `bare-pack` runs, preventing out-of-root `file:///.../node_modules/` specifiers that abort Android/iOS/Desktop worklets on boot (PR #656).
 - `no-buffer-alloc-unsafe` (JS): use `Buffer.alloc` / `b4a.alloc` so uninitialized heap bytes do not leak.
 - `js-no-nested-ternary` (JS): use flat `if`/`else` or helper functions instead of nested ternaries.
 - `js-no-empty-catch` (JS): handle or log caught errors, or annotate intentional ignores with `// ast-grep-ignore: js-no-empty-catch -- <reason>`.

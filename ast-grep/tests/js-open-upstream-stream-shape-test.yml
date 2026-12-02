@@ -1,0 +1,15 @@
+id: js-open-upstream-stream-shape
+valid:
+  - |
+    const { res, status, headers } = await openUpstreamStream(url)
+  - |
+    const { req, res, status } = await openUpstreamStream(url, { headers: {} })
+  - |
+    const { stream } = await fetchOtherStream(url)
+invalid:
+  - |
+    const { status, stream } = await openUpstreamStream(url)
+  - |
+    const { stream: upstream } = await openUpstreamStream(url)
+  - |
+    const { body, status } = await openUpstreamStream(url)

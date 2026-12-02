@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
+import { attach as attachStow } from 'bare-stow-protocol'
 import createTestnet from 'hyperdht/testnet.js'
 import { createCastController, receiverKeyPair } from '../src/cast.js'
 import { createNode } from '../src/index.js'
@@ -105,8 +106,9 @@ async function spawnBareWorker (extraEnv = {}) {
   }
 
   const server = createTcpServer(conn => {
-    socket = conn
-    conn.on('data', chunk => {
+    const channel = attachStow(conn)
+    socket = channel
+    channel.on('data', chunk => {
       buf += chunk.toString('utf8')
       for (let idx = buf.indexOf('\n'); idx !== -1; idx = buf.indexOf('\n')) {
         const line = buf.slice(0, idx)
@@ -115,6 +117,7 @@ async function spawnBareWorker (extraEnv = {}) {
         handleMessage(JSON.parse(line))
       }
     })
+    channel.once('close', () => failPending('Worker IPC closed'))
     conn.once('close', () => failPending('Worker IPC closed'))
   })
 
@@ -154,7 +157,7 @@ async function spawnBareWorker (extraEnv = {}) {
         reject(new Error(`Worker method ${method} timed out`))
       }, timeoutMs)
       pending.set(id, { resolve, reject, timer })
-      socket.write(`${JSON.stringify({ id, method, params })}\n`)
+      socket.write(Buffer.from(`${JSON.stringify({ id, method, params })}\n`))
     })
   }
 

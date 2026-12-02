@@ -109,10 +109,10 @@ fn rust_engine(manifest: &Path, root: &Path, out: &Path, host: &str) {
     }
 }
 
-/// The JS engine: worklet/worker.js packed with bare-pack and run by bare-kit.
+/// The JS engine: worklet/worker.js packed with bare-pack and run by bare-kit-rust.
 fn bare_worklet(manifest: &Path, root: &Path, out: &Path, host: &str) {
     let worklet = root.join("worklet");
-    for path in ["worker.js", "addons.js", "build.mjs", "pack.cjs", "imports.json", "crypto", "vendor/bare-kit"] {
+    for path in ["worker.js", "helpers.js", "addons.js", "build.mjs", "pack.cjs", "imports.json", "crypto", "vendor/bare-kit/rust-darwin"] {
         println!("cargo:rerun-if-changed={}", worklet.join(path).display());
     }
     for path in ["src", "patches", "package.json", "package-lock.json"] {
@@ -129,13 +129,13 @@ fn bare_worklet(manifest: &Path, root: &Path, out: &Path, host: &str) {
         .arg(&addons)
         .current_dir(root));
 
-    let kit = worklet.join("vendor/bare-kit/darwin");
-    if !kit.join("BareKit.framework").exists() {
+    let kit = worklet.join("vendor/bare-kit/rust-darwin/libbare_kit.a");
+    if !kit.is_file() {
         panic!("bare-kit is not built for macOS: run `sh worklet/bare-kit.sh darwin`");
     }
-    println!("cargo:rustc-link-search=framework={}", kit.display());
-    println!("cargo:rustc-link-lib=framework=BareKit");
-    for rpath in [kit.display().to_string(), addons.display().to_string(), "@executable_path/../Frameworks".into()] {
+    // bare-kit-rust links libbare_kit.a statically via BARE_KIT_DIR (.cargo/config.toml);
+    // native addons still load from target/bare-addons/<host> or Contents/Frameworks.
+    for rpath in [addons.display().to_string(), "@executable_path/../Frameworks".into()] {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{rpath}");
     }
 }

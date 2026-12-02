@@ -7,6 +7,7 @@ import { createReplication } from './node/replication.js'
 import { createChannel } from './node/channel.js'
 import { createBlobs } from './node/blobs.js'
 import { createNetwork } from './node/network.js'
+import { createTelemetry } from './node/telemetry.js'
 import { createSources } from './node/sources.js'
 import { createMeta } from './node/meta.js'
 import { createCatalog } from './node/catalog.js'
@@ -142,6 +143,7 @@ async function openNode ({
   ctx.channel = await createChannel(ctx)
   ctx.blobs = await createBlobs(ctx)
   ctx.net = await createNetwork(ctx)
+  ctx.telemetry = createTelemetry(ctx)
   ctx.account = await createAccountSync(ctx)
   undo.push(() => ctx.account.close())
   ctx.sources = await createSources(ctx)
@@ -325,35 +327,27 @@ async function openNode ({
   // One at a time, in the order of the calls: a resume that overtook a suspend in progress left the DHT suspended
   // under a node that reported itself resumed (Hyperswarm sets `suspended` at once but suspends its DHT later).
   let turn = Promise.resolve()
-  function inOrder (work) {
-    const done = turn.then(work)
-    turn = done.catch(() => {})
-    return done
-  }
+  const inOrder = work => { const done = turn.then(work); turn = done.catch(() => {}); return done }
 
   // Suspends swarm sockets before parking RocksDB + CORESTORE flock so iOS never slaughters backgrounded worklets.
   // Unlocked vault keys stay in RAM across brief suspend/resume cycles; close() and explicit lockVault() zeroize them.
-  function suspend () {
-    return inOrder(async () => {
-      if (ctx.life.closing || ctx.life.suspended) return
-      ctx.life.suspended = true
-      ctx.search.suspend()
-      ctx.magnetIndex.suspend()
-      await ctx.account.suspend()
-      await ctx.net.swarm.suspend()
-      await ctx.storage.store.suspend()
-    })
-  }
+  const suspend = () => inOrder(async () => {
+    if (ctx.life.closing || ctx.life.suspended) return
+    ctx.life.suspended = true
+    ctx.search.suspend()
+    ctx.magnetIndex.suspend()
+    await ctx.account.suspend()
+    await ctx.net.swarm.suspend()
+    await ctx.storage.store.suspend()
+  })
 
-  function resume () {
-    return inOrder(async () => {
-      if (ctx.life.closing || !ctx.life.suspended) return
-      await ctx.storage.store.resume()
-      await ctx.net.swarm.resume()
-      ctx.life.suspended = false
-      await ctx.account.resume()
-    })
-  }
+  const resume = () => inOrder(async () => {
+    if (ctx.life.closing || !ctx.life.suspended) return
+    await ctx.storage.store.resume()
+    await ctx.net.swarm.resume()
+    ctx.life.suspended = false
+    await ctx.account.resume()
+  })
 
   let closingPromise = null
   function close () {
@@ -529,6 +523,8 @@ async function openNode ({
     setCacheMaxBytes: ctx.blobs.setCacheMaxBytes,
     enforceCacheCeiling: ctx.blobs.enforceCacheCeiling,
     gcStorage: ctx.blobs.gcStorage,
+    storageUsage: ctx.storage.usage,
+    telemetry: ctx.telemetry.snapshot,
     status,
     streamUrl: ctx.blobs.streamUrl,
     httpViewing: () => Date.now() - ctx.blobs.lastHttpViewAt() < 3000,

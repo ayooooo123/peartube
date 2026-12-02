@@ -2,6 +2,7 @@ import Hyperblobs from 'hyperblobs'
 import Hyperbee from 'hyperbee2'
 import hypercoreCrypto from 'hypercore-crypto'
 import sodium from 'sodium-native'
+import TaskBackoff from 'task-backoff'
 import { createBlobRangeServer } from '../blob-server.js'
 import b4a from 'b4a'
 import { createHash } from 'node:crypto'
@@ -1057,6 +1058,15 @@ export async function createBlobs (ctx) {
 
   // Splits legacy variable-block AND multi-entry shared `blobSlots` spans into dedicated 512 KiB-piece per-video Hypercores.
   async function rechunkLegacyBlobs ({ id = null, foreground = false, onMigrate = null, onProgress = null, limit = Infinity } = {}) {
+    const backoff = new TaskBackoff({ maxDelay: 100, ref: false })
+    try {
+      return await rechunkLegacyBlobsInner({ id, foreground, onMigrate, onProgress, limit, backoff })
+    } finally {
+      backoff.destroy()
+    }
+  }
+
+  async function rechunkLegacyBlobsInner ({ id = null, foreground = false, onMigrate = null, onProgress = null, limit = Infinity, backoff } = {}) {
     const writer = b4a.toString(ctx.channel.channel.local.key, 'hex')
     const role = await ctx.channel.localRole()
     const uniformByHash = new Map()
@@ -1125,9 +1135,10 @@ export async function createBlobs (ctx) {
               const batchEnd = Math.min(endIdx, idx + 64)
               const reqs = []
               while (idx < batchEnd) reqs.push(oldSlot.core.get(idx++, { wait: false }))
-              Promise.all(reqs).then(blocks => {
+              Promise.all(reqs).then(async blocks => {
                 if (blocks.some(b => !b)) return cb(new Error('Missing local block during rechunk'))
                 for (const blk of blocks) this.push(blk)
+                if (!foreground && backoff.backoff()) await backoff.wait()
                 setTimeout(() => cb(null), 0)
               }, cb)
             }

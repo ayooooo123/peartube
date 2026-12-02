@@ -13,6 +13,9 @@
 import 'bare-process/global'
 import b4a from 'b4a'
 import os from 'bare-os'
+import runtime from 'bare-stow-runtime'
+import Suspendify from 'suspendify'
+import { logger } from '#logger'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createNode, followedSources, idleStatus } from '../src/index.js'
@@ -22,9 +25,10 @@ import { nodeOptions, normalizeAppSettings } from '../src/app-settings.js'
 import { openPeerApi } from '../src/peer-api.js'
 import { createLan, interfaceAdapter, lanAddress } from '../src/lan.js'
 import { createCastController, receiverKeyPair, reclaimLowDiskReceiverStorage, resolvePeerStorage } from '../src/cast.js'
+import { defaultLegacyDirs, ipv4s, noteFor, resolveSingleStore, withDownload as formatDownload } from './helpers.js'
 import './addons.js'
 
-const ipc = Bare.IPC
+let ipc = null
 let node = null
 // The settings the last start was given: a form saved while no node runs still keeps channel names.
 let lastSettings = null
@@ -41,7 +45,7 @@ let lifecycle = Promise.resolve()
 
 // Any peer can publish a title with a lone surrogate, which serde_json rejects.
 const wellFormed = (key, value) => typeof value === 'string' ? value.toWellFormed() : value
-const send = msg => ipc.write(JSON.stringify(msg, wellFormed) + '\n')
+const send = msg => ipc?.write(JSON.stringify(msg, wellFormed) + '\n')
 let updateTimer = null
 let lastUpdateAt = 0
 const update = () => {
@@ -133,7 +137,7 @@ async function moveLan () {
     }
   }
   if (cast) await cast.setLanHost(liveIp).catch(() => {})
-  const note = noteFor(seen)
+  const note = noteFor({ node, lanWanted, suspended, lanHost, lanError, seen })
   if (note !== lanNote) {
     lanNote = note
     update()
@@ -250,22 +254,7 @@ async function castOnLan () {
   return c
 }
 
-function noteFor (seen) {
-  if (!node || !lanWanted) return null
-  if (suspended) return 'paused'
-  if (!lanHost) return `found no Wi-Fi address; this device has ${seen || 'no IPv4 address'}`
-  return lanError ? `failed on ${lanHost}: ${lanError}` : `on ${lanHost}`
-}
-
-function ipv4s (interfaces) {
-  return Object.entries(interfaces)
-    .flatMap(([name, entries]) => entries.filter(e => (e.family === 'IPv4' || e.family === 4) && !e.internal).map(e => `${name} ${e.address}`))
-    .join(', ')
-}
-
-function withDownload (e) {
-  return apiUrl && e.streamUrl ? { ...e, downloadUrl: `${apiUrl}/v1/blob${new URL(e.streamUrl).search}&download=${encodeURIComponent(e.title)}` } : e
-}
+const withDownload = e => formatDownload(apiUrl, e)
 
 const report = () => ({ ...(node ? node.status() : idleStatus()), lan: lanNote, apiUrl })
 
@@ -274,23 +263,6 @@ async function current () {
   await lifecycle
   if (!node) throw new Error('Not started')
   return node
-}
-
-function resolveSingleStore (opts, trackersDir, defaultFolder) {
-  if (!trackersDir || !defaultFolder || defaultFolder === '.') return opts.storage
-  if (existsSync(join(opts.storage, 'corestore'))) return opts.storage
-  const primaryDir = join(trackersDir, defaultFolder)
-  if (existsSync(join(primaryDir, 'corestore'))) return primaryDir
-  return opts.storage
-}
-
-function defaultLegacyDirs (extra = []) {
-  const dirs = [...extra]
-  if (lastTrackersDir) {
-    if (lastDefaultFolder && lastDefaultFolder !== '.') dirs.push(join(lastTrackersDir, lastDefaultFolder))
-    dirs.push(join(lastTrackersDir, 'default'), join(lastTrackersDir, 'channels-v2'), join(lastTrackersDir, 'linked'))
-  }
-  return dirs
 }
 
 const methods = {
@@ -477,7 +449,7 @@ const methods = {
   },
   migrateLocalLibrary: async ({ legacyDirs = [], cleanupGhosts = true, force = false } = {}) => {
     const n = await current()
-    const res = await n.migrateLocalLibrary({ legacyDirs: defaultLegacyDirs(legacyDirs), cleanupGhosts, force })
+    const res = await n.migrateLocalLibrary({ legacyDirs: defaultLegacyDirs(lastTrackersDir, lastDefaultFolder, legacyDirs), cleanupGhosts, force })
     if (res.migrated > 0 || res.cleanedSources.length > 0) update()
     return res
   },
@@ -533,52 +505,54 @@ async function handle (line) {
   }
 }
 
-let pending = b4a.alloc(0)
-ipc.on('data', chunk => {
-  pending = b4a.concat([pending, chunk])
-  for (let i = b4a.indexOf(pending, 10); i !== -1; i = b4a.indexOf(pending, 10)) {
-    const line = b4a.toString(pending.subarray(0, i))
-    pending = pending.subarray(i + 1)
-    if (line) handle(line)
-  }
-})
-
-// A worklet error aborts the whole app unless handled here; report it instead. The stack goes to
-// the system log (logcat, Console.app), where the app's one-line message can be traced from.
+// Non-fatal background warnings log to native system log and notify the host; uncaught errors
+// are caught by bare-stow-runtime, which runs stop() and sends structured error/exit frames.
 const fatal = err => {
-  console.error('worker fatal:', err?.stack || err)
+  logger.error('worker fatal: %s', err?.stack || err)
   send({ event: 'fatal', error: String(err?.message || err) })
 }
-Bare.on('uncaughtException', fatal).on('unhandledRejection', fatal)
 
-// The app suspends the worklet in the background, and the OS grants `linger` ms
-// before Bare stops. A short trip out of the app (the app switcher, a system
-// sheet) suspends it too, so peers are dropped only if it lasts. LAN discovery
-// stops with them; back in front it binds to whatever network the device is
-// on by then.
-let suspending = null
-Bare.on('suspend', linger => {
-  // A second suspend before the resume must not leave the first timer behind.
-  // Keep vault keys unlocked across brief app switches while parking storage/sockets cleanly;
-  // native device-lock / 10-min grace / explicit Lock Vault Now / cold start own vault locking.
-  clearTimeout(suspending)
-  suspending = setTimeout(() => {
+const suspendState = new Suspendify({
+  suspend: async () => {
     suspended = true
-    serial(async () => { await moveLan(); await node?.suspend() }).catch(fatal)
-  }, Math.min(linger, 5000))
+    await serial(async () => { await moveLan(); await node?.suspend() })
+  },
+  resume: async () => {
+    suspended = false
+    await serial(async () => { await node?.resume(); await moveLan() })
+  }
 })
-Bare.on('resume', () => {
-  clearTimeout(suspending)
-  suspended = false
-  serial(async () => { await node?.resume(); await moveLan() }).catch(fatal)
-})
+// Start suspending immediately so swarm + RocksDB flock close well inside Bare's linger deadline;
+// Suspendify still serializes rapid suspend/resume transitions cleanly.
+Bare.on('suspend', () => { suspendState.suspend(0).catch(fatal) })
+Bare.on('resume', () => { suspendState.resume().catch(fatal) })
 
-// Joining or leaving a network does not suspend the app.
-setInterval(() => serial(moveLan).catch(fatal), 10_000)
-let wasTransferring = false
-setInterval(() => {
-  if (!node || suspended) return
-  const st = node.status()
-  const active = st.downBps > 0 || st.upBps > 0 || st.inflightBlocks > 0
-  if (active || wasTransferring) { wasTransferring = active; update() }
-}, 2000)
+function start ({ ipc: channel }, ready) {
+  ipc = channel
+  let pending = b4a.alloc(0)
+  ipc.on('data', chunk => {
+    pending = b4a.concat([pending, chunk])
+    for (let i = b4a.indexOf(pending, 10); i !== -1; i = b4a.indexOf(pending, 10)) {
+      const line = b4a.toString(pending.subarray(0, i))
+      pending = pending.subarray(i + 1)
+      if (line) handle(line)
+    }
+  })
+  const lanTimer = setInterval(() => serial(moveLan).catch(fatal), 10_000)
+  let wasTransferring = false
+  const transferTimer = setInterval(() => {
+    if (!node || suspended) return
+    const st = node.status()
+    const active = st.downBps > 0 || st.upBps > 0 || st.inflightBlocks > 0
+    if (active || wasTransferring) { wasTransferring = active; update() }
+  }, 2000)
+  ready()
+  return async function stop () {
+    clearInterval(lanTimer)
+    clearInterval(transferTimer)
+    await serial(close)
+  }
+}
+
+const stow = runtime.attach(Bare.IPC)
+stow.run(() => start, { ipc: stow })

@@ -6,6 +6,9 @@ edition = "2024"
 publish = false
 
 [features]
+default = ["engine-js"]
+# Runs worklet/worker.js in-process via Holepunch's bare-kit and bare-stow-host crates.
+engine-js = ["dep:bare-kit", "dep:bare-stow-host"]
 # Runs the P2P engine in-process from the pinned peartube-native library
 # (sync-native.py fetches it) instead of the Bare worklet and bare-kit.
 # desktop/bundle.sh --engine rust turns this on.
@@ -24,6 +27,8 @@ path = "src/receiver_main.rs"
 # gpui-component's widgets: text inputs, slider, menus. Pinned exactly: GPUI
 # changes its API between snapshots.
 gpui-kit = "=0.7.3"
+bare-kit = { git = "https://github.com/holepunchto/bare-kit-rust", tag = "v0.1.0", optional = true }
+bare-stow-host = { git = "https://github.com/holepunchto/bare-stow-host-rust", tag = "v0.1.0", optional = true }
 futures-channel = "0.3"
 # GPUI ships no HTTP client of its own; this one fetches artwork (and follows redirects).
 futures-util = "0.3"

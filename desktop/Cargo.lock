@@ -548,6 +548,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "bare-kit"
+version = "0.1.0"
+source = "git+https://github.com/holepunchto/bare-kit-rust?tag=v0.1.0#26811eae6b0a8ddcd15683a920e8613f62e83e4c"
+dependencies = [
+ "sha2 0.11.1",
+]
+
+[[package]]
+name = "bare-stow-host"
+version = "0.1.0"
+source = "git+https://github.com/holepunchto/bare-stow-host-rust?tag=v0.1.0#44d8b568533771c717bd1084e520f70970ea5b37"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "base62"
 version = "2.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5430,6 +5446,8 @@ dependencies = [
 name = "peartube"
 version = "0.0.0"
 dependencies = [
+ "bare-kit",
+ "bare-stow-host",
  "codecs",
  "futures-channel",
  "futures-executor",

@@ -45,6 +45,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import to.holepunch.bare.kit.Ipc
 import to.holepunch.bare.kit.Worklet
+import to.holepunch.bare.stow.host.Ipc as StowIpc
+import kotlin.time.Duration.Companion.seconds
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -572,7 +574,7 @@ class ReceiverWorkletSession(
 class ReceiverWorker(private val appContext: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val lifecycle = Executors.newSingleThreadExecutor { Thread(it, "peartube-tv-worklet") }.asCoroutineDispatcher()
-    private val ready = CompletableDeferred<Ipc?>()
+    private val ready = CompletableDeferred<StowIpc?>()
     private var worklet: Worklet? = null
     private val native = BuildConfig.ENGINE == "rust"
 
@@ -617,8 +619,11 @@ class ReceiverWorker(private val appContext: Context) {
                     val w = Worklet(appContext)
                     val pipe = Ipc(w)
                     w.start("/worker.bundle", bundle)
+                    val stowPipe = StowIpc(pipe.data, pipe::write, kill = { w.terminate() }, timeout = 30.seconds)
+                    scope.launch { stowPipe.exited(w.wait()) }
+                    stowPipe.ready()
                     worklet = w
-                    ready.complete(pipe)
+                    ready.complete(stowPipe)
                     session.readLoop()
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e

@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 import { DEFAULT_PBKDF2_ITERATIONS, HEX48, hmacSha256, pbkdf2Sha256, sha256 } from './crypto-primitives.js'
 import { HEX64, HEX144, cleanText } from './protocol.js'
 import { sealForPublicKey, unsealWithKeyPair } from './mnemonic.js'
+import { createSecureSecret } from './secure-buffer.js'
 
 export const VAULT_VERSION = 1
 export { DEFAULT_PBKDF2_ITERATIONS, hmacSha256, pbkdf2Sha256 }
@@ -219,8 +220,8 @@ export function createVaultManager (storage) {
   }
 
   function setVmk (buf) {
-    if (vmk) sodium.sodium_memzero(vmk)
-    vmk = b4a.from(buf)
+    if (vmk) vmk.free()
+    vmk = createSecureSecret(buf)
   }
 
   function setup ({ payload, metadata: meta = {}, vmkHex = '', slot = null }) {
@@ -283,7 +284,7 @@ export function createVaultManager (storage) {
 
   function saveUnlocked (payload, metaPatch = null) {
     if (!envelope || !vmk) throw new Error('Vault is locked')
-    const { nonce, ct } = encryptVaultPayload(payload, vmk)
+    const { nonce, ct } = vmk.read(keyBuf => encryptVaultPayload(payload, keyBuf))
     const next = {
       ...envelope,
       ...(metaPatch ? {
@@ -301,7 +302,7 @@ export function createVaultManager (storage) {
 
   function addSlot (slotOpts) {
     if (!envelope || !vmk) throw new Error('Vault is locked')
-    const record = buildSlotRecord(vmk, slotOpts)
+    const record = vmk.read(keyBuf => buildSlotRecord(keyBuf, slotOpts))
     const slots = [...(envelope.slots || []).filter(s => s.id !== record.id), record]
     saveEnvelope({ ...envelope, slots })
     return publicSlotView(record)
@@ -319,7 +320,7 @@ export function createVaultManager (storage) {
 
   function lock () {
     if (vmk) {
-      sodium.sodium_memzero(vmk)
+      vmk.free()
       vmk = null
     }
     return status()
@@ -410,7 +411,8 @@ export function createVaultManager (storage) {
     addSlot,
     removeSlot,
     lock,
-    exportVmkHex: () => (vmk ? b4a.toString(vmk, 'hex') : null),
+    exportVmkHex: () => (vmk ? vmk.read(keyBuf => b4a.toString(keyBuf, 'hex')) : null),
+    isVmkGuarded: () => Boolean(vmk?.guarded),
     sealPending,
     readSealedPending,
     clearSealedPending,

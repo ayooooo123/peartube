@@ -7,6 +7,7 @@ import { createServer as createTcpServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { attach as attachStow } from 'bare-stow-protocol'
 
 import { verifyByteSlices, waitFor } from './lib/assertions.mjs'
 import { buildSyntheticMkv, createLocalSwarm } from './lib/local-torrent-swarm.mjs'
@@ -135,8 +136,9 @@ async function spawnBareWorklet (extraEnv = {}) {
   }
 
   const server = createTcpServer(conn => {
-    socket = conn
-    conn.on('data', chunk => {
+    const channel = attachStow(conn)
+    socket = channel
+    channel.on('data', chunk => {
       buf += chunk.toString('utf8')
       for (let idx = buf.indexOf('\n'); idx !== -1; idx = buf.indexOf('\n')) {
         const line = buf.slice(0, idx)
@@ -144,6 +146,7 @@ async function spawnBareWorklet (extraEnv = {}) {
         if (line) handleLine(line)
       }
     })
+    channel.once('close', () => failPending('Worker IPC closed'))
     conn.once('close', () => failPending('Worker IPC closed'))
   })
 
@@ -197,7 +200,7 @@ async function spawnBareWorklet (extraEnv = {}) {
         reject(new Error(`Worker method ${method} timed out`))
       }, timeoutMs)
       pending.set(id, { resolve, reject, timer })
-      socket.write(`${JSON.stringify({ id, method, params })}\n`)
+      socket.write(Buffer.from(`${JSON.stringify({ id, method, params })}\n`))
     })
   }
 

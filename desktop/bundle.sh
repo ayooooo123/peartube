@@ -63,7 +63,7 @@ fi
 # Panic messages name source files; write this machine's home directory as ~.
 rustflags="--remap-path-prefix=$HOME=~"
 if [ "$engine" = "rust" ]; then
-  CARGO_ENCODED_RUSTFLAGS="$rustflags" cargo build --release --bin "$exe" --features engine-rust
+  CARGO_ENCODED_RUSTFLAGS="$rustflags" cargo build --release --bin "$exe" --no-default-features --features engine-rust
 else
   CARGO_ENCODED_RUSTFLAGS="$rustflags" cargo build --release --bin "$exe"
 fi
@@ -79,11 +79,8 @@ if [ "$engine" = "rust" ]; then
   [ -f "$lib" ] || { echo "$lib is missing: the rust build staged no library" >&2; exit 1; }
   cp "$lib" "$app/Contents/Frameworks/"
 else
-  cp -R ../worklet/vendor/bare-kit/darwin/BareKit.framework "target/bare-addons/$host/"*.framework "$app/Contents/Frameworks/"
-  # bare-kit 3 builds BareKit.framework with a real Headers directory at its
-  # root, which codesign refuses to seal in an embedded framework. The app
-  # loads no headers at run time.
-  rm -rf "$app/Contents/Frameworks/BareKit.framework/Headers"
+  # bare-kit-rust links libbare_kit.a statically; only linked addon frameworks sit in Contents/Frameworks.
+  cp -R "target/bare-addons/$host/"*.framework "$app/Contents/Frameworks/"
 fi
 # The bundle loads its frameworks from Contents/Frameworks only: drop the
 # build's absolute rpaths, as the binary records them.

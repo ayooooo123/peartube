@@ -2,13 +2,14 @@ package com.peartube.shared
 
 import kotlinx.coroutines.CompletableDeferred
 import to.holepunch.bare.kit.BareKitException
-import to.holepunch.bare.kit.Ipc
 import to.holepunch.bare.kit.Worklet
+import to.holepunch.bare.stow.host.Ipc as StowIpc
+import to.holepunch.bare.stow.host.WorkerError as StowWorkerError
 import java.io.ByteArrayOutputStream
 
-/** The JS engine: `worklet/worker.js` in a Bare worklet, spoken to over `Bare.IPC`. */
+/** The JS engine: `worklet/worker.js` in a Bare worklet, driven through `bare-stow-host`. */
 class IpcTransport(
-    private val ready: CompletableDeferred<Ipc?>,
+    private val ready: CompletableDeferred<StowIpc?>,
     private val worklet: () -> Worklet?,
 ) : EngineTransport {
     override suspend fun send(line: ByteArray) {
@@ -16,6 +17,8 @@ class IpcTransport(
         try {
             ipc.write(line)
         } catch (e: BareKitException.Closed) {
+            throw EngineClosedException(e)
+        } catch (e: StowWorkerError) {
             throw EngineClosedException(e)
         }
     }

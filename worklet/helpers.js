@@ -1,0 +1,38 @@
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+
+export function noteFor ({ node, lanWanted, suspended, lanHost, lanError, seen }) {
+  if (!node || !lanWanted) return null
+  if (suspended) return 'paused'
+  if (!lanHost) return `found no Wi-Fi address; this device has ${seen || 'no IPv4 address'}`
+  return lanError ? `failed on ${lanHost}: ${lanError}` : `on ${lanHost}`
+}
+
+export function ipv4s (interfaces) {
+  return Object.entries(interfaces)
+    .flatMap(([name, entries]) => entries.filter(e => (e.family === 'IPv4' || e.family === 4) && !e.internal).map(e => `${name} ${e.address}`))
+    .join(', ')
+}
+
+export function withDownload (apiUrl, entry) {
+  return apiUrl && entry.streamUrl
+    ? { ...entry, downloadUrl: `${apiUrl}/v1/blob${new URL(entry.streamUrl).search}&download=${encodeURIComponent(entry.title)}` }
+    : entry
+}
+
+export function resolveSingleStore (opts, trackersDir, defaultFolder) {
+  if (!trackersDir || !defaultFolder || defaultFolder === '.') return opts.storage
+  if (existsSync(join(opts.storage, 'corestore'))) return opts.storage
+  const primaryDir = join(trackersDir, defaultFolder)
+  if (existsSync(join(primaryDir, 'corestore'))) return primaryDir
+  return opts.storage
+}
+
+export function defaultLegacyDirs (lastTrackersDir, lastDefaultFolder, extra = []) {
+  const dirs = [...extra]
+  if (lastTrackersDir) {
+    if (lastDefaultFolder && lastDefaultFolder !== '.') dirs.push(join(lastTrackersDir, lastDefaultFolder))
+    dirs.push(join(lastTrackersDir, 'default'), join(lastTrackersDir, 'channels-v2'), join(lastTrackersDir, 'linked'))
+  }
+  return dirs
+}

@@ -1,4 +1,5 @@
 -keep class to.holepunch.bare.kit.** { *; }
+-keep class to.holepunch.bare.stow.host.** { *; }
 -keepclasseswithmembernames class com.peartube.shared.PearTubeNative {
     native <methods>;
 }

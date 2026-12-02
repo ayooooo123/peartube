@@ -4,7 +4,7 @@
 //   - Supports on-demand browsing (`browse`) over YouTube, SoundCloud, and Rumble via the peer's mirror host
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { RUMBLE_CHALLENGE_ERROR, fetchYoutubeChannelPage, searchYoutubeInnerTube } from './discover-channels.js'
+import { RUMBLE_CHALLENGE_ERROR, fetchYoutubeCreatorItems, searchYoutubeInnerTube } from './discover-channels.js'
 import {
   fetchOdyseeChannelItems,
   fetchPeertubeChannelItems,
@@ -339,43 +339,11 @@ export function createDiscover ({
   async function fetchCreatorItems (creator) {
     const fetch = requireFetch()
     if (creator.source === 'youtube') {
-      let rssErr = null
-      if (/^UC[A-Za-z0-9_-]{20,30}$/.test(String(creator.channelId || '').trim())) {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            const res = await fetch(`${youtubeFeedBase}?channel_id=${encodeURIComponent(creator.channelId)}`, { timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 1024 * 1024 })
-            if (res.status >= 200 && res.status < 300) {
-              const items = parseYoutubeFeedXml(asText(res.body), creator, registerThumb).items
-              if (items.length) return items
-              rssErr = new Error('YouTube feed returned no videos')
-              break
-            }
-            rssErr = new Error(`YouTube feed answered ${res.status}`)
-            if (attempt === 0 && (res.status === 404 || res.status === 429 || res.status >= 500)) {
-              await new Promise(resolve => setTimeout(resolve, 180))
-              continue
-            }
-            break
-          } catch (err) {
-            rssErr = err
-            if (attempt === 0) {
-              await new Promise(resolve => setTimeout(resolve, 180))
-              continue
-            }
-            break
-          }
-        }
-      }
-      // Fallback to InnerTube channel browse whenever YouTube's legacy Atom RSS
-      // returns spurious 404s or when channelId is a handle/legacy slug.
-      const refs = [...new Set([creator.channelId, creator.url, creator.handle].map(s => String(s || '').trim()).filter(Boolean))]
-      for (const ref of refs) {
-        try {
-          const yt = await fetchYoutubeChannelPage(ref, fetch, registerThumb, { limit: 30, apiBase: youtubeSiteBase })
-          if (yt?.items?.length) return yt.items
-        } catch (err) { void err }
-      }
-      throw rssErr || new Error('Could not load YouTube channel videos')
+      return fetchYoutubeCreatorItems(creator, fetch, registerThumb, {
+        feedBase: youtubeFeedBase,
+        apiBase: youtubeSiteBase,
+        timeoutMs: FETCH_TIMEOUT_MS
+      })
     }
     if (creator.source === 'soundcloud') return fetchSoundcloudItems(creator)
     if (creator.source === 'odysee') return fetchOdyseeChannelItems(creator, fetch, registerThumb, { apiBase: odyseeApiBase })

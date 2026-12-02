@@ -4,7 +4,7 @@ import { acquireIdFor, asText } from './discover-feeds.js'
 import { extractYoutubeVideoId, fetchYoutubeInnerTubePlayer } from './discover-platforms.js'
 
 const YT_WEB_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-const YT_WEB_CLIENT = { clientName: 'WEB', clientVersion: '2.20250101.00.00', hl: 'en', gl: 'US' }
+const YT_WEB_CLIENT = { clientName: 'WEB', clientVersion: '2.20260101.00.00', hl: 'en', gl: 'US' }
 const YT_VIDEOS_TAB_PARAMS = 'EgZ2aWRlb3PyBgQKAjoA'
 const YT_STREAMS_TAB_PARAMS = 'EgdzdHJlYW1z8gYECgJ6AA=='
 const YT_SHORTS_TAB_PARAMS = 'EgZzaG9ydHPyBgUKA5oBAA=='
@@ -54,19 +54,37 @@ export function isCloudflareChallenge (res) {
 export const RUMBLE_CHALLENGE_ERROR = RUMBLE_CF_MSG
 
 async function ytPost (endpoint, payload, fetchBytes, apiBase = 'https://www.youtube.com') {
-  const res = await fetchBytes(`${apiBase.replace(/\/+$/, '')}/youtubei/v1/${endpoint}?prettyPrint=false`, {
-    method: 'POST',
-    body: JSON.stringify({ ...payload, context: { client: YT_WEB_CLIENT } }),
-    timeoutMs: TIMEOUT_MS,
-    maxBytes: 4 * 1024 * 1024,
-    headers: { 'content-type': 'application/json', 'user-agent': YT_WEB_UA, origin: 'https://www.youtube.com' }
-  })
-  if (res.status < 200 || res.status >= 300) {
-    throw Object.assign(new Error(`YouTube ${endpoint} answered ${res.status}`), { status: 502 })
+  const url = `${apiBase.replace(/\/+$/, '')}/youtubei/v1/${endpoint}?prettyPrint=false`
+  const body = JSON.stringify({ ...payload, context: { client: YT_WEB_CLIENT } })
+  let lastErr = null
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let res
+    try {
+      res = await fetchBytes(url, {
+        method: 'POST',
+        body,
+        timeoutMs: TIMEOUT_MS,
+        maxBytes: 4 * 1024 * 1024,
+        headers: { 'content-type': 'application/json', 'user-agent': YT_WEB_UA, origin: 'https://www.youtube.com' }
+      })
+    } catch (err) {
+      lastErr = err
+      if (attempt === 0) { await new Promise(resolve => setTimeout(resolve, 200)); continue }
+      throw err
+    }
+    if (res.status >= 200 && res.status < 300) {
+      const data = safeJson(res.body)
+      if (!data) throw Object.assign(new Error(`YouTube ${endpoint} returned invalid JSON`), { status: 502 })
+      return data
+    }
+    lastErr = Object.assign(new Error(`YouTube ${endpoint} answered ${res.status}`), { status: 502 })
+    if (attempt === 0 && (res.status === 429 || res.status >= 500)) {
+      await new Promise(resolve => setTimeout(resolve, 200))
+      continue
+    }
+    throw lastErr
   }
-  const data = safeJson(res.body)
-  if (!data) throw Object.assign(new Error(`YouTube ${endpoint} returned invalid JSON`), { status: 502 })
-  return data
+  throw lastErr || Object.assign(new Error(`YouTube ${endpoint} failed`), { status: 502 })
 }
 
 function parseYtChannelRenderer (c, registerThumb) {
@@ -186,10 +204,28 @@ export async function resolveYoutubeChannelIdInnerTube (rawInput, fetchBytes, { 
     const cid = String(player?.videoDetails?.channelId || '').trim()
     if (/^UC[A-Za-z0-9_-]{20,30}$/.test(cid)) return cid
   }
-  const targetUrl = s.startsWith('@') ? `https://www.youtube.com/${s}` : s
-  const resolved = await ytPost('navigation/resolve_url', { url: targetUrl }, fetchBytes, apiBase)
-  const cid = String(resolved?.endpoint?.browseEndpoint?.browseId || '').trim()
-  if (/^UC[A-Za-z0-9_-]{20,30}$/.test(cid)) return cid
+  const base = apiBase.replace(/\/+$/, '')
+  const targetUrl = s.startsWith('@') ? `${base}/${s}` : (!s.includes('://') && !s.includes('/') ? `${base}/@${s}` : s)
+  try {
+    const resolved = await ytPost('navigation/resolve_url', { url: targetUrl }, fetchBytes, apiBase)
+    const cid = String(resolved?.endpoint?.browseEndpoint?.browseId || '').trim()
+    if (/^UC[A-Za-z0-9_-]{20,30}$/.test(cid)) return cid
+  } catch (err) { void err }
+  if (/^https?:\/\//i.test(targetUrl)) {
+    try {
+      const res = await fetchBytes(targetUrl, {
+        timeoutMs: TIMEOUT_MS,
+        maxBytes: 2 * 1024 * 1024,
+        headers: { 'user-agent': YT_WEB_UA, 'accept-language': 'en-US,en;q=0.9' }
+      })
+      if (res && res.status >= 200 && res.status < 300) {
+        const html = asText(res.body)
+        const m = /"(?:channelId|browseId)"\s*:\s*"(UC[A-Za-z0-9_-]{20,30})"|\/channel\/(UC[A-Za-z0-9_-]{20,30})/i.exec(html)
+        const cid = m && (m[1] || m[2])
+        if (cid) return cid
+      }
+    } catch (err) { void err }
+  }
   throw Object.assign(new Error('Could not resolve YouTube channel ID'), { status: 400 })
 }
 

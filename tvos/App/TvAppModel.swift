@@ -93,6 +93,7 @@ struct TvPlaybackSession: Identifiable, Hashable {
     let subtitle: String
     let imdbId: String
     let mediaType: String
+    var entryKey: String = ""
     let year: Int?
     let season: Int?
     let episode: Int?
@@ -668,14 +669,23 @@ final class TvAppModel: ObservableObject {
         backdropUrl: String,
         candidateId: String? = nil,
         directStreamUrl: String? = nil,
-        providerOverride: String? = nil
+        providerOverride: String? = nil,
+        explicitStartPositionMs: Int64? = nil
     ) {
+        let baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(title)
         let epSuffix = (season != nil && episode != nil)
             ? String(format: "S%02dE%02d", season ?? 1, episode ?? 1)
             : nil
-        let displayTitle = epSuffix.map { "\(title) \($0)" } ?? title
-        let recentId = "cat:\(imdbId)"
-        let resumeMs = recentlyWatched.first(where: { $0.id == recentId && $0.season == season && $0.episode == episode })?.positionMs ?? 0
+        let displayTitle = epSuffix.map { "\(baseTitle) \($0)" } ?? baseTitle
+        let cleanImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
+        let recentId = "cat:\(cleanImdb.isEmpty ? imdbId : cleanImdb)"
+        let resumeMs = explicitStartPositionMs ?? TvRecentWatchLogic.resumePositionMs(
+            items: recentlyWatched,
+            id: recentId,
+            imdbId: cleanImdb,
+            season: season,
+            episode: episode
+        )
 
         if let direct = directStreamUrl, !direct.isEmpty {
             startPlaybackSession(
@@ -684,7 +694,7 @@ final class TvAppModel: ObservableObject {
                     kind: "catalog",
                     title: displayTitle,
                     subtitle: [epSuffix, providerOverride].compactMap { $0 }.joined(separator: " · "),
-                    imdbId: imdbId,
+                    imdbId: cleanImdb.isEmpty ? imdbId : cleanImdb,
                     mediaType: type,
                     year: year,
                     season: season,
@@ -704,7 +714,7 @@ final class TvAppModel: ObservableObject {
                 && (season == nil || $0.season == season)
                 && (episode == nil || $0.episode == episode)
         }) {
-            playLibraryEntry(local)
+            playLibraryEntry(local, explicitStartPositionMs: resumeMs > 0 ? resumeMs : nil)
             return
         }
 
@@ -714,9 +724,9 @@ final class TvAppModel: ObservableObject {
             defer { playBusy = false }
             if let resolved = await client.resolveStreamPlay(
                 relayUrl: relay,
-                imdbId: imdbId,
+                imdbId: cleanImdb.isEmpty ? imdbId : cleanImdb,
                 type: type,
-                title: title,
+                title: baseTitle,
                 year: year,
                 season: season,
                 episode: episode,
@@ -728,7 +738,7 @@ final class TvAppModel: ObservableObject {
                         kind: "catalog",
                         title: displayTitle,
                         subtitle: [epSuffix, resolved.provider].compactMap { $0 }.joined(separator: " · "),
-                        imdbId: imdbId,
+                        imdbId: cleanImdb.isEmpty ? imdbId : cleanImdb,
                         mediaType: type,
                         year: year,
                         season: season,
@@ -745,10 +755,17 @@ final class TvAppModel: ObservableObject {
         }
     }
 
-    func playLibraryEntry(_ entry: TvLibraryEntry) {
+    func playLibraryEntry(_ entry: TvLibraryEntry, explicitStartPositionMs: Int64? = nil) {
         let recentId = "lib:\(entry.key)"
-        let resumeMs = recentlyWatched.first(where: { $0.id == recentId })?.positionMs ?? 0
         let imdb = TvArtworkURL.extractImdbId(entry.mediaId) ?? ""
+        let resumeMs = explicitStartPositionMs ?? TvRecentWatchLogic.resumePositionMs(
+            items: recentlyWatched,
+            id: recentId,
+            imdbId: imdb,
+            season: entry.season,
+            episode: entry.episode,
+            entryKey: entry.key
+        )
         startPlaybackSession(
             TvPlaybackSession(
                 recentWatchId: recentId,
@@ -757,6 +774,7 @@ final class TvAppModel: ObservableObject {
                 subtitle: entry.episodeLabel.isEmpty ? entry.year : entry.episodeLabel,
                 imdbId: imdb,
                 mediaType: entry.isSeries ? "series" : "movie",
+                entryKey: entry.key,
                 year: Int(entry.year),
                 season: entry.season,
                 episode: entry.episode,
@@ -778,6 +796,7 @@ final class TvAppModel: ObservableObject {
                 subtitle: session.subtitle,
                 imdbId: session.imdbId,
                 mediaType: session.mediaType,
+                entryKey: session.entryKey,
                 backdropUrl: session.backdropUrl,
                 year: session.year,
                 season: session.season,
@@ -799,6 +818,7 @@ final class TvAppModel: ObservableObject {
                 subtitle: session.subtitle,
                 imdbId: session.imdbId,
                 mediaType: session.mediaType,
+                entryKey: session.entryKey,
                 backdropUrl: session.backdropUrl,
                 year: session.year,
                 season: session.season,
@@ -891,20 +911,47 @@ final class TvAppModel: ObservableObject {
     }
 
     func openRecentWatch(_ item: TvRecentWatchItem) {
+        let resumeMs = TvRecentWatchLogic.resumePositionMs(item: item)
         if item.kind == "library", let matched = libraryEntries.first(where: { $0.key == item.entryKey }) {
-            playLibraryEntry(matched)
+            playLibraryEntry(matched, explicitStartPositionMs: resumeMs)
             return
         }
-        if !item.imdbId.isEmpty {
+        let cleanImdb = TvRecentWatchLogic.normalizeImdbId(item.imdbId)
+        if !cleanImdb.isEmpty {
+            let isSeries = item.mediaType.lowercased() == "series" || (item.season != nil && item.episode != nil)
+            let baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(item.title)
+            playCatalogTitle(
+                imdbId: cleanImdb,
+                type: isSeries ? "series" : "movie",
+                title: baseTitle,
+                year: item.year,
+                season: isSeries ? (item.season ?? 1) : nil,
+                episode: isSeries ? (item.episode ?? 1) : nil,
+                backdropUrl: item.backdropUrl,
+                explicitStartPositionMs: resumeMs
+            )
+            return
+        }
+        openRecentWatchDetails(item)
+    }
+
+    func openRecentWatchDetails(_ item: TvRecentWatchItem) {
+        let cleanImdb = TvRecentWatchLogic.normalizeImdbId(item.imdbId)
+        if !cleanImdb.isEmpty {
+            let isSeries = item.mediaType.lowercased() == "series" || (item.season != nil && item.episode != nil)
             let synthetic = TvCatalogItem(
-                id: "imdb:\(item.imdbId)",
-                imdbId: item.imdbId,
-                type: item.mediaType.lowercased() == "series" ? "series" : "movie",
-                title: item.title,
+                id: "imdb:\(cleanImdb)",
+                imdbId: cleanImdb,
+                type: isSeries ? "series" : "movie",
+                title: TvRecentWatchLogic.stripEpisodeSuffix(item.title),
                 year: item.year,
                 backdrop: item.backdropUrl
             )
             openTitleDetail(item: synthetic, initialSeason: item.season, initialEpisode: item.episode)
+            return
+        }
+        if item.kind == "library", let matched = libraryEntries.first(where: { $0.key == item.entryKey }) {
+            playLibraryEntry(matched)
         }
     }
 

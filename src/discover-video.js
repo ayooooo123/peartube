@@ -30,7 +30,7 @@ const TOKEN_TTL_MS = 4 * 60 * 60 * 1000
 const MAX_STREAM_TOKENS = 128
 const MAX_SUB_TOKENS = 128
 const TOKEN_RE = /^[0-9a-f]{48}$/
-const WEBM_VIDEO_ITAGS = new Set([313, 271, 248, 247, 244, 243, 242, 278])
+const WEBM_VIDEO_ITAGS = new Set([315, 313, 308, 271, 303, 248, 302, 247, 244, 243, 242, 278])
 const WEBM_AUDIO_ITAGS = [251, 250, 249]
 
 function isPeertubeVideoUrl (rawUrl) {
@@ -388,17 +388,20 @@ export function createDiscoverVideo ({
     const detected = detectSourceFromInput(targetUrl)
     const src = explicitSource || existing?.source || detected?.source || (isPeertubeChannelUrl(targetUrl) ? 'peertube' : '')
     if (src === 'youtube' && typeof fetchBytes === 'function') {
-      try {
-        const yt = await fetchYoutubeChannelPage(existing?.channelId || targetUrl, fetchBytes, registerThumb, { apiBase: youtubeApiBase, tab: payload.tab || '', cursor: payload.cursor || '' })
-        if (yt?.creator && (yt.items.length || payload.cursor || payload.tab)) {
-          const inLib = buildLibraryMatcher(await Promise.resolve(getEntries()).catch(() => []))
-          return {
-            creator: { ...yt.creator, avatar: yt.creator.avatarUrl ? registerThumb(yt.creator.avatarUrl) : '', banner: yt.creator.bannerUrl ? registerThumb(yt.creator.bannerUrl) : '', followed: isFollowed('youtube', yt.creator.url, yt.creator.id) },
-            items: yt.items.map(it => ({ ...it, inLibrary: inLib(it) })),
-            nextCursor: yt.nextCursor || null, hasMore: Boolean(yt.hasMore), totalItems: null, tabs: yt.tabs || ['videos'], errors: []
+      const refs = [...new Set([existing?.channelId, targetUrl, existing?.url, existing?.handle].map(s => String(s || '').trim()).filter(Boolean))]
+      for (const ref of refs) {
+        try {
+          const yt = await fetchYoutubeChannelPage(ref, fetchBytes, registerThumb, { apiBase: youtubeApiBase, tab: payload.tab || '', cursor: payload.cursor || '' })
+          if (yt?.creator && (yt.items.length || payload.cursor || payload.tab)) {
+            const inLib = buildLibraryMatcher(await Promise.resolve(getEntries()).catch(() => []))
+            return {
+              creator: { ...yt.creator, avatar: yt.creator.avatarUrl ? registerThumb(yt.creator.avatarUrl) : '', banner: yt.creator.bannerUrl ? registerThumb(yt.creator.bannerUrl) : '', followed: isFollowed('youtube', yt.creator.url, yt.creator.id) },
+              items: yt.items.map(it => ({ ...it, inLibrary: inLib(it) })),
+              nextCursor: yt.nextCursor || null, hasMore: Boolean(yt.hasMore), totalItems: null, tabs: yt.tabs || ['videos'], errors: []
+            }
           }
-        }
-      } catch (err) { void err }
+        } catch (err) { void err }
+      }
     }
     let record = existing
     if (!record) {

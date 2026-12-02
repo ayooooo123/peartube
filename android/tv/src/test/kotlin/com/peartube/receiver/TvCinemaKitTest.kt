@@ -248,4 +248,99 @@ class TvCinemaKitTest {
             ),
         )
     }
+
+    @Test
+    fun recentWatchResumePositionEpisodeResolutionAndEpisodeSwitchResetWork() {
+        assertEquals("tt1234567", TvRecentWatchLogic.normalizeImdbId("imdb:TT1234567:s01e02"))
+        assertEquals("Dragon Ball Super: Beerus", TvRecentWatchLogic.stripEpisodeSuffix("Dragon Ball Super: Beerus S01E02"))
+        assertEquals("Dune", TvRecentWatchLogic.stripEpisodeSuffix("Dune"))
+
+        assertEquals(false, TvRecentWatchLogic.isResumable(4_000L, 1_000_000L))
+        assertEquals(true, TvRecentWatchLogic.isResumable(187_000L, 1_397_000L))
+        assertEquals(false, TvRecentWatchLogic.isResumable(1_375_000L, 1_397_000L))
+        assertEquals(false, TvRecentWatchLogic.isResumable(970_000L, 1_000_000L))
+        assertEquals(true, TvRecentWatchLogic.isResumable(45_000L, 0L))
+
+        val ep2 = TvRecentWatchItem(
+            id = "cat:tt35891234",
+            kind = "catalog",
+            title = "Dragon Ball Super: Beerus S01E02",
+            imdbId = "tt35891234",
+            mediaType = "series",
+            season = 1,
+            episode = 2,
+            positionMs = 187_000L,
+            durationMs = 1_397_000L,
+            watchedAtMs = 1_000L,
+        )
+        val yt = TvRecentWatchItem(
+            id = "ext:yt1",
+            kind = "external_video",
+            title = "Pickleball Match",
+            mediaType = "video",
+            externalUrl = "https://www.youtube.com/watch?v=JeGbHLHXx6g",
+            positionMs = 420_000L,
+            durationMs = 1_800_000L,
+            watchedAtMs = 900L,
+        )
+        val finishedMovie = TvRecentWatchItem(
+            id = "cat:tt0000099",
+            kind = "catalog",
+            title = "Finished Film",
+            imdbId = "tt0000099",
+            mediaType = "movie",
+            positionMs = 5_980_000L,
+            durationMs = 6_000_000L,
+            watchedAtMs = 800L,
+        )
+        val list = listOf(ep2, yt, finishedMovie)
+
+        // Exact episode resumes at saved position; another episode starts at 0
+        assertEquals(
+            187_000L,
+            TvRecentWatchLogic.resumePositionMs(list, imdbId = "imdb:tt35891234", season = 1, episode = 2),
+        )
+        assertEquals(
+            0L,
+            TvRecentWatchLogic.resumePositionMs(list, imdbId = "tt35891234", season = 1, episode = 1),
+        )
+        assertEquals(
+            420_000L,
+            TvRecentWatchLogic.resumePositionMs(list, externalUrl = "https://www.youtube.com/watch?v=JeGbHLHXx6g"),
+        )
+        assertEquals(
+            0L,
+            TvRecentWatchLogic.resumePositionMs(list, imdbId = "tt0000099"),
+        )
+
+        // Detail page episode resolution prioritizes route > recent > local
+        val latest = TvRecentWatchLogic.latestWatchedForImdb(list, "imdb:tt35891234")
+        assertEquals(ep2, latest)
+        assertEquals(1 to 2, TvRecentWatchLogic.resolveResumeEpisode(null, null, latest, 1, 1))
+        assertEquals(2 to 5, TvRecentWatchLogic.resolveResumeEpisode(2, 5, latest, 1, 1))
+
+        // Re-upserting same episode with 0ms keeps saved progress; switching to S01E03 resets it
+        val sameEp = TvRecentWatchLogic.upsert(
+            list,
+            ep2.copy(positionMs = 0L, durationMs = 0L, watchedAtMs = 2_000L),
+        )
+        assertEquals(187_000L, sameEp.first().positionMs)
+        assertEquals(1_397_000L, sameEp.first().durationMs)
+
+        val nextEp = TvRecentWatchLogic.upsert(
+            sameEp,
+            ep2.copy(
+                title = "Dragon Ball Super: Beerus S01E03",
+                season = 1,
+                episode = 3,
+                positionMs = 0L,
+                durationMs = 0L,
+                watchedAtMs = 3_000L,
+            ),
+        )
+        assertEquals(1, nextEp.first().season)
+        assertEquals(3, nextEp.first().episode)
+        assertEquals(0L, nextEp.first().positionMs)
+        assertEquals(0L, nextEp.first().durationMs)
+    }
 }

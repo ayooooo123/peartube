@@ -1,5 +1,8 @@
 package com.peartube.app
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -1270,11 +1273,19 @@ suspend fun LoopbackApi.browseCatalog(
         if (skip > 0) add("skip=$skip")
     }
     val base = baseUrl()
-    return requestJson(
+    val json = requestJson(
         method = "GET",
         path = "/v1/catalog/browse?${params.joinToString("&")}",
         readTimeoutMs = 15_000,
-    ).mapCatching { CatalogBrowseResult.from(it, base) }
+    ).getOrElse { return Result.failure(it) }
+    return withContext(Dispatchers.Default) {
+        try {
+            Result.success(CatalogBrowseResult.from(json, base))
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Result.failure(e)
+        }
+    }
 }
 
 suspend fun LoopbackApi.getCatalogTitle(
@@ -1290,11 +1301,19 @@ suspend fun LoopbackApi.getCatalogTitle(
         "?type=${URLEncoder.encode(it.lowercase(Locale.ROOT), "UTF-8")}"
     }.orEmpty()
     val base = baseUrl()
-    return requestJson(
+    val json = requestJson(
         method = "GET",
         path = "/v1/catalog/title/$encodedId$querySuffix",
         readTimeoutMs = 15_000,
-    ).mapCatching { CatalogTitleDetail.from(it, base) }
+    ).getOrElse { return Result.failure(it) }
+    return withContext(Dispatchers.Default) {
+        try {
+            Result.success(CatalogTitleDetail.from(json, base))
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Result.failure(e)
+        }
+    }
 }
 
 private fun parseSafeEntry(json: JSONObject, baseUrl: String?): Entry? {

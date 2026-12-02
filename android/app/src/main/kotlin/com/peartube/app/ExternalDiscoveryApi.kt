@@ -5,10 +5,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.os.Build
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -28,6 +31,7 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class DiscoverTab(val label: String) {
     All("Everything"),
@@ -463,11 +467,35 @@ fun imdbLogoUrl(imdb: String?): String? {
  * movie/series posters, backdrops, creator avatars, and album covers.
  */
 object ExternalImageCache {
-    private val cache by lazy { object : LruCache<String, ImageBitmap>(140) {} }
-    private val bitmapCache by lazy { object : LruCache<String, Bitmap>(48) {} }
+    private val is64Bit: Boolean by lazy {
+        runCatching { Build.SUPPORTED_64_BIT_ABIS?.isNotEmpty() == true }.getOrDefault(false)
+    }
+
+    // Byte-budgeted in-memory LRU (in KiB): 32 MiB on 32-bit, 64 MiB on 64-bit, clamped safely to heap.
+    private val maxMemoryKib: Int by lazy {
+        val targetKib = if (is64Bit) 64 * 1024 else 32 * 1024
+        val heapKib = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
+        if (heapKib > 0) targetKib.coerceAtMost((heapKib / 4).coerceAtLeast(16 * 1024)) else targetKib
+    }
+
+    private val cache by lazy {
+        object : LruCache<String, ImageBitmap>(maxMemoryKib) {
+            override fun sizeOf(key: String, value: ImageBitmap): Int {
+                val bytes = runCatching { value.asAndroidBitmap().allocationByteCount }
+                    .getOrElse { value.width * value.height * 4 }
+                return (bytes / 1024).coerceAtLeast(1)
+            }
+        }
+    }
+
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<ImageBitmap?>>()
     private val failedUrls = ConcurrentHashMap<String, Long>()
+    private val diskWriteCounter = AtomicInteger(0)
     private const val NEGATIVE_TTL_MS = 10 * 60_000L
     private const val MAX_DISK_FILES = 260
+    private const val PRUNE_EVERY_N_WRITES = 32
+    private const val DEFAULT_MAX_WIDTH_PX = 640
+    private const val DEFAULT_MAX_HEIGHT_PX = 640
 
     @Volatile
     private var diskCacheDir: File? = null
@@ -533,40 +561,157 @@ object ExternalImageCache {
         return allowedDomains.any { domain -> host == domain || host.endsWith(".$domain") }
     }
 
-    fun get(url: String): ImageBitmap? = runCatching { synchronized(cache) { cache.get(url) } }.getOrNull()
+    private fun cacheKey(url: String, maxWidthPx: Int, maxHeightPx: Int): String =
+        "$url|$maxWidthPx|$maxHeightPx"
 
-    fun getCachedBitmap(url: String): Bitmap? = runCatching { synchronized(bitmapCache) { bitmapCache.get(url) } }.getOrNull()
+    internal fun computeInSampleSize(
+        srcWidth: Int,
+        srcHeight: Int,
+        maxWidthPx: Int,
+        maxHeightPx: Int,
+    ): Int {
+        if (srcWidth <= 0 || srcHeight <= 0 || maxWidthPx <= 0 || maxHeightPx <= 0) return 1
+        var sample = 1
+        val halfW = srcWidth / 2
+        val halfH = srcHeight / 2
+        while ((halfW / sample) >= maxWidthPx && (halfH / sample) >= maxHeightPx) {
+            sample *= 2
+        }
+        while ((srcWidth / sample) > maxWidthPx * 2 || (srcHeight / sample) > maxHeightPx * 2) {
+            sample *= 2
+        }
+        return sample
+    }
+
+    private fun buildDecodeOptions(
+        bounds: BitmapFactory.Options,
+        maxWidthPx: Int,
+        maxHeightPx: Int,
+        opaque: Boolean,
+    ): BitmapFactory.Options {
+        val mime = bounds.outMimeType?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val hasAlphaMime = mime == "image/png" || mime == "image/gif"
+        return BitmapFactory.Options().apply {
+            inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxWidthPx, maxHeightPx)
+            inPreferredConfig = if (opaque && !hasAlphaMime) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        }
+    }
+
+    private fun decodeSampledBitmap(
+        filePath: String,
+        maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX,
+        maxHeightPx: Int = DEFAULT_MAX_HEIGHT_PX,
+        opaque: Boolean = true,
+    ): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(filePath, bounds)
+        val opts = buildDecodeOptions(bounds, maxWidthPx, maxHeightPx, opaque)
+        return BitmapFactory.decodeFile(filePath, opts)
+    }
+
+    private fun decodeSampledBitmap(
+        bytes: ByteArray,
+        maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX,
+        maxHeightPx: Int = DEFAULT_MAX_HEIGHT_PX,
+        opaque: Boolean = true,
+    ): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val opts = buildDecodeOptions(bounds, maxWidthPx, maxHeightPx, opaque)
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
+    fun get(
+        url: String,
+        maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX,
+        maxHeightPx: Int = DEFAULT_MAX_HEIGHT_PX,
+    ): ImageBitmap? {
+        val norm = normalizeImageUrl(url)
+        if (norm.isEmpty()) return null
+        val key = cacheKey(norm, maxWidthPx, maxHeightPx)
+        return runCatching { synchronized(cache) { cache.get(key) } }.getOrNull()
+    }
+
+    fun getCachedBitmap(
+        url: String,
+        maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX,
+        maxHeightPx: Int = DEFAULT_MAX_HEIGHT_PX,
+    ): Bitmap? = get(url, maxWidthPx, maxHeightPx)?.let { runCatching { it.asAndroidBitmap() }.getOrNull() }
 
     internal fun clearNegativeCache() {
         failedUrls.clear()
     }
 
-    fun put(url: String, bitmap: ImageBitmap) {
-        runCatching { synchronized(cache) { cache.put(url, bitmap) } }
+    fun put(
+        url: String,
+        bitmap: ImageBitmap,
+        maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX,
+        maxHeightPx: Int = DEFAULT_MAX_HEIGHT_PX,
+    ) {
+        val norm = normalizeImageUrl(url)
+        if (norm.isEmpty()) return
+        val key = cacheKey(norm, maxWidthPx, maxHeightPx)
+        runCatching { synchronized(cache) { cache.put(key, bitmap) } }
     }
 
-    private fun putAndroidBitmap(url: String, bmp: Bitmap): ImageBitmap {
+    private fun putAndroidBitmap(key: String, bmp: Bitmap): ImageBitmap {
         val img = bmp.asImageBitmap()
-        runCatching { synchronized(bitmapCache) { bitmapCache.put(url, bmp) } }
-        runCatching { synchronized(cache) { cache.put(url, img) } }
+        runCatching { synchronized(cache) { cache.put(key, img) } }
         return img
     }
 
-    suspend fun load(rawUrl: String): ImageBitmap? {
+    suspend fun load(
+        rawUrl: String,
+        maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX,
+        maxHeightPx: Int = DEFAULT_MAX_HEIGHT_PX,
+        opaque: Boolean = true,
+    ): ImageBitmap? {
         val url = normalizeImageUrl(rawUrl)
         if (!isAllowedUrl(url)) return null
         if (ExternalDiscoveryApi.isFailClosed() && !isLoopbackUrl(url)) return null
-        get(url)?.let { return it }
-        val bmp = loadBitmap(url) ?: return null
-        return get(url) ?: putAndroidBitmap(url, bmp)
+        val key = cacheKey(url, maxWidthPx, maxHeightPx)
+        runCatching { synchronized(cache) { cache.get(key) } }.getOrNull()?.let { return it }
+
+        val deferred = CompletableDeferred<ImageBitmap?>()
+        val existing = inFlight.putIfAbsent(key, deferred)
+        if (existing != null) {
+            return existing.await()
+        }
+        var result: ImageBitmap? = null
+        try {
+            val bmp = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque)
+            result = if (bmp != null) putAndroidBitmap(key, bmp) else null
+            return result
+        } finally {
+            inFlight.remove(key, deferred)
+            deferred.complete(result)
+        }
     }
 
-    suspend fun loadBitmap(rawUrl: String): Bitmap? = withContext(Dispatchers.IO) {
+    suspend fun loadBitmap(
+        rawUrl: String,
+        maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX,
+        maxHeightPx: Int = DEFAULT_MAX_HEIGHT_PX,
+        opaque: Boolean = true,
+    ): Bitmap? {
         val url = normalizeImageUrl(rawUrl)
-        if (!isAllowedUrl(url)) return@withContext null
+        if (!isAllowedUrl(url)) return null
+        if (ExternalDiscoveryApi.isFailClosed() && !isLoopbackUrl(url)) return null
+        getCachedBitmap(url, maxWidthPx, maxHeightPx)?.let { return it }
+        val bmp = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque) ?: return null
+        val key = cacheKey(url, maxWidthPx, maxHeightPx)
+        putAndroidBitmap(key, bmp)
+        return bmp
+    }
+
+    private suspend fun fetchAndDecodeBitmap(
+        url: String,
+        maxWidthPx: Int,
+        maxHeightPx: Int,
+        opaque: Boolean,
+    ): Bitmap? = withContext(Dispatchers.IO) {
         val failClosed = ExternalDiscoveryApi.isFailClosed()
         if (failClosed && !isLoopbackUrl(url)) return@withContext null
-        getCachedBitmap(url)?.let { return@withContext it }
 
         val failedAt = failedUrls[url]
         if (failedAt != null && System.currentTimeMillis() - failedAt < NEGATIVE_TTL_MS) {
@@ -576,9 +721,10 @@ object ExternalImageCache {
         // Tier 2: Persistent disk cache
         val diskFile = diskFileFor(url)
         if (diskFile != null && diskFile.isFile && diskFile.length() > 0L) {
-            val fromDisk = runCatching { BitmapFactory.decodeFile(diskFile.path) }.getOrNull()
+            val fromDisk = runCatching {
+                decodeSampledBitmap(diskFile.path, maxWidthPx, maxHeightPx, opaque)
+            }.getOrNull()
             if (fromDisk != null) {
-                putAndroidBitmap(url, fromDisk)
                 return@withContext fromDisk
             } else {
                 runCatching { diskFile.delete() }
@@ -655,10 +801,9 @@ object ExternalImageCache {
                 }
                 out.toByteArray()
             }
-            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            val decoded = decodeSampledBitmap(bytes, maxWidthPx, maxHeightPx, opaque)
             if (decoded != null) {
                 failedUrls.remove(url)
-                putAndroidBitmap(url, decoded)
                 writeDiskAtomic(diskFile, bytes)
             } else {
                 failedUrls[url] = System.currentTimeMillis()
@@ -687,7 +832,9 @@ object ExternalImageCache {
             if (!tmp.renameTo(file)) {
                 tmp.delete()
             }
-            pruneDiskCacheIfNeeded(dir)
+            if (diskWriteCounter.incrementAndGet() % PRUNE_EVERY_N_WRITES == 0) {
+                pruneDiskCacheIfNeeded(dir)
+            }
         }
     }
 

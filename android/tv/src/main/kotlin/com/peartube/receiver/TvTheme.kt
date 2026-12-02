@@ -7,7 +7,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,7 +41,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -50,6 +48,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.KeyEventType
@@ -292,7 +291,6 @@ fun Modifier.tvClickable(
                 }
             }
         }
-        .focusable(enabled = enabled)
     if (onLongClick != null) {
         base.combinedClickable(
             enabled = enabled,
@@ -335,7 +333,11 @@ fun TvFocusButton(
     )
     Row(
         modifier = modifier
-            .scale(if (focused) 1.04f else 1f)
+            .graphicsLayer {
+                val s = if (focused) 1.04f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .clip(CircleShape)
             .background(bg)
             .border(if (focused) 2.dp else 1.dp, border, CircleShape)
@@ -398,7 +400,11 @@ fun TvFilterChip(
     )
     Row(
         modifier = modifier
-            .scale(if (focused) 1.04f else 1f)
+            .graphicsLayer {
+                val s = if (focused) 1.04f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .clip(CircleShape)
             .background(bg)
             .border(if (focused) 2.dp else 1.dp, border, CircleShape)
@@ -440,7 +446,11 @@ fun TvFocusableCard(
     val shape = RoundedCornerShape(shapeRadius)
     Box(
         modifier = modifier
-            .scale(if (focused) 1.02f else 1f)
+            .graphicsLayer {
+                val s = if (focused) 1.02f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .clip(shape)
             .background(if (focused) TvCardElevated else TvSurface.copy(alpha = 0.80f))
             .border(

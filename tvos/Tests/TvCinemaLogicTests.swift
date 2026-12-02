@@ -141,4 +141,83 @@ final class TvCinemaLogicTests: XCTestCase {
             "https://images.metahub.space/background/large/tt1/img"
         )
     }
+
+    func testRecentWatchResumePositionEpisodeResolutionAndEpisodeSwitchReset() {
+        XCTAssertEqual(TvRecentWatchLogic.normalizeImdbId("imdb:TT1234567:s01e02"), "tt1234567")
+        XCTAssertEqual(TvRecentWatchLogic.stripEpisodeSuffix("Dragon Ball Super: Beerus S01E02"), "Dragon Ball Super: Beerus")
+        XCTAssertEqual(TvRecentWatchLogic.stripEpisodeSuffix("Dune"), "Dune")
+
+        XCTAssertFalse(TvRecentWatchLogic.isResumable(positionMs: 4_000, durationMs: 1_000_000))
+        XCTAssertTrue(TvRecentWatchLogic.isResumable(positionMs: 187_000, durationMs: 1_397_000))
+        XCTAssertFalse(TvRecentWatchLogic.isResumable(positionMs: 1_375_000, durationMs: 1_397_000))
+        XCTAssertFalse(TvRecentWatchLogic.isResumable(positionMs: 970_000, durationMs: 1_000_000))
+        XCTAssertTrue(TvRecentWatchLogic.isResumable(positionMs: 45_000, durationMs: 0))
+
+        let ep2 = TvRecentWatchItem(
+            id: "cat:tt35891234",
+            kind: "catalog",
+            title: "Dragon Ball Super: Beerus S01E02",
+            imdbId: "tt35891234",
+            mediaType: "series",
+            season: 1,
+            episode: 2,
+            positionMs: 187_000,
+            durationMs: 1_397_000,
+            watchedAtMs: 1_000
+        )
+        let finishedMovie = TvRecentWatchItem(
+            id: "cat:tt0000099",
+            kind: "catalog",
+            title: "Finished Film",
+            imdbId: "tt0000099",
+            mediaType: "movie",
+            positionMs: 5_980_000,
+            durationMs: 6_000_000,
+            watchedAtMs: 800
+        )
+        let list = [ep2, finishedMovie]
+
+        XCTAssertEqual(
+            TvRecentWatchLogic.resumePositionMs(items: list, imdbId: "imdb:tt35891234", season: 1, episode: 2),
+            187_000
+        )
+        XCTAssertEqual(
+            TvRecentWatchLogic.resumePositionMs(items: list, imdbId: "tt35891234", season: 1, episode: 1),
+            0
+        )
+        XCTAssertEqual(
+            TvRecentWatchLogic.resumePositionMs(items: list, imdbId: "tt0000099"),
+            0
+        )
+
+        let latest = TvRecentWatchLogic.latestWatchedForImdb(list, imdbId: "imdb:tt35891234")
+        XCTAssertEqual(latest, ep2)
+        let resolvedFromRecent = TvRecentWatchLogic.resolveResumeEpisode(routeSeason: nil, routeEpisode: nil, recent: latest)
+        XCTAssertEqual(resolvedFromRecent.season, 1)
+        XCTAssertEqual(resolvedFromRecent.episode, 2)
+        let resolvedFromRoute = TvRecentWatchLogic.resolveResumeEpisode(routeSeason: 2, routeEpisode: 5, recent: latest)
+        XCTAssertEqual(resolvedFromRoute.season, 2)
+        XCTAssertEqual(resolvedFromRoute.episode, 5)
+
+        var sameEpIncoming = ep2
+        sameEpIncoming.positionMs = 0
+        sameEpIncoming.durationMs = 0
+        sameEpIncoming.watchedAtMs = 2_000
+        let sameEp = TvRecentWatchLogic.upsert(existing: list, incoming: sameEpIncoming)
+        XCTAssertEqual(sameEp.first?.positionMs, 187_000)
+        XCTAssertEqual(sameEp.first?.durationMs, 1_397_000)
+
+        var nextEpIncoming = ep2
+        nextEpIncoming.title = "Dragon Ball Super: Beerus S01E03"
+        nextEpIncoming.season = 1
+        nextEpIncoming.episode = 3
+        nextEpIncoming.positionMs = 0
+        nextEpIncoming.durationMs = 0
+        nextEpIncoming.watchedAtMs = 3_000
+        let nextEp = TvRecentWatchLogic.upsert(existing: sameEp, incoming: nextEpIncoming)
+        XCTAssertEqual(nextEp.first?.season, 1)
+        XCTAssertEqual(nextEp.first?.episode, 3)
+        XCTAssertEqual(nextEp.first?.positionMs, 0)
+        XCTAssertEqual(nextEp.first?.durationMs, 0)
+    }
 }

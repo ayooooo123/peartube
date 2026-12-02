@@ -97,6 +97,8 @@ import kotlin.math.roundToInt
 class ReceiverActivity : ComponentActivity() {
     private lateinit var player: PlayerHost
     @Volatile internal var activePlayerHandle: Long = 0L
+    @Volatile internal var userPaused: Boolean = false
+    @Volatile internal var suspendedByStop: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -188,7 +190,8 @@ class ReceiverActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         val h = activePlayerHandle
-        if (h != 0L) {
+        if (h != 0L && suspendedByStop && !userPaused) {
+            suspendedByStop = false
             runCatching { NativePlayer.resume(h) }
         }
     }
@@ -209,12 +212,15 @@ class ReceiverActivity : ComponentActivity() {
         if (h != 0L) {
             runCatching { NativePlayer.pause(h) }
             runCatching { NativePlayer.suspend(h) }
+            suspendedByStop = true
         }
         super.onStop()
     }
 
     override fun onDestroy() {
         activePlayerHandle = 0L
+        userPaused = false
+        suspendedByStop = false
         player.destroy()
         super.onDestroy()
     }
@@ -539,6 +545,31 @@ private fun TvAppRoot(
         }
     }
 
+    fun playActiveStream() {
+        val h = handle
+        if (h == 0L) return
+        val act = activity as? ReceiverActivity
+        act?.userPaused = false
+        if (act?.suspendedByStop == true) {
+            act.suspendedByStop = false
+            runCatching { NativePlayer.resume(h) }
+        }
+        NativePlayer.play(h)
+        syncStateSoon()
+    }
+
+    fun pauseActiveStream() {
+        val h = handle
+        if (h == 0L) return
+        (activity as? ReceiverActivity)?.userPaused = true
+        NativePlayer.pause(h)
+        syncStateSoon()
+    }
+
+    fun toggleActiveStreamPlayPause() {
+        if (state.playing) pauseActiveStream() else playActiveStream()
+    }
+
     fun clearQuickSeekUi() {
         quickSeekCommitJob?.cancel()
         quickSeekHideJob?.cancel()
@@ -630,7 +661,11 @@ private fun TvAppRoot(
         }
         handle = 0L
         loadedPlayback = null
-        (activity as? ReceiverActivity)?.activePlayerHandle = 0L
+        (activity as? ReceiverActivity)?.apply {
+            activePlayerHandle = 0L
+            userPaused = false
+            suspendedByStop = false
+        }
         overlaySheet = null
         upNextCountdown = null
         pendingSeekMs = null
@@ -700,7 +735,11 @@ private fun TvAppRoot(
         if (opened != 0L) {
             loadedPlayback = play
             handle = opened
-            (activity as? ReceiverActivity)?.activePlayerHandle = opened
+            (activity as? ReceiverActivity)?.apply {
+                activePlayerHandle = opened
+                userPaused = false
+                suspendedByStop = false
+            }
             runCatching { worker.setPlayerActive(true) }
         } else {
             loadedPlayback = null
@@ -761,14 +800,13 @@ private fun TvAppRoot(
             when (cmd.action) {
                 "load" -> model.launchCastPlayback(cmd)
                 "play" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) {
-                    NativePlayer.play(handle); syncStateSoon()
+                    playActiveStream()
                 }
                 "pause" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) {
-                    NativePlayer.pause(handle); syncStateSoon()
+                    pauseActiveStream()
                 }
                 "togglePlay" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) {
-                    if (state.playing) NativePlayer.pause(handle) else NativePlayer.play(handle)
-                    syncStateSoon()
+                    toggleActiveStreamPlayPause()
                 }
                 "seek" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.positionMs != null) {
                     NativePlayer.seek(handle, cmd.positionMs.coerceAtLeast(0L))
@@ -994,20 +1032,17 @@ private fun TvAppRoot(
                     }
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                         touchHud()
-                        if (state.playing) NativePlayer.pause(handle) else NativePlayer.play(handle)
-                        syncStateSoon()
+                        toggleActiveStreamPlayPause()
                         return@onPreviewKeyEvent true
                     }
                     KeyEvent.KEYCODE_MEDIA_PLAY -> {
                         touchHud()
-                        NativePlayer.play(handle)
-                        syncStateSoon()
+                        playActiveStream()
                         return@onPreviewKeyEvent true
                     }
                     KeyEvent.KEYCODE_MEDIA_PAUSE -> {
                         touchHud()
-                        NativePlayer.pause(handle)
-                        syncStateSoon()
+                        pauseActiveStream()
                         return@onPreviewKeyEvent true
                     }
                     KeyEvent.KEYCODE_MEDIA_REWIND -> {
@@ -1066,8 +1101,7 @@ private fun TvAppRoot(
                                 commitQuickSeekNow()
                             } else {
                                 touchHud()
-                                if (state.playing) NativePlayer.pause(handle) else NativePlayer.play(handle)
-                                syncStateSoon()
+                                toggleActiveStreamPlayPause()
                             }
                             return@onPreviewKeyEvent true
                         }
@@ -1328,10 +1362,7 @@ private fun TvAppRoot(
                                 label = if (state.playing) "Pause" else "Play",
                                 primary = true,
                                 onInteraction = ::touchHud,
-                                onClick = {
-                                    if (state.playing) NativePlayer.pause(handle) else NativePlayer.play(handle)
-                                    syncStateSoon()
-                                },
+                                onClick = { toggleActiveStreamPlayPause() },
                                 modifier = Modifier.focusRequester(playBtnFocus),
                             )
                             TvHudButton(

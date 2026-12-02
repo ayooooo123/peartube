@@ -55,6 +55,7 @@ import com.peartube.app.updateExternalConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -64,6 +65,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -1174,7 +1176,14 @@ class TvModel(
     private val appContext: Context,
     val worker: ReceiverWorker,
 ) {
+    companion object {
+        private val EPISODE_CODE_RE = Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE)
+        private val WHITESPACE_RE = Regex("\\s+")
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val diskIo = Dispatchers.IO.limitedParallelism(1)
     private val castDir = File(appContext.noBackupFilesDir, "cast").apply { mkdirs() }
     private val watchHistoryFile = File(castDir, "watch-history.json")
     private val recentlyWatchedFile = File(castDir, "recently-watched.json")
@@ -1397,6 +1406,7 @@ class TvModel(
     private var catalogBrowseJob: Job? = null
     private var homeShelvesJob: Job? = null
     private var discoverShelvesJob: Job? = null
+    private var discoverShelvesJobType: String? = null
     private var shelfBrowseJob: Job? = null
     private var discoverGridNextSkip: Int = 0
     private var discoverVideoJob: Job? = null
@@ -1511,8 +1521,13 @@ class TvModel(
                     if (_discoverVideoItems.value.isEmpty() && !_discoverVideoBusy.value) {
                         refreshDiscoverVideos(forceRefresh = false)
                     }
-                } else if (_discoverItems.value.isEmpty()) {
-                    refreshCatalogBrowse()
+                } else {
+                    if (_discoverGenre.value.isEmpty() && _discoverList.value == "top") {
+                        refreshDiscoverShelves(_discoverType.value, force = false)
+                    }
+                    if (_discoverItems.value.isEmpty()) {
+                        refreshCatalogBrowse()
+                    }
                 }
             }
             TvTab.Providers -> if (_externalConfig.value == null) loadExternalConfig()
@@ -1698,9 +1713,13 @@ class TvModel(
             lastLoadedApiUrl = clean
             refreshCore()
             loadExternalConfig()
-            refreshCatalogBrowse()
-            if (_discoverType.value == "videos") {
-                refreshDiscoverVideos(forceRefresh = false)
+            refreshHomeShelves(force = false)
+            if (_navState.value.activeTab == TvTab.Discover) {
+                if (_discoverType.value == "videos") {
+                    refreshDiscoverVideos(forceRefresh = false)
+                } else {
+                    refreshCatalogBrowse()
+                }
             }
             refreshAcquireJobs()
             val pendingQuery = _searchQuery.value.trim()
@@ -1726,8 +1745,9 @@ class TvModel(
                 handleApiUrlCandidate(st.apiUrl)
             }
             runCatching { worker.search() }.onSuccess { list ->
+                val built = withContext(Dispatchers.Default) { LibraryCatalog.build(list) }
                 _entries.value = list
-                _catalog.value = LibraryCatalog.build(list)
+                _catalog.value = built
             }
             refreshAccountDetailsInternal()
         }
@@ -1767,7 +1787,7 @@ class TvModel(
 
     fun refreshHomeShelves(force: Boolean = false) {
         if (_apiUrl.value.isNullOrBlank()) return
-        if (!force && _homeShelves.value.size >= TvShelfLogic.HOME_SHELF_SPECS.size) return
+        if (!force && (homeShelvesJob?.isActive == true || _homeShelves.value.isNotEmpty())) return
         homeShelvesJob?.cancel()
         homeShelvesJob = scope.launch {
             val rawById = LinkedHashMap<String, TvCatalogShelf>()
@@ -1797,14 +1817,23 @@ class TvModel(
                 )
             }
             if (rawById.isNotEmpty()) {
-                _homeShelves.value = TvShelfLogic.deduplicateShelves(
-                    TvShelfLogic.HOME_SHELF_SPECS.mapNotNull { rawById[it.id] },
-                )
+                val seededSnapshot = TvShelfLogic.HOME_SHELF_SPECS.mapNotNull { rawById[it.id] }
+                _homeShelves.value = withContext(Dispatchers.Default) {
+                    TvShelfLogic.deduplicateShelves(seededSnapshot)
+                }
             }
 
-            // Fetch all 12 Home shelves concurrently in two smooth waves so top rows appear immediately
-            val waves = TvShelfLogic.HOME_SHELF_SPECS.chunked(4)
-            for (wave in waves) {
+            // Load first 4 Home shelves immediately for instant first paint, then pace remaining shelves in waves of 3
+            val firstWave = TvShelfLogic.HOME_SHELF_SPECS.take(4)
+            val remainingWaves = TvShelfLogic.HOME_SHELF_SPECS.drop(4).chunked(3)
+            val waves = buildList {
+                if (firstWave.isNotEmpty()) add(firstWave)
+                addAll(remainingWaves)
+            }
+            for ((waveIdx, wave) in waves.withIndex()) {
+                if (waveIdx > 0) {
+                    delay(180L)
+                }
                 coroutineScope {
                     val fetched = wave.map { spec ->
                         async {
@@ -1835,9 +1864,10 @@ class TvModel(
                         }
                     }
                 }
-                _homeShelves.value = TvShelfLogic.deduplicateShelves(
-                    TvShelfLogic.HOME_SHELF_SPECS.mapNotNull { rawById[it.id] },
-                )
+                val waveSnapshot = TvShelfLogic.HOME_SHELF_SPECS.mapNotNull { rawById[it.id] }
+                _homeShelves.value = withContext(Dispatchers.Default) {
+                    TvShelfLogic.deduplicateShelves(waveSnapshot)
+                }
             }
         }
     }
@@ -1845,14 +1875,26 @@ class TvModel(
     fun refreshDiscoverShelves(type: String, force: Boolean = false) {
         if (_apiUrl.value.isNullOrBlank()) return
         val isSeries = type.equals("series", ignoreCase = true)
+        val normalizedType = if (isSeries) "series" else "movie"
         val specs = if (isSeries) TvShelfLogic.DISCOVER_SERIES_SHELF_SPECS else TvShelfLogic.DISCOVER_MOVIE_SHELF_SPECS
         val target = if (isSeries) _discoverSeriesShelves else _discoverMovieShelves
-        if (!force && target.value.size >= specs.size) return
+        if (!force && (target.value.isNotEmpty() || (discoverShelvesJob?.isActive == true && discoverShelvesJobType == normalizedType))) {
+            return
+        }
         discoverShelvesJob?.cancel()
+        discoverShelvesJobType = normalizedType
         discoverShelvesJob = scope.launch {
             val rawById = LinkedHashMap<String, TvCatalogShelf>()
-            val waves = specs.chunked(4)
-            for (wave in waves) {
+            val firstWave = specs.take(4)
+            val remainingWaves = specs.drop(4).chunked(3)
+            val waves = buildList {
+                if (firstWave.isNotEmpty()) add(firstWave)
+                addAll(remainingWaves)
+            }
+            for ((waveIdx, wave) in waves.withIndex()) {
+                if (waveIdx > 0) {
+                    delay(140L)
+                }
                 coroutineScope {
                     val fetched = wave.map { spec ->
                         async {
@@ -1878,9 +1920,10 @@ class TvModel(
                         }
                     }
                 }
-                target.value = TvShelfLogic.deduplicateShelves(
-                    specs.mapNotNull { rawById[it.id] },
-                )
+                val waveSnapshot = specs.mapNotNull { rawById[it.id] }
+                target.value = withContext(Dispatchers.Default) {
+                    TvShelfLogic.deduplicateShelves(waveSnapshot)
+                }
             }
         }
     }
@@ -1977,7 +2020,7 @@ class TvModel(
         _discoverHasMore.value = true
         discoverGridNextSkip = 0
         refreshHomeShelves(force = false)
-        if (_discoverGenre.value.isEmpty() && _discoverList.value == "top") {
+        if (_navState.value.activeTab == TvTab.Discover && _discoverGenre.value.isEmpty() && _discoverList.value == "top") {
             refreshDiscoverShelves(browseType, force = false)
         }
         catalogBrowseJob = scope.launch {
@@ -2173,10 +2216,65 @@ class TvModel(
         _externalVideoQuality.value = clean
     }
 
+    fun resumeExternalVideo(
+        url: String,
+        source: String = "",
+        fallbackTitle: String = "",
+        startMs: Long = 0L,
+    ) {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isEmpty()) return
+        if (_apiUrl.value.isNullOrBlank()) {
+            _notice.value = "The local peer engine is still starting. Wait a moment and try again."
+            return
+        }
+        val cleanSource = source.trim().lowercase(Locale.ROOT)
+        val resumeMs = if (startMs > 0L) {
+            startMs
+        } else {
+            TvRecentWatchLogic.resumePositionMs(
+                items = _recentlyWatched.value,
+                id = "ext:$cleanUrl",
+                externalUrl = cleanUrl,
+            )
+        }
+        externalPlayJob?.cancel()
+        _externalPlayBusy.value = true
+        externalPlayJob = scope.launch {
+            try {
+                loopbackApi.discoverWatch(
+                    url = cleanUrl,
+                    source = cleanSource,
+                ).onSuccess { parsed ->
+                    val synced = TvStateLogic.syncWatchFollowState(parsed, _discoverCreators.value) ?: parsed
+                    _externalVideoWatch.value = synced
+                    _externalVideoQuality.value = synced.selectedQuality.ifBlank {
+                        synced.qualities.firstOrNull()?.id
+                    }
+                    playExternalVideoStream(
+                        watch = synced,
+                        startMs = resumeMs,
+                        resumeIfPartial = true,
+                    )
+                }.onFailure { err ->
+                    _notice.value = err.message ?: "Opening video details…"
+                    openExternalVideo(
+                        url = cleanUrl,
+                        source = cleanSource,
+                        fallbackTitle = fallbackTitle,
+                    )
+                }
+            } finally {
+                _externalPlayBusy.value = false
+            }
+        }
+    }
+
     fun playExternalVideoStream(
         watch: DiscoverWatchResult,
         qualityId: String? = null,
         startMs: Long = 0L,
+        resumeIfPartial: Boolean = true,
     ) {
         val base = _apiUrl.value?.trim()?.trimEnd('/')
         if (base.isNullOrEmpty()) {
@@ -2202,6 +2300,16 @@ class TvModel(
         val sourceTag = watch.source.ifBlank { "external" }
         val canonicalId = watch.acquireId.ifBlank { watch.id }
             .ifBlank { "ext:${ExternalImageCache.sha256Hex(watch.webpageUrl.ifBlank { resolvedUrl }).take(12)}" }
+        val recentKey = "ext:${watch.webpageUrl.ifBlank { canonicalId }}"
+        val effectiveStartMs = when {
+            startMs > 0L -> startMs
+            resumeIfPartial -> TvRecentWatchLogic.resumePositionMs(
+                items = _recentlyWatched.value,
+                id = recentKey,
+                externalUrl = watch.webpageUrl,
+            )
+            else -> 0L
+        }
         val synthEntry = Entry(
             key = "discover-watch:${watch.id.ifBlank { canonicalId }}:${activeQualityId.ifBlank { "default" }}",
             id = canonicalId,
@@ -2227,7 +2335,7 @@ class TvModel(
         _navState.value = TvStateLogic.dismissOverlay(_navState.value)
         recordRecentWatch(
             TvRecentWatchItem(
-                id = "ext:${watch.webpageUrl.ifBlank { canonicalId }}",
+                id = recentKey,
                 kind = "external_video",
                 title = cleanTitle,
                 subtitle = listOfNotNull(
@@ -2238,7 +2346,7 @@ class TvModel(
                 externalUrl = watch.webpageUrl,
                 source = sourceTag,
                 thumbnailUrl = watch.thumbnail,
-                positionMs = startMs,
+                positionMs = effectiveStartMs,
                 durationMs = (watch.duration ?: 0L).coerceAtLeast(0L) * 1000L,
                 watchedAtMs = System.currentTimeMillis(),
             ),
@@ -2248,7 +2356,7 @@ class TvModel(
             title = cleanTitle,
             streamUrl = resolvedUrl,
             mode = "http",
-            startPositionMs = startMs.coerceAtLeast(0L),
+            startPositionMs = effectiveStartMs.coerceAtLeast(0L),
             entry = synthEntry,
             external = session,
         )
@@ -2564,12 +2672,17 @@ class TvModel(
         }.getOrDefault(emptyList())
 
     private fun saveSearchHistory(items: List<TvSearchHistoryEntry>) {
-        runCatching {
-            val tmp = File(castDir, "search-history.json.tmp")
-            tmp.writeText(TvSearchHistoryLogic.toJsonString(items))
-            if (!tmp.renameTo(searchHistoryFile)) {
-                searchHistoryFile.writeText(TvSearchHistoryLogic.toJsonString(items))
-                tmp.delete()
+        val snapshot = items.toList()
+        scope.launch(diskIo) {
+            runCatching {
+                castDir.mkdirs()
+                val encoded = TvSearchHistoryLogic.toJsonString(snapshot)
+                val tmp = File(castDir, "search-history.json.tmp")
+                tmp.writeText(encoded)
+                if (!tmp.renameTo(searchHistoryFile)) {
+                    searchHistoryFile.writeText(encoded)
+                    tmp.delete()
+                }
             }
         }
     }
@@ -2684,6 +2797,7 @@ class TvModel(
         episode: Int? = null,
         query: String = "",
         preferExternal: Boolean = false,
+        explicitStartPositionMs: Long? = null,
     ) {
         val standaloneItem = TvVideoQueueItem(
             kind = TvVideoQueueItemKind.External,
@@ -2715,6 +2829,7 @@ class TvModel(
             preferExternal = preferExternal,
             fromQueue = true,
             resumeIfPartial = true,
+            explicitStartPositionMs = explicitStartPositionMs,
         )
     }
 
@@ -2730,6 +2845,7 @@ class TvModel(
         preferExternal: Boolean = false,
         fromQueue: Boolean = false,
         resumeIfPartial: Boolean = true,
+        explicitStartPositionMs: Long? = null,
     ) {
         externalPlayJob?.cancel()
         _externalPlayBusy.value = true
@@ -2757,6 +2873,7 @@ class TvModel(
                         episode = episode,
                         fromQueue = fromQueue,
                         resumeIfPartial = resumeIfPartial,
+                        explicitStartPositionMs = explicitStartPositionMs,
                     )
                 }.onFailure { err ->
                     _notice.value = err.message ?: "No instant match; checking all sources…"
@@ -2940,7 +3057,12 @@ class TvModel(
         }
         stopMusic()
         val resumeMs = if (resumeIfPartial) {
-            _watchHistory.value[entry.key]?.takeIf { it.partial }?.positionMs ?: 0L
+            _watchHistory.value[entry.key]?.takeIf { it.partial }?.positionMs
+                ?: TvRecentWatchLogic.resumePositionMs(
+                    items = _recentlyWatched.value,
+                    id = "lib:${entry.key}",
+                    entryKey = entry.key,
+                )
         } else {
             0L
         }
@@ -3237,6 +3359,7 @@ class TvModel(
         episode: Int?,
         fromQueue: Boolean = false,
         resumeIfPartial: Boolean = true,
+        explicitStartPositionMs: Long? = null,
     ) {
         if (result.isPearTube) {
             val ptEntry = result.entry
@@ -3301,9 +3424,21 @@ class TvModel(
         )
         _navState.value = TvStateLogic.dismissOverlay(_navState.value)
         val extImdb = session.id.removePrefix("imdb:").substringBefore(':').takeIf { it.startsWith("tt", ignoreCase = true) }.orEmpty()
+        val recentId = if (extImdb.isNotEmpty()) "cat:$extImdb" else "ext:${session.id.ifBlank { cleanTitle }}"
+        val resolvedStartMs = when {
+            explicitStartPositionMs != null -> explicitStartPositionMs.coerceAtLeast(0L)
+            resumeIfPartial -> TvRecentWatchLogic.resumePositionMs(
+                items = _recentlyWatched.value,
+                id = recentId,
+                imdbId = extImdb,
+                season = season,
+                episode = episode,
+            )
+            else -> 0L
+        }
         recordRecentWatch(
             TvRecentWatchItem(
-                id = if (extImdb.isNotEmpty()) "cat:$extImdb" else "ext:${session.id.ifBlank { cleanTitle }}",
+                id = recentId,
                 kind = "catalog",
                 title = cleanTitle,
                 subtitle = listOfNotNull(
@@ -3315,7 +3450,7 @@ class TvModel(
                 year = fallbackYear,
                 season = season,
                 episode = episode,
-                positionMs = 0L,
+                positionMs = resolvedStartMs,
                 durationMs = 0L,
                 watchedAtMs = System.currentTimeMillis(),
             ),
@@ -3325,7 +3460,7 @@ class TvModel(
             title = cleanTitle,
             streamUrl = streamUrl,
             mode = "http",
-            startPositionMs = 0L,
+            startPositionMs = resolvedStartMs,
             entry = synthEntry,
             external = session,
         )
@@ -3463,8 +3598,8 @@ class TvModel(
             )
             ext != null -> {
                 val cleanImdb = ext.id.removePrefix("imdb:").substringBefore(':').takeIf { it.startsWith("tt", ignoreCase = true) }.orEmpty()
-                val epMatch = Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE).find(ext.id)
-                    ?: Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE).find(playback.title)
+                val epMatch = EPISODE_CODE_RE.find(ext.id)
+                    ?: EPISODE_CODE_RE.find(playback.title)
                 val colonParts = ext.id.removePrefix("imdb:").split(':')
                 val parsedSeason = epMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
                     ?: colonParts.getOrNull(1)?.toIntOrNull()
@@ -3526,13 +3661,140 @@ class TvModel(
     }
 
     fun openRecentWatch(item: TvRecentWatchItem) {
+        val resumeMs = TvRecentWatchLogic.resumePositionMs(item)
         when (item.kind) {
             "library" -> {
                 val matchedEntry = _entries.value.firstOrNull { it.key == item.entryKey }
                 if (matchedEntry != null) {
-                    playLibraryEntry(matchedEntry, item.title)
+                    val matchedTile = _catalog.value.videos.firstOrNull { tile ->
+                        tile.items.any { it.entry.key == matchedEntry.key }
+                    }
+                    if (matchedTile?.kind == LibraryKind.Series) {
+                        startLibrarySeriesQueue(matchedTile, startEntry = matchedEntry, shuffle = false)
+                    } else {
+                        playLibraryEntry(matchedEntry, item.title)
+                    }
+                    return
+                }
+            }
+            "external_video" -> {
+                if (item.externalUrl.isNotBlank()) {
+                    resumeExternalVideo(
+                        url = item.externalUrl,
+                        source = item.source,
+                        fallbackTitle = item.title,
+                        startMs = resumeMs,
+                    )
+                    return
+                }
+            }
+        }
+
+        // Catalog movie/series (or library entry whose local key rotated): resume playback directly!
+        val cleanImdb = TvRecentWatchLogic.normalizeImdbId(item.imdbId)
+        val isSeries = item.mediaType.equals("series", ignoreCase = true) ||
+            (item.season != null && item.episode != null)
+        val showTitle = TvRecentWatchLogic.stripEpisodeSuffix(item.title)
+
+        // Prefer a local library match for the exact same IMDb + episode when available.
+        if (cleanImdb.isNotEmpty()) {
+            val localTile = _catalog.value.videos.firstOrNull { tile ->
+                !tile.imdb.isNullOrBlank() && TvRecentWatchLogic.normalizeImdbId(tile.imdb) == cleanImdb
+            }
+            val localMatch = localTile?.items?.firstOrNull { row ->
+                val e = row.entry
+                !isSeries || (item.season == null && item.episode == null) ||
+                    (e.season == item.season && e.episode == item.episode)
+            }?.entry
+            if (localTile != null && localMatch != null) {
+                if (localTile.kind == LibraryKind.Series) {
+                    startLibrarySeriesQueue(localTile, startEntry = localMatch, shuffle = false)
+                } else {
+                    playLibraryEntry(localMatch, localTile.title.ifBlank { showTitle })
+                }
+                return
+            }
+        }
+
+        val canonicalId = TvStateLogic.buildCanonicalExternalId(
+            id = "",
+            imdbId = cleanImdb,
+            season = item.season,
+            episode = item.episode,
+        )
+        if (cleanImdb.isNotEmpty() || showTitle.isNotBlank()) {
+            playCatalogOrImdb(
+                id = canonicalId,
+                imdbId = cleanImdb,
+                type = if (isSeries) "series" else "movie",
+                title = showTitle,
+                year = item.year,
+                season = item.season,
+                episode = item.episode,
+                explicitStartPositionMs = resumeMs,
+            )
+            // For series, populate the remaining episodes into Up Next in the background.
+            if (isSeries && cleanImdb.isNotEmpty() && item.season != null && item.episode != null && !_apiUrl.value.isNullOrBlank()) {
+                val targetSeason = item.season
+                val targetEpisode = item.episode
+                scope.launch {
+                    loopbackApi.getCatalogTitle(imdbId = cleanImdb, type = "series").onSuccess { detail ->
+                        val eps = TvStateLogic.sortCatalogEpisodes(detail.episodes)
+                        if (eps.isEmpty()) return@onSuccess
+                        val localTile = _catalog.value.videos.firstOrNull { tile ->
+                            !tile.imdb.isNullOrBlank() && TvRecentWatchLogic.normalizeImdbId(tile.imdb) == cleanImdb
+                        }
+                        val fullQueue = TvStateLogic.buildCatalogSeriesQueue(
+                            imdbId = cleanImdb,
+                            showTitle = detail.title.ifBlank { showTitle },
+                            year = detail.year ?: item.year,
+                            episodes = eps,
+                            localTile = localTile,
+                        )
+                        val startIdx = fullQueue.indexOfFirst {
+                            it.season == targetSeason && it.episode == targetEpisode
+                        }
+                        if (startIdx >= 0) {
+                            val curQueue = _videoQueue.value
+                            val curItem = curQueue.currentItem
+                            val stillSameEpisode = curItem != null &&
+                                TvRecentWatchLogic.normalizeImdbId(curItem.imdbId) == cleanImdb &&
+                                curItem.season == targetSeason &&
+                                curItem.episode == targetEpisode
+                            if (stillSameEpisode && curQueue.items.size <= 1) {
+                                _videoQueue.value = TvStateLogic.startVideoQueue(
+                                    items = fullQueue,
+                                    startIndex = startIdx,
+                                    shuffle = false,
+                                    label = detail.title.ifBlank { showTitle },
+                                )
+                                prewarmNextInVideoQueue()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun openRecentWatchDetails(item: TvRecentWatchItem) {
+        when (item.kind) {
+            "library" -> {
+                val matchedTile = _catalog.value.videos.firstOrNull { tile ->
+                    tile.key == item.tileKey || tile.items.any { it.entry.key == item.entryKey }
+                }
+                if (matchedTile != null) {
+                    openLibraryTile(matchedTile)
                 } else if (item.imdbId.isNotBlank()) {
-                    openTitleDetail(imdbId = item.imdbId, type = item.mediaType, fallbackTitle = item.title, year = item.year)
+                    openTitleDetail(
+                        imdbId = item.imdbId,
+                        type = if (item.mediaType.equals("series", ignoreCase = true)) "series" else "movie",
+                        fallbackTitle = TvRecentWatchLogic.stripEpisodeSuffix(item.title),
+                        year = item.year,
+                        backdropUrl = item.backdropUrl,
+                        initialSeason = item.season,
+                        initialEpisode = item.episode,
+                    )
                 }
             }
             "external_video" -> {
@@ -3549,7 +3811,7 @@ class TvModel(
                     openTitleDetail(
                         imdbId = item.imdbId,
                         type = if (item.mediaType.equals("series", ignoreCase = true)) "series" else "movie",
-                        fallbackTitle = item.title,
+                        fallbackTitle = TvRecentWatchLogic.stripEpisodeSuffix(item.title),
                         year = item.year,
                         backdropUrl = item.backdropUrl,
                         initialSeason = item.season,
@@ -3566,12 +3828,17 @@ class TvModel(
         }.getOrDefault(emptyList())
 
     private fun saveRecentlyWatched(items: List<TvRecentWatchItem>) {
-        runCatching {
-            val tmp = File(castDir, "recently-watched.json.tmp")
-            tmp.writeText(TvRecentWatchLogic.toJsonString(items))
-            if (!tmp.renameTo(recentlyWatchedFile)) {
-                recentlyWatchedFile.writeText(TvRecentWatchLogic.toJsonString(items))
-                tmp.delete()
+        val snapshot = items.toList()
+        scope.launch(diskIo) {
+            runCatching {
+                castDir.mkdirs()
+                val encoded = TvRecentWatchLogic.toJsonString(snapshot)
+                val tmp = File(castDir, "recently-watched.json.tmp")
+                tmp.writeText(encoded)
+                if (!tmp.renameTo(recentlyWatchedFile)) {
+                    recentlyWatchedFile.writeText(encoded)
+                    tmp.delete()
+                }
             }
         }
     }
@@ -3900,7 +4167,7 @@ class TvModel(
     }
 
     fun linkWithRecoveryPhrase(rawMnemonic: String) {
-        val cleaned = rawMnemonic.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val cleaned = rawMnemonic.trim().split(WHITESPACE_RE).filter { it.isNotEmpty() }
             .joinToString(" ").lowercase(Locale.ROOT)
         val count = cleaned.split(' ').count { it.isNotEmpty() }
         if (count != 12 && count != 24) {
@@ -4387,15 +4654,20 @@ class TvModel(
     }
 
     private fun saveSettingsToDisk(next: Settings, vaultConfigured: Boolean = _vaultStatus.value.configured) {
-        runCatching {
-            next.withoutMnemonic().forDisk(vaultConfigured).save(castDir)
+        scope.launch(diskIo) {
+            runCatching {
+                next.withoutMnemonic().forDisk(vaultConfigured).save(castDir)
+            }
         }
     }
 
     private fun scrubLocalPersonalFiles() {
-        runCatching {
-            saveSettingsToDisk(_settings.value, vaultConfigured = true)
-            if (watchHistoryFile.exists()) watchHistoryFile.delete()
+        val snapshot = _settings.value
+        scope.launch(diskIo) {
+            runCatching {
+                snapshot.withoutMnemonic().forDisk(true).save(castDir)
+                if (watchHistoryFile.exists()) watchHistoryFile.delete()
+            }
         }
     }
 
@@ -4418,16 +4690,21 @@ class TvModel(
     }
 
     private fun saveLocalWatchHistory(history: Map<String, WatchProgress>) {
-        runCatching {
-            castDir.mkdirs()
-            val out = JSONObject()
-            for ((k, v) in history) {
-                out.put(k, v.json())
-            }
-            val tmp = File(castDir, "watch-history.json.tmp")
-            tmp.writeText(out.toString())
-            if (!tmp.renameTo(watchHistoryFile)) {
-                tmp.delete()
+        val snapshot = history.toMap()
+        scope.launch(diskIo) {
+            runCatching {
+                castDir.mkdirs()
+                val out = JSONObject()
+                for ((k, v) in snapshot) {
+                    out.put(k, v.json())
+                }
+                val encoded = out.toString()
+                val tmp = File(castDir, "watch-history.json.tmp")
+                tmp.writeText(encoded)
+                if (!tmp.renameTo(watchHistoryFile)) {
+                    watchHistoryFile.writeText(encoded)
+                    tmp.delete()
+                }
             }
         }
     }

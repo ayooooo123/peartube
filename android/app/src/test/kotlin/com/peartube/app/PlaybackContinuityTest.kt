@@ -85,15 +85,22 @@ class PlaybackContinuityTest {
     @Test
     fun detectSkipIntroFallbackAppliesToEpisodesOnlyNotMovies() {
         val epDuration = 45L * 60_000L
-        // Too early (< 5s)
-        assertNull(detectSkipIntroPrompt(3_000L, epDuration, emptyList(), isEpisode = true))
+        // Shows immediately when the episode starts (0ms)
+        val atStart = detectSkipIntroPrompt(0L, epDuration, emptyList(), isEpisode = true)
+        assertNotNull(atStart)
+        assertEquals(SkipPromptKind.Intro, atStart?.kind)
+        assertEquals("Skip Intro", atStart?.label)
+        assertEquals(85_000L, atStart?.targetMs)
 
-        // Within 5s..150s window for episode >= 12min
+        // Within 0s..95s window for episode >= 12min
         val prompt = detectSkipIntroPrompt(20_000L, epDuration, emptyList(), isEpisode = true)
         assertNotNull(prompt)
         assertEquals(SkipPromptKind.Intro, prompt?.kind)
         assertEquals("Skip Intro", prompt?.label)
         assertEquals(105_000L, prompt?.targetMs)
+
+        // Automatically disappears once past the 95s intro window
+        assertNull(detectSkipIntroPrompt(95_000L, epDuration, emptyList(), isEpisode = true))
 
         // Movies NEVER show time-based Skip Intro fallback
         assertNull(detectSkipIntroPrompt(20_000L, 120L * 60_000L, emptyList(), isEpisode = false))

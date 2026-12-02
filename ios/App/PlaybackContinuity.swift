@@ -115,7 +115,7 @@ enum PlaybackContinuity {
         // Only use the timed fallback when the media has no intro/recap chapter markers.
         guard matchedIntroChapters.isEmpty else { return nil }
         guard isEpisode && durationMs >= 12 * 60_000 else { return nil }
-        guard positionMs >= 5_000 && positionMs <= 150_000 else { return nil }
+        guard positionMs >= 0 && positionMs < 95_000 else { return nil }
 
         let targetMs = min(positionMs + 85_000, durationMs - 30_000)
         guard targetMs > positionMs + 5_000 else { return nil }

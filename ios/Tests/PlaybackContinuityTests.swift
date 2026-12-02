@@ -123,6 +123,16 @@ final class PlaybackContinuityTests: XCTestCase {
 
     func testDetectSkipIntroFallbackForEpisodesOnly() {
         let duration: Double = 30 * 60_000
+        let atStart = PlaybackContinuity.detectSkipIntroPrompt(
+            positionMs: 0,
+            durationMs: duration,
+            chapters: [],
+            isEpisode: true
+        )
+        XCTAssertEqual(atStart?.kind, .intro)
+        XCTAssertEqual(atStart?.label, "Skip Intro")
+        XCTAssertEqual(atStart?.targetMs, 85_000)
+
         let prompt = PlaybackContinuity.detectSkipIntroPrompt(
             positionMs: 20_000,
             durationMs: duration,
@@ -132,6 +142,16 @@ final class PlaybackContinuityTests: XCTestCase {
         XCTAssertEqual(prompt?.kind, .intro)
         XCTAssertEqual(prompt?.label, "Skip Intro")
         XCTAssertEqual(prompt?.targetMs, 105_000)
+
+        // Automatically disappears once past the 95s intro window.
+        XCTAssertNil(
+            PlaybackContinuity.detectSkipIntroPrompt(
+                positionMs: 95_000,
+                durationMs: duration,
+                chapters: [],
+                isEpisode: true
+            )
+        )
 
         // Movies do not get timed Skip Intro fallback.
         XCTAssertNil(

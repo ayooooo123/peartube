@@ -12,7 +12,15 @@ struct TvPlayerView: View {
     let onProgress: (Int64, Int64) -> Void
     let onClose: (Int64, Int64) -> Void
 
+    private enum PlayerFocusTarget: Hashable {
+        case skipPrimary
+        case skipDismiss
+        case upNextPlayNow
+        case upNextCancel
+    }
+
     @StateObject private var controller = TvPlayerController()
+    @FocusState private var focusedTarget: PlayerFocusTarget?
     @State private var hudVisible = true
     @State private var showInfoSheet = false
     @State private var quickSeekDeltaMs: Int64 = 0
@@ -254,11 +262,13 @@ struct TvPlayerView: View {
                                 }
                             }
                             .buttonStyle(TvActionPillButtonStyle(primary: true, compact: true))
+                            .focused($focusedTarget, equals: .skipPrimary)
 
                             Button("Dismiss") {
                                 dismissedSkipKeys.insert(prompt.key)
                             }
                             .buttonStyle(TvActionPillButtonStyle(compact: true))
+                            .focused($focusedTarget, equals: .skipDismiss)
                         }
                         .padding(.horizontal, 18)
                         .padding(.vertical, 12)
@@ -292,12 +302,14 @@ struct TvPlayerView: View {
                                     playNextEpisodeNow()
                                 }
                                 .buttonStyle(TvActionPillButtonStyle(primary: true, compact: true))
+                                .focused($focusedTarget, equals: .upNextPlayNow)
 
                                 Button("Cancel") {
                                     cancelUpNextCountdown()
                                     closePlayer()
                                 }
                                 .buttonStyle(TvActionPillButtonStyle(compact: true))
+                                .focused($focusedTarget, equals: .upNextCancel)
                             }
                         }
                         .padding(32)
@@ -364,6 +376,35 @@ struct TvPlayerView: View {
                 dismissedSkipKeys.insert(prompt.key)
             } else {
                 closePlayer()
+            }
+        }
+        .onChange(of: activeSkipPrompt?.key) { _, newKey in
+            if newKey != nil {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    if activeSkipPrompt?.key == newKey {
+                        focusedTarget = .skipPrimary
+                    }
+                }
+            } else if focusedTarget == .skipPrimary || focusedTarget == .skipDismiss {
+                focusedTarget = nil
+            }
+        }
+        .onChange(of: upNextCountdown != nil) { _, active in
+            if active {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    if upNextCountdown != nil {
+                        focusedTarget = .upNextPlayNow
+                    }
+                }
+            }
+        }
+        .onChange(of: hudVisible) { _, visible in
+            if !visible, activeSkipPrompt != nil {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    if !hudVisible, activeSkipPrompt != nil {
+                        focusedTarget = .skipPrimary
+                    }
+                }
             }
         }
         .onAppear {

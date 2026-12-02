@@ -816,12 +816,76 @@ private fun TvAppRoot(
         onDispose {}
     }
 
-    LaunchedEffect(hudVisible, overlaySheet, handle, navState.overlay, upNextCountdown != null, state.error, playbackRecovery.active) {
+    val currentPlay = loadedPlayback
+    val currentExternal = activePlayback
+        ?.takeIf { it.sessionId == currentPlay?.sessionId }
+        ?.external
+        ?: currentPlay?.external
+    val normalizedChapters = remember(state.chapters, currentExternal?.discoverChapters, state.durationMs) {
+        normalizePlaybackChapters(
+            containerChapters = state.chapters,
+            discoverChapters = currentExternal?.discoverChapters.orEmpty(),
+            durationMs = state.durationMs,
+        )
+    }
+    val isEpisodePlayback = currentPlay?.entry?.isEpisode == true ||
+        (currentExternal?.season != null && currentExternal?.episode != null) ||
+        currentExternal?.mediaType.equals("series", ignoreCase = true)
+    val isDiscoverPlayback = currentExternal?.isDiscoverVideo == true
+    val hasNextQueueItem = currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext
+    val nextQueuedTitle = videoQueue.nextItem?.title.orEmpty()
+    val activeSkipPrompt = remember(
+        handle,
+        currentPlay?.sessionId,
+        state.positionMs,
+        state.durationMs,
+        normalizedChapters,
+        isEpisodePlayback,
+        isDiscoverPlayback,
+        hasNextQueueItem,
+        nextQueuedTitle,
+        dismissedSkipKeys,
+        upNextCountdown,
+        overlaySheet,
+        navState.overlay,
+        state.error,
+        playbackRecovery.active,
+        externalPlayBusy,
+        quickSeekTargetMs,
+    ) {
+        if (handle == 0L || currentPlay == null ||
+            upNextCountdown != null || overlaySheet != null || navState.overlay != TvOverlay.None ||
+            state.error != null || playbackRecovery.active || externalPlayBusy || quickSeekTargetMs != null
+        ) {
+            null
+        } else {
+            val credits = detectSkipCreditsOrNextPrompt(
+                positionMs = state.positionMs,
+                durationMs = state.durationMs,
+                chapters = normalizedChapters,
+                isEpisode = isEpisodePlayback,
+                isExternalVideo = isDiscoverPlayback,
+                hasNext = hasNextQueueItem,
+                nextTitle = nextQueuedTitle,
+            )?.takeIf { it.key !in dismissedSkipKeys }
+            credits ?: detectSkipIntroPrompt(
+                positionMs = state.positionMs,
+                durationMs = state.durationMs,
+                chapters = normalizedChapters,
+                isEpisode = isEpisodePlayback,
+            )?.takeIf { it.key !in dismissedSkipKeys }
+        }
+    }
+
+    LaunchedEffect(hudVisible, overlaySheet, handle, navState.overlay, upNextCountdown != null, state.error, playbackRecovery.active, activeSkipPrompt?.key) {
         if (upNextCountdown != null) return@LaunchedEffect
         if (state.error != null && !playbackRecovery.active) return@LaunchedEffect
         if (overlaySheet != null && navState.overlay == TvOverlay.None) {
             delay(80)
             runCatching { sheetFirstFocus.requestFocus() }
+        } else if (handle != 0L && activeSkipPrompt != null && navState.overlay == TvOverlay.None) {
+            delay(80)
+            runCatching { skipPillFocus.requestFocus() }
         } else if (handle != 0L && hudVisible && navState.overlay == TvOverlay.None) {
             delay(80)
             runCatching { playBtnFocus.requestFocus() }
@@ -897,7 +961,37 @@ private fun TvAppRoot(
                     latestHolder.snap = snap
                     snap.displayAspect?.let { host.fit(it) }
                     snap.videoFps?.let { host.matchFrameRate(it) }
+                    val snapChapters = normalizePlaybackChapters(
+                        containerChapters = snap.chapters,
+                        discoverChapters = curPlay.external?.discoverChapters.orEmpty(),
+                        durationMs = snap.durationMs,
+                    )
+                    val snapIsEpisode = curPlay.entry?.isEpisode == true ||
+                        (curPlay.external?.season != null && curPlay.external?.episode != null) ||
+                        curPlay.external?.mediaType.equals("series", ignoreCase = true)
+                    val snapIsDiscover = curPlay.external?.isDiscoverVideo == true
+                    val snapQueue = model.videoQueue.value
+                    val snapHasNext = curPlay.kind != TvPlaybackKind.Cast && snapQueue.hasNext
+                    val snapNextTitle = snapQueue.nextItem?.title.orEmpty()
+                    val snapPromptKey = (
+                        detectSkipCreditsOrNextPrompt(
+                            positionMs = snap.positionMs,
+                            durationMs = snap.durationMs,
+                            chapters = snapChapters,
+                            isEpisode = snapIsEpisode,
+                            isExternalVideo = snapIsDiscover,
+                            hasNext = snapHasNext,
+                            nextTitle = snapNextTitle,
+                        )?.takeIf { it.key !in dismissedSkipKeys }
+                            ?: detectSkipIntroPrompt(
+                                positionMs = snap.positionMs,
+                                durationMs = snap.durationMs,
+                                chapters = snapChapters,
+                                isEpisode = snapIsEpisode,
+                            )?.takeIf { it.key !in dismissedSkipKeys }
+                        )?.key
                     val visibleChange = uiOpen ||
+                        snapPromptKey != activeSkipPrompt?.key ||
                         snap.playing != state.playing ||
                         snap.buffering != state.buffering ||
                         snap.error != state.error ||
@@ -966,7 +1060,11 @@ private fun TvAppRoot(
         if (handle != 0L && hudVisible && overlaySheet == null && navState.overlay == TvOverlay.None && upNextCountdown == null && state.playing && state.error == null) {
             delay(5000)
             hudVisible = false
-            runCatching { stageFocus.requestFocus() }
+            if (activeSkipPrompt != null) {
+                runCatching { skipPillFocus.requestFocus() }
+            } else {
+                runCatching { stageFocus.requestFocus() }
+            }
         }
     }
 
@@ -1024,63 +1122,6 @@ private fun TvAppRoot(
         return
     }
 
-    val currentPlay = loadedPlayback
-    val currentExternal = activePlayback
-        ?.takeIf { it.sessionId == currentPlay?.sessionId }
-        ?.external
-        ?: currentPlay?.external
-    val normalizedChapters = remember(state.chapters, currentExternal?.discoverChapters, state.durationMs) {
-        normalizePlaybackChapters(
-            containerChapters = state.chapters,
-            discoverChapters = currentExternal?.discoverChapters.orEmpty(),
-            durationMs = state.durationMs,
-        )
-    }
-    val isEpisodePlayback = currentPlay?.entry?.isEpisode == true ||
-        (currentExternal?.season != null && currentExternal?.episode != null) ||
-        currentExternal?.mediaType.equals("series", ignoreCase = true)
-    val isDiscoverPlayback = currentExternal?.isDiscoverVideo == true
-    val hasNextQueueItem = currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext
-    val nextQueuedTitle = videoQueue.nextItem?.title.orEmpty()
-    val activeSkipPrompt = remember(
-        state.positionMs,
-        state.durationMs,
-        normalizedChapters,
-        isEpisodePlayback,
-        isDiscoverPlayback,
-        hasNextQueueItem,
-        nextQueuedTitle,
-        dismissedSkipKeys,
-        upNextCountdown,
-        overlaySheet,
-        navState.overlay,
-        state.error,
-        playbackRecovery.active,
-        externalPlayBusy,
-        quickSeekTargetMs,
-    ) {
-        if (upNextCountdown != null || overlaySheet != null || navState.overlay != TvOverlay.None ||
-            state.error != null || playbackRecovery.active || externalPlayBusy || quickSeekTargetMs != null
-        ) {
-            null
-        } else {
-            val credits = detectSkipCreditsOrNextPrompt(
-                positionMs = state.positionMs,
-                durationMs = state.durationMs,
-                chapters = normalizedChapters,
-                isEpisode = isEpisodePlayback,
-                isExternalVideo = isDiscoverPlayback,
-                hasNext = hasNextQueueItem,
-                nextTitle = nextQueuedTitle,
-            )?.takeIf { it.key !in dismissedSkipKeys }
-            credits ?: detectSkipIntroPrompt(
-                positionMs = state.positionMs,
-                durationMs = state.durationMs,
-                chapters = normalizedChapters,
-                isEpisode = isEpisodePlayback,
-            )?.takeIf { it.key !in dismissedSkipKeys }
-        }
-    }
     fun triggerSkipPrompt(prompt: SkipPrompt) {
         dismissedSkipKeys = dismissedSkipKeys + prompt.key
         skipPillPrimaryFocused = false
@@ -1156,13 +1197,16 @@ private fun TvAppRoot(
         navState.overlay == TvOverlay.None &&
         upNextCountdown == null
 
-    LaunchedEffect(activeSkipPrompt?.key, showHud) {
-        if (activeSkipPrompt != null && !showHud) {
-            delay(80)
+    LaunchedEffect(activeSkipPrompt?.key) {
+        if (activeSkipPrompt != null) {
+            delay(60)
             runCatching { skipPillFocus.requestFocus() }
-        } else if (activeSkipPrompt == null) {
+        } else {
             skipPillPrimaryFocused = false
             skipPillDismissFocused = false
+            if (handle != 0L && !hudVisible && overlaySheet == null && navState.overlay == TvOverlay.None && upNextCountdown == null) {
+                runCatching { stageFocus.requestFocus() }
+            }
         }
     }
 
@@ -1778,8 +1822,20 @@ private fun TvAppRoot(
                         )
                         .padding(horizontal = 24.dp, vertical = 13.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    if (skipPillPrimaryFocused) {
+                        Text(
+                            text = "OK",
+                            color = TvPearl,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(TvPearlInk)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
                     Text(
                         text = pillLabel,
                         color = if (skipPillPrimaryFocused || prompt.actionIsNext) TvPearlInk else TvWhite,

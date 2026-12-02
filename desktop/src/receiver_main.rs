@@ -91,7 +91,7 @@ struct JoinedPairCreds {
     reopen: bool,
 }
 
-actions!(tv_receiver, [Quit, TogglePlay, SkipBack, SkipForward, ToggleFullscreen, StopPlayer]);
+actions!(tv_receiver, [Quit, TogglePlay, ActivateSkipPrompt, SkipBack, SkipForward, ToggleFullscreen, StopPlayer]);
 
 icon_assets!(ReceiverIcons, [
     Captions, Volume2, Cast, Tv, QrCode, Search, Download, X,
@@ -3183,6 +3183,19 @@ impl TvReceiverApp {
                         }
                         cx.notify();
                     }))
+                    .on_action(cx.listener(|this, _: &ActivateSkipPrompt, window, cx| {
+                        let Some(prompt) = this.active_skip_prompt() else {
+                            return;
+                        };
+                        this.dismissed_skip_keys.insert(prompt.key);
+                        if prompt.action_is_next {
+                            this.play_next_in_video_queue(window, cx);
+                        } else if let (Some(p), Some(ms)) = (&this.player, prompt.target_ms) {
+                            p.seek(Duration::from_millis(ms));
+                            this.report_now(cx);
+                        }
+                        cx.notify();
+                    }))
                     .on_action(cx.listener(|this, _: &SkipBack, _, cx| {
                         this.hud_until = Instant::now() + SHOW_HUD;
                         if let Some(p) = &this.player {
@@ -3201,7 +3214,10 @@ impl TvReceiverApp {
                     }))
                     .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
                     .on_action(cx.listener(|this, _: &StopPlayer, window, cx| {
-                        if window.is_fullscreen() {
+                        if let Some(prompt) = this.active_skip_prompt() {
+                            this.dismissed_skip_keys.insert(prompt.key);
+                            cx.notify();
+                        } else if window.is_fullscreen() {
                             window.toggle_fullscreen();
                         } else {
                             this.stop_player_and_report(window, cx);
@@ -3582,6 +3598,7 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("space", TogglePlay, Some(PLAYER_CONTEXT)),
+            KeyBinding::new("enter", ActivateSkipPrompt, Some(PLAYER_CONTEXT)),
             KeyBinding::new("left", SkipBack, Some(PLAYER_CONTEXT)),
             KeyBinding::new("right", SkipForward, Some(PLAYER_CONTEXT)),
             KeyBinding::new("f", ToggleFullscreen, Some(PLAYER_CONTEXT)),

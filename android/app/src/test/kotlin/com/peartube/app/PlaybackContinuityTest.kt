@@ -259,4 +259,31 @@ class PlaybackContinuityTest {
         assertEquals(6_500L, ERROR_BANNER_AUTO_DISMISS_MS)
         assertTrue(ERROR_BANNER_AUTO_DISMISS_MS > NOTICE_BANNER_AUTO_DISMISS_MS)
     }
+
+    @Test
+    fun fallbackNextEpisodeQueueSeedsSeriesWithoutCatalogMetadata() {
+        assertEquals(1 to 7, VideoQueueLogic.parseSeasonEpisodeFromTitle("Dragon Ball S01E07"))
+        assertEquals(3 to 2, VideoQueueLogic.parseSeasonEpisodeFromTitle("Show 3x02"))
+        assertNull(VideoQueueLogic.parseSeasonEpisodeFromTitle("Inception 2010"))
+
+        val pair = VideoQueueLogic.buildFallbackNextEpisodeQueue(
+            imdbId = "tt0088509",
+            showTitle = "Dragon Ball S01E01",
+            year = 1986,
+            season = 1,
+            episode = 1,
+        )
+        assertEquals(2, pair.size)
+        assertEquals("Dragon Ball · S01E01", pair[0].title)
+        assertEquals("Dragon Ball · S01E02", pair[1].title)
+        assertEquals("imdb:tt0088509:s01e02", pair[1].id)
+        assertEquals("tt0088509", pair[1].imdbId)
+        assertEquals(1, pair[1].season)
+        assertEquals(2, pair[1].episode)
+
+        val started = VideoQueueLogic.start(pair, startIndex = 0, shuffle = false, label = "Dragon Ball")
+        assertTrue(started.hasNext)
+        assertEquals(2, started.nextItem?.episode)
+        assertTrue(VideoQueueLogic.buildFallbackNextEpisodeQueue("tt0088509", "Dragon Ball", 1986, 1, 0).isEmpty())
+    }
 }

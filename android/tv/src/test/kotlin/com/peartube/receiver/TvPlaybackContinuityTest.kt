@@ -177,4 +177,93 @@ class TvPlaybackContinuityTest {
         assertFalse(TvStateLogic.isActivePlaybackSameEpisode(activeEpPlayback, "tt9999999", 1, 2))
         assertFalse(TvStateLogic.isActivePlaybackSameEpisode(null, "tt0903747", 1, 2))
     }
+
+    @Test
+    fun fallbackNextEpisodeSeedsSeriesQueueWhenCatalogMetadataIsMissing() {
+        assertEquals(1 to 5, TvStateLogic.parseSeasonEpisodeFromTitle("Dragon Ball S01E05 1080p"))
+        assertEquals(2 to 12, TvStateLogic.parseSeasonEpisodeFromTitle("Dragon.Ball.2x12.mkv"))
+        assertNull(TvStateLogic.parseSeasonEpisodeFromTitle("The Matrix 1999 2160p"))
+
+        // Dragon Ball tt0088509 has no Season 1 metadata in Cinemeta: fallback still queues S01E02
+        val pair = TvStateLogic.buildFallbackNextEpisodeQueue(
+            imdbId = "tt0088509",
+            showTitle = "Dragon Ball S01E01",
+            year = 1986,
+            season = 1,
+            episode = 1,
+        )
+        assertEquals(2, pair.size)
+        assertEquals("Dragon Ball · S01E01", pair[0].title)
+        assertEquals("Dragon Ball · S01E02", pair[1].title)
+        assertEquals("imdb:tt0088509:s01e02", pair[1].externalId)
+        assertEquals("tt0088509", pair[1].imdbId)
+        assertEquals(1, pair[1].season)
+        assertEquals(2, pair[1].episode)
+
+        // Ended external episode with empty queue still resolves next episode via fallbackNextEpisodeItem
+        val endedDragonBall = TvActivePlayback(
+            kind = TvPlaybackKind.External,
+            title = "Dragon Ball S01E01",
+            streamUrl = "http://127.0.0.1:8174/stream/db1",
+            external = ActiveExternalPlayback(
+                id = "imdb:tt0088509:s01e01",
+                imdbId = "tt0088509",
+                mediaType = "series",
+                season = 1,
+                episode = 1,
+            ),
+        )
+        val fallbackNext = TvStateLogic.fallbackNextEpisodeItem(endedDragonBall)
+        assertNotNull(fallbackNext)
+        assertEquals(1, fallbackNext?.season)
+        assertEquals(2, fallbackNext?.episode)
+        assertEquals("imdb:tt0088509:s01e02", fallbackNext?.externalId)
+
+        // Ended raw external search result with SxxEyy only in title also resolves next episode
+        val endedTitleOnlyEp = TvActivePlayback(
+            kind = TvPlaybackKind.External,
+            title = "Dragon Ball S01E04 1080p",
+            streamUrl = "http://127.0.0.1:8174/stream/db4",
+            external = ActiveExternalPlayback(
+                id = "ext:db4",
+                imdbId = "",
+                mediaType = "series",
+                season = null,
+                episode = null,
+            ),
+        )
+        val titleOnlyNext = TvStateLogic.fallbackNextEpisodeItem(endedTitleOnlyEp)
+        assertNotNull(titleOnlyNext)
+        assertEquals(1, titleOnlyNext?.season)
+        assertEquals(5, titleOnlyNext?.episode)
+        assertEquals("Dragon Ball S01E05", titleOnlyNext?.query)
+
+        // Movies, Discover videos, and Cast sessions NEVER synthesize a fake next episode
+        val moviePlay = TvActivePlayback(
+            kind = TvPlaybackKind.External,
+            title = "The Matrix",
+            streamUrl = "http://127.0.0.1:8174/stream/m1",
+            external = ActiveExternalPlayback(id = "imdb:tt0133093", imdbId = "tt0133093", mediaType = "movie"),
+        )
+        assertNull(TvStateLogic.fallbackNextEpisodeItem(moviePlay))
+
+        val ytPlay = TvActivePlayback(
+            kind = TvPlaybackKind.External,
+            title = "YouTube Video S01E01 Review",
+            streamUrl = "http://127.0.0.1:8174/stream/yt1",
+            external = ActiveExternalPlayback(
+                id = "yt1",
+                discoverUrl = "https://youtube.com/watch?v=abc",
+                discoverSource = "youtube",
+            ),
+        )
+        assertNull(TvStateLogic.fallbackNextEpisodeItem(ytPlay))
+
+        val castPlay = TvActivePlayback(
+            kind = TvPlaybackKind.Cast,
+            title = "Dragon Ball S01E01",
+            streamUrl = "http://127.0.0.1:8174/stream/c1",
+        )
+        assertNull(TvStateLogic.fallbackNextEpisodeItem(castPlay))
+    }
 }

@@ -1029,6 +1029,7 @@ private fun TvAppRoot(
                             model.recordWatchProgress(curPlay.entry, dur, dur)
                         }
                         val nextQueued = TvStateLogic.nextItemForAutoAdvance(curPlay.kind, model.videoQueue.value)
+                            ?: model.ensureFallbackNextForEndedPlayback(curPlay)
                         if (nextQueued != null) {
                             model.prewarmNextInVideoQueue()
                             overlaySheet = null

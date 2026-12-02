@@ -700,6 +700,85 @@ internal object VideoQueueLogic {
             }
         }
     }
+
+    private val seasonEpisodePattern = Regex("""(?i)\bS(\d{1,2})\s*E(\d{1,3})\b|\b(\d{1,2})x(\d{1,3})\b""")
+    private val trailingEpisodeSuffix = Regex("""(?i)\s*(?:[·\-]\s*)?(?:S\d{1,2}\s*E\d{1,3}|\d{1,2}x\d{1,3})\b.*$""")
+
+    fun parseSeasonEpisodeFromTitle(text: String): Pair<Int, Int>? {
+        val m = seasonEpisodePattern.find(text) ?: return null
+        val s = (m.groupValues[1].ifEmpty { m.groupValues[3] }).toIntOrNull() ?: return null
+        val e = (m.groupValues[2].ifEmpty { m.groupValues[4] }).toIntOrNull() ?: return null
+        if (s < 0 || e <= 0) return null
+        return s to e
+    }
+
+    fun stripEpisodeSuffix(title: String): String =
+        title.replace(trailingEpisodeSuffix, "").trim().ifBlank { title.trim() }
+
+    fun buildFallbackNextEpisodeQueue(
+        imdbId: String,
+        showTitle: String,
+        year: Int? = null,
+        season: Int,
+        episode: Int,
+        currentEntry: Entry? = null,
+        localTile: LibraryTile? = null,
+    ): List<VideoQueueItem> {
+        if (season < 0 || episode <= 0) return emptyList()
+        val cleanImdb = imdbId.trim().removePrefix("imdb:").substringBefore(':').trim()
+            .takeIf { it.startsWith("tt", ignoreCase = true) }.orEmpty()
+        val cleanShow = stripEpisodeSuffix(showTitle).ifBlank { cleanImdb }
+        val nextEpNum = episode + 1
+        val curCode = "S%02dE%02d".format(Locale.ROOT, season, episode)
+        val nextCode = "S%02dE%02d".format(Locale.ROOT, season, nextEpNum)
+        val localNext = localTile?.items
+            ?.map { it.entry }
+            ?.firstOrNull { !it.locked && it.streamUrl.isNotBlank() && it.season == season && it.episode == nextEpNum }
+        if (cleanImdb.isEmpty() && localNext == null && cleanShow.isBlank()) return emptyList()
+        val curItem = if (currentEntry != null && currentEntry.local && !currentEntry.locked && currentEntry.streamUrl.isNotBlank()) {
+            VideoQueueItem.fromEntry(
+                entry = currentEntry,
+                showTitle = cleanShow,
+                subtitle = "$curCode · Library",
+                imdbId = cleanImdb,
+            )
+        } else {
+            val curId = if (cleanImdb.isNotEmpty()) "imdb:$cleanImdb:s%02de%02d".format(Locale.ROOT, season, episode) else ""
+            VideoQueueItem(
+                entry = null,
+                id = curId,
+                imdbId = cleanImdb,
+                mediaType = "series",
+                title = "$cleanShow · $curCode",
+                subtitle = curCode,
+                year = year,
+                season = season,
+                episode = episode,
+            )
+        }
+        val nextItem = if (localNext != null) {
+            VideoQueueItem.fromEntry(
+                entry = localNext,
+                showTitle = cleanShow,
+                subtitle = "$nextCode · Library",
+                imdbId = cleanImdb,
+            )
+        } else {
+            val nextId = if (cleanImdb.isNotEmpty()) "imdb:$cleanImdb:s%02de%02d".format(Locale.ROOT, season, nextEpNum) else ""
+            VideoQueueItem(
+                entry = null,
+                id = nextId,
+                imdbId = cleanImdb,
+                mediaType = "series",
+                title = "$cleanShow · $nextCode",
+                subtitle = nextCode,
+                year = year,
+                season = season,
+                episode = nextEpNum,
+            )
+        }
+        return listOf(curItem, nextItem)
+    }
 }
 
 sealed interface Screen {
@@ -1939,6 +2018,70 @@ class AppModel(private val app: Application) {
         }
     }
 
+    private fun isRealCatalogSeriesFinale(
+        queue: VideoQueueState,
+        imdbId: String,
+        season: Int,
+        episode: Int,
+    ): Boolean {
+        if (!queue.hasQueue || queue.hasNext || queue.items.size <= 2) return false
+        if (queue.items.none { it.entry == null && !it.isDiscoverVideo }) return false
+        val cur = queue.currentItem ?: return false
+        if (cur.season != season || cur.episode != episode) return false
+        val cleanImdb = imdbId.trim().removePrefix("imdb:").substringBefore(':').trim()
+        if (cleanImdb.isEmpty()) return true
+        val curImdb = cur.imdbId.trim().ifBlank { extractImdbId(cur.id).orEmpty() }
+            .removePrefix("imdb:").substringBefore(':').trim()
+        return curImdb.equals(cleanImdb, ignoreCase = true)
+    }
+
+    private fun seedFallbackNextEpisodeIfNeeded(
+        imdbId: String,
+        showTitle: String,
+        year: Int?,
+        season: Int,
+        episode: Int,
+        currentEntry: Entry? = null,
+        localTile: LibraryTile? = null,
+    ) {
+        val curQueue = _videoQueue.value
+        if (curQueue.hasNext) return
+        if (isRealCatalogSeriesFinale(curQueue, imdbId, season, episode)) return
+        val resolvedTile = localTile ?: currentEntry?.let { findLibrarySeriesTile(it, imdbId) }
+        if (resolvedTile != null) {
+            val libItems = VideoQueueLogic.buildLibrarySeriesQueue(resolvedTile, startSeason = season)
+            val libIdx = libItems.indexOfFirst { it.season == season && it.episode == episode }
+            if (libIdx >= 0 && libIdx + 1 < libItems.size) {
+                _videoQueue.value = VideoQueueLogic.start(
+                    items = libItems,
+                    startIndex = libIdx,
+                    shuffle = false,
+                    label = resolvedTile.title.ifBlank { showTitle },
+                )
+                prewarmNextInVideoQueue()
+                return
+            }
+        }
+        val fallback = VideoQueueLogic.buildFallbackNextEpisodeQueue(
+            imdbId = imdbId,
+            showTitle = showTitle,
+            year = year,
+            season = season,
+            episode = episode,
+            currentEntry = currentEntry,
+            localTile = resolvedTile,
+        )
+        if (fallback.size > 1) {
+            _videoQueue.value = VideoQueueLogic.start(
+                items = fallback,
+                startIndex = 0,
+                shuffle = false,
+                label = VideoQueueLogic.stripEpisodeSuffix(showTitle).ifBlank { showTitle },
+            )
+            prewarmNextInVideoQueue()
+        }
+    }
+
     private fun populateSeriesQueueForEntry(entry: Entry) {
         val imdb = extractImdbId(entry.id).orEmpty()
         val matchedTile = findLibrarySeriesTile(entry, imdb)
@@ -1956,13 +2099,31 @@ class AppModel(private val app: Application) {
                 )
             }
         }
-        val season = entry.season
-        val episode = entry.episode
+        val parsedSe = if (entry.season != null && entry.episode != null) {
+            entry.season to entry.episode
+        } else {
+            VideoQueueLogic.parseSeasonEpisodeFromTitle(entry.title)
+        }
+        val season = parsedSe?.first
+        val episode = parsedSe?.second
+        val showTitle = matchedTile?.title ?: entry.baseTitle.ifBlank { VideoQueueLogic.stripEpisodeSuffix(entry.title) }
+        val showYear = (matchedTile?.year ?: entry.year)?.take(4)?.toIntOrNull()
+        if (season != null && episode != null) {
+            seedFallbackNextEpisodeIfNeeded(
+                imdbId = imdb,
+                showTitle = showTitle,
+                year = showYear,
+                season = season,
+                episode = episode,
+                currentEntry = entry,
+                localTile = matchedTile,
+            )
+        }
         if (imdb.isNotBlank() && season != null && episode != null) {
             ensureSeriesQueueInBackground(
                 imdbId = imdb,
-                showTitle = matchedTile?.title ?: entry.baseTitle.ifBlank { entry.title },
-                year = (matchedTile?.year ?: entry.year)?.take(4)?.toIntOrNull(),
+                showTitle = showTitle,
+                year = showYear,
                 season = season,
                 episode = episode,
             )
@@ -2011,7 +2172,7 @@ class AppModel(private val app: Application) {
             }
             val curQueue = _videoQueue.value
             val canUpgrade = !curQueue.hasQueue ||
-                curQueue.items.size <= 1 ||
+                curQueue.items.size <= 2 ||
                 (!curQueue.shuffleMode && curQueue.items.size < merged.size && curQueue.items.all {
                     it.imdbId.equals(cleanImdb, ignoreCase = true) ||
                         extractImdbId(it.id).equals(cleanImdb, ignoreCase = true)
@@ -8987,15 +9148,33 @@ class AppModel(private val app: Application) {
             preserveMode = preserveMode,
             isRecovery = isRecovery,
         )
-        if (!isRecovery && season != null && episode != null && _videoQueue.value.items.size <= 1) {
+        val parsedSe = if (season != null && episode != null) {
+            season to episode
+        } else {
+            VideoQueueLogic.parseSeasonEpisodeFromTitle(fallbackTitle)
+                ?: VideoQueueLogic.parseSeasonEpisodeFromTitle(result.filename)
+                ?: result.candidate?.displayTitle?.let(VideoQueueLogic::parseSeasonEpisodeFromTitle)
+        }
+        val effSeason = parsedSe?.first
+        val effEpisode = parsedSe?.second
+        if (!isRecovery && effSeason != null && effEpisode != null) {
             val resolvedImdb = fallbackImdbId.trim().ifBlank { extractImdbId(canonicalId).orEmpty() }
-            if (resolvedImdb.isNotBlank()) {
+            val resolvedShowTitle = VideoQueueLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { cleanTitle })
+            seedFallbackNextEpisodeIfNeeded(
+                imdbId = resolvedImdb,
+                showTitle = resolvedShowTitle,
+                year = fallbackYear,
+                season = effSeason,
+                episode = effEpisode,
+                currentEntry = entry,
+            )
+            if (resolvedImdb.isNotBlank() && (_videoQueue.value.items.size <= 2 || !_videoQueue.value.hasNext)) {
                 ensureSeriesQueueInBackground(
                     imdbId = resolvedImdb,
-                    showTitle = fallbackTitle.trim().ifBlank { cleanTitle },
+                    showTitle = resolvedShowTitle,
                     year = fallbackYear,
-                    season = season,
-                    episode = episode,
+                    season = effSeason,
+                    episode = effEpisode,
                 )
             }
         }

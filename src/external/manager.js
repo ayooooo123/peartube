@@ -287,7 +287,7 @@ export function createExternalStreaming ({
     }
 
     const attempts = []
-    for (const item of playable.slice(0, 4)) {
+    for (const item of playable.slice(0, 8)) {
       try {
         const result = await resolveCandidateObject(item.candidate, item.meta)
         const full = { ...result, candidates: searchRes.candidates, errors: searchRes.errors }

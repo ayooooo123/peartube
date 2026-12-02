@@ -504,12 +504,14 @@ private fun TvAppRoot(
     val navState by model.navState.collectAsState()
     val externalPlayBusy by model.externalPlayBusy.collectAsState()
     val externalSaveBusy by model.externalSaveBusy.collectAsState()
+    val playbackRecovery by model.playbackRecovery.collectAsState()
     val notice by model.notice.collectAsState()
 
     var handle by remember { mutableLongStateOf(0L) }
     var loadedPlayback by remember { mutableStateOf<TvActivePlayback?>(null) }
     var state by remember { mutableStateOf(PlayerState()) }
     var openError by remember { mutableStateOf<String?>(null) }
+    var recoveryTriggeredForSession by remember { mutableStateOf<Long?>(null) }
     var pendingSeekMs by remember { mutableStateOf<Long?>(null) }
     var hudVisible by remember { mutableStateOf(true) }
     var hudTouches by remember { mutableIntStateOf(0) }
@@ -525,6 +527,7 @@ private fun TvAppRoot(
     val playBtnFocus = remember { FocusRequester() }
     val sheetFirstFocus = remember { FocusRequester() }
     val countdownPlayNowFocus = remember { FocusRequester() }
+    val errorRetryFocus = remember { FocusRequester() }
 
     val latestHolder = remember(handle) { object { var snap: PlayerState? = null; var reportedTracksSig: String = "" } }
 
@@ -721,15 +724,17 @@ private fun TvAppRoot(
         closeStream(clearModelPlayback = false, reportCastIdle = true)
         worker.isStreaming = true
         openError = null
+        recoveryTriggeredForSession = null
         overlaySheet = null
         touchHud()
         pendingSeekMs = play.startPositionMs.takeIf { it > 0L }
         host.open()
         (activity as? ReceiverActivity)?.ensureComposeFocus()
+        var openFailureMsg: String? = null
         val opened = runCatching { NativePlayer.openWithOptions(play.streamUrl, null, "auto", "exact", false) }
             .onFailure {
                 host.close()
-                openError = "Player could not start: ${it.message}"
+                openFailureMsg = "Player could not start: ${it.message}"
             }
             .getOrDefault(0L)
         if (opened != 0L) {
@@ -744,7 +749,31 @@ private fun TvAppRoot(
         } else {
             loadedPlayback = null
             host.close()
-            model.clearActivePlayback()
+            val errMsg = openFailureMsg ?: "Failed to open source stream."
+            if (play.kind != TvPlaybackKind.Cast) {
+                recoveryTriggeredForSession = play.sessionId
+                model.recoverFromPlaybackError(play, errMsg, play.startPositionMs)
+            } else {
+                openError = errMsg
+                model.clearActivePlayback()
+            }
+        }
+    }
+
+    LaunchedEffect(state.error, loadedPlayback?.sessionId) {
+        val errTxt = state.error?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        val curPlay = loadedPlayback ?: return@LaunchedEffect
+        if (curPlay.kind == TvPlaybackKind.Cast) return@LaunchedEffect
+        if (recoveryTriggeredForSession == curPlay.sessionId) return@LaunchedEffect
+        recoveryTriggeredForSession = curPlay.sessionId
+        val resumePos = state.positionMs.takeIf { it > 0L } ?: curPlay.startPositionMs
+        model.recoverFromPlaybackError(curPlay, errTxt, resumePos)
+    }
+
+    LaunchedEffect(state.error, playbackRecovery.active, playbackRecovery.exhausted, navState.overlay) {
+        if (handle != 0L && state.error != null && !playbackRecovery.active && navState.overlay == TvOverlay.None) {
+            delay(80)
+            runCatching { errorRetryFocus.requestFocus() }
         }
     }
 
@@ -777,8 +806,9 @@ private fun TvAppRoot(
         onDispose {}
     }
 
-    LaunchedEffect(hudVisible, overlaySheet, handle, navState.overlay, upNextCountdown != null) {
+    LaunchedEffect(hudVisible, overlaySheet, handle, navState.overlay, upNextCountdown != null, state.error, playbackRecovery.active) {
         if (upNextCountdown != null) return@LaunchedEffect
+        if (state.error != null && !playbackRecovery.active) return@LaunchedEffect
         if (overlaySheet != null && navState.overlay == TvOverlay.None) {
             delay(80)
             runCatching { sheetFirstFocus.requestFocus() }
@@ -931,12 +961,34 @@ private fun TvAppRoot(
     }
 
     if (handle == 0L || loadedPlayback == null) {
-        Column(Modifier.fillMaxSize()) {
-            openError?.let { err ->
-                TvBanner(text = err, isError = true, onDismiss = { openError = null })
+        Box(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize()) {
+                openError?.let { err ->
+                    TvBanner(text = err, isError = true, onDismiss = { openError = null })
+                }
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    TvRootScreen(model = model)
+                }
             }
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                TvRootScreen(model = model)
+            if (playbackRecovery.active) {
+                Row(
+                    Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(TvCard.copy(alpha = 0.94f))
+                        .border(1.5.dp, TvAccent, RoundedCornerShape(18.dp))
+                        .padding(horizontal = 24.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    CircularProgressIndicator(color = TvAccent, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+                    Text(
+                        playbackRecovery.statusText.ifBlank { "Switching to another source…" },
+                        color = TvInk,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
         }
         return
@@ -1139,10 +1191,14 @@ private fun TvAppRoot(
                 host.place(b.left.roundToInt(), b.top.roundToInt(), b.width.roundToInt(), b.height.roundToInt())
             },
         )
-        if (state.buffering && state.error == null && !externalPlayBusy && upNextCountdown == null) {
+        if (state.buffering && state.error == null && !externalPlayBusy && !playbackRecovery.active && upNextCountdown == null) {
             CircularProgressIndicator(color = TvWhite, modifier = Modifier.align(Alignment.Center))
         }
-        if (externalPlayBusy) {
+        if (externalPlayBusy || playbackRecovery.active) {
+            val statusLabel = when {
+                playbackRecovery.active -> playbackRecovery.statusText.ifBlank { "Recovering stream…" }
+                else -> "Loading next stream…"
+            }
             Row(
                 Modifier
                     .align(Alignment.Center)
@@ -1154,23 +1210,58 @@ private fun TvAppRoot(
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 CircularProgressIndicator(color = TvAccent, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
-                Text("Loading next stream…", color = TvInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text(statusLabel, color = TvInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             }
         }
-        state.error?.let { errTxt ->
+        val showTerminalError = state.error != null &&
+            !playbackRecovery.active &&
+            (currentPlay?.kind == TvPlaybackKind.Cast || playbackRecovery.exhausted)
+        if (showTerminalError) {
+            val errTxt = state.error.orEmpty()
+            val curPlay = currentPlay
+            val canPickAlternate = curPlay?.external?.hasSearchTarget == true
             Column(
                 Modifier
                     .align(Alignment.Center)
-                    .widthIn(max = 560.dp)
+                    .widthIn(max = 580.dp)
                     .clip(RoundedCornerShape(20.dp))
                     .background(TvCard.copy(alpha = 0.94f))
                     .border(1.dp, TvDanger, RoundedCornerShape(20.dp))
                     .padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text("Playback Error", color = TvDanger, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Text(errTxt, color = TvInk, fontSize = 14.sp)
+                if (curPlay != null) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (curPlay.kind != TvPlaybackKind.Cast) {
+                            TvFocusButton(
+                                label = "Retry",
+                                primary = true,
+                                modifier = Modifier.focusRequester(errorRetryFocus),
+                                onClick = {
+                                    val resumePos = state.positionMs.takeIf { it > 0L } ?: curPlay.startPositionMs
+                                    model.recoverFromPlaybackError(curPlay, errTxt, resumePos, manualRetry = true)
+                                },
+                            )
+                        }
+                        if (canPickAlternate) {
+                            TvFocusButton(
+                                label = "Switch Source",
+                                onClick = { model.openSourcesForActivePlayback(curPlay) },
+                            )
+                        }
+                        TvFocusButton(
+                            label = "Close",
+                            modifier = if (curPlay.kind == TvPlaybackKind.Cast) Modifier.focusRequester(errorRetryFocus) else Modifier,
+                            onClick = { closeStream(clearModelPlayback = true, reportCastIdle = curPlay.shouldReportCastState) },
+                        )
+                    }
+                }
             }
         }
         notice?.let { msg ->

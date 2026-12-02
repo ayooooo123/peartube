@@ -112,15 +112,27 @@ function torBoxClient (cfg, opts) {
       return out
     },
     async resolveMagnet (magnet, sel = {}) {
-      const form = new URLSearchParams({ magnet, seed: '1', allow_zip: 'false' })
+      const form = new URLSearchParams({ magnet, seed: '1', allow_zip: 'false', add_only_if_cached: 'true' })
       const add = await req('/torrents/createtorrent', { method: 'POST', body: form })
       const tid = add.data?.data?.torrent_id
       if (add.status < 200 || add.status >= 300 || !tid) {
-        throw new Error(add.data?.detail || `TorBox add failed (${add.status})`)
+        const msg = add.data?.detail || `TorBox add failed (${add.status})`
+        if (add.status === 404 || String(add.data?.error || '').toUpperCase() === 'DOWNLOAD_NOT_CACHED') {
+          throw Object.assign(new Error(msg), { code: 'NOT_CACHED' })
+        }
+        throw new Error(msg)
       }
-      const list = await req(`/torrents/mylist?id=${encodeURIComponent(String(tid))}`)
-      const item = Array.isArray(list.data?.data) ? list.data.data[0] : list.data?.data
-      if (!item || (!item.download_present && !item.download_finished && item.download_state !== 'cached')) {
+      const listPath = `/torrents/mylist?id=${encodeURIComponent(String(tid))}&bypass_cache=true`
+      const isReady = it => Boolean(it && (it.download_present || it.download_finished || it.cached || it.download_state === 'cached'))
+      const pickItem = res => (Array.isArray(res.data?.data) ? res.data.data[0] : res.data?.data)
+      let list = await req(listPath)
+      let item = pickItem(list)
+      if (!isReady(item)) {
+        await new Promise(resolve => setTimeout(resolve, 350))
+        list = await req(listPath).catch(() => list)
+        item = pickItem(list)
+      }
+      if (!isReady(item)) {
         throw Object.assign(new Error(`TorBox torrent not cached yet (${item?.download_state || 'queued'})`), { code: 'NOT_CACHED' })
       }
       const picked = pickBestVideoFile(item.files, sel)

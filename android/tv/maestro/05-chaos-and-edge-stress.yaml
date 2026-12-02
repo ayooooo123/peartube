@@ -1,0 +1,121 @@
+appId: com.peartube.receiver
+tags:
+  - tv
+  - stress
+  - chaos
+---
+# Chaos / Spurious Interaction Stress Test
+# Deliberately abuses D-pad boundaries across 12 shelves, rapid shelf/tab switching,
+# in-flight cancellation, modal spam, and safe Back on Home.
+
+- extendedWaitUntil:
+    visible: "Hold OK for actions"
+    timeout: 10000
+
+# 1. Home D-pad boundary & multi-shelf stress: mash Left past edge, rapid Right x6, Down x8 through curated shelves
+- pressKey: "Remote Dpad Left"
+- pressKey: "Remote Dpad Left"
+- pressKey: "Remote Dpad Left"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- takeScreenshot: "16-chaos-home-deep-shelf"
+
+# 2. Mash Back once to snap focus safely to Top Nav bar, sweep right onto Cast, press Down back into posters
+- pressKey: "Back"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- takeScreenshot: "17-chaos-top-nav-focus"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+
+# 3. Rapid Quick-Action modal spam + immediate Back + immediate Detail + mid-flight Sources cancel
+- pressKey: "Remote Menu"
+- extendedWaitUntil:
+    visible: "Open Details"
+    timeout: 6000
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Up"
+- pressKey: "Back"
+- assertNotVisible: "Open Details"
+- pressKey: "Remote Menu"
+- extendedWaitUntil:
+    visible: "Open Details"
+    timeout: 6000
+- pressKey: "Back"
+- assertNotVisible: "Open Details"
+- pressKey: "Remote Dpad Center"
+- extendedWaitUntil:
+    visible: "Sources.*"
+    timeout: 15000
+- tapOn:
+    text: "Sources.*"
+- extendedWaitUntil:
+    visible: "Sources · .*"
+    timeout: 10000
+- pressKey: "Back"
+- pressKey: "Back"
+- extendedWaitUntil:
+    visible: "Hold OK for actions"
+    timeout: 10000
+
+# 4. Rapid tab-hopping with mid-flight async queries (Discover -> TV Shows -> Action -> Search -> Providers -> Account -> Home)
+- tapOn: "Discover"
+- extendedWaitUntil:
+    visible: "TV Shows"
+    timeout: 10000
+- tapOn: "TV Shows"
+- tapOn: "Action"
+- takeScreenshot: "18-chaos-discover-filtered"
+- tapOn: "Search"
+- extendedWaitUntil:
+    visible: "Quick Search"
+    timeout: 10000
+- tapOn: "Sci-Fi"
+- takeScreenshot: "19-chaos-search-midflight"
+- tapOn: "Providers"
+- extendedWaitUntil:
+    visible: "Providers & Sources"
+    timeout: 10000
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Up"
+- pressKey: "Remote Dpad Up"
+- tapOn: "Account"
+- extendedWaitUntil:
+    visible: "Link TV to Account"
+    timeout: 10000
+- tapOn: "Link TV to Account"
+- extendedWaitUntil:
+    visible: "Link This TV to Your Account"
+    timeout: 8000
+- takeScreenshot: "20-chaos-pair-modal"
+- pressKey: "Back"
+- assertNotVisible: "Link This TV to Your Account"
+- pressKey: "Back"
+- extendedWaitUntil:
+    visible: "Hold OK for actions"
+    timeout: 10000
+
+# 5. Single accidental Back on Home must NEVER exit the app — snaps safely to top bar
+- pressKey: "Back"
+- extendedWaitUntil:
+    visible: "peartube"
+    timeout: 5000
+- takeScreenshot: "21-chaos-final-home"

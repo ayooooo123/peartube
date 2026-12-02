@@ -1,0 +1,39 @@
+appId: com.peartube.receiver
+tags:
+  - tv
+  - smoke
+  - home
+---
+- stopApp
+- launchApp:
+    clearState: false
+# Wait for Home full-bleed cinema stage, floating top nav bar, and live wall clock
+- extendedWaitUntil:
+    visible: "Hold OK for actions"
+    timeout: 25000
+- assertVisible: "peartube"
+- assertVisible: "Home"
+- assertVisible: "Discover"
+- assertVisible:
+    text: ".*\\d{1,2}:\\d{2}.*"
+- takeScreenshot: "01-home-stage"
+# If Recently Watched sits at the top of Home, step down into Trending Movies first
+- runFlow:
+    when:
+      visible: "Recently Watched"
+    commands:
+      - pressKey: "Remote Dpad Down"
+# Glide right across Trending Movies posters (edge-to-edge bleed + ClearLogo + Ends at)
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- extendedWaitUntil:
+    visible: ".*Ends at.*"
+    timeout: 8000
+- takeScreenshot: "02-home-focused-poster"
+# 1-click Down glides straight to Trending TV Shows shelf (zero focus traps between shelves!)
+- pressKey: "Remote Dpad Down"
+- extendedWaitUntil:
+    visible: "Trending TV Shows"
+    timeout: 10000
+- pressKey: "Remote Dpad Right"
+- takeScreenshot: "03-home-trending-series"

@@ -1,0 +1,9 @@
+executionOrder:
+  continueOnFailure: true
+  flowsOrder:
+    - 01-home-stage
+    - 02-quick-actions-and-detail
+    - 03-nav-rail-and-rooms
+    - 04-playback-hud
+    - 05-chaos-and-edge-stress
+    - 06-extreme-limits-stress

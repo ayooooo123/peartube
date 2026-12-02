@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -30,11 +31,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import com.peartube.app.DebridProviderType
 import com.peartube.app.EXTERNAL_MAX_RESOLUTIONS
 import com.peartube.app.ExternalCandidate
@@ -363,17 +367,52 @@ fun TvExternalCandidateRow(
     onSaveLocal: () -> Unit,
     onSaveRelay: (() -> Unit)?,
 ) {
+    val qualityTag = candidate.resolution.ifBlank { candidate.quality }.ifBlank {
+        if (candidate.isP2pMagnet) "P2P" else "HD"
+    }
     Row(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(TvSurface)
-            .border(1.dp, TvLine, RoundedCornerShape(14.dp))
-            .padding(14.dp),
+            .background(TvCardElevated.copy(alpha = 0.84f))
+            .border(1.dp, TvWhite.copy(alpha = 0.10f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        // Stremio TV / Wholphin quality column
+        Column(
+            modifier = Modifier
+                .width(74.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (candidate.cached) TvBrandSoft.copy(alpha = 0.90f) else TvSurface)
+                .border(1.dp, if (candidate.cached) TvBrand.copy(alpha = 0.55f) else TvLine, RoundedCornerShape(10.dp))
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = qualityTag,
+                color = TvWhite,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = when {
+                    candidate.cached -> "Cached"
+                    candidate.isP2pMagnet -> "P2P"
+                    candidate.kind == "nzb" -> "Usenet"
+                    else -> "Stream"
+                },
+                color = if (candidate.cached) TvAccent else TvDim,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text(
                 candidate.displayTitle,
                 color = TvInk,
@@ -383,25 +422,17 @@ fun TvExternalCandidateRow(
                 overflow = TextOverflow.Ellipsis,
             )
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (candidate.isP2pMagnet) {
-                    TvBadge("PearTube P2P", color = TvBrand, background = TvBrandSoft)
-                }
                 if (candidate.cached) {
                     val cachedList = candidate.cachedProviders.ifEmpty { candidate.cachedBy }
-                    val via = cachedList.firstOrNull()?.let { " · $it" }.orEmpty()
-                    TvBadge("Cached$via", color = TvAccent, background = TvAccentSoft)
-                } else if (candidate.kind == "nzb") {
-                    TvBadge("Usenet", color = TvInfo, background = TvInfoSoft)
+                    cachedList.firstOrNull()?.let { via ->
+                        TvMediaChip(label = via, highlight = true)
+                    }
                 }
-                candidate.badges.take(5).forEach { badge ->
-                    TvBadge(badge, color = TvBrand, background = TvBrandSoft)
-                }
-                val qLabel = candidate.quality.ifBlank { candidate.resolution }
-                if (qLabel.isNotBlank() && candidate.badges.none { it.equals(qLabel, ignoreCase = true) }) {
-                    TvBadge(qLabel, color = TvBrand, background = TvBrandSoft)
+                candidate.badges.take(4).forEach { badge ->
+                    TvMediaChip(label = badge)
                 }
                 candidate.fileIdx?.let { idx ->
-                    TvBadge("File #$idx", color = TvInfo, background = TvInfoSoft)
+                    TvMediaChip(label = "File #$idx")
                 }
             }
             val displayIndexers = if (candidate.isP2pMagnet) {
@@ -424,7 +455,7 @@ fun TvExternalCandidateRow(
             if (homeRelayConfigured && onSaveRelay != null) {
                 TvFocusButton("Save Relay", busy = saving, onClick = onSaveRelay)
             }
-            TvFocusButton("Save TV", busy = saving, onClick = onSaveLocal)
+            TvFocusButton("Save", busy = saving, onClick = onSaveLocal)
         }
     }
 }
@@ -483,24 +514,37 @@ fun TvProvidersScreen(model: TvModel) {
     var excludeCam by remember(cfg) { mutableStateOf(cfg?.ranking?.excludeCam ?: true) }
     var allowClearnet by remember(cfg) { mutableStateOf(cfg?.allowExternalOverClearnet ?: false) }
 
+    val reloadFocus = remember { FocusRequester() }
+    val providersListState = rememberLazyListState()
     LaunchedEffect(Unit) {
         if (cfg == null) model.loadExternalConfig()
+        delay(180)
+        runCatching { reloadFocus.requestFocus() }
+        providersListState.scrollToItem(0)
     }
 
-    LazyColumn(
+    Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-        contentPadding = PaddingValues(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item {
-            TvSectionHeader(
-                title = "Providers & Sources",
-                subtitle = "Debrid, Indexers, Usenet, Direct Torrent, Home Relay handoff, and Ranking.",
-                trailing = {
-                    TvFocusButton("Reload", busy = busy, onClick = model::loadExternalConfig)
-                },
-            )
-        }
+        TvSectionHeader(
+            title = "Providers & Sources",
+            subtitle = "Debrid, Indexers, Usenet, Direct Torrent, Home Relay handoff, and Ranking.",
+            trailing = {
+                TvFocusButton(
+                    label = "Reload",
+                    busy = busy,
+                    modifier = Modifier.focusRequester(reloadFocus),
+                    onClick = model::loadExternalConfig,
+                )
+            },
+        )
+        LazyColumn(
+            state = providersListState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            contentPadding = PaddingValues(top = 2.dp, bottom = 28.dp),
+        ) {
 
         configErr?.let { err ->
             item { TvBanner(text = err, isError = true) }
@@ -1067,6 +1111,7 @@ fun TvProvidersScreen(model: TvModel) {
                     )
                 })
             }
+        }
         }
     }
 }

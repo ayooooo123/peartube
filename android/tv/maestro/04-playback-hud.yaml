@@ -1,0 +1,68 @@
+appId: com.peartube.receiver
+tags:
+  - tv
+  - playback
+---
+# Open Discover -> Videos -> Tech via floating top nav bar, open a video, verify Quick-Seek, and verify Recently Watched on Home
+- extendedWaitUntil:
+    visible: "Hold OK for actions"
+    timeout: 8000
+- tapOn: "Discover"
+- extendedWaitUntil:
+    visible: "Videos"
+    timeout: 10000
+- tapOn: "Videos"
+- extendedWaitUntil:
+    visible: "Tech"
+    timeout: 12000
+- tapOn: "Tech"
+- extendedWaitUntil:
+    visible: "Videos \\([1-9].*"
+    timeout: 25000
+# Navigate via D-pad down onto the first video card
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- pressKey: "Remote Dpad Down"
+- takeScreenshot: "12-discover-videos"
+# Open External Video Detail from the focused video card
+- pressKey: "Remote Dpad Center"
+- extendedWaitUntil:
+    visible: "Watch Now"
+    timeout: 25000
+- takeScreenshot: "13-video-detail"
+# Start live native playback and verify redesigned glass Player HUD + live clock
+- tapOn: "Watch Now"
+- extendedWaitUntil:
+    visible: "Stop"
+    timeout: 25000
+- assertVisible:
+    text: ".*\\d{1,2}:\\d{2}.*"
+- takeScreenshot: "14-player-hud"
+# Hide full HUD via Back, then rapidly click Right x4 to verify YouTube-style Quick-Seek overlay
+- pressKey: "Back"
+- assertNotVisible: "Stop"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- pressKey: "Remote Dpad Right"
+- extendedWaitUntil:
+    visible: "\\+.*"
+    timeout: 5000
+- takeScreenshot: "15-player-quick-seek"
+# Press Down to reveal full controls cleanly and Stop
+- pressKey: "Remote Dpad Down"
+- extendedWaitUntil:
+    visible: "Stop"
+    timeout: 8000
+- tapOn: "Stop"
+- extendedWaitUntil:
+    visible: "Watch Now"
+    timeout: 10000
+# Return cleanly to Home and assert Recently Watched shelf populated automatically!
+- pressKey: "Back"
+- pressKey: "Back"
+- extendedWaitUntil:
+    visible: "Recently Watched"
+    timeout: 12000
+- takeScreenshot: "15b-home-recently-watched"

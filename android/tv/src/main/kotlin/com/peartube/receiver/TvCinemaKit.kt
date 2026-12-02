@@ -120,7 +120,10 @@ enum class TvWatchHistoryFilter(val label: String) {
 
 object TvRecentWatchLogic {
     const val MAX_ITEMS = 200
-    private val TRAILING_EPISODE_RE = Regex("""\s+S\d{1,2}E\d{1,3}\s*$""", RegexOption.IGNORE_CASE)
+    private val TRAILING_EPISODE_RE = Regex(
+        """\s*(?:[·\-]\s*)?(?:S\d{1,2}\s*E\d{1,3}|\d{1,2}x\d{1,3})\b.*$""",
+        RegexOption.IGNORE_CASE,
+    )
 
     fun normalizeImdbId(raw: String): String =
         raw.trim().removePrefix("imdb:").substringBefore(':').trim().lowercase(Locale.ROOT)

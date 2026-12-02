@@ -628,6 +628,114 @@ object TvStateLogic {
         }
     }
 
+    private val seasonEpisodePattern = Regex("""(?i)\bS(\d{1,2})\s*E(\d{1,3})\b|\b(\d{1,2})x(\d{1,3})\b""")
+
+    fun parseSeasonEpisodeFromTitle(text: String): Pair<Int, Int>? {
+        val m = seasonEpisodePattern.find(text) ?: return null
+        val s = (m.groupValues[1].ifEmpty { m.groupValues[3] }).toIntOrNull() ?: return null
+        val e = (m.groupValues[2].ifEmpty { m.groupValues[4] }).toIntOrNull() ?: return null
+        if (s < 0 || e <= 0) return null
+        return s to e
+    }
+
+    fun buildFallbackNextEpisodeQueue(
+        imdbId: String,
+        showTitle: String,
+        year: Int? = null,
+        season: Int,
+        episode: Int,
+        currentEntry: Entry? = null,
+        localTile: LibraryTile? = null,
+    ): List<TvVideoQueueItem> {
+        if (season < 0 || episode <= 0) return emptyList()
+        val cleanImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
+            .takeIf { it.startsWith("tt", ignoreCase = true) && it.length > 2 }.orEmpty()
+        val cleanShow = TvRecentWatchLogic.stripEpisodeSuffix(showTitle).trim()
+            .ifBlank { showTitle.trim() }
+            .ifBlank { cleanImdb }
+        val nextEpNum = episode + 1
+        val curCode = "S%02dE%02d".format(Locale.ROOT, season, episode)
+        val nextCode = "S%02dE%02d".format(Locale.ROOT, season, nextEpNum)
+        val localNext = localTile?.items
+            ?.map { it.entry }
+            ?.firstOrNull { it.streamUrl.isNotBlank() && it.season == season && it.episode == nextEpNum }
+        if (cleanImdb.isEmpty() && localNext == null && cleanShow.isBlank()) return emptyList()
+        val curItem = if (currentEntry != null && currentEntry.local && currentEntry.streamUrl.isNotBlank()) {
+            TvVideoQueueItem.fromLibraryEntry(
+                entry = currentEntry,
+                titleOverride = "$cleanShow · $curCode",
+                subtitle = "$curCode · Library",
+            )
+        } else {
+            TvVideoQueueItem(
+                kind = TvVideoQueueItemKind.External,
+                title = "$cleanShow · $curCode",
+                subtitle = curCode,
+                externalId = buildCanonicalExternalId(id = "", imdbId = cleanImdb, season = season, episode = episode),
+                imdbId = cleanImdb,
+                mediaType = "series",
+                showTitle = cleanShow,
+                year = year,
+                season = season,
+                episode = episode,
+                query = if (cleanImdb.isEmpty()) "$cleanShow $curCode" else "",
+            )
+        }
+        val nextItem = if (localNext != null) {
+            TvVideoQueueItem.fromLibraryEntry(
+                entry = localNext,
+                titleOverride = "$cleanShow · $nextCode",
+                subtitle = "$nextCode · Library",
+            )
+        } else {
+            TvVideoQueueItem(
+                kind = TvVideoQueueItemKind.External,
+                title = "$cleanShow · $nextCode",
+                subtitle = nextCode,
+                externalId = buildCanonicalExternalId(id = "", imdbId = cleanImdb, season = season, episode = nextEpNum),
+                imdbId = cleanImdb,
+                mediaType = "series",
+                showTitle = cleanShow,
+                year = year,
+                season = season,
+                episode = nextEpNum,
+                query = if (cleanImdb.isEmpty()) "$cleanShow $nextCode" else "",
+            )
+        }
+        return listOf(curItem, nextItem)
+    }
+
+    fun fallbackNextEpisodeItem(
+        playback: TvActivePlayback,
+        localTile: LibraryTile? = null,
+    ): TvVideoQueueItem? {
+        if (playback.kind == TvPlaybackKind.Cast) return null
+        val ext = playback.external
+        if (ext != null && ext.discoverUrl.isNotBlank()) return null
+        val entry = playback.entry
+        val parsedSe = parseSeasonEpisodeFromTitle(playback.title)
+            ?: entry?.title?.let(::parseSeasonEpisodeFromTitle)
+        val season = ext?.season ?: entry?.season ?: parsedSe?.first ?: return null
+        val episode = ext?.episode ?: entry?.episode ?: parsedSe?.second ?: return null
+        val imdb = TvRecentWatchLogic.normalizeImdbId(
+            ext?.imdbId?.ifBlank { ext.id } ?: entry?.id.orEmpty(),
+        ).takeIf { it.startsWith("tt", ignoreCase = true) && it.length > 2 }.orEmpty()
+        val showTitle = TvRecentWatchLogic.stripEpisodeSuffix(
+            entry?.baseTitle?.ifBlank { playback.title } ?: playback.title,
+        ).ifBlank { playback.title }
+        val year = ext?.year ?: entry?.year?.take(4)?.toIntOrNull()
+        val pair = buildFallbackNextEpisodeQueue(
+            imdbId = imdb,
+            showTitle = showTitle,
+            year = year,
+            season = season,
+            episode = episode,
+            currentEntry = entry,
+            localTile = localTile,
+        )
+        return pair.getOrNull(1)
+    }
+
     fun buildDiscoverVideoQueue(
         watch: DiscoverWatchResult,
         watchedUrls: Set<String>,
@@ -3236,17 +3344,6 @@ class TvModel(
                         extraCandidates = siblingCandidates,
                         triedCandidateIds = setOf(candidate.id),
                     )
-                    val tSeason = target?.season
-                    val tEpisode = target?.episode
-                    if (tSeason != null && tEpisode != null && targetImdb.isNotEmpty() && !_videoQueue.value.hasNext) {
-                        ensureSeriesQueueForActivePlayback(
-                            imdbId = targetImdb,
-                            title = target.title.ifBlank { candidate.displayTitle },
-                            year = target.year,
-                            season = tSeason,
-                            episode = tEpisode,
-                        )
-                    }
                 }.onFailure { err ->
                     val msg = err.message ?: "Could not resolve release."
                     _resolvingCandidateId.value = null
@@ -3332,20 +3429,108 @@ class TvModel(
             prewarmNextInVideoQueue()
         }
         playLibraryEntryInternal(entry, titleOverride, resumeIfPartial = true)
-        if (entry.isEpisode) {
-            val imdb = com.peartube.app.extractImdbId(entry.id).orEmpty()
-            val s = entry.season
-            val e = entry.episode
-            if (imdb.isNotBlank() && s != null && e != null) {
-                ensureSeriesQueueForActivePlayback(
-                    imdbId = imdb,
-                    title = entry.baseTitle.ifBlank { titleOverride ?: entry.title },
-                    year = entry.year?.take(4)?.toIntOrNull(),
-                    season = s,
-                    episode = e,
+    }
+
+    private fun findLocalSeriesTile(imdbId: String, showTitle: String): LibraryTile? {
+        val cleanImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
+        if (cleanImdb.isNotEmpty()) {
+            val byImdb = _catalog.value.videos.firstOrNull { tile ->
+                !tile.imdb.isNullOrBlank() && TvRecentWatchLogic.normalizeImdbId(tile.imdb) == cleanImdb
+            }
+            if (byImdb != null) return byImdb
+        }
+        val cleanTitle = TvRecentWatchLogic.stripEpisodeSuffix(showTitle).trim()
+        if (cleanTitle.isEmpty()) return null
+        return _catalog.value.videos.firstOrNull { tile ->
+            tile.kind == LibraryKind.Series && tile.title.equals(cleanTitle, ignoreCase = true)
+        }
+    }
+
+    private fun isRealCatalogSeriesFinale(
+        queue: TvVideoQueueState,
+        imdbId: String,
+        season: Int,
+        episode: Int,
+    ): Boolean {
+        if (!queue.isActive || queue.hasNext || queue.items.size <= 2) return false
+        if (queue.items.none { it.kind == TvVideoQueueItemKind.External }) return false
+        val cur = queue.currentItem ?: return false
+        if (cur.season != season || cur.episode != episode) return false
+        val cleanImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
+        if (cleanImdb.isEmpty()) return true
+        val curImdb = TvRecentWatchLogic.normalizeImdbId(cur.imdbId.ifBlank { cur.externalId.ifBlank { cur.entry?.id.orEmpty() } })
+        return curImdb == cleanImdb
+    }
+
+    private fun seedFallbackNextEpisodeIfNeeded(
+        imdbId: String,
+        showTitle: String,
+        year: Int?,
+        season: Int,
+        episode: Int,
+        currentEntry: Entry? = null,
+    ) {
+        val curQueue = _videoQueue.value
+        if (curQueue.hasNext) return
+        if (isRealCatalogSeriesFinale(curQueue, imdbId, season, episode)) return
+        val localTile = findLocalSeriesTile(imdbId, showTitle)
+        if (localTile != null) {
+            val libItems = TvStateLogic.buildLibrarySeriesQueue(localTile, startSeason = season)
+            val libIdx = libItems.indexOfFirst { it.season == season && it.episode == episode }
+            if (libIdx >= 0 && libIdx + 1 < libItems.size) {
+                _videoQueue.value = TvStateLogic.startVideoQueue(
+                    items = libItems,
+                    startIndex = libIdx,
+                    shuffle = false,
+                    label = localTile.title.ifBlank { showTitle },
                 )
+                prewarmNextInVideoQueue()
+                return
             }
         }
+        val fallbackItems = TvStateLogic.buildFallbackNextEpisodeQueue(
+            imdbId = imdbId,
+            showTitle = showTitle,
+            year = year,
+            season = season,
+            episode = episode,
+            currentEntry = currentEntry,
+            localTile = localTile,
+        )
+        if (fallbackItems.size > 1) {
+            _videoQueue.value = TvStateLogic.startVideoQueue(
+                items = fallbackItems,
+                startIndex = 0,
+                shuffle = false,
+                label = TvRecentWatchLogic.stripEpisodeSuffix(showTitle).ifBlank { showTitle },
+            )
+            prewarmNextInVideoQueue()
+        }
+    }
+
+    fun ensureFallbackNextForEndedPlayback(playback: TvActivePlayback): TvVideoQueueItem? {
+        val existing = TvStateLogic.nextItemForAutoAdvance(playback.kind, _videoQueue.value)
+        if (existing != null) return existing
+        val ext = playback.external
+        val imdb = ext?.imdbId?.ifBlank { ext.id } ?: playback.entry?.id.orEmpty()
+        val parsedSe = TvStateLogic.parseSeasonEpisodeFromTitle(playback.title)
+            ?: playback.entry?.title?.let(TvStateLogic::parseSeasonEpisodeFromTitle)
+        val season = ext?.season ?: playback.entry?.season ?: parsedSe?.first
+        val episode = ext?.episode ?: playback.entry?.episode ?: parsedSe?.second
+        if (season != null && episode != null && isRealCatalogSeriesFinale(_videoQueue.value, imdb, season, episode)) {
+            return null
+        }
+        val localTile = findLocalSeriesTile(imdb, playback.entry?.baseTitle?.ifBlank { playback.title } ?: playback.title)
+        val fallbackNext = TvStateLogic.fallbackNextEpisodeItem(playback, localTile = localTile) ?: return null
+        val curItem = TvVideoQueueItem.fromActivePlayback(playback) ?: return null
+        _videoQueue.value = TvStateLogic.startVideoQueue(
+            items = listOf(curItem, fallbackNext),
+            startIndex = 0,
+            shuffle = false,
+            label = fallbackNext.showTitle.ifBlank { playback.title },
+        )
+        prewarmNextInVideoQueue()
+        return _videoQueue.value.nextItem
     }
 
     private fun ensureSeriesQueueForActivePlayback(
@@ -3356,14 +3541,13 @@ class TvModel(
         episode: Int,
     ) {
         val cleanImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
+            .takeIf { it.startsWith("tt", ignoreCase = true) && it.length > 2 }.orEmpty()
         if (cleanImdb.isEmpty() || _apiUrl.value.isNullOrBlank()) return
         seriesQueuePopulateJob?.cancel()
         seriesQueuePopulateJob = scope.launch {
             loopbackApi.getCatalogTitle(imdbId = cleanImdb, type = "series").onSuccess { detail ->
                 if (detail.episodes.isEmpty()) return@onSuccess
-                val localTile = _catalog.value.videos.firstOrNull { tile ->
-                    !tile.imdb.isNullOrBlank() && TvRecentWatchLogic.normalizeImdbId(tile.imdb) == cleanImdb
-                }
+                val localTile = findLocalSeriesTile(cleanImdb, detail.title.ifBlank { title })
                 val fullQueue = TvStateLogic.buildCatalogSeriesQueue(
                     imdbId = cleanImdb,
                     showTitle = detail.title.ifBlank { title },
@@ -3377,10 +3561,10 @@ class TvModel(
                     it.season == season && it.episode == episode
                 }
                 if (startIdx < 0) return@onSuccess
-                // Wait briefly if external playback is still resolving its stream URL.
+                // Wait while external playback is still resolving its stream URL (up to 30s).
                 var attempts = 0
                 while (!TvStateLogic.isActivePlaybackSameEpisode(_activePlayback.value, cleanImdb, season, episode) &&
-                    _externalPlayBusy.value && attempts < 20
+                    _externalPlayBusy.value && attempts < 150
                 ) {
                     delay(200)
                     attempts++
@@ -3396,7 +3580,7 @@ class TvModel(
                     qImdb == cleanImdb
                 }
                 val canUpgrade = !curQueue.isActive ||
-                    curQueue.items.size <= 1 ||
+                    curQueue.items.size <= 2 ||
                     (!curQueue.shuffleMode && sameSeriesQueue && fullQueue.size > curQueue.items.size)
                 if (canUpgrade) {
                     _videoQueue.value = TvStateLogic.startVideoQueue(
@@ -3462,6 +3646,37 @@ class TvModel(
             external = null,
         )
         syncStreamingFlag()
+        val parsedSe = if (entry.season != null && entry.episode != null) {
+            entry.season to entry.episode
+        } else {
+            TvStateLogic.parseSeasonEpisodeFromTitle(entry.title)
+                ?: TvStateLogic.parseSeasonEpisodeFromTitle(displayTitle)
+        }
+        if (parsedSe != null) {
+            val (s, e) = parsedSe
+            val imdb = com.peartube.app.extractImdbId(entry.id).orEmpty()
+            val baseShowTitle = entry.baseTitle.ifBlank { TvRecentWatchLogic.stripEpisodeSuffix(displayTitle) }
+            val showYear = entry.year?.take(4)?.toIntOrNull()
+            seedFallbackNextEpisodeIfNeeded(
+                imdbId = imdb,
+                showTitle = baseShowTitle,
+                year = showYear,
+                season = s,
+                episode = e,
+                currentEntry = entry,
+            )
+            if (imdb.isNotBlank() && seriesQueuePopulateJob?.isActive != true &&
+                (_videoQueue.value.items.size <= 2 || !_videoQueue.value.hasNext)
+            ) {
+                ensureSeriesQueueForActivePlayback(
+                    imdbId = imdb,
+                    title = baseShowTitle,
+                    year = showYear,
+                    season = s,
+                    episode = e,
+                )
+            }
+        }
     }
 
     // --- Unified Video Playback Queue (Sequential, Shuffle & Manual Up Next) ---
@@ -4012,18 +4227,27 @@ class TvModel(
             return
         }
         stopMusic()
+        val parsedSe = if (season != null && episode != null) {
+            season to episode
+        } else {
+            TvStateLogic.parseSeasonEpisodeFromTitle(fallbackTitle)
+                ?: TvStateLogic.parseSeasonEpisodeFromTitle(result.filename)
+                ?: result.candidate?.displayTitle?.let(TvStateLogic::parseSeasonEpisodeFromTitle)
+        }
+        val effSeason = parsedSe?.first ?: season
+        val effEpisode = parsedSe?.second ?: episode
         val canonicalId = TvStateLogic.buildCanonicalExternalId(
             id = fallbackId,
             imdbId = fallbackImdbId,
-            season = season,
-            episode = episode,
+            season = effSeason,
+            episode = effEpisode,
         )
         val cleanTitle = buildString {
             val base = fallbackTitle.trim().ifBlank { result.candidate?.displayTitle.orEmpty() }
                 .ifBlank { result.filename }.ifBlank { "Stream" }
             append(base)
-            if (season != null && episode != null) {
-                val tag = "S%02dE%02d".format(Locale.ROOT, season, episode)
+            if (effSeason != null && effEpisode != null) {
+                val tag = "S%02dE%02d".format(Locale.ROOT, effSeason, effEpisode)
                 if (!base.contains(tag, ignoreCase = true)) {
                     append(" ")
                     append(tag)
@@ -4052,16 +4276,16 @@ class TvModel(
             streamUrl = streamUrl,
             source = result.provider.ifBlank { "external" },
             sourceKind = "external",
-            season = season,
-            episode = episode,
-            baseTitle = fallbackTitle.trim().ifBlank { cleanTitle },
+            season = effSeason,
+            episode = effEpisode,
+            baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { cleanTitle }).ifBlank { cleanTitle },
             year = fallbackYear?.toString(),
         )
         val extImdb = fallbackImdbId.trim().ifBlank {
             canonicalId.removePrefix("imdb:").substringBefore(':').takeIf { it.startsWith("tt", ignoreCase = true) }.orEmpty()
         }
         val resolvedMediaType = mediaType.trim().lowercase(Locale.ROOT).ifBlank {
-            if (season != null || canonicalId.contains(":s", ignoreCase = true)) "series" else "movie"
+            if (effSeason != null || canonicalId.contains(":s", ignoreCase = true)) "series" else "movie"
         }
         val session = ActiveExternalPlayback(
             token = effectiveToken,
@@ -4073,8 +4297,8 @@ class TvModel(
             homeRelayConfigured = result.homeRelayConfigured,
             imdbId = extImdb,
             mediaType = resolvedMediaType,
-            season = season,
-            episode = episode,
+            season = effSeason,
+            episode = effEpisode,
             currentCandidateId = currentCandId,
             fallbackCandidates = fallbackPool,
             triedCandidateIds = allTried,
@@ -4090,8 +4314,8 @@ class TvModel(
                 items = _recentlyWatched.value,
                 id = recentId,
                 imdbId = extImdb,
-                season = season,
-                episode = episode,
+                season = effSeason,
+                episode = effEpisode,
             )
             else -> 0L
         }
@@ -4102,14 +4326,14 @@ class TvModel(
                     kind = "catalog",
                     title = cleanTitle,
                     subtitle = listOfNotNull(
-                        if (season != null && episode != null) "S%02dE%02d".format(Locale.ROOT, season, episode) else fallbackYear?.toString(),
+                        if (effSeason != null && effEpisode != null) "S%02dE%02d".format(Locale.ROOT, effSeason, effEpisode) else fallbackYear?.toString(),
                         result.provider.takeIf { it.isNotBlank() },
                     ).joinToString(" · "),
                     imdbId = extImdb,
                     mediaType = resolvedMediaType,
                     year = fallbackYear,
-                    season = season,
-                    episode = episode,
+                    season = effSeason,
+                    episode = effEpisode,
                     positionMs = resolvedStartMs,
                     durationMs = 0L,
                     watchedAtMs = System.currentTimeMillis(),
@@ -4126,6 +4350,28 @@ class TvModel(
             external = session,
         )
         syncStreamingFlag()
+        if (!isRecovery && effSeason != null && effEpisode != null) {
+            val baseShowTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { cleanTitle })
+            seedFallbackNextEpisodeIfNeeded(
+                imdbId = extImdb,
+                showTitle = baseShowTitle,
+                year = fallbackYear,
+                season = effSeason,
+                episode = effEpisode,
+                currentEntry = synthEntry,
+            )
+            if (extImdb.isNotBlank() && seriesQueuePopulateJob?.isActive != true &&
+                (_videoQueue.value.items.size <= 2 || !_videoQueue.value.hasNext)
+            ) {
+                ensureSeriesQueueForActivePlayback(
+                    imdbId = extImdb,
+                    title = baseShowTitle,
+                    year = fallbackYear,
+                    season = effSeason,
+                    episode = effEpisode,
+                )
+            }
+        }
     }
 
     fun saveActiveExternalStream(target: String? = null) {

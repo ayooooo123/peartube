@@ -110,6 +110,7 @@ If a match is correct code, put a comment on the line before it: `// ast-grep-ig
 - `js-e2e-no-fake-status-write` (JS, `test/**/*.e2e.js`): never mutate `S.status = ...` directly inside browser E2E scripts; serve status responses through `GET /v1/status` so real polling and UI rendering are exercised (PR #654).
 - `ui-no-nonzero-findbox-basis` (JS, `src/ui.js`): `.find-box` must use `flex: 1 1 0; min-width: ...` rather than a non-zero pixel `flex-basis`, so middle-width top bars shrink instead of wrapping on wider Linux fonts (PR #654).
 - `worklet/build.mjs` `assertNodeModulesInsideRoot`: refuses symlinked or out-of-checkout `node_modules` before `bare-pack` runs, preventing out-of-root `file:///.../node_modules/` specifiers that abort Android/iOS/Desktop worklets on boot (PR #656).
+- `test/player-pin-sync.test.js`: enforces that `android/native/Cargo.toml`, `desktop/Cargo.toml`, `ios/native/Cargo.toml`, `web/Cargo.toml`, and their `Cargo.lock` files all pin the exact same 40-char `peartube-media` revision (via `python3 sync-player.py`), preventing cross-platform pin drift.
 - `no-buffer-alloc-unsafe` (JS): use `Buffer.alloc` / `b4a.alloc` so uninitialized heap bytes do not leak.
 - `js-no-nested-ternary` (JS): use flat `if`/`else` or helper functions instead of nested ternaries.
 - `js-no-empty-catch` (JS): handle or log caught errors, or annotate intentional ignores with `// ast-grep-ignore: js-no-empty-catch -- <reason>`.

@@ -9433,6 +9433,9 @@ function startVideoAutoAdvance (p, nextTitle) {
   const label = nextTitle || 'Next episode'
   if (txt) txt.textContent = 'Up next: ' + label + ' · ' + secsLeft + 's'
   if (box) box.hidden = false
+  if (!overlay && !$('playerModal').classList.contains('mini')) {
+    $('pUpNextPlayBtn')?.focus({ preventScroll: true })
+  }
   videoAutoTimer = setInterval(() => {
     if (player !== p || !p.ended) {
       cancelVideoAutoAdvance()
@@ -10342,6 +10345,9 @@ function updateSkipPrompt (p, now) {
     btn.textContent = nextText
     btn.title = prompt.nextTitle ? 'Up next: ' + prompt.nextTitle : nextText
     box.hidden = false
+    if (!overlay && !$('playerModal').classList.contains('mini')) {
+      btn.focus({ preventScroll: true })
+    }
   } else {
     box.hidden = true
   }
@@ -11703,7 +11709,15 @@ addEventListener('keydown', ev => {
 addEventListener('keydown', ev => {
   if (!player || overlay || ev.altKey || ev.ctrlKey || ev.metaKey || /^(INPUT|SELECT|TEXTAREA)$/.test(ev.target.tagName) || ev.target.isContentEditable) return
   if ($('playerModal').classList.contains('mini') && !$('playerModal').contains(document.activeElement)) return
-  if (ev.key === 'Escape') { ev.preventDefault(); if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); else closePlayer() }
+  if (ev.key === 'Enter') {
+    if ($('pUpNext') && !$('pUpNext').hidden) { ev.preventDefault(); $('pUpNextPlayBtn')?.click(); return }
+    if ($('pSkipPrompt') && !$('pSkipPrompt').hidden) { ev.preventDefault(); $('pSkipActBtn')?.click(); return }
+  }
+  if (ev.key === 'Escape') {
+    if ($('pSkipPrompt') && !$('pSkipPrompt').hidden) { ev.preventDefault(); $('pSkipDismissBtn')?.click(); return }
+    if ($('pUpNext') && !$('pUpNext').hidden) { ev.preventDefault(); $('pUpNextCancelBtn')?.click(); return }
+    ev.preventDefault(); if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); else closePlayer()
+  }
   else if (ev.key === ' ') { ev.preventDefault(); togglePlay() }
   else if (ev.key === 'ArrowLeft') { ev.preventDefault(); $('pBackBtn').click() }
   else if (ev.key === 'ArrowRight') { ev.preventDefault(); $('pFwdBtn').click() }

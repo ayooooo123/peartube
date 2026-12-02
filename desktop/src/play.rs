@@ -39,11 +39,12 @@ use crate::video_queue::{VideoQueueRow, VideoQueueSnapshot};
 const CONTEXT: &str = "Player";
 const SHOW_FOR: Duration = Duration::from_secs(3);
 
-actions!(player, [TogglePlay, SkipBack, SkipForward, ToggleFullscreen, Minimize, Back]);
+actions!(player, [TogglePlay, SkipBack, SkipForward, ToggleFullscreen, Minimize, Back, ActivateSkipPrompt]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("space", TogglePlay, Some(CONTEXT)),
+        KeyBinding::new("enter", ActivateSkipPrompt, Some(CONTEXT)),
         KeyBinding::new("left", SkipBack, Some(CONTEXT)),
         KeyBinding::new("right", SkipForward, Some(CONTEXT)),
         KeyBinding::new("f", ToggleFullscreen, Some(CONTEXT)),
@@ -707,9 +708,35 @@ impl PlayScreen {
         cx.emit(PlayEvent::Back);
     }
 
+    fn activate_skip_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.info_open || self.queue_open || self.cast_open {
+            return;
+        }
+        let Some(prompt) = self.active_skip_prompt() else {
+            return;
+        };
+        self.dismissed_skip_keys.insert(prompt.key);
+        if prompt.action_is_next {
+            cx.emit(PlayEvent::NextInQueue);
+        } else if let (Some(player), Some(ms)) = (&self.player, prompt.target_ms) {
+            player.seek(Duration::from_millis(ms));
+            self.state = player.state();
+        }
+        self.sync_overlay();
+        cx.notify();
+    }
+
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.queue_open && !self.cast_open {
             self.queue_open = false;
+            self.sync_overlay();
+            cx.notify();
+            return;
+        }
+        if !self.info_open && !self.cast_open
+            && let Some(prompt) = self.active_skip_prompt()
+        {
+            self.dismissed_skip_keys.insert(prompt.key);
             self.sync_overlay();
             cx.notify();
             return;
@@ -1703,7 +1730,7 @@ impl PlayScreen {
                     .primary()
                     .small()
                     .icon(Icon::new(Lucide::SkipForward))
-                    .label(prompt.label)
+                    .label(format!("{}  ↵", prompt.label))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.dismissed_skip_keys.insert(action_key.clone());
                         if action_is_next {
@@ -1791,6 +1818,7 @@ impl Render for PlayScreen {
             .track_focus(&self.focus)
             .key_context(CONTEXT)
             .on_action(cx.listener(|this, _: &TogglePlay, window, cx| this.toggle_play(window, cx)))
+            .on_action(cx.listener(|this, _: &ActivateSkipPrompt, _, cx| this.activate_skip_prompt(cx)))
             .on_action(cx.listener(|this, _: &SkipBack, window, cx| this.skip(false, window, cx)))
             .on_action(cx.listener(|this, _: &SkipForward, window, cx| this.skip(true, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleFullscreen, window, _| this.toggle_fullscreen_smooth(window)))

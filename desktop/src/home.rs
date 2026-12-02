@@ -17,7 +17,8 @@ use peartube::worker::Entry;
 
 use crate::app::{DetailView, HomeScope, ListenTab, PearTube, Room, WatchKind, watch_progress_for};
 use crate::catalog::{AlbumTile, VideoKind, VideoTile, fold, format_time_left, is_music_entry, monogram, plural, sleeve_hash};
-use crate::external_api::CatalogBrowseItem;
+use crate::external_api::{CatalogBrowseItem, normalize_imdb_code};
+use crate::external_ui::ShelfSurface;
 use crate::liked_songs::SavedSongRecord;
 use crate::list::{column, label};
 use crate::sleeves::{
@@ -69,6 +70,67 @@ enum HomeHeroSpotlight {
 }
 
 impl PearTube {
+    /// Returns the normalized IMDb ID of the currently active Home hero slide
+    /// (if any) so cross-shelf deduplication can exclude it from the rails below.
+    pub fn active_home_hero_imdb(&self) -> Option<String> {
+        let cat = &self.catalog;
+        let resume_videos = self.unfinished_videos();
+        let p2p_only = self.is_p2p_only_metadata();
+        let mut movies_and_series: Vec<&VideoTile> =
+            cat.movies.iter().chain(cat.series.iter()).collect();
+        movies_and_series.sort_by_key(|a| a.title.to_lowercase());
+
+        let mut slide_imdbs: Vec<Option<String>> = Vec::new();
+        if let Some(first) = resume_videos.first() {
+            let imdb = movies_and_series
+                .iter()
+                .copied()
+                .chain(cat.clips.iter())
+                .find(|t| {
+                    t.items
+                        .iter()
+                        .any(|i| i.entry.key == first.entry.key || i.entry.id == first.entry.id)
+                })
+                .and_then(|t| t.imdb.clone())
+                .or_else(|| normalize_imdb_code(&first.entry.id));
+            slide_imdbs.push(imdb);
+        }
+        for tile in movies_and_series.iter().filter(|t| t.imdb.is_some()).take(2) {
+            if slide_imdbs.len() >= 5 {
+                break;
+            }
+            slide_imdbs.push(tile.imdb.clone());
+        }
+        if slide_imdbs.is_empty()
+            && let Some(first_local) = movies_and_series.first().copied().or_else(|| cat.clips.first())
+        {
+            slide_imdbs.push(first_local.imdb.clone());
+        }
+        if !p2p_only {
+            for item in self
+                .external_catalog
+                .home_movies
+                .iter()
+                .take(4)
+                .chain(self.external_catalog.home_series.iter().take(2))
+            {
+                if slide_imdbs.len() >= 5 {
+                    break;
+                }
+                slide_imdbs.push(Some(item.imdb_id.clone()));
+            }
+        }
+        if slide_imdbs.is_empty() {
+            return None;
+        }
+        let idx = self.home_hero_index % slide_imdbs.len();
+        slide_imdbs
+            .into_iter()
+            .nth(idx)
+            .flatten()
+            .and_then(|raw| normalize_imdb_code(&raw))
+    }
+
     pub fn unfinished_videos(&self) -> Vec<ResumeVideo> {
         let mut list: Vec<(u64, ResumeVideo)> = self
             .entries
@@ -922,19 +984,33 @@ impl PearTube {
             .collect();
         let spotlight = hero_slides.into_iter().nth(active_slide_idx);
 
+        let has_home_shelves = !p2p_only
+            && (self
+                .external_catalog
+                .home_shelves
+                .iter()
+                .any(|s| !s.visible_items.is_empty())
+                || self
+                    .external_catalog
+                    .because_you_watched_shelves
+                    .iter()
+                    .any(|s| !s.visible_items.is_empty()));
         let has_any_content = !cat.is_empty()
             || !self.liked_songs.is_empty()
             || !self.recent_songs.is_empty()
             || self.music_queue.has_list()
             || !discover_movies.is_empty()
             || !discover_series.is_empty()
+            || has_home_shelves
             || self
                 .discover_music
                 .as_ref()
                 .is_some_and(|d| !d.songs.is_empty() || !d.albums.is_empty());
 
         if !has_any_content {
-            if !p2p_only && self.external_catalog.home_loading {
+            if !p2p_only
+                && (self.external_catalog.home_loading || self.external_catalog.home_shelves_loading)
+            {
                 return v_flex()
                     .w_full()
                     .py_24()
@@ -976,18 +1052,26 @@ impl PearTube {
                 .into_any_element();
         }
 
-        let hero_imdb = match spotlight.as_ref() {
-            Some(HomeHeroSpotlight::DiscoverCinema(item)) => Some(item.imdb_id.as_str()),
-            _ => None,
+        let rec_shelves: Vec<_> = if p2p_only {
+            Vec::new()
+        } else {
+            self.external_catalog
+                .because_you_watched_shelves
+                .iter()
+                .filter(|s| !s.visible_items.is_empty())
+                .cloned()
+                .collect()
         };
-        let shelf_movies: Vec<CatalogBrowseItem> = discover_movies
-            .into_iter()
-            .filter(|m| hero_imdb != Some(m.imdb_id.as_str()))
-            .collect();
-        let shelf_series: Vec<CatalogBrowseItem> = discover_series
-            .into_iter()
-            .filter(|s| hero_imdb != Some(s.imdb_id.as_str()))
-            .collect();
+        let curated_home_shelves: Vec<_> = if p2p_only {
+            Vec::new()
+        } else {
+            self.external_catalog
+                .home_shelves
+                .iter()
+                .filter(|s| !s.visible_items.is_empty() || s.loading)
+                .cloned()
+                .collect()
+        };
 
         let has_porch = self.status.as_ref().is_some_and(|s| {
             s.sources.len() > 1
@@ -1043,11 +1127,25 @@ impl PearTube {
                     .when(show_watch && !video_preview.is_empty(), |col| {
                         col.child(self.render_home_videos(video_preview, show_clips_instead, cx))
                     })
-                    .when(show_watch && !shelf_movies.is_empty(), |col| {
-                        col.child(self.render_cinema_browse_rail("Trending Movies", "home-tr-mov", &shelf_movies, cx))
+                    .when(show_watch && !rec_shelves.is_empty(), |col| {
+                        col.children(rec_shelves.iter().map(|shelf| {
+                            self.render_catalog_shelf_rail(
+                                ShelfSurface::Recommendations,
+                                shelf,
+                                "home-rec-shelf",
+                                cx,
+                            )
+                        }))
                     })
-                    .when(show_watch && !shelf_series.is_empty(), |col| {
-                        col.child(self.render_cinema_browse_rail("Popular TV Shows", "home-pop-tv", &shelf_series, cx))
+                    .when(show_watch && !curated_home_shelves.is_empty(), |col| {
+                        col.children(curated_home_shelves.iter().map(|shelf| {
+                            self.render_catalog_shelf_rail(
+                                ShelfSurface::Home,
+                                shelf,
+                                "home-shelf",
+                                cx,
+                            )
+                        }))
                     }),
             )
             .into_any_element()
@@ -1399,6 +1497,7 @@ impl PearTube {
                                 .hover(|s| if is_active { s } else { s.bg(hsla(0., 0., 1., 0.56)) })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.home_hero_index = idx;
+                                    this.recompute_all_surface_dedups();
                                     if let Some(tt) = imdb_for_fetch.as_deref() {
                                         this.prefetch_hero_art(tt.to_string(), None, cx);
                                     }

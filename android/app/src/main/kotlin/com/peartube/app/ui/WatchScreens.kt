@@ -59,6 +59,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -73,12 +74,14 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.peartube.app.AppModel
+import com.peartube.app.CatalogBrowseItem
 import com.peartube.app.CatalogEpisode
 import com.peartube.app.CatalogTitleDetail
 import com.peartube.app.CinemaDiscoverItem
@@ -115,9 +118,14 @@ import com.peartube.app.primaryEntryForVideo
 import com.peartube.app.sortTitleKey
 import com.peartube.app.tileFactsLine
 import com.peartube.app.tileStateLabel
+import com.peartube.shared.CatalogShelf
+import com.peartube.shared.CatalogShelfLogic
+import com.peartube.shared.RecentWatchEntry
+import com.peartube.shared.RecentWatchStoreLogic
 import com.peartube.shared.clock
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.Locale
@@ -160,6 +168,16 @@ fun WatchScreen(
     val discoverFollowBusy by model.discoverFollowBusy.collectAsState()
     val discoverSourceFilter by model.discoverSourceFilter.collectAsState()
     val featuredCreators by model.featuredCreators.collectAsState()
+    val homeCatalogShelves by model.homeCatalogShelves.collectAsState()
+    val watchMovieShelves by model.watchMovieShelves.collectAsState()
+    val watchSeriesShelves by model.watchSeriesShelves.collectAsState()
+    val becauseYouWatchedShelves by model.becauseYouWatchedShelves.collectAsState()
+    val recentWatches by model.recentWatches.collectAsState()
+    val watchCatalogGenre by model.watchCatalogGenre.collectAsState()
+    val watchCatalogGridItems by model.watchCatalogGridItems.collectAsState()
+    val watchCatalogGridBusy by model.watchCatalogGridBusy.collectAsState()
+    val watchCatalogGridLoadingMore by model.watchCatalogGridLoadingMore.collectAsState()
+    val watchCatalogGridHasMore by model.watchCatalogGridHasMore.collectAsState()
 
     LaunchedEffect(settings.privateRouting, cinemaData) {
         if (!settings.privateRouting && cinemaData == null && !cinemaLoading) {
@@ -172,12 +190,31 @@ fun WatchScreen(
     var sourceKey by rememberSaveable { mutableStateOf<String?>(null) }
     var showFollowDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(filter, settings.privateRouting) {
-        if (filter == WatchFilter.Creators) {
-            model.loadDiscoverCreators(autoLoadFeed = true)
-            if (!settings.privateRouting) {
-                model.loadFeaturedCreatorsIfNeeded()
+    LaunchedEffect(filter) {
+        model.clearWatchCatalogGenre()
+    }
+
+    LaunchedEffect(filter, status?.apiUrl, settings.privateRouting, settings.p2pOnlyMetadata) {
+        when (filter) {
+            WatchFilter.Creators -> {
+                model.loadDiscoverCreators(autoLoadFeed = true)
+                if (!settings.privateRouting) {
+                    model.loadFeaturedCreatorsIfNeeded()
+                }
             }
+            WatchFilter.All -> {
+                model.refreshHomeCatalogShelves(force = false)
+                model.refreshBecauseYouWatchedShelves(force = false)
+            }
+            WatchFilter.Movies -> {
+                model.refreshWatchCatalogShelves("movie", force = false)
+                model.refreshBecauseYouWatchedShelves(force = false)
+            }
+            WatchFilter.Series -> {
+                model.refreshWatchCatalogShelves("series", force = false)
+                model.refreshBecauseYouWatchedShelves(force = false)
+            }
+            WatchFilter.Clips -> Unit
         }
     }
 
@@ -226,6 +263,40 @@ fun WatchScreen(
     val discoverSeries = cinemaData?.series.orEmpty()
     val films = remember(shown) { shown.filter { it.kind != LibraryKind.Clip } }
     val clips = remember(shown) { shown.filter { it.kind == LibraryKind.Clip } }
+    val activeCatalogType = if (filter == WatchFilter.Series) "series" else "movie"
+    val showGenreChips = !embedded && !savedOnly && (filter == WatchFilter.Movies || filter == WatchFilter.Series)
+    val keepWatchingKeys = remember(keepWatching) {
+        keepWatching.map { it.second.first.key }.toHashSet()
+    }
+    val recentlyWatchedForTab = remember(recentWatches, filter, keepWatchingKeys) {
+        recentWatches.filter { entry ->
+            val notDupLocal = entry.kind != "library" || entry.entryKey.isBlank() || entry.entryKey !in keepWatchingKeys
+            if (!notDupLocal) return@filter false
+            when (filter) {
+                WatchFilter.All -> true
+                WatchFilter.Movies -> entry.kind != "external_video" && entry.mediaType.equals("movie", ignoreCase = true)
+                WatchFilter.Series -> entry.kind != "external_video" && (entry.mediaType.equals("series", ignoreCase = true) || entry.season != null)
+                WatchFilter.Clips -> entry.kind == "external_video" || entry.mediaType.equals("clip", ignoreCase = true)
+                WatchFilter.Creators -> false
+            }
+        }.take(16)
+    }
+    val bywForTab = remember(becauseYouWatchedShelves, filter) {
+        when (filter) {
+            WatchFilter.All -> becauseYouWatchedShelves.take(3)
+            WatchFilter.Movies -> becauseYouWatchedShelves.filter { it.type == "movie" }.take(3)
+            WatchFilter.Series -> becauseYouWatchedShelves.filter { it.type == "series" }.take(3)
+            else -> emptyList()
+        }
+    }
+    val curatedShelvesForTab = remember(homeCatalogShelves, watchMovieShelves, watchSeriesShelves, filter) {
+        when (filter) {
+            WatchFilter.All -> homeCatalogShelves
+            WatchFilter.Movies -> watchMovieShelves
+            WatchFilter.Series -> watchSeriesShelves
+            else -> emptyList()
+        }
+    }
 
     Column(Modifier.fillMaxSize().padding(top = topPadding)) {
         // Single quiet LUMEN pill bar: All | Movies | TV Shows | Creators | Clips | Saved
@@ -318,10 +389,62 @@ fun WatchScreen(
             return
         }
 
+        if (showGenreChips) {
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items(CatalogShelfLogic.DISCOVER_GENRES, key = { (key, _) -> "genre:$key" }) { (genreKey, label) ->
+                    val selected = watchCatalogGenre == genreKey
+                    Box(
+                        modifier = Modifier
+                            .clip(PillShape)
+                            .background(if (selected) Brand.copy(alpha = 0.24f) else GlassBg)
+                            .border(
+                                width = 0.75.dp,
+                                color = if (selected) Brand.copy(alpha = 0.75f) else GlassBorder,
+                                shape = PillShape,
+                            )
+                            .clickable { model.setWatchCatalogGenre(activeCatalogType, genreKey) }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (selected) Ink else Dim,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (showGenreChips && watchCatalogGenre.isNotEmpty()) {
+            WatchCatalogGenreGrid(
+                items = watchCatalogGridItems,
+                busy = watchCatalogGridBusy,
+                loadingMore = watchCatalogGridLoadingMore,
+                hasMore = watchCatalogGridHasMore,
+                genreLabel = watchCatalogGenre,
+                bottomPadding = bottomPadding,
+                onSelectItem = { model.openCinemaDetail(it.toCinemaDiscoverItem()) },
+                onLoadMore = { model.loadMoreWatchCatalogGrid(activeCatalogType) },
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
+            return
+        }
+
         if (shown.isEmpty()) {
             val showMovies = !settings.privateRouting && (filter == WatchFilter.All || filter == WatchFilter.Movies)
             val showSeries = !settings.privateRouting && (filter == WatchFilter.All || filter == WatchFilter.Series)
-            val hasDiscover = (showMovies && discoverMovies.isNotEmpty()) ||
+            val hasDiscover = recentlyWatchedForTab.isNotEmpty() ||
+                bywForTab.isNotEmpty() ||
+                curatedShelvesForTab.isNotEmpty() ||
+                (showMovies && discoverMovies.isNotEmpty()) ||
                 (showSeries && discoverSeries.isNotEmpty()) ||
                 (!settings.privateRouting && cinemaLoading && (showMovies || showSeries))
             if (hasDiscover && !savedOnly) {
@@ -330,34 +453,72 @@ fun WatchScreen(
                     contentPadding = PaddingValues(top = 12.dp, bottom = bottomPadding),
                     verticalArrangement = Arrangement.spacedBy(20.dp),
                 ) {
-                    if (cinemaLoading && discoverMovies.isEmpty() && discoverSeries.isEmpty()) {
-                        item(key = "watch-discover-loading") {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                Text("Loading movies & shows…", color = Dim, fontSize = 14.sp)
+                    if (recentlyWatchedForTab.isNotEmpty()) {
+                        item(key = "watch-empty-recent-watches") {
+                            RecentlyWatchedRail(
+                                items = recentlyWatchedForTab,
+                                onOpen = { model.openRecentWatch(it) },
+                                horizontalPadding = 16.dp,
+                            )
+                        }
+                    }
+                    if (bywForTab.isNotEmpty()) {
+                        items(bywForTab, key = { "watch-empty-byw-${it.id}" }) { shelf ->
+                            CatalogDiscoveryShelfRow(
+                                shelf = shelf,
+                                onSelectItem = { model.openCinemaDetail(it.toCinemaDiscoverItem()) },
+                                onSeeAll = { model.openCatalogShelfBrowse(shelf) },
+                                onLoadMore = { model.loadMoreBecauseYouWatchedShelf(shelf.id) },
+                                horizontalPadding = 16.dp,
+                            )
+                        }
+                    }
+                    if (curatedShelvesForTab.isNotEmpty()) {
+                        items(curatedShelvesForTab, key = { "watch-empty-shelf-${it.id}" }) { shelf ->
+                            CatalogDiscoveryShelfRow(
+                                shelf = shelf,
+                                onSelectItem = { model.openCinemaDetail(it.toCinemaDiscoverItem()) },
+                                onSeeAll = { model.openCatalogShelfBrowse(shelf) },
+                                onLoadMore = {
+                                    if (filter == WatchFilter.All) {
+                                        model.loadMoreHomeCatalogShelf(shelf.id)
+                                    } else {
+                                        model.loadMoreWatchCatalogShelf(activeCatalogType, shelf.id)
+                                    }
+                                },
+                                horizontalPadding = 16.dp,
+                            )
+                        }
+                    } else {
+                        if (cinemaLoading && discoverMovies.isEmpty() && discoverSeries.isEmpty()) {
+                            item(key = "watch-discover-loading") {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                    Text("Loading movies & shows…", color = Dim, fontSize = 14.sp)
+                                }
                             }
                         }
-                    }
-                    if (showMovies && discoverMovies.isNotEmpty()) {
-                        item(key = "watch-discover-movies") {
-                            WatchDiscoverCinemaRail(
-                                title = "Trending Movies",
-                                items = discoverMovies,
-                                onSelect = { model.openCinemaDetail(it) },
-                            )
+                        if (showMovies && discoverMovies.isNotEmpty()) {
+                            item(key = "watch-discover-movies") {
+                                WatchDiscoverCinemaRail(
+                                    title = "Trending Movies",
+                                    items = discoverMovies,
+                                    onSelect = { model.openCinemaDetail(it) },
+                                )
+                            }
                         }
-                    }
-                    if (showSeries && discoverSeries.isNotEmpty()) {
-                        item(key = "watch-discover-series") {
-                            WatchDiscoverCinemaRail(
-                                title = "Popular TV Shows",
-                                items = discoverSeries,
-                                onSelect = { model.openCinemaDetail(it) },
-                            )
+                        if (showSeries && discoverSeries.isNotEmpty()) {
+                            item(key = "watch-discover-series") {
+                                WatchDiscoverCinemaRail(
+                                    title = "Popular TV Shows",
+                                    items = discoverSeries,
+                                    onSelect = { model.openCinemaDetail(it) },
+                                )
+                            }
                         }
                     }
                 }
@@ -578,23 +739,63 @@ fun WatchScreen(
                     }
                 }
 
-                if (!settings.privateRouting && (filter == WatchFilter.All || filter == WatchFilter.Movies) && discoverMovies.isNotEmpty()) {
-                    item(key = "watch-discover-movies-tail") {
-                        WatchDiscoverCinemaRail(
-                            title = "Trending Movies",
-                            items = discoverMovies,
-                            onSelect = { model.openCinemaDetail(it) },
+                if (!savedOnly && recentlyWatchedForTab.isNotEmpty()) {
+                    item(key = "watch-recent-watches-tail") {
+                        RecentlyWatchedRail(
+                            items = recentlyWatchedForTab,
+                            onOpen = { model.openRecentWatch(it) },
+                            horizontalPadding = 16.dp,
                         )
                     }
                 }
 
-                if (!settings.privateRouting && (filter == WatchFilter.All || filter == WatchFilter.Series) && discoverSeries.isNotEmpty()) {
-                    item(key = "watch-discover-series-tail") {
-                        WatchDiscoverCinemaRail(
-                            title = "Popular TV Shows",
-                            items = discoverSeries,
-                            onSelect = { model.openCinemaDetail(it) },
+                if (!savedOnly && filter != WatchFilter.Clips && bywForTab.isNotEmpty()) {
+                    items(bywForTab, key = { "watch-byw-${it.id}" }) { shelf ->
+                        CatalogDiscoveryShelfRow(
+                            shelf = shelf,
+                            onSelectItem = { model.openCinemaDetail(it.toCinemaDiscoverItem()) },
+                            onSeeAll = { model.openCatalogShelfBrowse(shelf) },
+                            onLoadMore = { model.loadMoreBecauseYouWatchedShelf(shelf.id) },
+                            horizontalPadding = 16.dp,
                         )
+                    }
+                }
+
+                if (!savedOnly && filter != WatchFilter.Clips && curatedShelvesForTab.isNotEmpty()) {
+                    items(curatedShelvesForTab, key = { "watch-shelf-${it.id}" }) { shelf ->
+                        CatalogDiscoveryShelfRow(
+                            shelf = shelf,
+                            onSelectItem = { model.openCinemaDetail(it.toCinemaDiscoverItem()) },
+                            onSeeAll = { model.openCatalogShelfBrowse(shelf) },
+                            onLoadMore = {
+                                if (filter == WatchFilter.All) {
+                                    model.loadMoreHomeCatalogShelf(shelf.id)
+                                } else {
+                                    model.loadMoreWatchCatalogShelf(activeCatalogType, shelf.id)
+                                }
+                            },
+                            horizontalPadding = 16.dp,
+                        )
+                    }
+                } else {
+                    if (!savedOnly && !settings.privateRouting && (filter == WatchFilter.All || filter == WatchFilter.Movies) && discoverMovies.isNotEmpty()) {
+                        item(key = "watch-discover-movies-tail") {
+                            WatchDiscoverCinemaRail(
+                                title = "Trending Movies",
+                                items = discoverMovies,
+                                onSelect = { model.openCinemaDetail(it) },
+                            )
+                        }
+                    }
+
+                    if (!savedOnly && !settings.privateRouting && (filter == WatchFilter.All || filter == WatchFilter.Series) && discoverSeries.isNotEmpty()) {
+                        item(key = "watch-discover-series-tail") {
+                            WatchDiscoverCinemaRail(
+                                title = "Popular TV Shows",
+                                items = discoverSeries,
+                                onSelect = { model.openCinemaDetail(it) },
+                            )
+                        }
                     }
                 }
             }
@@ -1026,6 +1227,684 @@ internal fun WatchDiscoverCinemaRail(
                             fontSize = 11.sp,
                             maxLines = 1,
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CatalogPosterImage(
+    url: String,
+    title: String,
+    imdbId: String = "",
+    cornerRadius: Dp = 10.dp,
+    modifier: Modifier = Modifier,
+) {
+    val effectiveUrl = remember(url, imdbId) {
+        url.trim().ifBlank { imdbId.trim().takeIf { it.isNotEmpty() }?.let { imdbPosterUrl(it) }.orEmpty() }
+    }
+    val shape = RoundedCornerShape(cornerRadius)
+    val bitmap by produceState<ImageBitmap?>(
+        initialValue = effectiveUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it, 320, 480) },
+        key1 = effectiveUrl,
+    ) {
+        value = if (effectiveUrl.isNotBlank()) ExternalImageCache.load(effectiveUrl, 320, 480) else null
+    }
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(CardElevated)
+            .opticalFrame(shape),
+        contentAlignment = Alignment.Center,
+    ) {
+        val loaded = bitmap
+        if (loaded != null) {
+            Image(
+                bitmap = loaded,
+                contentDescription = title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(horizontal = 8.dp),
+            ) {
+                Icon(
+                    imageVector = WatchIcon,
+                    contentDescription = null,
+                    tint = Dim.copy(alpha = 0.6f),
+                    modifier = Modifier.size(22.dp),
+                )
+                Text(
+                    text = title,
+                    color = Dim,
+                    fontSize = 11.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CatalogPosterCard(
+    item: CatalogBrowseItem,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(10.dp)
+    Column(
+        modifier = modifier.clickable(onClick = onClick),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(2f / 3f),
+        ) {
+            CatalogPosterImage(
+                url = item.poster,
+                title = item.title,
+                imdbId = item.imdbId,
+                cornerRadius = 10.dp,
+                modifier = Modifier.fillMaxSize(),
+            )
+            if (item.rating.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(GlassBg)
+                        .border(0.5.dp, GlassBorder, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = item.rating,
+                        color = Warn,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+            if (item.inLibrary) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(Accent),
+                )
+            }
+        }
+        Text(
+            text = item.title,
+            color = Ink,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        val subText = buildString {
+            item.year?.takeIf { it > 0 }?.let { append(it) }
+            if (item.genres.isNotEmpty()) {
+                if (isNotEmpty()) append(" · ")
+                append(item.genres.first())
+            }
+        }
+        if (subText.isNotEmpty()) {
+            Text(
+                text = subText,
+                color = Dim,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun CatalogDiscoveryShelfRow(
+    shelf: CatalogShelf,
+    onSelectItem: (CatalogBrowseItem) -> Unit,
+    onSeeAll: (CatalogShelf) -> Unit,
+    onLoadMore: () -> Unit,
+    horizontalPadding: Dp = 20.dp,
+) {
+    if (shelf.items.isEmpty()) return
+    val listState = rememberLazyListState()
+    LaunchedEffect(listState, shelf.items.size, shelf.hasMore, shelf.loadingMore) {
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+            .distinctUntilChanged()
+            .collect { lastVisible ->
+                if (shelf.hasMore && !shelf.loadingMore && shelf.items.isNotEmpty() && lastVisible >= shelf.items.size - 4) {
+                    onLoadMore()
+                }
+            }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SectionHeader(
+            title = shelf.title,
+            actionLabel = "See all",
+            onAction = { onSeeAll(shelf) },
+        )
+        LazyRow(
+            state = listState,
+            contentPadding = PaddingValues(horizontal = horizontalPadding),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            items(
+                items = shelf.items,
+                key = { item -> "${shelf.id}:${CatalogShelfLogic.normalizedKey(item)}" },
+            ) { item ->
+                CatalogPosterCard(
+                    item = item,
+                    onClick = { onSelectItem(item) },
+                    modifier = Modifier.width(122.dp),
+                )
+            }
+            if (shelf.loadingMore) {
+                item(key = "${shelf.id}:loading") {
+                    Box(
+                        modifier = Modifier
+                            .width(56.dp)
+                            .height(183.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            color = BrandHover,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+            item(key = "${shelf.id}:see-all") {
+                val shape = RoundedCornerShape(10.dp)
+                Box(
+                    modifier = Modifier
+                        .width(114.dp)
+                        .aspectRatio(2f / 3f)
+                        .clip(shape)
+                        .background(CardBg)
+                        .border(0.75.dp, GlassBorder, shape)
+                        .clickable { onSeeAll(shelf) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(10.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(CardElevated),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = ChevronRightIcon,
+                                contentDescription = "See all ${shelf.title}",
+                                tint = Ink,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Text(
+                            text = "See All",
+                            color = Ink,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RecentlyWatchedRail(
+    items: List<RecentWatchEntry>,
+    onOpen: (RecentWatchEntry) -> Unit,
+    title: String = "Recently Watched",
+    horizontalPadding: Dp = 20.dp,
+) {
+    if (items.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SectionHeader(title = title)
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = horizontalPadding),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(items, key = { "rw:${it.id}" }) { entry ->
+                RecentWatchCard(
+                    entry = entry,
+                    onClick = { onOpen(entry) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentWatchCard(
+    entry: RecentWatchEntry,
+    onClick: () -> Unit,
+) {
+    val imageUrl = remember(entry.backdropUrl, entry.thumbnailUrl, entry.imdbId) {
+        entry.backdropUrl.trim()
+            .ifBlank { entry.thumbnailUrl.trim() }
+            .ifBlank { entry.imdbId.trim().takeIf { it.isNotEmpty() }?.let { imdbBackdropUrl(it) }.orEmpty() }
+    }
+    val bitmap by produceState<ImageBitmap?>(
+        initialValue = imageUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it, 480, 270) },
+        key1 = imageUrl,
+    ) {
+        value = if (imageUrl.isNotBlank()) ExternalImageCache.load(imageUrl, 480, 270) else null
+    }
+    val shape = RoundedCornerShape(10.dp)
+    val badge = when {
+        entry.season != null && entry.episode != null ->
+            "S%02dE%02d".format(Locale.ROOT, entry.season, entry.episode)
+        entry.kind == "external_video" && entry.source.isNotBlank() ->
+            entry.source.replaceFirstChar { it.uppercase(Locale.ROOT) }
+        else -> null
+    }
+    val resumable = RecentWatchStoreLogic.isResumable(entry)
+    val subLine = when {
+        resumable && entry.durationMs > 0L -> formatTimeLeft((entry.durationMs - entry.positionMs).coerceAtLeast(0L))
+        resumable -> "Resume ${clock(entry.positionMs)}"
+        entry.subtitle.isNotBlank() -> entry.subtitle
+        entry.year != null && entry.year > 0 -> entry.year.toString()
+        else -> ""
+    }
+
+    Column(
+        modifier = Modifier
+            .width(204.dp)
+            .clickable(onClick = onClick),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(shape)
+                .background(CardElevated)
+                .opticalFrame(shape),
+        ) {
+            val loaded = bitmap
+            if (loaded != null) {
+                Image(
+                    bitmap = loaded,
+                    contentDescription = entry.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Icon(
+                    imageVector = WatchIcon,
+                    contentDescription = null,
+                    tint = Dim.copy(alpha = 0.6f),
+                    modifier = Modifier.align(Alignment.Center).size(26.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .align(Alignment.BottomCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color.Transparent,
+                            1.0f to BottomScrimStrong,
+                        ),
+                    ),
+            )
+            if (badge != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(7.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(GlassBg)
+                        .border(0.5.dp, GlassBorder, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = badge,
+                        color = Ink,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+            if (entry.progressFraction > 0.01f) {
+                LinearProgressIndicator(
+                    progress = { entry.progressFraction.coerceIn(0.03f, 1f) },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(3.dp),
+                    color = BrandHover,
+                    trackColor = ScrubberTrack,
+                )
+            }
+        }
+        Text(
+            text = entry.title,
+            color = Ink,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (subLine.isNotEmpty()) {
+            Text(
+                text = subLine,
+                color = Dim,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun WatchCatalogGenreGrid(
+    items: List<CatalogBrowseItem>,
+    busy: Boolean,
+    loadingMore: Boolean,
+    hasMore: Boolean,
+    genreLabel: String,
+    bottomPadding: Dp,
+    onSelectItem: (CatalogBrowseItem) -> Unit,
+    onLoadMore: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    BoxWithConstraints(modifier = modifier) {
+        val columns = if (maxWidth >= 540.dp) 3 else 2
+        val rows = remember(items, columns) { items.chunked(columns) }
+        val listState = rememberLazyListState()
+
+        LaunchedEffect(listState, rows.size, hasMore, loadingMore, busy) {
+            snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+                .distinctUntilChanged()
+                .collect { lastVisible ->
+                    if (!busy && hasMore && !loadingMore && rows.isNotEmpty() && lastVisible >= rows.size - 2) {
+                        onLoadMore()
+                    }
+                }
+        }
+
+        if (busy && items.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                    Text("Loading $genreLabel…", color = Dim, fontSize = 14.sp)
+                }
+            }
+        } else if (items.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                Text(
+                    text = "No $genreLabel titles available right now.",
+                    color = Dim,
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(top = 12.dp, bottom = bottomPadding),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                items(rows.size, key = { idx -> "genre-row-$genreLabel-$idx" }) { rowIdx ->
+                    val rowItems = rows[rowIdx]
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        rowItems.forEach { item ->
+                            CatalogPosterCard(
+                                item = item,
+                                onClick = { onSelectItem(item) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        repeat(columns - rowItems.size) {
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+                if (loadingMore) {
+                    item(key = "genre-loading-more") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CatalogShelfBrowseScreen(
+    model: AppModel,
+    shelfId: String,
+    title: String,
+    type: String,
+    list: String,
+    genre: String,
+    onBack: () -> Unit,
+) {
+    val browse by model.catalogShelfBrowse.collectAsState()
+    val effectiveTitle = browse.title.ifBlank { title }
+    val activeList = browse.list.ifBlank { list }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Bg)
+            .statusBarsPadding(),
+    ) {
+        // Top header bar: Back + title + item count + Top / Top Rated toggle
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(GlassBg)
+                    .border(0.75.dp, GlassBorder, CircleShape)
+                    .clickable(onClick = onBack),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = BackIcon,
+                    contentDescription = "Back",
+                    tint = Ink,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                Text(
+                    text = effectiveTitle,
+                    color = Ink,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (browse.items.isNotEmpty()) {
+                    Text(
+                        text = "${browse.items.size} ${if (browse.items.size == 1) "title" else "titles"}",
+                        color = Dim,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .clip(PillShape)
+                    .background(GlassBg)
+                    .border(0.75.dp, GlassBorder, PillShape)
+                    .padding(3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val isTop = !activeList.equals("imdbRating", ignoreCase = true)
+                Box(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(if (isTop) Pearl else Color.Transparent)
+                        .clickable { model.switchCatalogShelfBrowseList("top") }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = "Top",
+                        color = if (isTop) PearlInk else Dim,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(if (!isTop) Pearl else Color.Transparent)
+                        .clickable { model.switchCatalogShelfBrowseList("imdbRating") }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = "Top Rated",
+                        color = if (!isTop) PearlInk else Dim,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider(color = Line.copy(alpha = 0.55f))
+
+        BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            val columns = if (maxWidth >= 540.dp) 3 else 2
+            val rows = remember(browse.items, columns) { browse.items.chunked(columns) }
+            val listState = rememberLazyListState()
+
+            LaunchedEffect(listState, rows.size, browse.hasMore, browse.loadingMore, browse.busy) {
+                snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+                    .distinctUntilChanged()
+                    .collect { lastVisible ->
+                        if (!browse.busy && browse.hasMore && !browse.loadingMore && rows.isNotEmpty() && lastVisible >= rows.size - 2) {
+                            model.loadMoreCatalogShelfBrowse()
+                        }
+                    }
+            }
+
+            when {
+                browse.busy && browse.items.isEmpty() -> {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                            Text("Loading titles…", color = Dim, fontSize = 14.sp)
+                        }
+                    }
+                }
+                browse.items.isEmpty() -> {
+                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = browse.error ?: "No titles available right now.",
+                                color = Dim,
+                                fontSize = 14.sp,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
+                else -> {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(top = 14.dp, bottom = 28.dp),
+                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                    ) {
+                        items(rows.size, key = { idx -> "shelf-browse-$shelfId-$activeList-$idx" }) { rowIdx ->
+                            val rowItems = rows[rowIdx]
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                rowItems.forEach { item ->
+                                    CatalogPosterCard(
+                                        item = item,
+                                        onClick = { model.openCinemaDetail(item.toCinemaDiscoverItem()) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                repeat(columns - rowItems.size) {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        }
+                        if (browse.loadingMore) {
+                            item(key = "shelf-browse-loading-more") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 16.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
+                                }
+                            }
+                        }
                     }
                 }
             }

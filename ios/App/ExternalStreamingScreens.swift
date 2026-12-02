@@ -1770,3 +1770,275 @@ private struct AddUsenetServerSheet: View {
         }
     }
 }
+
+// MARK: - Reusable Curated Catalog Shelf Row (Horizontal Infinite Pagination + See All)
+
+@MainActor
+struct CatalogShelfRowView: View {
+    let shelf: CatalogShelf
+    @ObservedObject var model: AppModel
+    var horizontalPadding: CGFloat = 16
+    var posterWidth: CGFloat = 128
+    let onLoadMore: () -> Void
+    let onNavigate: (AppRoute) -> Void
+
+    private func openSeeAll() {
+        model.openCatalogShelfBrowse(shelf)
+        onNavigate(.catalogShelf(id: shelf.id, title: shelf.title, type: shelf.type, list: shelf.list, genre: shelf.genre))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            PTSectionHeader(
+                title: shelf.title,
+                actionTitle: "See all",
+                actionIdentifier: "shelf.seeAll.\(shelf.id)"
+            ) {
+                openSeeAll()
+            }
+            .padding(.horizontal, horizontalPadding)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(Array(shelf.items.enumerated()), id: \.element.id) { idx, item in
+                        CatalogPosterCard(item: item, model: model, width: posterWidth, onNavigate: onNavigate)
+                            .onAppear {
+                                if idx >= shelf.items.count - 4 {
+                                    onLoadMore()
+                                }
+                            }
+                    }
+
+                    if shelf.loadingMore {
+                        VStack {
+                            ProgressView()
+                                .tint(PTColor.brand)
+                        }
+                        .frame(width: 72, height: posterWidth * 1.5)
+                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                    }
+
+                    Button {
+                        openSeeAll()
+                    } label: {
+                        VStack(spacing: 10) {
+                            Image(systemName: "square.grid.2x2")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(PTColor.pearl)
+                            Text("See All")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PTColor.ink)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(PTColor.dim)
+                        }
+                        .frame(width: posterWidth, height: posterWidth * 1.5)
+                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("See all \(shelf.title)")
+                    .accessibilityIdentifier("shelf.seeAllCard.\(shelf.id)")
+                }
+                .padding(.horizontal, horizontalPadding)
+                .padding(.vertical, 2)
+            }
+        }
+    }
+}
+
+// MARK: - Recently Watched Horizontal Rail
+
+@MainActor
+struct RecentWatchesRailView: View {
+    var title: String = "Recently Watched"
+    let items: [RecentWatchItem]
+    @ObservedObject var model: AppModel
+    var horizontalPadding: CGFloat = 16
+    let onNavigate: (AppRoute) -> Void
+
+    private func artworkURLs(for item: RecentWatchItem) -> (backdrop: URL?, poster: URL?) {
+        let cleanImdb = RecentWatchLogic.normalizeImdbId(item.imdbId)
+        let explicitBackdrop = model.discoverImageURL(item.backdropUrl)
+        let explicitPoster = model.discoverImageURL(item.thumbnailUrl)
+        let fallbackBackdrop = cleanImdb.isEmpty ? nil : model.backdropURL(imdb: cleanImdb)
+        let fallbackPoster = cleanImdb.isEmpty ? nil : model.posterURL(imdb: cleanImdb)
+        return (explicitBackdrop ?? fallbackBackdrop, explicitPoster ?? fallbackPoster)
+    }
+
+    private func subtitleLine(for item: RecentWatchItem) -> String {
+        var parts: [String] = []
+        if let tag = item.episodeTag {
+            parts.append(tag)
+        } else if !item.subtitle.isEmpty {
+            parts.append(item.subtitle)
+        }
+        if let rem = item.remainingMs {
+            parts.append(timeLeftText(seconds: Double(rem) / 1000.0))
+        } else if item.positionMs >= 5_000 {
+            parts.append("Resume at \(clock(Double(item.positionMs)))")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            PTSectionHeader(title: title)
+                .padding(.horizontal, horizontalPadding)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 12) {
+                    ForEach(items.prefix(20)) { item in
+                        let art = artworkURLs(for: item)
+                        let tileKind: TileKind = item.isExternalVideo ? .clip : (item.isSeries ? .show : .movie)
+                        Button {
+                            model.playRecentWatch(item, onNavigate: onNavigate)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                WideArtView(
+                                    title: item.title,
+                                    kind: tileKind,
+                                    backdropURL: art.backdrop,
+                                    posterURL: art.poster,
+                                    progress: item.progressFraction > 0 ? item.progressFraction : nil
+                                )
+                                .frame(width: 224)
+
+                                Text(item.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(PTColor.ink)
+                                    .lineLimit(1)
+
+                                let sub = subtitleLine(for: item)
+                                if !sub.isEmpty {
+                                    Text(sub)
+                                        .font(.caption)
+                                        .foregroundStyle(PTColor.dim)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(width: 224, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("recentWatch.\(item.id)")
+                        .contextMenu {
+                            Button("Play", systemImage: "play.fill") {
+                                model.playRecentWatch(item, onNavigate: onNavigate)
+                            }
+                            if !item.imdbId.isEmpty {
+                                Button("Details", systemImage: "info.circle") {
+                                    onNavigate(.catalogTitle(RecentWatchLogic.normalizeImdbId(item.imdbId), item.mediaType))
+                                }
+                            }
+                            Button("Remove from Recently Watched", systemImage: "trash", role: .destructive) {
+                                model.removeRecentWatch(id: item.id)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, horizontalPadding)
+            }
+        }
+    }
+}
+
+// MARK: - Catalog Shelf "See All" Infinite Browse Screen
+
+@MainActor
+struct CatalogShelfBrowseScreen: View {
+    let shelfId: String
+    let title: String
+    let mediaType: String
+    let initialList: String
+    let genre: String
+    @ObservedObject var model: AppModel
+    let onNavigate: (AppRoute) -> Void
+
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    private var gridColumns: [GridItem] {
+        let count = horizontalSizeClass == .regular ? 3 : 2
+        return Array(repeating: GridItem(.flexible(), spacing: 14), count: count)
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 8) {
+                    PTChipButton(
+                        title: "Top",
+                        selected: model.shelfBrowseSortList == "top",
+                        identifier: "shelfBrowse.sort.top"
+                    ) {
+                        model.setCatalogShelfBrowseSort("top")
+                    }
+                    PTChipButton(
+                        title: "Top Rated",
+                        selected: model.shelfBrowseSortList == "imdbRating",
+                        identifier: "shelfBrowse.sort.imdbRating"
+                    ) {
+                        model.setCatalogShelfBrowseSort("imdbRating")
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                if model.shelfBrowseBusy && model.shelfBrowseItems.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView().tint(PTColor.brand)
+                        Text("Loading titles…")
+                            .font(.subheadline)
+                            .foregroundStyle(PTColor.dim)
+                    }
+                    .padding(.vertical, 28)
+                } else if model.shelfBrowseItems.isEmpty {
+                    Text("No titles available right now.")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                        .padding(.vertical, 24)
+                } else {
+                    LazyVGrid(columns: gridColumns, spacing: 18) {
+                        ForEach(Array(model.shelfBrowseItems.enumerated()), id: \.element.id) { idx, item in
+                            CatalogPosterCard(item: item, model: model, width: nil, onNavigate: onNavigate)
+                                .onAppear {
+                                    if idx >= model.shelfBrowseItems.count - 6 {
+                                        model.loadMoreCatalogShelfBrowse()
+                                    }
+                                }
+                        }
+                    }
+
+                    if model.shelfBrowseLoadingMore {
+                        HStack {
+                            Spacer()
+                            ProgressView().tint(PTColor.brand)
+                            Spacer()
+                        }
+                        .padding(.vertical, 16)
+                    } else if model.shelfBrowseHasMore {
+                        Color.clear
+                            .frame(height: 1)
+                            .onAppear {
+                                model.loadMoreCatalogShelfBrowse()
+                            }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 120)
+        }
+        .background(PTColor.bg)
+        .navigationTitle(model.shelfBrowseTitle.isEmpty ? title : model.shelfBrowseTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: shelfId) {
+            model.ensureCatalogShelfBrowseLoaded(
+                id: shelfId,
+                title: title,
+                type: mediaType,
+                list: initialList,
+                genre: genre
+            )
+        }
+    }
+}

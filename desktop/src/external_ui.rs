@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
@@ -12,33 +12,79 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::api::{AcquireRequest, fetch_art_bytes, imdb_poster_url, run_blocking};
-use crate::app::{DetailView, DownloadNotice, PearTube, Screen, detect_image_format};
+use crate::app::{
+    DetailView, DiscoverTab, DownloadNotice, PearTube, Room, Screen, WatchKind,
+    detect_image_format,
+};
 use crate::catalog::{monogram, plural};
+use crate::catalog_shelves::{
+    ShelfData, ShelfSpec, build_recommendation_shelves, collect_sibling_keys, discover_genres,
+    discover_movie_shelf_specs, discover_series_shelf_specs, home_shelf_specs, merge_page_items,
+    normalize_imdb_key, recompute_surface_dedup, watched_imdb_set,
+};
 use crate::external_api::{
     CatalogBrowseItem, CatalogEpisode, CatalogTitleDetail, ExternalCandidate,
     ExternalGlobalMatch, ExternalLibraryEntry, ExternalPearTubeHit, ExternalSaveRequest,
     ExternalSearchCounts, ExternalSearchRequest, ExternalSearchResult, PlayTargetMeta,
-    parse_unified_search_query,
+    normalize_imdb_code, parse_unified_search_query,
 };
 use crate::list::{detail_column, floating_back_pill, format_bytes};
 use crate::sleeves::video_art_with_poster;
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BORDER, INK, LINE,
-    PEARL, WARN, cubic_scrim,
+    PEARL, PEARL_INK, WARN, cubic_scrim,
 };
 use crate::video_queue::{VideoQueueItem, build_catalog_series_queue};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShelfSurface {
+    Home,
+    Movies,
+    Series,
+    Recommendations,
+}
+
+impl ShelfSurface {
+    pub fn scroll_key(self, shelf_id: &str) -> String {
+        let prefix = match self {
+            ShelfSurface::Home => "home",
+            ShelfSurface::Movies => "movies",
+            ShelfSurface::Series => "series",
+            ShelfSurface::Recommendations => "rec",
+        };
+        format!("{prefix}:{shelf_id}")
+    }
+}
+
+#[derive(Clone)]
+pub struct ShelfBrowseState {
+    pub spec: ShelfSpec,
+    pub list_mode: String,
+    pub items: Vec<CatalogBrowseItem>,
+    pub next_skip: u32,
+    pub has_more: bool,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub error: Option<SharedString>,
+}
+
+#[derive(Clone)]
 pub struct ExternalCatalogState {
     pub media_type: String,
     pub query: String,
+    pub cinema_genre: String,
     pub items: Vec<CatalogBrowseItem>,
+    pub next_skip: u32,
+    pub has_more: bool,
     pub loading: bool,
+    pub loading_more: bool,
     pub loaded: bool,
+    pub cinema_seq: u64,
     pub error: Option<SharedString>,
     pub note: Option<SharedString>,
     pub search_query: String,
@@ -54,6 +100,31 @@ pub struct ExternalCatalogState {
     pub home_series: Vec<CatalogBrowseItem>,
     pub home_loading: bool,
     pub home_loaded: bool,
+    pub home_shelves: Vec<ShelfData>,
+    pub home_shelves_loaded: bool,
+    pub home_shelves_loading: bool,
+    pub movie_shelves: Vec<ShelfData>,
+    pub movie_shelves_loaded: bool,
+    pub movie_shelves_loading: bool,
+    pub series_shelves: Vec<ShelfData>,
+    pub series_shelves_loaded: bool,
+    pub series_shelves_loading: bool,
+    pub because_you_watched_shelves: Vec<ShelfData>,
+    pub recommendations_sig: String,
+    pub recommendations_loading: bool,
+    pub enriched_watched_imdbs: HashSet<String>,
+    pub shelf_scroll_handles: HashMap<String, ScrollHandle>,
+    pub watch_genre: String,
+    pub watch_genre_media_type: String,
+    pub watch_grid_items: Vec<CatalogBrowseItem>,
+    pub watch_grid_next_skip: u32,
+    pub watch_grid_has_more: bool,
+    pub watch_grid_loading: bool,
+    pub watch_grid_loading_more: bool,
+    pub watch_grid_error: Option<SharedString>,
+    pub watch_grid_seq: u64,
+    pub browse_shelf: Option<ShelfBrowseState>,
+    pub browse_shelf_seq: u64,
 }
 
 impl Default for ExternalCatalogState {
@@ -61,9 +132,14 @@ impl Default for ExternalCatalogState {
         Self {
             media_type: "movie".into(),
             query: String::new(),
+            cinema_genre: String::new(),
             items: Vec::new(),
+            next_skip: 0,
+            has_more: true,
             loading: false,
+            loading_more: false,
             loaded: false,
+            cinema_seq: 0,
             error: None,
             note: None,
             search_query: String::new(),
@@ -79,6 +155,87 @@ impl Default for ExternalCatalogState {
             home_series: Vec::new(),
             home_loading: false,
             home_loaded: false,
+            home_shelves: Vec::new(),
+            home_shelves_loaded: false,
+            home_shelves_loading: false,
+            movie_shelves: Vec::new(),
+            movie_shelves_loaded: false,
+            movie_shelves_loading: false,
+            series_shelves: Vec::new(),
+            series_shelves_loaded: false,
+            series_shelves_loading: false,
+            because_you_watched_shelves: Vec::new(),
+            recommendations_sig: String::new(),
+            recommendations_loading: false,
+            enriched_watched_imdbs: HashSet::new(),
+            shelf_scroll_handles: HashMap::new(),
+            watch_genre: String::new(),
+            watch_genre_media_type: "movie".into(),
+            watch_grid_items: Vec::new(),
+            watch_grid_next_skip: 0,
+            watch_grid_has_more: true,
+            watch_grid_loading: false,
+            watch_grid_loading_more: false,
+            watch_grid_error: None,
+            watch_grid_seq: 0,
+            browse_shelf: None,
+            browse_shelf_seq: 0,
+        }
+    }
+}
+
+impl ExternalCatalogState {
+    pub fn find_item_by_imdb(&self, imdb_code: &str) -> Option<&CatalogBrowseItem> {
+        let target = normalize_imdb_code(imdb_code)?;
+        let matches = |it: &&CatalogBrowseItem| {
+            normalize_imdb_code(&it.imdb_id).as_deref() == Some(target.as_str())
+        };
+        self.home_shelves
+            .iter()
+            .chain(self.movie_shelves.iter())
+            .chain(self.series_shelves.iter())
+            .chain(self.because_you_watched_shelves.iter())
+            .flat_map(|s| s.raw_items.iter())
+            .chain(self.watch_grid_items.iter())
+            .chain(self.items.iter())
+            .chain(self.search_movies.iter())
+            .chain(self.search_series.iter())
+            .chain(self.home_movies.iter())
+            .chain(self.home_series.iter())
+            .chain(self.browse_shelf.iter().flat_map(|b| b.items.iter()))
+            .find(matches)
+    }
+
+    pub fn ensure_scroll_handles(&mut self, surface: ShelfSurface, specs: &[ShelfSpec]) {
+        for spec in specs {
+            self.shelf_scroll_handles
+                .entry(surface.scroll_key(&spec.id))
+                .or_default();
+        }
+    }
+
+    pub fn scroll_handle_for(&self, surface: ShelfSurface, shelf_id: &str) -> ScrollHandle {
+        self.shelf_scroll_handles
+            .get(&surface.scroll_key(shelf_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn shelves(&self, surface: ShelfSurface) -> &[ShelfData] {
+        match surface {
+            ShelfSurface::Home => &self.home_shelves,
+            ShelfSurface::Movies => &self.movie_shelves,
+            ShelfSurface::Series => &self.series_shelves,
+            ShelfSurface::Recommendations => &self.because_you_watched_shelves,
+        }
+    }
+
+    pub fn shelves_mut(&mut self, surface: ShelfSurface) -> &mut Vec<ShelfData> {
+        match surface {
+            ShelfSurface::Home => &mut self.home_shelves,
+            ShelfSurface::Movies => &mut self.movie_shelves,
+            ShelfSurface::Series => &mut self.series_shelves,
+            ShelfSurface::Recommendations => &mut self.because_you_watched_shelves,
         }
     }
 }
@@ -573,58 +730,572 @@ impl PearTube {
         .detach();
     }
 
+    fn collect_rec_visible_keys(&self, media_filter: Option<&str>) -> HashSet<String> {
+        self.external_catalog
+            .because_you_watched_shelves
+            .iter()
+            .filter(|s| media_filter.is_none_or(|mt| s.spec.media_type == mt))
+            .flat_map(|s| s.visible_items.iter().map(normalize_imdb_key))
+            .filter(|k| !k.is_empty())
+            .collect()
+    }
+
+    /// Recomputes zero-duplicate `visible_items` across all discovery surfaces
+    /// (excluding active heroes and excluding already-watched titles from
+    /// `"Because you watched"` shelves).
+    pub fn recompute_all_surface_dedups(&mut self) {
+        let watched = watched_imdb_set(&self.recent_watched_titles(32));
+        let home_hero = self.active_home_hero_imdb();
+        let watch_all_hero = self.active_watch_hero_imdb(&WatchKind::All);
+        let watch_movie_hero = self.active_watch_hero_imdb(&WatchKind::Movies);
+        let watch_series_hero = self.active_watch_hero_imdb(&WatchKind::Series);
+
+        let mut rec_excluded = watched;
+        if let Some(ref h) = home_hero {
+            rec_excluded.insert(h.clone());
+        }
+        if let Some(ref h) = watch_all_hero {
+            rec_excluded.insert(h.clone());
+        }
+        recompute_surface_dedup(&mut self.external_catalog.because_you_watched_shelves, &rec_excluded);
+
+        let mut home_excluded = self.collect_rec_visible_keys(None);
+        if let Some(ref h) = home_hero {
+            home_excluded.insert(h.clone());
+        }
+        if let Some(ref h) = watch_all_hero {
+            home_excluded.insert(h.clone());
+        }
+        recompute_surface_dedup(&mut self.external_catalog.home_shelves, &home_excluded);
+
+        let mut movie_excluded = self.collect_rec_visible_keys(Some("movie"));
+        if let Some(ref h) = watch_movie_hero {
+            movie_excluded.insert(h.clone());
+        }
+        recompute_surface_dedup(&mut self.external_catalog.movie_shelves, &movie_excluded);
+
+        let mut series_excluded = self.collect_rec_visible_keys(Some("series"));
+        if let Some(ref h) = watch_series_hero {
+            series_excluded.insert(h.clone());
+        }
+        recompute_surface_dedup(&mut self.external_catalog.series_shelves, &series_excluded);
+    }
+
     pub fn ensure_home_cinema_shelves(&mut self, cx: &mut Context<Self>) {
-        if self.is_p2p_only_metadata()
-            || self.external_catalog.home_loaded
-            || self.external_catalog.home_loading
-        {
+        self.ensure_watch_shelves(&WatchKind::All, cx);
+    }
+
+    pub fn ensure_watch_shelves(&mut self, kind: &WatchKind, cx: &mut Context<Self>) {
+        if self.is_p2p_only_metadata() {
+            return;
+        }
+        self.ensure_recent_watched_enrichment(cx);
+        self.ensure_recommendation_shelves(cx);
+        match kind {
+            WatchKind::All => self.ensure_surface_shelves(ShelfSurface::Home, cx),
+            WatchKind::Movies => self.ensure_surface_shelves(ShelfSurface::Movies, cx),
+            WatchKind::Series => self.ensure_surface_shelves(ShelfSurface::Series, cx),
+            WatchKind::Creators | WatchKind::Clips => {}
+        }
+    }
+
+    pub fn ensure_recommendation_shelves(&mut self, cx: &mut Context<Self>) {
+        if self.is_p2p_only_metadata() {
+            return;
+        }
+        let recent = self.recent_watched_titles(16);
+        let specs = build_recommendation_shelves(&recent, None, 3);
+        if specs.is_empty() {
+            if !self.external_catalog.because_you_watched_shelves.is_empty() {
+                self.external_catalog.because_you_watched_shelves.clear();
+                self.external_catalog.recommendations_sig.clear();
+                self.recompute_all_surface_dedups();
+                cx.notify();
+            }
+            return;
+        }
+        let sig = specs
+            .iter()
+            .map(|s| format!("{}:{}:{}", s.id, s.title, s.genre))
+            .collect::<Vec<_>>()
+            .join("|");
+        if self.external_catalog.recommendations_sig == sig {
+            self.recompute_all_surface_dedups();
             return;
         }
         let Some(client) = self.api_client() else {
             return;
         };
-        self.external_catalog.home_loading = true;
+        self.external_catalog.recommendations_sig = sig.clone();
+        self.external_catalog.recommendations_loading = true;
+        self.external_catalog
+            .ensure_scroll_handles(ShelfSurface::Recommendations, &specs);
+        self.external_catalog.because_you_watched_shelves = specs
+            .iter()
+            .cloned()
+            .map(|spec| {
+                let mut d = ShelfData::from_spec(spec);
+                d.loading = true;
+                d
+            })
+            .collect();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let batch_specs = specs;
+            let fetched = run_blocking(move || {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = batch_specs
+                        .iter()
+                        .map(|spec| {
+                            let spec = spec.clone();
+                            let c = client.clone();
+                            scope.spawn(move || {
+                                let genre = (!spec.genre.is_empty()).then_some(spec.genre.as_str());
+                                let res = c.catalog_browse_with_genre(
+                                    &spec.media_type,
+                                    &spec.list,
+                                    genre,
+                                    None,
+                                    0,
+                                );
+                                (spec.id, res)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .await;
+
+            let Ok(results) = fetched else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.external_catalog.recommendations_sig != sig {
+                    return;
+                }
+                this.external_catalog.recommendations_loading = false;
+                for (id, res) in results {
+                    if let Some(shelf) = this
+                        .external_catalog
+                        .because_you_watched_shelves
+                        .iter_mut()
+                        .find(|s| s.spec.id == id)
+                    {
+                        shelf.loading = false;
+                        match res {
+                            Ok(reply) => {
+                                let n = reply.items.len() as u32;
+                                shelf.next_skip = n;
+                                shelf.has_more = n > 0;
+                                shelf.raw_items = reply.items;
+                                shelf.error = reply.error;
+                            }
+                            Err(err) => {
+                                shelf.has_more = false;
+                                shelf.error = Some(err);
+                            }
+                        }
+                    }
+                }
+                this.recompute_all_surface_dedups();
+                let posters: Vec<(String, String)> = this
+                    .external_catalog
+                    .because_you_watched_shelves
+                    .iter()
+                    .flat_map(|s| s.visible_items.iter().take(18))
+                    .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+                    .collect();
+                this.prefetch_catalog_item_posters(&posters, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn surface_flags(&self, surface: ShelfSurface) -> (bool, bool) {
+        let cat = &self.external_catalog;
+        match surface {
+            ShelfSurface::Home => (cat.home_shelves_loaded, cat.home_shelves_loading),
+            ShelfSurface::Movies => (cat.movie_shelves_loaded, cat.movie_shelves_loading),
+            ShelfSurface::Series => (cat.series_shelves_loaded, cat.series_shelves_loading),
+            ShelfSurface::Recommendations => (true, cat.recommendations_loading),
+        }
+    }
+
+    fn set_surface_flags(&mut self, surface: ShelfSurface, loaded: bool, loading: bool) {
+        let cat = &mut self.external_catalog;
+        match surface {
+            ShelfSurface::Home => {
+                cat.home_shelves_loaded = loaded;
+                cat.home_shelves_loading = loading;
+                if loaded {
+                    cat.home_loaded = true;
+                }
+                cat.home_loading = loading && !cat.home_loaded;
+            }
+            ShelfSurface::Movies => {
+                cat.movie_shelves_loaded = loaded;
+                cat.movie_shelves_loading = loading;
+            }
+            ShelfSurface::Series => {
+                cat.series_shelves_loaded = loaded;
+                cat.series_shelves_loading = loading;
+            }
+            ShelfSurface::Recommendations => {
+                cat.recommendations_loading = loading;
+            }
+        }
+    }
+
+    fn sync_home_hero_cache_from_shelves(&mut self, cx: &mut Context<Self>) {
+        let movies = self
+            .external_catalog
+            .home_shelves
+            .iter()
+            .find(|s| s.spec.id == "home_trending_movies")
+            .map(|s| s.raw_items.clone())
+            .unwrap_or_default();
+        let series = self
+            .external_catalog
+            .home_shelves
+            .iter()
+            .find(|s| s.spec.id == "home_trending_series")
+            .map(|s| s.raw_items.clone())
+            .unwrap_or_default();
+        if movies.is_empty() && series.is_empty() {
+            return;
+        }
+        let heroes: Vec<(String, Option<String>)> = movies
+            .iter()
+            .take(4)
+            .chain(series.iter().take(2))
+            .take(5)
+            .map(|h| {
+                let bg = (!h.backdrop.trim().is_empty()).then_some(h.backdrop.clone());
+                (h.imdb_id.clone(), bg)
+            })
+            .collect();
+        self.external_catalog.home_movies = movies;
+        self.external_catalog.home_series = series;
+        self.external_catalog.home_loaded = true;
+        self.external_catalog.home_loading = false;
+        for (imdb, bg) in heroes {
+            self.prefetch_hero_art(imdb, bg, cx);
+        }
+    }
+
+    fn apply_wave_results(
+        &mut self,
+        surface: ShelfSurface,
+        results: Vec<(String, Result<crate::external_api::CatalogBrowseResult, String>)>,
+        wave_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut wave_ids: Vec<String> = Vec::with_capacity(results.len());
+        {
+            let shelves = self.external_catalog.shelves_mut(surface);
+            for (id, res) in results {
+                wave_ids.push(id.clone());
+                if let Some(shelf) = shelves.iter_mut().find(|s| s.spec.id == id) {
+                    shelf.loading = false;
+                    match res {
+                        Ok(reply) => {
+                            let n = reply.items.len() as u32;
+                            shelf.next_skip = n;
+                            shelf.has_more = n > 0;
+                            shelf.raw_items = reply.items;
+                            shelf.error = reply.error;
+                        }
+                        Err(err) => {
+                            shelf.has_more = false;
+                            shelf.error = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+        if surface == ShelfSurface::Home && wave_idx == 0 {
+            self.sync_home_hero_cache_from_shelves(cx);
+        }
+        self.recompute_all_surface_dedups();
+
+        let posters: Vec<(String, String)> = self
+            .external_catalog
+            .shelves(surface)
+            .iter()
+            .filter(|s| wave_ids.iter().any(|id| id == &s.spec.id))
+            .flat_map(|s| s.visible_items.iter().take(18))
+            .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+            .collect();
+        self.prefetch_catalog_item_posters(&posters, cx);
+        cx.notify();
+    }
+
+    pub fn ensure_surface_shelves(&mut self, surface: ShelfSurface, cx: &mut Context<Self>) {
+        if self.is_p2p_only_metadata() {
+            return;
+        }
+        let (loaded, loading) = self.surface_flags(surface);
+        if loaded || loading {
+            return;
+        }
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        let specs = match surface {
+            ShelfSurface::Home => home_shelf_specs(),
+            ShelfSurface::Movies => discover_movie_shelf_specs(),
+            ShelfSurface::Series => discover_series_shelf_specs(),
+            ShelfSurface::Recommendations => return,
+        };
+        self.external_catalog.ensure_scroll_handles(surface, &specs);
+        let initial: Vec<ShelfData> = specs
+            .iter()
+            .enumerate()
+            .map(|(idx, spec)| {
+                let mut d = ShelfData::from_spec(spec.clone());
+                d.loading = idx < 4;
+                d
+            })
+            .collect();
+        *self.external_catalog.shelves_mut(surface) = initial;
+        self.set_surface_flags(surface, false, true);
+        cx.notify();
+
+        let waves: Vec<Vec<ShelfSpec>> = specs.chunks(4).map(|c| c.to_vec()).collect();
+        cx.spawn(async move |this, cx| {
+            let mut any_ok = false;
+            for (wave_idx, wave) in waves.into_iter().enumerate() {
+                let c_wave = client.clone();
+                let wave_res = run_blocking(move || {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = wave
+                            .iter()
+                            .map(|spec| {
+                                let spec = spec.clone();
+                                let c = c_wave.clone();
+                                scope.spawn(move || {
+                                    let genre =
+                                        (!spec.genre.is_empty()).then_some(spec.genre.as_str());
+                                    let res = c.catalog_browse_with_genre(
+                                        &spec.media_type,
+                                        &spec.list,
+                                        genre,
+                                        None,
+                                        0,
+                                    );
+                                    (spec.id, res)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .await;
+
+                let Ok(results) = wave_res else {
+                    break;
+                };
+                if results.iter().any(|(_, r)| r.as_ref().is_ok_and(|b| !b.items.is_empty())) {
+                    any_ok = true;
+                }
+                let ok = this
+                    .update(cx, |this, cx| {
+                        this.apply_wave_results(surface, results, wave_idx, cx);
+                    })
+                    .is_ok();
+                if !ok {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.set_surface_flags(surface, any_ok, false);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_more_shelf(
+        &mut self,
+        surface: ShelfSurface,
+        shelf_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_p2p_only_metadata() {
+            return;
+        }
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        let (spec, skip) = {
+            let shelves = self.external_catalog.shelves_mut(surface);
+            let Some(shelf) = shelves.iter_mut().find(|s| s.spec.id == shelf_id) else {
+                return;
+            };
+            if shelf.loading || shelf.loading_more || !shelf.has_more {
+                return;
+            }
+            shelf.loading_more = true;
+            shelf.error = None;
+            (shelf.spec.clone(), shelf.next_skip)
+        };
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let spec_req = spec.clone();
+            let res = run_blocking(move || {
+                let genre = (!spec_req.genre.is_empty()).then_some(spec_req.genre.as_str());
+                client.catalog_browse_with_genre(&spec_req.media_type, &spec_req.list, genre, None, skip)
+            })
+            .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| {
+                let mut extra_excluded = HashSet::new();
+                if surface == ShelfSurface::Recommendations {
+                    extra_excluded.extend(watched_imdb_set(&this.recent_watched_titles(32)));
+                } else {
+                    let filter = match surface {
+                        ShelfSurface::Movies => Some("movie"),
+                        ShelfSurface::Series => Some("series"),
+                        _ => None,
+                    };
+                    extra_excluded.extend(this.collect_rec_visible_keys(filter));
+                }
+                if let Some(h) = this.active_home_hero_imdb() {
+                    extra_excluded.insert(h);
+                }
+                let sibling_excluded = collect_sibling_keys(
+                    this.external_catalog.shelves(surface),
+                    &shelf_id,
+                    &extra_excluded,
+                );
+
+                let mut new_posters: Vec<(String, String)> = Vec::new();
+                if let Some(shelf) = this
+                    .external_catalog
+                    .shelves_mut(surface)
+                    .iter_mut()
+                    .find(|s| s.spec.id == shelf_id)
+                {
+                    shelf.loading_more = false;
+                    match outcome {
+                        Ok(reply) => {
+                            let incoming_len = reply.items.len() as u32;
+                            if incoming_len == 0 {
+                                shelf.has_more = false;
+                            } else {
+                                let before = shelf.raw_items.len();
+                                let merged = merge_page_items(
+                                    &shelf.raw_items,
+                                    &reply.items,
+                                    &sibling_excluded,
+                                );
+                                let added = merged.len().saturating_sub(before);
+                                new_posters = merged[before..]
+                                    .iter()
+                                    .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+                                    .collect();
+                                shelf.raw_items = merged;
+                                shelf.next_skip = shelf.next_skip.saturating_add(incoming_len);
+                                if added == 0 && incoming_len < 10 {
+                                    shelf.has_more = false;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            shelf.error = Some(err);
+                        }
+                    }
+                }
+                this.recompute_all_surface_dedups();
+                if !new_posters.is_empty() {
+                    this.prefetch_catalog_item_posters(&new_posters, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_watch_genre(&mut self, media_type: String, genre: String, cx: &mut Context<Self>) {
+        let mt = if media_type == "series" { "series" } else { "movie" }.to_string();
+        let g = genre.trim().to_string();
+        self.external_catalog.watch_genre_media_type = mt.clone();
+        self.external_catalog.watch_genre = g.clone();
+        self.external_catalog.watch_grid_seq = self.external_catalog.watch_grid_seq.wrapping_add(1);
+        let seq = self.external_catalog.watch_grid_seq;
+
+        if g.is_empty() {
+            self.external_catalog.watch_grid_items.clear();
+            self.external_catalog.watch_grid_next_skip = 0;
+            self.external_catalog.watch_grid_has_more = true;
+            self.external_catalog.watch_grid_loading = false;
+            self.external_catalog.watch_grid_loading_more = false;
+            self.external_catalog.watch_grid_error = None;
+            let surface = if mt == "series" {
+                ShelfSurface::Series
+            } else {
+                ShelfSurface::Movies
+            };
+            self.ensure_surface_shelves(surface, cx);
+            cx.notify();
+            return;
+        }
+
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        self.external_catalog.watch_grid_items.clear();
+        self.external_catalog.watch_grid_next_skip = 0;
+        self.external_catalog.watch_grid_has_more = true;
+        self.external_catalog.watch_grid_loading = true;
+        self.external_catalog.watch_grid_loading_more = false;
+        self.external_catalog.watch_grid_error = None;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || {
-                let movies = client
-                    .catalog_browse("movie", "top", None, 0)
-                    .map(|r| r.items)
-                    .unwrap_or_default();
-                let series = client
-                    .catalog_browse("series", "top", None, 0)
-                    .map(|r| r.items)
-                    .unwrap_or_default();
-                (movies, series)
+                client.catalog_browse_with_genre(&mt, "top", Some(&g), None, 0)
             })
             .await;
-
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
             let _ = this.update(cx, |this, cx| {
-                this.external_catalog.home_loading = false;
-                if let Ok((movies, series)) = res {
-                    if !movies.is_empty() || !series.is_empty() {
-                        this.external_catalog.home_loaded = true;
+                if this.external_catalog.watch_grid_seq != seq {
+                    return;
+                }
+                this.external_catalog.watch_grid_loading = false;
+                match outcome {
+                    Ok(reply) => {
+                        let incoming_len = reply.items.len() as u32;
+                        let deduped = merge_page_items(&[], &reply.items, &HashSet::new());
+                        let posters: Vec<(String, String)> = deduped
+                            .iter()
+                            .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+                            .collect();
+                        this.external_catalog.watch_grid_items = deduped;
+                        this.external_catalog.watch_grid_next_skip = incoming_len;
+                        this.external_catalog.watch_grid_has_more = incoming_len > 0;
+                        this.external_catalog.watch_grid_error = reply.error.map(Into::into);
+                        this.prefetch_catalog_item_posters(&posters, cx);
                     }
-                    let mut poster_pairs: Vec<(String, String)> = Vec::new();
-                    for it in movies.iter().take(20).chain(series.iter().take(20)) {
-                        poster_pairs.push((it.imdb_id.clone(), it.poster.clone()));
-                    }
-                    let heroes: Vec<(String, Option<String>)> = movies
-                        .iter()
-                        .take(4)
-                        .chain(series.iter().take(2))
-                        .take(5)
-                        .map(|h| {
-                            let bg = (!h.backdrop.trim().is_empty()).then_some(h.backdrop.clone());
-                            (h.imdb_id.clone(), bg)
-                        })
-                        .collect();
-                    this.external_catalog.home_movies = movies;
-                    this.external_catalog.home_series = series;
-                    this.prefetch_catalog_item_posters(&poster_pairs, cx);
-                    for (imdb, bg) in heroes {
-                        this.prefetch_hero_art(imdb, bg, cx);
+                    Err(err) => {
+                        this.external_catalog.watch_grid_has_more = false;
+                        this.external_catalog.watch_grid_error = Some(err.into());
                     }
                 }
                 cx.notify();
@@ -633,25 +1304,28 @@ impl PearTube {
         .detach();
     }
 
-    pub fn load_external_catalog(&mut self, media_type: String, query: String, cx: &mut Context<Self>) {
+    pub fn load_more_watch_grid(&mut self, cx: &mut Context<Self>) {
+        let cat = &mut self.external_catalog;
+        if cat.watch_genre.is_empty()
+            || cat.watch_grid_loading
+            || cat.watch_grid_loading_more
+            || !cat.watch_grid_has_more
+        {
+            return;
+        }
         let Some(client) = self.api_client() else {
             return;
         };
-        let mt = if media_type == "series" { "series" } else { "movie" }.to_string();
-        let q = query.trim().to_string();
-        self.external_catalog.media_type = mt.clone();
-        self.external_catalog.query = q.clone();
-        self.external_catalog.loading = true;
-        self.external_catalog.error = None;
-        self.external_catalog.note = None;
+        let mt = self.external_catalog.watch_genre_media_type.clone();
+        let genre = self.external_catalog.watch_genre.clone();
+        let skip = self.external_catalog.watch_grid_next_skip;
+        let seq = self.external_catalog.watch_grid_seq;
+        self.external_catalog.watch_grid_loading_more = true;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let mt_req = mt.clone();
-            let q_req = q.clone();
             let res = run_blocking(move || {
-                let q_opt = (!q_req.is_empty()).then_some(q_req.as_str());
-                client.catalog_browse(&mt_req, "top", q_opt, 0)
+                client.catalog_browse_with_genre(&mt, "top", Some(&genre), None, skip)
             })
             .await;
             let outcome = match res {
@@ -659,22 +1333,345 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
-                if this.external_catalog.media_type != mt || this.external_catalog.query != q {
+                if this.external_catalog.watch_grid_seq != seq {
+                    return;
+                }
+                this.external_catalog.watch_grid_loading_more = false;
+                match outcome {
+                    Ok(reply) => {
+                        let incoming_len = reply.items.len() as u32;
+                        if incoming_len == 0 {
+                            this.external_catalog.watch_grid_has_more = false;
+                        } else {
+                            let before = this.external_catalog.watch_grid_items.len();
+                            let merged = merge_page_items(
+                                &this.external_catalog.watch_grid_items,
+                                &reply.items,
+                                &HashSet::new(),
+                            );
+                            let added = merged.len().saturating_sub(before);
+                            let posters: Vec<(String, String)> = merged[before..]
+                                .iter()
+                                .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+                                .collect();
+                            this.external_catalog.watch_grid_items = merged;
+                            this.external_catalog.watch_grid_next_skip =
+                                this.external_catalog.watch_grid_next_skip.saturating_add(incoming_len);
+                            if added == 0 && incoming_len < 10 {
+                                this.external_catalog.watch_grid_has_more = false;
+                            }
+                            this.prefetch_catalog_item_posters(&posters, cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.external_catalog.watch_grid_error = Some(err.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_catalog_shelf(
+        &mut self,
+        spec: ShelfSpec,
+        initial_items: Vec<CatalogBrowseItem>,
+        next_skip: u32,
+        has_more: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let deduped = merge_page_items(&[], &initial_items, &HashSet::new());
+        let list_mode = if spec.list.eq_ignore_ascii_case("imdbRating") {
+            "imdbRating".to_string()
+        } else {
+            "top".to_string()
+        };
+        let needs_initial = deduped.is_empty();
+        let posters: Vec<(String, String)> = deduped
+            .iter()
+            .take(40)
+            .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+            .collect();
+        self.detail = Some(DetailView::CatalogShelf(spec.id.clone()));
+        self.screen = Screen::List;
+        self.external_catalog.browse_shelf_seq =
+            self.external_catalog.browse_shelf_seq.wrapping_add(1);
+        self.external_catalog.browse_shelf = Some(ShelfBrowseState {
+            spec,
+            list_mode,
+            items: deduped,
+            next_skip,
+            has_more: has_more || needs_initial,
+            loading: needs_initial,
+            loading_more: false,
+            error: None,
+        });
+        if !posters.is_empty() {
+            self.prefetch_catalog_item_posters(&posters, cx);
+        }
+        if needs_initial {
+            self.fetch_browse_shelf_page(true, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn set_browse_shelf_list_mode(&mut self, list_mode: &'static str, cx: &mut Context<Self>) {
+        let Some(browse) = self.external_catalog.browse_shelf.as_mut() else {
+            return;
+        };
+        if browse.list_mode == list_mode {
+            return;
+        }
+        browse.list_mode = list_mode.to_string();
+        browse.items.clear();
+        browse.next_skip = 0;
+        browse.has_more = true;
+        browse.loading = true;
+        browse.loading_more = false;
+        browse.error = None;
+        self.external_catalog.browse_shelf_seq =
+            self.external_catalog.browse_shelf_seq.wrapping_add(1);
+        self.fetch_browse_shelf_page(true, cx);
+    }
+
+    pub fn load_more_browse_shelf(&mut self, cx: &mut Context<Self>) {
+        let Some(browse) = self.external_catalog.browse_shelf.as_ref() else {
+            return;
+        };
+        if browse.loading || browse.loading_more || !browse.has_more {
+            return;
+        }
+        self.fetch_browse_shelf_page(false, cx);
+    }
+
+    fn fetch_browse_shelf_page(&mut self, is_initial: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        let (spec, list_mode, skip) = {
+            let Some(browse) = self.external_catalog.browse_shelf.as_mut() else {
+                return;
+            };
+            if is_initial {
+                browse.loading = true;
+            } else {
+                browse.loading_more = true;
+            }
+            browse.error = None;
+            (browse.spec.clone(), browse.list_mode.clone(), browse.next_skip)
+        };
+        let seq = self.external_catalog.browse_shelf_seq;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking(move || {
+                let genre = (!spec.genre.is_empty()).then_some(spec.genre.as_str());
+                client.catalog_browse_with_genre(&spec.media_type, &list_mode, genre, None, skip)
+            })
+            .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.external_catalog.browse_shelf_seq != seq {
+                    return;
+                }
+                let mut new_posters = Vec::new();
+                if let Some(browse) = this.external_catalog.browse_shelf.as_mut() {
+                    browse.loading = false;
+                    browse.loading_more = false;
+                    match outcome {
+                        Ok(reply) => {
+                            let incoming_len = reply.items.len() as u32;
+                            if incoming_len == 0 {
+                                browse.has_more = false;
+                            } else {
+                                let before = browse.items.len();
+                                let merged =
+                                    merge_page_items(&browse.items, &reply.items, &HashSet::new());
+                                let added = merged.len().saturating_sub(before);
+                                new_posters = merged[before..]
+                                    .iter()
+                                    .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+                                    .collect();
+                                browse.items = merged;
+                                browse.next_skip = browse.next_skip.saturating_add(incoming_len);
+                                if added == 0 && incoming_len < 10 {
+                                    browse.has_more = false;
+                                }
+                            }
+                            if let Some(err) = reply.error {
+                                browse.error = Some(err.into());
+                            }
+                        }
+                        Err(err) => {
+                            browse.error = Some(err.into());
+                        }
+                    }
+                }
+                if !new_posters.is_empty() {
+                    this.prefetch_catalog_item_posters(&new_posters, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn maybe_paginate_main_scroll(&mut self, cx: &mut Context<Self>) {
+        let max_y: f32 = self.main_scroll_handle.max_offset().y.into();
+        let off_y: f32 = self.main_scroll_handle.offset().y.into();
+        if max_y <= 0.0 || (max_y + off_y) > 480.0 {
+            return;
+        }
+        if matches!(self.detail, Some(DetailView::CatalogShelf(_))) {
+            self.load_more_browse_shelf(cx);
+        } else if self.detail.is_none()
+            && matches!(self.room, Room::Watch(WatchKind::Movies | WatchKind::Series))
+            && !self.external_catalog.watch_genre.is_empty()
+        {
+            self.load_more_watch_grid(cx);
+        } else if self.detail.is_none()
+            && matches!(self.room, Room::Discover)
+            && self.discover_tab == DiscoverTab::Cinema
+        {
+            self.load_more_external_catalog(cx);
+        }
+    }
+
+    pub fn set_cinema_genre(&mut self, genre: String, cx: &mut Context<Self>) {
+        self.external_catalog.cinema_genre = genre.trim().to_string();
+        let mt = self.external_catalog.media_type.clone();
+        let q = self.external_catalog.query.clone();
+        self.load_external_catalog(mt, q, cx);
+    }
+
+    pub fn load_external_catalog(&mut self, media_type: String, query: String, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        let mt = if media_type == "series" { "series" } else { "movie" }.to_string();
+        let q = query.trim().to_string();
+        let genre = self.external_catalog.cinema_genre.clone();
+        self.external_catalog.media_type = mt.clone();
+        self.external_catalog.query = q.clone();
+        self.external_catalog.next_skip = 0;
+        self.external_catalog.has_more = true;
+        self.external_catalog.loading = true;
+        self.external_catalog.loading_more = false;
+        self.external_catalog.cinema_seq = self.external_catalog.cinema_seq.wrapping_add(1);
+        let seq = self.external_catalog.cinema_seq;
+        self.external_catalog.error = None;
+        self.external_catalog.note = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let mt_req = mt.clone();
+            let q_req = q.clone();
+            let g_req = genre.clone();
+            let res = run_blocking(move || {
+                let q_opt = (!q_req.is_empty()).then_some(q_req.as_str());
+                let g_opt = (!g_req.is_empty()).then_some(g_req.as_str());
+                client.catalog_browse_with_genre(&mt_req, "top", g_opt, q_opt, 0)
+            })
+            .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.external_catalog.cinema_seq != seq {
                     return;
                 }
                 this.external_catalog.loading = false;
                 this.external_catalog.loaded = true;
                 match outcome {
                     Ok(reply) => {
-                        let poster_pairs: Vec<(String, String)> = reply
-                            .items
+                        let incoming_len = reply.items.len() as u32;
+                        let deduped = merge_page_items(&[], &reply.items, &HashSet::new());
+                        let poster_pairs: Vec<(String, String)> = deduped
                             .iter()
                             .map(|it| (it.imdb_id.clone(), it.poster.clone()))
                             .collect();
-                        this.external_catalog.items = reply.items;
+                        this.external_catalog.items = deduped;
+                        this.external_catalog.next_skip = incoming_len;
+                        this.external_catalog.has_more = incoming_len > 0 && q.is_empty();
                         this.external_catalog.note = reply.note.map(Into::into);
                         this.external_catalog.error = reply.error.map(Into::into);
                         this.prefetch_catalog_item_posters(&poster_pairs, cx);
+                    }
+                    Err(err) => {
+                        this.external_catalog.has_more = false;
+                        this.external_catalog.error = Some(err.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_more_external_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.external_catalog.loading
+            || self.external_catalog.loading_more
+            || !self.external_catalog.has_more
+            || !self.external_catalog.query.is_empty()
+        {
+            return;
+        }
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        let mt = self.external_catalog.media_type.clone();
+        let genre = self.external_catalog.cinema_genre.clone();
+        let skip = self.external_catalog.next_skip;
+        let seq = self.external_catalog.cinema_seq;
+        self.external_catalog.loading_more = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking(move || {
+                let g_opt = (!genre.is_empty()).then_some(genre.as_str());
+                client.catalog_browse_with_genre(&mt, "top", g_opt, None, skip)
+            })
+            .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.external_catalog.cinema_seq != seq {
+                    return;
+                }
+                this.external_catalog.loading_more = false;
+                match outcome {
+                    Ok(reply) => {
+                        let incoming_len = reply.items.len() as u32;
+                        if incoming_len == 0 {
+                            this.external_catalog.has_more = false;
+                        } else {
+                            let before = this.external_catalog.items.len();
+                            let merged = merge_page_items(
+                                &this.external_catalog.items,
+                                &reply.items,
+                                &HashSet::new(),
+                            );
+                            let added = merged.len().saturating_sub(before);
+                            let posters: Vec<(String, String)> = merged[before..]
+                                .iter()
+                                .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+                                .collect();
+                            this.external_catalog.items = merged;
+                            this.external_catalog.next_skip =
+                                this.external_catalog.next_skip.saturating_add(incoming_len);
+                            if added == 0 && incoming_len < 10 {
+                                this.external_catalog.has_more = false;
+                            }
+                            this.prefetch_catalog_item_posters(&posters, cx);
+                        }
                     }
                     Err(err) => {
                         this.external_catalog.error = Some(err.into());
@@ -894,10 +1891,14 @@ impl PearTube {
                             .unwrap_or(1);
                         let pair = vec![(detail.imdb_id.clone(), detail.poster.clone())];
                         let cast_names = detail.cast.clone();
+                        let backfilled = this.backfill_watch_progress_from_detail(&detail);
                         this.external_catalog.detail_season = first_season;
                         this.external_catalog.detail = Some(detail);
                         this.prefetch_catalog_item_posters(&pair, cx);
                         this.prefetch_actor_headshots(&cast_names, cx);
+                        if backfilled {
+                            this.ensure_recommendation_shelves(cx);
+                        }
                     }
                     Err(err) => {
                         this.external_catalog.detail_error = Some(err.into());
@@ -1311,6 +2312,574 @@ impl PearTube {
         .detach();
     }
 
+    // ---- Reusable Curated Discovery Shelf Rail, Genre Bar, & "See All" Browse View ----
+
+    pub(crate) fn render_shelf_poster_card(
+        &self,
+        item: &CatalogBrowseItem,
+        card_id: String,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let imdb = item.imdb_id.clone();
+        let mt = item.media_type.clone();
+        let poster = self.catalog_poster_image(&item.imdb_id, &item.poster);
+        let badge = if item.saved_locally {
+            Some("Saved")
+        } else if item.in_library {
+            Some("In Library")
+        } else {
+            None
+        };
+        let sub = match (item.year, item.rating.trim().is_empty()) {
+            (Some(y), false) => format!("{y} · ★ {}", item.rating.trim()),
+            (Some(y), true) => y.to_string(),
+            (None, false) => format!("★ {}", item.rating.trim()),
+            (None, true) => String::new(),
+        };
+        v_flex()
+            .id(SharedString::from(card_id))
+            .flex_none()
+            .w(px(156.))
+            .gap_2()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_catalog_title(imdb.clone(), mt.clone(), cx);
+            }))
+            .child(video_art_with_poster(&item.title, badge, poster, 156., 234.))
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(INK))
+                            .truncate()
+                            .child(item.title.clone()),
+                    )
+                    .when(!sub.is_empty(), |col| {
+                        col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub))
+                    }),
+            )
+    }
+
+    fn render_shelf_header(
+        &self,
+        surface: ShelfSurface,
+        shelf: &ShelfData,
+        id_prefix: &str,
+        scroll_handle: ScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let shelf_id_right = shelf.spec.id.clone();
+        let has_more_right = shelf.has_more;
+        let left_handle = scroll_handle.clone();
+        let right_handle = scroll_handle;
+        let spec_all = shelf.spec.clone();
+        let items_all = if !shelf.raw_items.is_empty() {
+            shelf.raw_items.clone()
+        } else {
+            shelf.visible_items.clone()
+        };
+        let next_skip_all = shelf.next_skip;
+        let has_more_all = shelf.has_more;
+        let sid = shelf.spec.id.as_str();
+
+        let step_btn = |btn_id: String, icon: Lucide| {
+            div()
+                .id(SharedString::from(btn_id))
+                .size(px(28.))
+                .rounded(px(99.))
+                .bg(hsla(0., 0., 1., 0.06))
+                .border_1()
+                .border_color(GLASS_BORDER)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(hsla(0., 0., 1., 0.14)))
+                .child(Icon::new(icon).with_size(px(14.)).text_color(rgb(PEARL)))
+        };
+
+        h_flex()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(PEARL))
+                            .truncate()
+                            .child(shelf.spec.title.clone()),
+                    )
+                    .when_some(shelf.spec.subtitle.clone(), |col, sub| {
+                        col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1p5()
+                    .child(step_btn(format!("{id_prefix}-{sid}-prev"), Lucide::ChevronLeft).on_click(
+                        cx.listener(move |_this, _, _, cx| {
+                            let bounds_w: f32 = left_handle.bounds().size.width.into();
+                            let step = (bounds_w * 0.78).max(520.0);
+                            let cur = left_handle.offset();
+                            let cur_x: f32 = cur.x.into();
+                            let next_x = (cur_x + step).min(0.0);
+                            left_handle.set_offset(point(px(next_x), cur.y));
+                            cx.notify();
+                        }),
+                    ))
+                    .child(step_btn(format!("{id_prefix}-{sid}-next"), Lucide::ChevronRight).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let bounds_w: f32 = right_handle.bounds().size.width.into();
+                            let step = (bounds_w * 0.78).max(520.0);
+                            let max_x: f32 = right_handle.max_offset().x.into();
+                            let cur = right_handle.offset();
+                            let cur_x: f32 = cur.x.into();
+                            let next_x = if max_x > 0.0 {
+                                (cur_x - step).max(-max_x)
+                            } else {
+                                cur_x
+                            };
+                            right_handle.set_offset(point(px(next_x), cur.y));
+                            if has_more_right && (max_x <= 0.0 || (max_x + next_x) <= 360.0) {
+                                this.load_more_shelf(surface, shelf_id_right.clone(), cx);
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        Button::new(SharedString::from(format!("{id_prefix}-{sid}-see-all")))
+                            .ghost()
+                            .small()
+                            .label("See all")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_catalog_shelf(
+                                    spec_all.clone(),
+                                    items_all.clone(),
+                                    next_skip_all,
+                                    has_more_all,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+    }
+
+    pub(crate) fn render_catalog_shelf_rail(
+        &self,
+        surface: ShelfSurface,
+        shelf: &ShelfData,
+        id_prefix: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let scroll_handle = self.external_catalog.scroll_handle_for(surface, &shelf.spec.id);
+        let wheel_handle = scroll_handle.clone();
+        let shelf_id_wheel = shelf.spec.id.clone();
+        let shelf_id_tile = shelf.spec.id.clone();
+        let sid = shelf.spec.id.as_str();
+        let has_more = shelf.has_more;
+        let loading_more = shelf.loading_more;
+        let show_initial_loading = shelf.loading && shelf.visible_items.is_empty();
+
+        v_flex()
+            .gap_3()
+            .child(self.render_shelf_header(surface, shelf, id_prefix, scroll_handle.clone(), cx))
+            .child(if show_initial_loading {
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .py_6()
+                    .child(Spinner::new().small().color(rgb(BRAND).into()))
+                    .child(div().text_xs().text_color(rgb(DIM)).child("Loading shelf…"))
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .id(SharedString::from(format!("{id_prefix}-{sid}-rail")))
+                    .w_full()
+                    .overflow_x_scroll()
+                    .lock_scroll_axis()
+                    .track_scroll(&scroll_handle)
+                    .gap_4()
+                    .pb_2()
+                    .on_scroll_wheel(cx.listener(move |this, _ev: &ScrollWheelEvent, _, cx| {
+                        let max_x: f32 = wheel_handle.max_offset().x.into();
+                        let off_x: f32 = wheel_handle.offset().x.into();
+                        if max_x > 0.0 && (max_x + off_x) <= 360.0 {
+                            this.load_more_shelf(surface, shelf_id_wheel.clone(), cx);
+                        }
+                    }))
+                    .children(shelf.visible_items.iter().enumerate().map(|(idx, item)| {
+                        self.render_shelf_poster_card(
+                            item,
+                            format!("{id_prefix}-{sid}-{idx}-{}", item.imdb_id),
+                            cx,
+                        )
+                    }))
+                    .when(loading_more, |row| {
+                        row.child(
+                            v_flex()
+                                .flex_none()
+                                .w(px(156.))
+                                .h(px(234.))
+                                .rounded(px(12.))
+                                .bg(hsla(0., 0., 1., 0.04))
+                                .border_1()
+                                .border_color(GLASS_BORDER)
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .child(Spinner::new().small().color(rgb(BRAND).into()))
+                                .child(div().text_xs().text_color(rgb(DIM)).child("Loading more…")),
+                        )
+                    })
+                    .when(!loading_more && has_more && !shelf.visible_items.is_empty(), |row| {
+                        row.child(
+                            v_flex()
+                                .id(SharedString::from(format!("{id_prefix}-{sid}-load-more")))
+                                .flex_none()
+                                .w(px(156.))
+                                .h(px(234.))
+                                .rounded(px(12.))
+                                .bg(hsla(0., 0., 1., 0.04))
+                                .border_1()
+                                .border_color(GLASS_BORDER)
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(hsla(0., 0., 1., 0.09))
+                                        .border_color(hsla(256. / 360., 0.85, 0.74, 0.40))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.load_more_shelf(surface, shelf_id_tile.clone(), cx);
+                                }))
+                                .child(
+                                    Icon::new(Lucide::Plus)
+                                        .with_size(px(20.))
+                                        .text_color(rgb(BRAND_HOVER)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(PEARL))
+                                        .child("Load more"),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            })
+    }
+
+    pub(crate) fn render_watch_genre_bar(
+        &self,
+        media_type: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active_genre = if self.external_catalog.watch_genre_media_type == media_type {
+            self.external_catalog.watch_genre.as_str()
+        } else {
+            ""
+        };
+        h_flex()
+            .id(SharedString::from(format!("watch-genres-{media_type}")))
+            .w_full()
+            .overflow_x_scroll()
+            .gap_2()
+            .pb_1()
+            .children(discover_genres().iter().enumerate().map(|(idx, &(genre_id, label))| {
+                let is_on = active_genre.eq_ignore_ascii_case(genre_id);
+                let g_owned = genre_id.to_string();
+                let mt_owned = media_type.to_string();
+                div()
+                    .id(SharedString::from(format!("watch-genre-{media_type}-{idx}")))
+                    .flex_none()
+                    .px_3p5()
+                    .py_1p5()
+                    .rounded(px(99.))
+                    .bg(if is_on {
+                        Hsla::from(rgb(PEARL))
+                    } else {
+                        hsla(0., 0., 1., 0.05)
+                    })
+                    .border_1()
+                    .border_color(if is_on {
+                        Hsla::from(rgb(PEARL))
+                    } else {
+                        GLASS_BORDER
+                    })
+                    .text_xs()
+                    .font_weight(if is_on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .text_color(if is_on { rgb(PEARL_INK) } else { rgb(DIM) })
+                    .cursor_pointer()
+                    .hover(|s| {
+                        if is_on {
+                            s
+                        } else {
+                            s.bg(hsla(0., 0., 1., 0.11)).text_color(rgb(INK))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_watch_genre(mt_owned.clone(), g_owned.clone(), cx);
+                    }))
+                    .child(label)
+            }))
+    }
+
+    pub(crate) fn render_watch_genre_grid(&self, cx: &mut Context<Self>) -> Div {
+        let cat = &self.external_catalog;
+        let heading = format!(
+            "{} {}",
+            cat.watch_genre,
+            if cat.watch_genre_media_type == "series" {
+                "TV Shows"
+            } else {
+                "Movies"
+            }
+        );
+        let mt_clear = cat.watch_genre_media_type.clone();
+
+        v_flex()
+            .gap_4()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(PEARL))
+                                    .child(heading),
+                            )
+                            .when(!cat.watch_grid_items.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(DIM))
+                                        .child(plural(cat.watch_grid_items.len(), "title", "titles")),
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new("watch-genre-clear")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(Lucide::X))
+                            .label("All genres")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_watch_genre(mt_clear.clone(), String::new(), cx);
+                            })),
+                    ),
+            )
+            .when_some(cat.watch_grid_error.clone(), |col, err| {
+                col.child(div().text_xs().text_color(rgb(DANGER)).child(err))
+            })
+            .child(if cat.watch_grid_loading && cat.watch_grid_items.is_empty() {
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .py_10()
+                    .child(Spinner::new().small().color(rgb(BRAND).into()))
+                    .child(div().text_sm().text_color(rgb(DIM)).child("Loading titles…"))
+                    .into_any_element()
+            } else if cat.watch_grid_items.is_empty() {
+                div()
+                    .py_10()
+                    .text_sm()
+                    .text_color(rgb(DIM))
+                    .child("No titles found for this genre.")
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .gap_5()
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .flex_wrap()
+                            .children(cat.watch_grid_items.iter().enumerate().map(|(i, item)| {
+                                self.render_shelf_poster_card(
+                                    item,
+                                    format!("watch-ggrid-{i}-{}", item.imdb_id),
+                                    cx,
+                                )
+                            })),
+                    )
+                    .when(cat.watch_grid_loading_more, |col| {
+                        col.child(
+                            h_flex()
+                                .justify_center()
+                                .items_center()
+                                .gap_2()
+                                .py_4()
+                                .child(Spinner::new().small().color(rgb(BRAND).into()))
+                                .child(div().text_xs().text_color(rgb(DIM)).child("Loading more…")),
+                        )
+                    })
+                    .when(!cat.watch_grid_loading_more && cat.watch_grid_has_more, |col| {
+                        col.child(
+                            h_flex().justify_center().pt_2().child(
+                                Button::new("watch-ggrid-load-more")
+                                    .ghost()
+                                    .label("Load more")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_more_watch_grid(cx);
+                                    })),
+                            ),
+                        )
+                    })
+                    .into_any_element()
+            })
+    }
+
+    pub fn render_catalog_shelf_detail(&self, cx: &mut Context<Self>) -> Div {
+        let back_btn = floating_back_pill("cat-shelf-back", cx);
+        let Some(browse) = self.external_catalog.browse_shelf.as_ref() else {
+            return detail_column()
+                .pt(px(44.))
+                .pb_24()
+                .gap_5()
+                .child(h_flex().child(back_btn))
+                .child(div().text_sm().text_color(rgb(DIM)).child("Shelf unavailable."));
+        };
+
+        let is_top_rated = browse.list_mode.eq_ignore_ascii_case("imdbRating");
+        let count_txt = plural(browse.items.len(), "title", "titles");
+
+        detail_column()
+            .pt(px(44.))
+            .pb_24()
+            .gap_6()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_4()
+                    .child(h_flex().items_center().gap_3().child(back_btn))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .p_1()
+                            .rounded(px(99.))
+                            .bg(hsla(0., 0., 1., 0.05))
+                            .border_1()
+                            .border_color(GLASS_BORDER)
+                            .child({
+                                let b = Button::new("shelf-mode-top").small().label("Top");
+                                let b = if !is_top_rated { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_browse_shelf_list_mode("top", cx);
+                                }))
+                            })
+                            .child({
+                                let b = Button::new("shelf-mode-rated").small().label("Top Rated");
+                                let b = if is_top_rated { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_browse_shelf_list_mode("imdbRating", cx);
+                                }))
+                            }),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_baseline()
+                            .gap_3()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(PEARL))
+                                    .child(browse.spec.title.clone()),
+                            )
+                            .when(!browse.items.is_empty(), |row| {
+                                row.child(div().text_sm().text_color(rgb(DIM)).child(count_txt))
+                            }),
+                    )
+                    .when_some(browse.spec.subtitle.clone(), |col, sub| {
+                        col.child(div().text_sm().text_color(rgb(DIM)).child(sub))
+                    }),
+            )
+            .when_some(browse.error.clone(), |col, err| {
+                col.child(div().text_sm().text_color(rgb(DANGER)).child(err))
+            })
+            .child(if browse.loading && browse.items.is_empty() {
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .py_12()
+                    .child(Spinner::new().small().color(rgb(BRAND).into()))
+                    .child(div().text_sm().text_color(rgb(DIM)).child("Loading titles…"))
+                    .into_any_element()
+            } else if browse.items.is_empty() {
+                div()
+                    .py_12()
+                    .text_sm()
+                    .text_color(rgb(DIM))
+                    .child("No titles available for this shelf.")
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .gap_5()
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .flex_wrap()
+                            .children(browse.items.iter().enumerate().map(|(idx, item)| {
+                                self.render_shelf_poster_card(
+                                    item,
+                                    format!("shelf-det-{idx}-{}", item.imdb_id),
+                                    cx,
+                                )
+                            })),
+                    )
+                    .when(browse.loading_more, |col| {
+                        col.child(
+                            h_flex()
+                                .justify_center()
+                                .items_center()
+                                .gap_2()
+                                .py_4()
+                                .child(Spinner::new().small().color(rgb(BRAND).into()))
+                                .child(div().text_xs().text_color(rgb(DIM)).child("Loading more…")),
+                        )
+                    })
+                    .when(!browse.loading_more && browse.has_more, |col| {
+                        col.child(
+                            h_flex().justify_center().pt_2().child(
+                                Button::new("shelf-det-load-more")
+                                    .ghost()
+                                    .label("Load more")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_more_browse_shelf(cx);
+                                    })),
+                            ),
+                        )
+                    })
+                    .into_any_element()
+            })
+    }
+
     // ---- Cinema Catalog Browser (DiscoverTab::Cinema) ----
 
     pub fn render_cinema_catalog(&self, cx: &mut Context<Self>) -> Div {
@@ -1352,15 +2921,42 @@ impl PearTube {
                     )
                     .into_any_element()
             } else {
-                h_flex()
-                    .gap_4()
-                    .flex_wrap()
-                    .children(
-                        cat.items
-                            .iter()
-                            .enumerate()
-                            .map(|(i, item)| self.render_catalog_card(i, item, "cinema", cx)),
+                v_flex()
+                    .gap_5()
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .flex_wrap()
+                            .children(
+                                cat.items
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, item)| self.render_catalog_card(i, item, "cinema", cx)),
+                            ),
                     )
+                    .when(cat.loading_more, |col| {
+                        col.child(
+                            h_flex()
+                                .justify_center()
+                                .items_center()
+                                .gap_2()
+                                .py_4()
+                                .child(Spinner::new().small().color(rgb(BRAND).into()))
+                                .child(div().text_xs().text_color(rgb(DIM)).child("Loading more…")),
+                        )
+                    })
+                    .when(!cat.loading_more && cat.has_more && cat.query.is_empty(), |col| {
+                        col.child(
+                            h_flex().justify_center().pt_1().child(
+                                Button::new("cinema-load-more")
+                                    .ghost()
+                                    .label("Load more")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_more_external_catalog(cx);
+                                    })),
+                            ),
+                        )
+                    })
                     .into_any_element()
             })
     }
@@ -1372,6 +2968,7 @@ impl PearTube {
         play_busy: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let active_genre = self.external_catalog.cinema_genre.as_str();
         v_flex()
             .p_4()
             .gap_3()
@@ -1456,6 +3053,50 @@ impl PearTube {
                             .disabled(loading)
                             .on_click(cx.listener(|this, _, _, cx| this.submit_cinema_search(cx))),
                     ),
+            )
+            .child(
+                h_flex()
+                    .id("cinema-genre-pills")
+                    .w_full()
+                    .overflow_x_scroll()
+                    .gap_1p5()
+                    .pb_0p5()
+                    .children(discover_genres().iter().enumerate().map(|(idx, &(genre_id, label))| {
+                        let is_on = active_genre.eq_ignore_ascii_case(genre_id);
+                        let g_owned = genre_id.to_string();
+                        div()
+                            .id(SharedString::from(format!("cinema-genre-{idx}")))
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(99.))
+                            .bg(if is_on {
+                                Hsla::from(rgb(PEARL))
+                            } else {
+                                hsla(0., 0., 1., 0.05)
+                            })
+                            .border_1()
+                            .border_color(if is_on {
+                                Hsla::from(rgb(PEARL))
+                            } else {
+                                GLASS_BORDER
+                            })
+                            .text_xs()
+                            .font_weight(if is_on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                            .text_color(if is_on { rgb(PEARL_INK) } else { rgb(DIM) })
+                            .cursor_pointer()
+                            .hover(|s| {
+                                if is_on {
+                                    s
+                                } else {
+                                    s.bg(hsla(0., 0., 1., 0.11)).text_color(rgb(INK))
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_cinema_genre(g_owned.clone(), cx);
+                            }))
+                            .child(label)
+                    })),
             )
     }
 

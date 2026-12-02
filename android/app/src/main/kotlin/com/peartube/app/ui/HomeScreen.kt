@@ -165,6 +165,9 @@ fun HomeScreen(
     val musicDiscoverLoading by model.musicDiscoverLoading.collectAsState()
     val cinemaData by model.cinemaDiscoverData.collectAsState()
     val cinemaLoading by model.cinemaDiscoverLoading.collectAsState()
+    val homeCatalogShelves by model.homeCatalogShelves.collectAsState()
+    val becauseYouWatchedShelves by model.becauseYouWatchedShelves.collectAsState()
+    val recentWatches by model.recentWatches.collectAsState()
     val haptics = LocalHapticFeedback.current
 
     var scope by rememberSaveable { mutableStateOf(HomeScope.All) }
@@ -179,6 +182,10 @@ fun HomeScreen(
         if (!settings.privateRouting && cinemaData == null && !cinemaLoading) {
             model.loadCinemaDiscover()
         }
+    }
+    LaunchedEffect(status?.apiUrl, settings.privateRouting, settings.p2pOnlyMetadata) {
+        model.refreshHomeCatalogShelves(force = false)
+        model.refreshBecauseYouWatchedShelves(force = false)
     }
 
     val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
@@ -199,6 +206,20 @@ fun HomeScreen(
     val remainingContinueVideos = remember(continueVideos, cinemaSeat) {
         val seatKey = cinemaSeat?.entry?.key?.let { "v:$it" }
         if (seatKey == null) continueVideos else continueVideos.filterNot { it.key == seatKey }
+    }
+    val localContinueKeys = remember(cinemaSeat, remainingContinueVideos) {
+        buildSet {
+            cinemaSeat?.entry?.key?.let { add(it) }
+            remainingContinueVideos.forEach { add(it.key.removePrefix("v:")) }
+        }
+    }
+    val homeRecentWatches = remember(recentWatches, localContinueKeys) {
+        recentWatches.filter { entry ->
+            entry.kind != "library" || entry.entryKey.isBlank() || entry.entryKey !in localContinueKeys
+        }.take(16)
+    }
+    val homeBywShelves = remember(becauseYouWatchedShelves) {
+        becauseYouWatchedShelves.take(3)
     }
     // Wave 2 #4: The Porch — one equal slot per followed channel ordered by latest drop, zero probes.
     val allPorchRows = remember(catalog.tiles, entries, status, settings) {
@@ -266,10 +287,13 @@ fun HomeScreen(
     val hasAnyContent = catalog.tiles.isNotEmpty() ||
         likedSongs.isNotEmpty() ||
         recentSongs.isNotEmpty() ||
+        recentWatches.isNotEmpty() ||
         musicState.currentTrack != null ||
         musicDiscover?.songs?.isNotEmpty() == true ||
         cinemaData?.movies?.isNotEmpty() == true ||
-        cinemaData?.series?.isNotEmpty() == true
+        cinemaData?.series?.isNotEmpty() == true ||
+        homeCatalogShelves.isNotEmpty() ||
+        becauseYouWatchedShelves.isNotEmpty()
 
     val contentTop = if (topPadding > 0.dp) topPadding else heroTopInset
 
@@ -567,8 +591,11 @@ fun HomeScreen(
         // Clean 1px modality hairline before crossing from Music into Cinema/Video
         val hasVideoSections = showWatch && (
             continueVideos.isNotEmpty() ||
+                homeRecentWatches.isNotEmpty() ||
                 cinemaSpotlight != null ||
                 homeVideos.isNotEmpty() ||
+                homeBywShelves.isNotEmpty() ||
+                homeCatalogShelves.isNotEmpty() ||
                 cinemaData?.movies?.isNotEmpty() == true ||
                 cinemaData?.series?.isNotEmpty() == true
             )
@@ -686,8 +713,40 @@ fun HomeScreen(
             }
         }
 
-        // Band 11: Trending Cinema rails (shown when in Watch mode or library has few/no videos)
-        if (showWatch && !settings.privateRouting && (scope == HomeScope.Watch || homeVideos.size < 4)) {
+        if (showWatch && homeRecentWatches.isNotEmpty()) {
+            item(key = "home-recently-watched") {
+                RecentlyWatchedRail(
+                    items = homeRecentWatches,
+                    onOpen = { model.openRecentWatch(it) },
+                    horizontalPadding = 20.dp,
+                )
+            }
+        }
+
+        // Band 11: Recommendations ("Because you watched") + curated zero-duplicate discovery shelves
+        if (showWatch && homeBywShelves.isNotEmpty()) {
+            items(homeBywShelves, key = { "home-byw-${it.id}" }) { shelf ->
+                CatalogDiscoveryShelfRow(
+                    shelf = shelf,
+                    onSelectItem = { model.openCinemaDetail(it.toCinemaDiscoverItem()) },
+                    onSeeAll = { model.openCatalogShelfBrowse(shelf) },
+                    onLoadMore = { model.loadMoreBecauseYouWatchedShelf(shelf.id) },
+                    horizontalPadding = 20.dp,
+                )
+            }
+        }
+
+        if (showWatch && homeCatalogShelves.isNotEmpty()) {
+            items(homeCatalogShelves, key = { "home-shelf-${it.id}" }) { shelf ->
+                CatalogDiscoveryShelfRow(
+                    shelf = shelf,
+                    onSelectItem = { model.openCinemaDetail(it.toCinemaDiscoverItem()) },
+                    onSeeAll = { model.openCatalogShelfBrowse(shelf) },
+                    onLoadMore = { model.loadMoreHomeCatalogShelf(shelf.id) },
+                    horizontalPadding = 20.dp,
+                )
+            }
+        } else if (showWatch && !settings.privateRouting && (scope == HomeScope.Watch || homeVideos.size < 4)) {
             val discoverMovies = cinemaData?.movies.orEmpty()
             val discoverSeries = cinemaData?.series.orEmpty()
             if (discoverMovies.isNotEmpty()) {

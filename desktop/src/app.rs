@@ -51,6 +51,7 @@ use crate::api::{
 };
 use crate::cast_screen::CastSheetForm;
 use crate::catalog::{ArtistGroup, Catalog, TrackRow, VideoTile, build_catalog, is_music_entry, is_saved};
+use crate::catalog_shelves::WatchedTitleMeta;
 use crate::liked_songs::{
     SavedSongRecord, canonical_song_id, load_liked_songs, load_recent_songs, record_recent,
     restore_liked, save_liked_songs, save_recent_songs, toggle_liked,
@@ -61,8 +62,8 @@ use crate::mini_drag::{
     project_corner_with_velocity, smooth_velocity,
 };
 use crate::external_api::{
-    ExternalCandidate, ExternalPlayContext, ExternalSearchRequest, ExternalSearchResult,
-    PlayTargetMeta, parse_unified_search_query,
+    CatalogTitleDetail, ExternalCandidate, ExternalPlayContext, ExternalSearchRequest,
+    ExternalSearchResult, PlayTargetMeta, normalize_imdb_code, parse_unified_search_query,
 };
 use crate::external_ui::{
     ExternalCatalogState, SourcesPickerState, build_external_save_request,
@@ -158,6 +159,7 @@ pub enum DetailView {
     Artist(String),
     Title(String),
     CatalogTitle(String, String),
+    CatalogShelf(String),
     ExternalVideo(String),
     CreatorChannel {
         source: String,
@@ -193,6 +195,14 @@ pub struct WatchProgress {
     pub position_ms: u64,
     pub duration_ms: u64,
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -346,6 +356,7 @@ pub struct PearTube {
     pub screen: Screen,
     pub room: Room,
     pub detail: Option<DetailView>,
+    pub main_scroll_handle: ScrollHandle,
     pub listen_saved_only: bool,
     pub watch_saved_only: bool,
     pub watch_source_filter: Option<String>,
@@ -928,6 +939,7 @@ impl PearTube {
             screen,
             room: Room::Home,
             detail: None,
+            main_scroll_handle: ScrollHandle::new(),
             listen_saved_only: false,
             watch_saved_only: false,
             watch_source_filter: None,
@@ -1097,7 +1109,9 @@ impl PearTube {
             Some(DetailView::Album(_))
             | Some(DetailView::Artist(_))
             | Some(DetailView::Playing) => Room::Listen(ListenTab::ForYou),
-            Some(DetailView::Title(_)) => Room::Watch(WatchKind::All),
+            Some(DetailView::Title(_)) | Some(DetailView::CatalogShelf(_)) => {
+                Room::Watch(WatchKind::All)
+            }
             Some(DetailView::Channel(_)) => Room::Home,
             Some(DetailView::CatalogTitle(_, _))
             | Some(DetailView::ExternalVideo(_))
@@ -1253,10 +1267,31 @@ impl PearTube {
         self.detail = None;
         self.room = room.clone();
         self.screen = Screen::List;
+        if let Room::Watch(ref kind) = room {
+            let expected_mt = match kind {
+                WatchKind::Movies => Some("movie"),
+                WatchKind::Series => Some("series"),
+                _ => None,
+            };
+            if let Some(mt) = expected_mt
+                && !self.external_catalog.watch_genre.is_empty()
+                && self.external_catalog.watch_genre_media_type != mt
+            {
+                self.external_catalog.watch_genre.clear();
+                self.external_catalog.watch_grid_items.clear();
+                self.external_catalog.watch_grid_loading = false;
+                self.external_catalog.watch_grid_loading_more = false;
+                self.external_catalog.watch_grid_error = None;
+            }
+        }
         if !(self.vault.configured && self.vault.locked) {
             if entering_video_library {
                 self.prefetch_catalog_posters(cx);
-                self.ensure_home_cinema_shelves(cx);
+                let shelf_kind = match &room {
+                    Room::Watch(kind) => kind.clone(),
+                    _ => WatchKind::All,
+                };
+                self.ensure_watch_shelves(&shelf_kind, cx);
             }
             if entering_music_library {
                 self.prefetch_album_covers(cx);
@@ -1851,6 +1886,242 @@ impl PearTube {
         }
     }
 
+    fn infer_media_type_from_id(id: &str, entry: Option<&Entry>) -> Option<String> {
+        if let Some(e) = entry {
+            if e.season.is_some() || e.episode.is_some() || !e.series_key.is_empty() {
+                return Some("series".to_string());
+            }
+            if e.id.starts_with("imdb:") {
+                return Some("movie".to_string());
+            }
+        }
+        let lower = id.trim().to_ascii_lowercase();
+        if lower.contains(":s") && lower.contains('e') {
+            return Some("series".to_string());
+        }
+        normalize_imdb_code(id).map(|_| "movie".to_string())
+    }
+
+    fn lookup_watch_metadata(
+        &self,
+        id: &str,
+        entry_key: &str,
+    ) -> (Option<String>, Option<String>, Vec<String>, Option<u32>) {
+        let target_imdb = normalize_imdb_code(id).or_else(|| normalize_imdb_code(entry_key));
+        if let Some(ref tt) = target_imdb {
+            if let Some(ref det) = self.external_catalog.detail
+                && normalize_imdb_code(&det.imdb_id).as_deref() == Some(tt.as_str())
+            {
+                return (
+                    (!det.title.trim().is_empty()).then(|| det.title.trim().to_string()),
+                    (!det.media_type.trim().is_empty()).then(|| det.media_type.trim().to_string()),
+                    det.genres.clone(),
+                    det.year,
+                );
+            }
+            if let Some(item) = self.external_catalog.find_item_by_imdb(tt) {
+                return (
+                    (!item.title.trim().is_empty()).then(|| item.title.trim().to_string()),
+                    (!item.media_type.trim().is_empty()).then(|| item.media_type.trim().to_string()),
+                    item.genres.clone(),
+                    item.year,
+                );
+            }
+        }
+        let matched_entry = self.entries.iter().find(|e| {
+            (!entry_key.is_empty() && e.key == entry_key)
+                || (!id.is_empty() && e.id == id)
+                || target_imdb
+                    .as_deref()
+                    .is_some_and(|tt| normalize_imdb_code(&e.id).as_deref() == Some(tt))
+        });
+        let title = matched_entry.and_then(|e| {
+            let t = if !e.base_title.trim().is_empty() {
+                e.base_title.trim()
+            } else {
+                e.title.trim()
+            };
+            (!t.is_empty()).then(|| t.to_string())
+        });
+        let media_type = Self::infer_media_type_from_id(id, matched_entry);
+        let year = matched_entry.and_then(|e| e.year.as_deref()?.trim().parse::<u32>().ok());
+        (title, media_type, Vec::new(), year)
+    }
+
+    pub fn backfill_watch_progress_from_detail(&mut self, detail: &CatalogTitleDetail) -> bool {
+        let Some(target_tt) = normalize_imdb_code(&detail.imdb_id) else {
+            return false;
+        };
+        let mut changed = false;
+        for prog in self.watch_history.values_mut() {
+            let matches = normalize_imdb_code(&prog.id).as_deref() == Some(target_tt.as_str())
+                || normalize_imdb_code(&prog.entry_key).as_deref() == Some(target_tt.as_str());
+            if !matches {
+                continue;
+            }
+            if prog.title.as_deref().is_none_or(|t| t.trim().is_empty())
+                && !detail.title.trim().is_empty()
+            {
+                prog.title = Some(detail.title.trim().to_string());
+                changed = true;
+            }
+            if prog.media_type.as_deref().is_none_or(|m| m.trim().is_empty())
+                && !detail.media_type.trim().is_empty()
+            {
+                prog.media_type = Some(detail.media_type.trim().to_string());
+                changed = true;
+            }
+            if prog.genres.is_empty() && !detail.genres.is_empty() {
+                prog.genres = detail.genres.clone();
+                changed = true;
+            }
+            if prog.year.is_none() && detail.year.is_some() {
+                prog.year = detail.year;
+                changed = true;
+            }
+        }
+        if changed && !self.vault.configured {
+            save_watch_history(&self.watch_history);
+        }
+        changed
+    }
+
+    /// Returns up to `limit` most recently watched IMDb titles deduplicated by
+    /// canonical IMDb ID (collapsing multiple episodes of the same series).
+    pub fn recent_watched_titles(&self, limit: usize) -> Vec<WatchedTitleMeta> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut by_imdb: HashMap<String, WatchedTitleMeta> = HashMap::new();
+        for prog in self.watch_history.values() {
+            let Some(tt) = normalize_imdb_code(&prog.id)
+                .or_else(|| normalize_imdb_code(&prog.entry_key))
+            else {
+                continue;
+            };
+            let (fb_title, fb_type, fb_genres, fb_year) = if prog.title.is_none()
+                || prog.media_type.is_none()
+                || prog.genres.is_empty()
+            {
+                self.lookup_watch_metadata(&prog.id, &prog.entry_key)
+            } else {
+                (None, None, Vec::new(), None)
+            };
+            let title = prog
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .or(fb_title)
+                .unwrap_or_default();
+            let media_type = prog
+                .media_type
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .or(fb_type)
+                .unwrap_or_else(|| "movie".to_string());
+            let genres = if !prog.genres.is_empty() {
+                prog.genres.clone()
+            } else {
+                fb_genres
+            };
+            let year = prog.year.or(fb_year);
+            let ts = normalize_ts_ms(prog.updated_at);
+
+            let entry = by_imdb.entry(tt.clone()).or_insert_with(|| WatchedTitleMeta {
+                imdb_id: tt,
+                title: title.clone(),
+                media_type: media_type.clone(),
+                genres: genres.clone(),
+                year,
+                updated_at: ts,
+            });
+            if ts > entry.updated_at {
+                entry.updated_at = ts;
+            }
+            if entry.title.is_empty() && !title.is_empty() {
+                entry.title = title;
+            }
+            if entry.genres.is_empty() && !genres.is_empty() {
+                entry.genres = genres;
+            }
+            if entry.year.is_none() && year.is_some() {
+                entry.year = year;
+            }
+            if media_type == "series" {
+                entry.media_type = media_type;
+            }
+        }
+        let mut list: Vec<WatchedTitleMeta> = by_imdb.into_values().collect();
+        list.sort_by_key(|w| std::cmp::Reverse(w.updated_at));
+        list.truncate(limit);
+        list
+    }
+
+    /// Lazily enriches up to 3 recently watched IMDb titles that are missing
+    /// `genres` via `/v1/catalog/title/:imdb` so `"Because you watched"` shelves
+    /// populate automatically even for legacy `watch-history.json` entries.
+    pub fn ensure_recent_watched_enrichment(&mut self, cx: &mut Context<Self>) {
+        if self.is_p2p_only_metadata() {
+            return;
+        }
+        let Some(client) = self.api_client() else {
+            return;
+        };
+        let candidates: Vec<(String, String)> = self
+            .recent_watched_titles(8)
+            .into_iter()
+            .filter(|w| {
+                (w.genres.is_empty() || w.title.trim().is_empty())
+                    && !self.external_catalog.enriched_watched_imdbs.contains(&w.imdb_id)
+            })
+            .take(3)
+            .map(|w| (w.imdb_id, w.media_type))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        for (tt, _) in &candidates {
+            self.external_catalog.enriched_watched_imdbs.insert(tt.clone());
+        }
+        cx.spawn(async move |this, cx| {
+            let fetched = run_blocking(move || {
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = candidates
+                        .iter()
+                        .map(|(tt, mt)| {
+                            let tt = tt.clone();
+                            let mt = mt.clone();
+                            let c = client.clone();
+                            s.spawn(move || c.catalog_title(&tt, Some(&mt)).ok())
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok().flatten())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .await;
+            let Ok(details) = fetched else {
+                return;
+            };
+            if details.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let mut changed = false;
+                for det in &details {
+                    changed |= this.backfill_watch_progress_from_detail(det);
+                }
+                if changed {
+                    this.ensure_recommendation_shelves(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_watch_progress(
         &mut self,
@@ -1873,6 +2144,29 @@ impl PearTube {
         if store_key.is_empty() {
             return;
         }
+        let prev = self
+            .watch_history
+            .get(&store_key)
+            .or_else(|| (!id.is_empty()).then(|| self.watch_history.get(&id)).flatten())
+            .cloned();
+        let (lk_title, lk_type, lk_genres, lk_year) = self.lookup_watch_metadata(&id, &clean_key);
+        let title = prev
+            .as_ref()
+            .and_then(|p| p.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .or(lk_title);
+        let media_type = prev
+            .as_ref()
+            .and_then(|p| p.media_type.clone())
+            .filter(|m| !m.trim().is_empty())
+            .or(lk_type);
+        let genres = prev
+            .as_ref()
+            .map(|p| p.genres.clone())
+            .filter(|g| !g.is_empty())
+            .unwrap_or(lk_genres);
+        let year = prev.as_ref().and_then(|p| p.year).or(lk_year);
+
         let now_ms = now_epoch_ms();
         if !id.is_empty() && store_key != id {
             self.watch_history.remove(&id);
@@ -1885,6 +2179,10 @@ impl PearTube {
                 position_ms,
                 duration_ms,
                 updated_at: now_ms,
+                title,
+                media_type,
+                genres,
+                year,
             },
         );
         if !self.vault.configured {
@@ -6483,6 +6781,11 @@ impl PearTube {
             if item.entry_key.is_empty() || item.duration_ms == 0 {
                 continue;
             }
+            let prev = self
+                .watch_history
+                .get(&item.entry_key)
+                .or_else(|| (!item.id.is_empty()).then(|| self.watch_history.get(&item.id)).flatten())
+                .cloned();
             if !item.id.is_empty() && item.id != item.entry_key {
                 self.watch_history.remove(&item.id);
             }
@@ -6494,6 +6797,10 @@ impl PearTube {
                     position_ms: item.position_ms,
                     duration_ms: item.duration_ms,
                     updated_at: normalize_ts_ms(item.updated_at),
+                    title: prev.as_ref().and_then(|p| p.title.clone()),
+                    media_type: prev.as_ref().and_then(|p| p.media_type.clone()),
+                    genres: prev.as_ref().map(|p| p.genres.clone()).unwrap_or_default(),
+                    year: prev.as_ref().and_then(|p| p.year),
                 },
             );
             changed = true;
@@ -9523,6 +9830,7 @@ mod tests {
                 position_ms: 42_000,
                 duration_ms: 120_000,
                 updated_at: 1_700_000_100,
+                ..Default::default()
             },
         );
         legacy.insert(
@@ -9533,6 +9841,7 @@ mod tests {
                 position_ms: 15_000,
                 duration_ms: 60_000,
                 updated_at: 1_700_000_200,
+                ..Default::default()
             },
         );
 
@@ -9560,6 +9869,7 @@ mod tests {
                 position_ms: 55_000,
                 duration_ms: 100_000,
                 updated_at: 1_700_000_300_000,
+                ..Default::default()
             },
         );
         history.insert(
@@ -9570,6 +9880,7 @@ mod tests {
                 position_ms: 10_000,
                 duration_ms: 100_000,
                 updated_at: 1_700_000_100_000,
+                ..Default::default()
             },
         );
 
@@ -9592,5 +9903,30 @@ mod tests {
             watch_progress_for(&history, &entry_unmigrated).map(|p| p.position_ms),
             Some(10_000)
         );
+    }
+
+    #[test]
+    fn watch_progress_deserializes_legacy_json_and_roundtrips_metadata() {
+        let legacy_json = r#"{"chA/tt0133093":{"entryKey":"chA/tt0133093","id":"imdb:tt0133093","positionMs":30000,"durationMs":7200000,"updatedAt":1700000000000}}"#;
+        let parsed: HashMap<String, WatchProgress> =
+            serde_json::from_str(legacy_json).expect("legacy watch-history.json parses");
+        let prog = parsed.get("chA/tt0133093").expect("entry present");
+        assert_eq!(prog.position_ms, 30_000);
+        assert!(prog.title.is_none());
+        assert!(prog.media_type.is_none());
+        assert!(prog.genres.is_empty());
+        assert!(prog.year.is_none());
+
+        let mut enriched = prog.clone();
+        enriched.title = Some("The Matrix".into());
+        enriched.media_type = Some("movie".into());
+        enriched.genres = vec!["Sci-Fi".into(), "Action".into()];
+        enriched.year = Some(1999);
+        let serialized = serde_json::to_string(&enriched).expect("serialize enriched");
+        let roundtrip: WatchProgress = serde_json::from_str(&serialized).expect("roundtrip");
+        assert_eq!(roundtrip.title.as_deref(), Some("The Matrix"));
+        assert_eq!(roundtrip.media_type.as_deref(), Some("movie"));
+        assert_eq!(roundtrip.genres, vec!["Sci-Fi", "Action"]);
+        assert_eq!(roundtrip.year, Some(1999));
     }
 }

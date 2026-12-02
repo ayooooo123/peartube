@@ -254,6 +254,22 @@ final class AppModel: ObservableObject {
     @Published var unifiedSearchError: String?
     @Published var catalogMovies: [CatalogItem] = []
     @Published var catalogSeries: [CatalogItem] = []
+    @Published var homeCatalogShelves: [CatalogShelf] = []
+    @Published var watchMovieShelves: [CatalogShelf] = []
+    @Published var watchSeriesShelves: [CatalogShelf] = []
+    @Published var becauseYouWatchedShelves: [CatalogShelf] = []
+    @Published var recentWatches: [RecentWatchItem] = []
+    @Published var watchCatalogGenre = ""
+    @Published var watchCatalogGridItems: [CatalogItem] = []
+    @Published var watchCatalogGridBusy = false
+    @Published var watchCatalogGridLoadingMore = false
+    @Published var watchCatalogGridHasMore = true
+    @Published var shelfBrowseTitle = ""
+    @Published var shelfBrowseItems: [CatalogItem] = []
+    @Published var shelfBrowseBusy = false
+    @Published var shelfBrowseLoadingMore = false
+    @Published var shelfBrowseHasMore = true
+    @Published var shelfBrowseSortList = "top"
     @Published var catalogSearchQuery = ""
     @Published var catalogSearchItems: [CatalogItem] = []
     @Published var catalogSearchBusy = false
@@ -345,6 +361,24 @@ final class AppModel: ObservableObject {
     private var autoAdvanceTask: Task<Void, Never>?
     private var lastEndedEntryKey: String?
     private var lastPrewarmedSignature: String?
+    private var homeCatalogLoadTask: Task<Void, Never>?
+    private var watchMovieShelvesTask: Task<Void, Never>?
+    private var watchSeriesShelvesTask: Task<Void, Never>?
+    private var becauseYouWatchedTask: Task<Void, Never>?
+    private var watchCatalogGridTask: Task<Void, Never>?
+    private var shelfBrowseTask: Task<Void, Never>?
+    private var loadingHomeCatalogShelfIds: Set<String> = []
+    private var loadingWatchCatalogShelfIds: Set<String> = []
+    private var loadingBywShelfIds: Set<String> = []
+    private var watchCatalogGridSkip = 0
+    private var watchCatalogGridType = "movie"
+    private var watchCatalogGridGeneration = 0
+    private var shelfBrowseGeneration = 0
+    private var shelfBrowseMeta: (id: String, type: String, list: String, genre: String, nextSkip: Int) = ("", "movie", "top", "", 0)
+    private var recentWatchesSaved = Date.distantPast
+    private var activeRecentWatchContext: RecentWatchItem?
+    private var genreEnrichmentInFlight: Set<String> = []
+    private var genreEnrichmentAttempted: Set<String> = []
 
     private static var canUseDeviceAuthentication: Bool {
         let context = LAContext()
@@ -370,6 +404,15 @@ final class AppModel: ObservableObject {
 
     private func clearInMemoryPersonalState() {
         history = [:]
+        recentWatches = []
+        becauseYouWatchedShelves = []
+        activeRecentWatchContext = nil
+        genreEnrichmentInFlight = []
+        genreEnrichmentAttempted = []
+        becauseYouWatchedTask?.cancel()
+        if vault.configured {
+            storage?.remove("recent-watches.json")
+        }
         visitedShelves = []
         discoverCreators = []
         discoverFeed = nil
@@ -417,6 +460,7 @@ final class AppModel: ObservableObject {
                 }
             }
             history = storage.load("watch-history.json", fallback: [String: WatchProgress]())
+            recentWatches = storage.load("recent-watches.json", fallback: [RecentWatchItem]())
             let prefs = storage.load("ui-state.json", fallback: UIPreferences())
             room = prefs.lastRoom
             let musicState = storage.load("music-state.json", fallback: PersistedMusicState())
@@ -921,6 +965,7 @@ final class AppModel: ObservableObject {
         showMusicPlayer = false
         clearActiveExternalPlayback()
         recordProgress(force: true)
+        beginRecentWatchForLibraryEntry(entry, startMs: Int64(max(0, start)))
         let warmKey = entry.key
         Task { _ = try? await self.worker?.request("warm", ["key": warmKey]) }
         let sf2 = soundfontPresent ? storage?.soundfont.path : nil
@@ -947,6 +992,7 @@ final class AppModel: ObservableObject {
         }
         recordProgress(force: true)
         clearActiveExternalPlayback()
+        activeRecentWatchContext = nil
         player.close(deactivateAudioSession: !music.isPlaying)
         writeEvidence(force: true)
     }
@@ -960,6 +1006,7 @@ final class AppModel: ObservableObject {
         }
         recordProgress(force: true)
         clearActiveExternalPlayback()
+        activeRecentWatchContext = nil
         player.close(deactivateAudioSession: false)
         writeEvidence(force: true)
     }
@@ -1409,23 +1456,56 @@ final class AppModel: ObservableObject {
         let key = player.entry?.key ?? session.object("state").object("entry").string("key")
         let mediaID = player.entry?.mediaID ?? session.object("state").object("entry").string("id")
         let playback = player.entry == nil ? remoteState : player.state
-        guard !key.isEmpty, !key.hasPrefix("ext:"), playback.positionMs > 0 else { return }
-        let previous = history[key]
-        let changed = force || previous?.positionMs != playback.positionMs || previous?.durationMs != playback.durationMs
-        if changed {
-            let progress = WatchProgress(positionMs: playback.positionMs, durationMs: playback.durationMs, updatedAt: Date().timeIntervalSince1970 * 1000)
-            history[key] = progress
-            scheduleWatchProgressSync(key: key, mediaID: mediaID.isEmpty ? key : mediaID, progress: progress, immediate: force)
+        guard !key.isEmpty, playback.positionMs > 0 else { return }
+
+        // Keep library watch-history.json strictly for library entry keys (never ext: / disc:).
+        if !key.hasPrefix("ext:") && !key.hasPrefix("disc:") {
+            let previous = history[key]
+            let changed = force || previous?.positionMs != playback.positionMs || previous?.durationMs != playback.durationMs
+            if changed {
+                let progress = WatchProgress(positionMs: playback.positionMs, durationMs: playback.durationMs, updatedAt: Date().timeIntervalSince1970 * 1000)
+                history[key] = progress
+                scheduleWatchProgressSync(key: key, mediaID: mediaID.isEmpty ? key : mediaID, progress: progress, immediate: force)
+            }
+            if !vault.configured && (force || Date().timeIntervalSince(historySaved) > 5) {
+                do { try storage?.save(history, name: "watch-history.json"); historySaved = Date() } catch { self.error = error.localizedDescription }
+            }
         }
-        if !vault.configured && (force || Date().timeIntervalSince(historySaved) > 5) {
-            do { try storage?.save(history, name: "watch-history.json"); historySaved = Date() } catch { self.error = error.localizedDescription }
+
+        // Update unified Recently Watched across library, external catalog, and Discover videos.
+        let posMs = Int64(max(0, playback.positionMs))
+        let durMs = Int64(max(0, playback.durationMs))
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if var ctx = activeRecentWatchContext, (ctx.entryKey.isEmpty || ctx.entryKey == key) {
+            let changed = force || ctx.positionMs != posMs || ctx.durationMs != durMs
+            if changed {
+                ctx.positionMs = posMs
+                if durMs > 0 { ctx.durationMs = durMs }
+                ctx.watchedAtMs = nowMs
+                activeRecentWatchContext = ctx
+                upsertRecentWatch(ctx, forcePersist: force)
+            }
+        } else if let entry = player.entry {
+            let item = makeRecentWatchItem(from: entry, positionMs: posMs, durationMs: durMs, watchedAtMs: nowMs)
+            activeRecentWatchContext = item
+            upsertRecentWatch(item, forcePersist: force)
+            if !item.imdbId.isEmpty && item.genres.isEmpty {
+                enrichRecentWatchGenresIfNeeded(imdbId: item.imdbId, mediaType: item.mediaType)
+            }
         }
     }
     func clearHistory() {
         let keys = Array(history.keys)
         history = [:]
+        recentWatches = []
+        becauseYouWatchedShelves = []
+        activeRecentWatchContext = nil
+        genreEnrichmentInFlight = []
+        genreEnrichmentAttempted = []
+        becauseYouWatchedTask?.cancel()
         if vault.configured {
             storage?.remove("watch-history.json")
+            storage?.remove("recent-watches.json")
             Task {
                 for key in keys {
                     await syncAccountDelete(key: "watch:\(key)")
@@ -1433,6 +1513,7 @@ final class AppModel: ObservableObject {
             }
         } else {
             do { try storage?.save(history, name: "watch-history.json") } catch { self.error = error.localizedDescription }
+            do { try storage?.save(recentWatches, name: "recent-watches.json") } catch { self.error = error.localizedDescription }
         }
     }
     func openURI(_ raw: String) async {
@@ -2012,8 +2093,38 @@ final class AppModel: ObservableObject {
             } else {
                 music.pauseForVideo()
                 showMusicPlayer = false
+                recordProgress(force: true)
+                let recentId = "disc:\(source.rawValue):\(candidate.id)"
+                let resumeMs = RecentWatchLogic.resumePositionMs(
+                    items: recentWatches,
+                    id: recentId,
+                    entryKey: entry.key,
+                    externalUrl: targetURL
+                )
+                let recentItem = RecentWatchItem(
+                    id: recentId,
+                    kind: "external_video",
+                    title: displayTitle,
+                    subtitle: candidate.displayAuthor.isEmpty ? source.label : candidate.displayAuthor,
+                    imdbId: "",
+                    mediaType: "video",
+                    genres: [],
+                    entryKey: entry.key,
+                    externalUrl: targetURL,
+                    source: source.rawValue,
+                    backdropUrl: candidate.thumbnail ?? "",
+                    thumbnailUrl: candidate.thumbnail ?? "",
+                    year: nil,
+                    season: nil,
+                    episode: nil,
+                    positionMs: resumeMs,
+                    durationMs: 0,
+                    watchedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+                )
+                activeRecentWatchContext = recentItem
+                upsertRecentWatch(recentItem, forcePersist: true)
                 let sf2 = soundfontPresent ? storage?.soundfont.path : nil
-                player.open(entry, at: 0, soundfont: sf2)
+                player.open(entry, at: Double(resumeMs), soundfont: sf2)
             }
         } catch {
             self.error = error.localizedDescription
@@ -2487,25 +2598,785 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func waveBatches<T>(for specs: [T], firstWave: Int = 4, nextWave: Int = 3) -> [[T]] {
+        guard !specs.isEmpty else { return [] }
+        var batches: [[T]] = []
+        var idx = 0
+        let firstEnd = min(firstWave, specs.count)
+        batches.append(Array(specs[0..<firstEnd]))
+        idx = firstEnd
+        let step = max(1, nextWave)
+        while idx < specs.count {
+            let end = min(idx + step, specs.count)
+            batches.append(Array(specs[idx..<end]))
+            idx = end
+        }
+        return batches
+    }
+
     func loadCatalogShelves(force: Bool = false) async {
-        if !force && (!catalogMovies.isEmpty || !catalogSeries.isEmpty) { return }
-        catalogBusy = true
+        if !force && !homeCatalogShelves.isEmpty {
+            await refreshBecauseYouWatchedShelves(force: false)
+            return
+        }
+        homeCatalogLoadTask?.cancel()
+        catalogBusy = homeCatalogShelves.isEmpty
         catalogError = nil
-        defer { catalogBusy = false }
-        do {
-            let api = try await ensureLoopback()
-            async let moviesRes = api.browseCatalog(type: "movie", list: "top")
-            async let seriesRes = api.browseCatalog(type: "series", list: "top")
-            let (m, s) = try await (moviesRes, seriesRes)
-            catalogMovies = m.items
-            catalogSeries = s.items
-            if let err = m.error ?? s.error, !err.isEmpty {
-                catalogError = err
-            } else if let note = m.note ?? s.note, m.items.isEmpty && s.items.isEmpty {
-                catalogError = note
+        let specs = CatalogShelfLogic.homeShelfSpecs
+        let waves = waveBatches(for: specs, firstWave: 4, nextWave: 3)
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer { self.catalogBusy = false }
+            do {
+                let api = try await self.ensureLoopback()
+                var collected: [String: [CatalogItem]] = [:]
+                var firstError: String?
+                var firstNote: String?
+
+                for wave in waves {
+                    if Task.isCancelled { return }
+                    let results = await withTaskGroup(of: (String, CatalogBrowseResult?).self) { group in
+                        for spec in wave {
+                            group.addTask {
+                                let res = try? await api.browseCatalog(
+                                    type: spec.type,
+                                    list: spec.list,
+                                    genre: spec.genre.isEmpty ? nil : spec.genre,
+                                    skip: 0
+                                )
+                                return (spec.id, res)
+                            }
+                        }
+                        var batch: [(String, CatalogBrowseResult?)] = []
+                        for await pair in group {
+                            batch.append(pair)
+                        }
+                        return batch
+                    }
+                    if Task.isCancelled { return }
+                    for (id, res) in results {
+                        if let res {
+                            collected[id] = res.items
+                            if firstError == nil, let err = res.error, !err.isEmpty {
+                                firstError = err
+                            }
+                            if firstNote == nil, let note = res.note, !note.isEmpty {
+                                firstNote = note
+                            }
+                        }
+                    }
+
+                    let rawShelves = specs.compactMap { spec -> CatalogShelf? in
+                        guard let items = collected[spec.id], !items.isEmpty else { return nil }
+                        return CatalogShelf(
+                            id: spec.id,
+                            title: spec.title,
+                            type: spec.type,
+                            list: spec.list,
+                            genre: spec.genre,
+                            items: items,
+                            hasMore: items.count >= 20,
+                            nextSkip: items.count
+                        )
+                    }
+                    let deduped = CatalogShelfLogic.deduplicateShelves(rawShelves).filter { !$0.items.isEmpty }
+                    self.homeCatalogShelves = deduped
+                    if let firstMovies = deduped.first(where: { $0.type == "movie" }) {
+                        self.catalogMovies = firstMovies.items
+                    }
+                    if let firstSeries = deduped.first(where: { $0.type == "series" }) {
+                        self.catalogSeries = firstSeries.items
+                    }
+                    self.catalogBusy = false
+                }
+
+                if self.homeCatalogShelves.isEmpty {
+                    self.catalogError = firstError ?? firstNote
+                }
+            } catch {
+                if !Task.isCancelled {
+                    self.catalogError = error.localizedDescription
+                }
             }
-        } catch {
-            catalogError = error.localizedDescription
+        }
+        homeCatalogLoadTask = task
+        await task.value
+        await refreshBecauseYouWatchedShelves(force: force)
+    }
+
+    func loadWatchCatalogShelves(type: String, force: Bool = false) async {
+        let isSeries = type.lowercased() == "series"
+        let existing = isSeries ? watchSeriesShelves : watchMovieShelves
+        if !force && !existing.isEmpty { return }
+
+        if isSeries {
+            watchSeriesShelvesTask?.cancel()
+        } else {
+            watchMovieShelvesTask?.cancel()
+        }
+
+        let specs = isSeries ? CatalogShelfLogic.discoverSeriesShelfSpecs : CatalogShelfLogic.discoverMovieShelfSpecs
+        let waves = waveBatches(for: specs, firstWave: 4, nextWave: 3)
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let api = try await self.ensureLoopback()
+                var collected: [String: [CatalogItem]] = [:]
+
+                for wave in waves {
+                    if Task.isCancelled { return }
+                    let results = await withTaskGroup(of: (String, [CatalogItem]).self) { group in
+                        for spec in wave {
+                            group.addTask {
+                                let res = try? await api.browseCatalog(
+                                    type: spec.type,
+                                    list: spec.list,
+                                    genre: spec.genre.isEmpty ? nil : spec.genre,
+                                    skip: 0
+                                )
+                                return (spec.id, res?.items ?? [])
+                            }
+                        }
+                        var batch: [(String, [CatalogItem])] = []
+                        for await pair in group {
+                            batch.append(pair)
+                        }
+                        return batch
+                    }
+                    if Task.isCancelled { return }
+                    for (id, items) in results {
+                        collected[id] = items
+                    }
+
+                    let rawShelves = specs.compactMap { spec -> CatalogShelf? in
+                        guard let items = collected[spec.id], !items.isEmpty else { return nil }
+                        return CatalogShelf(
+                            id: spec.id,
+                            title: spec.title,
+                            type: spec.type,
+                            list: spec.list,
+                            genre: spec.genre,
+                            items: items,
+                            hasMore: items.count >= 20,
+                            nextSkip: items.count
+                        )
+                    }
+                    let deduped = CatalogShelfLogic.deduplicateShelves(rawShelves).filter { !$0.items.isEmpty }
+                    if isSeries {
+                        self.watchSeriesShelves = deduped
+                        if self.catalogSeries.isEmpty, let first = deduped.first {
+                            self.catalogSeries = first.items
+                        }
+                    } else {
+                        self.watchMovieShelves = deduped
+                        if self.catalogMovies.isEmpty, let first = deduped.first {
+                            self.catalogMovies = first.items
+                        }
+                    }
+                }
+            } catch {
+                if !Task.isCancelled && self.catalogError == nil {
+                    self.catalogError = error.localizedDescription
+                }
+            }
+        }
+        if isSeries {
+            watchSeriesShelvesTask = task
+        } else {
+            watchMovieShelvesTask = task
+        }
+        await task.value
+    }
+
+    func refreshBecauseYouWatchedShelves(force: Bool = false) async {
+        let specs = BecauseYouWatchedLogic.buildSpecs(recent: recentWatches, typeFilter: nil, maxShelves: 3)
+        guard !specs.isEmpty else {
+            becauseYouWatchedTask?.cancel()
+            becauseYouWatchedShelves = []
+            return
+        }
+        if !force && !becauseYouWatchedShelves.isEmpty && becauseYouWatchedShelves.map(\.id) == specs.map(\.id) {
+            return
+        }
+        becauseYouWatchedTask?.cancel()
+        let watchedIds = BecauseYouWatchedLogic.watchedImdbIds(recent: recentWatches)
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let api = try await self.ensureLoopback()
+                let results = await withTaskGroup(of: (String, [CatalogItem]).self) { group in
+                    for spec in specs {
+                        group.addTask {
+                            let res = try? await api.browseCatalog(
+                                type: spec.type,
+                                list: spec.list,
+                                genre: spec.genre.isEmpty ? nil : spec.genre,
+                                skip: 0
+                            )
+                            return (spec.id, res?.items ?? [])
+                        }
+                    }
+                    var batch: [(String, [CatalogItem])] = []
+                    for await pair in group {
+                        batch.append(pair)
+                    }
+                    return batch
+                }
+                if Task.isCancelled { return }
+                let byId = Dictionary(uniqueKeysWithValues: results)
+                let raw = specs.compactMap { spec -> CatalogShelf? in
+                    guard let items = byId[spec.id], !items.isEmpty else { return nil }
+                    return CatalogShelf(
+                        id: spec.id,
+                        title: spec.title,
+                        type: spec.type,
+                        list: spec.list,
+                        genre: spec.genre,
+                        items: items,
+                        hasMore: items.count >= 20,
+                        nextSkip: items.count
+                    )
+                }
+                let deduped = CatalogShelfLogic.deduplicateShelves(raw, excludedIds: watchedIds).filter { !$0.items.isEmpty }
+                self.becauseYouWatchedShelves = deduped
+            } catch {
+                // Non-fatal: personalized shelves stay empty when loopback is unavailable.
+            }
+        }
+        becauseYouWatchedTask = task
+        await task.value
+    }
+
+    func loadMoreHomeCatalogShelf(_ shelfId: String) {
+        guard !loadingHomeCatalogShelfIds.contains(shelfId),
+              let idx = homeCatalogShelves.firstIndex(where: { $0.id == shelfId }) else { return }
+        let shelf = homeCatalogShelves[idx]
+        guard shelf.hasMore && !shelf.loadingMore else { return }
+        loadingHomeCatalogShelfIds.insert(shelfId)
+        homeCatalogShelves[idx].loadingMore = true
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.loadingHomeCatalogShelfIds.remove(shelfId) }
+            do {
+                let api = try await self.ensureLoopback()
+                let res = try await api.browseCatalog(
+                    type: shelf.type,
+                    list: shelf.list,
+                    genre: shelf.genre.isEmpty ? nil : shelf.genre,
+                    skip: shelf.nextSkip
+                )
+                guard let curIdx = self.homeCatalogShelves.firstIndex(where: { $0.id == shelfId }) else { return }
+                let otherIds = Set(
+                    self.homeCatalogShelves
+                        .filter { $0.id != shelfId }
+                        .flatMap { $0.items.map(CatalogShelfLogic.normalizedKey) }
+                )
+                let merged = CatalogShelfLogic.mergePageItems(
+                    existing: self.homeCatalogShelves[curIdx].items,
+                    incoming: res.items,
+                    globalExcludedIds: otherIds
+                )
+                let previousCount = self.homeCatalogShelves[curIdx].items.count
+                self.homeCatalogShelves[curIdx].items = merged
+                self.homeCatalogShelves[curIdx].loadingMore = false
+                self.homeCatalogShelves[curIdx].hasMore = !res.items.isEmpty && merged.count > previousCount
+                self.homeCatalogShelves[curIdx].nextSkip = shelf.nextSkip + res.items.count
+            } catch {
+                if let curIdx = self.homeCatalogShelves.firstIndex(where: { $0.id == shelfId }) {
+                    self.homeCatalogShelves[curIdx].loadingMore = false
+                }
+            }
+        }
+    }
+
+    func loadMoreWatchCatalogShelf(type: String, shelfId: String) {
+        let isSeries = type.lowercased() == "series"
+        let lockKey = "\(isSeries ? "series" : "movie"):\(shelfId)"
+        guard !loadingWatchCatalogShelfIds.contains(lockKey) else { return }
+        let shelves = isSeries ? watchSeriesShelves : watchMovieShelves
+        guard let idx = shelves.firstIndex(where: { $0.id == shelfId }) else { return }
+        let shelf = shelves[idx]
+        guard shelf.hasMore && !shelf.loadingMore else { return }
+        loadingWatchCatalogShelfIds.insert(lockKey)
+        if isSeries {
+            watchSeriesShelves[idx].loadingMore = true
+        } else {
+            watchMovieShelves[idx].loadingMore = true
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.loadingWatchCatalogShelfIds.remove(lockKey) }
+            do {
+                let api = try await self.ensureLoopback()
+                let res = try await api.browseCatalog(
+                    type: shelf.type,
+                    list: shelf.list,
+                    genre: shelf.genre.isEmpty ? nil : shelf.genre,
+                    skip: shelf.nextSkip
+                )
+                var current = isSeries ? self.watchSeriesShelves : self.watchMovieShelves
+                guard let curIdx = current.firstIndex(where: { $0.id == shelfId }) else { return }
+                let otherIds = Set(
+                    current
+                        .filter { $0.id != shelfId }
+                        .flatMap { $0.items.map(CatalogShelfLogic.normalizedKey) }
+                )
+                let previousCount = current[curIdx].items.count
+                let merged = CatalogShelfLogic.mergePageItems(
+                    existing: current[curIdx].items,
+                    incoming: res.items,
+                    globalExcludedIds: otherIds
+                )
+                current[curIdx].items = merged
+                current[curIdx].loadingMore = false
+                current[curIdx].hasMore = !res.items.isEmpty && merged.count > previousCount
+                current[curIdx].nextSkip = shelf.nextSkip + res.items.count
+                if isSeries {
+                    self.watchSeriesShelves = current
+                } else {
+                    self.watchMovieShelves = current
+                }
+            } catch {
+                if isSeries, let curIdx = self.watchSeriesShelves.firstIndex(where: { $0.id == shelfId }) {
+                    self.watchSeriesShelves[curIdx].loadingMore = false
+                } else if !isSeries, let curIdx = self.watchMovieShelves.firstIndex(where: { $0.id == shelfId }) {
+                    self.watchMovieShelves[curIdx].loadingMore = false
+                }
+            }
+        }
+    }
+
+    func loadMoreBecauseYouWatchedShelf(_ shelfId: String) {
+        guard !loadingBywShelfIds.contains(shelfId),
+              let idx = becauseYouWatchedShelves.firstIndex(where: { $0.id == shelfId }) else { return }
+        let shelf = becauseYouWatchedShelves[idx]
+        guard shelf.hasMore && !shelf.loadingMore else { return }
+        loadingBywShelfIds.insert(shelfId)
+        becauseYouWatchedShelves[idx].loadingMore = true
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.loadingBywShelfIds.remove(shelfId) }
+            do {
+                let api = try await self.ensureLoopback()
+                let res = try await api.browseCatalog(
+                    type: shelf.type,
+                    list: shelf.list,
+                    genre: shelf.genre.isEmpty ? nil : shelf.genre,
+                    skip: shelf.nextSkip
+                )
+                guard let curIdx = self.becauseYouWatchedShelves.firstIndex(where: { $0.id == shelfId }) else { return }
+                var excluded = BecauseYouWatchedLogic.watchedImdbIds(recent: self.recentWatches)
+                for other in self.becauseYouWatchedShelves where other.id != shelfId {
+                    for item in other.items {
+                        excluded.insert(CatalogShelfLogic.normalizedKey(item))
+                    }
+                }
+                let previousCount = self.becauseYouWatchedShelves[curIdx].items.count
+                let merged = CatalogShelfLogic.mergePageItems(
+                    existing: self.becauseYouWatchedShelves[curIdx].items,
+                    incoming: res.items,
+                    globalExcludedIds: excluded
+                )
+                self.becauseYouWatchedShelves[curIdx].items = merged
+                self.becauseYouWatchedShelves[curIdx].loadingMore = false
+                self.becauseYouWatchedShelves[curIdx].hasMore = !res.items.isEmpty && merged.count > previousCount
+                self.becauseYouWatchedShelves[curIdx].nextSkip = shelf.nextSkip + res.items.count
+            } catch {
+                if let curIdx = self.becauseYouWatchedShelves.firstIndex(where: { $0.id == shelfId }) {
+                    self.becauseYouWatchedShelves[curIdx].loadingMore = false
+                }
+            }
+        }
+    }
+
+    func setWatchCatalogGenre(type: String, genre: String) {
+        let cleanType = type.lowercased() == "series" ? "series" : "movie"
+        let cleanGenre = genre.trimmingCharacters(in: .whitespacesAndNewlines)
+        watchCatalogGenre = cleanGenre
+        watchCatalogGridType = cleanType
+        watchCatalogGridTask?.cancel()
+        watchCatalogGridGeneration += 1
+        let gen = watchCatalogGridGeneration
+
+        if cleanGenre.isEmpty {
+            watchCatalogGridItems = []
+            watchCatalogGridBusy = false
+            watchCatalogGridLoadingMore = false
+            watchCatalogGridHasMore = true
+            watchCatalogGridSkip = 0
+            Task { await loadWatchCatalogShelves(type: cleanType, force: false) }
+            return
+        }
+
+        watchCatalogGridItems = []
+        watchCatalogGridBusy = true
+        watchCatalogGridLoadingMore = false
+        watchCatalogGridHasMore = true
+        watchCatalogGridSkip = 0
+
+        watchCatalogGridTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let api = try await self.ensureLoopback()
+                let res = try await api.browseCatalog(type: cleanType, list: "top", genre: cleanGenre, skip: 0)
+                guard !Task.isCancelled, self.watchCatalogGridGeneration == gen else { return }
+                let merged = CatalogShelfLogic.mergePageItems(existing: [], incoming: res.items)
+                self.watchCatalogGridItems = merged
+                self.watchCatalogGridSkip = res.items.count
+                self.watchCatalogGridHasMore = res.items.count >= 20
+                self.watchCatalogGridBusy = false
+            } catch {
+                guard !Task.isCancelled, self.watchCatalogGridGeneration == gen else { return }
+                self.watchCatalogGridBusy = false
+                self.watchCatalogGridHasMore = false
+            }
+        }
+    }
+
+    func loadMoreWatchCatalogGrid(type: String) {
+        let cleanType = type.lowercased() == "series" ? "series" : "movie"
+        guard !watchCatalogGenre.isEmpty,
+              !watchCatalogGridBusy,
+              !watchCatalogGridLoadingMore,
+              watchCatalogGridHasMore else { return }
+        let genre = watchCatalogGenre
+        let skip = watchCatalogGridSkip
+        let gen = watchCatalogGridGeneration
+        watchCatalogGridLoadingMore = true
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let api = try await self.ensureLoopback()
+                let res = try await api.browseCatalog(type: cleanType, list: "top", genre: genre, skip: skip)
+                guard self.watchCatalogGridGeneration == gen else { return }
+                let previousCount = self.watchCatalogGridItems.count
+                let merged = CatalogShelfLogic.mergePageItems(existing: self.watchCatalogGridItems, incoming: res.items)
+                self.watchCatalogGridItems = merged
+                self.watchCatalogGridSkip = skip + res.items.count
+                self.watchCatalogGridHasMore = !res.items.isEmpty && merged.count > previousCount
+                self.watchCatalogGridLoadingMore = false
+            } catch {
+                if self.watchCatalogGridGeneration == gen {
+                    self.watchCatalogGridLoadingMore = false
+                }
+            }
+        }
+    }
+
+    func openCatalogShelfBrowse(_ shelf: CatalogShelf) {
+        shelfBrowseTask?.cancel()
+        shelfBrowseGeneration += 1
+        let sortList = shelf.list.isEmpty ? "top" : shelf.list
+        shelfBrowseTitle = shelf.title
+        shelfBrowseSortList = sortList
+        shelfBrowseItems = shelf.items
+        shelfBrowseBusy = shelf.items.isEmpty
+        shelfBrowseLoadingMore = false
+        shelfBrowseHasMore = true
+        shelfBrowseMeta = (shelf.id, shelf.type, sortList, shelf.genre, shelf.nextSkip)
+        if shelf.items.count < 40 {
+            loadMoreCatalogShelfBrowse()
+        }
+    }
+
+    func ensureCatalogShelfBrowseLoaded(id: String, title: String, type: String, list: String, genre: String) {
+        if shelfBrowseMeta.id == id && (!shelfBrowseItems.isEmpty || shelfBrowseBusy || shelfBrowseLoadingMore) {
+            return
+        }
+        let existingShelf = (homeCatalogShelves + watchMovieShelves + watchSeriesShelves + becauseYouWatchedShelves)
+            .first(where: { $0.id == id })
+        if let existingShelf {
+            openCatalogShelfBrowse(existingShelf)
+        } else {
+            openCatalogShelfBrowse(
+                CatalogShelf(
+                    id: id,
+                    title: title,
+                    type: type,
+                    list: list.isEmpty ? "top" : list,
+                    genre: genre,
+                    items: [],
+                    hasMore: true,
+                    nextSkip: 0
+                )
+            )
+        }
+    }
+
+    func setCatalogShelfBrowseSort(_ list: String) {
+        let normalized = list == "imdbRating" ? "imdbRating" : "top"
+        guard normalized != shelfBrowseSortList else { return }
+        shelfBrowseTask?.cancel()
+        shelfBrowseGeneration += 1
+        shelfBrowseSortList = normalized
+        shelfBrowseItems = []
+        shelfBrowseBusy = true
+        shelfBrowseLoadingMore = false
+        shelfBrowseHasMore = true
+        shelfBrowseMeta.list = normalized
+        shelfBrowseMeta.nextSkip = 0
+        loadMoreCatalogShelfBrowse()
+    }
+
+    func loadMoreCatalogShelfBrowse() {
+        guard !shelfBrowseLoadingMore, shelfBrowseHasMore else { return }
+        shelfBrowseLoadingMore = true
+        let meta = shelfBrowseMeta
+        let gen = shelfBrowseGeneration
+
+        shelfBrowseTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let api = try await self.ensureLoopback()
+                let res = try await api.browseCatalog(
+                    type: meta.type,
+                    list: meta.list,
+                    genre: meta.genre.isEmpty ? nil : meta.genre,
+                    skip: meta.nextSkip
+                )
+                guard !Task.isCancelled, self.shelfBrowseGeneration == gen else { return }
+                let previousCount = self.shelfBrowseItems.count
+                let merged = CatalogShelfLogic.mergePageItems(existing: self.shelfBrowseItems, incoming: res.items)
+                self.shelfBrowseItems = merged
+                self.shelfBrowseMeta.nextSkip = meta.nextSkip + res.items.count
+                self.shelfBrowseHasMore = !res.items.isEmpty && merged.count > previousCount
+                self.shelfBrowseBusy = false
+                self.shelfBrowseLoadingMore = false
+            } catch {
+                guard !Task.isCancelled, self.shelfBrowseGeneration == gen else { return }
+                self.shelfBrowseBusy = false
+                self.shelfBrowseLoadingMore = false
+            }
+        }
+    }
+
+    // MARK: - Recently Watched & Genre Enrichment
+
+    private func cachedCatalogItem(forImdbId imdbId: String) -> CatalogItem? {
+        let clean = RecentWatchLogic.normalizeImdbId(imdbId)
+        guard !clean.isEmpty else { return nil }
+        let pools: [[CatalogItem]] = [
+            catalogMovies,
+            catalogSeries,
+            catalogSearchItems,
+            shelfBrowseItems,
+            watchCatalogGridItems
+        ]
+        for pool in pools {
+            if let hit = pool.first(where: { RecentWatchLogic.normalizeImdbId($0.imdbId) == clean }) {
+                return hit
+            }
+        }
+        let allShelves = homeCatalogShelves + watchMovieShelves + watchSeriesShelves + becauseYouWatchedShelves
+        for shelf in allShelves {
+            if let hit = shelf.items.first(where: { RecentWatchLogic.normalizeImdbId($0.imdbId) == clean }) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    private func makeRecentWatchItem(
+        from entry: MediaEntry,
+        positionMs: Int64,
+        durationMs: Int64,
+        watchedAtMs: Int64
+    ) -> RecentWatchItem {
+        let imdbMatch = CatalogText.matchIMDb(entry.mediaID)
+        let imdb = imdbMatch?.imdb.lowercased() ?? ""
+        let season = entry.seasonNumber ?? imdbMatch?.season
+        let episode = entry.episodeNumber ?? imdbMatch?.episode
+        let isSeries = (season != nil && episode != nil)
+        let isExternal = entry.key.hasPrefix("ext:")
+        let isDiscover = entry.key.hasPrefix("disc:")
+        let kind = isDiscover ? "external_video" : (isExternal ? "catalog" : "library")
+        let mediaType = isDiscover ? "video" : (isSeries ? "series" : (imdb.isEmpty ? "video" : "movie"))
+        let cached = cachedCatalogItem(forImdbId: imdb)
+        let prev = !imdb.isEmpty ? RecentWatchLogic.latestWatchedForImdb(recentWatches, imdbId: imdb) : nil
+        let genres = (cached?.genres.isEmpty == false ? cached?.genres : nil) ?? prev?.genres ?? []
+        let cleanTitle = RecentWatchLogic.stripEpisodeSuffix(entry.baseTitle.isEmpty ? entry.title : entry.baseTitle)
+        let yearInt = entry.year.flatMap { Int($0.prefix(4)) } ?? cached?.year ?? prev?.year
+        let subtitle: String = {
+            if let season, let episode {
+                return String(format: "S%02dE%02d", season, episode)
+            }
+            if let yearInt { return String(yearInt) }
+            return entry.source
+        }()
+        let id = !imdb.isEmpty ? "imdb:\(imdb)" : (isDiscover ? entry.key : "lib:\(entry.key)")
+        return RecentWatchItem(
+            id: id,
+            kind: kind,
+            title: cleanTitle.isEmpty ? entry.title : cleanTitle,
+            subtitle: subtitle,
+            imdbId: imdb,
+            mediaType: mediaType,
+            genres: genres,
+            entryKey: entry.key,
+            externalUrl: "",
+            source: entry.source,
+            backdropUrl: cached?.backdrop ?? prev?.backdropUrl ?? "",
+            thumbnailUrl: cached?.poster ?? prev?.thumbnailUrl ?? "",
+            year: yearInt,
+            season: season,
+            episode: episode,
+            positionMs: positionMs,
+            durationMs: durationMs,
+            watchedAtMs: watchedAtMs
+        )
+    }
+
+    private func beginRecentWatchForLibraryEntry(_ entry: MediaEntry, startMs: Int64) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let item = makeRecentWatchItem(from: entry, positionMs: startMs, durationMs: 0, watchedAtMs: nowMs)
+        activeRecentWatchContext = item
+        upsertRecentWatch(item, forcePersist: true)
+        if !item.imdbId.isEmpty && item.genres.isEmpty {
+            enrichRecentWatchGenresIfNeeded(imdbId: item.imdbId, mediaType: item.mediaType)
+        }
+    }
+
+    private func upsertRecentWatch(_ item: RecentWatchItem, forcePersist: Bool) {
+        let beforeSpecs = BecauseYouWatchedLogic.buildSpecs(recent: recentWatches, typeFilter: nil, maxShelves: 3).map(\.id)
+        recentWatches = RecentWatchLogic.upsert(existing: recentWatches, incoming: item)
+        persistRecentWatches(force: forcePersist)
+        let afterSpecs = BecauseYouWatchedLogic.buildSpecs(recent: recentWatches, typeFilter: nil, maxShelves: 3).map(\.id)
+        if afterSpecs != beforeSpecs {
+            Task { await refreshBecauseYouWatchedShelves(force: true) }
+        }
+    }
+
+    func removeRecentWatch(id: String) {
+        recentWatches = RecentWatchLogic.remove(existing: recentWatches, id: id)
+        if activeRecentWatchContext?.id == id {
+            activeRecentWatchContext = nil
+        }
+        persistRecentWatches(force: true)
+        Task { await refreshBecauseYouWatchedShelves(force: true) }
+    }
+
+    private func persistRecentWatches(force: Bool) {
+        guard !vault.configured else { return }
+        if force || Date().timeIntervalSince(recentWatchesSaved) > 5 {
+            do {
+                try storage?.save(recentWatches, name: "recent-watches.json")
+                recentWatchesSaved = Date()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func enrichRecentWatchGenresIfNeeded(imdbId: String, mediaType: String) {
+        let clean = RecentWatchLogic.normalizeImdbId(imdbId)
+        guard !clean.isEmpty,
+              !genreEnrichmentInFlight.contains(clean),
+              !genreEnrichmentAttempted.contains(clean) else { return }
+        if recentWatches.contains(where: { RecentWatchLogic.normalizeImdbId($0.imdbId) == clean && !$0.genres.isEmpty }) {
+            return
+        }
+        genreEnrichmentInFlight.insert(clean)
+        genreEnrichmentAttempted.insert(clean)
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.genreEnrichmentInFlight.remove(clean) }
+            do {
+                let api = try await self.ensureLoopback()
+                let detail = try await api.catalogTitleDetail(imdbId: clean, type: mediaType.isEmpty ? nil : mediaType)
+                guard !detail.genres.isEmpty else { return }
+                var changed = false
+                self.recentWatches = self.recentWatches.map { item in
+                    guard RecentWatchLogic.normalizeImdbId(item.imdbId) == clean else { return item }
+                    var updated = item
+                    updated.genres = detail.genres
+                    if updated.backdropUrl.isEmpty && !detail.backdrop.isEmpty {
+                        updated.backdropUrl = detail.backdrop
+                    }
+                    if updated.thumbnailUrl.isEmpty && !detail.poster.isEmpty {
+                        updated.thumbnailUrl = detail.poster
+                    }
+                    if updated.year == nil {
+                        updated.year = detail.year
+                    }
+                    changed = true
+                    return updated
+                }
+                if var ctx = self.activeRecentWatchContext, RecentWatchLogic.normalizeImdbId(ctx.imdbId) == clean {
+                    ctx.genres = detail.genres
+                    if ctx.backdropUrl.isEmpty && !detail.backdrop.isEmpty { ctx.backdropUrl = detail.backdrop }
+                    if ctx.thumbnailUrl.isEmpty && !detail.poster.isEmpty { ctx.thumbnailUrl = detail.poster }
+                    self.activeRecentWatchContext = ctx
+                }
+                if changed {
+                    self.persistRecentWatches(force: true)
+                    await self.refreshBecauseYouWatchedShelves(force: true)
+                }
+            } catch {
+                // Non-fatal: genre enrichment is opportunistic and attempted once per imdbId.
+            }
+        }
+    }
+
+    func playRecentWatch(_ item: RecentWatchItem, onNavigate: ((AppRoute) -> Void)? = nil) {
+        if item.kind == "library", let entry = entries.first(where: { $0.key == item.entryKey }) {
+            play(entry)
+            return
+        }
+        if item.isExternalVideo && !item.externalUrl.isEmpty {
+            let src: MediaSourceKind = {
+                switch item.source.lowercased() {
+                case "soundcloud": return .soundcloud
+                case "rumble": return .rumble
+                default: return .youtube
+                }
+            }()
+            let candidate = SourceCandidate(
+                source: item.source.isEmpty ? src.rawValue : item.source,
+                title: item.title,
+                url: item.externalUrl,
+                artist: item.subtitle,
+                channel: item.subtitle,
+                thumbnail: item.thumbnailUrl.isEmpty ? item.backdropUrl : item.thumbnailUrl
+            )
+            Task { await playSourceCandidate(candidate, source: src, audioOnly: false) }
+            return
+        }
+        let cleanImdb = RecentWatchLogic.normalizeImdbId(item.imdbId)
+        if !cleanImdb.isEmpty {
+            if item.isSeries, let season = item.season, let episode = item.episode {
+                let canonical = String(format: "imdb:%@:s%02de%02d", cleanImdb, season, episode)
+                Task {
+                    await playAnyTitle(
+                        id: canonical,
+                        imdbId: cleanImdb,
+                        type: "series",
+                        title: item.title,
+                        year: item.year,
+                        season: season,
+                        episode: episode
+                    )
+                }
+            } else if !item.isSeries {
+                Task {
+                    await playAnyTitle(
+                        id: "imdb:\(cleanImdb)",
+                        imdbId: cleanImdb,
+                        type: "movie",
+                        title: item.title,
+                        year: item.year
+                    )
+                }
+            } else {
+                onNavigate?(.catalogTitle(cleanImdb, item.mediaType))
+            }
         }
     }
 
@@ -2839,8 +3710,62 @@ final class AppModel: ObservableObject {
             homeRelayConfigured: result.homeRelayConfigured,
             isLocalTorrent: isLocalTorrent
         )
+
+        let rawImdb = CatalogText.matchIMDb(canonicalId)?.imdb ?? RecentWatchLogic.normalizeImdbId(canonicalId)
+        let imdb = rawImdb.hasPrefix("tt") ? rawImdb : ""
+        let mediaType = (season != nil && episode != nil) ? "series" : "movie"
+        let recentId = !imdb.isEmpty ? "imdb:\(imdb)" : "ext:\(canonicalId.isEmpty ? entry.key : canonicalId)"
+        let resumeMs: Int64 = {
+            if let startPosition, startPosition > 0 {
+                return Int64(startPosition)
+            }
+            return RecentWatchLogic.resumePositionMs(
+                items: recentWatches,
+                id: recentId,
+                imdbId: imdb,
+                season: season,
+                episode: episode
+            )
+        }()
+        let cached = cachedCatalogItem(forImdbId: imdb)
+        let prev = !imdb.isEmpty ? RecentWatchLogic.latestWatchedForImdb(recentWatches, imdbId: imdb) : nil
+        let genres = (cached?.genres.isEmpty == false ? cached?.genres : nil) ?? prev?.genres ?? []
+        let cleanTitle = RecentWatchLogic.stripEpisodeSuffix(title.isEmpty ? displayTitle : title)
+        let subtitle: String = {
+            if let season, let episode {
+                return String(format: "S%02dE%02d", season, episode)
+            }
+            if let year { return String(year) }
+            return result.provider
+        }()
+        let recentItem = RecentWatchItem(
+            id: recentId,
+            kind: "catalog",
+            title: cleanTitle.isEmpty ? displayTitle : cleanTitle,
+            subtitle: subtitle,
+            imdbId: imdb,
+            mediaType: mediaType,
+            genres: genres,
+            entryKey: entry.key,
+            externalUrl: "",
+            source: result.provider,
+            backdropUrl: cached?.backdrop ?? prev?.backdropUrl ?? "",
+            thumbnailUrl: cached?.poster ?? prev?.thumbnailUrl ?? "",
+            year: year ?? cached?.year ?? prev?.year,
+            season: season,
+            episode: episode,
+            positionMs: resumeMs,
+            durationMs: 0,
+            watchedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        activeRecentWatchContext = recentItem
+        upsertRecentWatch(recentItem, forcePersist: true)
+        if !imdb.isEmpty && genres.isEmpty {
+            enrichRecentWatchGenresIfNeeded(imdbId: imdb, mediaType: mediaType)
+        }
+
         let sf2 = soundfontPresent ? storage?.soundfont.path : nil
-        player.open(entry, at: 0, soundfont: sf2)
+        player.open(entry, at: Double(resumeMs), soundfont: sf2)
         showSettings = false
         prewarmNextQueuedVideo()
         writeEvidence(force: true)
@@ -3092,6 +4017,7 @@ final class AppModel: ObservableObject {
         }
 
         storage.remove("watch-history.json")
+        storage.remove("recent-watches.json")
         storage.remove("visited-shelves.json")
         storage.remove("music-state.json")
         settings.mnemonic = ""

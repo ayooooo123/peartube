@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod catalog;
+pub mod catalog_shelves;
 pub mod external_api;
 pub mod keychain;
 pub mod liked_songs;

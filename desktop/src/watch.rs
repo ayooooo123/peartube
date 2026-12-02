@@ -8,85 +8,94 @@ use std::ops::Range;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::worker::Entry;
 
 use crate::app::{DetailView, PearTube, Room, WatchKind, watch_progress_for};
-use crate::catalog::{VideoKind, VideoTile, format_time_left, is_saved, plural, sleeve_hash};
-use crate::external_api::{ExternalSearchRequest, PlayTargetMeta};
+use crate::catalog::{VideoKind, VideoTile, format_time_left, is_saved, plural};
+use crate::external_api::{CatalogBrowseItem, ExternalSearchRequest, PlayTargetMeta, normalize_imdb_code};
+use crate::external_ui::ShelfSurface;
 use crate::home::ResumeVideo;
 use crate::list::{column, detail_column, floating_back_pill, format_bytes, grid_columns, label};
-use crate::sleeves::{
-    held_dot, hero_primary_btn, hero_progress_bar, hero_secondary_btn,
-    hero_surface_with_backdrop, video_art_with_poster,
-};
+use crate::sleeves::{held_dot, hero_primary_btn, hero_secondary_btn, video_art_with_poster};
 use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DIM, GLASS_BORDER, INK, LINE, PEARL, PEARL_INK, cubic_scrim};
 use crate::video_queue::{VideoQueueItem, build_library_series_queue};
 
-type FeaturedHeroTuple = (
-    &'static str,
-    String,
-    String,
-    (usize, usize, bool),
-    String,
-    Option<f32>,
-    Option<(Entry, Option<u64>, bool)>,
-    Option<String>,
-);
-
-fn featured_hero_data(resume: Option<&ResumeVideo>, tile: Option<VideoTile>) -> Option<FeaturedHeroTuple> {
-    if let Some(r) = resume {
-        let name = if !r.entry.base_title.is_empty() {
-            r.entry.base_title.clone()
-        } else {
-            r.entry.title.clone()
-        };
-        let line = format!("{} · {}", label(&r.entry), format_time_left(r.remaining_ms));
-        let (saved, total, partial, state) = if let Some(t) = &tile {
-            (t.saved, t.items.len(), t.partial, t.state_label())
-        } else {
-            let s = usize::from(is_saved(&r.entry));
-            let p = r.entry.cached_bytes > 0 && s == 0;
-            let st = if s > 0 {
-                "Saved here"
-            } else if p {
-                "Partly saved"
-            } else {
-                "On the network"
-            };
-            (s, 1, p, st.to_string())
-        };
-        return Some((
-            "CONTINUE",
-            name,
-            line,
-            (saved, total, partial),
-            state,
-            Some(r.ratio),
-            Some((r.entry.clone(), Some(r.position_ms), true)),
-            tile.map(|t| t.key),
-        ));
-    }
-    let t = tile?;
-    let play_entry = t.items.first().map(|i| (i.entry.clone(), None, false));
-    let eye = if t.saved > 0 { "ON THIS RELAY" } else { "IN YOUR LIBRARY" };
-    let line = t.subtitle_line(format_bytes);
-    let state = t.state_label();
-    Some((
-        eye,
-        t.title.clone(),
-        line,
-        (t.saved, t.items.len(), t.partial),
-        state,
-        None,
-        play_entry,
-        Some(t.key),
-    ))
-}
-
 impl PearTube {
+    fn watch_hero_local_tile(&self, kind: &WatchKind) -> Option<VideoTile> {
+        match kind {
+            WatchKind::Movies => self
+                .catalog
+                .movies
+                .iter()
+                .find(|t| t.imdb.is_some())
+                .or_else(|| self.catalog.movies.first())
+                .cloned(),
+            WatchKind::Series => self
+                .catalog
+                .series
+                .iter()
+                .find(|t| t.imdb.is_some())
+                .or_else(|| self.catalog.series.first())
+                .cloned(),
+            _ => self
+                .catalog
+                .movies
+                .iter()
+                .chain(self.catalog.series.iter())
+                .find(|t| t.imdb.is_some())
+                .or_else(|| self.catalog.movies.first())
+                .or_else(|| self.catalog.series.first())
+                .cloned(),
+        }
+    }
+
+    fn watch_hero_catalog_item(&self, kind: &WatchKind) -> Option<CatalogBrowseItem> {
+        if self.is_p2p_only_metadata() {
+            return None;
+        }
+        match kind {
+            WatchKind::Movies => self
+                .external_catalog
+                .movie_shelves
+                .first()
+                .and_then(|s| s.raw_items.first())
+                .or_else(|| self.external_catalog.home_movies.first())
+                .cloned(),
+            WatchKind::Series => self
+                .external_catalog
+                .series_shelves
+                .first()
+                .and_then(|s| s.raw_items.first())
+                .or_else(|| self.external_catalog.home_series.first())
+                .cloned(),
+            _ => self
+                .external_catalog
+                .home_movies
+                .first()
+                .or_else(|| self.external_catalog.home_series.first())
+                .or_else(|| {
+                    self.external_catalog
+                        .home_shelves
+                        .first()
+                        .and_then(|s| s.raw_items.first())
+                })
+                .cloned(),
+        }
+    }
+
+    /// Returns the normalized IMDb ID currently featured in the Watch hero for `kind`.
+    pub fn active_watch_hero_imdb(&self, kind: &WatchKind) -> Option<String> {
+        if let Some(tile) = self.watch_hero_local_tile(kind) {
+            return tile.imdb.as_deref().and_then(normalize_imdb_code);
+        }
+        self.watch_hero_catalog_item(kind)
+            .and_then(|item| normalize_imdb_code(&item.imdb_id))
+    }
+
     pub fn render_watch(&self, kind: WatchKind, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_videos = !self.catalog.movies.is_empty()
             || !self.catalog.series.is_empty()
@@ -113,52 +122,25 @@ impl PearTube {
                 .child(self.render_discover_items_section(true, cx))
                 .into_any_element();
         }
-        if has_videos && !matches!(kind, WatchKind::All | WatchKind::Creators) {
+        if has_videos && kind == WatchKind::Clips {
             return self
                 .render_watch_virtual_rows(kind, top_bar, window, cx)
                 .into_any_element();
         }
-        let watch_hero = self.render_watch_cinema_hero(cx);
-        let body: AnyElement = if !has_videos {
+        if kind == WatchKind::Clips {
             let filters = self.render_watch_row_filters(&kind, 0, 0, 0, 0, cx);
-            let p2p_only = self.is_p2p_only_metadata();
-            let movies = if p2p_only {
-                Vec::new()
-            } else {
-                self.external_catalog.home_movies.clone()
-            };
-            let series = if p2p_only {
-                Vec::new()
-            } else {
-                self.external_catalog.home_series.clone()
-            };
-            let show_movies = matches!(kind, WatchKind::All | WatchKind::Movies) && !movies.is_empty();
-            let show_series = matches!(kind, WatchKind::All | WatchKind::Series) && !series.is_empty();
-            v_flex()
+            return column()
+                .pt(px(62.))
+                .pb_24()
                 .gap_6()
+                .child(top_bar)
                 .child(filters)
-                .when(!show_movies && !show_series && !p2p_only && self.external_catalog.home_loading, |col| {
-                    col.child(div().py_12().text_sm().text_color(rgb(DIM)).child("Loading movies & shows…"))
-                })
-                .when(show_movies, |col| {
-                    col.child(self.render_cinema_browse_rail("Trending Movies", "watch-tr-mov", &movies, cx))
-                })
-                .when(show_series, |col| {
-                    col.child(self.render_cinema_browse_rail("Popular TV Shows", "watch-pop-tv", &series, cx))
-                })
-                .when(!show_movies && !show_series && (p2p_only || !self.external_catalog.home_loading), |col| {
-                    col.child(
-                        div()
-                            .py_16()
-                            .text_center()
-                            .text_color(rgb(DIM))
-                            .child("Nothing to watch yet."),
-                    )
-                })
-                .into_any_element()
-        } else {
-            self.render_watch_rows(kind, cx).into_any_element()
-        };
+                .child(div().py_16().text_center().text_color(rgb(DIM)).child("No clips yet."))
+                .into_any_element();
+        }
+
+        let watch_hero = self.render_watch_cinema_hero(&kind, cx);
+        let body = self.render_watch_unified_body(&kind, has_videos, cx);
 
         if let Some(hero) = watch_hero {
             v_flex()
@@ -173,19 +155,9 @@ impl PearTube {
         }
     }
 
-    fn render_watch_cinema_hero(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let p2p_only = self.is_p2p_only_metadata();
+    fn render_watch_cinema_hero(&self, kind: &WatchKind, cx: &mut Context<Self>) -> Option<Div> {
         let (eyebrow, title, year, rating, runtime, synopsis, saved, backdrop, logo, primary_btn, secondary_btn) =
-            if let Some(tile) = self
-                .catalog
-                .movies
-                .iter()
-                .chain(self.catalog.series.iter())
-                .find(|t| t.imdb.is_some())
-                .or_else(|| self.catalog.movies.first())
-                .or_else(|| self.catalog.series.first())
-                .cloned()
-            {
+            if let Some(tile) = self.watch_hero_local_tile(kind) {
                 let bg = self.video_backdrop_image(tile.imdb.as_deref());
                 let logo = self.video_logo_image(tile.imdb.as_deref());
                 let first_e = tile.items.first().map(|i| i.entry.clone());
@@ -218,14 +190,7 @@ impl PearTube {
                     primary,
                     secondary,
                 )
-            } else if !p2p_only
-                && let Some(item) = self
-                    .external_catalog
-                    .home_movies
-                    .first()
-                    .or_else(|| self.external_catalog.home_series.first())
-                    .cloned()
-            {
+            } else if let Some(item) = self.watch_hero_catalog_item(kind) {
                 let bg = self
                     .video_backdrop_image(Some(item.imdb_id.as_str()))
                     .or_else(|| self.discover_thumbs.get(&format!("poster:{}", item.imdb_id)).cloned());
@@ -360,7 +325,9 @@ impl PearTube {
                                                     })
                                                     .when(saved, |r| {
                                                         r.child(
-                                                            div()
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_1p5()
                                                                 .px_2()
                                                                 .py_0p5()
                                                                 .rounded(px(6.))
@@ -370,6 +337,7 @@ impl PearTube {
                                                                 .text_size(px(11.))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(rgb(ACCENT))
+                                                                .child(held_dot(1, 1, false))
                                                                 .child("Saved"),
                                                         )
                                                     }),
@@ -476,7 +444,119 @@ impl PearTube {
             })
     }
 
-    fn render_watch_rows(&self, kind: WatchKind, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_watch_discovery_section(&self, kind: &WatchKind, has_videos: bool, cx: &mut Context<Self>) -> Div {
+        let p2p_only = self.is_p2p_only_metadata();
+        if p2p_only {
+            return if !has_videos {
+                div()
+                    .py_16()
+                    .text_center()
+                    .text_color(rgb(DIM))
+                    .child("Nothing to watch yet.")
+            } else {
+                v_flex()
+            };
+        }
+
+        let genre_media_type: Option<&'static str> = match kind {
+            WatchKind::Movies => Some("movie"),
+            WatchKind::Series => Some("series"),
+            _ => None,
+        };
+        let genre_active = genre_media_type.is_some_and(|mt| {
+            !self.external_catalog.watch_genre.is_empty()
+                && self.external_catalog.watch_genre_media_type == mt
+        });
+
+        let (surface, surface_shelves, surface_loading, id_prefix) = match kind {
+            WatchKind::Movies => (
+                ShelfSurface::Movies,
+                &self.external_catalog.movie_shelves,
+                self.external_catalog.movie_shelves_loading,
+                "watch-mov-shelf",
+            ),
+            WatchKind::Series => (
+                ShelfSurface::Series,
+                &self.external_catalog.series_shelves,
+                self.external_catalog.series_shelves_loading,
+                "watch-ser-shelf",
+            ),
+            _ => (
+                ShelfSurface::Home,
+                &self.external_catalog.home_shelves,
+                self.external_catalog.home_shelves_loading || self.external_catalog.home_loading,
+                "watch-all-shelf",
+            ),
+        };
+
+        let rec_shelves: Vec<_> = self
+            .external_catalog
+            .because_you_watched_shelves
+            .iter()
+            .filter(|s| {
+                !s.visible_items.is_empty()
+                    && genre_media_type.is_none_or(|mt| s.spec.media_type == mt)
+            })
+            .cloned()
+            .collect();
+        let curated_shelves: Vec<_> = surface_shelves
+            .iter()
+            .filter(|s| !s.visible_items.is_empty() || s.loading)
+            .cloned()
+            .collect();
+        let any_shelf_items = !rec_shelves.is_empty()
+            || curated_shelves.iter().any(|s| !s.visible_items.is_empty());
+
+        v_flex()
+            .gap_7()
+            .when_some(genre_media_type, |col, mt| {
+                col.child(self.render_watch_genre_bar(mt, cx))
+            })
+            .when(genre_active, |col| col.child(self.render_watch_genre_grid(cx)))
+            .when(!genre_active, |col| {
+                col.when(!rec_shelves.is_empty(), |c| {
+                    c.children(rec_shelves.iter().map(|shelf| {
+                        self.render_catalog_shelf_rail(
+                            ShelfSurface::Recommendations,
+                            shelf,
+                            "watch-rec-shelf",
+                            cx,
+                        )
+                    }))
+                })
+                .when(!curated_shelves.is_empty(), |c| {
+                    c.children(curated_shelves.iter().map(|shelf| {
+                        self.render_catalog_shelf_rail(surface, shelf, id_prefix, cx)
+                    }))
+                })
+                .when(!any_shelf_items && surface_loading, |c| {
+                    c.child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .py_10()
+                            .child(Spinner::new().small().color(rgb(BRAND).into()))
+                            .child(div().text_sm().text_color(rgb(DIM)).child("Loading movies & shows…")),
+                    )
+                })
+                .when(!any_shelf_items && !surface_loading && !has_videos, |c| {
+                    c.child(
+                        div()
+                            .py_16()
+                            .text_center()
+                            .text_color(rgb(DIM))
+                            .child("Nothing to watch yet."),
+                    )
+                })
+            })
+    }
+
+    fn render_watch_unified_body(
+        &self,
+        kind: &WatchKind,
+        has_videos: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let saved_only = self.watch_saved_only;
         let source_filter = self.watch_source_filter.as_deref();
         let matches_tile = |t: &VideoTile| -> bool {
@@ -491,158 +571,45 @@ impl PearTube {
         let clips: Vec<&VideoTile> = self.catalog.clips.iter().filter(|t| matches_tile(t)).collect();
         let all_count = movies.len() + series.len() + clips.len();
         let keep_watching = self.unfinished_videos();
+        let p2p_only = self.is_p2p_only_metadata();
 
         let mut ms_combined: Vec<&VideoTile> = movies.iter().chain(series.iter()).copied().collect();
         ms_combined.sort_by_key(|a| a.title.to_lowercase());
 
-        let featured_hero = if kind == WatchKind::All {
-            self.render_watch_featured_hero(&keep_watching, &ms_combined, &clips, cx)
-        } else {
-            None
-        };
-
         v_flex()
-            .gap_6()
-            .when_some(featured_hero, |this, hero| this.child(hero))
-            .child(self.render_watch_row_filters(&kind, all_count, movies.len(), series.len(), clips.len(), cx))
-            .when(kind == WatchKind::All && keep_watching.len() > 1, |this| {
-                this.child(self.render_keep_watching_rail(keep_watching, cx))
+            .gap_7()
+            .child(self.render_watch_row_filters(kind, all_count, movies.len(), series.len(), clips.len(), cx))
+            .when(has_videos && *kind == WatchKind::All && !keep_watching.is_empty(), |col| {
+                col.child(self.render_keep_watching_rail(keep_watching, cx))
             })
-            .when(kind == WatchKind::All, |this| {
-                this.when(all_count == 0, |d| {
-                    d.child(div().py_16().text_center().text_color(rgb(DIM)).child("No videos match that filter."))
+            .when(has_videos && *kind == WatchKind::All, |col| {
+                col.when(p2p_only && all_count == 0, |d| {
+                    d.child(div().py_12().text_center().text_color(rgb(DIM)).child("No videos match that filter."))
                 })
                 .when(!ms_combined.is_empty(), |d| {
-                    d.child(self.render_poster_grid("Movies and series", &ms_combined, cx))
+                    d.child(self.render_poster_grid("Your Library", &ms_combined, cx))
                 })
                 .when(!clips.is_empty(), |d| {
                     d.child(self.render_clips_grid("Clips", &clips, cx))
                 })
             })
-            .when(kind == WatchKind::Movies, |this| {
-                if movies.is_empty() {
-                    this.child(div().py_16().text_center().text_color(rgb(DIM)).child("No movies match that filter."))
-                } else {
-                    this.child(self.render_poster_grid("Movies", &movies, cx))
-                }
+            .when(has_videos && *kind == WatchKind::Movies, |col| {
+                col.when(!movies.is_empty(), |d| {
+                    d.child(self.render_poster_grid("Your Movies", &movies, cx))
+                })
+                .when(p2p_only && movies.is_empty(), |d| {
+                    d.child(div().py_12().text_center().text_color(rgb(DIM)).child("No movies match that filter."))
+                })
             })
-            .when(kind == WatchKind::Series, |this| {
-                if series.is_empty() {
-                    this.child(div().py_16().text_center().text_color(rgb(DIM)).child("No series match that filter."))
-                } else {
-                    this.child(self.render_poster_grid("Series", &series, cx))
-                }
+            .when(has_videos && *kind == WatchKind::Series, |col| {
+                col.when(!series.is_empty(), |d| {
+                    d.child(self.render_poster_grid("Your TV Shows", &series, cx))
+                })
+                .when(p2p_only && series.is_empty(), |d| {
+                    d.child(div().py_12().text_center().text_color(rgb(DIM)).child("No series match that filter."))
+                })
             })
-            .when(kind == WatchKind::Clips, |this| {
-                if clips.is_empty() {
-                    this.child(div().py_16().text_center().text_color(rgb(DIM)).child("No clips match that filter."))
-                } else {
-                    this.child(self.render_clips_grid("Clips", &clips, cx))
-                }
-            })
-    }
-
-    fn render_watch_featured_hero(
-        &self,
-        keep_watching: &[ResumeVideo],
-        ms_combined: &[&VideoTile],
-        clips: &[&VideoTile],
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let resume = keep_watching.first();
-        let tile = if let Some(r) = resume {
-            self.catalog
-                .movies
-                .iter()
-                .chain(self.catalog.series.iter())
-                .chain(self.catalog.clips.iter())
-                .find(|t| t.items.iter().any(|i| i.entry.key == r.entry.key || i.entry.id == r.entry.id))
-                .cloned()
-        } else {
-            ms_combined
-                .iter()
-                .copied()
-                .find(|t| t.saved > 0)
-                .or_else(|| ms_combined.first().copied())
-                .or_else(|| clips.iter().copied().find(|t| t.saved > 0))
-                .or_else(|| clips.first().copied())
-                .cloned()
-        };
-
-        let hero_imdb = tile.as_ref().and_then(|t| t.imdb.as_deref());
-        let hero_backdrop = self.video_backdrop_image(hero_imdb);
-        let (eyebrow, title, facts, saved_counts, state_txt, ratio, primary_play, details_key) =
-            featured_hero_data(resume, tile)?;
-
-        let hue_deg = sleeve_hash(&title) % 360;
-        let title_px = if title.chars().count() > 26 { 28. } else { 40. };
-        let display_title = title.to_uppercase();
-
-        Some(
-            hero_surface_with_backdrop(hue_deg, true, hero_backdrop)
-                .w_full()
-                .min_h(px(300.))
-                .p_7()
-                .justify_end()
-                .child(
-                    v_flex()
-                        .relative()
-                        .w_full()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(hsla(0., 0., 1., 0.80))
-                                .child(eyebrow),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(640.))
-                                .text_size(px(title_px))
-                                .line_height(relative(0.96))
-                                .font_weight(FontWeight::EXTRA_BOLD)
-                                .text_color(rgb(0xffffff))
-                                .child(display_title),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_2p5()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(hsla(0., 0., 1., 0.90))
-                                .child(facts)
-                                .child(held_dot(saved_counts.0, saved_counts.1, saved_counts.2))
-                                .child(state_txt),
-                        )
-                        .when_some(ratio, |col, r| col.child(hero_progress_bar(r)))
-                        .child(
-                            h_flex()
-                                .pt_1()
-                                .gap_2p5()
-                                .flex_wrap()
-                                .when_some(primary_play, |row, (entry, pos, is_resume)| {
-                                    let lbl = if is_resume { "Continue" } else { "Play" };
-                                    row.child(
-                                        hero_primary_btn("watch-hero-play", Some(Lucide::Play), lbl)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.activate_entry(entry.clone(), pos, window, cx);
-                                            })),
-                                    )
-                                })
-                                .when_some(details_key, |row, tk| {
-                                    row.child(
-                                        hero_secondary_btn("watch-hero-details", None, "Details")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_detail(DetailView::Title(tk.clone()), cx);
-                                            })),
-                                    )
-                                }),
-                        ),
-                ),
-        )
+            .child(self.render_watch_discovery_section(kind, has_videos, cx))
     }
 
     #[allow(clippy::too_many_arguments)]

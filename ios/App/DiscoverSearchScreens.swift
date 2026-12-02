@@ -198,38 +198,57 @@ struct DiscoverScreen: View {
     }
 
     private var cinemaCatalogSection: some View {
-        let items = catalogTab == "series" ? model.catalogSeries : model.catalogMovies
-        return VStack(alignment: .leading, spacing: 12) {
+        let isSeries = catalogTab == "series"
+        let shelves = isSeries ? model.watchSeriesShelves : model.watchMovieShelves
+        let fallbackItems = isSeries ? model.catalogSeries : model.catalogMovies
+        return VStack(alignment: .leading, spacing: 16) {
             PTSectionHeader(
                 title: "Movies & TV",
                 actionTitle: model.catalogBusy ? nil : "Refresh",
                 actionIdentifier: "discover.catalog.refresh",
                 action: model.catalogBusy ? nil : {
-                    Task { await model.loadCatalogShelves(force: true) }
+                    Task {
+                        await model.loadWatchCatalogShelves(type: catalogTab, force: true)
+                    }
                 }
             )
 
             HStack(spacing: 8) {
                 PTChipButton(
                     title: "Movies",
-                    count: model.catalogMovies.isEmpty ? nil : model.catalogMovies.count,
+                    count: model.watchMovieShelves.isEmpty ? (model.catalogMovies.isEmpty ? nil : model.catalogMovies.count) : model.watchMovieShelves.count,
                     selected: catalogTab == "movie",
                     identifier: "discover.catalog.movies"
                 ) {
                     catalogTab = "movie"
+                    Task { await model.loadWatchCatalogShelves(type: "movie", force: false) }
                 }
                 PTChipButton(
                     title: "TV Shows",
-                    count: model.catalogSeries.isEmpty ? nil : model.catalogSeries.count,
+                    count: model.watchSeriesShelves.isEmpty ? (model.catalogSeries.isEmpty ? nil : model.catalogSeries.count) : model.watchSeriesShelves.count,
                     selected: catalogTab == "series",
                     identifier: "discover.catalog.series"
                 ) {
                     catalogTab = "series"
+                    Task { await model.loadWatchCatalogShelves(type: "series", force: false) }
                 }
                 Spacer(minLength: 0)
             }
 
-            if model.catalogBusy && items.isEmpty {
+            if !shelves.isEmpty {
+                VStack(alignment: .leading, spacing: 22) {
+                    ForEach(shelves) { shelf in
+                        CatalogShelfRowView(
+                            shelf: shelf,
+                            model: model,
+                            horizontalPadding: 0,
+                            posterWidth: 128,
+                            onLoadMore: { model.loadMoreWatchCatalogShelf(type: catalogTab, shelfId: shelf.id) },
+                            onNavigate: onNavigate
+                        )
+                    }
+                }
+            } else if model.catalogBusy && fallbackItems.isEmpty {
                 HStack(spacing: 10) {
                     ProgressView().tint(PTColor.brand)
                     Text("Loading catalog…")
@@ -237,20 +256,24 @@ struct DiscoverScreen: View {
                         .foregroundStyle(PTColor.dim)
                 }
                 .padding(.vertical, 12)
-            } else if items.isEmpty {
+            } else if fallbackItems.isEmpty {
                 Text(model.catalogError ?? "No catalog titles available right now.")
                     .font(.subheadline)
                     .foregroundStyle(PTColor.dim)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
-                        ForEach(items.prefix(24)) { item in
+                        ForEach(fallbackItems.prefix(24)) { item in
                             CatalogPosterCard(item: item, model: model, width: 128, onNavigate: onNavigate)
                         }
                     }
                     .padding(.vertical, 2)
                 }
             }
+        }
+        .task(id: "\(model.apiBaseURL?.absoluteString ?? "")|\(catalogTab)") {
+            guard model.apiBaseURL != nil else { return }
+            await model.loadWatchCatalogShelves(type: catalogTab, force: false)
         }
     }
 

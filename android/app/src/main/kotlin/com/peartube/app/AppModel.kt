@@ -19,6 +19,12 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.AtomicFile
 import androidx.fragment.app.FragmentActivity
+import com.peartube.shared.BecauseYouWatchedLogic
+import com.peartube.shared.CatalogShelf
+import com.peartube.shared.CatalogShelfLogic
+import com.peartube.shared.CatalogShelfSpec
+import com.peartube.shared.RecentWatchEntry
+import com.peartube.shared.RecentWatchStoreLogic
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -572,6 +578,13 @@ sealed interface Screen {
         val name: String = "",
         val creatorId: String = "",
     ) : Screen
+    data class CatalogShelfBrowse(
+        val shelfId: String,
+        val title: String,
+        val type: String,
+        val list: String = "top",
+        val genre: String = "",
+    ) : Screen
     data object MusicPlayerFull : Screen
     data object LikedSongs : Screen
     data object Network : Screen
@@ -705,6 +718,20 @@ data class CatalogSearchState(
     val totalCount: Int get() = movies.size + series.size
     val allItems: List<CatalogBrowseItem> get() = movies + series
 }
+
+data class CatalogShelfBrowseState(
+    val shelfId: String = "",
+    val title: String = "",
+    val type: String = "movie",
+    val list: String = "top",
+    val genre: String = "",
+    val items: List<CatalogBrowseItem> = emptyList(),
+    val busy: Boolean = false,
+    val loadingMore: Boolean = false,
+    val hasMore: Boolean = true,
+    val nextSkip: Int = 0,
+    val error: String? = null,
+)
 
 /** The app's state. Lives with the process, so it outlasts the activity. */
 class AppModel(private val app: Application) {
@@ -925,6 +952,47 @@ class AppModel(private val app: Application) {
     val activeExternalPlayback = MutableStateFlow<ActiveExternalPlayback?>(null)
     val externalSaveBusy = MutableStateFlow(false)
     val catalogSearch = MutableStateFlow(CatalogSearchState())
+
+    // Curated catalog discovery shelves, genre filtering, shelf browse, and unified recently watched
+    private val _homeCatalogShelves = MutableStateFlow<List<CatalogShelf>>(emptyList())
+    val homeCatalogShelves: StateFlow<List<CatalogShelf>> = _homeCatalogShelves.asStateFlow()
+    private val _watchMovieShelves = MutableStateFlow<List<CatalogShelf>>(emptyList())
+    val watchMovieShelves: StateFlow<List<CatalogShelf>> = _watchMovieShelves.asStateFlow()
+    private val _watchSeriesShelves = MutableStateFlow<List<CatalogShelf>>(emptyList())
+    val watchSeriesShelves: StateFlow<List<CatalogShelf>> = _watchSeriesShelves.asStateFlow()
+    private val _becauseYouWatchedShelves = MutableStateFlow<List<CatalogShelf>>(emptyList())
+    val becauseYouWatchedShelves: StateFlow<List<CatalogShelf>> = _becauseYouWatchedShelves.asStateFlow()
+    private val _recentWatches = MutableStateFlow<List<RecentWatchEntry>>(emptyList())
+    val recentWatches: StateFlow<List<RecentWatchEntry>> = _recentWatches.asStateFlow()
+    private val _watchCatalogGenre = MutableStateFlow("")
+    val watchCatalogGenre: StateFlow<String> = _watchCatalogGenre.asStateFlow()
+    private val _watchCatalogGridItems = MutableStateFlow<List<CatalogBrowseItem>>(emptyList())
+    val watchCatalogGridItems: StateFlow<List<CatalogBrowseItem>> = _watchCatalogGridItems.asStateFlow()
+    private val _watchCatalogGridBusy = MutableStateFlow(false)
+    val watchCatalogGridBusy: StateFlow<Boolean> = _watchCatalogGridBusy.asStateFlow()
+    private val _watchCatalogGridLoadingMore = MutableStateFlow(false)
+    val watchCatalogGridLoadingMore: StateFlow<Boolean> = _watchCatalogGridLoadingMore.asStateFlow()
+    private val _watchCatalogGridHasMore = MutableStateFlow(true)
+    val watchCatalogGridHasMore: StateFlow<Boolean> = _watchCatalogGridHasMore.asStateFlow()
+    private val _catalogShelfBrowse = MutableStateFlow(CatalogShelfBrowseState())
+    val catalogShelfBrowse: StateFlow<CatalogShelfBrowseState> = _catalogShelfBrowse.asStateFlow()
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val recentWatchIo = Dispatchers.IO.limitedParallelism(1)
+    private val recentWatchesFile = AtomicFile(File(dataDir, "recent-watches.json"))
+    private val recentWatchWrites = Channel<List<RecentWatchEntry>>(Channel.CONFLATED)
+    private val enrichedGenreImdbIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private var homeCatalogShelvesJob: Job? = null
+    private var watchMovieShelvesJob: Job? = null
+    private var watchSeriesShelvesJob: Job? = null
+    private var becauseYouWatchedJob: Job? = null
+    private var watchCatalogGridJob: Job? = null
+    private var watchCatalogGridMoreJob: Job? = null
+    private var catalogShelfBrowseJob: Job? = null
+    private var catalogShelfBrowseMoreJob: Job? = null
+    private var watchCatalogGridType: String = "movie"
+    private var watchCatalogGridNextSkip: Int = 0
+    private var lastRecentWatchPersistAt: Long = 0L
 
     // Hoisted video player session (persists across Fullscreen <-> Mini <-> OS PiP)
     val activeVideo = MutableStateFlow<ActiveVideo?>(null)
@@ -1280,12 +1348,16 @@ class AppModel(private val app: Application) {
                 if (!settings.value.privateRouting && cinemaDiscoverData.value == null && !cinemaDiscoverLoading.value) {
                     loadCinemaDiscover(cinemaDiscoverGenre.value)
                 }
+                refreshHomeCatalogShelves(force = false)
+                refreshBecauseYouWatchedShelves(force = false)
             }
             Room.Watch -> {
                 loadDiscoverCreators(autoLoadFeed = discoverActiveTopic.value == null)
                 if (!settings.value.privateRouting && cinemaDiscoverData.value == null && !cinemaDiscoverLoading.value) {
                     loadCinemaDiscover(cinemaDiscoverGenre.value)
                 }
+                refreshHomeCatalogShelves(force = false)
+                refreshBecauseYouWatchedShelves(force = false)
                 loadFeaturedCreatorsIfNeeded()
             }
             Room.Listen -> {
@@ -1403,6 +1475,9 @@ class AppModel(private val app: Application) {
         setPlayerActive(true)
         applyBackgroundPolicy()
         prewarmNextInVideoQueue()
+        if (!isRecovery && externalPlayback == null) {
+            recordLocalVideoWatch(entry, positionMs = startPositionMs ?: 0L, durationMs = 0L)
+        }
     }
 
     fun minimizeVideo() {
@@ -1627,6 +1702,7 @@ class AppModel(private val app: Application) {
             if (!vaulted) {
                 historyWrites.trySend(watchHistory.value)
             }
+            updateRecentWatchProgress(entry, positionMs, durationMs ?: 0L, forcePersist = forceSync)
         }
         markOnboardingCompleted()
         val lastSynced = lastWatchSyncAt[entry.key] ?: 0L
@@ -3583,6 +3659,22 @@ class AppModel(private val app: Application) {
         ExternalDiscoveryApi.onAlbumArtRemembered = { artist, album, url ->
             syncAlbumArtToAccount(artist, album, url)
         }
+        scope.launch(recentWatchIo) {
+            if (!(vaultStatus.value.configured && vaultStatus.value.locked)) {
+                val loaded = loadRecentWatchesFromDisk()
+                if (loaded.isNotEmpty()) {
+                    withContext(Dispatchers.Main.immediate) {
+                        if (!(vaultStatus.value.configured && vaultStatus.value.locked) && _recentWatches.value.isEmpty()) {
+                            _recentWatches.value = loaded
+                        }
+                    }
+                }
+            }
+            for (items in recentWatchWrites) {
+                if (vaultStatus.value.configured || vaultStatus.value.locked) continue
+                saveRecentWatchesToDisk(items)
+            }
+        }
         scope.launch(Dispatchers.IO) {
             for (history in historyWrites) {
                 if (vaultStatus.value.configured) continue
@@ -3681,6 +3773,9 @@ class AppModel(private val app: Application) {
                     refreshSoulseekSettings()
                     refreshMetaSources()
                     loadExternalConfig()
+                    refreshHomeCatalogShelves(force = false)
+                    refreshBecauseYouWatchedShelves(force = false)
+                    enrichMissingRecentWatchGenres()
                     if (currentRoom.value == Room.Discover) {
                         loadDiscoverCreators(autoLoadFeed = discoverActiveTopic.value == null)
                     }
@@ -3813,6 +3908,7 @@ class AppModel(private val app: Application) {
         lastLoadedApiUrl = null
         if (privacyChanged) {
             cinemaDiscoverCache.clear()
+            resetCatalogShelvesForPrivacy()
         }
         syncLocalMetaConfig()
         entries.value = emptyList()
@@ -4806,11 +4902,15 @@ class AppModel(private val app: Application) {
         watchHistory.value = emptyMap()
         visitedShelves.value = emptyList()
         discoverCreators.value = emptyList()
+        _recentWatches.value = emptyList()
+        _becauseYouWatchedShelves.value = emptyList()
+        becauseYouWatchedJob?.cancel()
     }
 
     private fun hasLegacyPlaintextPersonalFiles(): Boolean {
         if (File(dataDir, "watch-history.json").exists()) return true
         if (File(dataDir, "visited-shelves.json").exists()) return true
+        if (File(dataDir, "recent-watches.json").exists()) return true
         val onDisk = Settings.load(dataDir)
         return onDisk != onDisk.forDisk(vaultConfigured = true)
     }
@@ -4876,6 +4976,8 @@ class AppModel(private val app: Application) {
                 runCatching { File(dataDir, "watch-history.json").delete() }
                 runCatching { visitedShelvesFile.delete() }
                 runCatching { File(dataDir, "visited-shelves.json").delete() }
+                runCatching { recentWatchesFile.delete() }
+                runCatching { File(dataDir, "recent-watches.json").delete() }
                 runCatching { saveSettingsToDisk(scrubbedInMemory, vaultConfigured = true) }
             }
         } finally {
@@ -5763,8 +5865,13 @@ class AppModel(private val app: Application) {
                     metaError.value = null
                     if (prevP2p != loaded.p2pOnlyMetadata) {
                         cinemaDiscoverCache.clear()
+                        resetCatalogShelvesForPrivacy()
                     }
                     syncLocalMetaConfig()
+                    if (!catalogShelvesBlockedByPrivacy()) {
+                        refreshHomeCatalogShelves(force = false)
+                        refreshBecauseYouWatchedShelves(force = false)
+                    }
                 }
                 .onFailure { err ->
                     metaError.value = err.message
@@ -5789,7 +5896,12 @@ class AppModel(private val app: Application) {
                     metaBusy.value = false
                     metaMessage.value = "Added P2P metadata source."
                     cinemaDiscoverCache.clear()
+                    resetCatalogShelvesForPrivacy()
                     syncLocalMetaConfig()
+                    if (!catalogShelvesBlockedByPrivacy()) {
+                        refreshHomeCatalogShelves(force = true)
+                        refreshBecauseYouWatchedShelves(force = true)
+                    }
                 }
                 .onFailure { err ->
                     metaBusy.value = false
@@ -5812,7 +5924,12 @@ class AppModel(private val app: Application) {
                     metaBusy.value = false
                     metaMessage.value = "Removed metadata source."
                     cinemaDiscoverCache.clear()
+                    resetCatalogShelvesForPrivacy()
                     syncLocalMetaConfig()
+                    if (!catalogShelvesBlockedByPrivacy()) {
+                        refreshHomeCatalogShelves(force = true)
+                        refreshBecauseYouWatchedShelves(force = true)
+                    }
                 }
                 .onFailure { err ->
                     metaBusy.value = false
@@ -5837,7 +5954,12 @@ class AppModel(private val app: Application) {
                         "Fallback metadata lookups allowed."
                     }
                     cinemaDiscoverCache.clear()
+                    resetCatalogShelvesForPrivacy()
                     syncLocalMetaConfig()
+                    if (!catalogShelvesBlockedByPrivacy()) {
+                        refreshHomeCatalogShelves(force = true)
+                        refreshBecauseYouWatchedShelves(force = true)
+                    }
                 }
                 .onFailure { err ->
                     metaBusy.value = false
@@ -6246,6 +6368,7 @@ class AppModel(private val app: Application) {
         startMs: Long = 0L,
     ) {
         val (selectedEntry, session) = resolveExternalVideoSelection(watch, qualityId) ?: return
+        recordExternalVideoWatch(watch, positionMs = startMs)
         val receiver = cast.value.session?.receiverId ?: selectedCastReceiver.value?.id
         if (receiver != null && selectedEntry.streamUrl.isNotBlank()) {
             castEntryToReceiver(receiver, selectedEntry, startMs)
@@ -8509,6 +8632,19 @@ class AppModel(private val app: Application) {
             retryAttempt = 0,
             fallbackAttempt = fallbackAttempt,
         )
+        if (!isRecovery) {
+            recordCatalogStreamWatch(
+                canonicalId = canonicalId,
+                imdbId = fallbackImdbId,
+                title = fallbackTitle.trim().ifBlank { cleanTitle },
+                year = fallbackYear,
+                mediaType = session.mediaType,
+                season = season,
+                episode = episode,
+                source = result.provider,
+                positionMs = startPositionMs ?: 0L,
+            )
+        }
         if (!isRecovery && !preserveMode) {
             val receiver = cast.value.session?.receiverId ?: selectedCastReceiver.value?.id
             if (receiver != null && entry.streamUrl.isNotBlank()) {
@@ -8544,6 +8680,856 @@ class AppModel(private val app: Application) {
             "$base:s%02de%02d".format(Locale.ROOT, season, episode)
         } else {
             base
+        }
+    }
+
+    // ---- Curated Catalog Shelves, Genre Filtering, Shelf Browse & Recently Watched ----
+
+    private val isP2pOnlyMetadata: Boolean
+        get() = settings.value.p2pOnlyMetadata || _metaSourcesState.value.p2pOnlyMetadata
+
+    private fun catalogShelvesBlockedByPrivacy(): Boolean {
+        val hasP2pMetaSources = _metaSourcesState.value.sources.isNotEmpty() || settings.value.metaSources.isNotEmpty()
+        if (settings.value.privateRouting && !hasP2pMetaSources) return true
+        if (isP2pOnlyMetadata && !hasP2pMetaSources) return true
+        return false
+    }
+
+    private fun resetCatalogShelvesForPrivacy() {
+        homeCatalogShelvesJob?.cancel()
+        watchMovieShelvesJob?.cancel()
+        watchSeriesShelvesJob?.cancel()
+        becauseYouWatchedJob?.cancel()
+        watchCatalogGridJob?.cancel()
+        watchCatalogGridMoreJob?.cancel()
+        catalogShelfBrowseJob?.cancel()
+        catalogShelfBrowseMoreJob?.cancel()
+        _homeCatalogShelves.value = emptyList()
+        _watchMovieShelves.value = emptyList()
+        _watchSeriesShelves.value = emptyList()
+        _becauseYouWatchedShelves.value = emptyList()
+        _watchCatalogGridItems.value = emptyList()
+        _watchCatalogGridBusy.value = false
+        _watchCatalogGridLoadingMore.value = false
+    }
+
+    private fun loadRecentWatchesFromDisk(): List<RecentWatchEntry> = runCatching {
+        if (!File(dataDir, "recent-watches.json").exists()) return emptyList()
+        val raw = recentWatchesFile.openRead().bufferedReader().use { it.readText() }
+        RecentWatchStoreLogic.fromJsonString(raw)
+    }.getOrDefault(emptyList())
+
+    private fun saveRecentWatchesToDisk(items: List<RecentWatchEntry>) {
+        var stream: java.io.FileOutputStream? = null
+        try {
+            stream = recentWatchesFile.startWrite()
+            stream.write(RecentWatchStoreLogic.toJsonString(items).toByteArray(Charsets.UTF_8))
+            recentWatchesFile.finishWrite(stream)
+        } catch (_: Exception) {
+            stream?.let(recentWatchesFile::failWrite)
+        }
+    }
+
+    private fun persistRecentWatchesAsync(items: List<RecentWatchEntry>) {
+        if (vaultStatus.value.configured || vaultStatus.value.locked) return
+        recentWatchWrites.trySend(items)
+    }
+
+    private fun lookupCachedCatalogMetadata(normImdb: String): Triple<List<String>, String, String> {
+        if (normImdb.isEmpty()) return Triple(emptyList(), "", "")
+        val detail = cinemaDetailItem.value
+        if (detail != null && BecauseYouWatchedLogic.normalizeImdbId(detail.imdbId) == normImdb) {
+            return Triple(detail.genres, detail.backdropUrl, detail.posterUrl)
+        }
+        val pools = listOf(
+            _homeCatalogShelves.value.flatMap { it.items },
+            _watchMovieShelves.value.flatMap { it.items },
+            _watchSeriesShelves.value.flatMap { it.items },
+            _becauseYouWatchedShelves.value.flatMap { it.items },
+            _watchCatalogGridItems.value,
+            _catalogShelfBrowse.value.items,
+            catalogSearch.value.allItems,
+        )
+        for (pool in pools) {
+            val hit = pool.firstOrNull { BecauseYouWatchedLogic.normalizeImdbId(it.imdbId) == normImdb }
+            if (hit != null) {
+                return Triple(hit.genres, hit.backdrop, hit.poster)
+            }
+        }
+        val discoverPool = cinemaDiscoverData.value?.let { it.movies + it.series }.orEmpty()
+        val discHit = discoverPool.firstOrNull { BecauseYouWatchedLogic.normalizeImdbId(it.imdbId) == normImdb }
+        if (discHit != null) {
+            return Triple(discHit.genres, discHit.backdropUrl, discHit.posterUrl)
+        }
+        return Triple(emptyList(), "", "")
+    }
+
+    private fun upsertRecentWatchEntry(entry: RecentWatchEntry, persistNow: Boolean = true) {
+        if (vaultStatus.value.configured && vaultStatus.value.locked) return
+        val prevBywIds = _becauseYouWatchedShelves.value.map { it.id }
+        val updated = RecentWatchStoreLogic.upsert(_recentWatches.value, entry)
+        _recentWatches.value = updated
+        if (persistNow) {
+            lastRecentWatchPersistAt = System.currentTimeMillis()
+            persistRecentWatchesAsync(updated)
+        }
+        val normImdb = BecauseYouWatchedLogic.normalizeImdbId(entry.imdbId)
+        val mergedEntry = updated.firstOrNull { it.id == entry.id }
+        if (normImdb.isNotEmpty() && mergedEntry != null) {
+            if (mergedEntry.genres.isEmpty()) {
+                lazyEnrichGenresForImdb(normImdb, mergedEntry.mediaType)
+            } else {
+                val desiredIds = buildBecauseYouWatchedSpecs(updated).map { it.id }
+                if (desiredIds != prevBywIds) {
+                    refreshBecauseYouWatchedShelves(force = true)
+                }
+            }
+        }
+    }
+
+    private fun recordLocalVideoWatch(entry: Entry, positionMs: Long, durationMs: Long) {
+        val tile = catalog.value.videos.firstOrNull { t -> t.items.any { it.entry.key == entry.key } }
+        val rawImdb = tile?.imdb?.takeIf { it.isNotBlank() } ?: extractImdbId(entry.id).orEmpty()
+        val normImdb = BecauseYouWatchedLogic.normalizeImdbId(rawImdb)
+        val mediaType = when {
+            tile?.kind == LibraryKind.Series || entry.season != null || entry.episode != null -> "series"
+            tile?.kind == LibraryKind.Clip -> "clip"
+            else -> "movie"
+        }
+        val watchId = when {
+            normImdb.isNotEmpty() -> "imdb:$normImdb"
+            tile != null -> "lib:${tile.key}"
+            else -> "lib:${entry.key}"
+        }
+        val baseTitle = BecauseYouWatchedLogic.stripEpisodeSuffix(
+            tile?.title?.ifBlank { entry.baseTitle }?.ifBlank { entry.title }
+                ?: entry.baseTitle.ifBlank { entry.title },
+        )
+        val subtitle = when {
+            entry.season != null && entry.episode != null -> "S%02dE%02d".format(Locale.ROOT, entry.season, entry.episode)
+            !tile?.year.isNullOrBlank() -> tile?.year.orEmpty()
+            !entry.year.isNullOrBlank() -> entry.year.orEmpty()
+            else -> ""
+        }
+        val (cachedGenres, cachedBackdrop, cachedPoster) = lookupCachedCatalogMetadata(normImdb)
+        val backdrop = cachedBackdrop.ifBlank { if (normImdb.isNotEmpty()) imdbBackdropUrl(normImdb).orEmpty() else "" }
+        val poster = cachedPoster.ifBlank { if (normImdb.isNotEmpty()) imdbPosterUrl(normImdb).orEmpty() else "" }
+        upsertRecentWatchEntry(
+            RecentWatchEntry(
+                id = watchId,
+                kind = "library",
+                title = baseTitle,
+                subtitle = subtitle,
+                imdbId = normImdb,
+                mediaType = mediaType,
+                entryKey = entry.key,
+                source = entry.source,
+                backdropUrl = backdrop,
+                thumbnailUrl = poster,
+                year = tile?.year?.toIntOrNull() ?: entry.year?.toIntOrNull(),
+                season = entry.season,
+                episode = entry.episode,
+                genres = cachedGenres,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                watchedAtMs = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    private fun recordCatalogStreamWatch(
+        canonicalId: String,
+        imdbId: String,
+        title: String,
+        year: Int?,
+        mediaType: String,
+        season: Int?,
+        episode: Int?,
+        source: String,
+        positionMs: Long,
+    ) {
+        val rawImdb = imdbId.trim().ifBlank { extractImdbId(canonicalId).orEmpty() }
+        val normImdb = BecauseYouWatchedLogic.normalizeImdbId(rawImdb)
+        val resolvedType = mediaType.trim().lowercase(Locale.ROOT).ifBlank {
+            if (season != null || episode != null) "series" else "movie"
+        }
+        val watchId = if (normImdb.isNotEmpty()) "imdb:$normImdb" else "cat:${canonicalId.ifBlank { title.lowercase(Locale.ROOT) }}"
+        val baseTitle = BecauseYouWatchedLogic.stripEpisodeSuffix(title)
+        val subtitle = when {
+            season != null && episode != null -> "S%02dE%02d".format(Locale.ROOT, season, episode)
+            year != null && year > 0 -> year.toString()
+            else -> source.trim()
+        }
+        val (cachedGenres, cachedBackdrop, cachedPoster) = lookupCachedCatalogMetadata(normImdb)
+        val backdrop = cachedBackdrop.ifBlank { if (normImdb.isNotEmpty()) imdbBackdropUrl(normImdb).orEmpty() else "" }
+        val poster = cachedPoster.ifBlank { if (normImdb.isNotEmpty()) imdbPosterUrl(normImdb).orEmpty() else "" }
+        upsertRecentWatchEntry(
+            RecentWatchEntry(
+                id = watchId,
+                kind = "catalog",
+                title = baseTitle,
+                subtitle = subtitle,
+                imdbId = normImdb,
+                mediaType = resolvedType,
+                source = source.trim(),
+                backdropUrl = backdrop,
+                thumbnailUrl = poster,
+                year = year,
+                season = season,
+                episode = episode,
+                genres = cachedGenres,
+                positionMs = positionMs,
+                durationMs = 0L,
+                watchedAtMs = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    private fun recordExternalVideoWatch(watch: DiscoverWatchResult, positionMs: Long) {
+        val cleanUrl = watch.webpageUrl.trim()
+        val watchId = if (cleanUrl.isNotEmpty()) {
+            "extvid:${cleanUrl.lowercase(Locale.ROOT)}"
+        } else {
+            "extvid:${watch.id.ifBlank { watch.title.lowercase(Locale.ROOT) }}"
+        }
+        val durationMs = (watch.duration ?: 0L).coerceAtLeast(0L) * 1_000L
+        upsertRecentWatchEntry(
+            RecentWatchEntry(
+                id = watchId,
+                kind = "external_video",
+                title = watch.title.trim().ifBlank { "Video" },
+                subtitle = watch.creator.displayName.trim().ifBlank { watch.source.trim() },
+                mediaType = "video",
+                externalUrl = cleanUrl,
+                source = watch.source.trim(),
+                thumbnailUrl = watch.thumbnail.trim(),
+                positionMs = positionMs.coerceAtLeast(0L),
+                durationMs = durationMs,
+                watchedAtMs = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    private fun updateRecentWatchProgress(
+        entry: Entry,
+        positionMs: Long,
+        durationMs: Long,
+        forcePersist: Boolean,
+    ) {
+        val current = _recentWatches.value
+        if (current.isEmpty()) return
+        val ext = activeExternalPlayback.value
+        val targetId = when {
+            ext != null && ext.isDiscoverVideo -> "extvid:${ext.discoverUrl.trim().lowercase(Locale.ROOT)}"
+            ext != null -> {
+                val normImdb = BecauseYouWatchedLogic.normalizeImdbId(ext.imdbId.ifBlank { extractImdbId(ext.id).orEmpty() })
+                if (normImdb.isNotEmpty()) "imdb:$normImdb" else "cat:${ext.id}"
+            }
+            else -> {
+                val tile = catalog.value.videos.firstOrNull { t -> t.items.any { it.entry.key == entry.key } }
+                val normImdb = BecauseYouWatchedLogic.normalizeImdbId(tile?.imdb.orEmpty().ifBlank { extractImdbId(entry.id).orEmpty() })
+                when {
+                    normImdb.isNotEmpty() -> "imdb:$normImdb"
+                    tile != null -> "lib:${tile.key}"
+                    else -> "lib:${entry.key}"
+                }
+            }
+        }
+        val existing = current.firstOrNull { it.id == targetId || (entry.key.isNotBlank() && it.entryKey == entry.key) }
+            ?: return
+        val now = System.currentTimeMillis()
+        val updated = RecentWatchStoreLogic.upsert(
+            current,
+            existing.copy(
+                positionMs = positionMs.coerceAtLeast(0L),
+                durationMs = if (durationMs > 0L) durationMs else existing.durationMs,
+                watchedAtMs = now,
+            ),
+        )
+        _recentWatches.value = updated
+        if (forcePersist || now - lastRecentWatchPersistAt >= 8_000L) {
+            lastRecentWatchPersistAt = now
+            persistRecentWatchesAsync(updated)
+        }
+    }
+
+    private fun enrichMissingRecentWatchGenres() {
+        if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) return
+        _recentWatches.value.take(12).forEach { entry ->
+            val normImdb = BecauseYouWatchedLogic.normalizeImdbId(entry.imdbId)
+            if (normImdb.isNotEmpty() && entry.genres.isEmpty()) {
+                lazyEnrichGenresForImdb(normImdb, entry.mediaType)
+            }
+        }
+    }
+
+    private fun lazyEnrichGenresForImdb(normImdb: String, mediaType: String) {
+        if (normImdb.isEmpty() || catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) return
+        if (!enrichedGenreImdbIds.add(normImdb)) return
+        scope.launch(Dispatchers.IO) {
+            val detail = loopbackApi.getCatalogTitle(normImdb, type = mediaType).getOrNull()
+            val fetchedGenres = detail?.genres?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+            if (fetchedGenres.isEmpty()) return@launch
+            withContext(Dispatchers.Main.immediate) {
+                if (vaultStatus.value.configured && vaultStatus.value.locked) return@withContext
+                val current = _recentWatches.value
+                var changed = false
+                val updated = current.map { item ->
+                    if (BecauseYouWatchedLogic.normalizeImdbId(item.imdbId) == normImdb && item.genres.isEmpty()) {
+                        changed = true
+                        item.copy(
+                            genres = fetchedGenres,
+                            backdropUrl = item.backdropUrl.ifBlank { detail?.backdrop.orEmpty() },
+                            thumbnailUrl = item.thumbnailUrl.ifBlank { detail?.poster.orEmpty() },
+                        )
+                    } else {
+                        item
+                    }
+                }
+                if (changed) {
+                    _recentWatches.value = updated
+                    persistRecentWatchesAsync(updated)
+                    refreshBecauseYouWatchedShelves(force = true)
+                }
+            }
+        }
+    }
+
+    fun removeRecentWatch(id: String) {
+        val updated = RecentWatchStoreLogic.remove(_recentWatches.value, id)
+        _recentWatches.value = updated
+        persistRecentWatchesAsync(updated)
+        refreshBecauseYouWatchedShelves(force = true)
+    }
+
+    fun openRecentWatch(entry: RecentWatchEntry) {
+        when (entry.kind) {
+            "external_video" -> {
+                if (entry.externalUrl.isNotBlank()) {
+                    openExternalVideo(url = entry.externalUrl, source = entry.source, title = entry.title)
+                }
+            }
+            "library" -> {
+                val localEntry = entry.entryKey.takeIf { it.isNotBlank() }?.let { k ->
+                    entries.value.firstOrNull { it.key == k }
+                }
+                val tile = catalog.value.videos.firstOrNull { t ->
+                    (entry.entryKey.isNotBlank() && t.items.any { it.entry.key == entry.entryKey }) ||
+                        (entry.imdbId.isNotBlank() && BecauseYouWatchedLogic.normalizeImdbId(t.imdb.orEmpty()) == BecauseYouWatchedLogic.normalizeImdbId(entry.imdbId))
+                }
+                val resumeMs = RecentWatchStoreLogic.resumePositionMs(entry).takeIf { it > 0L }
+                when {
+                    localEntry != null -> playEntryOrCascade(localEntry, tile = tile, startPositionMs = resumeMs)
+                    tile != null -> pushScreen(Screen.TitleDetail(tile.key))
+                    entry.imdbId.isNotBlank() -> openRecentWatchCinemaDetail(entry)
+                }
+            }
+            else -> {
+                if (entry.imdbId.isNotBlank()) {
+                    openRecentWatchCinemaDetail(entry)
+                } else if (entry.externalUrl.isNotBlank()) {
+                    openExternalVideo(url = entry.externalUrl, source = entry.source, title = entry.title)
+                }
+            }
+        }
+    }
+
+    private fun openRecentWatchCinemaDetail(entry: RecentWatchEntry) {
+        val normImdb = BecauseYouWatchedLogic.normalizeImdbId(entry.imdbId)
+        val kind = if (entry.mediaType.equals("series", ignoreCase = true) || entry.season != null || entry.episode != null) {
+            "series"
+        } else {
+            "movie"
+        }
+        openCinemaDetail(
+            CinemaDiscoverItem(
+                imdbId = normImdb.ifBlank { entry.imdbId },
+                kind = kind,
+                title = BecauseYouWatchedLogic.stripEpisodeSuffix(entry.title),
+                year = entry.year?.toString().orEmpty(),
+                rating = "",
+                runtime = "",
+                genres = entry.genres,
+                description = "",
+                posterUrl = entry.thumbnailUrl.ifBlank { if (normImdb.isNotEmpty()) imdbPosterUrl(normImdb).orEmpty() else "" },
+                backdropUrl = entry.backdropUrl.ifBlank { if (normImdb.isNotEmpty()) imdbBackdropUrl(normImdb).orEmpty() else "" },
+                cast = emptyList(),
+            ),
+        )
+    }
+
+    private fun buildBecauseYouWatchedSpecs(recent: List<RecentWatchEntry>): List<CatalogShelfSpec> {
+        val movieSpecs = BecauseYouWatchedLogic.buildSpecs(recent, typeFilter = "movie", maxShelves = 3)
+        val seriesSpecs = BecauseYouWatchedLogic.buildSpecs(recent, typeFilter = "series", maxShelves = 3)
+        val recencyById = HashMap<String, Long>(recent.size)
+        for (entry in recent) {
+            val norm = BecauseYouWatchedLogic.normalizeImdbId(entry.imdbId)
+            if (norm.isNotEmpty()) {
+                val shelfId = "byw_$norm"
+                val prev = recencyById[shelfId] ?: 0L
+                if (entry.watchedAtMs > prev) recencyById[shelfId] = entry.watchedAtMs
+            }
+        }
+        return (movieSpecs + seriesSpecs)
+            .distinctBy { it.id }
+            .sortedByDescending { recencyById[it.id] ?: 0L }
+    }
+
+    fun refreshBecauseYouWatchedShelves(force: Boolean = false) {
+        if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) {
+            if (catalogShelvesBlockedByPrivacy()) _becauseYouWatchedShelves.value = emptyList()
+            return
+        }
+        val recent = _recentWatches.value
+        val specs = buildBecauseYouWatchedSpecs(recent)
+        if (specs.isEmpty()) {
+            _becauseYouWatchedShelves.value = emptyList()
+            return
+        }
+        val currentIds = _becauseYouWatchedShelves.value.map { it.id }
+        if (!force && (becauseYouWatchedJob?.isActive == true || currentIds == specs.map { it.id })) return
+        becauseYouWatchedJob?.cancel()
+        val excludedWatched = BecauseYouWatchedLogic.watchedImdbIds(recent)
+        becauseYouWatchedJob = scope.launch {
+            val rawById = LinkedHashMap<String, CatalogShelf>()
+            coroutineScope {
+                val fetched = specs.map { spec ->
+                    async {
+                        spec to loopbackApi.browseCatalog(
+                            type = spec.type,
+                            list = spec.list,
+                            genre = spec.genre,
+                        ).getOrNull()?.items.orEmpty()
+                    }
+                }.map { it.await() }
+                for ((spec, items) in fetched) {
+                    if (items.isNotEmpty()) {
+                        rawById[spec.id] = CatalogShelf(
+                            id = spec.id,
+                            title = spec.title,
+                            type = spec.type,
+                            list = spec.list,
+                            genre = spec.genre,
+                            items = items,
+                            hasMore = items.size >= 15,
+                            nextSkip = items.size,
+                        )
+                    }
+                }
+            }
+            val ordered = specs.mapNotNull { rawById[it.id] }
+            _becauseYouWatchedShelves.value = withContext(Dispatchers.Default) {
+                CatalogShelfLogic.deduplicateShelves(ordered, excludedIds = excludedWatched)
+                    .filter { it.items.isNotEmpty() }
+            }
+        }
+    }
+
+    fun refreshHomeCatalogShelves(force: Boolean = false) {
+        if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) {
+            if (catalogShelvesBlockedByPrivacy()) _homeCatalogShelves.value = emptyList()
+            return
+        }
+        if (!force && (homeCatalogShelvesJob?.isActive == true || _homeCatalogShelves.value.isNotEmpty())) return
+        homeCatalogShelvesJob?.cancel()
+        homeCatalogShelvesJob = launchWaveLoadedShelves(
+            specs = CatalogShelfLogic.HOME_SHELF_SPECS,
+            target = _homeCatalogShelves,
+        )
+    }
+
+    fun refreshWatchCatalogShelves(type: String, force: Boolean = false) {
+        if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) {
+            if (catalogShelvesBlockedByPrivacy()) {
+                _watchMovieShelves.value = emptyList()
+                _watchSeriesShelves.value = emptyList()
+            }
+            return
+        }
+        val isSeries = type.equals("series", ignoreCase = true)
+        val specs = if (isSeries) CatalogShelfLogic.DISCOVER_SERIES_SHELF_SPECS else CatalogShelfLogic.DISCOVER_MOVIE_SHELF_SPECS
+        val target = if (isSeries) _watchSeriesShelves else _watchMovieShelves
+        val activeJob = if (isSeries) watchSeriesShelvesJob else watchMovieShelvesJob
+        if (!force && (activeJob?.isActive == true || target.value.isNotEmpty())) return
+        activeJob?.cancel()
+        val newJob = launchWaveLoadedShelves(specs = specs, target = target)
+        if (isSeries) {
+            watchSeriesShelvesJob = newJob
+        } else {
+            watchMovieShelvesJob = newJob
+        }
+    }
+
+    private fun launchWaveLoadedShelves(
+        specs: List<CatalogShelfSpec>,
+        target: MutableStateFlow<List<CatalogShelf>>,
+    ): Job = scope.launch {
+        val rawById = LinkedHashMap<String, CatalogShelf>()
+        val firstWave = specs.take(4)
+        val remainingWaves = specs.drop(4).chunked(3)
+        val waves = buildList {
+            if (firstWave.isNotEmpty()) add(firstWave)
+            addAll(remainingWaves)
+        }
+        for ((waveIdx, wave) in waves.withIndex()) {
+            if (waveIdx > 0) {
+                delay(180L)
+            }
+            if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) return@launch
+            coroutineScope {
+                val fetched = wave.map { spec ->
+                    async {
+                        spec to loopbackApi.browseCatalog(
+                            type = spec.type,
+                            list = spec.list,
+                            genre = spec.genre,
+                        ).getOrNull()?.items.orEmpty()
+                    }
+                }.map { it.await() }
+                for ((spec, items) in fetched) {
+                    if (items.isNotEmpty()) {
+                        rawById[spec.id] = CatalogShelf(
+                            id = spec.id,
+                            title = spec.title,
+                            type = spec.type,
+                            list = spec.list,
+                            genre = spec.genre,
+                            items = items,
+                            hasMore = items.size >= 15,
+                            nextSkip = items.size,
+                        )
+                    }
+                }
+            }
+            val waveSnapshot = specs.mapNotNull { rawById[it.id] }
+            target.value = withContext(Dispatchers.Default) {
+                CatalogShelfLogic.deduplicateShelves(waveSnapshot)
+                    .filter { it.items.isNotEmpty() }
+            }
+        }
+    }
+
+    fun loadMoreHomeCatalogShelf(shelfId: String) {
+        if (shelfId.startsWith("byw_")) {
+            loadMoreBecauseYouWatchedShelf(shelfId)
+            return
+        }
+        loadMoreIntoCatalogShelfList(_homeCatalogShelves, shelfId)
+    }
+
+    fun loadMoreWatchCatalogShelf(type: String, shelfId: String) {
+        if (shelfId.startsWith("byw_")) {
+            loadMoreBecauseYouWatchedShelf(shelfId)
+            return
+        }
+        val target = if (type.equals("series", ignoreCase = true)) _watchSeriesShelves else _watchMovieShelves
+        loadMoreIntoCatalogShelfList(target, shelfId)
+    }
+
+    fun loadMoreBecauseYouWatchedShelf(shelfId: String) {
+        val watchedIds = BecauseYouWatchedLogic.watchedImdbIds(_recentWatches.value)
+        loadMoreIntoCatalogShelfList(_becauseYouWatchedShelves, shelfId, extraExcludedIds = watchedIds)
+    }
+
+    private fun loadMoreIntoCatalogShelfList(
+        flow: MutableStateFlow<List<CatalogShelf>>,
+        shelfId: String,
+        extraExcludedIds: Set<String> = emptySet(),
+    ) {
+        if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) return
+        val currentList = flow.value
+        val idx = currentList.indexOfFirst { it.id == shelfId }
+        if (idx < 0) return
+        val shelf = currentList[idx]
+        if (shelf.loadingMore || !shelf.hasMore) return
+        flow.value = currentList.toMutableList().also { it[idx] = shelf.copy(loadingMore = true) }
+        scope.launch {
+            val res = loopbackApi.browseCatalog(
+                type = shelf.type,
+                list = shelf.list,
+                genre = shelf.genre,
+                skip = shelf.nextSkip,
+            )
+            val latestList = flow.value
+            val latestIdx = latestList.indexOfFirst { it.id == shelfId }
+            if (latestIdx < 0) return@launch
+            val latestShelf = latestList[latestIdx]
+            val siblingIds = buildSet {
+                addAll(extraExcludedIds)
+                for (other in latestList) {
+                    if (other.id == shelfId) continue
+                    for (item in other.items) {
+                        add(CatalogShelfLogic.normalizedKey(item))
+                    }
+                }
+            }
+            res.onSuccess { page ->
+                val merged = withContext(Dispatchers.Default) {
+                    CatalogShelfLogic.mergePageItems(latestShelf.items, page.items, globalExcludedIds = siblingIds)
+                }
+                val gained = merged.size > latestShelf.items.size
+                flow.value = latestList.toMutableList().also {
+                    it[latestIdx] = latestShelf.copy(
+                        items = merged,
+                        loadingMore = false,
+                        hasMore = page.items.isNotEmpty() && gained,
+                        nextSkip = latestShelf.nextSkip + page.items.size.coerceAtLeast(20),
+                    )
+                }
+            }.onFailure {
+                flow.value = latestList.toMutableList().also {
+                    it[latestIdx] = latestShelf.copy(loadingMore = false)
+                }
+            }
+        }
+    }
+
+    fun clearWatchCatalogGenre() {
+        watchCatalogGridJob?.cancel()
+        watchCatalogGridMoreJob?.cancel()
+        _watchCatalogGenre.value = ""
+        _watchCatalogGridItems.value = emptyList()
+        _watchCatalogGridBusy.value = false
+        _watchCatalogGridLoadingMore.value = false
+        _watchCatalogGridHasMore.value = true
+        watchCatalogGridNextSkip = 0
+    }
+
+    fun setWatchCatalogGenre(type: String, genre: String) {
+        val normType = if (type.equals("series", ignoreCase = true)) "series" else "movie"
+        val cleanGenre = genre.trim()
+        watchCatalogGridType = normType
+        _watchCatalogGenre.value = cleanGenre
+        watchCatalogGridJob?.cancel()
+        watchCatalogGridMoreJob?.cancel()
+        if (cleanGenre.isEmpty()) {
+            _watchCatalogGridItems.value = emptyList()
+            _watchCatalogGridBusy.value = false
+            _watchCatalogGridLoadingMore.value = false
+            _watchCatalogGridHasMore.value = true
+            watchCatalogGridNextSkip = 0
+            refreshWatchCatalogShelves(normType, force = false)
+            return
+        }
+        _watchCatalogGridItems.value = emptyList()
+        _watchCatalogGridLoadingMore.value = false
+        _watchCatalogGridHasMore.value = true
+        watchCatalogGridNextSkip = 0
+        if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) {
+            _watchCatalogGridBusy.value = false
+            return
+        }
+        _watchCatalogGridBusy.value = true
+        watchCatalogGridJob = scope.launch {
+            val res = loopbackApi.browseCatalog(
+                type = normType,
+                list = "top",
+                genre = cleanGenre,
+                skip = 0,
+            )
+            if (_watchCatalogGenre.value != cleanGenre || watchCatalogGridType != normType) return@launch
+            res.onSuccess { page ->
+                val deduped = withContext(Dispatchers.Default) {
+                    CatalogShelfLogic.mergePageItems(emptyList(), page.items)
+                }
+                _watchCatalogGridItems.value = deduped
+                watchCatalogGridNextSkip = page.items.size
+                _watchCatalogGridHasMore.value = page.items.isNotEmpty()
+            }
+            _watchCatalogGridBusy.value = false
+        }
+    }
+
+    fun loadMoreWatchCatalogGrid(type: String) {
+        val normType = if (type.equals("series", ignoreCase = true)) "series" else "movie"
+        val curGenre = _watchCatalogGenre.value
+        if (curGenre.isEmpty() ||
+            watchCatalogGridType != normType ||
+            _watchCatalogGridBusy.value ||
+            _watchCatalogGridLoadingMore.value ||
+            !_watchCatalogGridHasMore.value ||
+            catalogShelvesBlockedByPrivacy() ||
+            status.value?.apiUrl.isNullOrBlank()
+        ) {
+            return
+        }
+        _watchCatalogGridLoadingMore.value = true
+        val skip = watchCatalogGridNextSkip
+        watchCatalogGridMoreJob = scope.launch {
+            val res = loopbackApi.browseCatalog(
+                type = normType,
+                list = "top",
+                genre = curGenre,
+                skip = skip,
+            )
+            if (_watchCatalogGenre.value != curGenre || watchCatalogGridType != normType) {
+                _watchCatalogGridLoadingMore.value = false
+                return@launch
+            }
+            res.onSuccess { page ->
+                val latest = _watchCatalogGridItems.value
+                val merged = withContext(Dispatchers.Default) {
+                    CatalogShelfLogic.mergePageItems(latest, page.items)
+                }
+                val gained = merged.size > latest.size
+                _watchCatalogGridItems.value = merged
+                watchCatalogGridNextSkip = skip + page.items.size.coerceAtLeast(20)
+                _watchCatalogGridHasMore.value = page.items.isNotEmpty() && gained
+            }
+            _watchCatalogGridLoadingMore.value = false
+        }
+    }
+
+    fun openCatalogShelfBrowse(shelf: CatalogShelf) {
+        val route = Screen.CatalogShelfBrowse(
+            shelfId = shelf.id,
+            title = shelf.title,
+            type = shelf.type,
+            list = shelf.list,
+            genre = shelf.genre,
+        )
+        pushScreen(route)
+        catalogShelfBrowseJob?.cancel()
+        catalogShelfBrowseMoreJob?.cancel()
+        val excluded = if (shelf.id.startsWith("byw_")) {
+            BecauseYouWatchedLogic.watchedImdbIds(_recentWatches.value)
+        } else {
+            emptySet()
+        }
+        val seeded = CatalogShelfLogic.mergePageItems(emptyList(), shelf.items, globalExcludedIds = excluded)
+        _catalogShelfBrowse.value = CatalogShelfBrowseState(
+            shelfId = shelf.id,
+            title = shelf.title,
+            type = shelf.type,
+            list = shelf.list,
+            genre = shelf.genre,
+            items = seeded,
+            busy = seeded.isEmpty(),
+            loadingMore = false,
+            hasMore = true,
+            nextSkip = seeded.size,
+            error = null,
+        )
+        if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) {
+            _catalogShelfBrowse.value = _catalogShelfBrowse.value.copy(busy = false)
+            return
+        }
+        fetchCatalogShelfBrowseInitial(
+            shelfId = shelf.id,
+            type = shelf.type,
+            list = shelf.list,
+            genre = shelf.genre,
+            seeded = seeded,
+            excluded = excluded,
+        )
+    }
+
+    fun switchCatalogShelfBrowseList(newList: String) {
+        val cleanList = if (newList.equals("imdbRating", ignoreCase = true)) "imdbRating" else "top"
+        val cur = _catalogShelfBrowse.value
+        if (cur.shelfId.isBlank() || cur.list == cleanList) return
+        catalogShelfBrowseJob?.cancel()
+        catalogShelfBrowseMoreJob?.cancel()
+        val excluded = if (cur.shelfId.startsWith("byw_")) {
+            BecauseYouWatchedLogic.watchedImdbIds(_recentWatches.value)
+        } else {
+            emptySet()
+        }
+        _catalogShelfBrowse.value = cur.copy(
+            list = cleanList,
+            items = emptyList(),
+            busy = true,
+            loadingMore = false,
+            hasMore = true,
+            nextSkip = 0,
+            error = null,
+        )
+        if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) {
+            _catalogShelfBrowse.value = _catalogShelfBrowse.value.copy(busy = false)
+            return
+        }
+        fetchCatalogShelfBrowseInitial(
+            shelfId = cur.shelfId,
+            type = cur.type,
+            list = cleanList,
+            genre = cur.genre,
+            seeded = emptyList(),
+            excluded = excluded,
+        )
+    }
+
+    private fun fetchCatalogShelfBrowseInitial(
+        shelfId: String,
+        type: String,
+        list: String,
+        genre: String,
+        seeded: List<CatalogBrowseItem>,
+        excluded: Set<String>,
+    ) {
+        catalogShelfBrowseJob = scope.launch {
+            val res = loopbackApi.browseCatalog(type = type, list = list, genre = genre, skip = 0)
+            val latest = _catalogShelfBrowse.value
+            if (latest.shelfId != shelfId || latest.list != list) return@launch
+            res.onSuccess { page ->
+                val merged = withContext(Dispatchers.Default) {
+                    CatalogShelfLogic.mergePageItems(seeded, page.items, globalExcludedIds = excluded)
+                }
+                _catalogShelfBrowse.value = latest.copy(
+                    items = merged,
+                    busy = false,
+                    hasMore = page.items.isNotEmpty(),
+                    nextSkip = maxOf(page.items.size, merged.size),
+                    error = page.error,
+                )
+            }.onFailure { err ->
+                _catalogShelfBrowse.value = latest.copy(
+                    busy = false,
+                    error = err.message ?: "Could not load shelf.",
+                )
+            }
+        }
+    }
+
+    fun loadMoreCatalogShelfBrowse() {
+        val cur = _catalogShelfBrowse.value
+        if (cur.shelfId.isBlank() ||
+            cur.busy ||
+            cur.loadingMore ||
+            !cur.hasMore ||
+            catalogShelvesBlockedByPrivacy() ||
+            status.value?.apiUrl.isNullOrBlank()
+        ) {
+            return
+        }
+        val excluded = if (cur.shelfId.startsWith("byw_")) {
+            BecauseYouWatchedLogic.watchedImdbIds(_recentWatches.value)
+        } else {
+            emptySet()
+        }
+        _catalogShelfBrowse.value = cur.copy(loadingMore = true)
+        catalogShelfBrowseMoreJob = scope.launch {
+            val res = loopbackApi.browseCatalog(
+                type = cur.type,
+                list = cur.list,
+                genre = cur.genre,
+                skip = cur.nextSkip,
+            )
+            val latest = _catalogShelfBrowse.value
+            if (latest.shelfId != cur.shelfId || latest.list != cur.list) return@launch
+            res.onSuccess { page ->
+                val merged = withContext(Dispatchers.Default) {
+                    CatalogShelfLogic.mergePageItems(latest.items, page.items, globalExcludedIds = excluded)
+                }
+                val gained = merged.size > latest.items.size
+                _catalogShelfBrowse.value = latest.copy(
+                    items = merged,
+                    loadingMore = false,
+                    hasMore = page.items.isNotEmpty() && gained,
+                    nextSkip = latest.nextSkip + page.items.size.coerceAtLeast(20),
+                )
+            }.onFailure {
+                _catalogShelfBrowse.value = latest.copy(loadingMore = false)
+            }
         }
     }
 

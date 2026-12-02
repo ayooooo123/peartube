@@ -319,23 +319,34 @@ export const page = `<!doctype html>
   .cc-err ul { margin: 6px 0 0; padding-left: 18px; color: var(--dim); font-size: 12px; }
   #ccHostForm { margin-top: 10px; }
   #ccHostForm .field { margin: 0; }
-  .disc-top { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin: 8px 0 0; }
+  .disc-top { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin: 8px 0 0; }
   .disc-top .page-title { margin: 0; }
-  .disc-top .btn svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; margin-right: 8px; }
+  .disc-top-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .disc-top .btn svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; margin-right: 7px; }
+  .disc-follow-wrap { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); }
+  .disc-follow-wrap[hidden] { display: none; }
+  .disc-follow-wrap .msg:empty { display: none; }
+  .disc-topics { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 16px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+  .disc-topics-label { color: var(--dim); font-size: 12.5px; font-weight: 650; margin-right: 2px; }
+  .disc-sec { margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--line); }
+  .disc-sec > h2 { margin: 0 0 14px; font-size: 18px; letter-spacing: -.01em; }
+  .disc-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+  .disc-sec-head h2 { margin: 0; font-size: 18px; letter-spacing: -.01em; }
+  .disc-sec-chips { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  #extBrowseMsg:empty { display: none; }
+  #extBrowseList .item { background: var(--surface); border-radius: var(--r-card); padding: 12px 14px; }
   .people { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 12px; }
-  .person { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); color: var(--text); text-decoration: none; min-width: 0; }
-  .person:hover { border-color: color-mix(in srgb, var(--dim) 45%, transparent); }
+  .people > p.meta { grid-column: 1 / -1; white-space: normal; margin: 0; }
+  .person { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 12px 14px; border: 0; box-shadow: var(--frame-optical); border-radius: var(--r-card); background: var(--surface); color: var(--text); text-decoration: none; min-width: 0; transition: transform var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
+  .person:hover { background: var(--raised); transform: translateY(-2px); }
   .person .who { width: 44px; height: 44px; border-radius: 50%; flex: none; display: grid; place-items: center; font-weight: 700; color: #fff; background: hsl(var(--hue, 260) 42% 40%); }
   .person .text { display: flex; flex-direction: column; min-width: 0; }
   .person strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .person small { color: var(--dim); }
-  .disc-planned { margin-top: 36px; }
-  .disc-bar { margin-top: 18px; padding: 16px; }
   .disc-follow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .disc-follow input { flex: 1 1 260px; width: auto; min-width: 0; }
-  .disc-topics { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
-  .disc-topics-label { color: var(--dim); font-size: 12.5px; font-weight: 600; margin-right: 2px; }
-  .disc-controls { display: flex; flex-direction: column; gap: 10px; margin: 16px 0 12px; }
+  .disc-controls { display: flex; flex-direction: column; gap: 10px; margin: 14px 0 8px; }
+  .disc-controls:empty { display: none; }
   .disc-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .disc-creator { display: inline-flex; align-items: center; gap: 4px; min-height: 34px; padding: 3px 6px 3px 4px; border-radius: var(--r-pill); border: 1px solid var(--line); background: var(--surface); color: var(--text); font-size: 13px; max-width: 100%; }
   .disc-creator[data-active='true'] { background: var(--text); color: var(--bg); border-color: var(--text); }
@@ -349,26 +360,26 @@ export const page = `<!doctype html>
   .disc-browse-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 14px 0 10px; }
   .disc-browse-head h3 { margin: 0; font-size: 16px; }
   .disc-browse-creators { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
-  .disc-bcreator { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); min-width: 0; max-width: 300px; }
+  .disc-bcreator { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 0; box-shadow: var(--frame-optical); border-radius: var(--r-card); background: var(--surface); min-width: 0; max-width: 300px; }
   .disc-bcreator .disc-ava { width: 32px; height: 32px; font-size: 13px; }
   .disc-bcreator .info { flex: 1; min-width: 0; }
   .disc-bcreator .name { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .disc-bcreator .btn { min-height: 30px; padding: 0 10px; font-size: 12.5px; }
   .disc-errs { margin: 10px 0; padding: 10px 12px; border-radius: var(--r-control); background: var(--raised); border-left: 3px solid var(--warn); color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
-  .disc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 16px; margin-top: 12px; }
-  .disc-card { display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); overflow: hidden; min-width: 0; transition: border-color var(--t-fast) var(--ease); }
-  .disc-card:hover { border-color: color-mix(in srgb, var(--dim) 40%, var(--line)); }
-  .disc-thumb { position: relative; width: 100%; aspect-ratio: 16 / 9; background: linear-gradient(160deg, var(--raised), var(--line)); overflow: hidden; display: flex; align-items: center; justify-content: center; }
+  .disc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(272px, 100%), 1fr)); gap: 22px 16px; margin-top: 14px; }
+  .disc-card { display: flex; flex-direction: column; background: transparent; border: 0; min-width: 0; }
+  .disc-thumb { position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: var(--r-card); background: linear-gradient(160deg, var(--raised), var(--line)); box-shadow: var(--frame-optical); overflow: hidden; display: flex; align-items: center; justify-content: center; transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease); }
+  .disc-card:hover .disc-thumb { transform: translateY(-2px); box-shadow: var(--frame-optical), 0 0 0 1px color-mix(in srgb, var(--ring) 42%, transparent); }
   .disc-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 1; }
   .disc-badge-src { position: absolute; z-index: 2; top: 8px; left: 8px; padding: 2px 8px; border-radius: var(--r-pill); background: rgba(8,9,12,.76); color: var(--on-media); font-size: 11px; font-weight: 600; letter-spacing: .01em; }
   .disc-badge-dur { position: absolute; z-index: 2; right: 8px; bottom: 8px; padding: 2px 6px; border-radius: 5px; background: rgba(8,9,12,.78); color: var(--on-media); font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
-  .disc-body { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px 10px; flex: 1; min-width: 0; }
+  .disc-body { display: flex; flex-direction: column; gap: 3px; padding: 10px 2px 0; flex: 1; min-width: 0; }
   .disc-title { font-weight: 600; font-size: 14.5px; line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
   .disc-meta { color: var(--dim); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .disc-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 0 14px 12px; }
+  .disc-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 2px 0; }
   .disc-acts .btn { min-height: 34px; padding: 0 12px; font-size: 13px; }
   .disc-acts .btn.in-lib { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); background: transparent; opacity: .88; }
-  .disc-empty { color: var(--dim); font-size: 14px; padding: 14px 0; margin: 0; }
+  .disc-empty { color: var(--dim); font-size: 13.5px; padding: 12px 0 0; margin: 0; }
   .rows { display: flex; flex-direction: column; }
   .row-item { display: flex; gap: 12px; align-items: center; padding: 12px 0; border-top: 1px solid var(--line); }
   #detail .meta, #ytSave .meta { white-space: normal; font-size: 13px; line-height: 1.5; }
@@ -1376,18 +1387,25 @@ export const page = `<!doctype html>
     <!-- ==== end Sources ==== -->
   </section>
 
-  <!-- ==== Discover: follow creators, browse topics on demand, and return to shelves and artists. Nothing asks a
-       third-party source until the user clicks a topic or has followed creators. ==== -->
+  <!-- ==== Discover: quiet craft unification — no competing search field at rest, borderless topic rail,
+       on-demand creator follow disclosure, Movies and shows, visited shelves, and library artists. Nothing asks a
+       third-party source until the user clicks a topic, catalog chip, or has followed creators. ==== -->
   <section id="tab-discover" data-panel="discover" hidden>
-    <div class="disc-top"><h2 class="page-title">Discover</h2><button class="btn primary" type="button" id="discAsk"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>Search your sources</button></div>
-    <div class="card disc-bar">
+    <div class="disc-top">
+      <h2 class="page-title">Discover</h2>
+      <div class="disc-top-acts">
+        <button class="btn primary" type="button" id="discAsk"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>Search your sources</button>
+        <button class="btn quiet" type="button" id="discFollowToggle" aria-expanded="false" aria-controls="discFollowWrap"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Follow creator</button>
+      </div>
+    </div>
+    <div id="discFollowWrap" class="disc-follow-wrap" hidden>
       <form id="discFollowForm" class="disc-follow">
         <input id="discFollowInput" type="text" autocomplete="off" spellcheck="false" aria-label="Creator handle or link" placeholder="Paste a YouTube @handle, SoundCloud artist, or Rumble channel link">
         <button class="btn primary" type="submit" id="discFollowBtn">Follow</button>
       </form>
       <div class="msg" id="discFollowMsg" role="status"></div>
-      <div class="disc-topics" id="discTopics" role="group" aria-label="Browse topics"></div>
     </div>
+    <div class="disc-topics" id="discTopics" role="group" aria-label="Browse topics"></div>
     <div class="disc-controls" id="discControls">
       <div class="disc-row" id="discCreators" role="group" aria-label="Followed creators"></div>
       <div class="disc-row" id="discSources" role="group" aria-label="Filter by source"></div>
@@ -1399,19 +1417,19 @@ export const page = `<!doctype html>
     <div id="discBrowseCreators" class="disc-browse-creators" hidden></div>
     <div id="discErrors" class="disc-errs" role="status" hidden></div>
     <div id="discFeedGrid"></div>
-    <section aria-labelledby="extBrowseHead">
-      <div class="row" style="align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+    <section class="disc-sec" aria-labelledby="extBrowseHead">
+      <div class="disc-sec-head">
         <h2 id="extBrowseHead">Movies and shows</h2>
-        <div class="row" style="gap:6px">
-          <button class="chip" type="button" id="extBrowseMovies">Popular movies</button>
-          <button class="chip" type="button" id="extBrowseSeries">Popular shows</button>
+        <div class="disc-sec-chips">
+          <button class="chip" type="button" id="extBrowseMovies" aria-pressed="false">Popular movies</button>
+          <button class="chip" type="button" id="extBrowseSeries" aria-pressed="false">Popular shows</button>
         </div>
       </div>
       <div class="msg" id="extBrowseMsg" role="status"></div>
       <div class="list" id="extBrowseList"></div>
     </section>
-    <section aria-labelledby="discShelvesHead"><h2 id="discShelvesHead">Shelves you visited</h2><div class="people" id="discShelves"></div></section>
-    <section aria-labelledby="discArtistsHead"><h2 id="discArtistsHead">More from artists you have</h2><div class="chips" id="discArtists" role="group" aria-labelledby="discArtistsHead"></div></section>
+    <section class="disc-sec" aria-labelledby="discShelvesHead"><h2 id="discShelvesHead">Shelves you visited</h2><div class="people" id="discShelves"></div></section>
+    <section class="disc-sec" aria-labelledby="discArtistsHead"><h2 id="discArtistsHead">More from artists you have</h2><div class="chips" id="discArtists" role="group" aria-labelledby="discArtistsHead"></div></section>
   </section>
 
   <!-- ==== A shelf: what one Soulseek user shares ==== -->
@@ -5539,9 +5557,10 @@ function renderDiscoverV2 (force) {
 
   $('discFollowInput').disabled = discState.unavailable
   $('discFollowBtn').disabled = discState.unavailable
+  if ($('discFollowToggle')) $('discFollowToggle').disabled = discState.unavailable
 
   redrawKeepingFocus($('discTopics'), [
-    h('span', { class: 'disc-topics-label' }, 'Browse'),
+    h('span', { class: 'disc-topics-label' }, 'Topics'),
     ...DISC_TOPICS.map(topic => h('button', {
       class: 'chip',
       type: 'button',
@@ -5670,7 +5689,7 @@ function renderDiscoverV2 (force) {
     return
   }
   if (!isBrowse && !discState.creators.length) {
-    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, 'Follow a creator above or pick a topic to browse.'))
+    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, 'Pick a topic above or use Follow creator.'))
     return
   }
   if (!visibleItems.length) {
@@ -5681,6 +5700,23 @@ function renderDiscoverV2 (force) {
   redrawKeepingFocus(gridWrap, [h('div', { class: 'disc-grid' }, ...visibleItems.map(discCardEl))])
 }
 
+function setDiscFollowOpen (open) {
+  const wrap = $('discFollowWrap')
+  const toggle = $('discFollowToggle')
+  if (!wrap || !toggle) return
+  wrap.hidden = !open
+  toggle.setAttribute('aria-expanded', String(open))
+  if (open) $('discFollowInput').focus()
+}
+if ($('discFollowToggle')) {
+  $('discFollowToggle').onclick = () => setDiscFollowOpen($('discFollowWrap').hidden)
+}
+$('discFollowInput').addEventListener('keydown', ev => {
+  if (ev.key === 'Escape' && !$('discFollowInput').value.trim()) {
+    setDiscFollowOpen(false)
+    if ($('discFollowToggle')) $('discFollowToggle').focus()
+  }
+})
 $('discFollowForm').onsubmit = async ev => {
   ev.preventDefault()
   const raw = $('discFollowInput').value.trim()
@@ -9395,6 +9431,8 @@ if ($('vqClearBtn')) $('vqClearBtn').onclick = () => {
 }
 
 async function loadExtBrowse (type, btn) {
+  if ($('extBrowseMovies')) $('extBrowseMovies').setAttribute('aria-pressed', String(type === 'movie'))
+  if ($('extBrowseSeries')) $('extBrowseSeries').setAttribute('aria-pressed', String(type === 'series'))
   say('extBrowseMsg', 'Loading catalog…')
   $('extBrowseList').replaceChildren()
   try {

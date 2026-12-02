@@ -87,3 +87,16 @@ test('inline scripts parse cleanly and honor UI page invariants', async () => {
   assert.ok(page.includes('id: \'p2pStats\'') && page.includes('id: \'p2pSpark\'') && page.includes('id: \'p2pMeter\''), 'P2P statistics v1 panel defines stats, speed sparkline, and give-and-take meter')
   assert.ok(page.includes('NET_VIEWS') && page.includes('mountNetCanvas') && page.includes('renderNetFlow'), 'existing Globe/Swarm/Flow network views remain intact')
 })
+
+test('Discover page preserves tested IDs and tucks follow form behind disclosure', async () => {
+  const { page } = await import('../src/ui.js')
+  // Work item C: Discover keeps all tested IDs while tucking #discFollowForm behind #discFollowToggle (no boxed .card.disc-bar).
+  const discStart = page.indexOf('id="tab-discover"')
+  const discEnd = page.indexOf('<!-- ==== A shelf', discStart)
+  const discSection = discStart >= 0 && discEnd > discStart ? page.slice(discStart, discEnd) : ''
+  assert.ok(discSection.includes('id="discFollowToggle"') && discSection.includes('id="discFollowWrap" class="disc-follow-wrap" hidden'), 'Discover tucks follow creator input behind a closed disclosure at rest')
+  assert.ok(!discSection.includes('card disc-bar'), 'Discover omits the boxed .card.disc-bar wrapper')
+  for (const id of ['discAsk', 'discFollowForm', 'discFollowInput', 'discTopics', 'extBrowseMovies', 'extBrowseSeries', 'extBrowseList', 'discShelves', 'discArtists']) {
+    assert.ok(discSection.includes(`id="${id}"`), `Discover preserves tested #${id}`)
+  }
+})

@@ -51,3 +51,25 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: python3 scripts/ci/test_guard.py --base "$BASE"
+
+  prettier:
+    name: Prettier (changed JS files)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Prettier
+        if: hashFiles('scripts/ci/prettier-changed.mjs') != ''
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check changed JS files
+        if: hashFiles('scripts/ci/prettier-changed.mjs') != ''
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/ci/prettier-changed.mjs --base "$BASE"

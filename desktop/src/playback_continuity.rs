@@ -18,8 +18,8 @@ const MAX_INTRO_CHAPTER_MS: u64 = 240_000;
 const MAX_INTRO_START_MS: u64 = 600_000;
 const INTRO_END_MARGIN_MS: u64 = 1_500;
 const FALLBACK_EPISODE_MIN_DURATION_MS: u64 = 12 * 60_000;
-const FALLBACK_INTRO_START_MS: u64 = 5_000;
-const FALLBACK_INTRO_END_MS: u64 = 150_000;
+const FALLBACK_INTRO_START_MS: u64 = 0;
+const FALLBACK_INTRO_END_MS: u64 = 95_000;
 const FALLBACK_INTRO_SKIP_MS: u64 = 85_000;
 const FALLBACK_INTRO_TAIL_GUARD_MS: u64 = 30_000;
 
@@ -215,7 +215,7 @@ pub fn detect_skip_intro_prompt(
     if !has_intro_chapter
         && is_episode
         && duration_ms >= FALLBACK_EPISODE_MIN_DURATION_MS
-        && (FALLBACK_INTRO_START_MS..=FALLBACK_INTRO_END_MS).contains(&position_ms)
+        && (FALLBACK_INTRO_START_MS..FALLBACK_INTRO_END_MS).contains(&position_ms)
     {
         let target = position_ms
             .saturating_add(FALLBACK_INTRO_SKIP_MS)
@@ -449,12 +449,14 @@ mod tests {
     #[test]
     fn detect_skip_intro_episode_time_fallback() {
         let dur = 45 * 60_000;
-        assert!(detect_skip_intro_prompt(4_000, dur, &[], true).is_none());
+        let at_start = detect_skip_intro_prompt(0, dur, &[], true);
+        assert_eq!(at_start.as_ref().map(|x| x.kind), Some(SkipPromptKind::Intro));
+        assert_eq!(at_start.as_ref().and_then(|x| x.target_ms), Some(85_000));
         let p = detect_skip_intro_prompt(20_000, dur, &[], true);
         assert_eq!(p.as_ref().map(|x| x.kind), Some(SkipPromptKind::Intro));
         assert_eq!(p.as_ref().map(|x| x.label.as_str()), Some("Skip Intro"));
         assert_eq!(p.as_ref().and_then(|x| x.target_ms), Some(105_000));
-        assert!(detect_skip_intro_prompt(155_000, dur, &[], true).is_none());
+        assert!(detect_skip_intro_prompt(95_000, dur, &[], true).is_none());
 
         // Movies and short episodes (< 12 min) do not trigger fallback
         assert!(detect_skip_intro_prompt(20_000, dur, &[], false).is_none());

@@ -133,7 +133,7 @@ fun detectSkipIntroPrompt(
     }
 
     if (!hasMatchingIntroChapter && isEpisode && safeDuration != null && safeDuration >= 12L * 60_000L) {
-        if (positionMs in 5_000L..150_000L) {
+        if (positionMs in 0L until 95_000L) {
             val targetMs = (positionMs + 85_000L).coerceAtMost(safeDuration - 30_000L)
             if (targetMs > positionMs + 5_000L) {
                 return SkipPrompt(

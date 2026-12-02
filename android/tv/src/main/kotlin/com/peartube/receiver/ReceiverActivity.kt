@@ -51,6 +51,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -876,6 +877,7 @@ private fun TvAppRoot(
             )?.takeIf { it.key !in dismissedSkipKeys }
         }
     }
+    val latestActivePromptKey by rememberUpdatedState(activeSkipPrompt?.key)
 
     LaunchedEffect(hudVisible, overlaySheet, handle, navState.overlay, upNextCountdown != null, state.error, playbackRecovery.active, activeSkipPrompt?.key) {
         if (upNextCountdown != null) return@LaunchedEffect
@@ -952,6 +954,7 @@ private fun TvAppRoot(
         val curPlay = loadedPlayback ?: return@LaunchedEffect
         if (h == 0L) return@LaunchedEffect
         var ticks = 0
+        var lastAppliedPromptKey: String? = null
         while (handle == h) {
             val uiOpen = hudVisible || overlaySheet != null
             val fast = uiOpen || pendingSeekMs != null || state.buffering
@@ -991,7 +994,9 @@ private fun TvAppRoot(
                             )?.takeIf { it.key !in dismissedSkipKeys }
                         )?.key
                     val visibleChange = uiOpen ||
-                        snapPromptKey != activeSkipPrompt?.key ||
+                        snapPromptKey != latestActivePromptKey ||
+                        snapPromptKey != lastAppliedPromptKey ||
+                        snap.durationMs != state.durationMs ||
                         snap.playing != state.playing ||
                         snap.buffering != state.buffering ||
                         snap.error != state.error ||
@@ -1000,6 +1005,7 @@ private fun TvAppRoot(
                         snap.subtitle != state.subtitle ||
                         snap.tracks.size != state.tracks.size
                     if (visibleChange) {
+                        lastAppliedPromptKey = snapPromptKey
                         state = snap
                     }
                     val seek = pendingSeekMs

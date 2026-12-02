@@ -147,10 +147,15 @@ test('player includes interactive Up Next, Skip Intro/Credits, and auto-dismissi
   assert.equal(detectSkipIntro(140, 2400, introChapters, true), null, 'does not trigger fallback when intro chapter exists')
 
   // Time fallback for episodes without intro chapters
+  const atStartIntro = detectSkipIntro(0, 2400, [], true)
+  assert.equal(atStartIntro?.kind, 'intro')
+  assert.equal(atStartIntro?.label, 'Skip Intro')
+  assert.equal(atStartIntro?.targetSec, 85)
   const fallbackIntro = detectSkipIntro(20, 2400, [], true)
   assert.equal(fallbackIntro?.kind, 'intro')
   assert.equal(fallbackIntro?.label, 'Skip Intro')
   assert.equal(fallbackIntro?.targetSec, 105)
+  assert.equal(detectSkipIntro(95, 2400, [], true), null, 'intro fallback hides automatically once past 95s')
   assert.equal(detectSkipIntro(20, 2400, [], false), null, 'movies do not trigger episode intro fallback')
 
   // Chapter-based and time-fallback credits / Next Episode detection

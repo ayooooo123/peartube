@@ -10262,7 +10262,7 @@ function detectSkipIntro (posSec, durSec, chapters, isEpisode) {
       }
     }
   }
-  if (!hasIntroChapter && isEpisode && durSec >= 720 && posSec >= 5 && posSec <= 150) {
+  if (!hasIntroChapter && isEpisode && durSec >= 720 && posSec >= 0 && posSec < 95) {
     return {
       kind: 'intro',
       label: 'Skip Intro',

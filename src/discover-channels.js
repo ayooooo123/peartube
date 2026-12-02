@@ -1,6 +1,6 @@
 // InnerTube YouTube search + channel browsing, plus native Rumble video playback
 // via Rumble's public oEmbed and embedJS endpoints (no HTML scraping or challenge bypass).
-import { acquireIdFor, asText } from './discover-feeds.js'
+import { acquireIdFor, asText, parseYoutubeFeedXml } from './discover-feeds.js'
 import { extractYoutubeVideoId, fetchYoutubeInnerTubePlayer } from './discover-platforms.js'
 
 const YT_WEB_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
@@ -205,7 +205,9 @@ export async function resolveYoutubeChannelIdInnerTube (rawInput, fetchBytes, { 
     if (/^UC[A-Za-z0-9_-]{20,30}$/.test(cid)) return cid
   }
   const base = apiBase.replace(/\/+$/, '')
-  const targetUrl = s.startsWith('@') ? `${base}/${s}` : (!s.includes('://') && !s.includes('/') ? `${base}/@${s}` : s)
+  let targetUrl = s
+  if (s.startsWith('@')) targetUrl = `${base}/${s}`
+  else if (!s.includes('://') && !s.includes('/')) targetUrl = `${base}/@${s}`
   try {
     const resolved = await ytPost('navigation/resolve_url', { url: targetUrl }, fetchBytes, apiBase)
     const cid = String(resolved?.endpoint?.browseEndpoint?.browseId || '').trim()
@@ -363,4 +365,43 @@ export async function resolveRumbleVideo (rawUrl, fetchBytes, { siteOrigin = 'ht
     },
     streams, chapters: [], subtitles, related: []
   }
+}
+
+async function fetchYoutubeRssItems (creator, fetchBytes, registerThumb, feedBase, timeoutMs) {
+  const cid = String(creator?.channelId || '').trim()
+  if (!/^UC[A-Za-z0-9_-]{20,30}$/.test(cid)) return { items: [], err: null }
+  const url = `${feedBase}?channel_id=${encodeURIComponent(cid)}`
+  let lastErr = null
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let res
+    try {
+      res = await fetchBytes(url, { timeoutMs, maxBytes: 1024 * 1024 })
+    } catch (err) {
+      lastErr = err
+      if (attempt === 0) { await new Promise(resolve => setTimeout(resolve, 180)); continue }
+      return { items: [], err: lastErr }
+    }
+    if (res.status >= 200 && res.status < 300) {
+      const items = parseYoutubeFeedXml(asText(res.body), creator, registerThumb).items
+      return items.length ? { items, err: null } : { items: [], err: new Error('YouTube feed returned no videos') }
+    }
+    lastErr = new Error(`YouTube feed answered ${res.status}`)
+    const retryable = res.status === 404 || res.status === 429 || res.status >= 500
+    if (attempt === 0 && retryable) { await new Promise(resolve => setTimeout(resolve, 180)); continue }
+    return { items: [], err: lastErr }
+  }
+  return { items: [], err: lastErr }
+}
+
+export async function fetchYoutubeCreatorItems (creator, fetchBytes, registerThumb, { feedBase, apiBase = 'https://www.youtube.com', timeoutMs = TIMEOUT_MS } = {}) {
+  const rss = await fetchYoutubeRssItems(creator, fetchBytes, registerThumb, feedBase, timeoutMs)
+  if (rss.items.length) return rss.items
+  const refs = [...new Set([creator?.channelId, creator?.url, creator?.handle].map(s => String(s || '').trim()).filter(Boolean))]
+  for (const ref of refs) {
+    try {
+      const yt = await fetchYoutubeChannelPage(ref, fetchBytes, registerThumb, { limit: 30, apiBase })
+      if (yt?.items?.length) return yt.items
+    } catch (err) { void err }
+  }
+  throw rss.err || new Error('Could not load YouTube channel videos')
 }

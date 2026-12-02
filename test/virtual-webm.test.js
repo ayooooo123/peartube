@@ -2,8 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import b4a from 'b4a'
+import * as virtualWebm from '../src/virtual-webm.js'
 import {
-  buildRangeRequestTarget,
   buildVirtualWebmLayout,
   createVirtualWebmSession,
   encodeId,
@@ -296,10 +296,11 @@ test('buildVirtualWebmLayout aligns CuePoints to covering audio clusters and bui
   assert.equal(parsedOut.clusters[0].start, audio0.virtStart)
   assert.equal(parsedOut.clusters[1].start, audio10.virtStart)
 
-  const gv = buildRangeRequestTarget('https://rr3---sn-ab5l6nzy.googlevideo.com/videoplayback?expire=999&itag=248', 1024, 4095)
+  assert.equal(typeof virtualWebm.buildRangeRequestTarget, 'function')
+  const gv = virtualWebm.buildRangeRequestTarget('https://rr3---sn-ab5l6nzy.googlevideo.com/videoplayback?expire=999&itag=248', 1024, 4095)
   assert.equal(gv.useQueryRange, true)
   assert.ok(gv.url.includes('range=1024-4095'))
-  const local = buildRangeRequestTarget('http://127.0.0.1:8174/video.webm', 1024, 4095)
+  const local = virtualWebm.buildRangeRequestTarget('http://127.0.0.1:8174/video.webm', 1024, 4095)
   assert.equal(local.useQueryRange, false)
   assert.equal(local.url, 'http://127.0.0.1:8174/video.webm')
 })

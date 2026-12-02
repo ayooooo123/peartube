@@ -264,7 +264,7 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     assert.equal(frameCheck.cornerPlays, 0, 'no resting corner play badges on album cards')
     assert.ok(
       frameCheck.shadow.includes('140, 145, 160') || frameCheck.afterShadow.includes('140, 145, 160'),
-      'dark optical hairline frame present on album sleeve: ' + JSON.stringify(frameCheck)
+      'optical hairline frame present on album sleeve: ' + JSON.stringify(frameCheck)
     )
     await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] })
     const lightFrameCheck = await readSleeveFrame()

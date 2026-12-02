@@ -109,11 +109,11 @@ export const page = `<!doctype html>
     .add-link span, .brand-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   }
   @media (max-width: 1099px) and (min-width: 701px) {
-    .bar { padding: 0 16px; gap: 8px; flex-wrap: wrap; }
-    .bar:has(.pills:not(:empty)) { padding-top: 12px; padding-bottom: 10px; row-gap: 8px; }
+    .bar { padding: 0 16px; gap: 8px; flex-wrap: nowrap; }
+    .bar:has(.pills:not(:empty)) { flex-wrap: wrap; padding-top: 12px; padding-bottom: 10px; row-gap: 8px; }
     .rooms { margin-left: 4px; gap: 2px; }
     .rooms a { padding: 0 10px; font-size: 14px; }
-    .find-box { flex: 1 1 180px; min-width: 120px; }
+    .find-box { flex: 1 1 0; min-width: 120px; }
     .bar-right { display: contents; }
     .bar .pills { order: 10; flex: 0 0 100%; justify-content: center; flex-wrap: wrap; }
     .bar .pills:empty { display: none; }
@@ -122,14 +122,15 @@ export const page = `<!doctype html>
     .bar .more-btn { padding: 0 9px; }
   }
   @media (max-width: 860px) and (min-width: 701px) {
-    .bar { padding: 0 12px; gap: 6px; }
+    .bar { padding: 0 10px; gap: 5px; }
     .rooms { margin-left: 2px; gap: 1px; }
-    .rooms a { padding: 0 7px; font-size: 13.5px; }
-    .find-box { flex: 1 1 140px; min-width: 120px; }
+    .rooms a { padding: 0 6px; font-size: 13px; }
+    .find-box { flex: 1 1 0; min-width: 120px; }
     .find-box svg { left: 11px; }
     .find-box input[type=search] { padding-left: 34px; font-size: 13.5px; }
-    .net-pill { padding: 0 8px; gap: 5px; font-size: 12px; }
-    .bar .more-btn { padding: 0 8px; font-size: 13px; }
+    .net-pill { padding: 0 7px; gap: 4px; font-size: 12px; }
+    .bar .add-link, #tvBtn { width: 36px; }
+    .bar .more-btn { padding: 0 7px; font-size: 13px; }
   }
   .pill { font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: var(--r-pill); background: var(--raised); color: var(--dim); white-space: nowrap; }
   .pill b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }

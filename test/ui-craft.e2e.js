@@ -238,6 +238,24 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
       cast: { status: () => ({ receivers: [], active: null }) },
       chromecast: { devices: () => [], status: () => ({ active: null }) },
       external: { getConfig: () => ({ capabilities: { ready: false }, providers: [], indexers: [] }) },
+      discover: {
+        listCreators: () => ({ creators: [] }),
+        feed: async () => ({ creators: [], items: [], errors: [], updatedAt: Date.now() }),
+        browse: async ({ query }) => ({
+          creators: [{ id: 'yt:demo', source: 'youtube', name: 'Signal Lab', url: 'https://youtube.com/@signallab', followed: false }],
+          items: [{
+            id: 'yt:demo-1',
+            acquireId: 'clip:demo1',
+            source: 'youtube',
+            title: `${query} Session Live`,
+            creatorName: 'Signal Lab',
+            duration: 420,
+            publishedAt: Date.now() - 3600_000,
+            url: 'https://youtube.com/watch?v=demo1'
+          }],
+          errors: []
+        })
+      },
       posterUrl: async () => artStub.base + '/poster.png',
       backdropUrl: async () => artStub.base + '/backdrop.png',
       logoUrl: async () => artStub.base + '/logo.png'
@@ -634,7 +652,61 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     statusOverride = null
     await saveShot('p2p-stats-v1.png')
 
-    // 7. Zero uncaught page errors or console errors
+    // 7. Work item C: Discover quiet craft unification — no competing input at rest, borderless topic rail,
+    // collapsible Follow creator disclosure, optical-framed drop cards, and all tested sections intact.
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] })
+    await evaluate(`location.hash = '#discover'; true`)
+    await waitFor(`!$('tab-discover').hidden && document.querySelectorAll('#discTopics .chip').length === 6 && document.querySelectorAll('#discArtists .chip').length === 1`, 'Discover loaded with topics and artists')
+
+    const discRest = await evaluate(`(() => ({
+      followWrapHidden: $('discFollowWrap').hidden,
+      followInputVisible: $('discFollowInput').offsetParent !== null,
+      followExpanded: $('discFollowToggle').getAttribute('aria-expanded'),
+      topicCount: document.querySelectorAll('#discTopics .chip').length,
+      hasMoviesBtn: $('extBrowseMovies').offsetParent !== null,
+      hasSeriesBtn: $('extBrowseSeries').offsetParent !== null,
+      shelvesText: $('discShelves').textContent.trim(),
+      artists: [...document.querySelectorAll('#discArtists .chip')].map(el => el.textContent.trim())
+    }))()`)
+    assert.equal(discRest.followWrapHidden, true, 'Follow creator form is tucked behind disclosure at rest')
+    assert.equal(discRest.followInputVisible, false, 'Discover shows no competing resting text input')
+    assert.equal(discRest.followExpanded, 'false', 'Follow creator toggle reports aria-expanded=false at rest')
+    assert.equal(discRest.topicCount, 6, 'Discover renders 6 topic chips in borderless rail')
+    assert.equal(discRest.hasMoviesBtn, true, 'Movies and shows keeps #extBrowseMovies visible')
+    assert.equal(discRest.hasSeriesBtn, true, 'Movies and shows keeps #extBrowseSeries visible')
+    assert.equal(discRest.shelvesText, 'A Soulseek shelf you open from Search shows here.', 'Shelves empty copy preserved')
+    assert.deepEqual(discRest.artists, ['Test Band'], 'More from artists you have shows library artist')
+    await saveShot('discover-resting.png')
+
+    // Search your sources focuses top-bar #srcInput
+    await evaluate(`$('discAsk').click(); true`)
+    const askFocused = await evaluate(`document.activeElement === $('srcInput')`)
+    assert.equal(askFocused, true, 'Search your sources focuses the top-bar search input')
+
+    // Follow creator disclosure opens, focuses #discFollowInput, and closes on Escape
+    await waitFor(`!$('discFollowToggle').disabled`, 'Follow creator toggle enabled')
+    await evaluate(`$('discFollowToggle').click(); true`)
+    await waitFor(`!$('discFollowWrap').hidden && $('discFollowToggle').getAttribute('aria-expanded') === 'true' && document.activeElement === $('discFollowInput')`, 'Follow creator disclosure opens and focuses input')
+    await evaluate(`$('discFollowInput').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true`)
+    await waitFor(`$('discFollowWrap').hidden && $('discFollowToggle').getAttribute('aria-expanded') === 'false'`, 'Escape closes empty Follow creator disclosure')
+
+    // Browsing a topic renders borderless optical-framed .disc-card / .disc-thumb cards
+    await evaluate(`document.querySelector('#discTopics .chip[data-fk="disc-topic-Music"]').click(); true`)
+    await waitFor(`document.querySelectorAll('#discFeedGrid .disc-card').length === 1`, 'topic browse rendered Discover card')
+    const discCardCheck = await evaluate(`(() => {
+      const card = document.querySelector('#discFeedGrid .disc-card')
+      const thumb = document.querySelector('#discFeedGrid .disc-thumb')
+      return {
+        cardBg: getComputedStyle(card).backgroundColor,
+        cardBorder: getComputedStyle(card).borderTopWidth,
+        thumbShadow: getComputedStyle(thumb).boxShadow
+      }
+    })()`)
+    assert.equal(discCardCheck.cardBorder, '0px', 'Discover drop cards are borderless')
+    assert.ok(discCardCheck.thumbShadow.includes('140, 145, 160'), 'Discover drop thumbnail carries optical hairline frame: ' + JSON.stringify(discCardCheck))
+    await saveShot('discover-browse.png')
+
+    // 8. Zero uncaught page errors or console errors
     assert.deepEqual(issues, [], 'zero uncaught page or console errors')
   } finally {
     if (browser) await browser.close()

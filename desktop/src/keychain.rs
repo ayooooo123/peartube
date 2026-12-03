@@ -48,7 +48,7 @@ mod macos {
         ) -> c_int;
         fn pt_bind_pip_window_to_app();
         fn pt_unbind_pip_windows();
-        fn pt_configure_pip_window(bound_to_app: c_int);
+        fn pt_configure_pip_window(bound_to_app: c_int, defer_for_fullscreen: c_int);
         fn pt_drag_bound_pip_window();
         fn pt_reparent_video_view(to_pip: c_int);
         fn pt_set_video_view_in_app_mini(active: c_int, corner_radius: f64, hidden: c_int);
@@ -64,9 +64,14 @@ mod macos {
         unsafe { pt_unbind_pip_windows() };
     }
 
-    pub fn configure_pip_window(bound_to_app: bool) {
+    pub fn configure_pip_window(bound_to_app: bool, defer_for_fullscreen: bool) {
         // SAFETY: Configures our own PiP NSWindow style, level, and optional parent attachment on main thread.
-        unsafe { pt_configure_pip_window(c_int::from(bound_to_app)) };
+        unsafe {
+            pt_configure_pip_window(
+                c_int::from(bound_to_app),
+                c_int::from(defer_for_fullscreen),
+            )
+        };
     }
 
     pub fn drag_bound_pip_window() {
@@ -486,7 +491,7 @@ pub fn bind_pip_window_to_app() {}
 pub fn unbind_pip_windows() {}
 
 #[cfg(not(target_os = "macos"))]
-pub fn configure_pip_window(_bound_to_app: bool) {}
+pub fn configure_pip_window(_bound_to_app: bool, _defer_for_fullscreen: bool) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn drag_bound_pip_window() {}

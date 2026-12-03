@@ -118,7 +118,7 @@ impl FloatingPipPlayer {
 
     pub fn set_bound_to_app_live(&mut self, bound: bool, cx: &mut Context<Self>) {
         self.bound_to_app = bound;
-        peartube::keychain::configure_pip_window(bound);
+        peartube::keychain::configure_pip_window(bound, false);
         cx.notify();
     }
 

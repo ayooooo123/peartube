@@ -60,7 +60,9 @@ int pt_authenticate_device_owner(const char *reason_utf8, char *err_buf, size_t 
 static NSString *const kPearTubePipWindowId = @"com.peartube.app.pip";
 static id g_bound_pip_main_resize_obs = nil;
 static id g_bound_pip_self_resize_obs = nil;
+static id g_bound_pip_main_active_obs = nil;
 static id g_bound_pip_fullscreen_exit_obs = nil;
+static uint64_t g_pip_config_gen = 0;
 static BOOL g_pip_clamping = NO;
 
 static void pt_find_windows(NSWindow **outMain, NSWindow **outPip) {
@@ -163,6 +165,10 @@ static void pt_remove_bound_pip_observers(void) {
         [nc removeObserver:g_bound_pip_self_resize_obs];
         g_bound_pip_self_resize_obs = nil;
     }
+    if (g_bound_pip_main_active_obs) {
+        [nc removeObserver:g_bound_pip_main_active_obs];
+        g_bound_pip_main_active_obs = nil;
+    }
     if (g_bound_pip_fullscreen_exit_obs) {
         [nc removeObserver:g_bound_pip_fullscreen_exit_obs];
         g_bound_pip_fullscreen_exit_obs = nil;
@@ -196,6 +202,16 @@ static void pt_install_bound_pip_observers(NSWindow *mainWin, NSWindow *pipWin) 
                                                   object:pipWin
                                                    queue:[NSOperationQueue mainQueue]
                                               usingBlock:clampBlock];
+    g_bound_pip_main_active_obs = [nc addObserverForName:NSWindowDidBecomeMainNotification
+                                                  object:mainWin
+                                                   queue:[NSOperationQueue mainQueue]
+                                              usingBlock:^(NSNotification * _Nonnull note) {
+                                                  (void)note;
+                                                  NSWindow *m = weakMain;
+                                                  NSWindow *p = weakPip;
+                                                  if (!m || !p || p.parentWindow != m) return;
+                                                  [p orderWindow:NSWindowAbove relativeTo:m.windowNumber];
+                                              }];
 }
 
 static void pt_style_pip_window(NSWindow *pipWin) {
@@ -218,17 +234,48 @@ static void pt_style_pip_window(NSWindow *pipWin) {
     }
 }
 
-void pt_configure_pip_window(int bound_to_app);
+static void pt_attach_bound_pip_now(NSWindow *mainWin, NSWindow *pipWin, BOOL snapToBottomRight) {
+    if (!mainWin || !pipWin) return;
+    pt_style_pip_window(pipWin);
+    if ([pipWin isKindOfClass:[NSPanel class]]) {
+        [(NSPanel *)pipWin setFloatingPanel:NO];
+    }
+    [pipWin setLevel:NSNormalWindowLevel];
+    [pipWin setCollectionBehavior:NSWindowCollectionBehaviorMoveToActiveSpace];
+
+    NSRect desired = pipWin.frame;
+    if (snapToBottomRight) {
+        desired.origin.x = mainWin.frame.origin.x + mainWin.frame.size.width - desired.size.width - 24.0;
+        desired.origin.y = mainWin.frame.origin.y + 24.0;
+    }
+    NSRect clamped = pt_clamp_rect_in_parent(desired, mainWin.frame);
+    if (!NSEqualRects(clamped, pipWin.frame)) {
+        [pipWin setFrame:clamped display:YES animate:NO];
+    }
+    if (pipWin.parentWindow != mainWin) {
+        if (pipWin.parentWindow) {
+            [pipWin.parentWindow removeChildWindow:pipWin];
+        }
+        [mainWin addChildWindow:pipWin ordered:NSWindowAbove];
+    }
+    [pipWin orderWindow:NSWindowAbove relativeTo:mainWin.windowNumber];
+    [pipWin orderFront:nil];
+    pt_install_bound_pip_observers(mainWin, pipWin);
+}
 
 // Configures the PiP window as either:
 // - bound_to_app != 0: an AppKit child window at NSNormalWindowLevel strictly clamped inside
 //   the main PearTube window (moves/hides/minimizes with PearTube, covered by other apps,
 //   looks & feels identical to system PiP with 120fps native dragging).
+//   When defer_for_fullscreen != 0 (or mainWin is in macOS fullscreen), keeps PiP visible via
+//   FullScreenAuxiliary until fullscreen exit completes, then attaches inside mainWin's frame.
 // - bound_to_app == 0: a free-floating system PiP window at NSFloatingWindowLevel across all
 //   Spaces with ZERO corner snapping.
-void pt_configure_pip_window(int bound_to_app) {
+void pt_configure_pip_window(int bound_to_app, int defer_for_fullscreen) {
     dispatch_block_t work = ^{
         @autoreleasepool {
+            g_pip_config_gen += 1;
+            uint64_t myGen = g_pip_config_gen;
             NSWindow *mainWin = nil;
             NSWindow *pipWin = nil;
             pt_find_windows(&mainWin, &pipWin);
@@ -236,44 +283,54 @@ void pt_configure_pip_window(int bound_to_app) {
             pt_style_pip_window(pipWin);
             if (bound_to_app && mainWin) {
                 BOOL mainFullscreen = (mainWin.styleMask & NSWindowStyleMaskFullScreen) != 0;
-                if (mainFullscreen) {
-                    // Main window is still in/exiting macOS Fullscreen Space: keep PiP visible
-                    // immediately as FullScreenAuxiliary and attach as child the instant fullscreen exits.
+                if (defer_for_fullscreen || mainFullscreen) {
+                    // Main window is exiting fullscreen: keep PiP visible immediately as
+                    // FullScreenAuxiliary and attach cleanly once fullscreen exit completes.
                     pt_remove_bound_pip_observers();
                     if (pipWin.parentWindow) {
                         [pipWin.parentWindow removeChildWindow:pipWin];
                     }
+                    if ([pipWin isKindOfClass:[NSPanel class]]) {
+                        [(NSPanel *)pipWin setFloatingPanel:YES];
+                    }
                     [pipWin setLevel:NSFloatingWindowLevel];
                     [pipWin setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary];
                     [pipWin orderFront:nil];
+
+                    dispatch_block_t finalizeAttach = ^{
+                        @autoreleasepool {
+                            if (g_pip_config_gen != myGen) return;
+                            NSWindow *curMain = nil;
+                            NSWindow *curPip = nil;
+                            pt_find_windows(&curMain, &curPip);
+                            if (!curMain || !curPip) return;
+                            if ((curMain.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
+                            g_pip_config_gen += 1;
+                            pt_attach_bound_pip_now(curMain, curPip, YES);
+                        }
+                    };
                     g_bound_pip_fullscreen_exit_obs = [[NSNotificationCenter defaultCenter]
                         addObserverForName:NSWindowDidExitFullScreenNotification
                                     object:mainWin
                                      queue:[NSOperationQueue mainQueue]
                                 usingBlock:^(NSNotification * _Nonnull note) {
                                     (void)note;
-                                    pt_configure_pip_window(1);
+                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)),
+                                                   dispatch_get_main_queue(), finalizeAttach);
                                 }];
+                    // Fallback for GPUI SimpleFullscreen (which exits without NSWindowDidExitFullScreenNotification).
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(750 * NSEC_PER_MSEC)),
+                                   dispatch_get_main_queue(), finalizeAttach);
                     return;
                 }
-                [pipWin setLevel:NSNormalWindowLevel];
-                [pipWin setCollectionBehavior:NSWindowCollectionBehaviorMoveToActiveSpace];
-                NSRect clamped = pt_clamp_rect_in_parent(pipWin.frame, mainWin.frame);
-                if (!NSEqualRects(clamped, pipWin.frame)) {
-                    [pipWin setFrame:clamped display:YES animate:NO];
-                }
-                if (pipWin.parentWindow != mainWin) {
-                    if (pipWin.parentWindow) {
-                        [pipWin.parentWindow removeChildWindow:pipWin];
-                    }
-                    [mainWin addChildWindow:pipWin ordered:NSWindowAbove];
-                }
-                [pipWin orderFront:nil];
-                pt_install_bound_pip_observers(mainWin, pipWin);
+                pt_attach_bound_pip_now(mainWin, pipWin, NO);
             } else {
                 pt_remove_bound_pip_observers();
                 if (pipWin.parentWindow) {
                     [pipWin.parentWindow removeChildWindow:pipWin];
+                }
+                if ([pipWin isKindOfClass:[NSPanel class]]) {
+                    [(NSPanel *)pipWin setFloatingPanel:YES];
                 }
                 [pipWin setLevel:NSFloatingWindowLevel];
                 [pipWin setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary];
@@ -283,19 +340,18 @@ void pt_configure_pip_window(int bound_to_app) {
     };
     if ([NSThread isMainThread]) work();
     else dispatch_async(dispatch_get_main_queue(), work);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)),
-                   dispatch_get_main_queue(), work);
 }
 
 // Physically binds the PiP NSWindow to the main PearTube NSWindow as an AppKit child window.
 void pt_bind_pip_window_to_app(void) {
-    pt_configure_pip_window(1);
+    pt_configure_pip_window(1, 0);
 }
 
 // Detaches any child PiP windows cleanly before closing or unbinding back to system floating PiP.
 void pt_unbind_pip_windows(void) {
     dispatch_block_t work = ^{
         @autoreleasepool {
+            g_pip_config_gen += 1;
             pt_remove_bound_pip_observers();
             for (NSWindow *w in [NSApp windows]) {
                 NSArray<NSWindow *> *children = [w.childWindows copy];

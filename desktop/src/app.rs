@@ -8478,15 +8478,11 @@ impl PearTube {
         self.player_observer = None;
         self.close_minimized_video(window, cx);
         let bound = self.settings.pip_bound_to_app;
-        if bound {
-            // Bound to app: keep playback inside the single main PearTube window as a true
-            // in-app draggable corner-snapping mini-player (no second OS window, zero reload!).
-            self.dock_existing_play_in_app_mini(play, window, cx);
-        } else {
-            // Unbound: pop the existing live player out to system floating PiP with zero reload.
-            self.open_floating_pip_from_existing(play, false, window, cx);
-            window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-        }
+        // Both in-app mini-player (bound child window clamped strictly inside main PearTube window)
+        // and system PiP (free-floating window across Spaces) share the same hardware-composited
+        // 120fps FloatingPipPlayer with zero reload and zero corner snapping.
+        self.open_floating_pip_from_existing(play, bound, window, cx);
+        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
         cx.notify();
     }
 
@@ -8542,7 +8538,7 @@ impl PearTube {
             kind: if bound_to_app { WindowKind::Normal } else { WindowKind::Floating },
             is_movable: true,
             app_owns_titlebar_drag: true,
-            is_resizable: !bound_to_app,
+            is_resizable: true,
             is_minimizable: false,
             window_background: WindowBackgroundAppearance::Transparent,
             window_min_size: Some(size(px(288.), px(162.))),
@@ -8568,13 +8564,7 @@ impl PearTube {
         {
             self.floating_pip = Some(FloatingPipHandle { window: pip_win, view });
             keychain::reparent_video_view(true);
-            if bound_to_app {
-                cx.spawn(async move |_, cx| {
-                    cx.background_executor().timer(Duration::from_millis(25)).await;
-                    let _ = cx.update(|_| keychain::bind_pip_window_to_app());
-                })
-                .detach();
-            }
+            keychain::configure_pip_window(bound_to_app);
         }
     }
 
@@ -8729,13 +8719,9 @@ impl PearTube {
         let next = !self.settings.pip_bound_to_app;
         self.settings.pip_bound_to_app = next;
         let _ = self.settings.save_for_vault(self.vault.configured);
-        if next && let Some(handle) = self.floating_pip.take() {
-            // Pull live system PiP back into the single main PearTube window as an in-app mini-player.
-            keychain::reparent_video_view(false);
-            keychain::unbind_pip_windows();
-            let play = handle.view.read(cx).play_entity();
-            let _ = handle.window.update(cx, |_, pip_window, _| pip_window.remove_window());
-            self.dock_existing_play_in_app_mini(play, window, cx);
+        if let Some(handle) = &self.floating_pip {
+            handle.view.update(cx, |v, cx| v.set_bound_to_app_live(next, cx));
+            cx.notify();
             return;
         }
         if !next && self.minimized_video.is_some() {

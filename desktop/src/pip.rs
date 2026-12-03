@@ -118,13 +118,7 @@ impl FloatingPipPlayer {
 
     pub fn set_bound_to_app_live(&mut self, bound: bool, cx: &mut Context<Self>) {
         self.bound_to_app = bound;
-        if bound {
-            peartube::keychain::bind_pip_window_to_app();
-            peartube::keychain::snap_pip_window_to_corner(true);
-        } else {
-            peartube::keychain::unbind_pip_windows();
-            peartube::keychain::snap_pip_window_to_corner(false);
-        }
+        peartube::keychain::configure_pip_window(bound);
         cx.notify();
     }
 
@@ -176,20 +170,27 @@ impl FloatingPipPlayer {
         });
     }
 
-    fn toggle_bind_to_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Docking back into the app moves the live video view into the single main PearTube
-        // window as a true in-app mini-player (no second OS window, zero video reload!).
-        peartube::keychain::reparent_video_view(false);
-        peartube::keychain::unbind_pip_windows();
-        let play = self.play.clone();
-        let parent = self.parent.clone();
-        let main_win = self.main_window;
-        window.remove_window();
-        let _ = main_win.update(cx, |_, main_window, cx| {
-            main_window.activate_window();
-            let _ = parent.update(cx, |app, cx| {
-                app.floating_pip = None;
-                app.dock_existing_play_in_app_mini(play, main_window, cx);
+    fn toggle_bind_to_app(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // Live toggle between in-app child PiP (clamped inside main window at NSNormalWindowLevel)
+        // and free-floating system PiP (NSFloatingWindowLevel across Spaces) with zero reload or flicker.
+        let next = !self.bound_to_app;
+        self.set_bound_to_app_live(next, cx);
+        let _ = self.parent.update(cx, |app, cx| {
+            app.settings.pip_bound_to_app = next;
+            let _ = app.settings.save_for_vault(app.vault.configured);
+            cx.notify();
+        });
+    }
+
+    fn play_next_in_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent_next = self.parent.clone();
+        let main_for_next = self.main_window;
+        self.close_from_pip(false, window, cx);
+        let _ = main_for_next.update(cx, |_, main_win, cx| {
+            let _ = parent_next.update(cx, |app, cx| {
+                if app.has_next_in_video_queue() {
+                    app.play_next_in_queue(main_win, cx);
+                }
             });
         });
     }
@@ -218,6 +219,7 @@ impl Render for FloatingPipPlayer {
         let entry = st.entry().clone();
         let playing = st.is_playing();
         let buffering = st.is_buffering();
+        let has_next = st.has_next_in_queue();
         let pos = st.position();
         let dur = st.duration();
         let ratio = dur
@@ -260,6 +262,8 @@ impl Render for FloatingPipPlayer {
             .id("floating-pip-root")
             .relative()
             .size_full()
+            .rounded(px(14.))
+            .overflow_hidden()
             .bg(transparent_black())
             .border_1()
             .border_color(GLASS_BORDER)
@@ -289,8 +293,11 @@ impl Render for FloatingPipPlayer {
                     this.expand_to_main(window, cx);
                 } else {
                     this.last_click = Some(now);
-                    window.start_window_move();
-                    peartube::keychain::snap_pip_window_to_corner(this.bound_to_app);
+                    if this.bound_to_app {
+                        peartube::keychain::drag_bound_pip_window();
+                    } else {
+                        window.start_window_move();
+                    }
                 }
             }))
             // Live hardware-accelerated AVSampleBufferDisplayLayer video surface
@@ -396,7 +403,7 @@ impl Render for FloatingPipPlayer {
                                                         .text_size(px(11.))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(rgb(PEARL))
-                                                        .child(if self.bound_to_app { "Unbind" } else { "Bind" }),
+                                                        .child(if self.bound_to_app { "Pop out" } else { "In app" }),
                                                 ),
                                         )
                                         .child(
@@ -456,7 +463,16 @@ impl Render for FloatingPipPlayer {
                                             play_for_fwd.update(cx, |p, cx| p.skip_mini(true, cx));
                                         })
                                         .child(Icon::new(IconName::RotateCw).with_size(px(15.)).text_color(rgb(PEARL))),
-                                ),
+                                )
+                                .when(has_next, |row| {
+                                    row.child(
+                                        glass_circle("pip-next", 34., hsla(0., 0., 0., 0.45))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.play_next_in_queue(window, cx);
+                                            }))
+                                            .child(Icon::new(Lucide::SkipForward).with_size(px(15.)).text_color(rgb(PEARL))),
+                                    )
+                                }),
                         )
                         // Bottom row: timestamp + hairline progress track
                         .child(
@@ -477,11 +493,7 @@ impl Render for FloatingPipPlayer {
                                             div()
                                                 .text_size(px(10.))
                                                 .text_color(hsla(0., 0., 1., 0.56))
-                                                .child(if self.bound_to_app {
-                                                    "Bound to app · Double-click to expand"
-                                                } else {
-                                                    "Drag to move · Double-click to expand"
-                                                }),
+                                                .child("Drag to move · Double-click to expand"),
                                         ),
                                 )
                                 .child(

@@ -48,7 +48,8 @@ mod macos {
         ) -> c_int;
         fn pt_bind_pip_window_to_app();
         fn pt_unbind_pip_windows();
-        fn pt_snap_pip_window_to_corner(bound_to_app: c_int);
+        fn pt_configure_pip_window(bound_to_app: c_int);
+        fn pt_drag_bound_pip_window();
         fn pt_reparent_video_view(to_pip: c_int);
         fn pt_set_video_view_in_app_mini(active: c_int, corner_radius: f64, hidden: c_int);
     }
@@ -63,9 +64,14 @@ mod macos {
         unsafe { pt_unbind_pip_windows() };
     }
 
-    pub fn snap_pip_window_to_corner(bound_to_app: bool) {
-        // SAFETY: Dispatches safely to the AppKit main thread and animates our PiP NSWindow frame.
-        unsafe { pt_snap_pip_window_to_corner(c_int::from(bound_to_app)) };
+    pub fn configure_pip_window(bound_to_app: bool) {
+        // SAFETY: Configures our own PiP NSWindow style, level, and optional parent attachment on main thread.
+        unsafe { pt_configure_pip_window(c_int::from(bound_to_app)) };
+    }
+
+    pub fn drag_bound_pip_window() {
+        // SAFETY: Runs a native AppKit mouse-tracking loop on the main thread moving our bound child PiP window.
+        unsafe { pt_drag_bound_pip_window() };
     }
 
     pub fn reparent_video_view(to_pip: bool) {
@@ -468,9 +474,9 @@ mod macos {
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    bind_pip_window_to_app, delete_key, generate_vmk_hex, has_stored_key, load_key,
-    reparent_video_view, save_key, set_video_view_in_app_mini, snap_pip_window_to_corner,
-    unbind_pip_windows,
+    bind_pip_window_to_app, configure_pip_window, delete_key, drag_bound_pip_window,
+    generate_vmk_hex, has_stored_key, load_key, reparent_video_view, save_key,
+    set_video_view_in_app_mini, unbind_pip_windows,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -480,7 +486,10 @@ pub fn bind_pip_window_to_app() {}
 pub fn unbind_pip_windows() {}
 
 #[cfg(not(target_os = "macos"))]
-pub fn snap_pip_window_to_corner(_bound_to_app: bool) {}
+pub fn configure_pip_window(_bound_to_app: bool) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn drag_bound_pip_window() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn reparent_video_view(_to_pip: bool) {}

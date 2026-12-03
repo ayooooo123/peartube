@@ -411,6 +411,7 @@ pub struct PearTube {
     discover_thumbs_seq: u64,
     pub(crate) discover_thumbs_pending: HashSet<String>,
     pub(crate) discover_thumbs_failed: HashMap<String, Instant>,
+    pub(crate) last_scroll_prefetch: Option<Instant>,
     _window_activation_sub: Subscription,
     idle_trim_task: Option<Task<()>>,
     discover_clear_input: bool,
@@ -1010,6 +1011,7 @@ impl PearTube {
             discover_thumbs_seq: 0,
             discover_thumbs_pending: HashSet::new(),
             discover_thumbs_failed: HashMap::new(),
+            last_scroll_prefetch: None,
             _window_activation_sub: window_activation_sub,
             idle_trim_task: None,
             discover_clear_input: false,
@@ -1338,7 +1340,6 @@ impl PearTube {
                     cx.drop_image(img, None);
                 }
             });
-            std::thread::spawn(peartube::worker::release_unused_memory);
         })
         .detach();
     }
@@ -1397,19 +1398,18 @@ impl PearTube {
 
     fn schedule_idle_memory_trim(&mut self, cx: &mut Context<Self>) {
         self.idle_trim_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(12)).await;
+            cx.background_executor().timer(Duration::from_secs(60)).await;
             let occluded = peartube::keychain::is_main_window_occluded();
+            if !occluded {
+                return;
+            }
             let _ = this.update(cx, |this, cx| {
                 if matches!(this.screen, Screen::Play(_)) {
                     return;
                 }
-                if occluded {
-                    // Window is minimized, hidden, or covered: release decoded artwork + MetalAtlas tiles.
-                    this.trim_thumb_cache(8, 2 * 1024 * 1024, true, cx);
-                } else {
-                    // Window is still visible alongside another app: only drop off-screen unpinned art.
-                    this.trim_thumb_cache(48, 9 * 1024 * 1024, false, cx);
-                }
+                // Gently trim only off-screen unpinned art when hidden/minimized for > 60s
+                // so returning to the app never flashes visible posters blank.
+                this.trim_thumb_cache(260, 56 * 1024 * 1024, false, cx);
                 cx.notify();
             });
             std::thread::spawn(peartube::worker::release_unused_memory);
@@ -1429,14 +1429,17 @@ impl PearTube {
                         .and_then(|it| (!it.backdrop.trim().is_empty()).then_some(it.backdrop.clone()));
                     self.prefetch_hero_art(hero_imdb, hint, cx);
                 }
+                let off_y: f32 = self.main_scroll_handle.offset().y.into();
+                let start = ((-off_y).max(0.0) / 330.0) as usize;
                 let pairs: Vec<(String, String)> = self
                     .external_catalog
                     .because_you_watched_shelves
                     .iter()
                     .chain(self.external_catalog.home_shelves.iter())
                     .filter(|s| !s.visible_items.is_empty())
-                    .take(4)
-                    .flat_map(|s| s.visible_items.iter().take(14))
+                    .skip(start.saturating_sub(1))
+                    .take(6)
+                    .flat_map(|s| s.visible_items.iter().take(16))
                     .map(|it| (it.imdb_id.clone(), it.poster.clone()))
                     .collect();
                 if !pairs.is_empty() {
@@ -1446,6 +1449,8 @@ impl PearTube {
                 self.prefetch_album_covers(cx);
             }
             Room::Watch(kind) => {
+                let off_y: f32 = self.main_scroll_handle.offset().y.into();
+                let start = ((-off_y).max(0.0) / 330.0) as usize;
                 let shelves = match kind {
                     WatchKind::Movies => &self.external_catalog.movie_shelves,
                     WatchKind::Series => &self.external_catalog.series_shelves,
@@ -1454,8 +1459,9 @@ impl PearTube {
                 let pairs: Vec<(String, String)> = shelves
                     .iter()
                     .filter(|s| !s.visible_items.is_empty())
-                    .take(4)
-                    .flat_map(|s| s.visible_items.iter().take(14))
+                    .skip(start.saturating_sub(1))
+                    .take(6)
+                    .flat_map(|s| s.visible_items.iter().take(16))
                     .map(|it| (it.imdb_id.clone(), it.poster.clone()))
                     .collect();
                 if !pairs.is_empty() {
@@ -1466,7 +1472,7 @@ impl PearTube {
                         .external_catalog
                         .watch_grid_items
                         .iter()
-                        .take(24)
+                        .take(36)
                         .map(|it| (it.imdb_id.clone(), it.poster.clone()))
                         .collect();
                     self.prefetch_catalog_item_posters(&grid_pairs, cx);
@@ -1481,8 +1487,8 @@ impl PearTube {
     }
 
     pub(crate) fn store_thumb(&mut self, key: String, img: Arc<RenderImage>, cx: &mut Context<Self>) {
-        const MAX_THUMBS_ITEMS: usize = 72;
-        const MAX_THUMBS_BYTES: usize = 12 * 1024 * 1024;
+        const MAX_THUMBS_ITEMS: usize = 500;
+        const MAX_THUMBS_BYTES: usize = 96 * 1024 * 1024;
         self.discover_thumbs_failed.remove(&key);
         let already_present = self.discover_thumbs.values().any(|other| other.id == img.id);
         let incoming_bytes = if already_present { 0 } else { render_image_bytes(&img) };
@@ -1540,7 +1546,6 @@ impl PearTube {
         self.room = room.clone();
         self.screen = Screen::List;
         if room_changed {
-            self.trim_thumb_cache(40, 8 * 1024 * 1024, false, cx);
             self.prefetch_visible_room_art(cx);
         }
         if let Room::Watch(ref kind) = room {
@@ -4986,7 +4991,7 @@ impl PearTube {
                         );
                         Some(hit)
                     } else if let Some(api) = client.as_ref()
-                        && let Ok(Some(card)) = api.meta_card(&imdb_req)
+                        && let Ok(Some(card)) = api.meta_card_fast(&imdb_req)
                         && let Some(p2p_bg) = card.backdrop_url.as_deref()
                         && p2p_bg.starts_with("/v1/art/")
                         && let Some((hit, _)) = decode(&bg_key_req, p2p_bg, ART_MAX_BACKDROP_PX, false)
@@ -10171,11 +10176,11 @@ fn collect_discover_thumbs(creators: &[DiscoverCreator], items: &[DiscoverItem])
     paths
 }
 
-pub(crate) const ART_MAX_POSTER_PX: u32 = 240;
-pub(crate) const ART_MAX_COVER_PX: u32 = 200;
-pub(crate) const ART_MAX_THUMB_PX: u32 = 240;
-pub(crate) const ART_MAX_BACKDROP_PX: u32 = 800;
-pub(crate) const ART_MAX_LOGO_PX: u32 = 360;
+pub(crate) const ART_MAX_POSTER_PX: u32 = 400;
+pub(crate) const ART_MAX_COVER_PX: u32 = 360;
+pub(crate) const ART_MAX_THUMB_PX: u32 = 400;
+pub(crate) const ART_MAX_BACKDROP_PX: u32 = 1280;
+pub(crate) const ART_MAX_LOGO_PX: u32 = 560;
 
 pub(crate) fn render_image_bytes(img: &RenderImage) -> usize {
     let mut total = 0usize;

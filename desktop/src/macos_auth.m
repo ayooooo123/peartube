@@ -618,38 +618,9 @@ void pt_free_bytes(uint8_t *ptr) {
     free(ptr);
 }
 
-static void pt_set_double_buffered_metal_layer(CALayer *layer) {
-    if (!layer) return;
-    if ([layer isKindOfClass:[CAMetalLayer class]]) {
-        CAMetalLayer *ml = (CAMetalLayer *)layer;
-        if (ml.maximumDrawableCount > 2) {
-            ml.maximumDrawableCount = 2;
-        }
-    }
-    for (CALayer *sub in layer.sublayers) {
-        pt_set_double_buffered_metal_layer(sub);
-    }
-}
-
-static void pt_walk_view_metal_layers(NSView *view) {
-    if (!view) return;
-    pt_set_double_buffered_metal_layer(view.layer);
-    for (NSView *sub in view.subviews) {
-        pt_walk_view_metal_layers(sub);
-    }
-}
-
-// Switches GPUI's CAMetalLayer from triple-buffering (3 × 16.3 MB = 49 MB IOSurface on Retina)
-// to double-buffering (2 × 16.3 MB = 32.6 MB), saving ~16.3 MB of idle GPU memory immediately.
+// Preserves macOS's default triple-buffered CAMetalLayer (maximumDrawableCount = 3)
+// so 60–120 Hz ProMotion scrolling never stalls waiting on a single back-buffer drawable.
 void pt_configure_main_window_metal_memory(void) {
-    dispatch_block_t work = ^{
-        @autoreleasepool {
-            for (NSWindow *w in [NSApp windows]) {
-                pt_walk_view_metal_layers(w.contentView);
-            }
-        }
-    };
-    dispatch_async(dispatch_get_main_queue(), work);
 }
 
 // Returns 1 if the main PearTube window is minimized, hidden, or completely occluded by other windows;

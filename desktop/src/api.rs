@@ -256,8 +256,13 @@ impl ApiClient {
         None
     }
 
-    fn get_optional_json<T: serde::de::DeserializeOwned>(&self, path: &str, label: &str) -> Result<Option<T>, String> {
-        let resp = self.request_raw("GET", path, None, DEFAULT_TIMEOUT, "application/json")?;
+    fn get_optional_json_timeout<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        label: &str,
+        timeout: Duration,
+    ) -> Result<Option<T>, String> {
+        let resp = self.request_raw("GET", path, None, timeout, "application/json")?;
         if resp.status == 404 || resp.status == 204 {
             return Ok(None);
         }
@@ -270,6 +275,10 @@ impl ApiClient {
             .map_err(|e| format!("Parse {label}: {e}"))
     }
 
+    fn get_optional_json<T: serde::de::DeserializeOwned>(&self, path: &str, label: &str) -> Result<Option<T>, String> {
+        self.get_optional_json_timeout(path, label, DEFAULT_TIMEOUT)
+    }
+
     // ---- P2P Metadata & Artwork endpoints (/v1/meta/*, /v1/art/*) ----
 
     pub fn meta_card(&self, id: &str) -> Result<Option<MetaCard>, String> {
@@ -279,6 +288,21 @@ impl ApiClient {
         }
         let encoded = percent_encode_component(clean);
         self.get_optional_json(&format!("/v1/meta/card/{encoded}"), "meta card")
+    }
+
+    /// Low-latency P2P metadata lookup (250 ms cap) for poster prefetching so local disk cache
+    /// and LAN peers answer immediately without ever stalling clearnet fallback on slow WAN peers.
+    pub fn meta_card_fast(&self, id: &str) -> Result<Option<MetaCard>, String> {
+        let clean = id.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let encoded = percent_encode_component(clean);
+        self.get_optional_json_timeout(
+            &format!("/v1/meta/card/{encoded}"),
+            "meta card",
+            Duration::from_millis(250),
+        )
     }
 
     pub fn post_meta_cache(&self, payload: &Value) -> Result<Value, String> {
@@ -2869,7 +2893,12 @@ pub fn resolve_video_art_with_options(
     let mut card_opt: Option<MetaCard> = None;
 
     if let Some(c) = client {
-        if let Ok(Some(card)) = c.meta_card(&canonical) {
+        let card_res = if p2p_only {
+            c.meta_card(&canonical)
+        } else {
+            c.meta_card_fast(&canonical)
+        };
+        if let Ok(Some(card)) = card_res {
             if !card.thumb_hash.trim().is_empty() {
                 thumb_hash = Some(card.thumb_hash.clone());
             }
@@ -4188,7 +4217,7 @@ pub fn art_disk_cache_write(key: &str, max_px: u32, preserve_alpha: bool, bytes:
         let _ = std::fs::remove_file(&tmp);
     }
     if seq > 0 && seq.is_multiple_of(64) {
-        prune_art_disk_cache(&dir, 600, 480);
+        prune_art_disk_cache(&dir, 1500, 1200);
     }
 }
 

@@ -220,4 +220,25 @@ class SearchRankingTest {
         assertFalse(SearchRanking.isSpellingCorrection("nick fuentes", "nick fuentes debate"))
         assertFalse(SearchRanking.isSpellingCorrection("batman", "batman begins"))
     }
+
+    @Test
+    fun rankMusicResultRanksEstablishedArtistAboveZeroSubscriberStub() {
+        val stub = YtmArtistSummary(
+            browseId = "UCstub000000000000000001",
+            name = "Delete",
+            subscribers = "",
+            artUrl = "https://yt3.googleusercontent.com/stub",
+        )
+        val established = YtmArtistSummary(
+            browseId = "UCA2FXEWJelEn11VtIVlpnJA",
+            name = "Delete",
+            subscribers = "2.31K subscribers",
+            artUrl = "https://yt3.googleusercontent.com/delete",
+        )
+        val ranked = SearchRanking.rankMusicResult(
+            "delete",
+            YtmSearchResult(query = "delete", artists = listOf(stub, established)),
+        )
+        assertEquals("UCA2FXEWJelEn11VtIVlpnJA", ranked.artists.first().browseId)
+    }
 }

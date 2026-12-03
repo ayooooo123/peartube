@@ -918,6 +918,8 @@ object ExternalDiscoveryApi {
     private const val RESOLVED_AUDIO_TTL_MS = 30 * 60_000L
     private const val RADIO_NEXT_TTL_MS = 15 * 60_000L
     private const val YTM_CACHE_TTL_MS = 15 * 60_000L
+    private const val YTM_SEARCH_SONGS_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+    private const val YTM_SEARCH_ARTISTS_PARAMS = "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D"
     private const val VISITOR_DATA_TTL_MS = 15 * 60_000L
     private const val P2P_MISS_TTL_MS = 2 * 60_000L
 
@@ -2340,13 +2342,65 @@ object ExternalDiscoveryApi {
         }
         // Step 2: Fail closed with zero clearnet calls
         if (failClosedMeta) return@withContext YtmSearchResult(query = clean)
-        val body = ytmPost("search", JSONObject().put("query", clean))
-        val parsed = if (body != null) parseYtmSearch(body, clean) else YtmSearchResult(query = clean)
+        val (topBody, songsBody, artistsBody) = coroutineScope {
+            val top = async { ytmPost("search", JSONObject().put("query", clean)) }
+            val songs = async {
+                ytmPost(
+                    "search",
+                    JSONObject().put("query", clean).put("params", YTM_SEARCH_SONGS_PARAMS),
+                )
+            }
+            val artists = async {
+                ytmPost(
+                    "search",
+                    JSONObject().put("query", clean).put("params", YTM_SEARCH_ARTISTS_PARAMS),
+                )
+            }
+            Triple(top.await(), songs.await(), artists.await())
+        }
+        val parsed = mergeYtmSearchResponses(clean, topBody, songsBody, artistsBody)
         val finalResult = if (!parsed.isEmpty) parsed else searchItunesMusicCatalog(clean)
         if (!finalResult.isEmpty) {
             ytmSearchCache[cacheKey] = System.currentTimeMillis() to finalResult
         }
         finalResult
+    }
+
+    internal fun mergeYtmSearchResponses(
+        query: String,
+        topBody: String?,
+        songsBody: String?,
+        artistsBody: String?,
+    ): YtmSearchResult {
+        val top = topBody?.let { parseYtmSearch(it, query) } ?: YtmSearchResult(query = query)
+        val filteredSongs = songsBody?.let { parseYtmSearch(it, query) } ?: YtmSearchResult(query = query)
+        val filteredArtists = artistsBody?.let { parseYtmSearch(it, query) } ?: YtmSearchResult(query = query)
+
+        val mergedArtists = ArrayList<YtmArtistSummary>()
+        val seenArtistIds = HashSet<String>()
+        for (a in top.artists + filteredArtists.artists) {
+            if (a.browseId.isNotBlank() && seenArtistIds.add(a.browseId)) {
+                mergedArtists.add(a)
+                if (mergedArtists.size >= 15) break
+            }
+        }
+
+        val mergedSongs = ArrayList<YtmSongItem>()
+        val seenSongIds = HashSet<String>()
+        // Prefer official Songs-filtered ATV hits first, then any ATV song from the top-result view.
+        for (s in filteredSongs.songs + top.songs) {
+            if (s.videoId.isNotBlank() && seenSongIds.add(s.videoId)) {
+                mergedSongs.add(s)
+                if (mergedSongs.size >= 20) break
+            }
+        }
+
+        return YtmSearchResult(
+            query = query,
+            artists = mergedArtists,
+            songs = mergedSongs,
+            albums = top.albums.take(12),
+        )
     }
 
     private fun formatDurationSeconds(secs: Int): String {
@@ -2539,7 +2593,7 @@ object ExternalDiscoveryApi {
             collectYtmSearchItems(root, artists, songs, albums, seenArtists, seenSongs, seenAlbums)
             YtmSearchResult(
                 query = query,
-                artists = artists.take(10),
+                artists = artists.take(15),
                 songs = songs.take(20),
                 albums = albums.take(12),
             )
@@ -2586,6 +2640,51 @@ object ExternalDiscoveryApi {
         }
     }
 
+    private fun extractMusicVideoType(node: Any?, skipContents: Boolean = false): String {
+        if (node == null) return ""
+        when (node) {
+            is JSONObject -> {
+                val direct = node.optString("musicVideoType").trim()
+                if (direct.isNotEmpty()) return direct
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    if (skipContents && key == "contents") continue
+                    val found = extractMusicVideoType(node.opt(key), skipContents = false)
+                    if (found.isNotEmpty()) return found
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    val found = extractMusicVideoType(node.opt(i), skipContents = false)
+                    if (found.isNotEmpty()) return found
+                }
+            }
+        }
+        return ""
+    }
+
+    /**
+     * Only official YouTube Music audio tracks (`MUSIC_VIDEO_TYPE_ATV`) belong in Music search results;
+     * regular YouTube videos (`UGC` / `OMV`) and podcast episodes (`PODCAST_EPISODE`) are excluded.
+     */
+    private fun isPureYtmSong(node: JSONObject, subtitle: String, skipContents: Boolean = false): Boolean {
+        val vtype = extractMusicVideoType(node, skipContents = skipContents)
+        if (vtype.isNotEmpty()) return vtype == "MUSIC_VIDEO_TYPE_ATV"
+        val firstPart = subtitle.substringBefore("•").trim()
+        if (firstPart.equals("Video", ignoreCase = true) ||
+            firstPart.equals("Episode", ignoreCase = true) ||
+            firstPart.equals("Podcast", ignoreCase = true) ||
+            firstPart.equals("Playlist", ignoreCase = true) ||
+            firstPart.equals("Profile", ignoreCase = true) ||
+            firstPart.equals("Show", ignoreCase = true)
+        ) {
+            return false
+        }
+        if (subtitle.contains(" views", ignoreCase = true)) return false
+        return true
+    }
+
     private fun parseYtmCardShelfTopResult(
         card: JSONObject,
         artists: MutableList<YtmArtistSummary>,
@@ -2599,6 +2698,7 @@ object ExternalDiscoveryApi {
         val title = readYtText(card.optJSONObject("title")).trim()
         val subtitle = readYtText(card.optJSONObject("subtitle")).trim()
         val nav = titleRuns?.optJSONObject(0)?.optJSONObject("navigationEndpoint")
+            ?: card.optJSONObject("onTap")
         val browse = nav?.optJSONObject("browseEndpoint")
         val browseId = browse?.optString("browseId").orEmpty().trim()
         val pageType = browse?.optJSONObject("browseEndpointContextSupportedConfigs")
@@ -2632,7 +2732,7 @@ object ExternalDiscoveryApi {
                     albums.add(0, YtmAlbumSummary(browseId = browseId, title = title, artist = artistPart, year = year, subtitle = subtitle, artUrl = thumb))
                 }
             }
-            watchVideoId.length == 11 && title.isNotEmpty() -> {
+            watchVideoId.length == 11 && title.isNotEmpty() && isPureYtmSong(card, subtitle, skipContents = true) -> {
                 if (seenSongs.add(watchVideoId)) {
                     val parts = subtitle.split("•").map { it.trim() }
                     val durText = parts.firstOrNull { DURATION_MMSS_RE.matches(it) }.orEmpty()
@@ -2750,7 +2850,7 @@ object ExternalDiscoveryApi {
                     albums.add(YtmAlbumSummary(browseId = browseId, title = title, artist = artistPart, year = year, subtitle = subtitle, artUrl = thumb))
                 }
             }
-            videoId.length == 11 -> {
+            videoId.length == 11 && isPureYtmSong(r, subtitle) -> {
                 if (seenSongs.add(videoId)) {
                     parseYtmSongFromRow(r, videoId, title, thumb, defaultArtist = defaultArtist)?.let { songs.add(it) }
                 }
@@ -3884,6 +3984,44 @@ object ExternalDiscoveryApi {
         // Step 2: Fail closed with zero clearnet calls
         if (failClosedMeta) {
             return@withContext MusicDiscoverData(mood = normalizedMood, query = cleanQuery)
+        }
+
+        // For explicit music search queries, prefer YouTube Music (pure ATV songs + full artist catalog)
+        // so niche/hardstyle/electronic artists not returned by iTunes song search still appear.
+        if (cleanQuery.isNotEmpty()) {
+            val ytm = searchYouTubeMusic(cleanQuery)
+            if (!ytm.isEmpty) {
+                return@withContext MusicDiscoverData(
+                    mood = normalizedMood,
+                    query = cleanQuery,
+                    artists = ytm.artists.take(12).map { a ->
+                        SuggestedArtist(
+                            name = a.name,
+                            genre = a.subscribers.ifBlank { "Artist" },
+                            artUrl = a.artUrl,
+                        )
+                    },
+                    songs = ytm.songs.take(16).map { s ->
+                        SuggestedSong(
+                            id = s.videoId.ifBlank { "${s.artist}|${s.title}" },
+                            title = s.title,
+                            artist = s.artist,
+                            album = s.album,
+                            durationSecs = s.durationSecs,
+                            artUrl = s.artUrl,
+                            previewUrl = "",
+                        )
+                    },
+                    albums = ytm.albums.take(12).map { alb ->
+                        SuggestedAlbum(
+                            title = alb.title,
+                            artist = alb.artist,
+                            year = alb.year,
+                            artUrl = alb.artUrl,
+                        )
+                    },
+                )
+            }
         }
 
         val termsWithLimit: List<Pair<String, Int>> = when {

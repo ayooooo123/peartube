@@ -453,10 +453,10 @@ object SearchRanking {
     private fun musicArtistPopularityBonus(subscribersText: String): Double {
         val subs = parseCompactCount(subscribersText)
         return when {
-            subs <= 0L -> -4.0
-            subs < 100L -> -26.0
-            subs < 1_000L -> -16.0
-            subs < 10_000L -> -6.0
+            subs <= 0L -> -14.0
+            subs < 100L -> -20.0
+            subs < 1_000L -> -10.0
+            subs < 10_000L -> 0.0
             else -> (ln(subs.toDouble() / 1_000.0 + 1.0) * 2.4).coerceAtMost(20.0)
         }
     }

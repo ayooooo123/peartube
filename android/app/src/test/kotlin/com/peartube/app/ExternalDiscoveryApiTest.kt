@@ -930,4 +930,179 @@ class ExternalDiscoveryApiTest {
         assertEquals("Elect the Dead", dzMeta?.album)
         assertEquals("344309437", dzMeta?.dzAlbum)
     }
+
+    @Test
+    fun parseYtmSearchExcludesNonSongVideosAndPodcastsAndMergesFilteredResults() {
+        fun watchEndpoint(videoId: String, musicVideoType: String?): JSONObject {
+            val watch = JSONObject().put("videoId", videoId)
+            if (musicVideoType != null) {
+                watch.put(
+                    "watchEndpointMusicSupportedConfigs",
+                    JSONObject().put(
+                        "watchEndpointMusicConfig",
+                        JSONObject().put("musicVideoType", musicVideoType),
+                    ),
+                )
+            }
+            return JSONObject().put("watchEndpoint", watch)
+        }
+
+        fun songOrVideoRow(videoId: String, title: String, subtitle: String, musicVideoType: String?): JSONObject {
+            val row = JSONObject()
+                .put("playlistItemData", JSONObject().put("videoId", videoId))
+                .put(
+                    "flexColumns",
+                    JSONArray()
+                        .put(
+                            JSONObject().put(
+                                "musicResponsiveListItemFlexColumnRenderer",
+                                JSONObject().put(
+                                    "text",
+                                    JSONObject().put(
+                                        "runs",
+                                        JSONArray().put(
+                                            JSONObject()
+                                                .put("text", title)
+                                                .put("navigationEndpoint", watchEndpoint(videoId, musicVideoType)),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        )
+                        .put(
+                            JSONObject().put(
+                                "musicResponsiveListItemFlexColumnRenderer",
+                                JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", subtitle)))),
+                            ),
+                        ),
+                )
+            return JSONObject().put("musicResponsiveListItemRenderer", row)
+        }
+
+        val topBody = JSONObject().put(
+            "contents",
+            JSONArray()
+                .put(
+                    JSONObject().put(
+                        "musicCardShelfRenderer",
+                        JSONObject()
+                            .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Delete"))))
+                            .put("subtitle", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Artist • 2.31K subscribers"))))
+                            .put(
+                                "onTap",
+                                JSONObject().put(
+                                    "browseEndpoint",
+                                    JSONObject()
+                                        .put("browseId", "UCA2FXEWJelEn11VtIVlpnJA")
+                                        .put(
+                                            "browseEndpointContextSupportedConfigs",
+                                            JSONObject().put(
+                                                "browseEndpointContextMusicConfig",
+                                                JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ARTIST"),
+                                            ),
+                                        ),
+                                ),
+                            ),
+                    ),
+                )
+                .put(songOrVideoRow("atvSong0001", "Payback", "Song • Delete • 4:02", "MUSIC_VIDEO_TYPE_ATV"))
+                .put(songOrVideoRow("ugcClip0002", "Delete Lawz Viral Clip", "Video • Random Channel • 1.2M views • 12:30", "MUSIC_VIDEO_TYPE_UGC"))
+                .put(songOrVideoRow("omvClip0003", "Delete Behind The Scenes", "Video • Vlog Channel • 400K views • 8:15", "MUSIC_VIDEO_TYPE_OMV"))
+                .put(songOrVideoRow("podClip0004", "I Deleted Social Media", "Episode • Podcast Show • 45:00", "MUSIC_VIDEO_TYPE_PODCAST_EPISODE"))
+                .put(songOrVideoRow("vidText0005", "Normal YouTube Video", "Video • Creator • 500K views • 10:11", null)),
+        ).toString()
+
+        val topParsed = ExternalDiscoveryApi.parseYtmSearch(topBody, "delete")
+        assertEquals(listOf("UCA2FXEWJelEn11VtIVlpnJA"), topParsed.artists.map { it.browseId })
+        assertEquals("2.31K subscribers", topParsed.artists[0].subscribers)
+        assertEquals(listOf("atvSong0001"), topParsed.songs.map { it.videoId })
+
+        val songsBody = JSONObject().put(
+            "contents",
+            JSONArray().put(songOrVideoRow("atvSong0002", "Formula", "Song • Delete • 3:48", "MUSIC_VIDEO_TYPE_ATV")),
+        ).toString()
+
+        val artistsBody = JSONObject().put(
+            "contents",
+            JSONArray()
+                .put(
+                    JSONObject().put(
+                        "musicResponsiveListItemRenderer",
+                        JSONObject()
+                            .put(
+                                "navigationEndpoint",
+                                JSONObject().put(
+                                    "browseEndpoint",
+                                    JSONObject()
+                                        .put("browseId", "UCA2FXEWJelEn11VtIVlpnJA")
+                                        .put(
+                                            "browseEndpointContextSupportedConfigs",
+                                            JSONObject().put(
+                                                "browseEndpointContextMusicConfig",
+                                                JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ARTIST"),
+                                            ),
+                                        ),
+                                ),
+                            )
+                            .put(
+                                "flexColumns",
+                                JSONArray()
+                                    .put(
+                                        JSONObject().put(
+                                            "musicResponsiveListItemFlexColumnRenderer",
+                                            JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Delete")))),
+                                        ),
+                                    )
+                                    .put(
+                                        JSONObject().put(
+                                            "musicResponsiveListItemFlexColumnRenderer",
+                                            JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Artist • 2.31K subscribers")))),
+                                        ),
+                                    ),
+                            ),
+                    ),
+                )
+                .put(
+                    JSONObject().put(
+                        "musicResponsiveListItemRenderer",
+                        JSONObject()
+                            .put(
+                                "navigationEndpoint",
+                                JSONObject().put(
+                                    "browseEndpoint",
+                                    JSONObject()
+                                        .put("browseId", "UCdeleteVip000000000001")
+                                        .put(
+                                            "browseEndpointContextSupportedConfigs",
+                                            JSONObject().put(
+                                                "browseEndpointContextMusicConfig",
+                                                JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ARTIST"),
+                                            ),
+                                        ),
+                                ),
+                            )
+                            .put(
+                                "flexColumns",
+                                JSONArray()
+                                    .put(
+                                        JSONObject().put(
+                                            "musicResponsiveListItemFlexColumnRenderer",
+                                            JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Delete VIP")))),
+                                        ),
+                                    )
+                                    .put(
+                                        JSONObject().put(
+                                            "musicResponsiveListItemFlexColumnRenderer",
+                                            JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Artist • 1.2K subscribers")))),
+                                        ),
+                                    ),
+                            ),
+                    ),
+                ),
+        ).toString()
+
+        val merged = ExternalDiscoveryApi.mergeYtmSearchResponses("delete", topBody, songsBody, artistsBody)
+        assertEquals(listOf("UCA2FXEWJelEn11VtIVlpnJA", "UCdeleteVip000000000001"), merged.artists.map { it.browseId })
+        assertEquals(listOf("atvSong0002", "atvSong0001"), merged.songs.map { it.videoId })
+    }
 }

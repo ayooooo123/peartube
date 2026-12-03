@@ -1241,24 +1241,19 @@ impl PearTube {
                         pin(&format!("logo:{hero_imdb}"));
                         pin(&format!("poster:{hero_imdb}"));
                     }
-                    let off_y: f32 = self.main_scroll_handle.offset().y.into();
-                    let approx_shelf = ((-off_y).max(0.0) / 330.0) as usize;
-                    let start = approx_shelf.saturating_sub(1);
                     for shelf in self
                         .external_catalog
                         .because_you_watched_shelves
                         .iter()
                         .chain(self.external_catalog.home_shelves.iter())
                         .filter(|s| !s.visible_items.is_empty())
-                        .skip(start)
-                        .take(3)
                     {
-                        for it in shelf.visible_items.iter().take(14) {
+                        for it in shelf.visible_items.iter().take(12) {
                             pin(&format!("poster:{}", it.imdb_id));
                         }
                     }
                     if let Some(dm) = self.discover_music.as_ref() {
-                        for s in dm.songs.iter().take(6) {
+                        for s in dm.songs.iter().take(12) {
                             pin(&s.art_url);
                         }
                     }
@@ -1412,8 +1407,8 @@ impl PearTube {
                     return;
                 }
                 // Gently trim only off-screen unpinned art when hidden/minimized for > 60s
-                // so returning to the app never flashes visible posters blank.
-                this.trim_thumb_cache(260, 56 * 1024 * 1024, false, cx);
+                // while keeping all Home posters warm so returning never flashes blank cards.
+                this.trim_thumb_cache(480, 120 * 1024 * 1024, false, cx);
                 cx.notify();
             });
             std::thread::spawn(peartube::worker::release_unused_memory);
@@ -1433,16 +1428,12 @@ impl PearTube {
                         .and_then(|it| (!it.backdrop.trim().is_empty()).then_some(it.backdrop.clone()));
                     self.prefetch_hero_art(hero_imdb, hint, cx);
                 }
-                let off_y: f32 = self.main_scroll_handle.offset().y.into();
-                let start = ((-off_y).max(0.0) / 330.0) as usize;
                 let pairs: Vec<(String, String)> = self
                     .external_catalog
                     .because_you_watched_shelves
                     .iter()
                     .chain(self.external_catalog.home_shelves.iter())
                     .filter(|s| !s.visible_items.is_empty())
-                    .skip(start.saturating_sub(1))
-                    .take(6)
                     .flat_map(|s| s.visible_items.iter().take(16))
                     .map(|it| (it.imdb_id.clone(), it.poster.clone()))
                     .collect();
@@ -1521,8 +1512,8 @@ impl PearTube {
     }
 
     pub(crate) fn store_thumb(&mut self, key: String, img: Arc<RenderImage>, cx: &mut Context<Self>) {
-        const MAX_THUMBS_ITEMS: usize = 500;
-        const MAX_THUMBS_BYTES: usize = 96 * 1024 * 1024;
+        const MAX_THUMBS_ITEMS: usize = 800;
+        const MAX_THUMBS_BYTES: usize = 160 * 1024 * 1024;
         self.discover_thumbs_failed.remove(&key);
         let already_present = self.discover_thumbs.values().any(|other| other.id == img.id);
         let incoming_bytes = if already_present { 0 } else { render_image_bytes(&img) };
@@ -10228,9 +10219,9 @@ fn collect_discover_thumbs(creators: &[DiscoverCreator], items: &[DiscoverItem])
     paths
 }
 
-pub(crate) const ART_MAX_POSTER_PX: u32 = 400;
-pub(crate) const ART_MAX_COVER_PX: u32 = 360;
-pub(crate) const ART_MAX_THUMB_PX: u32 = 400;
+pub(crate) const ART_MAX_POSTER_PX: u32 = 320;
+pub(crate) const ART_MAX_COVER_PX: u32 = 280;
+pub(crate) const ART_MAX_THUMB_PX: u32 = 360;
 pub(crate) const ART_MAX_BACKDROP_PX: u32 = 1280;
 pub(crate) const ART_MAX_LOGO_PX: u32 = 560;
 

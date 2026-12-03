@@ -637,6 +637,10 @@ impl PearTube {
     pub(crate) fn prefetch_catalog_item_posters(&mut self, items: &[(String, String)], cx: &mut Context<Self>) {
         let client = self.api_client();
         let p2p_only = self.is_p2p_only_metadata();
+        let has_p2p_peers = self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.peers > 0 || s.lan_peers > 0);
         let mut seen = HashSet::new();
         let mut targets: Vec<(String, String, String, peartube::api::MetaCardWriteback)> = Vec::new();
 
@@ -689,7 +693,7 @@ impl PearTube {
             };
             self.discover_thumbs_pending.insert(key.clone());
             targets.push((imdb.clone(), key, url, meta_info));
-            if targets.len() >= 120 {
+            if targets.len() >= 400 {
                 break;
             }
         }
@@ -699,94 +703,114 @@ impl PearTube {
 
         let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
-            for chunk in targets.chunks(12) {
+            // Bounded 8-worker pool in 24-item batches: warms all 20 Home shelves upfront at
+            // startup without spiking CPU or churning 12-item repaints.
+            for chunk in targets.chunks(24) {
                 let batch = chunk.to_vec();
                 let client_chunk = client.clone();
                 let svg_chunk = svg_renderer.clone();
                 let fetched = run_blocking(move || {
+                    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                    let worker_count = batch.len().min(8);
                     std::thread::scope(|s| {
-                        let handles: Vec<_> = batch
-                            .iter()
-                            .map(|(imdb, key, url, meta_info)| {
-                                let imdb = imdb.clone();
-                                let key = key.clone();
-                                let url = url.clone();
-                                let meta_info = meta_info.clone();
+                        let handles: Vec<_> = (0..worker_count)
+                            .map(|_| {
+                                let batch = &batch;
+                                let next_idx = &next_idx;
                                 let c = client_chunk.clone();
                                 let svg = svg_chunk.clone();
                                 s.spawn(move || {
-                                    if let Some((hit, cached_bytes)) = crate::app::read_cached_art_image_with_bytes(
-                                        &key,
-                                        crate::app::ART_MAX_POSTER_PX,
-                                        false,
-                                        p2p_only,
-                                        svg.clone(),
-                                    ) {
-                                        peartube::api::enqueue_meta_art_writeback(
-                                            c.as_ref(),
-                                            meta_info,
-                                            cached_bytes,
-                                            true,
-                                        );
-                                        return (key, Some(hit));
-                                    }
-                                    // 1. P2P-first (250ms cap): check local node / LAN peers before hitting clearnet!
-                                    if let Some(api) = c.as_ref()
-                                        && let Ok(Some(card)) = api.meta_card_fast(&imdb)
-                                        && let Some(p2p_url) = card.poster_url.as_deref()
-                                        && p2p_url.starts_with("/v1/art/")
-                                        && let Ok(bytes) = fetch_art_bytes(p2p_url, Some(api), p2p_only)
-                                        && let Some((img, _)) = crate::app::decode_and_cache_art_image_with_bytes(
-                                            &key,
-                                            bytes,
+                                    let mut out = Vec::new();
+                                    loop {
+                                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if i >= batch.len() {
+                                            break;
+                                        }
+                                        let (imdb, key, url, meta_info) = &batch[i];
+                                        if let Some((hit, cached_bytes)) = crate::app::read_cached_art_image_with_bytes(
+                                            key,
                                             crate::app::ART_MAX_POSTER_PX,
                                             false,
                                             p2p_only,
                                             svg.clone(),
-                                        )
-                                    {
-                                        return (key, Some(img));
-                                    }
-                                    // 2. Clearnet fallback: fetch, downscale, cache locally, and write-through to P2P store!
-                                    let decode_url = |u: &str| {
-                                        fetch_art_bytes(u, c.as_ref(), p2p_only).ok().and_then(|bytes| {
-                                            crate::app::decode_and_cache_art_image_with_bytes(
-                                                &key,
+                                        ) {
+                                            if has_p2p_peers {
+                                                peartube::api::enqueue_meta_art_writeback(
+                                                    c.as_ref(),
+                                                    meta_info.clone(),
+                                                    cached_bytes,
+                                                    true,
+                                                );
+                                            }
+                                            out.push((key.clone(), Some(hit)));
+                                            continue;
+                                        }
+                                        // 1. P2P-first (only when peers are connected so cold startup
+                                        //    never stalls 250ms/poster waiting on an empty swarm).
+                                        if (has_p2p_peers || p2p_only)
+                                            && let Some(api) = c.as_ref()
+                                            && let Ok(Some(card)) = api.meta_card_fast(imdb)
+                                            && let Some(p2p_url) = card.poster_url.as_deref()
+                                            && p2p_url.starts_with("/v1/art/")
+                                            && let Ok(bytes) = fetch_art_bytes(p2p_url, Some(api), p2p_only)
+                                            && let Some((img, _)) = crate::app::decode_and_cache_art_image_with_bytes(
+                                                key,
                                                 bytes,
                                                 crate::app::ART_MAX_POSTER_PX,
                                                 false,
                                                 p2p_only,
                                                 svg.clone(),
                                             )
-                                        })
-                                    };
-                                    let mut decoded = decode_url(&url);
-                                    if decoded.is_none()
-                                        && !p2p_only
-                                        && let Some(fallback) = imdb_poster_url(&imdb)
-                                        && fallback != url
-                                    {
-                                        decoded = decode_url(&fallback);
-                                    }
-                                    if let Some((img, resized_bytes)) = decoded {
-                                        if !p2p_only && !url.starts_with("/v1/art/") {
-                                            peartube::api::enqueue_meta_art_writeback(
-                                                c.as_ref(),
-                                                meta_info,
-                                                resized_bytes,
-                                                false,
-                                            );
+                                        {
+                                            out.push((key.clone(), Some(img)));
+                                            continue;
                                         }
-                                        return (key, Some(img));
+                                        // 2. Clearnet fallback: fetch, downscale, cache to SSD, and write-through.
+                                        let decode_url = |u: &str| {
+                                            fetch_art_bytes(u, c.as_ref(), p2p_only).ok().and_then(|bytes| {
+                                                crate::app::decode_and_cache_art_image_with_bytes(
+                                                    key,
+                                                    bytes,
+                                                    crate::app::ART_MAX_POSTER_PX,
+                                                    false,
+                                                    p2p_only,
+                                                    svg.clone(),
+                                                )
+                                            })
+                                        };
+                                        let mut decoded = decode_url(url);
+                                        if decoded.is_none()
+                                            && !p2p_only
+                                            && let Some(fallback) = imdb_poster_url(imdb)
+                                            && fallback != *url
+                                        {
+                                            decoded = decode_url(&fallback);
+                                        }
+                                        if let Some((img, resized_bytes)) = decoded {
+                                            if !p2p_only && !url.starts_with("/v1/art/") {
+                                                peartube::api::enqueue_meta_art_writeback(
+                                                    c.as_ref(),
+                                                    meta_info.clone(),
+                                                    resized_bytes,
+                                                    false,
+                                                );
+                                            }
+                                            out.push((key.clone(), Some(img)));
+                                            continue;
+                                        }
+                                        out.push((key.clone(), None));
                                     }
-                                    (key, None)
+                                    out
                                 })
                             })
                             .collect();
-                        handles
-                            .into_iter()
-                            .filter_map(|h| h.join().ok())
-                            .collect::<Vec<_>>()
+                        let mut merged = Vec::with_capacity(batch.len());
+                        for h in handles {
+                            if let Ok(part) = h.join() {
+                                merged.extend(part);
+                            }
+                        }
+                        merged
                     })
                 })
                 .await;
@@ -1136,7 +1160,7 @@ impl PearTube {
             .shelves(surface)
             .iter()
             .filter(|s| wave_ids.iter().any(|id| id == &s.spec.id))
-            .flat_map(|s| s.visible_items.iter().take(14))
+            .flat_map(|s| s.visible_items.iter().take(16))
             .map(|it| (it.imdb_id.clone(), it.poster.clone()))
             .collect();
         self.prefetch_catalog_item_posters(&posters, cx);
@@ -2719,15 +2743,15 @@ impl PearTube {
 
     pub(crate) fn shelf_rail_height(shelf: &ShelfData) -> f32 {
         if shelf.spec.subtitle.is_some() {
-            344.0
+            352.0
         } else {
-            326.0
+            334.0
         }
     }
 
-    /// Virtualizes vertical shelf rails against `main_scroll_handle`: shelves more than 900px
-    /// outside the viewport render a single fixed-height spacer div instead of hundreds of poster
-    /// elements, keeping vertical scrolling O(visible shelves).
+    /// Virtualizes vertical shelf rails against `main_scroll_handle`: shelves more than 1200px
+    /// outside the viewport render a single exact-height spacer div instead of hundreds of poster
+    /// elements, keeping vertical scrolling O(visible shelves) with zero layout shift.
     pub(crate) fn render_windowed_shelf_rail(
         &self,
         surface: ShelfSurface,
@@ -2739,7 +2763,7 @@ impl PearTube {
         let shelf_h = Self::shelf_rail_height(shelf);
         let scroll_y = (-f32::from(self.main_scroll_handle.offset().y)).max(0.0);
         let viewport_h = f32::from(self.main_scroll_handle.bounds().size.height).max(900.0);
-        const OVERSCAN: f32 = 900.0;
+        const OVERSCAN: f32 = 1200.0;
         if shelf_top_y + shelf_h < scroll_y - OVERSCAN
             || shelf_top_y > scroll_y + viewport_h + OVERSCAN
         {
@@ -2755,6 +2779,7 @@ impl PearTube {
         id_prefix: &str,
         cx: &mut Context<Self>,
     ) -> Div {
+        let shelf_h = Self::shelf_rail_height(shelf);
         let scroll_handle = self.external_catalog.scroll_handle_for(surface, &shelf.spec.id);
         let wheel_handle = scroll_handle.clone();
         let shelf_id_wheel = shelf.spec.id.clone();
@@ -2765,6 +2790,7 @@ impl PearTube {
         let show_initial_loading = shelf.loading && shelf.visible_items.is_empty();
 
         v_flex()
+            .h(px(shelf_h))
             .gap_3()
             .child(self.render_shelf_header(surface, shelf, id_prefix, scroll_handle.clone(), cx))
             .child(if show_initial_loading {

@@ -27,7 +27,9 @@ export function pickBestVideoFile(files, opts = {}) {
 
   const nonSampleVideos = list.filter((f) => VIDEO_EXT.test(f.name) && !SAMPLE_RE.test(f.name))
   const allVideos = list.filter((f) => VIDEO_EXT.test(f.name))
-  const pool = nonSampleVideos.length ? nonSampleVideos : allVideos.length ? allVideos : list
+  let pool = list
+  if (nonSampleVideos.length) pool = nonSampleVideos
+  else if (allVideos.length) pool = allVideos
   const maxPoolSize = pool.reduce((m, f) => Math.max(m, f.size), 0)
 
   const targetName = fileBasename(opts.filename)

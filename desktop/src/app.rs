@@ -1666,7 +1666,11 @@ impl PearTube {
 
         let newly_done: Vec<&AcquireJob> = jobs
             .iter()
-            .filter(|j| j.is_done() && !prev_done.contains(&j.job_id))
+            .filter(|j| {
+                j.is_done()
+                    && !prev_done.contains(&j.job_id)
+                    && (self.had_active_jobs || prev_known.contains(&j.job_id))
+            })
             .collect();
         let newly_failed: Vec<&AcquireJob> = jobs
             .iter()
@@ -8466,7 +8470,8 @@ impl PearTube {
         if !matches!(self.screen, Screen::Play(_)) {
             return;
         }
-        if window.is_fullscreen() {
+        let was_fullscreen = window.is_fullscreen();
+        if was_fullscreen {
             window.toggle_fullscreen();
         }
         let prev = std::mem::replace(&mut self.screen, Screen::List);
@@ -8481,7 +8486,7 @@ impl PearTube {
         // Both in-app mini-player (bound child window clamped strictly inside main PearTube window)
         // and system PiP (free-floating window across Spaces) share the same hardware-composited
         // 120fps FloatingPipPlayer with zero reload and zero corner snapping.
-        self.open_floating_pip_from_existing(play, bound, window, cx);
+        self.open_floating_pip_from_existing(play, bound, was_fullscreen, window, cx);
         window.set_background_appearance(WindowBackgroundAppearance::Opaque);
         cx.notify();
     }
@@ -8512,6 +8517,7 @@ impl PearTube {
         &mut self,
         play: Entity<PlayScreen>,
         bound_to_app: bool,
+        defer_for_fullscreen: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -8568,7 +8574,7 @@ impl PearTube {
         {
             self.floating_pip = Some(FloatingPipHandle { window: pip_win, view });
             keychain::reparent_video_view(true);
-            keychain::configure_pip_window(bound_to_app);
+            keychain::configure_pip_window(bound_to_app, defer_for_fullscreen);
         }
     }
 
@@ -8715,7 +8721,7 @@ impl PearTube {
         self.player_observer = None;
         keychain::set_video_view_in_app_mini(false, 0.0, false);
         window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-        self.open_floating_pip_from_existing(mini, false, window, cx);
+        self.open_floating_pip_from_existing(mini, false, false, window, cx);
         cx.notify();
     }
 

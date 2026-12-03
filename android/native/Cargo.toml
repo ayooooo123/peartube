@@ -17,8 +17,8 @@ serde_json = "1"
 # The video player: peartube-media's engine, OxideAV codecs and the platform
 # video decoders. sync-player.py keeps this rev and the pins below in step
 # with desktop/Cargo.toml.
-player = { git = "https://github.com/ayooooo123/peartube-media", rev = "e3170538e731ea74a15754ced5c9e0749656ae88", features = ["https"] }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "e3170538e731ea74a15754ced5c9e0749656ae88" }
+player = { git = "https://github.com/ayooooo123/peartube-media", rev = "62dea63e1cb182dbf304f919887f5f20798847a8", features = ["https"] }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "62dea63e1cb182dbf304f919887f5f20798847a8" }
 oxideav-core = "*"
 
 # Stripped, fat LTO, one codegen unit. LTO drops code nothing references;
@@ -107,7 +107,7 @@ oxideav-h261 = { git = "https://github.com/ayooooo123/oxideav-h261", rev = "833e
 oxideav-h263 = { git = "https://github.com/ayooooo123/oxideav-h263", rev = "e16156acc5cabe95c212ea5f4be26ff08ef95fad" }
 oxideav-h264 = { git = "https://github.com/ayooooo123/oxideav-h264", rev = "e292a5f2a442c6cb66f6a76301ac9e7dc0d12198" }
 oxideav-h265 = { git = "https://github.com/ayooooo123/oxideav-h265", rev = "19cb7994e77ec7701825ddb4f1e0e611fac25a5a" }
-oxideav-http = { git = "https://github.com/ayooooo123/oxideav-http", rev = "5068886579f08c621a00fae240bbad7968ed295e" }
+oxideav-http = { git = "https://github.com/ayooooo123/oxideav-http", rev = "047f76161cbd960e5cff918df59c28d2224ba795" }
 oxideav-id3 = { git = "https://github.com/OxideAV/oxideav-id3", rev = "36c73988b1eaeb2b07ce3816407edfefe4836296" }
 oxideav-iff = { git = "https://github.com/ayooooo123/oxideav-iff", rev = "fa6119eb5c3478208fdef52821b367e5082192f0" }
 oxideav-indeo = { git = "https://github.com/ayooooo123/oxideav-indeo", rev = "d6595eaff0b0009bd4066df029dbbe9e41907551" }

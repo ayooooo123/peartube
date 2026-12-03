@@ -155,7 +155,7 @@
     "peartube-crypto": "file:worklet/crypto",
     "peartube-soulseek-bare": "github:ayooooo123/peartube-soulseek-bare#4a32eb795d5ad9c39170b5b43c6f47fa75c2e071",
     "peartube-torrent-bare": "file:packages/peartube-torrent-bare",
-    "peartube-ubit-bare": "github:ayooooo123/peartube-ubit-bare#ecd8c4497f619bedba770637835f32439dc08797",
+    "peartube-ubit-bare": "github:ayooooo123/peartube-ubit-bare#a3252258827d9d3bbd348ec7f6f4ddae1d0a4bc5",
     "protomux": "^3.13.1",
     "protomux-wakeup": "^2.9.2",
     "rocksdb-native": "^3.19.7",

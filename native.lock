@@ -1,7 +1,7 @@
 {
   "release": "ffi-f42ef5421",
   "commit": "f42ef5421aff0fd7336608d481c22ddeaa454c15",
-  "jsRef": "95af05030c221d9cec043e6b67d173ef036ad846",
+  "jsRef": "b95cfb2cb12c7d9b9c6bafc0225e4c0724390d64",
   "abiVersion": 1,
   "assets": {
     "android-arm64": {

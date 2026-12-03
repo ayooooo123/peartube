@@ -61,7 +61,7 @@ pub fn badge_pill(text: impl Into<SharedString>, color: u32, bg: Hsla) -> Div {
         .child(text.into())
 }
 
-pub fn tv_poster_art(title: &str, badge: Option<&str>, poster: Option<Arc<Image>>, w: f32, h: f32) -> Div {
+pub fn tv_poster_art(title: &str, badge: Option<&str>, poster: Option<Arc<RenderImage>>, w: f32, h: f32) -> Div {
     if let Some(image) = poster {
         return div()
             .relative()

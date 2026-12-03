@@ -157,7 +157,7 @@ pub(crate) struct TvReceiverApp {
     pub(crate) search_global_hits: Vec<GlobalHit>,
     pub(crate) search_ext_result: Option<peartube::external_api::ExternalSearchResult>,
     pub(crate) play_busy: bool,
-    pub(crate) poster_cache: HashMap<String, Arc<Image>>,
+    pub(crate) poster_cache: HashMap<String, Arc<RenderImage>>,
     pub(crate) poster_pending: HashSet<String>,
     pub(crate) poster_failed: HashSet<String>,
     pub(crate) ext_config: Option<ExternalConfig>,
@@ -576,7 +576,7 @@ impl TvReceiverApp {
         (!url.trim().is_empty()).then(|| ApiClient::new(url))
     }
 
-    pub(crate) fn catalog_poster(&self, imdb_id: &str, poster_path: &str) -> Option<Arc<Image>> {
+    pub(crate) fn catalog_poster(&self, imdb_id: &str, poster_path: &str) -> Option<Arc<RenderImage>> {
         if !poster_path.is_empty()
             && let Some(img) = self.poster_cache.get(poster_path)
         {
@@ -617,17 +617,23 @@ impl TvReceiverApp {
         if targets.is_empty() {
             return;
         }
+        let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
             for chunk in targets.chunks(6) {
                 let batch = chunk.to_vec();
                 let c = client.clone();
+                let svg = svg_renderer.clone();
                 let res = run_blocking(move || {
                     batch
                         .into_iter()
                         .map(|(k, u)| {
                             let img = fetch_art_bytes(&u, c.as_ref(), p2p_only)
                                 .ok()
-                                .and_then(|b| detect_image_format(&b).map(|fmt| Arc::new(Image::from_bytes(fmt, b))));
+                                .and_then(|b| {
+                                    let resized = peartube::keychain::downscale_image_bytes(b, 240, false);
+                                    let fmt = detect_image_format(&resized)?;
+                                    Image::from_bytes(fmt, resized).to_image_data(svg.clone()).ok()
+                                });
                             (k, img)
                         })
                         .collect::<Vec<_>>()
@@ -636,16 +642,29 @@ impl TvReceiverApp {
                 let Ok(items) = res else { break };
                 if this
                     .update(cx, |this, cx| {
+                        let mut dropped: Vec<Arc<RenderImage>> = Vec::new();
                         for (k, img) in items {
                             this.poster_pending.remove(&k);
                             if let Some(i) = img {
-                                if this.poster_cache.len() >= 256 {
-                                    this.poster_cache.clear();
+                                if this.poster_cache.len() >= 48 {
+                                    dropped.extend(this.poster_cache.drain().map(|(_, v)| v));
                                 }
-                                this.poster_cache.insert(k, i);
+                                if let Some(prev) = this.poster_cache.insert(k, i) {
+                                    dropped.push(prev);
+                                }
                             } else {
                                 this.poster_failed.insert(k);
                             }
+                        }
+                        if !dropped.is_empty() {
+                            cx.spawn(async move |_, cx| {
+                                cx.update(|cx| {
+                                    for img in dropped {
+                                        cx.drop_image(img, None);
+                                    }
+                                });
+                            })
+                            .detach();
                         }
                         cx.notify();
                     })

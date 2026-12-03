@@ -173,7 +173,7 @@ pub fn album_sleeve_with_cover(
     hue: u32,
     seed: u32,
     mono: &str,
-    cover: Option<Arc<Image>>,
+    cover: Option<Arc<RenderImage>>,
     size_px: f32,
 ) -> Div {
     let Some(image) = cover else {
@@ -210,7 +210,7 @@ pub fn album_sleeve_with_cover(
 /// Rule 6: an artist's picture is a stack of up to 3 of that artist's sleeves
 /// displaying real album covers when loaded.
 pub fn artist_sleeve_stack_with_covers(
-    sleeves: &[(u32, u32, String, Option<Arc<Image>>)],
+    sleeves: &[(u32, u32, String, Option<Arc<RenderImage>>)],
     size_px: f32,
 ) -> Div {
     let front_size = (size_px - 12.).max(40.);
@@ -351,7 +351,7 @@ pub fn video_art(title: &str, badge: Option<&str>, width_px: f32, height_px: f32
 pub fn video_art_with_poster(
     title: &str,
     badge: Option<&str>,
-    poster: Option<Arc<Image>>,
+    poster: Option<Arc<RenderImage>>,
     width_px: f32,
     height_px: f32,
 ) -> Div {
@@ -397,7 +397,7 @@ pub fn hero_surface(hue_deg: u32, show_orb: bool) -> Div {
 
 /// Hero backdrop surface with an optional real movie/series backdrop image layered
 /// beneath a rich cinematic readability scrim.
-pub fn hero_surface_with_backdrop(hue_deg: u32, show_orb: bool, backdrop: Option<Arc<Image>>) -> Div {
+pub fn hero_surface_with_backdrop(hue_deg: u32, show_orb: bool, backdrop: Option<Arc<RenderImage>>) -> Div {
     let h1 = (hue_deg % 360) as f32 / 360.0;
     let h2 = ((hue_deg + 55) % 360) as f32 / 360.0;
     let base_grad = linear_gradient(

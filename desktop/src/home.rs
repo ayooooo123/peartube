@@ -2065,7 +2065,7 @@ impl PearTube {
                     .children(items.iter().take(18).map(|item| {
                         let imdb = item.imdb_id.clone();
                         let mt = item.media_type.clone();
-                        let poster: Option<Arc<Image>> = self
+                        let poster: Option<Arc<RenderImage>> = self
                             .discover_thumbs
                             .get(&format!("poster:{}", item.imdb_id))
                             .cloned();

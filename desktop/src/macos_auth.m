@@ -1,7 +1,10 @@
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <QuartzCore/QuartzCore.h>
+#include <stdlib.h>
 #include <string.h>
 
 // Prompts the macOS owner with Touch ID, Apple Watch, or their macOS login password via
@@ -521,4 +524,130 @@ void pt_set_video_view_in_app_mini(int active, double corner_radius, int hidden)
     };
     if ([NSThread isMainThread]) work();
     else dispatch_async(dispatch_get_main_queue(), work);
+}
+
+// Downscales an encoded image (JPEG/PNG/WebP/etc.) via Apple's ImageIO hardware subsampler
+// so oversized posters/backdrops are never decoded at full native resolution into CPU/GPU RAM.
+// Returns:
+//   1  -> wrote resized encoded bytes into *out_bytes / *out_len (caller frees with pt_free_bytes)
+//   0  -> image is already within max_px (caller should reuse input bytes directly)
+//  -1  -> could not inspect or resize (caller falls back to input bytes)
+int pt_downscale_image_bytes(
+    const uint8_t *in_bytes,
+    size_t in_len,
+    uint32_t max_px,
+    int preserve_alpha,
+    uint8_t **out_bytes,
+    size_t *out_len
+) {
+    if (!in_bytes || in_len == 0 || max_px == 0 || !out_bytes || !out_len) {
+        return -1;
+    }
+    *out_bytes = NULL;
+    *out_len = 0;
+
+    @autoreleasepool {
+        CFDataRef data = CFDataCreateWithBytesNoCopy(
+            kCFAllocatorDefault,
+            in_bytes,
+            (CFIndex)in_len,
+            kCFAllocatorNull
+        );
+        if (!data) return -1;
+
+        NSDictionary *srcOpts = @{
+            (id)kCGImageSourceShouldCache: @NO,
+            (id)kCGImageSourceShouldCacheImmediately: @NO,
+        };
+        CGImageSourceRef src = CGImageSourceCreateWithData(data, (__bridge CFDictionaryRef)srcOpts);
+        CFRelease(data);
+        if (!src) return -1;
+
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, (__bridge CFDictionaryRef)srcOpts);
+        if (props) {
+            NSNumber *pw = [(__bridge NSDictionary *)props objectForKey:(id)kCGImagePropertyPixelWidth];
+            NSNumber *ph = [(__bridge NSDictionary *)props objectForKey:(id)kCGImagePropertyPixelHeight];
+            uint32_t w = pw ? pw.unsignedIntValue : 0;
+            uint32_t h = ph ? ph.unsignedIntValue : 0;
+            CFRelease(props);
+            if (w > 0 && h > 0 && w <= max_px && h <= max_px) {
+                CFRelease(src);
+                return 0;
+            }
+        }
+
+        NSDictionary *thumbOpts = @{
+            (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (id)kCGImageSourceThumbnailMaxPixelSize: @(max_px),
+            (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (id)kCGImageSourceShouldCache: @NO,
+            (id)kCGImageSourceShouldCacheImmediately: @NO,
+        };
+        CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumbOpts);
+        CFRelease(src);
+        if (!thumb) return -1;
+
+        NSMutableData *encoded = [NSMutableData data];
+        CFStringRef uti = preserve_alpha ? CFSTR("public.png") : CFSTR("public.jpeg");
+        CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)encoded, uti, 1, NULL);
+        if (!dst) {
+            CGImageRelease(thumb);
+            return -1;
+        }
+        NSDictionary *dstOpts = preserve_alpha
+            ? @{}
+            : @{ (id)kCGImageDestinationLossyCompressionQuality: @(0.82) };
+        CGImageDestinationAddImage(dst, thumb, (__bridge CFDictionaryRef)dstOpts);
+        BOOL ok = CGImageDestinationFinalize(dst);
+        CFRelease(dst);
+        CGImageRelease(thumb);
+        if (!ok || encoded.length == 0) {
+            return -1;
+        }
+
+        uint8_t *copy = (uint8_t *)malloc(encoded.length);
+        if (!copy) return -1;
+        memcpy(copy, encoded.bytes, encoded.length);
+        *out_bytes = copy;
+        *out_len = (size_t)encoded.length;
+        return 1;
+    }
+}
+
+void pt_free_bytes(uint8_t *ptr) {
+    free(ptr);
+}
+
+static void pt_set_double_buffered_metal_layer(CALayer *layer) {
+    if (!layer) return;
+    if ([layer isKindOfClass:[CAMetalLayer class]]) {
+        CAMetalLayer *ml = (CAMetalLayer *)layer;
+        if (ml.maximumDrawableCount > 2) {
+            ml.maximumDrawableCount = 2;
+        }
+    }
+    for (CALayer *sub in layer.sublayers) {
+        pt_set_double_buffered_metal_layer(sub);
+    }
+}
+
+static void pt_walk_view_metal_layers(NSView *view) {
+    if (!view) return;
+    pt_set_double_buffered_metal_layer(view.layer);
+    for (NSView *sub in view.subviews) {
+        pt_walk_view_metal_layers(sub);
+    }
+}
+
+// Switches GPUI's CAMetalLayer from triple-buffering (3 × 16.3 MB = 49 MB IOSurface on Retina)
+// to double-buffering (2 × 16.3 MB = 32.6 MB), saving ~16.3 MB of idle GPU memory immediately.
+void pt_configure_main_window_metal_memory(void) {
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            for (NSWindow *w in [NSApp windows]) {
+                pt_walk_view_metal_layers(w.contentView);
+            }
+        }
+    };
+    dispatch_async(dispatch_get_main_queue(), work);
 }

@@ -240,6 +240,10 @@ impl PlayScreen {
         }
     }
 
+    pub fn has_next_in_queue(&self) -> bool {
+        self.queue.has_next()
+    }
+
     pub fn set_advancing(&mut self, label: Option<String>, cx: &mut Context<Self>) {
         self.advancing_label = label;
         if self.advancing_label.is_some() {

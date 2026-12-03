@@ -57,60 +57,207 @@ int pt_authenticate_device_owner(const char *reason_utf8, char *err_buf, size_t 
     }
 }
 
-// Physically binds any PiP NSWindow to the main PearTube NSWindow as an AppKit child window
-// at NSNormalWindowLevel so that:
-// - Minimizing, hiding, or closing PearTube minimizes/hides/closes the PiP with it.
-// - Switching to another app covers both PearTube and the bound PiP (disables system PiP).
-// - Moving PearTube drags the bound PiP smoothly in lockstep with the main window.
-void pt_bind_pip_window_to_app(void) {
+static NSString *const kPearTubePipWindowId = @"com.peartube.app.pip";
+static id g_bound_pip_main_resize_obs = nil;
+static id g_bound_pip_self_resize_obs = nil;
+static BOOL g_pip_clamping = NO;
+
+static void pt_find_windows(NSWindow **outMain, NSWindow **outPip) {
+    NSWindow *mainWin = nil;
+    NSWindow *pipWin = nil;
+    CGFloat maxArea = 0;
+
+    // Pass 1: find an already-tagged PiP window (works at any resized dimensions).
+    for (NSWindow *w in [NSApp windows]) {
+        if ([w.identifier isEqualToString:kPearTubePipWindowId]) {
+            pipWin = w;
+            break;
+        }
+    }
+
+    // Pass 2: find the largest non-PiP window as mainWin, and if no window is tagged
+    // yet, pick the smaller secondary window as pipWin and tag it.
+    NSWindow *fallbackPip = nil;
+    CGFloat minArea = CGFLOAT_MAX;
+    for (NSWindow *w in [NSApp windows]) {
+        NSRect f = w.frame;
+        if (f.size.width <= 0 || f.size.height <= 0) continue;
+        if (!w.isVisible && !w.isMiniaturized) continue;
+        if (w == pipWin) continue;
+        CGFloat area = f.size.width * f.size.height;
+        if (area > maxArea) {
+            maxArea = area;
+            mainWin = w;
+        }
+    }
+    if (!pipWin) {
+        for (NSWindow *w in [NSApp windows]) {
+            if (w == mainWin) continue;
+            if (!w.isVisible && !w.isMiniaturized) continue;
+            NSRect f = w.frame;
+            if (f.size.width < 200.0 || f.size.height < 110.0) continue;
+            CGFloat area = f.size.width * f.size.height;
+            if (area < minArea) {
+                minArea = area;
+                fallbackPip = w;
+            }
+        }
+        if (fallbackPip) {
+            pipWin = fallbackPip;
+            [pipWin setIdentifier:kPearTubePipWindowId];
+        }
+    }
+
+    if (outMain) *outMain = mainWin;
+    if (outPip) *outPip = pipWin;
+}
+
+static NSRect pt_clamp_rect_in_parent(NSRect pipFrame, NSRect parentFrame) {
+    const CGFloat padLeft = 14.0;
+    const CGFloat padRight = 14.0;
+    const CGFloat padTop = 42.0;
+    const CGFloat padBottom = 14.0;
+
+    CGFloat availW = MAX(200.0, parentFrame.size.width - padLeft - padRight);
+    CGFloat availH = MAX(112.5, parentFrame.size.height - padTop - padBottom);
+    CGFloat w = pipFrame.size.width;
+    CGFloat h = pipFrame.size.height;
+    if (w > availW || h > availH) {
+        CGFloat scale = MIN(availW / MAX(w, 1.0), availH / MAX(h, 1.0));
+        w = floor(w * scale);
+        h = floor(h * scale);
+    }
+
+    CGFloat minX = parentFrame.origin.x + padLeft;
+    CGFloat maxX = parentFrame.origin.x + parentFrame.size.width - w - padRight;
+    if (maxX < minX) maxX = minX;
+
+    CGFloat minY = parentFrame.origin.y + padBottom;
+    CGFloat maxY = parentFrame.origin.y + parentFrame.size.height - h - padTop;
+    if (maxY < minY) maxY = minY;
+
+    CGFloat x = MIN(MAX(pipFrame.origin.x, minX), maxX);
+    CGFloat y = MIN(MAX(pipFrame.origin.y, minY), maxY);
+    return NSMakeRect(x, y, w, h);
+}
+
+static void pt_remove_bound_pip_observers(void) {
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    if (g_bound_pip_main_resize_obs) {
+        [nc removeObserver:g_bound_pip_main_resize_obs];
+        g_bound_pip_main_resize_obs = nil;
+    }
+    if (g_bound_pip_self_resize_obs) {
+        [nc removeObserver:g_bound_pip_self_resize_obs];
+        g_bound_pip_self_resize_obs = nil;
+    }
+}
+
+static void pt_install_bound_pip_observers(NSWindow *mainWin, NSWindow *pipWin) {
+    pt_remove_bound_pip_observers();
+    if (!mainWin || !pipWin) return;
+    __weak NSWindow *weakMain = mainWin;
+    __weak NSWindow *weakPip = pipWin;
+    void (^clampBlock)(NSNotification *) = ^(NSNotification * _Nonnull note) {
+        (void)note;
+        if (g_pip_clamping) return;
+        NSWindow *m = weakMain;
+        NSWindow *p = weakPip;
+        if (!m || !p || p.parentWindow != m) return;
+        NSRect clamped = pt_clamp_rect_in_parent(p.frame, m.frame);
+        if (!NSEqualRects(clamped, p.frame)) {
+            g_pip_clamping = YES;
+            [p setFrame:clamped display:YES animate:NO];
+            g_pip_clamping = NO;
+        }
+    };
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    g_bound_pip_main_resize_obs = [nc addObserverForName:NSWindowDidResizeNotification
+                                                  object:mainWin
+                                                   queue:[NSOperationQueue mainQueue]
+                                              usingBlock:clampBlock];
+    g_bound_pip_self_resize_obs = [nc addObserverForName:NSWindowDidResizeNotification
+                                                  object:pipWin
+                                                   queue:[NSOperationQueue mainQueue]
+                                              usingBlock:clampBlock];
+}
+
+static void pt_style_pip_window(NSWindow *pipWin) {
+    if (!pipWin) return;
+    [pipWin setIdentifier:kPearTubePipWindowId];
+    [pipWin setOpaque:NO];
+    [pipWin setBackgroundColor:[NSColor clearColor]];
+    [pipWin setHasShadow:YES];
+    [pipWin setContentAspectRatio:NSMakeSize(16.0, 9.0)];
+    if (pipWin.contentView) {
+        pipWin.contentView.wantsLayer = YES;
+        pipWin.contentView.layer.cornerRadius = 14.0;
+        pipWin.contentView.layer.masksToBounds = YES;
+    }
+}
+
+// Configures the PiP window as either:
+// - bound_to_app != 0: an AppKit child window at NSNormalWindowLevel strictly clamped inside
+//   the main PearTube window (moves/hides/minimizes with PearTube, covered by other apps,
+//   looks & feels identical to system PiP with 120fps native dragging).
+// - bound_to_app == 0: a free-floating system PiP window at NSFloatingWindowLevel across all
+//   Spaces with ZERO corner snapping.
+void pt_configure_pip_window(int bound_to_app) {
     dispatch_block_t work = ^{
         @autoreleasepool {
-            NSWindow *parentWin = nil;
-            CGFloat maxArea = 0;
-            NSMutableArray<NSWindow *> *pipWins = [NSMutableArray array];
-            for (NSWindow *w in [NSApp windows]) {
-                NSRect f = w.frame;
-                if (f.size.width <= 0 || f.size.height <= 0) continue;
-                if (f.size.width >= 200.0 && f.size.width <= 520.0 &&
-                    f.size.height >= 120.0 && f.size.height <= 360.0) {
-                    [pipWins addObject:w];
-                } else if (w.isVisible || w.isMiniaturized) {
-                    CGFloat area = f.size.width * f.size.height;
-                    if (area > maxArea) {
-                        maxArea = area;
-                        parentWin = w;
-                    }
-                }
-            }
-            if (!parentWin) return;
-            for (NSWindow *pipWin in pipWins) {
-                if (pipWin == parentWin) continue;
+            NSWindow *mainWin = nil;
+            NSWindow *pipWin = nil;
+            pt_find_windows(&mainWin, &pipWin);
+            if (!pipWin) return;
+            pt_style_pip_window(pipWin);
+            if (bound_to_app && mainWin) {
                 [pipWin setLevel:NSNormalWindowLevel];
                 [pipWin setHidesOnDeactivate:NO];
                 [pipWin setCollectionBehavior:NSWindowCollectionBehaviorMoveToActiveSpace];
-                if (pipWin.parentWindow != parentWin) {
+                NSRect clamped = pt_clamp_rect_in_parent(pipWin.frame, mainWin.frame);
+                if (!NSEqualRects(clamped, pipWin.frame)) {
+                    [pipWin setFrame:clamped display:YES animate:NO];
+                }
+                if (pipWin.parentWindow != mainWin) {
                     if (pipWin.parentWindow) {
                         [pipWin.parentWindow removeChildWindow:pipWin];
                     }
-                    [parentWin addChildWindow:pipWin ordered:NSWindowAbove];
+                    [mainWin addChildWindow:pipWin ordered:NSWindowAbove];
                 }
+                pt_install_bound_pip_observers(mainWin, pipWin);
+            } else {
+                pt_remove_bound_pip_observers();
+                if (pipWin.parentWindow) {
+                    [pipWin.parentWindow removeChildWindow:pipWin];
+                }
+                [pipWin setLevel:NSFloatingWindowLevel];
+                [pipWin setHidesOnDeactivate:NO];
+                [pipWin setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary];
             }
         }
     };
-    dispatch_async(dispatch_get_main_queue(), work);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)),
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), work);
+}
+
+// Physically binds the PiP NSWindow to the main PearTube NSWindow as an AppKit child window.
+void pt_bind_pip_window_to_app(void) {
+    pt_configure_pip_window(1);
 }
 
 // Detaches any child PiP windows cleanly before closing or unbinding back to system floating PiP.
 void pt_unbind_pip_windows(void) {
     dispatch_block_t work = ^{
         @autoreleasepool {
+            pt_remove_bound_pip_observers();
             for (NSWindow *w in [NSApp windows]) {
                 NSArray<NSWindow *> *children = [w.childWindows copy];
                 for (NSWindow *child in children) {
                     [w removeChildWindow:child];
                     [child setLevel:NSFloatingWindowLevel];
+                    [child setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary];
                 }
             }
         }
@@ -119,65 +266,46 @@ void pt_unbind_pip_windows(void) {
     else dispatch_async(dispatch_get_main_queue(), work);
 }
 
-// Smoothly snaps the active PiP window to the nearest of the 4 corners of either the main
-// PearTube window (when bound_to_app != 0) or the active screen's visible frame (when floating).
-void pt_snap_pip_window_to_corner(int bound_to_app) {
-    dispatch_block_t work = ^{
+// Butter-smooth 120fps native AppKit drag loop for the in-app bound mini-player:
+// dispatched onto the next main-queue turn (after GPUI releases all RefCell borrows),
+// then moves the child NSWindow directly in NSEventTrackingRunLoopMode with zero GPUI
+// re-renders of the main PearTube window, strictly clamped inside the main window frame.
+void pt_drag_bound_pip_window(void) {
+    NSPoint startMouse = [NSEvent mouseLocation];
+    dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            NSWindow *parentWin = nil;
+            if (([NSEvent pressedMouseButtons] & 1) == 0) return;
+            NSWindow *mainWin = nil;
             NSWindow *pipWin = nil;
-            CGFloat maxArea = 0;
-            for (NSWindow *w in [NSApp windows]) {
-                if (!w.isVisible) continue;
-                NSRect f = w.frame;
-                if (f.size.width <= 0 || f.size.height <= 0) continue;
-                if (f.size.width <= 520 && f.size.height <= 360) {
-                    pipWin = w;
-                } else {
-                    CGFloat area = f.size.width * f.size.height;
-                    if (area > maxArea) {
-                        maxArea = area;
-                        parentWin = w;
-                    }
+            pt_find_windows(&mainWin, &pipWin);
+            if (!pipWin || !mainWin) return;
+
+            NSRect startFrame = pipWin.frame;
+            BOOL moved = NO;
+
+            while (([NSEvent pressedMouseButtons] & 1) != 0) {
+                NSEvent *ev = [NSApp nextEventMatchingMask:(NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp)
+                                                 untilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]
+                                                    inMode:NSEventTrackingRunLoopMode
+                                                   dequeue:YES];
+                if (ev && ev.type == NSEventTypeLeftMouseUp) {
+                    break;
                 }
+                if (!ev) continue;
+                NSPoint curMouse = [NSEvent mouseLocation];
+                CGFloat dx = curMouse.x - startMouse.x;
+                CGFloat dy = curMouse.y - startMouse.y;
+                if (!moved && hypot(dx, dy) < 2.5) {
+                    continue;
+                }
+                moved = YES;
+                NSRect desired = NSMakeRect(startFrame.origin.x + dx, startFrame.origin.y + dy,
+                                            startFrame.size.width, startFrame.size.height);
+                NSRect clamped = pt_clamp_rect_in_parent(desired, mainWin.frame);
+                [pipWin setFrameOrigin:clamped.origin];
             }
-            if (!pipWin) return;
-            NSRect pf = pipWin.frame;
-            NSRect bounds;
-            CGFloat padLeft, padRight, padTop, padBottom;
-            if (bound_to_app && parentWin) {
-                bounds = parentWin.frame;
-                padLeft = 76.0;
-                padRight = 20.0;
-                padTop = 64.0;
-                padBottom = 20.0;
-            } else {
-                NSScreen *scr = pipWin.screen ?: [NSScreen mainScreen];
-                bounds = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
-                padLeft = 24.0;
-                padRight = 24.0;
-                padTop = 24.0;
-                padBottom = 24.0;
-            }
-            CGFloat minX = bounds.origin.x + padLeft;
-            CGFloat maxX = bounds.origin.x + bounds.size.width - pf.size.width - padRight;
-            if (maxX < minX) maxX = minX;
-            CGFloat minY = bounds.origin.y + padBottom;
-            CGFloat maxY = bounds.origin.y + bounds.size.height - pf.size.height - padTop;
-            if (maxY < minY) maxY = minY;
-
-            CGFloat midX = bounds.origin.x + bounds.size.width * 0.5;
-            CGFloat midY = bounds.origin.y + bounds.size.height * 0.5;
-            CGFloat pipCenterX = pf.origin.x + pf.size.width * 0.5;
-            CGFloat pipCenterY = pf.origin.y + pf.size.height * 0.5;
-
-            CGFloat targetX = (pipCenterX < midX) ? minX : maxX;
-            CGFloat targetY = (pipCenterY < midY) ? minY : maxY;
-            NSRect target = NSMakeRect(targetX, targetY, pf.size.width, pf.size.height);
-            [pipWin setFrame:target display:YES animate:YES];
         }
-    };
-    dispatch_async(dispatch_get_main_queue(), work);
+    });
 }
 
 static BOOL pt_layer_has_video_display(CALayer *layer) {
@@ -210,21 +338,7 @@ void pt_reparent_video_view(int to_pip) {
         @autoreleasepool {
             NSWindow *mainWin = nil;
             NSWindow *pipWin = nil;
-            CGFloat maxArea = 0;
-            for (NSWindow *w in [NSApp windows]) {
-                NSRect f = w.frame;
-                if (f.size.width <= 0 || f.size.height <= 0) continue;
-                if (f.size.width >= 200.0 && f.size.width <= 520.0 &&
-                    f.size.height >= 120.0 && f.size.height <= 360.0) {
-                    pipWin = w;
-                } else {
-                    CGFloat area = f.size.width * f.size.height;
-                    if (area > maxArea) {
-                        maxArea = area;
-                        mainWin = w;
-                    }
-                }
-            }
+            pt_find_windows(&mainWin, &pipWin);
             if (!mainWin || !pipWin) return;
             NSWindow *srcWin = to_pip ? mainWin : pipWin;
             NSWindow *dstWin = to_pip ? pipWin : mainWin;
@@ -234,6 +348,9 @@ void pt_reparent_video_view(int to_pip) {
             NSView *dstTop = dstWin.contentView.subviews.lastObject;
             [videoView removeFromSuperviewWithoutNeedingDisplay];
             videoView.frame = dstWin.contentView.bounds;
+            videoView.wantsLayer = YES;
+            videoView.layer.cornerRadius = to_pip ? 14.0 : 0.0;
+            videoView.layer.masksToBounds = (to_pip != 0);
             if (dstTop) {
                 [dstWin.contentView addSubview:videoView positioned:NSWindowBelow relativeTo:dstTop];
             } else {
@@ -241,6 +358,9 @@ void pt_reparent_video_view(int to_pip) {
             }
             [dstWin setOpaque:NO];
             [dstWin setBackgroundColor:[NSColor clearColor]];
+            if (to_pip) {
+                pt_style_pip_window(pipWin);
+            }
         }
     };
     if ([NSThread isMainThread]) work();

@@ -60,7 +60,6 @@ export const page = `<!doctype html>
   .brand:hover svg { filter: brightness(1.08); }
   .brand svg rect { fill: transparent; }
   .brand svg path { fill: #fff; }
-  @media (min-width: 1400px) { #settingsBtn { display: none; } }
   .place-name { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; font-size: 20px; font-weight: 700; letter-spacing: -0.015em; }
   .tabs { display: flex; align-items: center; }
   .tabs a { position: relative; color: var(--dim); text-decoration: none; font-weight: 600; white-space: nowrap; transition: color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }

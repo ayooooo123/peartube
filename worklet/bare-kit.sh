@@ -25,6 +25,8 @@ set -eu
 BARE_KIT_RUST=26811eae6b0a8ddcd15683a920e8613f62e83e4c
 BARE_KIT_SWIFT=2061ef8b749fa9646737ed44d0c8acc703c9dcb0
 BARE_KIT_KOTLIN=9890aec2067123a40fea30c068c833e92b68cfef
+BARE_KIT_KOTLIN_VERSION=0.2.9
+BARE_KIT_KOTLIN_PREBUILDS_SHA256=b2a05cf94e0fcb3c8b2c55f86102d782ad0db091bb443143e5c1a104318c93f4
 LIBQJSNG=9aa54ddf440edcadacacf6d8b28007821946beb6
 LIBJS=905a61a710ad1fad46ce54bc265a6570dd3b2d03
 QUICKJS_NG=d7215b0ad3fc2c562e8317fd9bca058fd4863804
@@ -163,6 +165,41 @@ android() {
   cp -R "$out/$2/$1" "vendor/bare-kit/$2/$1"
 }
 
+# android_v8 <abi> <dir>: official stock V8 prebuild from bare-kit-kotlin (unpatched, SHA-256 verified)
+# into vendor/bare-kit/<dir>/<abi>. bare@1.39.0's V8 prebuild uses Clang 22 libc++ headers which do
+# not compile under NDK 29 (Clang 21), and TV needs no patches on V8.
+android_v8() {
+  case $1 in
+    arm64-v8a) triple=aarch64-linux-android ;;
+    armeabi-v7a) triple=arm-linux-androideabi ;;
+    x86_64) triple=x86_64-linux-android ;;
+    x86) triple=i686-linux-android ;;
+  esac
+  if [ ! -f "$out/$2/$1/libbare-kit.so" ]; then
+    [ -f "$ndk/build/cmake/android.toolchain.cmake" ] ||
+      { echo "Staging for $1 needs the Android NDK (libc++_shared.so): set ANDROID_NDK_HOME, or install it under $sdk/ndk" >&2; exit 1; }
+    mkdir -p "$work"
+    zip="$work/bare-kit-kotlin-v$BARE_KIT_KOTLIN_VERSION-prebuilds.zip"
+    if [ ! -f "$zip" ]; then
+      echo "Fetching bare-kit-kotlin v$BARE_KIT_KOTLIN_VERSION V8 prebuild for $1"
+      curl -fsSL -o "$zip" "https://github.com/holepunchto/bare-kit-kotlin/releases/download/v$BARE_KIT_KOTLIN_VERSION/prebuilds.zip"
+    fi
+    got=$(shasum -a 256 "$zip" | awk '{print $1}')
+    [ "$got" = "$BARE_KIT_KOTLIN_PREBUILDS_SHA256" ] ||
+      { rm -f "$zip"; echo "bare-kit-kotlin prebuilds.zip SHA-256 mismatch: expected $BARE_KIT_KOTLIN_PREBUILDS_SHA256, got $got" >&2; exit 1; }
+    llvm=$(echo "$ndk"/toolchains/llvm/prebuilt/*)
+    mkdir -p "$out/$2/$1.part"
+    unzip -p "$zip" "prebuilds/v8/android/$1/libbare-kit.so" > "$out/$2/$1.part/libbare-kit.so"
+    [ -s "$out/$2/$1.part/libbare-kit.so" ] ||
+      { rm -rf "$out/$2/$1.part"; echo "prebuilds/v8/android/$1/libbare-kit.so missing in prebuilds.zip" >&2; exit 1; }
+    "$llvm/bin/llvm-strip" --strip-unneeded -o "$out/$2/$1.part/libc++_shared.so" "$llvm/sysroot/usr/lib/$triple/libc++_shared.so"
+    mv "$out/$2/$1.part" "$out/$2/$1"
+  fi
+  mkdir -p "vendor/bare-kit/$2"
+  rm -rf "vendor/bare-kit/$2/$1"
+  cp -R "$out/$2/$1" "vendor/bare-kit/$2/$1"
+}
+
 # apple <name> <cmake flags...>: bare-kit-swift's BareKit.framework, installed
 # so its Headers carry bare-kit.h.
 apple() {
@@ -206,7 +243,7 @@ for target in "$@"; do
       -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO -DCMAKE_MACOSX_BUNDLE=OFF ;;
     ios-arm64-simulator) apple ios-arm64-simulator -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator \
       -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO -DCMAKE_MACOSX_BUNDLE=OFF ;;
-    arm64-v8a-v8) engine=v8; android arm64-v8a android-v8; engine=qjsng ;;
+    arm64-v8a-v8) android_v8 arm64-v8a android-v8 ;;
     *) android "$target" android ;;
   esac
 done

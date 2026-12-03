@@ -1,17 +1,22 @@
 package com.peartube.app.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -20,11 +25,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -38,6 +50,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -47,6 +63,9 @@ import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.LibraryCatalog
+import com.peartube.app.ResolvedTrackAlbumMeta
+import com.peartube.app.SavedSongRecord
+import com.peartube.app.TrackMenuTarget
 import com.peartube.app.YtmAlbumPage
 import com.peartube.app.YtmAlbumSummary
 import com.peartube.app.YtmArtistPage
@@ -56,10 +75,13 @@ import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
 import com.peartube.app.plural
 import com.peartube.app.sleeveHash
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 
 /**
  * RiPlay-style Artist Page backed by live YouTube Music discography + unified PearTube library shelf.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ExternalArtistDetailScreen(
     model: AppModel,
@@ -74,8 +96,16 @@ fun ExternalArtistDetailScreen(
 ) {
     val musicState by model.musicState.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
+    val favoriteArtists by model.favoriteArtists.collectAsState()
+    val haptics = LocalHapticFeedback.current
     val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
     var page by remember(browseId, initialName) { mutableStateOf<YtmArtistPage?>(null) }
+    var allSongs by remember(browseId, initialName) { mutableStateOf<List<YtmSongItem>>(emptyList()) }
+    var allAlbums by remember(browseId, initialName) { mutableStateOf<List<YtmAlbumSummary>>(emptyList()) }
+    var allSingles by remember(browseId, initialName) { mutableStateOf<List<YtmAlbumSummary>>(emptyList()) }
+    var loadingDiscography by remember(browseId, initialName) { mutableStateOf(false) }
+    var showAllSongs by remember(browseId, initialName) { mutableStateOf(false) }
+    var songFilter by remember(browseId, initialName) { mutableStateOf("") }
     var loading by remember(browseId, initialName) { mutableStateOf(true) }
     var failed by remember(browseId, initialName) { mutableStateOf(false) }
 
@@ -87,12 +117,106 @@ fun ExternalArtistDetailScreen(
             artistName = initialName,
         )
         page = loaded
+        val resolvedName = loaded?.name?.ifBlank { initialName } ?: initialName
+        fun dedupCanonicalSongs(raw: List<YtmSongItem>): List<YtmSongItem> {
+            val seenIds = HashSet<String>(raw.size)
+            val seenVids = HashSet<String>(raw.size)
+            val out = ArrayList<YtmSongItem>(raw.size)
+            for (s in raw) {
+                val artist = s.artist.ifBlank { resolvedName }
+                val cid = canonicalSongId(s.title, artist, externalVideoId = s.videoId)
+                if (seenVids.add(s.videoId) && (cid.isEmpty() || seenIds.add(cid))) {
+                    out.add(s)
+                }
+            }
+            return out
+        }
+        allSongs = dedupCanonicalSongs(loaded?.topSongs.orEmpty())
+        allAlbums = loaded?.albums.orEmpty()
+        allSingles = loaded?.singles.orEmpty()
         loading = false
         failed = loaded == null
+
+        if (loaded != null) {
+            val hasExtra = loaded.songsBrowseId.isNotBlank() ||
+                loaded.albumsBrowseId.isNotBlank() ||
+                loaded.singlesBrowseId.isNotBlank()
+            if (hasExtra) {
+                loadingDiscography = true
+                val (fullSongs, fullAlbums, fullSingles) = coroutineScope {
+                    val sDef = async {
+                        if (loaded.songsBrowseId.isNotBlank()) {
+                            ExternalDiscoveryApi.loadYtmArtistAllSongs(
+                                songsBrowseId = loaded.songsBrowseId,
+                                songsBrowseParams = loaded.songsBrowseParams,
+                                artistName = resolvedName,
+                                artistBrowseId = loaded.browseId,
+                            )
+                        } else {
+                            emptyList()
+                        }
+                    }
+                    val aDef = async {
+                        if (loaded.albumsBrowseId.isNotBlank()) {
+                            ExternalDiscoveryApi.loadYtmArtistAllReleases(
+                                browseId = loaded.albumsBrowseId,
+                                params = loaded.albumsBrowseParams,
+                                artistName = resolvedName,
+                            )
+                        } else {
+                            emptyList()
+                        }
+                    }
+                    val gDef = async {
+                        if (loaded.singlesBrowseId.isNotBlank()) {
+                            ExternalDiscoveryApi.loadYtmArtistAllReleases(
+                                browseId = loaded.singlesBrowseId,
+                                params = loaded.singlesBrowseParams,
+                                artistName = resolvedName,
+                            )
+                        } else {
+                            emptyList()
+                        }
+                    }
+                    Triple(sDef.await(), aDef.await(), gDef.await())
+                }
+                if (fullSongs.isNotEmpty()) {
+                    allSongs = dedupCanonicalSongs(loaded.topSongs + fullSongs)
+                }
+                if (fullAlbums.isNotEmpty()) {
+                    val seen = HashSet<String>()
+                    val merged = ArrayList<YtmAlbumSummary>(loaded.albums.size + fullAlbums.size)
+                    for (a in loaded.albums + fullAlbums) {
+                        if (seen.add(a.browseId)) merged.add(a)
+                    }
+                    allAlbums = merged
+                }
+                if (fullSingles.isNotEmpty()) {
+                    val seen = HashSet<String>()
+                    val merged = ArrayList<YtmAlbumSummary>(loaded.singles.size + fullSingles.size)
+                    for (a in loaded.singles + fullSingles) {
+                        if (seen.add(a.browseId)) merged.add(a)
+                    }
+                    allSingles = merged
+                }
+                loadingDiscography = false
+                model.updateFavoriteArtistDiscography(
+                    browseId = loaded.browseId,
+                    name = resolvedName,
+                    songs = allSongs,
+                    artUrl = loaded.artUrl.ifBlank { initialArtUrl },
+                    subscribers = loaded.monthlyListeners,
+                )
+            }
+        }
     }
 
+    val resolvedBrowseId = page?.browseId?.ifBlank { browseId } ?: browseId
     val displayName = page?.name?.ifBlank { initialName } ?: initialName.ifBlank { "Artist" }
     val heroArt = page?.artUrl?.ifBlank { initialArtUrl } ?: initialArtUrl
+    val isFavorited = remember(favoriteArtists, resolvedBrowseId, displayName) {
+        favoriteArtists.any { it.matches(resolvedBrowseId, displayName) }
+    }
     val seed = remember(displayName) { sleeveHash(fold(displayName)) }
     val hue = remember(seed) { (((seed % 360L).toInt()) + 360) % 360 }
     val topGlow = Color.hsl(hue.toFloat(), 0.52f, 0.24f, alpha = 0.36f)
@@ -102,6 +226,16 @@ fun ExternalArtistDetailScreen(
     val ownedTrackSignatures = remember(catalog.allTracks) {
         catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
     }
+    val filteredSongs = remember(allSongs, songFilter) {
+        val needle = fold(songFilter)
+        if (needle.isEmpty()) allSongs
+        else allSongs.filter { s ->
+            fold(s.title).contains(needle) ||
+                fold(s.album).contains(needle) ||
+                fold(s.artist).contains(needle)
+        }
+    }
+    val displayedSongs = if (showAllSongs || songFilter.isNotBlank()) filteredSongs else filteredSongs.take(10)
 
     Box(
         modifier = Modifier
@@ -186,34 +320,76 @@ fun ExternalArtistDetailScreen(
                         )
                     }
                     Spacer(Modifier.height(16.dp))
-                    val songs = page?.topSongs.orEmpty()
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         ExplorePrimaryPill(
                             label = "Play",
                             icon = PlayIcon,
-                            enabled = songs.isNotEmpty(),
+                            enabled = allSongs.isNotEmpty(),
                             onClick = {
-                                model.playYtmSongList(songs, startIndex = 0, sourceLabel = displayName, shuffleOn = false)
+                                model.playYtmSongList(allSongs, startIndex = 0, sourceLabel = displayName, shuffleOn = false)
                             },
                         )
                         ExploreSecondaryPill(
                             label = "Shuffle",
                             icon = ShuffleIcon,
-                            enabled = songs.isNotEmpty(),
+                            enabled = allSongs.isNotEmpty(),
                             onClick = {
-                                model.playYtmSongList(songs, startIndex = -1, sourceLabel = displayName, shuffleOn = true)
+                                model.playYtmSongList(allSongs, startIndex = -1, sourceLabel = displayName, shuffleOn = true)
                             },
                         )
                         ExploreSecondaryPill(
-                            label = "Lossless",
-                            icon = SearchIcon,
-                            enabled = true,
-                            onClick = { model.openSearchFor(displayName, askRelays = true) },
+                            label = "Radio",
+                            icon = RadioIcon,
+                            enabled = allSongs.isNotEmpty() || !page?.radioPlaylistId.isNullOrBlank(),
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                model.startArtistRadio(
+                                    artistName = displayName,
+                                    browseId = resolvedBrowseId,
+                                    radioPlaylistId = page?.radioPlaylistId.orEmpty(),
+                                    radioParams = page?.radioParams.orEmpty(),
+                                    radioVideoId = page?.radioVideoId.orEmpty(),
+                                    fallbackSongs = allSongs,
+                                )
+                            },
                         )
+                        Row(
+                            modifier = Modifier
+                                .height(40.dp)
+                                .clip(PillShape)
+                                .background(if (isFavorited) Brand.copy(alpha = 0.22f) else GlassBg)
+                                .border(0.5.dp, if (isFavorited) BrandHover else GlassBorder, PillShape)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    model.toggleFavoriteArtist(
+                                        browseId = resolvedBrowseId,
+                                        name = displayName,
+                                        artUrl = heroArt,
+                                        subscribers = page?.monthlyListeners.orEmpty(),
+                                        songs = allSongs,
+                                    )
+                                }
+                                .padding(horizontal = 15.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isFavorited) HeartFilledIcon else HeartOutlineIcon,
+                                contentDescription = if (isFavorited) "Unfollow artist" else "Follow artist",
+                                tint = if (isFavorited) BrandHover else Ink,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = if (isFavorited) "Following" else "Follow",
+                                color = if (isFavorited) BrandHover else Ink,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
                 }
             }
@@ -306,18 +482,83 @@ fun ExternalArtistDetailScreen(
                 }
             }
 
-            val topSongs = page?.topSongs.orEmpty()
-            if (topSongs.isNotEmpty()) {
+            if (allSongs.isNotEmpty()) {
                 item(key = "top-songs-title") {
-                    Text(
-                        text = "Top Songs",
-                        color = Ink,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 20.dp),
-                    )
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (allSongs.size > 5) "Songs (${allSongs.size})" else "Top Songs",
+                                color = Ink,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (loadingDiscography) {
+                                CircularProgressIndicator(
+                                    color = BrandHover,
+                                    strokeWidth = 1.8.dp,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            } else if (allSongs.size > 10 && songFilter.isBlank()) {
+                                Text(
+                                    text = if (showAllSongs) "Show top 10" else "See all ${allSongs.size}",
+                                    color = BrandHover,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .clip(PillShape)
+                                        .clickable { showAllSongs = !showAllSongs }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                        if (allSongs.size > 10) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(38.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(CardBg)
+                                    .border(1.dp, Line, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(SearchIcon, null, tint = Dim, modifier = Modifier.size(15.dp))
+                                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                    if (songFilter.isEmpty()) {
+                                        Text("Search ${allSongs.size} songs by $displayName…", color = Dim, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    BasicTextField(
+                                        value = songFilter,
+                                        onValueChange = { songFilter = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(color = Ink, fontSize = 13.sp),
+                                        cursorBrush = SolidColor(BrandHover),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                if (songFilter.isNotEmpty()) {
+                                    Icon(
+                                        imageVector = CloseIcon,
+                                        contentDescription = "Clear song filter",
+                                        tint = Dim,
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clickable { songFilter = "" },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
-                itemsIndexed(topSongs, key = { idx, s -> "song-$idx-${s.videoId}" }) { idx, song ->
+                itemsIndexed(displayedSongs, key = { idx, s -> "song-$idx-${s.videoId}" }) { idx, song ->
                     val artistName = song.artist.ifBlank { displayName }
                     val inLibrary = "${fold(artistName)}|${fold(song.title)}" in ownedTrackSignatures
                     val songId = canonicalSongId(song.title, artistName, externalVideoId = song.videoId)
@@ -332,20 +573,65 @@ fun ExternalArtistDetailScreen(
                         liked = songId in likedIds,
                         onToggleLike = { model.toggleLikeYtmSong(song, fallbackArtist = displayName) },
                         onPlay = {
-                            model.playYtmSongList(topSongs, startIndex = idx, sourceLabel = displayName, shuffleOn = false)
+                            model.playYtmSongList(displayedSongs, startIndex = idx, sourceLabel = displayName, shuffleOn = false)
                         },
                         onSave = { model.saveYtmSongToLibrary(song) },
+                        onLongClick = {
+                            model.openTrackMenu(
+                                TrackMenuTarget(
+                                    title = song.title,
+                                    artist = artistName,
+                                    artistBrowseId = song.artistBrowseId.ifBlank { resolvedBrowseId },
+                                    album = song.album,
+                                    albumBrowseId = song.albumBrowseId,
+                                    videoId = song.videoId,
+                                    durationText = song.durationText,
+                                    playsText = song.playsText,
+                                    artUrl = song.artUrl,
+                                    inLibrary = inLibrary,
+                                    isExternal = true,
+                                    ytmSong = song.copy(artist = artistName, artistBrowseId = song.artistBrowseId.ifBlank { resolvedBrowseId }),
+                                ),
+                            )
+                        },
                         modifier = Modifier.padding(horizontal = 16.dp),
                     )
                 }
+                if (!showAllSongs && songFilter.isBlank() && allSongs.size > 10) {
+                    item(key = "show-all-songs-btn") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(PillShape)
+                                    .background(GlassBg)
+                                    .border(1.dp, GlassBorder, PillShape)
+                                    .clickable { showAllSongs = true }
+                                    .padding(horizontal = 18.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "Show all ${allSongs.size} songs",
+                                    color = Ink,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
-            val albums = page?.albums.orEmpty()
-            if (albums.isNotEmpty()) {
+            if (allAlbums.isNotEmpty()) {
                 item(key = "albums-shelf") {
                     YtmAlbumCarouselShelf(
-                        title = "Albums",
-                        albums = albums,
+                        title = if (allAlbums.size > 1) "Albums (${allAlbums.size})" else "Albums",
+                        albums = allAlbums,
                         onOpenAlbum = { alb ->
                             onOpenExternalAlbum(alb.browseId, alb.title, alb.artist.ifBlank { displayName }, alb.artUrl)
                         },
@@ -353,12 +639,11 @@ fun ExternalArtistDetailScreen(
                 }
             }
 
-            val singles = page?.singles.orEmpty()
-            if (singles.isNotEmpty()) {
+            if (allSingles.isNotEmpty()) {
                 item(key = "singles-shelf") {
                     YtmAlbumCarouselShelf(
-                        title = "Singles & EPs",
-                        albums = singles,
+                        title = if (allSingles.size > 1) "Singles & EPs (${allSingles.size})" else "Singles & EPs",
+                        albums = allSingles,
                         onOpenAlbum = { alb ->
                             onOpenExternalAlbum(alb.browseId, alb.title, alb.artist.ifBlank { displayName }, alb.artUrl)
                         },
@@ -654,6 +939,30 @@ fun ExternalAlbumDetailScreen(
                         model.playYtmSongList(tracks, startIndex = idx, sourceLabel = displayTitle, shuffleOn = false)
                     },
                     onSave = { model.saveYtmSongToLibrary(song) },
+                    onLongClick = {
+                        model.openTrackMenu(
+                            TrackMenuTarget(
+                                title = song.title,
+                                artist = artistName,
+                                artistBrowseId = song.artistBrowseId.ifBlank { page?.artistBrowseId.orEmpty() },
+                                album = song.album.ifBlank { displayTitle },
+                                albumBrowseId = song.albumBrowseId.ifBlank { page?.browseId.orEmpty().ifBlank { browseId } },
+                                videoId = song.videoId,
+                                durationText = song.durationText,
+                                playsText = song.playsText,
+                                artUrl = song.artUrl.ifBlank { heroArt },
+                                inLibrary = inLibrary,
+                                isExternal = true,
+                                ytmSong = song.copy(
+                                    artist = artistName,
+                                    artistBrowseId = song.artistBrowseId.ifBlank { page?.artistBrowseId.orEmpty() },
+                                    album = song.album.ifBlank { displayTitle },
+                                    albumBrowseId = song.albumBrowseId.ifBlank { page?.browseId.orEmpty().ifBlank { browseId } },
+                                    artUrl = song.artUrl.ifBlank { heroArt },
+                                ),
+                            ),
+                        )
+                    },
                     modifier = Modifier.padding(horizontal = 16.dp),
                 )
             }
@@ -669,6 +978,7 @@ fun ExternalAlbumDetailScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun YtmSongListRow(
     song: YtmSongItem,
@@ -682,14 +992,24 @@ internal fun YtmSongListRow(
     modifier: Modifier = Modifier,
     liked: Boolean = false,
     onToggleLike: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
 ) {
+    val haptics = LocalHapticFeedback.current
     val rowShape = RoundedCornerShape(10.dp)
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(rowShape)
             .background(if (isActive) Brand.copy(alpha = 0.14f) else Color.Transparent)
-            .clickable(onClick = onPlay)
+            .combinedClickable(
+                onClick = onPlay,
+                onLongClick = onLongClick?.let { cb ->
+                    {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        cb()
+                    }
+                },
+            )
             .padding(start = 6.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1037,5 +1357,464 @@ private fun ExploreSecondaryPill(
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
+    }
+}
+
+/**
+ * Spotify / Apple Music-style long-press track detail & quick action bottom sheet.
+ * Lazily resolves canonical album metadata for streaming songs when omitted from search rows,
+ * lets the user jump directly to the album or full artist discography, follow the artist, like,
+ * queue, save to library, or find lossless copies.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TrackDetailActionSheet(
+    model: AppModel,
+    catalog: LibraryCatalog,
+    target: TrackMenuTarget,
+    onDismiss: () -> Unit,
+    onOpenLocalAlbum: (String) -> Unit,
+    onOpenLocalArtist: (String) -> Unit,
+) {
+    val likedSongs by model.likedSongs.collectAsState()
+    val favoriteArtists by model.favoriteArtists.collectAsState()
+    val haptics = LocalHapticFeedback.current
+    var resolvedMeta by remember(target) { mutableStateOf<ResolvedTrackAlbumMeta?>(null) }
+
+    LaunchedEffect(target) {
+        if (target.isExternal && (target.album.isBlank() || target.albumBrowseId.isBlank())) {
+            resolvedMeta = ExternalDiscoveryApi.resolveTrackAlbumMeta(
+                videoId = target.videoId.takeIf { it.isNotBlank() },
+                artist = target.artist,
+                title = target.title,
+                albumBrowseId = target.albumBrowseId,
+            )
+        }
+    }
+
+    val effectiveArtist = resolvedMeta?.artist?.ifBlank { target.artist } ?: target.artist
+    val effectiveAlbum = resolvedMeta?.album?.ifBlank { target.album } ?: target.album
+    val effectiveAlbumBrowseId = resolvedMeta?.albumBrowseId?.ifBlank { target.albumBrowseId } ?: target.albumBrowseId
+    val effectiveYear = resolvedMeta?.year.orEmpty()
+    val effectiveArtUrl = target.artUrl.ifBlank { resolvedMeta?.artUrl.orEmpty() }
+    val songId = remember(target, effectiveArtist) {
+        canonicalSongId(
+            title = target.title,
+            artist = effectiveArtist,
+            entryKey = target.entryKey,
+            externalVideoId = target.videoId,
+        )
+    }
+    val isLiked = remember(likedSongs, songId) {
+        songId.isNotBlank() && likedSongs.any { it.id == songId }
+    }
+    val isArtistFollowed = remember(favoriteArtists, target.artistBrowseId, effectiveArtist) {
+        effectiveArtist.isNotBlank() && favoriteArtists.any { it.matches(target.artistBrowseId, effectiveArtist) }
+    }
+    val localAlbumMatch = remember(catalog.albums, target.albumKey, effectiveAlbum, effectiveArtist) {
+        target.albumKey.takeIf { it.isNotBlank() }?.let { catalog.albumByKey(it) }
+            ?: effectiveAlbum.takeIf { it.isNotBlank() }?.let { alb ->
+                catalog.albums.firstOrNull {
+                    fold(it.album.ifBlank { it.title }) == fold(alb) &&
+                        (effectiveArtist.isBlank() || fold(it.artist) == fold(effectiveArtist))
+                }
+            }
+    }
+    val canOpenAlbum = localAlbumMatch != null || effectiveAlbum.isNotBlank() || effectiveAlbumBrowseId.isNotBlank()
+    val canOpenArtist = effectiveArtist.isNotBlank() || target.artistBrowseId.isNotBlank()
+
+    fun openAlbum() {
+        onDismiss()
+        if (localAlbumMatch != null) {
+            onOpenLocalAlbum(localAlbumMatch.key)
+        } else if (effectiveAlbum.isNotBlank() || effectiveAlbumBrowseId.isNotBlank()) {
+            model.openExternalAlbum(
+                browseId = effectiveAlbumBrowseId,
+                title = effectiveAlbum.ifBlank { target.title },
+                artist = effectiveArtist,
+                artUrl = effectiveArtUrl,
+            )
+        }
+    }
+
+    fun openArtist() {
+        onDismiss()
+        if (target.isExternal || target.artistBrowseId.isNotBlank()) {
+            model.openExternalArtist(
+                browseId = target.artistBrowseId,
+                name = effectiveArtist,
+                artUrl = "",
+            )
+        } else {
+            val localKey = fold(effectiveArtist)
+            if (localKey.isNotEmpty() && catalog.artistByKey(localKey) != null) {
+                onOpenLocalArtist(localKey)
+            } else {
+                model.openExternalArtist(name = effectiveArtist)
+            }
+        }
+    }
+
+    fun toPlayableTrack() = target.localTrack
+        ?: target.savedRecord?.toPlayableTrackItem(catalog)
+        ?: target.ytmSong?.let { SavedSongRecord.fromYtmSong(it, fallbackArtist = effectiveArtist)?.toPlayableTrackItem(catalog) }
+        ?: SavedSongRecord(
+            id = songId.ifBlank { "tmp:${target.title}" },
+            title = target.title,
+            artist = effectiveArtist,
+            album = effectiveAlbum,
+            albumKey = target.albumKey,
+            entryKey = target.entryKey,
+            artUrl = effectiveArtUrl,
+            albumBrowseId = effectiveAlbumBrowseId,
+            externalVideoId = target.videoId,
+        ).toPlayableTrackItem(catalog)
+
+    val seed = remember(target.title, effectiveArtist, effectiveAlbum) {
+        sleeveHash("$effectiveArtist|$effectiveAlbum|${target.title}|${target.videoId}")
+    }
+    val hue = remember(seed) { (((seed % 360L).toInt()) + 360) % 360 }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = CardBg,
+        contentColor = Ink,
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 12.dp, bottom = 8.dp)
+                    .size(width = 36.dp, height = 4.dp)
+                    .clip(PillShape)
+                    .background(GlassBorder),
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // Song header with cover art + clickable artist & album
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                AlbumSleeve(
+                    hue = hue,
+                    seed = seed,
+                    monogramText = target.title.take(2).uppercase(),
+                    artist = effectiveArtist,
+                    albumName = effectiveAlbum.ifBlank { target.title },
+                    artUrl = effectiveArtUrl.takeIf { it.isNotBlank() },
+                    cornerRadius = 12.dp,
+                    fontSize = 20.sp,
+                    modifier = Modifier.size(62.dp),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = target.title,
+                        color = Ink,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (effectiveArtist.isNotBlank()) {
+                        Text(
+                            text = effectiveArtist,
+                            color = BrandHover,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.clickable { openArtist() },
+                        )
+                    }
+                    if (effectiveAlbum.isNotBlank()) {
+                        Text(
+                            text = if (effectiveYear.isNotBlank()) "$effectiveAlbum · $effectiveYear" else effectiveAlbum,
+                            color = Dim,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.clickable { openAlbum() },
+                        )
+                    }
+                }
+            }
+
+            // Song & release details card
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(GlassBg)
+                    .border(0.5.dp, GlassBorder, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (effectiveArtist.isNotBlank()) {
+                    TrackDetailInfoRow(
+                        label = "Artist",
+                        value = effectiveArtist,
+                        valueColor = BrandHover,
+                        onClick = ::openArtist,
+                    )
+                }
+                if (effectiveAlbum.isNotBlank()) {
+                    HorizontalDivider(color = Line, thickness = 0.5.dp)
+                    TrackDetailInfoRow(
+                        label = "Album",
+                        value = if (effectiveYear.isNotBlank()) "$effectiveAlbum ($effectiveYear)" else effectiveAlbum,
+                        valueColor = BrandHover,
+                        onClick = ::openAlbum,
+                    )
+                }
+                if (target.durationText.isNotBlank() || target.playsText.isNotBlank()) {
+                    HorizontalDivider(color = Line, thickness = 0.5.dp)
+                    TrackDetailInfoRow(
+                        label = "Details",
+                        value = listOfNotNull(
+                            target.durationText.takeIf { it.isNotBlank() },
+                            target.playsText.takeIf { it.isNotBlank() },
+                        ).joinToString(" · "),
+                    )
+                }
+                HorizontalDivider(color = Line, thickness = 0.5.dp)
+                TrackDetailInfoRow(
+                    label = "Source",
+                    value = if (target.inLibrary) "In Your Library" else "YouTube Music · Streaming",
+                    valueColor = if (target.inLibrary) Accent else Ink,
+                )
+            }
+
+            // Spotify / Apple Music action rows
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(CardElevated)
+                    .border(0.5.dp, Line, RoundedCornerShape(14.dp)),
+            ) {
+                TrackSheetActionRow(
+                    icon = RadioIcon,
+                    iconTint = BrandHover,
+                    label = "Start Song Radio",
+                    subtitle = "Similar tracks based on ${target.title}",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        model.startSongRadio(toPlayableTrack())
+                        onDismiss()
+                    },
+                )
+                if (canOpenArtist) {
+                    HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                    TrackSheetActionRow(
+                        icon = RadioIcon,
+                        label = "Start Artist Radio",
+                        subtitle = "$effectiveArtist & similar artists",
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            model.startArtistRadio(
+                                artistName = effectiveArtist,
+                                browseId = target.artistBrowseId,
+                            )
+                            onDismiss()
+                        },
+                    )
+                }
+                HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                TrackSheetActionRow(
+                    icon = if (isLiked) HeartFilledIcon else HeartOutlineIcon,
+                    iconTint = if (isLiked) BrandHover else Ink,
+                    label = if (isLiked) "Remove from Liked Songs" else "Like Song",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        val record = target.savedRecord
+                            ?: target.ytmSong?.let { SavedSongRecord.fromYtmSong(it, fallbackArtist = effectiveArtist) }
+                            ?: target.localTrack?.let { SavedSongRecord.fromTrackItem(it) }
+                            ?: SavedSongRecord(
+                                id = songId,
+                                title = target.title,
+                                artist = effectiveArtist,
+                                album = effectiveAlbum,
+                                albumKey = target.albumKey,
+                                entryKey = target.entryKey,
+                                artUrl = effectiveArtUrl,
+                                albumBrowseId = effectiveAlbumBrowseId,
+                                externalVideoId = target.videoId,
+                            )
+                        model.toggleLikeSong(record)
+                        onDismiss()
+                    },
+                )
+                if (canOpenArtist) {
+                    HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                    TrackSheetActionRow(
+                        icon = if (isArtistFollowed) HeartFilledIcon else HeartOutlineIcon,
+                        iconTint = if (isArtistFollowed) BrandHover else Ink,
+                        label = if (isArtistFollowed) "Following $effectiveArtist" else "Follow $effectiveArtist",
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            model.toggleFavoriteArtist(
+                                browseId = target.artistBrowseId,
+                                name = effectiveArtist,
+                                artUrl = "",
+                            )
+                            onDismiss()
+                        },
+                    )
+                }
+                if (canOpenAlbum) {
+                    HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                    TrackSheetActionRow(
+                        icon = MusicNoteIcon,
+                        label = "Go to Album",
+                        subtitle = effectiveAlbum.takeIf { it.isNotBlank() },
+                        onClick = ::openAlbum,
+                    )
+                }
+                if (canOpenArtist) {
+                    HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                    TrackSheetActionRow(
+                        icon = SparklesIcon,
+                        label = "Go to Artist",
+                        subtitle = effectiveArtist.takeIf { it.isNotBlank() },
+                        onClick = ::openArtist,
+                    )
+                }
+                HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                TrackSheetActionRow(
+                    icon = PlayIcon,
+                    label = "Play Next",
+                    onClick = {
+                        model.music.playNext(listOf(toPlayableTrack()), effectiveAlbum.ifBlank { target.title })
+                        onDismiss()
+                    },
+                )
+                HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                TrackSheetActionRow(
+                    icon = AddIcon,
+                    label = "Add to Queue",
+                    onClick = {
+                        model.music.playLast(listOf(toPlayableTrack()), effectiveAlbum.ifBlank { target.title })
+                        onDismiss()
+                    },
+                )
+                if (target.isExternal && !target.inLibrary && (target.ytmSong != null || target.videoId.isNotBlank())) {
+                    HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                    TrackSheetActionRow(
+                        icon = AddIcon,
+                        iconTint = Accent,
+                        label = "Save to Library",
+                        onClick = {
+                            val ytm = target.ytmSong
+                            if (ytm != null) {
+                                model.saveYtmSongToLibrary(ytm)
+                            } else {
+                                model.saveStreamingTrackToLibrary(toPlayableTrack())
+                            }
+                            onDismiss()
+                        },
+                    )
+                }
+                HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                TrackSheetActionRow(
+                    icon = SearchIcon,
+                    label = "Find Lossless",
+                    onClick = {
+                        onDismiss()
+                        val q = listOf(effectiveArtist, target.title).filter { it.isNotBlank() }.joinToString(" ")
+                        model.openSearchFor(q, askRelays = true)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackDetailInfoRow(
+    label: String,
+    value: String,
+    valueColor: Color = Ink,
+    onClick: (() -> Unit)? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            color = Dim,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = value,
+            color = valueColor,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun TrackSheetActionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    iconTint: Color = Ink,
+    subtitle: String? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(20.dp),
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                text = label,
+                color = Ink,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    color = Dim,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }

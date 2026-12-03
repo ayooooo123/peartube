@@ -831,6 +831,26 @@ sealed interface PeekTarget {
     data class DiscoverAlbum(val album: SuggestedAlbum) : PeekTarget
 }
 
+/** Target for the Spotify/Apple Music-style long-press track detail & action sheet. */
+data class TrackMenuTarget(
+    val title: String,
+    val artist: String,
+    val artistBrowseId: String = "",
+    val album: String = "",
+    val albumBrowseId: String = "",
+    val albumKey: String = "",
+    val videoId: String = "",
+    val entryKey: String = "",
+    val durationText: String = "",
+    val playsText: String = "",
+    val artUrl: String = "",
+    val inLibrary: Boolean = false,
+    val isExternal: Boolean = true,
+    val savedRecord: SavedSongRecord? = null,
+    val ytmSong: YtmSongItem? = null,
+    val localTrack: TrackItem? = null,
+)
+
 data class DownloadProgress(val bytes: Long, val total: Long)
 
 data class AddSheetState(
@@ -1049,6 +1069,7 @@ class AppModel(private val app: Application) {
     val showAddSheet = MutableStateFlow(false)
     val showMusicPlayer = MutableStateFlow(false)
     val peekTarget = MutableStateFlow<PeekTarget?>(null)
+    val trackMenuTarget = MutableStateFlow<TrackMenuTarget?>(null)
     val cinemaDetailItem = MutableStateFlow<CinemaDiscoverItem?>(null)
     val showTonightsPick = MutableStateFlow(false)
     val addSheet = MutableStateFlow(AddSheetState())
@@ -1068,6 +1089,14 @@ class AppModel(private val app: Application) {
     fun closePeek() {
         peekTarget.value = null
     }
+
+    fun openTrackMenu(target: TrackMenuTarget) {
+        trackMenuTarget.value = target
+    }
+
+    fun closeTrackMenu() {
+        trackMenuTarget.value = null
+    }
     val searchAutoFocus = MutableStateFlow(false)
     val notice = MutableStateFlow<String?>(null)
     val streamingSaveJobs = MutableStateFlow<Map<String, String>>(emptyMap())
@@ -1079,6 +1108,9 @@ class AppModel(private val app: Application) {
     val watchHistory = MutableStateFlow(loadWatchHistory())
     private val likedSongsStore = SongCollectionFileStore(File(dataDir, "liked-songs.json"))
     val likedSongs = MutableStateFlow(likedSongsStore.load())
+    private val favoriteArtistsStore = FavoriteArtistFileStore(File(dataDir, "favorite-artists.json"))
+    val favoriteArtists = MutableStateFlow(favoriteArtistsStore.load())
+    val includeFollowedArtistsInLiked = MutableStateFlow(loadIncludeFollowedArtistsInLiked())
     private val recentSongsStore = SongCollectionFileStore(File(dataDir, "recent-songs.json"))
     val recentSongs = MutableStateFlow(recentSongsStore.load())
     private var lastRecordedRecentTrackId: String = ""
@@ -1257,6 +1289,7 @@ class AppModel(private val app: Application) {
     private var discoverBrowseJob: Job? = null
     private var creatorSuggestJob: Job? = null
     private var ytmSearchJob: Job? = null
+    private var ytmSearchSeq: Long = 0L
     private var musicDiscoverJob: Job? = null
     private var cinemaDiscoverJob: Job? = null
     private var externalVideosJob: Job? = null
@@ -1267,10 +1300,12 @@ class AppModel(private val app: Application) {
     private var creatorChannelRequestKey: String = ""
     private var searchExternalVideosQuery: String = ""
     private var externalStreamResolveJob: Job? = null
+    private var radioStartJob: Job? = null
     private var externalPlayJob: Job? = null
     private var externalSourcesJob: Job? = null
     private var unifiedExternalSearchJob: Job? = null
     private var catalogSearchJob: Job? = null
+    private var catalogSearchSeq: Long = 0L
     private var catalogRefreshBurstJob: Job? = null
     private val cinemaDiscoverCache = ConcurrentHashMap<String, CinemaDiscoverData>()
     private var featuredCreatorsLoaded = false
@@ -1370,6 +1405,93 @@ class AppModel(private val app: Application) {
         return toggleLikeSong(record)
     }
 
+    fun isArtistFavorited(browseId: String, name: String): Boolean =
+        FavoriteArtistReducer.isFavorited(favoriteArtists.value, browseId, name)
+
+    fun toggleFavoriteArtist(
+        browseId: String,
+        name: String,
+        artUrl: String = "",
+        subscribers: String = "",
+        songs: List<YtmSongItem> = emptyList(),
+    ): Boolean {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) return false
+        val savedSongs = songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName) }
+        val record = FavoriteArtistRecord(
+            browseId = browseId.trim(),
+            name = cleanName,
+            artUrl = artUrl.trim(),
+            subscribers = subscribers.trim(),
+            songs = savedSongs,
+        )
+        val (updated, nowFavorited) = FavoriteArtistReducer.toggleFavorite(favoriteArtists.value, record)
+        favoriteArtists.value = updated
+        scope.launch(Dispatchers.IO) {
+            favoriteArtistsStore.save(updated)
+        }
+        if (nowFavorited && savedSongs.size < 10) {
+            // Backfill the artist's full discography so "Include followed artists" in Liked Songs has all tracks.
+            scope.launch {
+                val page = ExternalDiscoveryApi.loadYtmArtist(
+                    browseId = browseId.takeIf { it.isNotBlank() },
+                    artistName = cleanName,
+                ) ?: return@launch
+                val fullSongs = if (page.songsBrowseId.isNotBlank()) {
+                    ExternalDiscoveryApi.loadYtmArtistAllSongs(
+                        songsBrowseId = page.songsBrowseId,
+                        songsBrowseParams = page.songsBrowseParams,
+                        artistName = page.name.ifBlank { cleanName },
+                        artistBrowseId = page.browseId,
+                    ).ifEmpty { page.topSongs }
+                } else {
+                    page.topSongs
+                }
+                if (fullSongs.isNotEmpty()) {
+                    updateFavoriteArtistDiscography(
+                        browseId = page.browseId,
+                        name = page.name.ifBlank { cleanName },
+                        songs = fullSongs,
+                        artUrl = page.artUrl.ifBlank { artUrl },
+                        subscribers = page.monthlyListeners.ifBlank { subscribers },
+                    )
+                }
+            }
+        }
+        return nowFavorited
+    }
+
+    fun updateFavoriteArtistDiscography(
+        browseId: String,
+        name: String,
+        songs: List<YtmSongItem>,
+        artUrl: String = "",
+        subscribers: String = "",
+    ) {
+        if (!isArtistFavorited(browseId, name)) return
+        val savedSongs = songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = name) }
+        val updated = FavoriteArtistReducer.updateArtistMetadata(
+            current = favoriteArtists.value,
+            browseId = browseId,
+            name = name,
+            songs = savedSongs,
+            artUrl = artUrl,
+            subscribers = subscribers,
+        )
+        if (updated !== favoriteArtists.value) {
+            favoriteArtists.value = updated
+            scope.launch(Dispatchers.IO) {
+                favoriteArtistsStore.save(updated)
+            }
+        }
+    }
+
+    fun setIncludeFollowedArtistsInLiked(include: Boolean) {
+        if (includeFollowedArtistsInLiked.value == include) return
+        includeFollowedArtistsInLiked.value = include
+        saveUiPrefs(includeFollowed = include)
+    }
+
     fun playSavedSongsList(
         songs: List<SavedSongRecord>,
         startIndex: Int = 0,
@@ -1416,11 +1538,15 @@ class AppModel(private val app: Application) {
     private fun loadOnboardingCompleted(): Boolean =
         readUiPrefsJson()?.optBoolean("onboardingCompleted", false) == true
 
+    private fun loadIncludeFollowedArtistsInLiked(): Boolean =
+        readUiPrefsJson()?.optBoolean("includeFollowedArtistsInLiked", false) == true
+
     private fun saveUiPrefs(
         room: Room = currentRoom.value,
         shareMode: ShareImportMode = shareImportMode.value,
         podcastFormat: PodcastImportFormat = podcastImportFormat.value,
         onboarding: Boolean = onboardingCompleted.value,
+        includeFollowed: Boolean = includeFollowedArtistsInLiked.value,
     ) {
         scope.launch(Dispatchers.IO) {
             var stream: java.io.FileOutputStream? = null
@@ -1431,6 +1557,7 @@ class AppModel(private val app: Application) {
                     .put("shareImportMode", shareMode.id)
                     .put("podcastImportFormat", podcastFormat.id)
                     .put("onboardingCompleted", onboarding)
+                    .put("includeFollowedArtistsInLiked", includeFollowed)
                 stream = prefsFile.startWrite()
                 stream.write(json.toString().toByteArray(Charsets.UTF_8))
                 prefsFile.finishWrite(stream)
@@ -2583,8 +2710,31 @@ class AppModel(private val app: Application) {
             artist = seed.artist,
             title = seed.title,
             excludeVideoIds = excludeVideoIds,
-            limit = 14,
+            limit = 20,
         )
+        val out = radioTrackItemsFromSuggestions(radioPicks, streamSource = "Autoplay · Radio")
+        // Offline fallback: continue seamlessly from unqueued tracks in the local library.
+        if (out.isEmpty()) {
+            val libraryTracks = catalog.value.allTracks
+            if (libraryTracks.isNotEmpty()) {
+                val seedArtistFold = fold(seed.artist)
+                val sameArtist = libraryTracks.filter { seedArtistFold.isNotEmpty() && fold(it.artist) == seedArtistFold }
+                val others = libraryTracks.filter { seedArtistFold.isEmpty() || fold(it.artist) != seedArtistFold }.shuffled()
+                val fallback = ArrayList<TrackItem>()
+                (sameArtist.shuffled() + others).take(12).forEach { row ->
+                    fallback.add(trackItemFromRow(row))
+                }
+                return fallback
+            }
+        }
+        return out
+    }
+
+    private fun radioTrackItemsFromSuggestions(
+        radioPicks: List<RadioTrackSuggestion>,
+        streamSource: String,
+    ): List<TrackItem> {
+        if (radioPicks.isEmpty()) return emptyList()
         val libraryTracks = catalog.value.allTracks
         val byArtistTitle = HashMap<String, TrackRow>(libraryTracks.size)
         for (row in libraryTracks) {
@@ -2593,12 +2743,13 @@ class AppModel(private val app: Application) {
                 byArtistTitle[sig] = row
             }
         }
-        val out = ArrayList<TrackItem>()
+        val out = ArrayList<TrackItem>(radioPicks.size)
+        val seenKeys = HashSet<String>(radioPicks.size)
         for (pick in radioPicks) {
             val sig = "${fold(pick.artist)}|${fold(pick.title)}"
             val localMatch = byArtistTitle[sig]
-            if (localMatch != null) {
-                out.add(trackItemFromRow(localMatch))
+            val item = if (localMatch != null) {
+                trackItemFromRow(localMatch)
             } else {
                 val itemSeed = sleeveHash("${pick.artist}|${pick.album}|${pick.title}|${pick.videoId}")
                 val hue = ((itemSeed % 360L).toInt() + 360) % 360
@@ -2619,34 +2770,122 @@ class AppModel(private val app: Application) {
                 if (pick.album.isNotBlank() && pick.artUrl.isNotBlank()) {
                     ExternalDiscoveryApi.rememberAlbumArtUrl(pick.artist, pick.album, pick.artUrl)
                 }
-                out.add(
-                    TrackItem(
-                        entry = entry,
-                        title = pick.title,
-                        artist = pick.artist,
-                        album = pick.album,
-                        albumKey = "",
-                        hue = hue,
-                        seed = itemSeed,
-                        artUrl = pick.artUrl,
-                        externalStreamSource = "Autoplay · Radio",
-                        externalSaveUrl = "https://www.youtube.com/watch?v=${pick.videoId}",
-                        externalSaveKind = "youtube",
-                        externalVideoId = pick.videoId,
-                    ),
+                TrackItem(
+                    entry = entry,
+                    title = pick.title,
+                    artist = pick.artist,
+                    album = pick.album,
+                    albumKey = "",
+                    hue = hue,
+                    seed = itemSeed,
+                    artUrl = pick.artUrl,
+                    externalStreamSource = streamSource,
+                    externalSaveUrl = "https://www.youtube.com/watch?v=${pick.videoId}",
+                    externalSaveKind = "youtube",
+                    externalVideoId = pick.videoId,
                 )
             }
-        }
-        // Offline fallback: continue seamlessly from unqueued tracks in the local library.
-        if (out.isEmpty() && libraryTracks.isNotEmpty()) {
-            val seedArtistFold = fold(seed.artist)
-            val sameArtist = libraryTracks.filter { seedArtistFold.isNotEmpty() && fold(it.artist) == seedArtistFold }
-            val others = libraryTracks.filter { seedArtistFold.isEmpty() || fold(it.artist) != seedArtistFold }.shuffled()
-            (sameArtist.shuffled() + others).take(12).forEach { row ->
-                out.add(trackItemFromRow(row))
+            if (seenKeys.add(item.key)) {
+                out.add(item)
             }
         }
         return out
+    }
+
+    /** Starts an instant infinite Song Radio station seeded from [seedTrack]. */
+    fun startSongRadio(seedTrack: TrackItem) {
+        radioStartJob?.cancel()
+        externalStreamResolveJob?.cancel()
+        val label = "${seedTrack.title.ifBlank { "Song" }} · Radio"
+        music.playTrackList(listOf(seedTrack), 0, label, shuffleOn = false)
+        music.ensureAutoplayEnabled(refillNow = true)
+        notice.value = "Started $label"
+    }
+
+    /**
+     * Starts an infinite Artist Radio station (preferring YouTube Music's curated RDEM Artist Radio mix,
+     * falling back to RDAMVM song radio on the artist's top track, or local library tracks when offline).
+     */
+    fun startArtistRadio(
+        artistName: String,
+        browseId: String = "",
+        radioPlaylistId: String = "",
+        radioParams: String = "",
+        radioVideoId: String = "",
+        fallbackSongs: List<YtmSongItem> = emptyList(),
+    ) {
+        val cleanName = artistName.trim()
+        if (cleanName.isEmpty() && browseId.isBlank()) return
+        val label = "${cleanName.ifBlank { "Artist" }} · Radio"
+        radioStartJob?.cancel()
+        notice.value = "Starting $label…"
+        radioStartJob = scope.launch {
+            try {
+                var pid = radioPlaylistId.trim()
+                var params = radioParams.trim()
+                var rvid = radioVideoId.trim()
+                var songsPool = fallbackSongs
+                if (pid.isEmpty()) {
+                    val page = ExternalDiscoveryApi.loadYtmArtist(
+                        browseId = browseId.takeIf { it.isNotBlank() },
+                        artistName = cleanName,
+                    )
+                    if (page != null) {
+                        pid = page.radioPlaylistId
+                        params = page.radioParams
+                        rvid = page.radioVideoId
+                        if (songsPool.isEmpty()) songsPool = page.topSongs
+                    }
+                }
+                val picks = if (pid.isNotEmpty()) {
+                    ExternalDiscoveryApi.fetchPlaylistRadio(
+                        playlistId = pid,
+                        params = params,
+                        seedVideoId = rvid,
+                        limit = 35,
+                    )
+                } else {
+                    emptyList()
+                }
+                var stationItems = radioTrackItemsFromSuggestions(picks, streamSource = label)
+                if (stationItems.isEmpty()) {
+                    val topSeed = songsPool.firstOrNull { it.videoId.length == 11 }
+                    val localSeed = catalog.value.allTracks.firstOrNull { fold(it.artist) == fold(cleanName) }
+                    val seedItem = topSeed?.let {
+                        SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName)?.toPlayableTrackItem(catalog.value)
+                    } ?: localSeed?.let { trackItemFromRow(it) }
+                    val seedPicks = ExternalDiscoveryApi.fetchRadioNext(
+                        seedVideoId = topSeed?.videoId,
+                        artist = cleanName,
+                        title = topSeed?.title ?: localSeed?.name.orEmpty(),
+                        limit = 25,
+                    )
+                    val radioItems = radioTrackItemsFromSuggestions(seedPicks, streamSource = label)
+                    stationItems = buildList {
+                        if (seedItem != null) add(seedItem)
+                        radioItems.forEach { item -> if (none { it.key == item.key }) add(item) }
+                    }
+                }
+                if (stationItems.isEmpty()) {
+                    val localArtistTracks = catalog.value.allTracks
+                        .filter { fold(it.artist) == fold(cleanName) }
+                        .shuffled()
+                        .map { trackItemFromRow(it) }
+                    stationItems = localArtistTracks
+                }
+                if (stationItems.isNotEmpty()) {
+                    externalStreamResolveJob?.cancel()
+                    music.playTrackList(stationItems, 0, label, shuffleOn = false)
+                    music.ensureAutoplayEnabled(refillNow = false)
+                    notice.value = "Playing $label"
+                } else {
+                    notice.value = "Could not start radio for $cleanName right now."
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                notice.value = "Could not start radio for $cleanName right now."
+            }
+        }
     }
 
     private fun trackItemFromRow(row: TrackRow): TrackItem = TrackItem(
@@ -2665,6 +2904,7 @@ class AppModel(private val app: Application) {
     fun searchMusicCatalog(rawQuery: String) {
         val q = rawQuery.trim()
         ytmSearchJob?.cancel()
+        val seq = ++ytmSearchSeq
         if (q.length < 2 || q.startsWith("@") || isSearchLink(q)) {
             ytmSearch.value = YtmSearchResult("")
             ytmSearchBusy.value = false
@@ -2672,16 +2912,15 @@ class AppModel(private val app: Application) {
         }
         ytmSearchBusy.value = true
         ytmSearchJob = scope.launch {
-            delay(260L)
             try {
                 val result = ExternalDiscoveryApi.searchYouTubeMusic(q)
-                if (query.value.trim() == q) {
+                if (seq == ytmSearchSeq) {
                     ytmSearch.value = result
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
             } finally {
-                if (query.value.trim() == q) {
+                if (seq == ytmSearchSeq) {
                     ytmSearchBusy.value = false
                 }
             }
@@ -2733,7 +2972,7 @@ class AppModel(private val app: Application) {
             } else {
                 val seed = sleeveHash("${song.artist}|${song.album}|${song.title}|${song.videoId}")
                 val hue = ((seed % 360L).toInt() + 360) % 360
-                val key = "ext:ytm:${song.videoId}"
+                val key = if (song.videoId.isNotBlank()) "ext:ytm:${song.videoId}" else "ext:itunes:${seed.toUInt()}"
                 val entry = Entry(
                     key = key,
                     id = key,
@@ -2764,8 +3003,8 @@ class AppModel(private val app: Application) {
                     artUrl = song.artUrl,
                     albumBrowseId = song.albumBrowseId,
                     externalStreamSource = "Streaming",
-                    externalSaveUrl = "https://www.youtube.com/watch?v=${song.videoId}",
-                    externalSaveKind = "youtube",
+                    externalSaveUrl = song.videoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
+                    externalSaveKind = if (song.videoId.isNotBlank()) "youtube" else null,
                     externalVideoId = song.videoId,
                 )
             }
@@ -8790,20 +9029,20 @@ class AppModel(private val app: Application) {
     fun searchExternalCatalog(rawQuery: String) {
         val q = rawQuery.trim()
         catalogSearchJob?.cancel()
+        val seq = ++catalogSearchSeq
         if (q.length < 2 || isSearchLink(q) || q.startsWith("@")) {
             catalogSearch.value = CatalogSearchState()
             return
         }
         catalogSearch.value = catalogSearch.value.copy(query = q, busy = true, error = null)
         catalogSearchJob = scope.launch {
-            delay(280L)
             try {
                 coroutineScope {
                     val moviesDef = async { loopbackApi.browseCatalog(type = "movie", list = "top", query = q) }
                     val seriesDef = async { loopbackApi.browseCatalog(type = "series", list = "top", query = q) }
                     val moviesRes = moviesDef.await()
                     val seriesRes = seriesDef.await()
-                    if (query.value.trim() != q) return@coroutineScope
+                    if (seq != catalogSearchSeq) return@coroutineScope
                     val movies = moviesRes.getOrNull()?.items.orEmpty()
                     val series = seriesRes.getOrNull()?.items.orEmpty()
                     val err = if (movies.isEmpty() && series.isEmpty()) {
@@ -8821,7 +9060,7 @@ class AppModel(private val app: Application) {
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                if (query.value.trim() == q) {
+                if (seq == catalogSearchSeq) {
                     catalogSearch.value = catalogSearch.value.copy(
                         busy = false,
                         error = e.message,

@@ -78,6 +78,7 @@ import com.peartube.app.Settings
 import com.peartube.app.Status
 import com.peartube.app.SuggestedAlbum
 import com.peartube.app.ThumbHash
+import com.peartube.app.TrackMenuTarget
 import com.peartube.app.VideoResumeInfo
 import com.peartube.app.WatchProgress
 import com.peartube.app.canonicalSongId
@@ -483,6 +484,24 @@ fun HomeScreen(
                         )
                     },
                     onToggleLike = { model.toggleLikeSong(it) },
+                    onLongClickTrack = { pick ->
+                        val s = pick.record
+                        model.openTrackMenu(
+                            TrackMenuTarget(
+                                title = s.title,
+                                artist = s.artist,
+                                album = s.album,
+                                albumBrowseId = s.albumBrowseId,
+                                albumKey = s.albumKey,
+                                videoId = s.externalVideoId,
+                                entryKey = s.entryKey,
+                                artUrl = s.artUrl,
+                                inLibrary = pick.inLibrary,
+                                isExternal = !pick.inLibrary,
+                                savedRecord = s,
+                            ),
+                        )
+                    },
                     actionLabel = "Listen",
                     onAction = { model.selectRoom(Room.Listen) },
                 )

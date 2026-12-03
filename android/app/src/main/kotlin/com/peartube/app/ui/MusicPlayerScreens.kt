@@ -1118,9 +1118,10 @@ fun MusicPlayerFullScreen(
                                     },
                             )
                         }
-                        if (track.album.isNotBlank() && !track.album.equals(track.title, ignoreCase = true)) {
+                        if (track.album.isNotBlank() || track.albumBrowseId.isNotBlank()) {
+                            val albumLabel = track.album.ifBlank { track.title }
                             Text(
-                                text = track.album,
+                                text = albumLabel,
                                 color = Dim,
                                 fontSize = 12.5.sp,
                                 lineHeight = 16.sp,
@@ -1134,7 +1135,7 @@ fun MusicPlayerFullScreen(
                                         if (track.isExternalStream || track.albumKey.isBlank()) {
                                             model.openExternalAlbum(
                                                 browseId = track.albumBrowseId,
-                                                title = track.album,
+                                                title = albumLabel,
                                                 artist = track.artist,
                                                 artUrl = track.artUrl,
                                             )
@@ -1721,6 +1722,10 @@ fun MusicPlayerFullScreen(
             details = audioDetails,
             saveState = saveState,
             onDismiss = { showTrackInfo = false },
+            onStartRadio = {
+                showTrackInfo = false
+                model.startSongRadio(track)
+            },
             onSaveToLibrary = {
                 showTrackInfo = false
                 model.saveStreamingTrackToLibrary(track)
@@ -1728,7 +1733,16 @@ fun MusicPlayerFullScreen(
             onOpenAlbum = {
                 showTrackInfo = false
                 onClose()
-                onOpenAlbum(track.albumKey)
+                if (track.isExternalStream || track.albumKey.isBlank()) {
+                    model.openExternalAlbum(
+                        browseId = track.albumBrowseId,
+                        title = track.album.ifBlank { track.title },
+                        artist = track.artist,
+                        artUrl = track.artUrl,
+                    )
+                } else {
+                    onOpenAlbum(track.albumKey)
+                }
             },
             onOpenArtist = {
                 showTrackInfo = false
@@ -1758,6 +1772,7 @@ private fun TrackInfoSheet(
     details: TrackAudioDetails,
     saveState: StreamSaveState,
     onDismiss: () -> Unit,
+    onStartRadio: () -> Unit,
     onSaveToLibrary: () -> Unit,
     onOpenAlbum: () -> Unit,
     onOpenArtist: () -> Unit,
@@ -1866,6 +1881,12 @@ private fun TrackInfoSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                TrackInfoActionChip(
+                    label = "Start Radio",
+                    icon = RadioIcon,
+                    primary = false,
+                    onClick = onStartRadio,
+                )
                 if (track.isExternalStream) {
                     when (saveState) {
                         StreamSaveState.Saved -> TrackInfoActionChip(
@@ -1896,7 +1917,7 @@ private fun TrackInfoSheet(
                         onClick = onFindLossless,
                     )
                 }
-                if (!track.isExternalStream && track.albumKey.isNotBlank()) {
+                if (track.albumKey.isNotBlank() || track.album.isNotBlank() || track.albumBrowseId.isNotBlank()) {
                     TrackInfoActionChip(
                         label = "Go to Album",
                         icon = MusicNoteIcon,

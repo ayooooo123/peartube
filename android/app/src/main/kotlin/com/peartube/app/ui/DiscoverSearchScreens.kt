@@ -128,9 +128,11 @@ import com.peartube.app.SoundCloudCandidate
 import com.peartube.app.SuggestedAlbum
 import com.peartube.app.SuggestedArtist
 import com.peartube.app.SuggestedSong
+import com.peartube.app.TrackMenuTarget
 import com.peartube.app.TrackRow
 import com.peartube.app.VideoQueueItem
 import com.peartube.app.YouTubeCandidate
+import com.peartube.app.canonicalSongId
 import com.peartube.app.findIn
 import com.peartube.app.fold
 import com.peartube.app.imdbBackdropUrl
@@ -4100,6 +4102,8 @@ fun SearchScreen(
     val plugins by model.plugins.collectAsState()
     val autoFocus by model.searchAutoFocus.collectAsState()
     val musicState by model.musicState.collectAsState()
+    val likedSongs by model.likedSongs.collectAsState()
+    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
     val rawYtmSearch by model.ytmSearch.collectAsState()
     val ytmSearchBusy by model.ytmSearchBusy.collectAsState()
     val rawCreatorSuggestions by model.creatorSuggestions.collectAsState()
@@ -5087,6 +5091,7 @@ fun SearchScreen(
                                                         val previewSongs = musicResult.songs.take(4)
                                                         previewSongs.forEachIndexed { idx, song ->
                                                             val inLib = "${fold(song.artist)}|${fold(song.title)}" in ownedTrackSignatures
+                                                            val songId = canonicalSongId(song.title, song.artist, externalVideoId = song.videoId)
                                                             val isActive = musicState.currentTrack?.let {
                                                                 it.externalVideoId == song.videoId ||
                                                                     (fold(it.title) == fold(song.title) && fold(it.artist) == fold(song.artist))
@@ -5098,11 +5103,32 @@ fun SearchScreen(
                                                                 isActive = isActive,
                                                                 isBuffering = isActive && musicState.buffering && musicState.playing,
                                                                 isPlaying = isActive && musicState.playing,
+                                                                liked = songId in likedIds,
+                                                                onToggleLike = { model.toggleLikeYtmSong(song) },
                                                                 onPlay = {
                                                                     focusManager.clearFocus()
                                                                     model.playYtmSongList(previewSongs, startIndex = idx, sourceLabel = trimmed, shuffleOn = false)
                                                                 },
                                                                 onSave = { model.saveYtmSongToLibrary(song) },
+                                                                onLongClick = {
+                                                                    focusManager.clearFocus()
+                                                                    model.openTrackMenu(
+                                                                        TrackMenuTarget(
+                                                                            title = song.title,
+                                                                            artist = song.artist,
+                                                                            artistBrowseId = song.artistBrowseId,
+                                                                            album = song.album,
+                                                                            albumBrowseId = song.albumBrowseId,
+                                                                            videoId = song.videoId,
+                                                                            durationText = song.durationText,
+                                                                            playsText = song.playsText,
+                                                                            artUrl = song.artUrl,
+                                                                            inLibrary = inLib,
+                                                                            isExternal = true,
+                                                                            ytmSong = song,
+                                                                        ),
+                                                                    )
+                                                                },
                                                             )
                                                         }
                                                     }
@@ -5666,6 +5692,7 @@ fun SearchScreen(
                                     }
                                     itemsIndexed(musicResult.songs, key = { idx, s -> "ms-song-$idx-${s.videoId}" }) { idx, song ->
                                         val inLib = "${fold(song.artist)}|${fold(song.title)}" in ownedTrackSignatures
+                                        val songId = canonicalSongId(song.title, song.artist, externalVideoId = song.videoId)
                                         val isActive = musicState.currentTrack?.let {
                                             it.externalVideoId == song.videoId ||
                                                 (fold(it.title) == fold(song.title) && fold(it.artist) == fold(song.artist))
@@ -5677,11 +5704,32 @@ fun SearchScreen(
                                             isActive = isActive,
                                             isBuffering = isActive && musicState.buffering && musicState.playing,
                                             isPlaying = isActive && musicState.playing,
+                                            liked = songId in likedIds,
+                                            onToggleLike = { model.toggleLikeYtmSong(song) },
                                             onPlay = {
                                                 focusManager.clearFocus()
                                                 model.playYtmSongList(musicResult.songs, startIndex = idx, sourceLabel = trimmed, shuffleOn = false)
                                             },
                                             onSave = { model.saveYtmSongToLibrary(song) },
+                                            onLongClick = {
+                                                focusManager.clearFocus()
+                                                model.openTrackMenu(
+                                                    TrackMenuTarget(
+                                                        title = song.title,
+                                                        artist = song.artist,
+                                                        artistBrowseId = song.artistBrowseId,
+                                                        album = song.album,
+                                                        albumBrowseId = song.albumBrowseId,
+                                                        videoId = song.videoId,
+                                                        durationText = song.durationText,
+                                                        playsText = song.playsText,
+                                                        artUrl = song.artUrl,
+                                                        inLibrary = inLib,
+                                                        isExternal = true,
+                                                        ytmSong = song,
+                                                    ),
+                                                )
+                                            },
                                             modifier = Modifier.padding(horizontal = 20.dp),
                                         )
                                     }

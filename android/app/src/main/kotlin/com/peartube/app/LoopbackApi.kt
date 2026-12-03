@@ -2033,7 +2033,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         }.getOrNull()
     }
 
-    suspend fun searchMeta(kind: String = "", query: String, limit: Int = 20): List<MetaSearchHit> {
+    suspend fun searchMeta(kind: String = "", query: String, limit: Int = 20, readTimeoutMs: Int = 8_000): List<MetaSearchHit> {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty()) return emptyList()
         val params = buildList {
@@ -2045,7 +2045,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         return requestJson(
             method = "GET",
             path = "/v1/meta/search?${params.joinToString("&")}",
-            readTimeoutMs = 8_000,
+            readTimeoutMs = readTimeoutMs,
         ).mapCatching { json ->
             val arr = json.optJSONArray("hits") ?: return@mapCatching emptyList()
             val fallbackSource = optCleanString(json, "source").takeIf { it.isNotEmpty() }

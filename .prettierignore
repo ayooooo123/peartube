@@ -1,0 +1,19 @@
+# Generated, vendored, native platform, and non-JS assets
+node_modules/
+android/
+desktop/
+ios/
+tvos/
+web/
+packages/
+spec/hyperschema/
+worklet/vendor/
+docs/
+design/
+*.json
+*.md
+*.yml
+*.yaml
+
+# Single-file HTML/CSS/JS template literal guarded by test/ui-page.test.js
+src/ui.js

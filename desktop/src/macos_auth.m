@@ -651,3 +651,116 @@ void pt_configure_main_window_metal_memory(void) {
     };
     dispatch_async(dispatch_get_main_queue(), work);
 }
+
+// Returns 1 if the main PearTube window is minimized, hidden, or completely occluded by other windows;
+// returns 0 when at least part of the main window is still visible on screen.
+int pt_is_main_window_occluded(void) {
+    __block int occluded = 0;
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            NSWindow *mainWin = nil;
+            NSWindow *pipWin = nil;
+            pt_find_windows(&mainWin, &pipWin);
+            if (!mainWin) {
+                occluded = 1;
+                return;
+            }
+            BOOL visible = mainWin.isVisible
+                && !mainWin.isMiniaturized
+                && ((mainWin.occlusionState & NSWindowOcclusionStateVisible) != 0);
+            occluded = visible ? 0 : 1;
+        }
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_sync(dispatch_get_main_queue(), work);
+    return occluded;
+}
+
+static NSURLSession *pt_shared_art_session(void) {
+    static NSURLSession *session = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        // Disable NSURLCache so raw full-resolution JPEGs never accumulate in RAM;
+        // PearTube keeps its own compact downscaled disk cache instead.
+        cfg.URLCache = nil;
+        cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        cfg.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+        cfg.HTTPShouldSetCookies = NO;
+        cfg.HTTPMaximumConnectionsPerHost = 8;
+        cfg.timeoutIntervalForRequest = 8.0;
+        cfg.timeoutIntervalForResource = 12.0;
+        cfg.HTTPAdditionalHeaders = @{
+            @"Accept": @"image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8",
+            @"User-Agent": @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        };
+        session = [NSURLSession sessionWithConfiguration:cfg];
+    });
+    return session;
+}
+
+// Fetches image bytes over Apple's persistent HTTP/2+HTTP/3 multiplexed NSURLSession (zero subprocess
+// forks, pooled TLS connections, OS DNS cache). Returns 0 on success and allocates *out_bytes
+// (caller frees via pt_free_bytes). Returns >0 HTTP status on non-2xx, or -1 on transport/limit error.
+int pt_http_get_image_bytes(
+    const char *url_utf8,
+    size_t max_bytes,
+    double timeout_secs,
+    uint8_t **out_bytes,
+    size_t *out_len
+) {
+    if (!url_utf8 || url_utf8[0] == '\0' || !out_bytes || !out_len || max_bytes == 0) {
+        return -1;
+    }
+    *out_bytes = NULL;
+    *out_len = 0;
+
+    @autoreleasepool {
+        NSString *urlStr = [NSString stringWithUTF8String:url_utf8];
+        if (!urlStr) return -1;
+        NSURL *url = [NSURL URLWithString:urlStr];
+        if (!url) return -1;
+
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                       timeoutInterval:(timeout_secs > 0.0 ? timeout_secs : 8.0)];
+        req.HTTPMethod = @"GET";
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block int rc = -1;
+        __block uint8_t *buf = NULL;
+        __block size_t len = 0;
+
+        NSURLSessionDataTask *task = [pt_shared_art_session()
+            dataTaskWithRequest:req
+              completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
+                  @autoreleasepool {
+                      if (!error && [response isKindOfClass:[NSHTTPURLResponse class]]) {
+                          NSInteger status = ((NSHTTPURLResponse *)response).statusCode;
+                          if (status >= 200 && status < 300 && data && data.length > 0 && data.length <= max_bytes) {
+                              uint8_t *copy = (uint8_t *)malloc(data.length);
+                              if (copy) {
+                                  memcpy(copy, data.bytes, data.length);
+                                  buf = copy;
+                                  len = (size_t)data.length;
+                                  rc = 0;
+                              }
+                          } else if (status >= 400) {
+                              rc = (int)status;
+                          }
+                      }
+                      dispatch_semaphore_signal(sem);
+                  }
+              }];
+        [task resume];
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+
+        if (rc == 0 && buf && len > 0) {
+            *out_bytes = buf;
+            *out_len = len;
+            return 0;
+        }
+        if (buf) free(buf);
+        return rc;
+    }
+}

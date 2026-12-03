@@ -4093,22 +4093,159 @@ fn curl_get(url: &str, max_time_secs: u32, extra_headers: &[&str], max_bytes: us
     Ok(output.stdout)
 }
 
-/// Fetches an allowlisted HTTPS image (creator avatar or iTunes cover art) via macOS `/usr/bin/curl`.
+/// Fetches an allowlisted HTTPS image using Apple's persistent HTTP/2+HTTP/3 `NSURLSession`
+/// (zero `/usr/bin/curl` subprocess forks, pooled TLS, 1 fast retry on transient failure).
 pub fn fetch_external_image_bytes(url: &str) -> Result<Vec<u8>, String> {
     let clean = normalize_https_url(url);
     if !is_allowed_image_url(&clean) {
         return Err("Image host not in allowlist".into());
     }
-    let bytes = curl_get(
-        &clean,
-        10,
-        &["Accept: image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8"],
-        4 * 1024 * 1024,
-    )?;
-    if bytes.is_empty() {
-        return Err("Empty image response".into());
+    #[cfg(target_os = "macos")]
+    {
+        for attempt in 0..2 {
+            match crate::keychain::http_get_image_bytes(&clean, 4 * 1024 * 1024, 8.0) {
+                Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
+                Ok(_) => return Err("Empty image response".into()),
+                Err(err) => {
+                    // Do not retry permanent 404/403/410 responses.
+                    let permanent = err.starts_with("HTTP 4") && err != "HTTP 429" && err != "HTTP 408";
+                    if permanent || attempt == 1 {
+                        return Err(err);
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
+        }
+        Err("Image HTTP request failed".into())
     }
-    Ok(bytes)
+    #[cfg(not(target_os = "macos"))]
+    {
+        let bytes = curl_get(
+            &clean,
+            10,
+            &["Accept: image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8"],
+            4 * 1024 * 1024,
+        )?;
+        if bytes.is_empty() {
+            return Err("Empty image response".into());
+        }
+        Ok(bytes)
+    }
+}
+
+fn art_disk_cache_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::PathBuf::from(home).join("Library/Caches/PearTube/art-v1"))
+}
+
+fn art_disk_cache_path(dir: &std::path::Path, key: &str, max_px: u32, preserve_alpha: bool) -> std::path::PathBuf {
+    let tag = if preserve_alpha { "a" } else { "o" };
+    let h1 = fnv1a_64(key.as_bytes());
+    let h2 = fnv1a_64(format!("{key}|{max_px}|{tag}").as_bytes());
+    dir.join(format!("{h1:016x}{h2:016x}_{max_px}_{tag}.img"))
+}
+
+/// Reads compact already-downscaled artwork bytes from the SSD cache (`0 B` RAM cost).
+pub fn art_disk_cache_read(key: &str, max_px: u32, preserve_alpha: bool) -> Option<Vec<u8>> {
+    if key.is_empty() {
+        return None;
+    }
+    let dir = art_disk_cache_dir()?;
+    let path = art_disk_cache_path(&dir, key, max_px, preserve_alpha);
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Persists compact already-downscaled artwork bytes atomically to SSD and lazily caps disk usage.
+pub fn art_disk_cache_write(key: &str, max_px: u32, preserve_alpha: bool, bytes: &[u8]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
+    if key.is_empty() || bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+        return;
+    }
+    let Some(dir) = art_disk_cache_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = art_disk_cache_path(&dir, key, max_px, preserve_alpha);
+    let seq = WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".tmp-{}-{seq}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    if seq > 0 && seq.is_multiple_of(64) {
+        prune_art_disk_cache(&dir, 600, 480);
+    }
+}
+
+fn prune_art_disk_cache(dir: &std::path::Path, max_files: usize, target_files: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("img") {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, p))
+        })
+        .collect();
+    if entries.len() <= max_files {
+        return;
+    }
+    entries.sort_by_key(|(mtime, _)| *mtime);
+    let drop_count = entries.len().saturating_sub(target_files);
+    for (_, path) in entries.into_iter().take(drop_count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod art_cache_tests {
+    use super::*;
+
+    #[test]
+    fn art_disk_cache_roundtrips_and_prunes() {
+        let dir = std::env::temp_dir().join(format!("peartube-art-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let p1 = art_disk_cache_path(&dir, "poster:tt0133093", 240, false);
+        let p2 = art_disk_cache_path(&dir, "poster:tt0133093", 800, false);
+        let p3 = art_disk_cache_path(&dir, "poster:tt0133093", 240, true);
+        assert_ne!(p1, p2);
+        assert_ne!(p1, p3);
+
+        for i in 0..8u32 {
+            let p = art_disk_cache_path(&dir, &format!("poster:tt{i:07}"), 240, false);
+            std::fs::write(&p, b"\xff\xd8\xff\xe0test").expect("write cache file");
+        }
+        prune_art_disk_cache(&dir, 5, 3);
+        let remaining = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("img"))
+            .count();
+        assert_eq!(remaining, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn normalize_https_url(raw: &str) -> String {

@@ -1164,7 +1164,7 @@ impl PearTube {
     pub(crate) fn is_thumb_recently_failed(&self, key: &str) -> bool {
         self.discover_thumbs_failed
             .get(key)
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
     }
 
     pub(crate) fn mark_thumb_failed(&mut self, key: String) {
@@ -1178,46 +1178,139 @@ impl PearTube {
                 pinned.insert(s.to_string());
             }
         };
-        for c in &self.discover_creators {
-            pin(&c.avatar);
+        if let Some(cur) = self.music_queue.current()
+            && let Some(key) = album_cover_key(&cur.artist, &cur.album)
+        {
+            pin(&key);
         }
-        if let Some(b) = self.search_video_browse.as_ref() {
-            for c in &b.creators {
-                pin(&c.avatar);
+        match &self.detail {
+            Some(DetailView::CatalogTitle(imdb, _)) => {
+                pin(&format!("poster:{imdb}"));
+                pin(&format!("backdrop:{imdb}"));
+                pin(&format!("logo:{imdb}"));
             }
-            for it in &b.items {
-                pin(&it.thumbnail);
+            Some(DetailView::Title(t_key)) => {
+                if let Some(tile) = self
+                    .catalog
+                    .movies
+                    .iter()
+                    .chain(self.catalog.series.iter())
+                    .find(|t| &t.key == t_key)
+                    && let Some(imdb) = tile.imdb.as_deref()
+                {
+                    pin(&format!("poster:{imdb}"));
+                    pin(&format!("backdrop:{imdb}"));
+                    pin(&format!("logo:{imdb}"));
+                }
             }
-        }
-        if let Some(b) = self.discover_browse.as_ref() {
-            for c in &b.creators {
-                pin(&c.avatar);
+            Some(DetailView::Album(a_key)) => {
+                if let Some(alb) = self.catalog.album_by_key(a_key)
+                    && let Some(key) = album_cover_key(&alb.artist, &alb.album)
+                {
+                    pin(&key);
+                }
             }
-            for it in &b.items {
-                pin(&it.thumbnail);
+            Some(DetailView::CreatorChannel { .. }) => {
+                if let Some(ch) = self.ext_channel.as_ref() {
+                    pin(&ch.creator.avatar);
+                    pin(&ch.creator.banner);
+                    for it in ch.items.iter().take(16) {
+                        pin(&it.thumbnail);
+                    }
+                }
             }
-        }
-        if let Some(f) = self.discover_feed.as_ref() {
-            for c in &f.creators {
-                pin(&c.avatar);
+            Some(DetailView::ExternalVideo(_)) => {
+                if let Some(v) = self.ext_video.as_ref() {
+                    pin(&v.thumbnail);
+                    pin(&v.creator.avatar);
+                    for it in v.related.iter().take(12) {
+                        pin(&it.thumbnail);
+                    }
+                }
             }
-            for it in &f.items {
-                pin(&it.thumbnail);
-            }
-        }
-        if let Some(ch) = self.ext_channel.as_ref() {
-            pin(&ch.creator.avatar);
-            pin(&ch.creator.banner);
-            for it in &ch.items {
-                pin(&it.thumbnail);
-            }
-        }
-        if let Some(v) = self.ext_video.as_ref() {
-            pin(&v.thumbnail);
-            pin(&v.creator.avatar);
-            for it in &v.related {
-                pin(&it.thumbnail);
-            }
+            _ => match &self.room {
+                Room::Home => {
+                    if let Some(hero_imdb) = self.active_home_hero_imdb() {
+                        pin(&format!("backdrop:{hero_imdb}"));
+                        pin(&format!("logo:{hero_imdb}"));
+                        pin(&format!("poster:{hero_imdb}"));
+                    }
+                    let off_y: f32 = self.main_scroll_handle.offset().y.into();
+                    let approx_shelf = ((-off_y).max(0.0) / 330.0) as usize;
+                    let start = approx_shelf.saturating_sub(1);
+                    for shelf in self
+                        .external_catalog
+                        .because_you_watched_shelves
+                        .iter()
+                        .chain(self.external_catalog.home_shelves.iter())
+                        .filter(|s| !s.visible_items.is_empty())
+                        .skip(start)
+                        .take(3)
+                    {
+                        for it in shelf.visible_items.iter().take(14) {
+                            pin(&format!("poster:{}", it.imdb_id));
+                        }
+                    }
+                    if let Some(dm) = self.discover_music.as_ref() {
+                        for s in dm.songs.iter().take(6) {
+                            pin(&s.art_url);
+                        }
+                    }
+                }
+                Room::Watch(kind) => {
+                    let off_y: f32 = self.main_scroll_handle.offset().y.into();
+                    let approx_shelf = ((-off_y).max(0.0) / 330.0) as usize;
+                    let start = approx_shelf.saturating_sub(1);
+                    let shelves = match kind {
+                        WatchKind::Movies => &self.external_catalog.movie_shelves,
+                        WatchKind::Series => &self.external_catalog.series_shelves,
+                        _ => &self.external_catalog.home_shelves,
+                    };
+                    for shelf in shelves
+                        .iter()
+                        .filter(|s| !s.visible_items.is_empty())
+                        .skip(start)
+                        .take(3)
+                    {
+                        for it in shelf.visible_items.iter().take(14) {
+                            pin(&format!("poster:{}", it.imdb_id));
+                        }
+                    }
+                    for it in self.external_catalog.watch_grid_items.iter().take(24) {
+                        pin(&format!("poster:{}", it.imdb_id));
+                    }
+                }
+                Room::Discover => {
+                    for c in self.discover_creators.iter().take(16) {
+                        pin(&c.avatar);
+                    }
+                    if let Some(f) = self.discover_feed.as_ref() {
+                        for it in f.items.iter().take(16) {
+                            pin(&it.thumbnail);
+                        }
+                    }
+                    if let Some(b) = self.discover_browse.as_ref() {
+                        for it in b.items.iter().take(16) {
+                            pin(&it.thumbnail);
+                        }
+                    }
+                }
+                Room::Search => {
+                    if let Some(b) = self.search_video_browse.as_ref() {
+                        for it in b.items.iter().take(16) {
+                            pin(&it.thumbnail);
+                        }
+                    }
+                }
+                Room::Listen(_) => {
+                    for alb in self.catalog.albums.iter().take(16) {
+                        if let Some(key) = album_cover_key(&alb.artist, &alb.album) {
+                            pin(&key);
+                        }
+                    }
+                }
+                Room::Network(_) => {}
+            },
         }
         pinned
     }
@@ -1304,20 +1397,26 @@ impl PearTube {
 
     fn schedule_idle_memory_trim(&mut self, cx: &mut Context<Self>) {
         self.idle_trim_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(6)).await;
+            cx.background_executor().timer(Duration::from_secs(12)).await;
+            let occluded = peartube::keychain::is_main_window_occluded();
             let _ = this.update(cx, |this, cx| {
                 if matches!(this.screen, Screen::Play(_)) {
                     return;
                 }
-                // Release decoded off-screen artwork and MetalAtlas tiles while backgrounded/idle.
-                this.trim_thumb_cache(8, 2 * 1024 * 1024, true, cx);
+                if occluded {
+                    // Window is minimized, hidden, or covered: release decoded artwork + MetalAtlas tiles.
+                    this.trim_thumb_cache(8, 2 * 1024 * 1024, true, cx);
+                } else {
+                    // Window is still visible alongside another app: only drop off-screen unpinned art.
+                    this.trim_thumb_cache(48, 9 * 1024 * 1024, false, cx);
+                }
                 cx.notify();
             });
             std::thread::spawn(peartube::worker::release_unused_memory);
         }));
     }
 
-    fn prefetch_visible_room_art(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn prefetch_visible_room_art(&mut self, cx: &mut Context<Self>) {
         if self.vault.configured && self.vault.locked {
             return;
         }
@@ -1332,10 +1431,12 @@ impl PearTube {
                 }
                 let pairs: Vec<(String, String)> = self
                     .external_catalog
-                    .home_shelves
+                    .because_you_watched_shelves
                     .iter()
-                    .take(3)
-                    .flat_map(|s| s.visible_items.iter().take(8))
+                    .chain(self.external_catalog.home_shelves.iter())
+                    .filter(|s| !s.visible_items.is_empty())
+                    .take(4)
+                    .flat_map(|s| s.visible_items.iter().take(14))
                     .map(|it| (it.imdb_id.clone(), it.poster.clone()))
                     .collect();
                 if !pairs.is_empty() {
@@ -1344,7 +1445,32 @@ impl PearTube {
                 self.prefetch_catalog_posters(cx);
                 self.prefetch_album_covers(cx);
             }
-            Room::Watch(_) => {
+            Room::Watch(kind) => {
+                let shelves = match kind {
+                    WatchKind::Movies => &self.external_catalog.movie_shelves,
+                    WatchKind::Series => &self.external_catalog.series_shelves,
+                    _ => &self.external_catalog.home_shelves,
+                };
+                let pairs: Vec<(String, String)> = shelves
+                    .iter()
+                    .filter(|s| !s.visible_items.is_empty())
+                    .take(4)
+                    .flat_map(|s| s.visible_items.iter().take(14))
+                    .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+                    .collect();
+                if !pairs.is_empty() {
+                    self.prefetch_catalog_item_posters(&pairs, cx);
+                }
+                if !self.external_catalog.watch_grid_items.is_empty() {
+                    let grid_pairs: Vec<(String, String)> = self
+                        .external_catalog
+                        .watch_grid_items
+                        .iter()
+                        .take(24)
+                        .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+                        .collect();
+                    self.prefetch_catalog_item_posters(&grid_pairs, cx);
+                }
                 self.prefetch_catalog_posters(cx);
             }
             Room::Listen(_) => {
@@ -1355,8 +1481,8 @@ impl PearTube {
     }
 
     pub(crate) fn store_thumb(&mut self, key: String, img: Arc<RenderImage>, cx: &mut Context<Self>) {
-        const MAX_THUMBS_ITEMS: usize = 48;
-        const MAX_THUMBS_BYTES: usize = 10 * 1024 * 1024;
+        const MAX_THUMBS_ITEMS: usize = 72;
+        const MAX_THUMBS_BYTES: usize = 12 * 1024 * 1024;
         self.discover_thumbs_failed.remove(&key);
         let already_present = self.discover_thumbs.values().any(|other| other.id == img.id);
         let incoming_bytes = if already_present { 0 } else { render_image_bytes(&img) };
@@ -1414,7 +1540,8 @@ impl PearTube {
         self.room = room.clone();
         self.screen = Screen::List;
         if room_changed {
-            self.trim_thumb_cache(20, 4 * 1024 * 1024, false, cx);
+            self.trim_thumb_cache(40, 8 * 1024 * 1024, false, cx);
+            self.prefetch_visible_room_art(cx);
         }
         if let Room::Watch(ref kind) = room {
             let expected_mt = match kind {
@@ -4822,31 +4949,46 @@ impl PearTube {
         let client = self.api_client();
         let p2p_only = self.is_p2p_only_metadata();
         let svg_renderer = cx.svg_renderer();
+        let bg_key_req = bg_key.clone();
+        let logo_key_req = logo_key.clone();
         cx.spawn(async move |this, cx| {
             let imdb_req = imdb.clone();
             let res = run_blocking(move || {
-                let decode = |u: &str, max_px: u32, preserve_alpha: bool| {
+                let decode = |cache_k: &str, u: &str, max_px: u32, preserve_alpha: bool| {
                     fetch_art_bytes(u, client.as_ref(), p2p_only).ok().and_then(|bytes| {
-                        decode_art_image(bytes, max_px, preserve_alpha, svg_renderer.clone())
+                        decode_and_cache_art_image(
+                            cache_k,
+                            bytes,
+                            max_px,
+                            preserve_alpha,
+                            p2p_only,
+                            svg_renderer.clone(),
+                        )
                     })
                 };
                 let bg = if need_bg {
-                    backdrop_hint
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .and_then(|u| decode(u, ART_MAX_BACKDROP_PX, false))
+                    read_cached_art_image(&bg_key_req, ART_MAX_BACKDROP_PX, false, p2p_only, svg_renderer.clone())
                         .or_else(|| {
-                            imdb_backdrop_url(&imdb_req)
+                            backdrop_hint
                                 .as_deref()
-                                .and_then(|u| decode(u, ART_MAX_BACKDROP_PX, false))
+                                .filter(|s| !s.trim().is_empty())
+                                .and_then(|u| decode(&bg_key_req, u, ART_MAX_BACKDROP_PX, false))
+                                .or_else(|| {
+                                    imdb_backdrop_url(&imdb_req)
+                                        .as_deref()
+                                        .and_then(|u| decode(&bg_key_req, u, ART_MAX_BACKDROP_PX, false))
+                                })
                         })
                 } else {
                     None
                 };
                 let logo = if need_logo {
-                    imdb_logo_url(&imdb_req)
-                        .as_deref()
-                        .and_then(|u| decode(u, ART_MAX_LOGO_PX, true))
+                    read_cached_art_image(&logo_key_req, ART_MAX_LOGO_PX, true, p2p_only, svg_renderer.clone())
+                        .or_else(|| {
+                            imdb_logo_url(&imdb_req)
+                                .as_deref()
+                                .and_then(|u| decode(&logo_key_req, u, ART_MAX_LOGO_PX, true))
+                        })
                 } else {
                     None
                 };
@@ -4965,23 +5107,55 @@ impl PearTube {
                                 let c = client_chunk.clone();
                                 let svg = svg_chunk.clone();
                                 s.spawn(move || {
+                                    let p_key = format!("poster:{imdb}");
+                                    let b_key = format!("backdrop:{imdb}");
+                                    let cached_poster = read_cached_art_image(
+                                        &p_key,
+                                        ART_MAX_POSTER_PX,
+                                        false,
+                                        p2p_only,
+                                        svg.clone(),
+                                    );
+                                    let cached_bg = if want_bg {
+                                        read_cached_art_image(
+                                            &b_key,
+                                            ART_MAX_BACKDROP_PX,
+                                            false,
+                                            p2p_only,
+                                            svg.clone(),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    if cached_poster.is_some() && (!want_bg || cached_bg.is_some()) {
+                                        return (imdb, want_bg, cached_poster, cached_bg);
+                                    }
                                     let resolved =
                                         resolve_video_art_with_options(&imdb, c.as_ref(), p2p_only, want_bg);
-                                    let decode_url = |u: &str, max_px: u32| {
+                                    let decode_url = |cache_k: &str, u: &str, max_px: u32| {
                                         fetch_art_bytes(u, c.as_ref(), p2p_only).ok().and_then(|bytes| {
-                                            decode_art_image(bytes, max_px, false, svg.clone())
+                                            decode_and_cache_art_image(
+                                                cache_k,
+                                                bytes,
+                                                max_px,
+                                                false,
+                                                p2p_only,
+                                                svg.clone(),
+                                            )
                                         })
                                     };
-                                    let mut poster_img = resolved
-                                        .poster_url
-                                        .as_deref()
-                                        .and_then(|u| decode_url(u, ART_MAX_POSTER_PX));
+                                    let mut poster_img = cached_poster.or_else(|| {
+                                        resolved
+                                            .poster_url
+                                            .as_deref()
+                                            .and_then(|u| decode_url(&p_key, u, ART_MAX_POSTER_PX))
+                                    });
                                     if poster_img.is_none()
                                         && !p2p_only
                                         && let Some(fallback_url) = imdb_poster_url(&imdb)
                                         && resolved.poster_url.as_deref() != Some(fallback_url.as_str())
                                     {
-                                        poster_img = decode_url(&fallback_url, ART_MAX_POSTER_PX);
+                                        poster_img = decode_url(&p_key, &fallback_url, ART_MAX_POSTER_PX);
                                     }
                                     if poster_img.is_none()
                                         && let Some(th) = resolved.thumb_hash.as_deref()
@@ -4991,10 +5165,12 @@ impl PearTube {
                                         poster_img = decode_art_image(png, ART_MAX_POSTER_PX, false, svg.clone());
                                     }
                                     let mut bg_img = if want_bg {
-                                        resolved
-                                            .backdrop_url
-                                            .as_deref()
-                                            .and_then(|u| decode_url(u, ART_MAX_BACKDROP_PX))
+                                        cached_bg.or_else(|| {
+                                            resolved
+                                                .backdrop_url
+                                                .as_deref()
+                                                .and_then(|u| decode_url(&b_key, u, ART_MAX_BACKDROP_PX))
+                                        })
                                     } else {
                                         None
                                     };
@@ -5004,7 +5180,7 @@ impl PearTube {
                                         && let Some(fallback_bg) = imdb_backdrop_url(&imdb)
                                         && resolved.backdrop_url.as_deref() != Some(fallback_bg.as_str())
                                     {
-                                        bg_img = decode_url(&fallback_bg, ART_MAX_BACKDROP_PX);
+                                        bg_img = decode_url(&b_key, &fallback_bg, ART_MAX_BACKDROP_PX);
                                     }
                                     (imdb, want_bg, poster_img, bg_img)
                                 })
@@ -5215,14 +5391,28 @@ impl PearTube {
                                 let c = client_chunk.clone();
                                 let svg = svg_chunk.clone();
                                 s.spawn(move || {
-                                    let mut cover_img: Option<Arc<RenderImage>> = None;
+                                    let mut cover_img: Option<Arc<RenderImage>> = read_cached_art_image(
+                                        &cache_key,
+                                        ART_MAX_COVER_PX,
+                                        false,
+                                        p2p_only,
+                                        svg.clone(),
+                                    );
                                     let mut resolved_sync_url: Option<String> = None;
 
-                                    if !p2p_only
+                                    if cover_img.is_none()
+                                        && !p2p_only
                                         && let Some(su) = synced_url.as_deref()
                                         && let Ok(bytes) = fetch_art_bytes(su, c.as_ref(), p2p_only)
                                     {
-                                        cover_img = decode_art_image(bytes, ART_MAX_COVER_PX, false, svg.clone());
+                                        cover_img = decode_and_cache_art_image(
+                                            &cache_key,
+                                            bytes,
+                                            ART_MAX_COVER_PX,
+                                            false,
+                                            p2p_only,
+                                            svg.clone(),
+                                        );
                                     }
 
                                     if cover_img.is_none() {
@@ -5238,12 +5428,26 @@ impl PearTube {
                                             p2p_only,
                                         );
                                         cover_img = resolved.embedded_bytes.and_then(|bytes| {
-                                            decode_art_image(bytes, ART_MAX_COVER_PX, false, svg.clone())
+                                            decode_and_cache_art_image(
+                                                &cache_key,
+                                                bytes,
+                                                ART_MAX_COVER_PX,
+                                                false,
+                                                p2p_only,
+                                                svg.clone(),
+                                            )
                                         });
                                         if cover_img.is_none() {
                                             for url in &resolved.cover_urls {
                                                 if let Ok(bytes) = fetch_art_bytes(url, c.as_ref(), p2p_only)
-                                                    && let Some(img) = decode_art_image(bytes, ART_MAX_COVER_PX, false, svg.clone())
+                                                    && let Some(img) = decode_and_cache_art_image(
+                                                        &cache_key,
+                                                        bytes,
+                                                        ART_MAX_COVER_PX,
+                                                        false,
+                                                        p2p_only,
+                                                        svg.clone(),
+                                                    )
                                                 {
                                                     cover_img = Some(img);
                                                     if url.starts_with("https://") && is_allowed_image_url(url) {
@@ -5365,8 +5569,24 @@ impl PearTube {
                                 let c = client_chunk.clone();
                                 let svg = svg_chunk.clone();
                                 s.spawn(move || {
-                                    let img = fetch_art_bytes(&url, c.as_ref(), p2p_only).ok().and_then(|bytes| {
-                                        decode_art_image(bytes, ART_MAX_COVER_PX, false, svg)
+                                    let img = read_cached_art_image(
+                                        &url,
+                                        ART_MAX_COVER_PX,
+                                        false,
+                                        p2p_only,
+                                        svg.clone(),
+                                    )
+                                    .or_else(|| {
+                                        fetch_art_bytes(&url, c.as_ref(), p2p_only).ok().and_then(|bytes| {
+                                            decode_and_cache_art_image(
+                                                &url,
+                                                bytes,
+                                                ART_MAX_COVER_PX,
+                                                false,
+                                                p2p_only,
+                                                svg,
+                                            )
+                                        })
                                     });
                                     (url, img)
                                 })
@@ -9864,6 +10084,39 @@ pub(crate) fn decode_art_image(
 ) -> Option<Arc<RenderImage>> {
     let resized = peartube::keychain::downscale_image_bytes(bytes, max_px, preserve_alpha);
     let fmt = detect_image_format(&resized)?;
+    Image::from_bytes(fmt, resized).to_image_data(svg_renderer).ok()
+}
+
+/// Fast `< 1 ms` SSD hit for already-downscaled artwork (0 B RAM cost while on disk).
+pub(crate) fn read_cached_art_image(
+    cache_key: &str,
+    max_px: u32,
+    preserve_alpha: bool,
+    p2p_only: bool,
+    svg_renderer: SvgRenderer,
+) -> Option<Arc<RenderImage>> {
+    if p2p_only {
+        return None;
+    }
+    let cached = peartube::api::art_disk_cache_read(cache_key, max_px, preserve_alpha)?;
+    let fmt = detect_image_format(&cached)?;
+    Image::from_bytes(fmt, cached).to_image_data(svg_renderer).ok()
+}
+
+/// Downscales artwork bytes via ImageIO, persists compact bytes to SSD cache, and decodes to `RenderImage`.
+pub(crate) fn decode_and_cache_art_image(
+    cache_key: &str,
+    bytes: Vec<u8>,
+    max_px: u32,
+    preserve_alpha: bool,
+    p2p_only: bool,
+    svg_renderer: SvgRenderer,
+) -> Option<Arc<RenderImage>> {
+    let resized = peartube::keychain::downscale_image_bytes(bytes, max_px, preserve_alpha);
+    let fmt = detect_image_format(&resized)?;
+    if !p2p_only {
+        peartube::api::art_disk_cache_write(cache_key, max_px, preserve_alpha, &resized);
+    }
     Image::from_bytes(fmt, resized).to_image_data(svg_renderer).ok()
 }
 

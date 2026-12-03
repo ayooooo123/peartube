@@ -689,7 +689,7 @@ impl PearTube {
             };
             self.discover_thumbs_pending.insert(key.clone());
             targets.push((imdb.clone(), key, url, meta_info));
-            if targets.len() >= 40 {
+            if targets.len() >= 120 {
                 break;
             }
         }
@@ -699,7 +699,7 @@ impl PearTube {
 
         let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
-            for chunk in targets.chunks(8) {
+            for chunk in targets.chunks(12) {
                 let batch = chunk.to_vec();
                 let client_chunk = client.clone();
                 let svg_chunk = svg_renderer.clone();
@@ -730,9 +730,9 @@ impl PearTube {
                                         );
                                         return (key, Some(hit));
                                     }
-                                    // 1. P2P-first: check local node / connected peers before hitting clearnet!
+                                    // 1. P2P-first (250ms cap): check local node / LAN peers before hitting clearnet!
                                     if let Some(api) = c.as_ref()
-                                        && let Ok(Some(card)) = api.meta_card(&imdb)
+                                        && let Ok(Some(card)) = api.meta_card_fast(&imdb)
                                         && let Some(p2p_url) = card.poster_url.as_deref()
                                         && p2p_url.starts_with("/v1/art/")
                                         && let Ok(bytes) = fetch_art_bytes(p2p_url, Some(api), p2p_only)
@@ -1185,9 +1185,11 @@ impl PearTube {
         let Some(client) = self.api_client() else {
             return;
         };
-        let wave_size = if start == 0 { 2 } else { 3 };
+        // Wave 0 loads the top 4 shelves immediately for fast first paint; Wave 1 loads all
+        // remaining shelves right after so dedup stabilizes once and never shuffles cards on scroll.
+        let wave_size = if start == 0 { 4 } else { total.saturating_sub(start) };
         let end = (start + wave_size).min(total);
-        let wave_idx = if start == 0 { 0 } else { 1 + (start / 3) };
+        let wave_idx = if start == 0 { 0 } else { 1 };
         let wave: Vec<ShelfSpec> = {
             let shelves = self.external_catalog.shelves_mut(surface);
             for s in &mut shelves[start..end] {
@@ -1241,6 +1243,17 @@ impl PearTube {
                 };
                 this.set_surface_flags(surface, already_loaded || any_ok, false);
                 cx.notify();
+                // Proactively preload the next shelf wave in the background after a short yield
+                // so scrolling down hits populated shelves with zero empty gaps or spinners.
+                if this.surface_next_idx(surface) < this.external_catalog.shelves(surface).len() {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.load_next_shelf_wave(surface, cx);
+                        });
+                    })
+                    .detach();
+                }
             });
         })
         .detach();
@@ -1671,10 +1684,17 @@ impl PearTube {
     }
 
     pub fn maybe_paginate_main_scroll(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        if self
+            .last_scroll_prefetch
+            .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_millis(160))
+        {
+            return;
+        }
+        self.last_scroll_prefetch = Some(now);
         let max_y: f32 = self.main_scroll_handle.max_offset().y.into();
         let off_y: f32 = self.main_scroll_handle.offset().y.into();
-        // Hydrate visible shelves around the current vertical scroll position from the `< 1 ms`
-        // SSD cache if any cards were previously evicted while scrolling away.
+        // Hydrate any missing visible posters around the current vertical scroll position.
         if self.detail.is_none() && matches!(self.room, Room::Home | Room::Watch(_)) {
             let surface = match &self.room {
                 Room::Watch(WatchKind::Movies) => ShelfSurface::Movies,
@@ -1689,8 +1709,8 @@ impl PearTube {
                 .iter()
                 .filter(|s| !s.visible_items.is_empty())
                 .skip(start)
-                .take(3)
-                .flat_map(|s| s.visible_items.iter().take(14))
+                .take(5)
+                .flat_map(|s| s.visible_items.iter().take(18))
                 .filter(|it| {
                     let k = format!("poster:{}", it.imdb_id);
                     !self.discover_thumbs.contains_key(&k)
@@ -2723,6 +2743,14 @@ impl PearTube {
                     .gap_4()
                     .pb_2()
                     .on_scroll_wheel(cx.listener(move |this, _ev: &ScrollWheelEvent, _, cx| {
+                        let now = std::time::Instant::now();
+                        if this
+                            .last_scroll_prefetch
+                            .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_millis(160))
+                        {
+                            return;
+                        }
+                        this.last_scroll_prefetch = Some(now);
                         let max_x: f32 = wheel_handle.max_offset().x.into();
                         let off_x: f32 = wheel_handle.offset().x.into();
                         this.prefetch_shelf_visible_posters(surface, &shelf_id_wheel, off_x, cx);
@@ -2732,7 +2760,8 @@ impl PearTube {
                     }))
                     .children({
                         let off_x: f32 = scroll_handle.offset().x.into();
-                        let render_limit = (((-off_x).max(0.0) / 172.0) as usize + 14).min(shelf.visible_items.len());
+                        let needed = ((-off_x).max(0.0) / 172.0) as usize + 24;
+                        let render_limit = needed.div_ceil(24).saturating_mul(24).min(shelf.visible_items.len());
                         shelf.visible_items.iter().take(render_limit).enumerate().map(|(idx, item)| {
                             self.render_shelf_poster_card(
                                 item,

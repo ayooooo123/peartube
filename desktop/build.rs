@@ -133,11 +133,46 @@ fn bare_worklet(manifest: &Path, root: &Path, out: &Path, host: &str) {
     if !kit.is_file() {
         panic!("bare-kit is not built for macOS: run `sh worklet/bare-kit.sh darwin`");
     }
-    // bare-kit-rust links libbare_kit.a statically via BARE_KIT_DIR (.cargo/config.toml);
-    // native addons still load from target/bare-addons/<host> or Contents/Frameworks.
+    // bare-kit-rust links libbare_kit.a statically via BARE_KIT_DIR (.cargo/config.toml),
+    // and native addon frameworks resolve Bare/libuv/js/napi symbols dynamically from the
+    // host executable. Under release LTO + dead_strip + strip, ld64 strips unreferenced
+    // archive symbols unless explicitly exported.
+    let exports = out.join("bare_kit_exports.txt");
+    write_bare_kit_exports(&kit, &exports);
+    println!("cargo:rustc-link-arg=-Wl,-exported_symbols_list,{}", exports.display());
+    // Native addons still load from target/bare-addons/<host> or Contents/Frameworks.
     for rpath in [addons.display().to_string(), "@executable_path/../Frameworks".into()] {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{rpath}");
     }
+}
+
+fn write_bare_kit_exports(kit: &Path, dest: &Path) {
+    let out = Command::new("nm")
+        .args(["-gU"])
+        .arg(kit)
+        .output()
+        .unwrap_or_else(|err| panic!("nm -gU {}: {err}", kit.display()));
+    assert!(out.status.success(), "nm -gU {} failed: {}", kit.display(), out.status);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let mut syms: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let _addr = parts.next()?;
+            let kind = parts.next()?;
+            let name = parts.next()?;
+            matches!(kind, "T" | "D" | "S").then_some(name)
+        })
+        .collect();
+    assert!(!syms.is_empty(), "no global symbols found in {}", kit.display());
+    syms.sort_unstable();
+    syms.dedup();
+    let mut list = String::from("_main\n");
+    for sym in syms {
+        list.push_str(sym);
+        list.push('\n');
+    }
+    fs::write(dest, list).unwrap_or_else(|err| panic!("write {}: {err}", dest.display()));
 }
 
 fn run(command: &mut Command) {

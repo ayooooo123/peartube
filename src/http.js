@@ -197,12 +197,12 @@ export function createApi (state) {
     return picture ? resolutionLabel(picture) : null
   }
 
-  async function body (req) {
+  async function body (req, maxBytes = MAX_BODY) {
     let size = 0
     const chunks = []
     for await (const chunk of req) {
       size += chunk.length
-      if (size > MAX_BODY) throw Object.assign(new Error('Body too large'), { status: 413 })
+      if (size > maxBytes) throw Object.assign(new Error('Body too large'), { status: 413 })
       chunks.push(chunk)
     }
     if (size === 0) return {}

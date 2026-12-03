@@ -232,10 +232,58 @@ async function postMetaSources (req, state, { body, requireNode, srv }) {
   }
 }
 
+const MAX_META_CACHE_BODY = 512 * 1024
+
+function decodeOptArtBase64 (raw, label) {
+  if (raw === undefined || raw === null || raw === '') return null
+  if (typeof raw !== 'string' || !/^[A-Za-z0-9+/=\r\n]+$/.test(raw) || !hasValidBase64Shape(raw)) {
+    throw Object.assign(new Error(`Invalid ${label}`), { status: 400 })
+  }
+  const buf = b4a.from(raw.replace(/[\r\n]/g, ''), 'base64')
+  if (!buf.byteLength) throw Object.assign(new Error(`Empty ${label}`), { status: 400 })
+  return buf
+}
+
+async function postMetaCache (req, state, { body, requireNode }) {
+  const n = requireNode(state.node)
+  if (!n.meta?.cacheLocal) throw Object.assign(new Error('Metadata subsystem unavailable'), { status: 503 })
+  const payload = await body(req, MAX_META_CACHE_BODY)
+  const posterBytes = decodeOptArtBase64(payload?.posterBase64, 'posterBase64')
+  const backdropBytes = decodeOptArtBase64(payload?.backdropBase64, 'backdropBase64')
+  const hasTitle = typeof payload?.title === 'string' && payload.title.trim().length > 0
+  if (!posterBytes && !backdropBytes && !hasTitle) {
+    throw Object.assign(new Error('posterBase64, backdropBase64, or title is required'), { status: 400 })
+  }
+  const res = n.meta.cacheLocal({
+    id: payload?.id,
+    kind: payload?.kind,
+    title: payload?.title,
+    subtitle: payload?.subtitle,
+    year: payload?.year,
+    ratingX10: payload?.ratingX10,
+    genres: payload?.genres,
+    posterBytes,
+    backdropBytes
+  })
+  return {
+    cached: true,
+    id: res.id,
+    posterHash: res.posterHash,
+    posterUrl: res.posterHash ? `/v1/art/${res.posterHash}` : null,
+    backdropHash: res.backdropHash,
+    backdropUrl: res.backdropHash ? `/v1/art/${res.backdropHash}` : null,
+    card: serializeCard(res.card, 'local-cache')
+  }
+}
+
 export async function handleMetaApiRoute (req, url, state, { body, requireNode, srv }) {
   const path = url.pathname
   if (!path.startsWith('/v1/meta/')) return undefined
   const meta = state.node?.meta
+
+  if (req.method === 'POST' && path === '/v1/meta/cache') {
+    return postMetaCache(req, state, { body, requireNode })
+  }
 
   if (req.method === 'GET' && path === '/v1/meta/sources') {
     return {

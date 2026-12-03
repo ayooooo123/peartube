@@ -15,8 +15,8 @@ import {
 import { makeIsTrusted } from '../apply.js'
 import { applied } from './channel.js'
 import {
-  asMimeCode, buildAndPublishSnapshot, createArtDiskCache, isRemovableKey, makeMetaApply,
-  matchBucketHit, mirrorMetaLanding, openSnapshotBee, pad5, parseMetaSpec, registerKnownMetaCores,
+  asMimeCode, buildAndPublishSnapshot, cacheLocalMeta, createArtDiskCache, createCardDiskCache, isRemovableKey,
+  makeMetaApply, matchBucketHit, mirrorMetaLanding, openSnapshotBee, pad5, parseMetaSpec, registerKnownMetaCores,
   seedMetaSource
 } from './meta-helpers.js'
 import { createMetaPeerMesh } from '../meta-peer.js'
@@ -31,6 +31,7 @@ export async function createMeta (ctx) {
   const defaultCacheBytes = isWorklet ? 64 * 1024 * 1024 : 256 * 1024 * 1024
   const artCacheMax = Math.max(1024, Number(ctx.opts.artCacheMaxBytes) || defaultCacheBytes)
   const artCache = createArtDiskCache(join(ctx.opts.storage, 'art-cache'), artCacheMax)
+  const cardCache = createCardDiskCache(join(ctx.opts.storage, 'meta-card-cache'), isWorklet ? 2000 : 8000)
 
   let p2pOnly = Boolean(ctx.opts.p2pOnlyMetadata)
   let globalSeedFull = Boolean(ctx.opts.seedFullMetadata)
@@ -381,8 +382,11 @@ export async function createMeta (ctx) {
       const n = await src.bee.view.get(b4a.from(`card/${cid}`), { timeout: READ_TIMEOUT_MS }).catch(() => null)
       if (n) return { ...decodeCard(n.value), source: src.key }
     }
-    return null
+    const cached = cardCache.get(cid)
+    return cached ? { ...cached, source: 'local-cache' } : null
   }
+
+  const cacheLocal = input => cacheLocalMeta(artCache, cardCache, input)
 
   async function localGetDetail (id) {
     const cid = canonicalMetaId(id)
@@ -506,7 +510,7 @@ export async function createMeta (ctx) {
 
   return {
     createChannel, addSource, removeSource, listSources, grantWriter, revokeWriter,
-    putArt, putCard, putDetail, removeKey, publishSearchSnapshot,
+    putArt, putCard, putDetail, removeKey, publishSearchSnapshot, cacheLocal,
     getCard, getDetail, getArt, getList, listCards, searchIndex,
     peerStats: () => peerMesh.stats(),
     isP2pOnly: () => p2pOnly,

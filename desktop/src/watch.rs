@@ -271,7 +271,7 @@ impl PearTube {
                                 .w_full()
                                 .max_w(px(1560.))
                                 .mx_auto()
-                                .pl(px(108.))
+                                .pl(px(76.))
                                 .pr(px(44.))
                                 .pb(px(36.))
                                 .child(

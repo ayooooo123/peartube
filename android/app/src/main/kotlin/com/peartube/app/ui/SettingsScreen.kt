@@ -2,16 +2,19 @@ package com.peartube.app.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,17 +25,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -47,8 +47,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -70,14 +74,36 @@ import com.peartube.shared.formatBytes
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
-@OptIn(ExperimentalLayoutApi::class)
+private enum class SettingsWorkspace(val label: String) {
+    Streaming("Streaming"),
+    Account("Account"),
+    Network("Network"),
+    Media("Media"),
+}
+
+private enum class SettingsTray {
+    ChannelKeys,
+    Soulseek,
+    MetaSources,
+    RelaysBootstrap,
+    RelayMode,
+}
+
 @Composable
 fun SettingsScreen(model: AppModel) {
     val settings by model.settings.collectAsState()
     val status by model.status.collectAsState()
     val shareImportMode by model.shareImportMode.collectAsState()
     val podcastImportFormat by model.podcastImportFormat.collectAsState()
+
+    var workspaceName by rememberSaveable { mutableStateOf(SettingsWorkspace.Streaming.name) }
+    val workspace = remember(workspaceName) {
+        SettingsWorkspace.entries.firstOrNull { it.name == workspaceName } ?: SettingsWorkspace.Streaming
+    }
+    var activeTray by remember { mutableStateOf<SettingsTray?>(null) }
+
     var tracker by rememberSaveable { mutableStateOf(settings.tracker) }
     var sources by rememberSaveable { mutableStateOf(settings.sources.joinToString("\n") { it.key }) }
     var relays by rememberSaveable { mutableStateOf(settings.relayThrough.joinToString(", ")) }
@@ -86,21 +112,19 @@ fun SettingsScreen(model: AppModel) {
     var privateRouting by rememberSaveable { mutableStateOf(settings.privateRouting) }
     var cacheMaxGb by rememberSaveable { mutableStateOf(settings.cacheMaxGb) }
     var problem by remember { mutableStateOf<String?>(null) }
-    var editChannels by rememberSaveable { mutableStateOf(false) }
-    var advanced by rememberSaveable { mutableStateOf(false) }
-    var showRelayAdvanced by rememberSaveable { mutableStateOf(false) }
+
     var relayDraft by remember { mutableStateOf(RelayPeerSettings()) }
     var relayBusy by remember { mutableStateOf(false) }
     var relayMessage by remember { mutableStateOf<String?>(null) }
     val relayScope = rememberCoroutineScope()
     val apiBase = status?.apiUrl?.trim().orEmpty()
 
-    LaunchedEffect(showRelayAdvanced, apiBase) {
-        if (!showRelayAdvanced || apiBase.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(activeTray, workspace, apiBase) {
+        if ((activeTray != SettingsTray.RelayMode && workspace != SettingsWorkspace.Network) || apiBase.isEmpty()) return@LaunchedEffect
         relayBusy = true
         LoopbackApi { apiBase }.getRelaySettings()
             .onSuccess { relayDraft = it }
-            .onFailure { relayMessage = it.message }
+            .onFailure { if (activeTray == SettingsTray.RelayMode) relayMessage = it.message }
         relayBusy = false
     }
 
@@ -144,10 +168,19 @@ fun SettingsScreen(model: AppModel) {
         }
     }
     val slskPlugin = remember(plugins) { plugins.firstOrNull { it.name.equals("soulseek", ignoreCase = true) } }
-    // Providers often label SF2 as application/octet-stream, so any type; the import checks the file.
     val pickBank = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(model::importSoundFont)
     }
+
+    val savedSourcesText = remember(settings.sources) { settings.sources.joinToString("\n") { it.key } }
+    val savedRelaysText = remember(settings.relayThrough) { settings.relayThrough.joinToString(", ") }
+    val savedBootstrapText = remember(settings.bootstrap) { settings.bootstrap.joinToString(", ") }
+    val hasPendingNodeChanges = tracker.trim() != settings.tracker.trim() ||
+        sources.trim() != savedSourcesText.trim() ||
+        relays.trim() != savedRelaysText.trim() ||
+        bootstrap.trim() != savedBootstrapText.trim() ||
+        lan != settings.lanDiscovery ||
+        privateRouting != settings.privateRouting
 
     fun saveSettings() {
         scope.launch {
@@ -177,6 +210,12 @@ fun SettingsScreen(model: AppModel) {
                     seedFullMetadata = normalized.seedFullMetadata || currentSeedFull,
                 )
                 model.save(merged)
+                tracker = merged.tracker
+                sources = merged.sources.joinToString("\n") { it.key }
+                relays = merged.relayThrough.joinToString(", ")
+                bootstrap = merged.bootstrap.joinToString(", ")
+                lan = merged.lanDiscovery
+                privateRouting = merged.privateRouting
                 null
             } catch (e: Exception) {
                 e.message
@@ -184,414 +223,838 @@ fun SettingsScreen(model: AppModel) {
         }
     }
 
-    Column(
-        Modifier
+    val peers = status?.routes?.totalPeers ?: status?.let { it.peers + it.lanPeers } ?: 0L
+
+    Box(
+        modifier = Modifier
             .fillMaxSize()
             .background(Bg)
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        // LUMEN top bar: Circular Back + bold Settings + Pearl Save pill
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Box(
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Clean Minimal Header: Circular Back + Settings + Subtle Status/Bar Pill
+            Row(
                 modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(GlassBg)
-                    .border(0.75.dp, GlassBorder, CircleShape)
-                    .semantics { contentDescription = "Back" }
-                    .clickable { model.popScreen() },
-                contentAlignment = Alignment.Center,
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Icon(BackIcon, null, tint = Ink, modifier = Modifier.size(19.dp))
-            }
-            Text(
-                text = "Settings",
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.6).sp,
-                color = Ink,
-                modifier = Modifier.weight(1f),
-            )
-            Box(
-                modifier = Modifier
-                    .height(36.dp)
-                    .clip(PillShape)
-                    .background(Pearl)
-                    .clickable { saveSettings() }
-                    .padding(horizontal = 18.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "Save",
-                    color = PearlInk,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-            }
-        }
-
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            problem?.let { err ->
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(CardShape)
-                        .background(Danger.copy(alpha = 0.14f))
-                        .border(0.75.dp, Danger.copy(alpha = 0.45f), CardShape)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(CardBg)
+                        .semantics { contentDescription = "Back" }
+                        .tactilePress { model.popScreen() },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(err, color = Danger, fontSize = 13.sp)
+                    Icon(BackIcon, null, tint = Ink, modifier = Modifier.size(19.dp))
+                }
+                Text(
+                    text = "Settings",
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.6).sp,
+                    color = Ink,
+                    modifier = Modifier.weight(1f),
+                )
+                Row(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(CardBg)
+                        .tactilePress {
+                            workspaceName = if (peers > 0L) SettingsWorkspace.Network.name else SettingsWorkspace.Media.name
+                        }
+                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (peers > 0L) Accent else BrandHover),
+                    )
+                    Text(
+                        text = if (peers > 0L) "$peers PEERS" else "BAR · ${NavbarLabState.style.shortLabel.uppercase(Locale.ROOT)}",
+                        color = Ink,
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        style = TabularNumStyle,
+                    )
                 }
             }
 
-            // Account & Devices
-            SettingsGroupCard {
-                Text("Account & Devices", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                val syncStatusLine = when {
-                    vault.configured && vault.locked -> "Vault locked · Unlock to sync across devices."
-                    accountSync.open -> buildString {
-                        append("Encrypted sync active · ")
-                        append("${accountSync.recordCount} record")
-                        if (accountSync.recordCount != 1) append("s")
-                        if (accountSync.authenticatedPeers > 0) {
-                            append(" · ${accountSync.authenticatedPeers} peer")
-                            if (accountSync.authenticatedPeers != 1) append("s")
-                        }
-                    }
-                    else -> "Link your phones, computer, and home relay with a 5-minute QR invite."
-                }
-                val syncStatusColor = when {
-                    vault.configured && vault.locked -> Warn
-                    accountSync.open -> Accent
-                    else -> Dim
-                }
-                Text(
-                    text = syncStatusLine,
-                    color = syncStatusColor,
-                    fontSize = 13.sp,
+            // Gliding 4-Workspace Rail (sole bright Pearl rail on the screen)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 16.dp),
+            ) {
+                val workspaces = SettingsWorkspace.entries
+                GlidingSegmentedRail(
+                    labels = workspaces.map { it.label },
+                    selectedIndex = workspaces.indexOf(workspace).coerceAtLeast(0),
+                    onSelect = { workspaceName = workspaces[it].name },
+                    height = 42.dp,
                 )
-                var renameTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
-                var renameDraft by remember { mutableStateOf("") }
-                val linkedWriters = remember(identity?.writers) {
-                    val byKey = LinkedHashMap<String, com.peartube.app.WriterInfo>()
-                    identity?.writers.orEmpty().forEach { w ->
-                        val k = w.key.lowercase(java.util.Locale.ROOT)
-                        val existing = byKey[k]
-                        if (existing == null) {
-                            byKey[k] = w
-                        } else {
-                            val bestAlias = when {
-                                existing.alias.isNotBlank() && !existing.alias.equals("primary", ignoreCase = true) -> existing.alias
-                                w.alias.isNotBlank() -> w.alias
-                                else -> existing.alias
-                            }
-                            byKey[k] = existing.copy(
-                                alias = bestAlias,
-                                role = if (w.role.equals("owner", ignoreCase = true)) w.role else existing.role,
-                                selfDevice = existing.selfDevice || w.selfDevice,
-                            )
-                        }
-                    }
-                    byKey.values.toList()
+            }
+
+            // Airy Workspace Canvas (20dp margins, 28dp section cadence directly on OLED Bg)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(top = 6.dp, bottom = if (hasPendingNodeChanges) 96.dp else 36.dp),
+                verticalArrangement = Arrangement.spacedBy(28.dp),
+            ) {
+                problem?.let { err ->
+                    Text(
+                        text = err,
+                        color = Danger,
+                        fontSize = 13.sp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(ControlShape)
+                            .background(Danger.copy(alpha = 0.14f))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                    )
                 }
-                val ownerCount = remember(linkedWriters) {
-                    linkedWriters.count { it.role.equals("owner", ignoreCase = true) }
-                }
-                if (linkedWriters.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Devices", color = Dim, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                        linkedWriters.forEach { writer ->
-                            val customAlias = writer.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
-                            val label = when {
-                                customAlias != null -> customAlias
-                                writer.selfDevice -> "This device"
-                                else -> "Paired device (${writer.key.take(6)})"
+
+                AnimatedContent(
+                    targetState = workspace,
+                    transitionSpec = { fadeIn() togetherWith fadeOut() },
+                    label = "settingsWorkspace",
+                ) { currentTab ->
+                    Column(verticalArrangement = Arrangement.spacedBy(28.dp)) {
+                        when (currentTab) {
+                            SettingsWorkspace.Streaming -> {
+                                ExternalStreamingSettingsSection(model = model)
                             }
-                            val subtitle = if (writer.selfDevice) "This device · Owner" else "Paired device · Owner"
-                            val canRemove = !writer.selfDevice && (!writer.role.equals("owner", ignoreCase = true) || ownerCount > 1)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(ControlShape)
-                                    .background(CardElevated)
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        text = label,
-                                        color = Ink,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
+
+                            SettingsWorkspace.Account -> {
+                                // 01 · VAULT SECURITY PLATE (Mullvad / Opal architectural plate)
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    val vaultAccent = when {
+                                        !vault.configured -> Line
+                                        vault.locked -> Warn
+                                        else -> Accent
+                                    }
+                                    val vaultTitle = when {
+                                        !vault.configured -> "VAULT OFF"
+                                        vault.locked -> "VAULT LOCKED"
+                                        else -> "VAULT ARMED"
+                                    }
+                                    val vaultSub = when {
+                                        !vault.configured -> "KEYS NOT PROTECTED BY HARDWARE LOCK"
+                                        vault.locked -> "SECRET KEYS WIPED · BACKGROUND PLAY CONTINUES"
+                                        else -> "ANDROID KEYSTORE · HARDWARE-BACKED"
+                                    }
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(CardShape)
+                                            .background(CardBg)
+                                            .opticalFrame(CardShape)
+                                            .drawBehind {
+                                                drawRect(vaultAccent, Offset.Zero, Size(size.width, 2.5.dp.toPx()))
+                                            }
+                                            .padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(40.dp)
+                                                    .clip(RoundedCornerShape(11.dp))
+                                                    .background(vaultAccent.copy(alpha = 0.16f)),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (vault.configured && !vault.locked) LockOpenIcon else LockIcon,
+                                                    contentDescription = null,
+                                                    tint = if (!vault.configured) Dim else vaultAccent,
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                            }
+                                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(
+                                                    text = vaultTitle,
+                                                    color = Ink,
+                                                    fontSize = 18.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    letterSpacing = (-0.3).sp,
+                                                )
+                                                Text(
+                                                    text = vaultSub,
+                                                    color = if (!vault.configured) Dim else vaultAccent,
+                                                    fontSize = 10.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                            }
+                                        }
+                                        if (vault.configured && vault.pendingCount > 0) {
+                                            Text(
+                                                text = "${vault.pendingCount} sealed update${if (vault.pendingCount == 1) "" else "s"} queued while locked.",
+                                                color = Dim,
+                                                fontSize = 12.sp,
+                                            )
+                                        }
+                                        vaultError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
+                                        val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
+                                        when {
+                                            !vault.configured || (!vault.locked && !model.vaultKeychain.hasStoredKey()) -> {
+                                                HeroPrimaryButton(
+                                                    text = if (vaultBusy) "Protecting…" else "Protect Vault with Biometrics / PIN",
+                                                    icon = LockIcon,
+                                                    enabled = !vaultBusy && activity != null,
+                                                    shape = PillShape,
+                                                    onClick = { activity?.let(model::enableBiometricVault) },
+                                                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                                                )
+                                            }
+                                            vault.locked -> {
+                                                PrimaryBrandButton(
+                                                    text = if (vaultBusy) "Unlocking…" else "Unlock Vault",
+                                                    icon = LockOpenIcon,
+                                                    enabled = !vaultBusy && activity != null,
+                                                    onClick = { activity?.let(model::unlockVaultWithBiometrics) },
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                )
+                                            }
+                                            else -> {
+                                                QuietActionButton(
+                                                    text = if (vaultBusy) "Locking…" else "Lock Vault Now",
+                                                    icon = LockIcon,
+                                                    enabled = !vaultBusy,
+                                                    onClick = model::lockVaultNow,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 02 · LINKED DEVICES (Tailscale-style Hairline Mesh Roster)
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    val syncStatus = when {
+                                        vault.configured && vault.locked -> "LOCKED"
+                                        accountSync.open -> "${accountSync.recordCount} REC"
+                                        else -> "LOCAL"
+                                    }
+                                    EngravedSectionHeader(
+                                        index = "02",
+                                        title = "Linked Devices",
+                                        statusText = syncStatus,
+                                        statusColor = if (accountSync.open && !vault.locked) Accent else Dim,
+                                    )
+                                    var renameTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+                                    var renameDraft by remember { mutableStateOf("") }
+                                    val linkedWriters = remember(identity?.writers) {
+                                        val byKey = LinkedHashMap<String, com.peartube.app.WriterInfo>()
+                                        identity?.writers.orEmpty().forEach { w ->
+                                            val k = w.key.lowercase(Locale.ROOT)
+                                            val existing = byKey[k]
+                                            if (existing == null) {
+                                                byKey[k] = w
+                                            } else {
+                                                val bestAlias = when {
+                                                    existing.alias.isNotBlank() && !existing.alias.equals("primary", ignoreCase = true) -> existing.alias
+                                                    w.alias.isNotBlank() -> w.alias
+                                                    else -> existing.alias
+                                                }
+                                                byKey[k] = existing.copy(
+                                                    alias = bestAlias,
+                                                    role = if (w.role.equals("owner", ignoreCase = true)) w.role else existing.role,
+                                                    selfDevice = existing.selfDevice || w.selfDevice,
+                                                )
+                                            }
+                                        }
+                                        byKey.values.toList()
+                                    }
+                                    val ownerCount = remember(linkedWriters) {
+                                        linkedWriters.count { it.role.equals("owner", ignoreCase = true) }
+                                    }
+                                    Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                                        linkedWriters.forEachIndexed { idx, writer ->
+                                            if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = Line.copy(alpha = 0.45f))
+                                            val customAlias = writer.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
+                                            val label = customAlias ?: if (writer.selfDevice) "This device" else "Device ${writer.key.take(6)}"
+                                            val canRemove = !writer.selfDevice && (!writer.role.equals("owner", ignoreCase = true) || ownerCount > 1)
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(6.dp)
+                                                        .clip(CircleShape)
+                                                        .background(if (writer.selfDevice) Accent else BrandHover),
+                                                )
+                                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                    Text(label, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text(
+                                                        text = if (writer.selfDevice) {
+                                                            "THIS DEVICE · ${writer.role.uppercase(Locale.ROOT).ifBlank { "OWNER" }}"
+                                                        } else {
+                                                            "${writer.role.uppercase(Locale.ROOT).ifBlank { "WRITER" }} · ${writer.key.take(6).uppercase(Locale.ROOT)}"
+                                                        },
+                                                        color = Dim,
+                                                        fontSize = 10.5.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                    )
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(PillShape)
+                                                        .background(CardBg)
+                                                        .tactilePress {
+                                                            renameTarget = writer.key to label
+                                                            renameDraft = customAlias.orEmpty()
+                                                        }
+                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                ) {
+                                                    Text("Rename", color = Dim, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                                                }
+                                                if (canRemove) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(PillShape)
+                                                            .background(Danger.copy(alpha = 0.14f))
+                                                            .tactilePress { model.revokeLinkedWriter(writer.key) }
+                                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    ) {
+                                                        Text("Revoke", color = Danger, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    renameTarget?.let { (targetKey, currentLabel) ->
+                                        AlertDialog(
+                                            onDismissRequest = { renameTarget = null },
+                                            containerColor = CardElevated,
+                                            title = { Text("Rename device", color = Ink) },
+                                            text = {
+                                                OutlinedTextField(
+                                                    value = renameDraft,
+                                                    onValueChange = { renameDraft = it },
+                                                    singleLine = true,
+                                                    placeholder = { Text(currentLabel, color = Dim) },
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                )
+                                            },
+                                            confirmButton = {
+                                                TextButton(
+                                                    enabled = renameDraft.trim().isNotEmpty(),
+                                                    onClick = {
+                                                        model.renameLinkedWriter(targetKey, renameDraft.trim())
+                                                        renameTarget = null
+                                                    },
+                                                ) { Text("Save", color = Accent) }
+                                            },
+                                            dismissButton = {
+                                                TextButton(onClick = { renameTarget = null }) { Text("Cancel", color = Dim) }
+                                            },
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        HeroPrimaryButton(
+                                            text = if (pairBusy) "Preparing…" else "Link Device",
+                                            icon = DevicesIcon,
+                                            enabled = !pairBusy,
+                                            shape = PillShape,
+                                            onClick = { model.startAddDevice() },
+                                            modifier = Modifier.weight(1f).height(44.dp),
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(44.dp)
+                                                .clip(PillShape)
+                                                .background(CardBg)
+                                                .opticalFrame(PillShape)
+                                                .tactilePress(enabled = !pairBusy) { model.openLinkDeviceSheet() },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Icon(QrCodeScannerIcon, null, tint = Ink, modifier = Modifier.size(16.dp))
+                                                Text("Join Device", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 03 · CHANNELS & SOULSEEK (Single Unified Hairline Plate)
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    EngravedSectionHeader(
+                                        index = "03",
+                                        title = "Channels & Music",
+                                        statusText = if (settings.sources.isNotEmpty()) "${settings.sources.size} FOLLOWED" else null,
+                                        statusColor = Accent,
+                                    )
+                                    val connectedUser = slskPlugin?.user?.takeIf { it.isNotBlank() } ?: soulseek.username
+                                    val isSlskConnected = (slskPlugin?.connected == true || soulseek.isConfigured) && connectedUser.isNotBlank()
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(CardShape)
+                                            .background(CardBg)
+                                            .opticalFrame(CardShape),
+                                    ) {
+                                        GroupedTrayRow(
+                                            title = "Channel Keys",
+                                            subtitle = if (settings.sources.isNotEmpty()) "${settings.sources.size} followed · Primary channel" else "Primary channel & followed links",
+                                            statusDot = if (settings.sources.isNotEmpty() || tracker.isNotBlank()) Accent else Line,
+                                            onClick = { activeTray = SettingsTray.ChannelKeys },
+                                        )
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                            thickness = 0.5.dp,
+                                            color = Line.copy(alpha = 0.55f),
+                                        )
+                                        GroupedTrayRow(
+                                            title = "Soulseek Network",
+                                            subtitle = if (isSlskConnected) "Connected as $connectedUser" else "Offline · Tap to sign in",
+                                            statusDot = if (isSlskConnected) Accent else Line,
+                                            onClick = { activeTray = SettingsTray.Soulseek },
+                                        )
+                                    }
+                                    soulseekError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
+                                    soulseekMessage?.let { Text(it, color = Accent, fontSize = 12.5.sp) }
+                                }
+                            }
+
+                            SettingsWorkspace.Network -> {
+                                // 01 · MULLVAD / WARP DIRECT-CONTROL ROUTING MATRIX
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    EngravedSectionHeader(
+                                        index = "01",
+                                        title = "Routing & Privacy",
+                                        statusText = if (privateRouting) "2-HOP ARMED" else "DIRECT DHT",
+                                        statusColor = if (privateRouting) Warn else Accent,
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        // LAN mDNS Rocker Tile
+                                        val lanShape = RoundedCornerShape(18.dp)
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(114.dp)
+                                                .clip(lanShape)
+                                                .background(if (lan) CardElevated else CardBg)
+                                                .then(
+                                                    if (lan) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), lanShape)
+                                                    else Modifier.opticalFrame(lanShape),
+                                                )
+                                                .tactilePress { lan = !lan }
+                                                .padding(14.dp),
+                                            verticalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Text("LAN mDNS", color = Dim, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                                                Box(Modifier.size(7.dp).clip(CircleShape).background(if (lan) Accent else Line))
+                                            }
+                                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(if (lan) "ON" else "OFF", color = if (lan) Accent else Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                                                Text("${status?.lanPeers ?: 0} local peers", color = Dim, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, style = TabularNumStyle)
+                                            }
+                                        }
+
+                                        // 2-HOP PRIVATE DHT Rocker Tile
+                                        val privShape = RoundedCornerShape(18.dp)
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(114.dp)
+                                                .clip(privShape)
+                                                .background(if (privateRouting) CardElevated else CardBg)
+                                                .then(
+                                                    if (privateRouting) Modifier.border(0.75.dp, Warn.copy(alpha = 0.55f), privShape)
+                                                    else Modifier.opticalFrame(privShape),
+                                                )
+                                                .tactilePress { privateRouting = !privateRouting }
+                                                .padding(14.dp),
+                                            verticalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Text("2-HOP DHT", color = Dim, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                                                Box(Modifier.size(7.dp).clip(CircleShape).background(if (privateRouting) Warn else Line))
+                                            }
+                                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(if (privateRouting) "ARMED" else "DIRECT", color = if (privateRouting) Warn else Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                                                Text(
+                                                    text = if (privateRouting) "●─G1─G2─●" else "Public swarm",
+                                                    color = if (privateRouting) Warn else Dim,
+                                                    fontSize = 11.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // Explicit aviation-style interlock banner when 2-Hop is armed
+                                    if (privateRouting) {
+                                        Text(
+                                            text = "2-HOP INTERLOCK ACTIVE · P2P-only metadata forced · Clearnet BitTorrent DHT and public magnet publishing paused.",
+                                            color = Warn,
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 16.sp,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(ControlShape)
+                                                .background(Warn.copy(alpha = 0.12f))
+                                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                                        )
+                                    }
+                                }
+
+                                // 02 · P2P METADATA & ARTWORK (Clean Hairline Controls — Key Input inside Tray!)
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    val forcedByPrivate = settings.privateRouting || privateRouting
+                                    val effectiveP2pOnly = forcedByPrivate || metaState.p2pOnlyMetadata
+                                    EngravedSectionHeader(
+                                        index = "02",
+                                        title = "Metadata & Artwork",
+                                        statusText = if (effectiveP2pOnly) "P2P ONLY" else if (metaState.sources.isNotEmpty()) "${metaState.sources.size} CUSTOM" else null,
+                                        statusColor = Accent,
+                                    )
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(CardShape)
+                                            .background(CardBg)
+                                            .opticalFrame(CardShape),
+                                    ) {
+                                        GroupedTrayRow(
+                                            title = "P2P Metadata Sources",
+                                            subtitle = if (metaState.sources.isNotEmpty()) "${metaState.sources.size} custom catalog${if (metaState.sources.size == 1) "" else "s"} added" else "Add peartube://meta/ catalogs",
+                                            statusDot = if (metaState.sources.isNotEmpty()) Accent else Line,
+                                            onClick = { activeTray = SettingsTray.MetaSources },
+                                        )
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                            thickness = 0.5.dp,
+                                            color = Line.copy(alpha = 0.55f),
+                                        )
+                                        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
+                                            HardwareToggleLine(
+                                                title = if (forcedByPrivate) "P2P-only metadata (Locked)" else "P2P-only metadata",
+                                                subtitle = "Block clearnet Cinemeta and iTunes lookups.",
+                                                checked = effectiveP2pOnly,
+                                                enabled = !metaBusy && !forcedByPrivate,
+                                                onToggle = { model.setP2pOnlyMetadata(it) },
+                                            )
+                                        }
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                            thickness = 0.5.dp,
+                                            color = Line.copy(alpha = 0.55f),
+                                        )
+                                        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
+                                            HardwareToggleLine(
+                                                title = "Seed full metadata catalog",
+                                                subtitle = "Cache artwork and metadata to help peers.",
+                                                checked = metaState.seedFullMetadata,
+                                                enabled = !metaBusy,
+                                                onToggle = { model.setSeedFullMetadata(it) },
+                                            )
+                                        }
+                                    }
+                                    metaError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
+                                    metaMessage?.let { Text(it, color = Accent, fontSize = 12.5.sp) }
+                                }
+
+                                // 03 · ADVANCED RELAYS & NODE SERVICES (Single Unified Hairline Plate)
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    EngravedSectionHeader(index = "03", title = "Relays & Services")
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(CardShape)
+                                            .background(CardBg)
+                                            .opticalFrame(CardShape),
+                                    ) {
+                                        GroupedTrayRow(
+                                            title = "Blind Relays & Bootstrap",
+                                            subtitle = if (relays.isNotBlank() || bootstrap.isNotBlank()) "Custom endpoints configured" else "Public Holepunch DHT",
+                                            statusDot = if (relays.isNotBlank() || bootstrap.isNotBlank()) BrandHover else Line,
+                                            onClick = { activeTray = SettingsTray.RelaysBootstrap },
+                                        )
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                            thickness = 0.5.dp,
+                                            color = Line.copy(alpha = 0.55f),
+                                        )
+                                        GroupedTrayRow(
+                                            title = "Full Relay Mode",
+                                            subtitle = "Global search, directory, and channel replication",
+                                            statusDot = if (relayDraft.globalSearch || relayDraft.replicate) Accent else Line,
+                                            onClick = { activeTray = SettingsTray.RelayMode },
+                                        )
+                                    }
+                                }
+                            }
+
+                            SettingsWorkspace.Media -> {
+                                // 01 · BOTTOM BAR LAB (Live 3-Style Switcher for Optical Loupe, Hi-Fi Monolith & Kinetic Pendulum)
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    val styles = NavbarStyle.entries
+                                    val activeStyle = NavbarLabState.style
+                                    EngravedSectionHeader(
+                                        index = "01",
+                                        title = "Bottom Bar Lab",
+                                        statusText = activeStyle.shortLabel,
+                                        statusColor = BrandHover,
+                                    )
+                                    GlidingSegmentedRail(
+                                        labels = styles.map { it.shortLabel },
+                                        selectedIndex = styles.indexOf(activeStyle).coerceAtLeast(0),
+                                        onSelect = { idx ->
+                                            val chosen = styles[idx]
+                                            NavbarLabState.style = chosen
+                                            model.setNavbarStyleName(chosen.name)
+                                        },
+                                        height = 42.dp,
+                                        subtle = true,
                                     )
                                     Text(
-                                        text = subtitle,
+                                        text = activeStyle.summary,
                                         color = Dim,
-                                        fontSize = 12.sp,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 17.5.sp,
+                                    )
+                                    if (activeStyle == NavbarStyle.KineticPendulum) {
+                                        HardwareToggleLine(
+                                            title = "Anchor Pendulum on right thumb",
+                                            checked = NavbarLabState.pendulumOnRight,
+                                            onToggle = { onRight ->
+                                                NavbarLabState.pendulumOnRight = onRight
+                                                model.setPendulumOnRight(onRight)
+                                            },
+                                        )
+                                    }
+                                }
+
+                                // 02 · TEENAGE ENGINEERING 24-SEGMENT STORAGE RULER
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    val choices = listOf(5, 10, 25, 50, 100, 0)
+                                    val choiceLabels = listOf("5G", "10G", "25G", "50G", "100G", "∞")
+                                    val cachedBytes = status?.cachedBytes ?: 0L
+                                    val progress = if (cacheMaxGb > 0) {
+                                        (cachedBytes.toFloat() / (cacheMaxGb.toLong() * 1_000_000_000L).toFloat()).coerceIn(0f, 1f)
+                                    } else {
+                                        0f
+                                    }
+                                    EngravedSectionHeader(
+                                        index = "02",
+                                        title = "Storage & Cache",
+                                        statusText = if (cacheMaxGb == 0) "UNLIMITED" else "$cacheMaxGb GB CAP",
+                                        statusColor = Pearl,
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.Bottom,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = if (cachedBytes > 0L) formatBytes(cachedBytes) else "0 B",
+                                            color = Ink,
+                                            fontSize = 36.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = (-1.1).sp,
+                                            style = TabularNumStyle,
+                                        )
+                                        Text(
+                                            text = if (cacheMaxGb == 0) "OF UNLIMITED" else "OF $cacheMaxGb GB",
+                                            color = Dim,
+                                            fontSize = 11.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.padding(bottom = 6.dp),
+                                        )
+                                    }
+                                    DiscreteLedBar(
+                                        fraction = progress,
+                                        segments = 24,
+                                        activeColor = BrandHover,
+                                        warnColor = Warn,
+                                        barHeight = 8.dp,
+                                    )
+                                    GlidingSegmentedRail(
+                                        labels = choiceLabels,
+                                        selectedIndex = choices.indexOf(cacheMaxGb).coerceAtLeast(0),
+                                        onSelect = { idx ->
+                                            val gb = choices[idx]
+                                            cacheMaxGb = gb
+                                            model.setCacheLimit(gb)
+                                        },
+                                        subtle = true,
+                                        modifier = Modifier.testTag(ContractIds.settingsCacheMaxGb),
                                     )
                                 }
-                                TextButton(onClick = {
-                                    renameTarget = writer.key to label
-                                    renameDraft = customAlias.orEmpty()
-                                }) {
-                                    Text("Rename", color = Dim, fontSize = 13.sp)
+
+                                // 03 · SMART SHARING & IMPORTS
+                                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                    EngravedSectionHeader(index = "03", title = "Smart Sharing")
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("Shared links", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                        GlidingSegmentedRail(
+                                            labels = ShareImportMode.entries.map { it.label },
+                                            selectedIndex = ShareImportMode.entries.indexOf(shareImportMode).coerceAtLeast(0),
+                                            onSelect = { model.setShareImportMode(ShareImportMode.entries[it]) },
+                                            subtle = true,
+                                        )
+                                    }
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("Podcasts & long talks", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                        GlidingSegmentedRail(
+                                            labels = PodcastImportFormat.entries.map { it.label },
+                                            selectedIndex = PodcastImportFormat.entries.indexOf(podcastImportFormat).coerceAtLeast(0),
+                                            onSelect = { model.setPodcastImportFormat(PodcastImportFormat.entries[it]) },
+                                            subtle = true,
+                                        )
+                                    }
                                 }
-                                if (canRemove) {
-                                    TextButton(onClick = { model.revokeLinkedWriter(writer.key) }) {
-                                        Text("Remove", color = Danger, fontSize = 13.sp)
+
+                                // 04 · PLAYBACK & MIDI SOUNDFONT CARTRIDGE
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    EngravedSectionHeader(
+                                        index = "04",
+                                        title = "Playback & MIDI",
+                                        statusText = if (bankSelected) "SF2 LOADED" else "DEFAULT SYNTH",
+                                        statusColor = if (bankSelected) Accent else Dim,
+                                    )
+                                    bankError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(CardShape)
+                                            .background(CardBg)
+                                            .opticalFrame(CardShape)
+                                            .padding(14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        ProviderMonogramBadge(code = "SF2", tint = if (bankSelected) Accent else Dim)
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text("SoundFont 2 Bank", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                            Text("Up to 256 MiB · Saved locally", color = Dim, fontSize = 11.5.sp)
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(PillShape)
+                                                .background(Pearl)
+                                                .tactilePress(enabled = !bankBusy) { pickBank.launch(arrayOf("*/*")) }
+                                                .padding(horizontal = 13.dp, vertical = 7.dp),
+                                        ) {
+                                            Text(if (bankBusy) "…" else "Load", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                        if (bankSelected) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(PillShape)
+                                                    .background(CardElevated)
+                                                    .tactilePress(enabled = !bankBusy) { model.clearSoundFont() }
+                                                    .padding(horizontal = 11.dp, vertical = 7.dp),
+                                            ) {
+                                                Text("Eject", color = Danger, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-                renameTarget?.let { (targetKey, currentLabel) ->
-                    AlertDialog(
-                        onDismissRequest = { renameTarget = null },
-                        containerColor = CardElevated,
-                        title = { Text("Rename device", color = Ink) },
-                        text = {
-                            OutlinedTextField(
-                                value = renameDraft,
-                                onValueChange = { renameDraft = it },
-                                singleLine = true,
-                                placeholder = { Text(currentLabel, color = Dim) },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        },
-                        confirmButton = {
-                            TextButton(
-                                enabled = renameDraft.trim().isNotEmpty(),
-                                onClick = {
-                                    model.renameLinkedWriter(targetKey, renameDraft.trim())
-                                    renameTarget = null
-                                },
-                            ) { Text("Save", color = Accent) }
-                        },
-                        dismissButton = {
-                            TextButton(onClick = { renameTarget = null }) { Text("Cancel", color = Dim) }
-                        },
-                    )
-                }
-                PrimaryBrandButton(
-                    text = if (pairBusy) "Preparing invite…" else "Link a new device",
-                    icon = DevicesIcon,
-                    enabled = !pairBusy,
-                    onClick = { model.startAddDevice() },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                QuietActionButton(
-                    text = "Join another device…",
-                    icon = QrCodeScannerIcon,
-                    enabled = !pairBusy,
-                    onClick = { model.openLinkDeviceSheet() },
-                    modifier = Modifier.fillMaxWidth(),
-                )
             }
+        }
 
-            // Vault & Biometric Lock
-            SettingsGroupCard {
-                Text("Vault & Biometric Lock", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                val vaultStateLine = when {
-                    !vault.configured -> "Not configured — account keys are not yet protected by hardware lock."
-                    vault.locked -> "Locked — secret keys wiped from memory. Background audio and cast continue normally."
-                    else -> "Unlocked — protected by Android Keystore biometrics / PIN."
-                }
-                val vaultStateColor = when {
-                    !vault.configured -> Dim
-                    vault.locked -> Warn
-                    else -> Accent
-                }
-                Text(
-                    text = vaultStateLine,
-                    color = vaultStateColor,
-                    fontSize = 13.sp,
-                )
-                if (vault.configured && vault.pendingCount > 0) {
-                    Hint("${vault.pendingCount} sealed update${if (vault.pendingCount == 1) "" else "s"} queued while locked.")
-                }
-                vaultError?.let { Text(it, color = Danger, fontSize = 13.sp) }
-                val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
-                when {
-                    !vault.configured || (!vault.locked && !model.vaultKeychain.hasStoredKey()) -> {
-                        PrimaryLightButton(
-                            text = if (vaultBusy) "Protecting…" else "Protect vault with Biometrics / PIN",
-                            icon = LockIcon,
-                            enabled = !vaultBusy && activity != null,
-                            onClick = { activity?.let(model::enableBiometricVault) },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    vault.locked -> {
-                        PrimaryBrandButton(
-                            text = if (vaultBusy) "Unlocking…" else "Unlock with Biometrics / PIN",
-                            icon = LockOpenIcon,
-                            enabled = !vaultBusy && activity != null,
-                            onClick = { activity?.let(model::unlockVaultWithBiometrics) },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    else -> {
-                        QuietActionButton(
-                            text = if (vaultBusy) "Locking…" else "Lock now",
-                            icon = LockIcon,
-                            enabled = !vaultBusy,
-                            onClick = model::lockVaultNow,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-            }
+        // FLOATING DIRTY-STATE PEARL COMMIT BAR (only appears when deferred node settings changed)
+        AnimatedVisibility(
+            visible = hasPendingNodeChanges,
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut() + slideOutVertically { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+        ) {
+            HeroPrimaryButton(
+                text = "Apply Node Changes",
+                icon = CheckIcon,
+                shape = PillShape,
+                onClick = { saveSettings() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag(ContractIds.settingsSave),
+            )
+        }
+    }
 
-            // Card 1 — Channels & Account
-            SettingsGroupCard {
-                Text("Channels & Account", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                if (settings.sources.isEmpty()) {
-                    Text("No channels followed yet", color = Dim, fontSize = 13.sp)
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        settings.sources.forEach { source ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(ControlShape)
-                                    .background(CardElevated)
-                                    .border(0.5.dp, GlassBorder, ControlShape)
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Text(
-                                    text = source.alias.ifBlank { "Channel ${source.key.take(8)}" },
-                                    color = Ink,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Text(
-                                    text = "${source.key.take(12)}…",
-                                    color = Dim,
-                                    fontSize = 11.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
+    // FAMILY-STYLE DYNAMIC TRAYS FOR SECONDARY FORMS
+    when (activeTray) {
+        SettingsTray.ChannelKeys -> {
+            DynamicInstrumentTray(
+                eyebrow = "CHANNELS & RECOVERY",
+                title = "Channel Keys",
+                onDismiss = { activeTray = null },
+            ) {
+                Field("Primary channel key (optional)", "64-character channel key to connect directly.") {
+                    KeyField(tracker, singleLine = true) { tracker = it }
                 }
-
-                HorizontalDivider(color = Line.copy(alpha = 0.55f))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(ControlShape)
-                        .clickable { editChannels = !editChannels }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Edit channel keys",
-                        color = Ink,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        imageVector = if (editChannels) ChevronDownIcon else ChevronRightIcon,
-                        contentDescription = null,
-                        tint = Dim,
-                        modifier = Modifier.size(18.dp),
-                    )
+                Field("Follow channels", "One peartube://channel/… link per line.") {
+                    KeyField(sources, singleLine = false) { sources = it }
                 }
-
-                AnimatedVisibility(editChannels) {
-                    Column(
-                        modifier = Modifier.padding(top = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        Field(
-                            "Primary channel key (optional)",
-                            "64-character channel key to connect directly. Leave empty if following channels below.",
-                        ) {
-                            KeyField(tracker, singleLine = true) { tracker = it }
-                        }
-                        Field(
-                            "Follow channels",
-                            "One peartube://channel/… link per line. Your library brings them together.",
-                        ) {
-                            KeyField(sources, singleLine = false) { sources = it }
-                        }
-                    }
-                }
-
                 Hint("Your 12-word recovery phrase is shown only once during setup and is never stored on this device.")
+                HeroPrimaryButton(
+                    text = "Save Channels",
+                    shape = PillShape,
+                    onClick = {
+                        saveSettings()
+                        activeTray = null
+                    },
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                )
             }
+        }
 
-            // Card 2 — Soulseek Music Network
-            SettingsGroupCard {
-                val connectedUser = slskPlugin?.user?.takeIf { it.isNotBlank() } ?: soulseek.username
-                val isConnected = (slskPlugin?.connected == true || soulseek.isConfigured) && connectedUser.isNotBlank()
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text("Soulseek", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                    Row(
-                        modifier = Modifier
-                            .clip(PillShape)
-                            .background(if (isConnected) Accent.copy(alpha = 0.14f) else GlassBg)
-                            .border(
-                                width = 0.75.dp,
-                                color = if (isConnected) Accent.copy(alpha = 0.45f) else GlassBorder,
-                                shape = PillShape,
-                            )
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(if (isConnected) Accent else Dim),
-                        )
-                        Text(
-                            text = if (isConnected) "Connected as $connectedUser" else "Not signed in",
-                            color = if (isConnected) Accent else Dim,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
+        SettingsTray.Soulseek -> {
+            DynamicInstrumentTray(
+                eyebrow = "MUSIC NETWORK",
+                title = "Soulseek Credentials",
+                onDismiss = { activeTray = null },
+            ) {
                 OutlinedTextField(
                     value = slskUser,
                     onValueChange = { slskUser = it },
                     singleLine = true,
                     label = { Text("Username") },
-                    keyboardOptions = KeyboardOptions(
-                        capitalization = KeyboardCapitalization.None,
-                        autoCorrectEnabled = false,
-                    ),
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false),
                     shape = CardShape,
                     colors = fieldColors(),
                     modifier = Modifier.fillMaxWidth(),
@@ -603,651 +1066,199 @@ fun SettingsScreen(model: AppModel) {
                     label = { Text("Password") },
                     placeholder = { Text(if (soulseek.passwordSet) "Saved on this device" else "Enter password") },
                     visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(
-                        capitalization = KeyboardCapitalization.None,
-                        autoCorrectEnabled = false,
-                        keyboardType = KeyboardType.Password,
-                    ),
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
                     shape = CardShape,
                     colors = fieldColors(),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .toggleable(value = slskShare, role = Role.Switch, onValueChange = { slskShare = it }),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("Share public music", color = Ink, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-                        Hint("Offer public albums in your library to Soulseek peers.")
-                    }
-                    Switch(checked = slskShare, onCheckedChange = null, colors = SwitchDefaults.colors(checkedTrackColor = Brand))
-                }
-                soulseekError?.let { Text(it, color = Danger, fontSize = 13.sp) }
-                soulseekMessage?.let { Text(it, color = Accent, fontSize = 13.sp) }
+                HardwareToggleLine("Share public music with Soulseek peers", slskShare, !soulseekBusy) { slskShare = it }
+                soulseekError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
+                soulseekMessage?.let { Text(it, color = Accent, fontSize = 12.5.sp) }
                 HeroPrimaryButton(
                     text = if (soulseekBusy) "Saving…" else "Save Soulseek",
                     enabled = !soulseekBusy,
                     shape = PillShape,
                     onClick = {
-                        model.saveSoulseekSettings(
-                            username = slskUser,
-                            password = slskPass.takeIf { it.isNotEmpty() },
-                            sharePublicMusic = slskShare,
-                        )
+                        model.saveSoulseekSettings(slskUser, slskPass.takeIf { it.isNotEmpty() }, slskShare)
                         slskPass = ""
+                        activeTray = null
                     },
-                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
                 )
             }
+        }
 
-            // Card 3 — P2P Metadata & Artwork
-            SettingsGroupCard {
-                val forcedByPrivate = settings.privateRouting || privateRouting
-                val effectiveP2pOnly = forcedByPrivate || metaState.p2pOnlyMetadata
-                val sourceCount = metaState.sources.size
-                val pillLabel = when {
-                    effectiveP2pOnly && sourceCount > 0 -> "P2P only · $sourceCount"
-                    effectiveP2pOnly -> "P2P only"
-                    sourceCount == 1 -> "1 source"
-                    sourceCount > 1 -> "$sourceCount sources"
-                    else -> "Fallback active"
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "P2P Metadata & Artwork",
-                        color = Ink,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Row(
-                        modifier = Modifier
-                            .clip(PillShape)
-                            .background(if (sourceCount > 0 || effectiveP2pOnly) Accent.copy(alpha = 0.14f) else GlassBg)
-                            .border(
-                                width = 0.75.dp,
-                                color = if (sourceCount > 0 || effectiveP2pOnly) Accent.copy(alpha = 0.45f) else GlassBorder,
-                                shape = PillShape,
-                            )
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(if (sourceCount > 0 || effectiveP2pOnly) Accent else Dim),
-                        )
-                        Text(
-                            text = pillLabel,
-                            color = if (sourceCount > 0 || effectiveP2pOnly) Accent else Dim,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                if (metaState.sources.isEmpty()) {
-                    Text("No P2P metadata sources added yet", color = Dim, fontSize = 13.sp)
-                } else {
+        SettingsTray.MetaSources -> {
+            DynamicInstrumentTray(
+                eyebrow = "P2P CATALOGS",
+                title = "Metadata Sources",
+                onDismiss = { activeTray = null },
+            ) {
+                if (metaState.sources.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         metaState.sources.forEach { src ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(ControlShape)
-                                    .background(CardElevated)
-                                    .border(0.5.dp, GlassBorder, ControlShape)
+                                    .background(Bg)
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    Text(
-                                        text = src.alias.ifBlank { "Metadata ${src.key.take(8)}" },
-                                        color = Ink,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = "peartube://meta/${src.key.take(12)}…",
-                                        color = Dim,
-                                        fontSize = 11.5.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                Column(Modifier.weight(1f)) {
+                                    Text(src.alias.ifBlank { "Metadata ${src.key.take(8)}" }, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("peartube://meta/${src.key.take(12)}…", color = Dim, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                                 }
                                 Box(
                                     modifier = Modifier
                                         .clip(PillShape)
-                                        .background(GlassBg)
-                                        .border(0.75.dp, GlassBorder, PillShape)
-                                        .clickable(enabled = !metaBusy) { model.removeMetaSource(src.key) }
-                                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                                    contentAlignment = Alignment.Center,
+                                        .background(Danger.copy(alpha = 0.14f))
+                                        .tactilePress(enabled = !metaBusy) { model.removeMetaSource(src.key) }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
                                 ) {
-                                    Text(
-                                        text = "Remove",
-                                        color = Danger,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                    )
+                                    Text("Remove", color = Danger, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
                     }
                 }
-
-                Row(
+                OutlinedTextField(
+                    value = metaInput,
+                    onValueChange = { metaInput = it },
+                    singleLine = true,
+                    label = { Text("peartube://meta/… or 64-hex key") },
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false),
+                    shape = CardShape,
+                    colors = fieldColors(),
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = metaInput,
-                        onValueChange = { metaInput = it },
-                        singleLine = true,
-                        label = { Text("peartube://meta/… or 64-hex key") },
-                        keyboardOptions = KeyboardOptions(
-                            capitalization = KeyboardCapitalization.None,
-                            autoCorrectEnabled = false,
-                        ),
-                        shape = CardShape,
-                        colors = fieldColors(),
-                        modifier = Modifier.weight(1f),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .height(48.dp)
-                            .clip(PillShape)
-                            .background(if (!metaBusy && metaInput.isNotBlank()) Pearl else GlassBg)
-                            .then(
-                                if (!metaBusy && metaInput.isNotBlank()) {
-                                    Modifier
-                                } else {
-                                    Modifier.border(0.75.dp, GlassBorder, PillShape)
-                                },
-                            )
-                            .clickable(enabled = !metaBusy && metaInput.isNotBlank()) {
-                                val toAdd = metaInput.trim()
-                                metaInput = ""
-                                model.addMetaSource(toAdd)
-                            }
-                            .padding(horizontal = 18.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = if (metaBusy) "…" else "Add",
-                            color = if (!metaBusy && metaInput.isNotBlank()) PearlInk else Dim,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                        )
-                    }
-                }
-
-                HorizontalDivider(color = Line.copy(alpha = 0.55f))
-
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .toggleable(
-                            value = effectiveP2pOnly,
-                            enabled = !metaBusy && !forcedByPrivate,
-                            role = Role.Switch,
-                            onValueChange = { model.setP2pOnlyMetadata(it) },
-                        ),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("P2P-only metadata", color = Ink, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-                        Hint(
-                            if (forcedByPrivate) {
-                                "Active automatically while Private DHT routing is on. Blocks all clearnet Cinemeta, Metahub, and iTunes lookups."
-                            } else {
-                                "Block all clearnet Cinemeta, Metahub, and iTunes lookups and resolve posters and details strictly from P2P sources."
-                            },
-                        )
-                    }
-                    Switch(
-                        checked = effectiveP2pOnly,
-                        onCheckedChange = null,
-                        enabled = !metaBusy && !forcedByPrivate,
-                        colors = SwitchDefaults.colors(checkedTrackColor = Brand),
-                    )
-                }
-
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .toggleable(
-                            value = metaState.seedFullMetadata,
-                            enabled = !metaBusy,
-                            role = Role.Switch,
-                            onValueChange = { model.setSeedFullMetadata(it) },
-                        ),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("Seed full metadata catalog", color = Ink, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-                        Hint("Keep the full metadata catalog and artwork cached to seed peers. Off by default on mobile so storage stays sparse.")
-                    }
-                    Switch(
-                        checked = metaState.seedFullMetadata,
-                        onCheckedChange = null,
-                        enabled = !metaBusy,
-                        colors = SwitchDefaults.colors(checkedTrackColor = Brand),
-                    )
-                }
-
-                metaError?.let { Text(it, color = Danger, fontSize = 13.sp) }
-                metaMessage?.let { Text(it, color = Accent, fontSize = 13.sp) }
+                )
+                metaError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
+                metaMessage?.let { Text(it, color = Accent, fontSize = 12.5.sp) }
+                HeroPrimaryButton(
+                    text = if (metaBusy) "Adding…" else "Add Metadata Source",
+                    enabled = !metaBusy && metaInput.isNotBlank(),
+                    shape = PillShape,
+                    onClick = {
+                        val toAdd = metaInput.trim()
+                        metaInput = ""
+                        model.addMetaSource(toAdd)
+                    },
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                )
             }
-
-            // Card 3.5 — Streaming Providers & Indexers (Embedded MediaStorm)
-            ExternalStreamingSettingsSection(model = model)
-
-            // Card 3 — Smart Sharing & Imports
-            SettingsGroupCard {
-                Text("Smart Sharing & Imports", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                Hint("Music links auto-detect artist & save as audio. Podcasts follow your preference below.")
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Shared links", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        ShareImportMode.entries.forEach { mode ->
-                            val selected = shareImportMode == mode
-                            Box(
-                                modifier = Modifier
-                                    .clip(PillShape)
-                                    .background(if (selected) Pearl else GlassBg)
-                                    .then(
-                                        if (selected) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
-                                    )
-                                    .clickable { model.setShareImportMode(mode) }
-                                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = mode.label,
-                                    color = if (selected) PearlInk else Dim,
-                                    fontSize = 12.5.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
-                }
-                HorizontalDivider(color = Line.copy(alpha = 0.55f))
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Podcasts & long talks", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        PodcastImportFormat.entries.forEach { format ->
-                            val selected = podcastImportFormat == format
-                            Box(
-                                modifier = Modifier
-                                    .clip(PillShape)
-                                    .background(if (selected) Pearl else GlassBg)
-                                    .then(
-                                        if (selected) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
-                                    )
-                                    .clickable { model.setPodcastImportFormat(format) }
-                                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = format.label,
-                                    color = if (selected) PearlInk else Dim,
-                                    fontSize = 12.5.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Card 4 — Storage & Cache
-            SettingsGroupCard {
-                val choices = listOf(5, 10, 25, 50, 100, 0)
-                val cachedBytes = status?.cachedBytes ?: 0L
-                val usageText = when {
-                    cachedBytes <= 0L -> "No cached files yet"
-                    cacheMaxGb == 0 -> "${formatBytes(cachedBytes)} cached · Unlimited"
-                    else -> "${formatBytes(cachedBytes)} of $cacheMaxGb GB"
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("Storage & Cache", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                    Text(usageText, color = Dim, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-                }
-                if (cacheMaxGb > 0) {
-                    val limitBytes = cacheMaxGb.toLong() * 1_000_000_000L
-                    val progress = (cachedBytes.toFloat() / limitBytes.toFloat()).coerceIn(0f, 1f)
-                    LinearProgressIndicator(
-                        progress = { progress },
-                        color = Pearl,
-                        trackColor = GlassBorder,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(PillShape),
-                    )
-                }
-                Hint("How much playback cache this phone keeps to help the swarm. The title you are watching always keeps a window around the playhead.")
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    choices.forEach { gb ->
-                        val selected = cacheMaxGb == gb
-                        Box(
-                            modifier = Modifier
-                                .clip(PillShape)
-                                .background(if (selected) Pearl else GlassBg)
-                                .then(
-                                    if (selected) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
-                                )
-                                .clickable {
-                                    cacheMaxGb = gb
-                                    model.setCacheLimit(gb)
-                                }
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = if (gb == 0) "Unlimited" else "$gb GB",
-                                color = if (selected) PearlInk else Dim,
-                                fontSize = 12.5.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Card 4 — Playback & MIDI
-            SettingsGroupCard {
-                Text("Playback & MIDI", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                Hint("Choose your own SoundFont 2 (.sf2), up to 256 MiB. Saved immediately on this device.")
-                bankError?.let { Text(it, color = Danger, fontSize = 13.sp) }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(if (bankSelected) Accent else Dim),
-                    )
-                    Text(
-                        text = if (bankSelected) "SoundFont (.sf2) selected" else "No SoundFont selected",
-                        color = if (bankSelected) Accent else Dim,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    HeroGlassButton(
-                        text = if (bankBusy) "Importing…" else "Choose .sf2 file",
-                        enabled = !bankBusy,
-                        shape = PillShape,
-                        onClick = { pickBank.launch(arrayOf("*/*")) },
-                    )
-                    if (bankSelected) {
-                        HeroGlassButton(
-                            text = "Remove",
-                            enabled = !bankBusy,
-                            shape = PillShape,
-                            onClick = model::clearSoundFont,
-                        )
-                    }
-                }
-            }
-
-            // Card 5 — Advanced Network & Engine (collapsible)
-            SettingsGroupCard {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(ControlShape)
-                        .clickable { advanced = !advanced }
-                        .padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Advanced Network & Engine",
-                        color = Ink,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        imageVector = if (advanced) ChevronDownIcon else ChevronRightIcon,
-                        contentDescription = null,
-                        tint = Dim,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                AnimatedVisibility(advanced) {
-                    Column(
-                        modifier = Modifier.padding(top = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                    ) {
-                        Field("Blind relays", "Optional relay keys, for networks where peers cannot connect directly") {
-                            KeyField(relays, singleLine = false) { relays = it }
-                        }
-                        Field("DHT bootstrap", "Optional host:port list for a private DHT. Empty uses the public DHT.") {
-                            KeyField(bootstrap, singleLine = false) { bootstrap = it }
-                        }
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .toggleable(value = lan, role = Role.Switch, onValueChange = { lan = it }),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("Find relays on this network", color = Ink, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                                Switch(checked = lan, onCheckedChange = null, colors = SwitchDefaults.colors(checkedTrackColor = Brand))
-                            }
-                            Hint("Over mDNS, on this device's Wi-Fi or Ethernet, for relays that run with PEARTUBE_LAN_HOST.")
-                        }
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .toggleable(value = privateRouting, role = Role.Switch, onValueChange = { privateRouting = it }),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("Private DHT routing", color = Ink, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                                Switch(checked = privateRouting, onCheckedChange = null, colors = SwitchDefaults.colors(checkedTrackColor = Brand))
-                            }
-                            Hint("Route peer connections over 2-hop encrypted guard circuits. Every peer you connect to must also run with private routing.")
-                        }
-                    }
-                }
-            }
-
-            // Card 6 — Full Relay & Advanced Mode (progressive disclosure)
-            SettingsGroupCard {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(ControlShape)
-                        .clickable { showRelayAdvanced = !showRelayAdvanced }
-                        .padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = "Relay & Advanced Mode",
-                            color = Ink,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = "Global search, channel replication, feeds, P2P metadata seeding",
-                            color = Dim,
-                            fontSize = 12.sp,
-                        )
-                    }
-                    Icon(
-                        imageVector = if (showRelayAdvanced) ChevronDownIcon else ChevronRightIcon,
-                        contentDescription = null,
-                        tint = Dim,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                AnimatedVisibility(showRelayAdvanced) {
-                    Column(
-                        modifier = Modifier.padding(top = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        Hint("Every PearTube device runs the same core node. Turn on only the relay features you want this device to serve.")
-                        RelayToggleItem(
-                            title = "Answer global searches",
-                            hint = "Offer locally verified media when other PearTube peers search.",
-                            checked = relayDraft.globalSearch,
-                            onChange = { relayDraft = relayDraft.copy(globalSearch = it) },
-                        )
-                        RelayToggleItem(
-                            title = "List followed channels in directory",
-                            hint = "Publish followed channels to the shared directory.",
-                            checked = relayDraft.directory,
-                            onChange = { relayDraft = relayDraft.copy(directory = it) },
-                        )
-                        RelayToggleItem(
-                            title = "Mirror & replicate channels",
-                            hint = "Background-seed followed libraries (${relayDraft.replicateMbps} Mbps cap, ${relayDraft.replicateFreeGb} GB min free).",
-                            checked = relayDraft.replicate,
-                            onChange = { relayDraft = relayDraft.copy(replicate = it) },
-                        )
-                        RelayToggleItem(
-                            title = "Auto-rechunk legacy blobs",
-                            hint = "Migrate older shared blob slots to uniform 512 KiB cores.",
-                            checked = relayDraft.rechunk,
-                            onChange = { relayDraft = relayDraft.copy(rechunk = it) },
-                        )
-                        relayMessage?.let { msg ->
-                            Text(msg, color = Accent, fontSize = 12.5.sp)
-                        }
-                        HeroGlassButton(
-                            text = if (relayBusy) "Applying…" else "Apply Relay Settings",
-                            enabled = !relayBusy && apiBase.isNotEmpty(),
-                            shape = PillShape,
-                            onClick = {
-                                relayScope.launch {
-                                    relayBusy = true
-                                    relayMessage = null
-                                    val payload = JSONObject()
-                                        .put("globalSearch", relayDraft.globalSearch)
-                                        .put("directory", relayDraft.directory)
-                                        .put("replicate", relayDraft.replicate)
-                                        .put("rechunk", relayDraft.rechunk)
-                                    LoopbackApi { apiBase }.updateRelaySettings(payload)
-                                        .onSuccess { updated ->
-                                            relayDraft = updated
-                                            relayMessage = if (updated.restartNeeded.isEmpty()) {
-                                                "Relay settings applied live."
-                                            } else {
-                                                "Saved. Reconnect required for: ${updated.restartNeeded.joinToString(", ")}"
-                                            }
-                                        }
-                                        .onFailure { err ->
-                                            relayMessage = err.message ?: "Could not update relay settings."
-                                        }
-                                    relayBusy = false
-                                }
-                            },
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(16.dp))
         }
+
+        SettingsTray.RelaysBootstrap -> {
+            DynamicInstrumentTray(
+                eyebrow = "ADVANCED NETWORK",
+                title = "Relays & Bootstrap",
+                onDismiss = { activeTray = null },
+            ) {
+                Field("Blind relays", "Optional relay keys for networks where peers cannot connect directly.") {
+                    KeyField(relays, singleLine = false) { relays = it }
+                }
+                Field("DHT bootstrap", "Optional host:port list for a private DHT. Empty uses public DHT.") {
+                    KeyField(bootstrap, singleLine = false) { bootstrap = it }
+                }
+                HeroPrimaryButton(
+                    text = "Apply Routing",
+                    shape = PillShape,
+                    onClick = {
+                        saveSettings()
+                        activeTray = null
+                    },
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                )
+            }
+        }
+
+        SettingsTray.RelayMode -> {
+            DynamicInstrumentTray(
+                eyebrow = "NODE SERVICES",
+                title = "Full Relay Mode",
+                onDismiss = { activeTray = null },
+            ) {
+                HardwareToggleLine("Answer global searches", relayDraft.globalSearch, !relayBusy, "Offer locally verified media to peers.") {
+                    relayDraft = relayDraft.copy(globalSearch = it)
+                }
+                HardwareToggleLine("List followed channels in directory", relayDraft.directory, !relayBusy) {
+                    relayDraft = relayDraft.copy(directory = it)
+                }
+                HardwareToggleLine("Mirror & replicate channels", relayDraft.replicate, !relayBusy, "${relayDraft.replicateMbps} Mbps cap · ${relayDraft.replicateFreeGb} GB min free") {
+                    relayDraft = relayDraft.copy(replicate = it)
+                }
+                HardwareToggleLine("Auto-rechunk legacy blobs", relayDraft.rechunk, !relayBusy) {
+                    relayDraft = relayDraft.copy(rechunk = it)
+                }
+                relayMessage?.let { Text(it, color = Accent, fontSize = 12.sp) }
+                HeroPrimaryButton(
+                    text = if (relayBusy) "Applying…" else "Apply Relay Settings",
+                    enabled = !relayBusy && apiBase.isNotEmpty(),
+                    shape = PillShape,
+                    onClick = {
+                        relayScope.launch {
+                            relayBusy = true
+                            relayMessage = null
+                            val payload = JSONObject()
+                                .put("globalSearch", relayDraft.globalSearch)
+                                .put("directory", relayDraft.directory)
+                                .put("replicate", relayDraft.replicate)
+                                .put("rechunk", relayDraft.rechunk)
+                            LoopbackApi { apiBase }.updateRelaySettings(payload)
+                                .onSuccess { updated ->
+                                    relayDraft = updated
+                                    relayMessage = if (updated.restartNeeded.isEmpty()) "Relay settings applied live."
+                                    else "Saved. Reconnect required for: ${updated.restartNeeded.joinToString(", ")}"
+                                }
+                                .onFailure { err -> relayMessage = err.message ?: "Could not update relay settings." }
+                            relayBusy = false
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                )
+            }
+        }
+
+        null -> Unit
     }
 }
 
 @Composable
-private fun RelayToggleItem(
+private fun GroupedTrayRow(
     title: String,
-    hint: String,
-    checked: Boolean,
-    onChange: (Boolean) -> Unit,
+    subtitle: String,
+    statusDot: Color,
+    onClick: () -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .toggleable(value = checked, role = Role.Switch, onValueChange = onChange),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(title, color = Ink, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-            Switch(checked = checked, onCheckedChange = null, colors = SwitchDefaults.colors(checkedTrackColor = Brand))
-        }
-        Hint(hint)
-    }
-}
-
-@Composable
-private fun SettingsGroupCard(
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .border(0.75.dp, GlassBorder, CardShape)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        content = content,
-    )
+            .tactilePress(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(Modifier.size(7.dp).clip(CircleShape).background(statusDot))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, color = Ink, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, color = Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Icon(ChevronRightIcon, null, tint = Dim, modifier = Modifier.size(17.dp))
+    }
 }
 
 @Composable
 private fun Field(label: String, hint: String, input: @Composable () -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        Text(label, color = Ink, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+        Text(label, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
         Hint(hint)
         input()
     }
 }
 
 @Composable
-private fun Hint(text: String) = Text(text, color = Dim, fontSize = 12.5.sp, lineHeight = 17.sp)
+private fun Hint(text: String) = Text(text, color = Dim, fontSize = 12.sp, lineHeight = 16.5.sp)
 
 @Composable
 private fun KeyField(value: String, singleLine: Boolean, onChange: (String) -> Unit) {

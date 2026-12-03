@@ -780,21 +780,39 @@ impl PearTube {
 
     pub fn render_external_settings_card(&self, form: &SettingsForm, cx: &mut Context<Self>) -> Div {
         let ext = &form.external;
-        let summary = match &ext.config {
+        let patch_strip = match &ext.config {
             Some(c) => {
                 let cap = &c.capabilities;
-                let ready_txt = if cap.ready { "Ready" } else { "Built-in P2P + Torrents" };
-                format!(
-                    "{ready_txt} · {} debrid · {} indexers · Usenet {} · Torrent {} · P2P Index {}",
-                    cap.debrid_count,
-                    cap.indexer_count,
-                    if cap.usenet_ready { "on" } else { "off" },
-                    if cap.is_torrent_available() { cap.effective_torrent_mode() } else { "off" },
-                    if cap.p2p_magnet_index { "on" } else { "off" }
-                )
+                let node = |idx: &'static str, label: String, active: bool, led: u32| {
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(99.))
+                        .bg(if active { hsla(0., 0., 1., 0.06) } else { rgb(BG).into() })
+                        .border_1()
+                        .border_color(if active { crate::theme::HAIRLINE_BRIGHT } else { crate::theme::HAIRLINE_SUBTLE })
+                        .child(crate::theme::status_led(if active { led } else { LINE }))
+                        .child(div().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child(idx))
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(if active { rgb(crate::theme::INK) } else { rgb(DIM) }).child(label))
+                };
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(node("01", "Library & P2P".into(), true, ACCENT))
+                    .child(node("02", if cap.p2p_magnet_index { "P2P Index On".into() } else { "P2P Index Off".into() }, cap.p2p_magnet_index, ACCENT))
+                    .child(node("03", format!("{}D · {}I", cap.debrid_count, cap.indexer_count), cap.debrid_count > 0 || cap.indexer_count > 0, BRAND_HOVER))
+                    .child(node(
+                        "04",
+                        if cap.is_torrent_available() { format!("BT {}", cap.effective_torrent_mode()) } else if cap.usenet_ready { "Usenet".into() } else { "Engines Off".into() },
+                        cap.is_torrent_available() || cap.usenet_ready,
+                        ACCENT,
+                    ))
+                    .into_any_element()
             }
-            None if ext.loading => "Loading external provider configuration…".into(),
-            None => "External provider settings load once the local engine is running.".into(),
+            None if ext.loading => div().text_xs().text_color(rgb(DIM)).child("Loading external provider configuration…").into_any_element(),
+            None => div().text_xs().text_color(rgb(DIM)).child("External provider settings load once the local engine is running.").into_any_element(),
         };
 
         card_section(
@@ -806,7 +824,7 @@ impl PearTube {
                 .when_some(ext.notice.clone(), |d, msg| {
                     d.child(div().text_xs().text_color(rgb(ACCENT)).child(msg))
                 })
-                .child(div().text_xs().text_color(rgb(BRAND_HOVER)).child(summary))
+                .child(patch_strip)
                 .child(self.render_debrid_section(ext, cx))
                 .child(self.render_indexers_section(ext, cx))
                 .child(self.render_usenet_section(ext, cx))

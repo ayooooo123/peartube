@@ -254,6 +254,7 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var focusSearchTrigger = 0
+    @Published var searchAutoFocus = false
     @Published var showAdd = false
     @Published var pendingAddURL: String?
     @Published var identifyURLString = ""
@@ -945,6 +946,7 @@ final class AppModel: ObservableObject {
             }
         } else {
             focusSearchTrigger += 1
+            searchAutoFocus = true
         }
     }
 

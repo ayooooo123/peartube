@@ -172,6 +172,10 @@ struct CatalogTitleDetailScreen: View {
     @State private var loading = true
     @State private var loadError: String?
     @State private var selectedSeason: Int?
+    @State private var hideSpoilers = false
+    @State private var showSeasonSheet = false
+    @State private var expandSynopsis = false
+    @State private var atmosphere: PTShowAtmosphere = .defaultValue
 
     private var seasons: [Int] {
         guard let detail else { return [] }
@@ -205,7 +209,7 @@ struct CatalogTitleDetailScreen: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 if loading && detail == nil {
                     HStack(spacing: 10) {
                         ProgressView().tint(PTColor.brand)
@@ -213,7 +217,7 @@ struct CatalogTitleDetailScreen: View {
                             .font(.subheadline)
                             .foregroundStyle(PTColor.dim)
                     }
-                    .padding(.vertical, 28)
+                    .padding(24)
                 } else if let loadError, detail == nil {
                     VStack(alignment: .leading, spacing: 12) {
                         Text(loadError)
@@ -224,88 +228,113 @@ struct CatalogTitleDetailScreen: View {
                         }
                         .buttonStyle(PTQuietButtonStyle(compact: true))
                     }
-                    .padding(.vertical, 16)
+                    .padding(20)
                 } else if let detail {
-                    headerSection(detail)
-                    if !detail.description.isEmpty {
-                        Text(detail.description)
-                            .font(.subheadline)
-                            .foregroundStyle(PTColor.dim)
-                    }
-                    if !detail.cast.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Cast")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(PTColor.dim)
-                            Text(detail.cast.prefix(8).joined(separator: ", "))
-                                .font(.caption)
-                                .foregroundStyle(PTColor.ink)
-                        }
-                    }
+                    screeningRoomHero(detail)
+                    actionDeck(detail)
+                    editorialMetaSection(detail)
                     if detail.isSeries && !detail.episodes.isEmpty {
                         episodesSection(detail)
                     }
                 }
             }
-            .padding(16)
+            .padding(.bottom, 96)
         }
-        .background(PTColor.bg)
-        .navigationTitle(detail?.title ?? "Title")
+        .background(atmosphere.tintedCanvas.ignoresSafeArea())
+        .navigationTitle(detail?.title ?? "")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: "\(imdbId)|\(mediaType)") {
             await loadDetail()
         }
+        .sheet(isPresented: $showSeasonSheet) {
+            if let detail {
+                seasonPickerSheet(detail)
+            }
+        }
     }
 
     @ViewBuilder
-    private func headerSection(_ detail: CatalogTitleDetail) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            PosterView(
-                title: detail.title,
-                year: detail.year.map(String.init),
-                kind: detail.isSeries ? .show : .movie,
-                url: model.discoverImageURL(detail.poster),
-                cornerRadius: 10
-            )
-            .frame(width: 108)
+    private func screeningRoomHero(_ detail: CatalogTitleDetail) -> some View {
+        let heroURL = model.discoverImageURL(detail.backdrop)
+            ?? model.backdropURL(imdb: detail.imdbId)
+            ?? model.discoverImageURL(detail.poster)
+        let logoURL = model.logoURL(imdb: detail.imdbId)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(detail.title)
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(PTColor.ink)
+        ZStack(alignment: .bottomLeading) {
+            if let heroURL {
+                AsyncImage(url: heroURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    default:
+                        LinearGradient(
+                            colors: [atmosphere.ambientGlow, PTColor.bg],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                }
+                .frame(height: 360)
+                .frame(maxWidth: .infinity)
+                .clipped()
+            } else {
+                LinearGradient(
+                    colors: [atmosphere.ambientGlow, PTColor.bg],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 320)
+            }
+
+            // Multi-stop cinema scrim melting smoothly into the OLED canvas
+            LinearGradient(
+                stops: [
+                    .init(color: PTColor.bg.opacity(0.05), location: 0.0),
+                    .init(color: atmosphere.tintedCanvas.opacity(0.35), location: 0.45),
+                    .init(color: atmosphere.tintedCanvas.opacity(0.88), location: 0.80),
+                    .init(color: atmosphere.tintedCanvas, location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            VStack(alignment: .leading, spacing: 8) {
+                ClearLogoView(logoURL: logoURL, title: detail.title)
+                    .frame(maxHeight: 72, alignment: .leading)
 
                 let metaParts = [
                     detail.year.map(String.init),
+                    detail.runtime.isEmpty ? nil : detail.runtime,
                     detail.rating.isEmpty ? nil : "★ \(detail.rating)",
-                    detail.runtime.isEmpty ? nil : detail.runtime
+                    detail.isSeries && !seasons.isEmpty ? plural(seasons.count, "Season", "Seasons") : nil
                 ].compactMap { $0 }
                 if !metaParts.isEmpty {
-                    Text(metaParts.joined(separator: " · "))
-                        .font(.caption)
-                        .foregroundStyle(PTColor.dim)
+                    Text(metaParts.joined(separator: "  ·  "))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(PTColor.ink.opacity(0.82))
                 }
-
-                if !detail.genres.isEmpty {
-                    Text(detail.genres.prefix(4).joined(separator: " · "))
-                        .font(.caption)
-                        .foregroundStyle(PTColor.dim)
-                        .lineLimit(2)
-                }
-
                 if detail.inLibrary {
-                    Label(detail.savedLocally ? "Saved in PearTube" : "In PearTube library", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(PTColor.ok)
-                        .padding(.top, 2)
+                    HStack(spacing: 5) {
+                        Circle().fill(PTColor.ok).frame(width: 6, height: 6)
+                        Text(detail.savedLocally ? "Saved on device" : "In PearTube library")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(PTColor.ok)
+                    }
                 }
             }
-            Spacer(minLength: 0)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 16)
         }
+    }
 
+    @ViewBuilder
+    private func actionDeck(_ detail: CatalogTitleDetail) -> some View {
         let primaryEpisode = detail.isSeries ? (seasonEpisodes.first ?? orderedEpisodes(for: detail).first) : nil
         let allOrdered = detail.isSeries ? orderedEpisodes(for: detail, startingSeason: primaryEpisode?.season) : []
 
-        PTWrapLayout(spacing: 10, rowSpacing: 8) {
+        VStack(spacing: 14) {
             Button {
                 if detail.isSeries, let ep = primaryEpisode, !allOrdered.isEmpty {
                     let items = allOrdered.map { VideoQueueItem.fromCatalogEpisode(detail: detail, episode: $0) }
@@ -335,178 +364,273 @@ struct CatalogTitleDetailScreen: View {
                     }
                 }
             } label: {
-                if model.externalPlayBusy {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text("Finding stream…")
+                HStack(spacing: 8) {
+                    if model.externalPlayBusy {
+                        ProgressView().controlSize(.mini).tint(PTColor.pearlInk)
+                        Text("Starting…")
+                    } else if let ep = primaryEpisode {
+                        Image(systemName: "play.fill")
+                        Text("Play \(ep.code)")
+                    } else {
+                        Image(systemName: "play.fill")
+                        Text("Play")
                     }
-                } else if let ep = primaryEpisode {
-                    Label("Play \(ep.code)", systemImage: "play.fill")
-                } else {
-                    Label("Play", systemImage: "play.fill")
                 }
+                .font(.system(size: 15.5, weight: .bold))
+                .foregroundStyle(PTColor.pearlInk)
+                .frame(maxWidth: .infinity)
+                .frame(height: 48)
+                .background(PTColor.pearl, in: Capsule())
             }
-            .buttonStyle(PTPrimaryButtonStyle())
+            .buttonStyle(PTTactileButtonStyle())
             .disabled(model.externalPlayBusy)
             .accessibilityIdentifier("catalog.detail.play")
 
-            if detail.isSeries && allOrdered.count > 1 {
-                Button {
-                    let items = allOrdered.map { VideoQueueItem.fromCatalogEpisode(detail: detail, episode: $0) }
-                    model.startVideoQueue(items, startIndex: 0, shuffle: true, label: detail.title)
-                } label: {
-                    Label("Shuffle", systemImage: "shuffle")
-                }
-                .buttonStyle(PTQuietButtonStyle())
-                .disabled(model.externalPlayBusy)
-                .accessibilityIdentifier("catalog.detail.shuffle")
-            }
-
-            if !detail.isSeries {
-                Button {
-                    model.enqueueVideo(VideoQueueItem.fromCatalogMovie(detail: detail), playNext: false)
-                } label: {
-                    Label("Add to Queue", systemImage: "text.append")
-                }
-                .buttonStyle(PTQuietButtonStyle())
-                .accessibilityIdentifier("catalog.detail.queue")
-                .contextMenu {
-                    Button("Play Next", systemImage: "text.insert") {
-                        model.enqueueVideo(VideoQueueItem.fromCatalogMovie(detail: detail), playNext: true)
+            // Bare monochrome secondary action strip
+            HStack(spacing: 0) {
+                detailGlyphAction(icon: "globe", label: "Sources", id: "catalog.detail.sources") {
+                    if let ep = primaryEpisode {
+                        model.openExternalSources(
+                            id: ep.id,
+                            imdbId: detail.imdbId,
+                            type: "series",
+                            title: detail.title,
+                            year: detail.year,
+                            season: ep.season,
+                            episode: ep.episode
+                        )
+                    } else {
+                        model.openExternalSources(
+                            id: detail.id,
+                            imdbId: detail.imdbId,
+                            type: detail.isSeries ? "series" : "movie",
+                            title: detail.title,
+                            year: detail.year
+                        )
                     }
-                    Button("Add to Queue", systemImage: "text.append") {
+                }
+
+                if detail.isSeries && allOrdered.count > 1 {
+                    detailGlyphAction(icon: "shuffle", label: "Shuffle", id: "catalog.detail.shuffle") {
+                        let items = allOrdered.map { VideoQueueItem.fromCatalogEpisode(detail: detail, episode: $0) }
+                        model.startVideoQueue(items, startIndex: 0, shuffle: true, label: detail.title)
+                    }
+                } else if !detail.isSeries {
+                    detailGlyphAction(icon: "text.append", label: "Queue", id: "catalog.detail.queue") {
                         model.enqueueVideo(VideoQueueItem.fromCatalogMovie(detail: detail), playNext: false)
                     }
                 }
-            }
 
-            Button {
-                if let ep = primaryEpisode {
-                    model.openExternalSources(
-                        id: ep.id,
-                        imdbId: detail.imdbId,
-                        type: "series",
-                        title: detail.title,
-                        year: detail.year,
-                        season: ep.season,
-                        episode: ep.episode
-                    )
-                } else {
-                    model.openExternalSources(
-                        id: detail.id,
-                        imdbId: detail.imdbId,
-                        type: detail.isSeries ? "series" : "movie",
-                        title: detail.title,
-                        year: detail.year
-                    )
+                detailGlyphAction(icon: "tv", label: "Cast", id: "catalog.detail.cast") {
+                    model.showCast = true
                 }
-            } label: {
-                Label("Sources", systemImage: "list.bullet")
             }
-            .buttonStyle(PTQuietButtonStyle())
-            .accessibilityIdentifier("catalog.detail.sources")
         }
+        .padding(.horizontal, 20)
+        .padding(.top, 4)
+        .padding(.bottom, 18)
+    }
+
+    private func detailGlyphAction(icon: String, label: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(PTColor.ink)
+                Text(label)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(PTColor.dim)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PTTactileButtonStyle())
+        .accessibilityIdentifier(id)
+    }
+
+    @ViewBuilder
+    private func editorialMetaSection(_ detail: CatalogTitleDetail) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !detail.description.isEmpty {
+                Text(detail.description)
+                    .font(.system(size: 14))
+                    .lineSpacing(3.5)
+                    .foregroundStyle(PTColor.ink.opacity(0.84))
+                    .lineLimit(expandSynopsis ? nil : 3)
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            expandSynopsis.toggle()
+                        }
+                    }
+            }
+            if !detail.genres.isEmpty {
+                Text(detail.genres.prefix(4).joined(separator: "  ·  "))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(PTColor.dim)
+            }
+            if !detail.cast.isEmpty {
+                Text("Starring \(detail.cast.prefix(5).joined(separator: ", "))")
+                    .font(.system(size: 12))
+                    .foregroundStyle(PTColor.dim.opacity(0.85))
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 20)
     }
 
     @ViewBuilder
     private func episodesSection(_ detail: CatalogTitleDetail) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PTSectionHeader(title: "Episodes")
-
-            if seasons.count > 1 {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(seasons, id: \.self) { season in
-                            PTChipButton(
-                                title: season == 0 ? "Specials" : "Season \(season)",
-                                selected: activeSeason == season,
-                                identifier: "catalog.season.\(season)"
-                            ) {
-                                selectedSeason = season
-                            }
+        VStack(alignment: .leading, spacing: 14) {
+            // Season selector pill + Spoiler Shield toggle
+            HStack(spacing: 10) {
+                Button {
+                    if seasons.count > 1 { showSeasonSheet = true }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(activeSeason == 0 ? "Specials" : "Season \(activeSeason)")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(PTColor.ink)
+                        Text("· \(seasonEpisodes.count)")
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(PTColor.dim)
+                        if seasons.count > 1 {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(PTColor.pearl)
                         }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(PTColor.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(PTColor.line, lineWidth: 0.75))
                 }
+                .buttonStyle(PTTactileButtonStyle())
+                .accessibilityIdentifier("catalog.season.\(activeSeason)")
+
+                Spacer()
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        hideSpoilers.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(hideSpoilers ? PTColor.pearlInk : PTColor.dim)
+                            .frame(width: 6, height: 6)
+                        Text(hideSpoilers ? "Spoilers hidden" : "Hide spoilers")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(hideSpoilers ? PTColor.pearlInk : PTColor.dim)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(hideSpoilers ? PTColor.pearl : PTColor.surface, in: Capsule())
+                }
+                .buttonStyle(PTTactileButtonStyle())
             }
+            .padding(.horizontal, 20)
+
+            Divider().overlay(PTColor.line.opacity(0.45)).padding(.horizontal, 20)
 
             LazyVStack(spacing: 0) {
-                ForEach(seasonEpisodes) { ep in
-                    let playEpisode = {
-                        let ordered = orderedEpisodes(for: detail, startingSeason: ep.season)
-                        let items = ordered.map { VideoQueueItem.fromCatalogEpisode(detail: detail, episode: $0) }
-                        let startIdx = ordered.firstIndex(of: ep) ?? 0
-                        model.startVideoQueue(items, startIndex: startIdx, shuffle: false, label: detail.title)
+                ForEach(Array(seasonEpisodes.enumerated()), id: \.element.id) { idx, ep in
+                    if idx > 0 {
+                        Divider().overlay(PTColor.line.opacity(0.35)).padding(.horizontal, 20)
                     }
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .top, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text("\(ep.code) · \(ep.title)")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(PTColor.ink)
-                                        .lineLimit(2)
-                                    if ep.inLibrary {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.caption)
-                                            .foregroundStyle(PTColor.ok)
-                                    }
-                                }
-                                if !ep.overview.isEmpty {
-                                    Text(ep.overview)
-                                        .font(.caption)
-                                        .foregroundStyle(PTColor.dim)
-                                        .lineLimit(2)
+                    screeningRoomEpisodeRow(detail: detail, ep: ep)
+                        .padding(.horizontal, 20)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func screeningRoomEpisodeRow(detail: CatalogTitleDetail, ep: CatalogEpisode) -> some View {
+        let shield = hideSpoilers && !ep.inLibrary
+        let playEpisode = {
+            let ordered = orderedEpisodes(for: detail, startingSeason: ep.season)
+            let items = ordered.map { VideoQueueItem.fromCatalogEpisode(detail: detail, episode: $0) }
+            let startIdx = ordered.firstIndex(of: ep) ?? 0
+            model.startVideoQueue(items, startIndex: startIdx, shuffle: false, label: detail.title)
+        }
+        let stillURL = model.discoverImageURL(ep.thumbnail) ?? model.discoverImageURL(detail.backdrop)
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 14) {
+                Button(action: playEpisode) {
+                    ZStack {
+                        if let stillURL {
+                            AsyncImage(url: stillURL) { phase in
+                                switch phase {
+                                case .success(let img):
+                                    img.resizable().aspectRatio(contentMode: .fill)
+                                default:
+                                    PTColor.raised
                                 }
                             }
-                            Spacer(minLength: 4)
+                            .blur(radius: shield ? 14 : 0)
+                        } else {
+                            PTColor.raised
                         }
-
-                        HStack(spacing: 8) {
-                            Button(action: playEpisode) {
-                                Label("Play", systemImage: "play.fill")
+                        PTColor.bg.opacity(0.28)
+                        Circle()
+                            .fill(PTColor.bg.opacity(0.62))
+                            .overlay(Circle().strokeBorder(PTColor.pearl.opacity(0.82), lineWidth: 1))
+                            .frame(width: 34, height: 34)
+                            .overlay(
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(PTColor.pearl)
+                            )
+                        VStack {
+                            Spacer()
+                            HStack {
+                                Text(ep.code)
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(PTColor.ink)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(PTColor.bg.opacity(0.78), in: RoundedRectangle(cornerRadius: 4))
+                                Spacer()
                             }
-                            .buttonStyle(PTPrimaryButtonStyle(compact: true))
-                            .disabled(model.externalPlayBusy)
-                            .accessibilityIdentifier("catalog.episode.play.\(ep.code)")
-
-                            Button {
-                                model.enqueueVideo(VideoQueueItem.fromCatalogEpisode(detail: detail, episode: ep), playNext: false)
-                            } label: {
-                                Label("Queue", systemImage: "text.append")
-                            }
-                            .buttonStyle(PTQuietButtonStyle(compact: true))
-                            .accessibilityLabel("Add \(ep.code) to Queue")
-                            .accessibilityIdentifier("catalog.episode.queue.\(ep.code)")
-
-                            Button {
-                                model.openExternalSources(
-                                    id: ep.id,
-                                    imdbId: detail.imdbId,
-                                    type: "series",
-                                    title: detail.title,
-                                    year: detail.year,
-                                    season: ep.season,
-                                    episode: ep.episode
-                                )
-                            } label: {
-                                Text("Sources")
-                            }
-                            .buttonStyle(PTQuietButtonStyle(compact: true))
-                            .accessibilityIdentifier("catalog.episode.sources.\(ep.code)")
-
-                            Spacer(minLength: 0)
+                            .padding(6)
                         }
                     }
-                    .padding(.vertical, 12)
-                    .contextMenu {
-                        Button("Play", systemImage: "play.fill", action: playEpisode)
-                        Button("Play Next", systemImage: "text.insert") {
-                            model.enqueueVideo(VideoQueueItem.fromCatalogEpisode(detail: detail, episode: ep), playNext: true)
+                    .frame(width: 144, height: 81)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(PTColor.line.opacity(0.55), lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(PTTactileButtonStyle())
+                .disabled(model.externalPlayBusy)
+                .accessibilityIdentifier("catalog.episode.play.\(ep.code)")
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Text("\(ep.episode). \(ep.title)")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(PTColor.ink)
+                            .lineLimit(2)
+                        if ep.inLibrary {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(PTColor.ok)
                         }
-                        Button("Add to Queue", systemImage: "text.append") {
-                            model.enqueueVideo(VideoQueueItem.fromCatalogEpisode(detail: detail, episode: ep), playNext: false)
-                        }
-                        Button("Sources", systemImage: "list.bullet") {
+                    }
+                    let metaLine = [detail.runtime.isEmpty ? nil : detail.runtime, ep.released.prefix(10).isEmpty ? nil : String(ep.released.prefix(10))]
+                        .compactMap { $0 }
+                        .joined(separator: " · ")
+                    if !metaLine.isEmpty {
+                        Text(metaLine)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(PTColor.dim)
+                    }
+                    HStack(spacing: 8) {
+                        Button {
                             model.openExternalSources(
                                 id: ep.id,
                                 imdbId: detail.imdbId,
@@ -516,12 +640,119 @@ struct CatalogTitleDetailScreen: View {
                                 season: ep.season,
                                 episode: ep.episode
                             )
+                        } label: {
+                            Text("Sources")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(PTColor.ink)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(PTColor.surface, in: Capsule())
                         }
+                        .buttonStyle(PTTactileButtonStyle())
+                        .accessibilityIdentifier("catalog.episode.sources.\(ep.code)")
+
+                        Button {
+                            model.enqueueVideo(VideoQueueItem.fromCatalogEpisode(detail: detail, episode: ep), playNext: false)
+                        } label: {
+                            Image(systemName: "text.append")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(PTColor.dim)
+                                .frame(width: 28, height: 26)
+                                .background(PTColor.surface, in: Capsule())
+                        }
+                        .buttonStyle(PTTactileButtonStyle())
+                        .accessibilityLabel("Add \(ep.code) to Queue")
+                        .accessibilityIdentifier("catalog.episode.queue.\(ep.code)")
                     }
-                    PTDivider()
+                    .padding(.top, 2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if !ep.overview.isEmpty {
+                Text(shield ? "Spoiler hidden · Toggle off Hide spoilers to read synopsis" : ep.overview)
+                    .font(.system(size: 12.5))
+                    .lineSpacing(2.5)
+                    .foregroundStyle(shield ? PTColor.dim.opacity(0.6) : PTColor.dim)
+                    .italic(shield)
+                    .lineLimit(3)
+            }
+        }
+        .padding(.vertical, 14)
+        .contextMenu {
+            Button("Play", systemImage: "play.fill", action: playEpisode)
+            Button("Play Next", systemImage: "text.insert") {
+                model.enqueueVideo(VideoQueueItem.fromCatalogEpisode(detail: detail, episode: ep), playNext: true)
+            }
+            Button("Add to Queue", systemImage: "text.append") {
+                model.enqueueVideo(VideoQueueItem.fromCatalogEpisode(detail: detail, episode: ep), playNext: false)
+            }
+            Button("Sources", systemImage: "list.bullet") {
+                model.openExternalSources(
+                    id: ep.id,
+                    imdbId: detail.imdbId,
+                    type: "series",
+                    title: detail.title,
+                    year: detail.year,
+                    season: ep.season,
+                    episode: ep.episode
+                )
+            }
+        }
+    }
+
+    private func seasonPickerSheet(_ detail: CatalogTitleDetail) -> some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 10) {
+                    PTEngravedSectionHeader(
+                        index: "SEASONS",
+                        title: detail.title,
+                        statusText: "\(seasons.count) AVAILABLE",
+                        statusColor: PTColor.pearl
+                    )
+                    ForEach(seasons, id: \.self) { seasonNum in
+                        let eps = detail.episodes.filter { $0.season == seasonNum }
+                        let saved = eps.filter(\.inLibrary).count
+                        let isSel = seasonNum == activeSeason
+                        Button {
+                            selectedSeason = seasonNum
+                            showSeasonSheet = false
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(seasonNum == 0 ? "Specials" : "Season \(seasonNum)")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(isSel ? PTColor.pearlInk : PTColor.ink)
+                                    Text("\(plural(eps.count, "episode", "episodes"))\(saved > 0 ? " · \(saved) in library" : "")")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(isSel ? PTColor.pearlInk.opacity(0.72) : PTColor.dim)
+                                }
+                                Spacer()
+                                if isSel {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundStyle(PTColor.pearlInk)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 14)
+                            .background(isSel ? PTColor.pearl : PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                        }
+                        .buttonStyle(PTTactileButtonStyle())
+                        .accessibilityIdentifier("catalog.season.\(seasonNum)")
+                    }
+                }
+                .padding(18)
+            }
+            .background(PTColor.bg)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showSeasonSheet = false }
                 }
             }
         }
+        .presentationDetents([.medium, .large])
     }
 
     private func loadDetail() async {
@@ -547,12 +778,31 @@ struct ExternalSourcesSheet: View {
     @ObservedObject var model: AppModel
     let target: ExternalSourcesRequest
     @Environment(\.dismiss) private var dismiss
+    @State private var filter: String = "All"
+
+    private let filterOptions = ["All", "Instant", "4K", "1080p", "HDR", "P2P"]
+
+    private func matchesFilter(_ c: ExternalStreamCandidate) -> Bool {
+        let low = "\(c.title) \(c.resolution) \(c.quality) \(c.badges.joined(separator: " "))".lowercased()
+        switch filter {
+        case "Instant": return c.cached || c.kind == "direct"
+        case "4K": return low.contains("2160") || low.contains("4k") || low.contains("uhd")
+        case "1080p": return low.contains("1080")
+        case "HDR": return low.contains("hdr") || low.contains("dolby vision") || low.contains("dv")
+        case "P2P": return c.sourceKind == "p2p-magnet" || c.providerType.lowercased() == "torrent"
+        default: return true
+        }
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     VStack(alignment: .leading, spacing: 4) {
+                        Text("VIEWING EDITIONS")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .tracking(1.1)
+                            .foregroundStyle(PTColor.dim)
                         Text(target.title)
                             .font(.title3.weight(.bold))
                             .foregroundStyle(PTColor.ink)
@@ -606,20 +856,35 @@ struct ExternalSourcesSheet: View {
                             .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.warn.opacity(0.4), lineWidth: 1))
                         }
 
-                        if res.counts.peartube > 0 || res.counts.p2pMagnets > 0 || res.counts.externalIndexers > 0 {
-                            Text("\(plural(res.counts.peartube, "PearTube hit", "PearTube hits")) · \(plural(res.counts.p2pMagnets, "P2P magnet", "P2P magnets")) · \(plural(res.counts.externalIndexers, "indexer release", "indexer releases"))")
-                                .font(.caption)
-                                .foregroundStyle(PTColor.dim)
-                        }
-
                         if !res.peartube.library.isEmpty || !res.peartube.global.isEmpty {
                             peartubeHitsSection(res.peartube)
+                        }
+
+                        if !res.candidates.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 7) {
+                                    ForEach(filterOptions, id: \.self) { opt in
+                                        let sel = filter == opt
+                                        Button {
+                                            filter = opt
+                                        } label: {
+                                            Text(opt)
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundStyle(sel ? PTColor.pearlInk : PTColor.dim)
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6)
+                                                .background(sel ? PTColor.pearl : PTColor.surface, in: Capsule())
+                                        }
+                                        .buttonStyle(PTTactileButtonStyle())
+                                    }
+                                }
+                            }
                         }
 
                         externalCandidatesSection(res)
                     }
                 }
-                .padding(16)
+                .padding(18)
             }
             .background(PTColor.bg)
             .navigationTitle("Sources")
@@ -731,14 +996,24 @@ struct ExternalSourcesSheet: View {
                 }
                 .padding(.vertical, 6)
             } else {
-                ForEach(res.candidates) { candidate in
-                    ExternalCandidateCardView(
-                        candidate: candidate,
-                        homeRelayConfigured: res.homeRelayConfigured,
-                        meta: target,
-                        model: model,
-                        identifierPrefix: "external.candidate"
-                    )
+                let visible = res.candidates.filter(matchesFilter)
+                let recommendedId = visible.first(where: { !$0.rejected && ($0.cached || $0.kind == "direct") })?.id
+                if visible.isEmpty {
+                    Text("No releases match \"\(filter)\".")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                        .padding(.vertical, 8)
+                } else {
+                    ForEach(visible) { candidate in
+                        ExternalCandidateCardView(
+                            candidate: candidate,
+                            homeRelayConfigured: res.homeRelayConfigured,
+                            meta: target,
+                            model: model,
+                            identifierPrefix: "external.candidate",
+                            recommended: candidate.id == recommendedId
+                        )
+                    }
                 }
             }
         }
@@ -761,6 +1036,7 @@ struct ExternalCandidateCardView: View {
     let meta: ExternalSourcesRequest
     @ObservedObject var model: AppModel
     var identifierPrefix: String = "external.candidate"
+    var recommended: Bool = false
 
     private var hasActiveDebrid: Bool {
         model.externalConfig.debrid.contains { $0.enabled && $0.hasApiKey }
@@ -770,74 +1046,143 @@ struct ExternalCandidateCardView: View {
         homeRelayConfigured && (candidate.providerType.lowercased() != "torrent" || candidate.cached || hasActiveDebrid)
     }
 
-    private var extraResolutionBadge: String? {
-        let val = !candidate.resolution.isEmpty ? candidate.resolution : candidate.quality
-        guard !val.isEmpty else { return nil }
-        let alreadyListed = candidate.badges.contains { $0.caseInsensitiveCompare(val) == .orderedSame }
-        return alreadyListed ? nil : val
+    private var resShort: String {
+        let low = "\(candidate.resolution) \(candidate.quality) \(candidate.title)".lowercased()
+        if low.contains("2160") || low.contains("4k") || low.contains("uhd") { return "4K" }
+        if low.contains("1080") { return "1080p" }
+        if low.contains("720") { return "720p" }
+        if low.contains("480") { return "480p" }
+        return candidate.sourceKind == "p2p-magnet" ? "P2P" : "HD"
+    }
+
+    private var hdrTag: String? {
+        let low = "\(candidate.badges.joined(separator: " ")) \(candidate.title)".lowercased()
+        if low.contains("dolby vision") || low.contains("dovi") || low.contains(".dv.") { return "DV" }
+        if low.contains("hdr10+") { return "HDR+" }
+        if low.contains("hdr") { return "HDR" }
+        return nil
+    }
+
+    private var editionHeadline: String {
+        let low = "\(candidate.badges.joined(separator: " ")) \(candidate.title)".lowercased()
+        var parts: [String] = []
+        if low.contains("remux") { parts.append("Remux") }
+        else if low.contains("bluray") || low.contains("blu-ray") { parts.append("Blu-Ray") }
+        else if low.contains("web-dl") || low.contains("webdl") { parts.append("WEB-DL") }
+        else if low.contains("webrip") { parts.append("WEBRip") }
+        if low.contains("atmos") { parts.append("Atmos") }
+        else if low.contains("truehd") { parts.append("TrueHD") }
+        else if low.contains("ddp") || low.contains("eac3") { parts.append("DDP 5.1") }
+        else if low.contains("dts") { parts.append("DTS") }
+        if parts.isEmpty {
+            return candidate.badges.prefix(2).joined(separator: " · ").isEmpty
+                ? (candidate.cached ? "Instant Stream" : "Release")
+                : candidate.badges.prefix(2).joined(separator: " · ")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var deliverySignal: (String, Color) {
+        if candidate.rejected { return ("Filtered", PTColor.dim) }
+        if candidate.cached {
+            let prov = candidate.cachedProviders.first ?? ""
+            return (prov.isEmpty ? "Instant" : "Instant · \(prov)", PTColor.ok)
+        }
+        if candidate.kind == "direct" { return ("Direct", PTColor.ok) }
+        if candidate.sourceKind == "p2p-magnet" {
+            return (candidate.relays > 0 ? "\(candidate.relays) relays" : "PearTube P2P", PTColor.brandHover)
+        }
+        if candidate.kind == "nzb" { return ("Usenet", PTColor.brandHover) }
+        if candidate.seeders > 0 { return ("\(candidate.seeders) peers", PTColor.dim) }
+        return ("Stream", PTColor.dim)
     }
 
     var body: some View {
         let stateKey = "ext:\(candidate.id)"
         let saveState = model.saveStates[stateKey] ?? .idle
+        let delivery = deliverySignal
 
-        VStack(alignment: .leading, spacing: 9) {
-            PTWrapLayout(spacing: 6, rowSpacing: 6) {
-                if candidate.cached {
-                    badgePill("Cached", foreground: PTColor.bg, background: PTColor.ok)
-                }
-                if candidate.sourceKind == "p2p-magnet" {
-                    badgePill("PearTube P2P", foreground: PTColor.brandRing, background: PTColor.brand.opacity(0.22))
-                }
-                if candidate.kind == "nzb" {
-                    badgePill("Usenet", foreground: PTColor.brandRing, background: PTColor.brand.opacity(0.20))
-                } else if candidate.kind == "direct" {
-                    badgePill("Direct", foreground: PTColor.brandRing, background: PTColor.brand.opacity(0.20))
-                }
-                if let resBadge = extraResolutionBadge {
-                    badgePill(resBadge, foreground: PTColor.ink, background: PTColor.raised)
-                }
-                ForEach(candidate.badges, id: \.self) { badge in
-                    badgePill(badge, foreground: PTColor.ink, background: PTColor.raised)
-                }
+        VStack(alignment: .leading, spacing: 10) {
+            if recommended {
+                Text("RECOMMENDED EDITION")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .tracking(1.0)
+                    .foregroundStyle(PTColor.ok)
             }
 
-            Text(candidate.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(candidate.rejected ? PTColor.dim : PTColor.ink)
-                .lineLimit(3)
+            HStack(spacing: 12) {
+                // Engraved 54x54pt architectural quality pillar
+                VStack(spacing: 2) {
+                    Text(resShort)
+                        .font(.system(size: resShort.count <= 2 ? 15 : 12, weight: .bold, design: .monospaced))
+                        .foregroundStyle(candidate.rejected ? PTColor.dim : PTColor.ink)
+                    if let hdr = hdrTag {
+                        Text(hdr)
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(PTColor.warn)
+                    }
+                }
+                .frame(width: 54, height: 54)
+                .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(resShort == "4K" ? PTColor.pearl.opacity(0.3) : PTColor.line, lineWidth: 0.75)
+                )
 
-            let metaLine = candidateMetaLine(candidate)
-            if !metaLine.isEmpty {
-                Text(metaLine)
-                    .font(.caption)
-                    .foregroundStyle(PTColor.dim)
-                    .lineLimit(2)
-            }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(editionHeadline)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(candidate.rejected ? PTColor.dim : PTColor.ink)
+                        .lineLimit(1)
 
-            if candidate.rejected && !candidate.rejectedReason.isEmpty {
-                Text("Filtered: \(candidate.rejectedReason)")
-                    .font(.caption2)
-                    .foregroundStyle(PTColor.warn)
-            }
+                    HStack(spacing: 6) {
+                        Circle().fill(delivery.1).frame(width: 5, height: 5)
+                        Text(delivery.0)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(delivery.1)
+                            .lineLimit(1)
+                        if candidate.sizeBytes > 0 {
+                            Text("· \(bytes(candidate.sizeBytes))")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(PTColor.dim)
+                                .lineLimit(1)
+                        }
+                    }
 
-            HStack(spacing: 8) {
+                    Text(candidate.title)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(PTColor.dim.opacity(0.72))
+                        .lineLimit(1)
+
+                    if candidate.rejected && !candidate.rejectedReason.isEmpty {
+                        Text("Filtered: \(candidate.rejectedReason)")
+                            .font(.caption2)
+                            .foregroundStyle(PTColor.warn)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
                 Button {
                     Task { await model.playExternalCandidate(candidate, meta: meta) }
                 } label: {
-                    if model.externalPlayBusy {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text("Opening…")
+                    ZStack {
+                        Circle().fill(recommended ? PTColor.pearl : PTColor.raised)
+                        if model.externalPlayBusy {
+                            ProgressView().controlSize(.mini).tint(recommended ? PTColor.pearlInk : PTColor.pearl)
+                        } else {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundStyle(recommended ? PTColor.pearlInk : PTColor.pearl)
                         }
-                    } else {
-                        Label("Play", systemImage: "play.fill")
                     }
+                    .frame(width: 36, height: 36)
                 }
-                .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                .buttonStyle(PTTactileButtonStyle())
                 .disabled(model.externalPlayBusy)
                 .accessibilityIdentifier("\(identifierPrefix).play.\(candidate.id)")
+            }
 
+            HStack(spacing: 8) {
                 if canRelaySave {
                     Menu {
                         Button("Save to Home Relay", systemImage: "server.rack") {
@@ -847,13 +1192,12 @@ struct ExternalCandidateCardView: View {
                             Task { await model.saveExternalCandidate(candidate, meta: meta, target: "local") }
                         }
                     } label: {
-                        candidateSaveLabel(defaultTitle: "Save to Home Relay", state: saveState)
-                            .font(.subheadline.weight(.medium))
+                        candidateSaveLabel(defaultTitle: "Save to Relay", state: saveState)
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(PTColor.ink)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                            .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(PTColor.raised, in: Capsule())
                     }
                     .disabled(saveState == .saving)
                     .accessibilityIdentifier("\(identifierPrefix).save.\(candidate.id)")
@@ -861,13 +1205,22 @@ struct ExternalCandidateCardView: View {
                     Button {
                         Task { await model.saveExternalCandidate(candidate, meta: meta, target: "local") }
                     } label: {
-                        candidateSaveLabel(defaultTitle: "Save to PearTube", state: saveState)
+                        candidateSaveLabel(defaultTitle: "Save", state: saveState)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PTColor.ink)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(PTColor.raised, in: Capsule())
                     }
-                    .buttonStyle(PTQuietButtonStyle(compact: true))
+                    .buttonStyle(PTTactileButtonStyle())
                     .disabled(saveState == .saving)
                     .accessibilityIdentifier("\(identifierPrefix).save.\(candidate.id)")
                 }
-
+                if let idx = candidate.indexers.first, !idx.isEmpty {
+                    Text(idx)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(PTColor.dim)
+                }
                 Spacer(minLength: 0)
             }
 
@@ -877,13 +1230,19 @@ struct ExternalCandidateCardView: View {
                     .foregroundStyle(PTColor.bad)
             }
         }
-        .padding(12)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+        .padding(13)
+        .background(recommended ? PTColor.raised : PTColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(alignment: .leading) {
+            if recommended {
+                Rectangle().fill(PTColor.ok).frame(width: 3)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: PTRadius.card)
-                .strokeBorder(candidate.cached ? PTColor.ok.opacity(0.40) : PTColor.line, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(recommended ? PTColor.pearl.opacity(0.32) : PTColor.line.opacity(0.6), lineWidth: 0.75)
         )
-        .opacity(candidate.rejected ? 0.72 : 1.0)
+        .opacity(candidate.rejected ? 0.68 : 1.0)
     }
 
     @ViewBuilder
@@ -932,6 +1291,9 @@ struct ExternalProvidersSettingsSection: View {
     @State private var showAddDebrid = false
     @State private var showAddIndexer = false
     @State private var showAddUsenet = false
+    @State private var showUsenetPanel = false
+    @State private var selectedDebridAction: DebridProviderConfig?
+    @State private var selectedIndexerAction: IndexerConfig?
     @State private var testFeedback: [String: ExternalTestResult] = [:]
     @State private var testingKeys: Set<String> = []
 
@@ -992,258 +1354,512 @@ struct ExternalProvidersSettingsSection: View {
     }
 
     var body: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Label(
-                        "External Streaming",
-                        systemImage: cfg.capabilities.ready ? "checkmark.circle.fill" : "play.tv"
-                    )
-                    Spacer()
-                    Text(cfg.capabilities.ready ? "Ready" : "Not configured")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(cfg.capabilities.ready ? PTColor.ok : PTColor.dim)
+        VStack(alignment: .leading, spacing: 26) {
+            if let msg = model.externalConfigMessage, !msg.isEmpty {
+                Text(msg)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(PTColor.ok)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PTColor.ok.opacity(0.12), in: RoundedRectangle(cornerRadius: PTRadius.control))
+            }
+            if let err = model.externalConfigError, !err.isEmpty {
+                Text(err)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(PTColor.bad)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PTColor.bad.opacity(0.14), in: RoundedRectangle(cornerRadius: PTRadius.control))
+            }
+
+            // 01 · DEBRID (Calm 1-card prompt when empty -> Illuminated Rack Modules + Header Add when populated)
+            VStack(alignment: .leading, spacing: 12) {
+                PTEngravedSectionHeader(
+                    index: "01",
+                    title: "Debrid",
+                    statusText: cfg.debrid.isEmpty ? nil : "\(cfg.debrid.count) ACTIVE",
+                    statusColor: PTColor.ok
+                ) {
+                    if !cfg.debrid.isEmpty {
+                        Button("+ Add") { showAddDebrid = true }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(PTColor.ink)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(PTColor.raised, in: Capsule())
+                            .disabled(model.externalConfigBusy)
+                            .accessibilityIdentifier("settings.external.addDebrid")
+                    }
                 }
-                Text("BitTorrent: \(torrentModeLabel) · P2P Magnets: \(cfg.capabilities.p2pMagnetIndex ? "Active" : "Off")")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+
+                if cfg.debrid.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Connect a Debrid Service")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(PTColor.ink)
+                            Text("Instant 4K cached playback via Real-Debrid, TorBox, AllDebrid, and more.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(PTColor.dim)
+                        }
+                        Button {
+                            showAddDebrid = true
+                        } label: {
+                            Label("Connect Service", systemImage: "plus")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(PTColor.pearlInk)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 42)
+                                .background(PTColor.pearl, in: Capsule())
+                        }
+                        .buttonStyle(PTTactileButtonStyle())
+                        .disabled(model.externalConfigBusy)
+                        .accessibilityIdentifier("settings.external.addDebrid")
+                    }
+                    .padding(16)
+                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                } else {
+                    VStack(spacing: 10) {
+                        ForEach(Array(cfg.debrid.enumerated()), id: \.element.id) { idx, provider in
+                            let key = "debrid:\(provider.id)"
+                            let res = testFeedback[key]
+                            PTActiveRackModule(
+                                index: idx,
+                                code: ptDebridMonogram(provider.type),
+                                accent: ptDebridAccent(provider.type),
+                                title: provider.name,
+                                monoDetail: "\(provider.kindLabel)\(provider.apiKeyPreview.isEmpty ? "" : " · \(provider.apiKeyPreview)")",
+                                testDetail: res?.detail,
+                                testOk: res?.ok,
+                                testing: testingKeys.contains(key),
+                                onTest: { Task { await runTest(key: key, kind: "debrid", id: provider.id) } },
+                                onConfigure: { selectedDebridAction = provider }
+                            )
+                            .contextMenu {
+                                Button("Test Connection", systemImage: "arrow.clockwise") {
+                                    Task { await runTest(key: key, kind: "debrid", id: provider.id) }
+                                }
+                                Button("Remove \(provider.name)", systemImage: "trash", role: .destructive) {
+                                    Task { await removeDebrid(provider.id) }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             .accessibilityIdentifier("settings.external.status")
 
-            if let msg = model.externalConfigMessage, !msg.isEmpty {
-                Text(msg).font(.caption).foregroundStyle(PTColor.ok)
-            }
-            if let err = model.externalConfigError, !err.isEmpty {
-                Text(err).font(.caption).foregroundStyle(PTColor.bad)
-            }
-
-            // Debrid providers
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Debrid Providers")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(PTColor.dim)
-                if cfg.debrid.isEmpty {
-                    Text("No debrid accounts added yet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            ForEach(cfg.debrid) { provider in
-                debridRow(provider)
-            }
-            Button {
-                showAddDebrid = true
-            } label: {
-                Label("Add Debrid Provider", systemImage: "plus.circle")
-            }
-            .disabled(model.externalConfigBusy)
-            .accessibilityIdentifier("settings.external.addDebrid")
-
-            // Indexers
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Indexers")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(PTColor.dim)
-                if cfg.indexers.isEmpty {
-                    Text("Add a Stremio addon, Torznab, Newznab, Zilean, or Nyaa indexer.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            ForEach(cfg.indexers) { indexer in
-                indexerRow(indexer)
-            }
-            Button {
-                showAddIndexer = true
-            } label: {
-                Label("Add Indexer", systemImage: "plus.circle")
-            }
-            .disabled(model.externalConfigBusy)
-            .accessibilityIdentifier("settings.external.addIndexer")
-
-            // Usenet NNTP servers & HTTP bridge
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Usenet (NNTP & Bridge)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(PTColor.dim)
-            }
-            ForEach(cfg.usenet.servers) { server in
-                usenetRow(server)
-            }
-            Button {
-                showAddUsenet = true
-            } label: {
-                Label("Add Usenet NNTP Server", systemImage: "plus.circle")
-            }
-            .disabled(model.externalConfigBusy)
-            .accessibilityIdentifier("settings.external.addUsenet")
-
-            Toggle("Usenet HTTP Bridge", isOn: $bridgeEnabled)
-                .accessibilityIdentifier("settings.external.usenetBridge.enabled")
-            if bridgeEnabled {
-                Picker("Bridge Type", selection: $bridgeType) {
-                    ForEach(UsenetBridgeKind.allCases) { kind in
-                        Text(kind.label).tag(kind)
+            // 02 · INDEXERS
+            VStack(alignment: .leading, spacing: 12) {
+                PTEngravedSectionHeader(
+                    index: "02",
+                    title: "Indexers",
+                    statusText: cfg.indexers.isEmpty ? "P2P" : "\(cfg.indexers.count) + P2P",
+                    statusColor: PTColor.ok
+                ) {
+                    if !cfg.indexers.isEmpty {
+                        Button("+ Add") { showAddIndexer = true }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(PTColor.ink)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(PTColor.raised, in: Capsule())
+                            .disabled(model.externalConfigBusy)
+                            .accessibilityIdentifier("settings.external.addIndexer")
                     }
                 }
-                TextField("Bridge URL (http(s)://…)", text: $bridgeUrl)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                SecureField(cfg.usenet.bridge.hasApiKey ? "API key (saved: \(cfg.usenet.bridge.apiKeyPreview))" : "API key (optional)", text: $bridgeApiKey)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button("Save Usenet Bridge") {
-                    Task { await saveUsenetBridge() }
-                }
-                .disabled(model.externalConfigBusy)
-            }
 
-            // Embedded BitTorrent engine
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("Embedded BitTorrent Engine", isOn: $torrentEnabled)
-                    .accessibilityIdentifier("settings.external.torrent.enabled")
-                Text(torrentStatusSummary)
-                    .font(.caption2)
-                    .foregroundStyle(cfg.capabilities.torrent.available ? PTColor.ok : .secondary)
-                    .accessibilityIdentifier("settings.external.torrent.status")
-            }
-
-            DisclosureGroup("BitTorrent Options & Limits", isExpanded: $showTorrentAdvanced) {
-                HStack {
-                    Text("Cache ceiling (MB)")
-                    Spacer()
-                    TextField("512", text: $torrentCacheMaxMb)
-                        .keyboardType(.numberPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 90)
-                        .accessibilityIdentifier("settings.external.torrent.cacheMaxMb")
-                }
-                Stepper("Max connections: \(torrentMaxConnections)", value: $torrentMaxConnections, in: 8...256, step: 8)
-                    .accessibilityIdentifier("settings.external.torrent.maxConnections")
-                Toggle("Seed while streaming & cached", isOn: $torrentSeedingEnabled)
-                    .accessibilityIdentifier("settings.external.torrent.seedingEnabled")
-                HStack {
-                    Text("Max upload KB/s (0 = unlimited)")
-                    Spacer()
-                    TextField("0", text: $torrentMaxUploadKbps)
-                        .keyboardType(.numberPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 90)
-                        .accessibilityIdentifier("settings.external.torrent.maxUploadKbps")
-                }
-                HStack {
-                    Text("Seed ratio limit (0 = unlimited)")
-                    Spacer()
-                    TextField("1.0", text: $torrentSeedRatioLimit)
-                        .keyboardType(.decimalPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 90)
-                        .accessibilityIdentifier("settings.external.torrent.seedRatioLimit")
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Toggle("BitTorrent DHT", isOn: $torrentDhtEnabled)
-                        .disabled(isPrivateRouting)
-                        .accessibilityIdentifier("settings.external.torrent.dhtEnabled")
-                    if isPrivateRouting {
-                        Text("DHT is disabled while Private Routing is active.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                TextField("Remote HTTP fallback URL (optional)", text: $torrentEngineUrl)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .accessibilityIdentifier("settings.external.torrent.url")
-            }
-            .accessibilityIdentifier("settings.external.torrent.advanced")
-
-            HStack(spacing: 12) {
-                Button("Save BitTorrent") {
-                    Task { await saveTorrentConfig() }
-                }
-                .disabled(model.externalConfigBusy)
-                .accessibilityIdentifier("settings.external.torrent.save")
-                Spacer()
-                testButton(
-                    key: "torrent",
-                    kind: "torrent",
-                    config: [
-                        "enabled": torrentEnabled,
-                        "engineUrl": torrentEngineUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ]
-                )
-            }
-            testResultLine("torrent")
-
-            // Home Relay handoff
-            Toggle("Home Relay Handoff", isOn: $homeRelayEnabled)
-                .accessibilityIdentifier("settings.external.homeRelay.enabled")
-            if homeRelayEnabled || !homeRelayUrl.isEmpty {
-                TextField("Home Relay URL (http(s)://…)", text: $homeRelayUrl)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .accessibilityIdentifier("settings.external.homeRelay.url")
-                SecureField(cfg.homeRelay.hasApiToken ? "Bearer token (saved: \(cfg.homeRelay.apiTokenPreview))" : "Owner bearer token (optional)", text: $homeRelayToken)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .accessibilityIdentifier("settings.external.homeRelay.token")
                 HStack(spacing: 12) {
-                    Button("Save Home Relay") {
-                        Task { await saveHomeRelayConfig() }
+                    PTProviderMonogramBadge(code: "P2P", tint: isPrivateRouting ? PTColor.warn : PTColor.ok)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("PearTube P2P Index")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(PTColor.ink)
+                        Text(isPrivateRouting ? "Paused by 2-Hop Interlock" : "Built-in swarm magnet index")
+                            .font(.system(size: 12))
+                            .foregroundStyle(isPrivateRouting ? PTColor.warn : PTColor.dim)
+                            .accessibilityIdentifier("settings.external.p2pMagnetIndex.status")
                     }
-                    .disabled(model.externalConfigBusy)
-                    Spacer()
-                    testButton(key: "homeRelay", kind: "homeRelay", config: homeRelayTestConfig())
-                }
-                testResultLine("homeRelay")
-            }
-
-            // Ranking & Max Resolution
-            Picker("Max Resolution", selection: $maxResolution) {
-                ForEach(ExternalResolutionCeiling.allCases) { res in
-                    Text(res.label).tag(res)
-                }
-            }
-            .accessibilityIdentifier("settings.external.maxResolution")
-            .onChange(of: maxResolution) { _, _ in
-                Task { await saveRankingConfig() }
-            }
-
-            Toggle("Prefer Cached Releases", isOn: $preferCached)
-                .onChange(of: preferCached) { _, _ in Task { await saveRankingConfig() } }
-            Toggle("Prefer HDR / Dolby Vision", isOn: $preferHdr)
-                .onChange(of: preferHdr) { _, _ in Task { await saveRankingConfig() } }
-            Toggle("Exclude CAM / TS Releases", isOn: $excludeCam)
-                .onChange(of: excludeCam) { _, _ in Task { await saveRankingConfig() } }
-            VStack(alignment: .leading, spacing: 3) {
-                Toggle("Share P2P Magnet Index", isOn: $shareMagnetIndex)
-                    .disabled(isPrivateRouting)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    PTHardwareSwitch(
+                        isOn: Binding(
+                            get: { isPrivateRouting ? false : shareMagnetIndex },
+                            set: { next in
+                                shareMagnetIndex = next
+                                guard !isPrivateRouting, next != cfg.shareMagnetIndex else { return }
+                                Task { _ = await model.updateExternalConfig(["shareMagnetIndex": next]) }
+                            }
+                        ),
+                        disabled: model.externalConfigBusy || isPrivateRouting
+                    )
                     .accessibilityIdentifier("settings.external.shareMagnetIndex")
-                    .onChange(of: shareMagnetIndex) { _, next in
-                        guard !isPrivateRouting, next != cfg.shareMagnetIndex else { return }
-                        Task { _ = await model.updateExternalConfig(["shareMagnetIndex": next]) }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+
+                if cfg.indexers.isEmpty {
+                    Button {
+                        showAddIndexer = true
+                    } label: {
+                        Label("Add Indexer", systemImage: "plus")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(PTColor.ink)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                            .background(PTColor.surface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
                     }
-                Text(
-                    isPrivateRouting
-                    ? "P2P magnet index sharing is disabled while Private Routing is active."
-                    : (cfg.capabilities.p2pMagnetIndex
-                       ? "Active — sharing and discovering public magnet records across PearTube peers."
-                       : "Off — magnet lookups stay local unless an external indexer is queried.")
-                )
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("settings.external.p2pMagnetIndex.status")
+                    .buttonStyle(PTTactileButtonStyle())
+                    .disabled(model.externalConfigBusy)
+                    .accessibilityIdentifier("settings.external.addIndexer")
+                } else {
+                    VStack(spacing: 10) {
+                        ForEach(Array(cfg.indexers.enumerated()), id: \.element.id) { idx, indexer in
+                            let key = "indexer:\(indexer.id)"
+                            let res = testFeedback[key]
+                            PTActiveRackModule(
+                                index: idx,
+                                code: ptIndexerMonogram(indexer.type),
+                                accent: ptIndexerAccent(indexer.type),
+                                title: indexer.name,
+                                monoDetail: indexer.url.isEmpty ? indexer.kindLabel : indexer.url,
+                                testDetail: res?.detail,
+                                testOk: res?.ok,
+                                testing: testingKeys.contains(key),
+                                onTest: { Task { await runTest(key: key, kind: "indexer", id: indexer.id) } },
+                                onConfigure: { selectedIndexerAction = indexer }
+                            )
+                            .contextMenu {
+                                Button("Test Indexer", systemImage: "arrow.clockwise") {
+                                    Task { await runTest(key: key, kind: "indexer", id: indexer.id) }
+                                }
+                                Button("Remove \(indexer.name)", systemImage: "trash", role: .destructive) {
+                                    Task { await removeIndexer(indexer.id) }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
-            Toggle("Allow external calls with Private Routing", isOn: $allowExternalOverClearnet)
-                .onChange(of: allowExternalOverClearnet) { _, next in
-                    guard next != cfg.allowExternalOverClearnet else { return }
-                    Task { _ = await model.updateExternalConfig(["allowExternalOverClearnet": next]) }
+            // 03 · ENGINES & HANDOFF
+            VStack(alignment: .leading, spacing: 12) {
+                PTEngravedSectionHeader(
+                    index: "03",
+                    title: "Engines & Handoff",
+                    statusText: cfg.capabilities.torrent.available ? "READY" : "STANDBY",
+                    statusColor: cfg.capabilities.torrent.available ? PTColor.ok : PTColor.dim
+                )
+
+                HStack(spacing: 10) {
+                    // BitTorrent Hardware Tile
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            PTProviderMonogramBadge(code: "BT", tint: cfg.capabilities.torrent.available ? PTColor.ok : PTColor.dim, size: 32)
+                            Spacer()
+                            PTHardwareSwitch(
+                                isOn: Binding(
+                                    get: { torrentEnabled },
+                                    set: { next in
+                                        torrentEnabled = next
+                                        Task { await saveTorrentConfig() }
+                                    }
+                                ),
+                                disabled: model.externalConfigBusy,
+                                activeColor: PTColor.ok
+                            )
+                            .accessibilityIdentifier("settings.external.torrent.enabled")
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("BitTorrent")
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(PTColor.ink)
+                            Text("\(cfg.capabilities.torrent.activeTorrents) active · \(torrentCacheMaxMb)M")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(cfg.capabilities.torrent.available ? PTColor.ok : PTColor.dim)
+                                .accessibilityIdentifier("settings.external.torrent.status")
+                            Button(showTorrentAdvanced ? "Hide tuning" : "Tune ›") {
+                                withAnimation(.easeInOut(duration: 0.2)) { showTorrentAdvanced.toggle() }
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(PTColor.dim)
+                            .accessibilityIdentifier("settings.external.torrent.advanced")
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+
+                    // Usenet Hardware Tile
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            PTProviderMonogramBadge(code: "NZB", tint: (!cfg.usenet.servers.isEmpty || bridgeEnabled) ? PTColor.brandHover : PTColor.dim, size: 32)
+                            Spacer()
+                            Button("+ Add") {
+                                showAddUsenet = true
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(PTColor.ink)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(PTColor.raised, in: Capsule())
+                            .disabled(model.externalConfigBusy)
+                            .accessibilityIdentifier("settings.external.addUsenet")
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Usenet")
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(PTColor.ink)
+                            Text(cfg.usenet.servers.isEmpty ? (bridgeEnabled ? bridgeType.label : "Off") : "\(cfg.usenet.servers.count) NNTP\(bridgeEnabled ? " + Bridge" : "")")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle((!cfg.usenet.servers.isEmpty || bridgeEnabled) ? PTColor.brandHover : PTColor.dim)
+                            Button(showUsenetPanel ? "Hide tuning" : "Tune ›") {
+                                withAnimation(.easeInOut(duration: 0.2)) { showUsenetPanel.toggle() }
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(PTColor.dim)
+                            .accessibilityIdentifier("settings.external.usenet.advanced")
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
                 }
-        } header: {
-            Text("Streaming Providers & Indexers")
-        } footer: {
-            Text("PearTube checks your library and P2P magnet index first, streams magnets through the embedded BitTorrent engine, and queries configured indexers or debrid providers on demand.")
+
+                if showUsenetPanel {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("NNTP Servers")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PTColor.ink)
+                            Spacer()
+                            Button("+ Add NNTP") {
+                                showAddUsenet = true
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PTColor.pearl)
+                            .disabled(model.externalConfigBusy)
+                        }
+
+                        if cfg.usenet.servers.isEmpty {
+                            Text("No NNTP servers configured yet.")
+                                .font(.caption)
+                                .foregroundStyle(PTColor.dim)
+                        } else {
+                            ForEach(cfg.usenet.servers) { server in
+                                usenetRow(server)
+                            }
+                        }
+
+                        Divider().overlay(PTColor.line.opacity(0.5))
+
+                        PTHardwareToggleLine(
+                            title: "Usenet HTTP Bridge",
+                            subtitle: bridgeEnabled ? bridgeType.label : "Optional nzbdav / SABnzbd / NZBGet bridge",
+                            isOn: $bridgeEnabled,
+                            disabled: model.externalConfigBusy
+                        )
+                        .accessibilityIdentifier("settings.external.usenet.bridge.enabled")
+
+                        if bridgeEnabled || !bridgeUrl.isEmpty {
+                            Picker("Bridge type", selection: $bridgeType) {
+                                ForEach(UsenetBridgeKind.allCases) { kind in
+                                    Text(kind.label).tag(kind)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .accessibilityIdentifier("settings.external.usenet.bridge.type")
+
+                            TextField("Bridge URL (http(s)://…)", text: $bridgeUrl)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .padding(10)
+                                .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10))
+                                .accessibilityIdentifier("settings.external.usenet.bridge.url")
+
+                            SecureField(cfg.usenet.bridge.hasApiKey ? "API key (saved)" : "API key (optional)", text: $bridgeApiKey)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .padding(10)
+                                .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10))
+                                .accessibilityIdentifier("settings.external.usenet.bridge.apiKey")
+
+                            Button {
+                                Task { await saveUsenetBridge() }
+                            } label: {
+                                Text("Save Usenet Bridge")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(PTColor.pearlInk)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 40)
+                                    .background(PTColor.pearl, in: Capsule())
+                            }
+                            .buttonStyle(PTTactileButtonStyle())
+                            .disabled(model.externalConfigBusy)
+                            .accessibilityIdentifier("settings.external.usenet.bridge.save")
+                        }
+                    }
+                    .padding(16)
+                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                }
+
+                if showTorrentAdvanced {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("Cache ceiling (MB)").font(.subheadline).foregroundStyle(PTColor.ink)
+                            Spacer()
+                            TextField("512", text: $torrentCacheMaxMb)
+                                .keyboardType(.numberPad)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 84)
+                                .padding(6)
+                                .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 8))
+                                .accessibilityIdentifier("settings.external.torrent.cacheMaxMb")
+                        }
+                        PTHardwareToggleLine(title: "Seed while streaming", isOn: $torrentSeedingEnabled, disabled: model.externalConfigBusy)
+                            .accessibilityIdentifier("settings.external.torrent.seedingEnabled")
+                        PTHardwareToggleLine(
+                            title: isPrivateRouting ? "BitTorrent DHT (Locked)" : "BitTorrent DHT",
+                            isOn: $torrentDhtEnabled,
+                            disabled: model.externalConfigBusy || isPrivateRouting
+                        )
+                        .accessibilityIdentifier("settings.external.torrent.dhtEnabled")
+                        Button {
+                            Task { await saveTorrentConfig() }
+                        } label: {
+                            Text("Save BitTorrent")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PTColor.pearlInk)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 40)
+                                .background(PTColor.pearl, in: Capsule())
+                        }
+                        .buttonStyle(PTTactileButtonStyle())
+                        .disabled(model.externalConfigBusy)
+                        .accessibilityIdentifier("settings.external.torrent.save")
+                    }
+                    .padding(16)
+                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                }
+
+                // Home Relay Handoff Strip
+                VStack(alignment: .leading, spacing: 10) {
+                    PTHardwareToggleLine(
+                        title: "Home Relay Handoff",
+                        subtitle: homeRelayEnabled && !homeRelayUrl.isEmpty ? homeRelayUrl : "Save downloads directly on this device",
+                        isOn: $homeRelayEnabled,
+                        disabled: model.externalConfigBusy
+                    )
+                    .accessibilityIdentifier("settings.external.homeRelay.enabled")
+
+                    if homeRelayEnabled || !homeRelayUrl.isEmpty {
+                        TextField("Home Relay URL (http(s)://…)", text: $homeRelayUrl)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(10)
+                            .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10))
+                            .accessibilityIdentifier("settings.external.homeRelay.url")
+                        SecureField(cfg.homeRelay.hasApiToken ? "Bearer token (saved)" : "Owner bearer token (optional)", text: $homeRelayToken)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(10)
+                            .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10))
+                            .accessibilityIdentifier("settings.external.homeRelay.token")
+                        HStack(spacing: 10) {
+                            Button("Save Home Relay") {
+                                Task { await saveHomeRelayConfig() }
+                            }
+                            .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                            .disabled(model.externalConfigBusy)
+                            Spacer()
+                            testButton(key: "homeRelay", kind: "homeRelay", config: homeRelayTestConfig())
+                        }
+                        testResultLine("homeRelay")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+            }
+
+            // 04 · PLAYBACK RANKING
+            VStack(alignment: .leading, spacing: 12) {
+                PTEngravedSectionHeader(
+                    index: "04",
+                    title: "Playback Ranking",
+                    statusText: maxResolution.label.uppercased(),
+                    statusColor: PTColor.dim
+                )
+                let allRes = ExternalResolutionCeiling.allCases
+                PTGlidingSegmentedRail(
+                    labels: allRes.map(\.label),
+                    selectedIndex: allRes.firstIndex(of: maxResolution) ?? 0,
+                    subtle: true,
+                    onSelect: { idx in
+                        if allRes.indices.contains(idx) {
+                            maxResolution = allRes[idx]
+                            Task { await saveRankingConfig() }
+                        }
+                    }
+                )
+                .accessibilityIdentifier("settings.external.maxResolution")
+
+                VStack(spacing: 0) {
+                    PTHardwareToggleLine(
+                        title: "Prefer instant cached releases",
+                        isOn: Binding(
+                            get: { preferCached },
+                            set: { preferCached = $0; Task { await saveRankingConfig() } }
+                        ),
+                        disabled: model.externalConfigBusy
+                    )
+                    Divider().overlay(PTColor.line.opacity(0.5))
+                    PTHardwareToggleLine(
+                        title: "Prefer HDR / Dolby Vision",
+                        isOn: Binding(
+                            get: { preferHdr },
+                            set: { preferHdr = $0; Task { await saveRankingConfig() } }
+                        ),
+                        disabled: model.externalConfigBusy
+                    )
+                    Divider().overlay(PTColor.line.opacity(0.5))
+                    PTHardwareToggleLine(
+                        title: "Exclude CAM / TS releases",
+                        isOn: Binding(
+                            get: { excludeCam },
+                            set: { excludeCam = $0; Task { await saveRankingConfig() } }
+                        ),
+                        disabled: model.externalConfigBusy
+                    )
+                    if isPrivateRouting || allowExternalOverClearnet {
+                        Divider().overlay(PTColor.line.opacity(0.5))
+                        PTHardwareToggleLine(
+                            title: "Allow external calls on Private Routing",
+                            isOn: Binding(
+                                get: { allowExternalOverClearnet },
+                                set: { next in
+                                    allowExternalOverClearnet = next
+                                    Task { _ = await model.updateExternalConfig(["allowExternalOverClearnet": next]) }
+                                }
+                            ),
+                            disabled: model.externalConfigBusy
+                        )
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 4)
+                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+            }
         }
         .onAppear { syncFromModel() }
         .onChange(of: model.externalConfig) { _, _ in syncFromModel() }
@@ -1255,6 +1871,52 @@ struct ExternalProvidersSettingsSection: View {
         }
         .sheet(isPresented: $showAddUsenet) {
             AddUsenetServerSheet(model: model)
+        }
+        .confirmationDialog(
+            selectedDebridAction?.name ?? "Debrid Provider",
+            isPresented: Binding(get: { selectedDebridAction != nil }, set: { if !$0 { selectedDebridAction = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let provider = selectedDebridAction {
+                Button("Test Connection") {
+                    let key = "debrid:\(provider.id)"
+                    selectedDebridAction = nil
+                    Task { await runTest(key: key, kind: "debrid", id: provider.id) }
+                }
+                Button("Remove \(provider.name)", role: .destructive) {
+                    let id = provider.id
+                    selectedDebridAction = nil
+                    Task { await removeDebrid(id) }
+                }
+            }
+            Button("Cancel", role: .cancel) { selectedDebridAction = nil }
+        } message: {
+            if let provider = selectedDebridAction {
+                Text("\(provider.kindLabel)\(provider.apiKeyPreview.isEmpty ? "" : " · \(provider.apiKeyPreview)")")
+            }
+        }
+        .confirmationDialog(
+            selectedIndexerAction?.name ?? "Indexer",
+            isPresented: Binding(get: { selectedIndexerAction != nil }, set: { if !$0 { selectedIndexerAction = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let indexer = selectedIndexerAction {
+                Button("Test Indexer") {
+                    let key = "indexer:\(indexer.id)"
+                    selectedIndexerAction = nil
+                    Task { await runTest(key: key, kind: "indexer", id: indexer.id) }
+                }
+                Button("Remove \(indexer.name)", role: .destructive) {
+                    let id = indexer.id
+                    selectedIndexerAction = nil
+                    Task { await removeIndexer(id) }
+                }
+            }
+            Button("Cancel", role: .cancel) { selectedIndexerAction = nil }
+        } message: {
+            if let indexer = selectedIndexerAction {
+                Text(indexer.url.isEmpty ? indexer.kindLabel : indexer.url)
+            }
         }
     }
 
@@ -1329,6 +1991,13 @@ struct ExternalProvidersSettingsSection: View {
             testResultLine(key)
         }
         .padding(.vertical, 2)
+    }
+
+    private func runTest(key: String, kind: String, id: String? = nil, config: [String: Any]? = nil) async {
+        testingKeys.insert(key)
+        let res = await model.testExternalTarget(kind: kind, id: id, config: config)
+        testingKeys.remove(key)
+        testFeedback[key] = res
     }
 
     private func testButton(key: String, kind: String, id: String? = nil, config: [String: Any]? = nil) -> some View {

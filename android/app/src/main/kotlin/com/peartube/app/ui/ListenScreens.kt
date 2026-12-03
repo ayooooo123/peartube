@@ -197,41 +197,49 @@ private fun ListenScopeStrip(
     LazyRow(
         modifier = modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 20.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(22.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         items(ListenTab.entries, key = { it.name }) { item ->
             val active = item == selected
             val label = if (item == ListenTab.Liked && likedCount > 0) "Liked · $likedCount" else item.label
-            Row(
+            Column(
                 modifier = Modifier
-                    .height(32.dp)
-                    .clip(PillShape)
-                    .background(if (active) Pearl else Color.Transparent)
-                    .border(1.dp, if (active) Pearl else Line, PillShape)
                     .clickable { onSelect(item) }
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    .padding(vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                if (item == ListenTab.Liked) {
-                    Icon(
-                        imageVector = if (active || likedCount > 0) HeartFilledIcon else HeartOutlineIcon,
-                        contentDescription = null,
-                        tint = when {
-                            active -> PearlInk
-                            likedCount > 0 -> BrandHover
-                            else -> Dim
-                        },
-                        modifier = Modifier.size(13.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (item == ListenTab.Liked) {
+                        Icon(
+                            imageVector = if (active || likedCount > 0) HeartFilledIcon else HeartOutlineIcon,
+                            contentDescription = null,
+                            tint = when {
+                                active -> Pearl
+                                likedCount > 0 -> BrandHover
+                                else -> Dim
+                            },
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                    Text(
+                        text = label,
+                        color = if (active) Pearl else Dim,
+                        fontSize = 14.5.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
                     )
                 }
-                Text(
-                    text = label,
-                    color = if (active) PearlInk else Ink.copy(alpha = 0.82f),
-                    fontSize = 13.sp,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1,
+                Box(
+                    modifier = Modifier
+                        .width(20.dp)
+                        .height(2.dp)
+                        .clip(PillShape)
+                        .background(if (active) Pearl else Color.Transparent),
                 )
             }
         }

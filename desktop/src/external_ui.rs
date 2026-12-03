@@ -2574,7 +2574,15 @@ impl PearTube {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_catalog_title(imdb.clone(), mt.clone(), cx);
             }))
-            .child(video_art_with_poster(&item.title, badge, poster, 156., 234.))
+            .child(
+                div()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(crate::theme::HAIRLINE_SUBTLE)
+                    .hover(|s| s.border_color(crate::theme::HAIRLINE_BRIGHT))
+                    .overflow_hidden()
+                    .child(video_art_with_poster(&item.title, badge, poster, 156., 234.)),
+            )
             .child(
                 v_flex()
                     .gap_0p5()
@@ -2583,6 +2591,7 @@ impl PearTube {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(INK))
+                            .hover(|s| s.text_color(rgb(PEARL)))
                             .truncate()
                             .child(item.title.clone()),
                     )
@@ -4264,16 +4273,19 @@ impl PearTube {
             .child(
                 v_flex()
                     .id("sources-picker-card")
-                    .w(px(700.))
+                    .relative()
+                    .w(px(740.))
                     .max_w_full()
-                    .max_h(px(660.))
-                    .rounded(px(18.))
-                    .bg(rgb(CARD))
+                    .max_h(px(680.))
+                    .rounded(px(20.))
+                    .bg(crate::theme::GLASS_PANEL_BG)
                     .border_1()
-                    .border_color(rgb(LINE))
+                    .border_color(crate::theme::HAIRLINE_SUBTLE)
+                    .shadow_2xl()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(crate::theme::specular_top_edge())
                     .child(
                         h_flex()
                             .justify_between()
@@ -4281,13 +4293,27 @@ impl PearTube {
                             .px_5()
                             .py_4()
                             .border_b_1()
-                            .border_color(rgb(LINE))
+                            .border_color(crate::theme::HAIRLINE_SUBTLE)
                             .child(
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
                                     .gap_0p5()
-                                    .child(div().text_base().font_weight(FontWeight::BOLD).truncate().child(format!("Sources — {}", picker.meta.title)))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(DIM))
+                                            .child("VIEWING EDITIONS"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(PEARL))
+                                            .truncate()
+                                            .child(format!("Sources — {}", picker.meta.title)),
+                                    )
                                     .child(div().text_xs().text_color(rgb(DIM)).truncate().child(subtitle)),
                             )
                             .child(

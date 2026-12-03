@@ -261,9 +261,37 @@ fn render_scene_card(tab: NetworkTab, st: &Status, phase: f32) -> Div {
         .rounded(px(22.))
         .bg(rgb(CARD))
         .border_1()
-        .border_color(rgb(LINE))
+        .border_color(crate::theme::HAIRLINE_SUBTLE)
+        .shadow_lg()
         .overflow_hidden()
         .child(scene_canvas)
+        .child(crate::theme::specular_top_edge())
+        .child(
+            h_flex()
+                .absolute()
+                .top(px(14.))
+                .left(px(16.))
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .rounded(px(99.))
+                .bg(crate::theme::GLASS_PANEL_BG)
+                .border_1()
+                .border_color(crate::theme::HAIRLINE_SUBTLE)
+                .child(crate::theme::status_led(if peers > 0 { ACCENT } else { WARN }))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(INK))
+                        .child(if peers > 0 {
+                            format!("{peers} PEERS · LIVE")
+                        } else {
+                            "PEARTUBE NODE · IDLE".to_string()
+                        }),
+                ),
+        )
         .child(
             div()
                 .absolute()
@@ -275,6 +303,12 @@ fn render_scene_card(tab: NetworkTab, st: &Status, phase: f32) -> Div {
                 .px_4()
                 .child(
                     div()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(99.))
+                        .bg(crate::theme::GLASS_PANEL_BG)
+                        .border_1()
+                        .border_color(crate::theme::HAIRLINE_SUBTLE)
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(DIM))

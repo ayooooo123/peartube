@@ -169,7 +169,6 @@ fun AddDeviceSheet(
                                 .fillMaxWidth()
                                 .clip(CardShape)
                                 .background(CardElevated)
-                                .border(1.dp, Line, CardShape)
                                 .padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {

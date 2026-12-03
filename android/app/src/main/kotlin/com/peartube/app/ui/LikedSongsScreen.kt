@@ -358,7 +358,6 @@ fun LikedSongsContent(
                                             modifier = Modifier
                                                 .clip(PillShape)
                                                 .background(CardBg)
-                                                .border(1.dp, Line, PillShape)
                                                 .clickable { sortMenu = true }
                                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                                             verticalAlignment = Alignment.CenterVertically,
@@ -400,13 +399,6 @@ fun LikedSongsContent(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Text(
-                                    text = "COLLECTION",
-                                    color = BrandHover,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    letterSpacing = 1.4.sp,
-                                )
                                 Text(
                                     text = "Liked Songs",
                                     color = Ink,
@@ -655,12 +647,10 @@ fun LikedSongsContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 28.dp, vertical = 40.dp),
+                            .padding(horizontal = 28.dp, vertical = 48.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        LikedSongsEmblem(size = 72.dp, cornerRadius = 18.dp, iconSize = 32.dp)
-                        Spacer(Modifier.height(4.dp))
                         Text(
                             text = "No liked songs yet",
                             color = Ink,

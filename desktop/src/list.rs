@@ -648,8 +648,9 @@ impl PearTube {
                                     .unwrap_or_default();
                                 h_flex()
                                     .id("nav-library")
-                                    .w(if expanded { px(208.) } else { px(36.) })
-                                    .h(px(36.))
+                                    .relative()
+                                    .w(if expanded { px(208.) } else { px(38.) })
+                                    .h(px(38.))
                                     .mx_auto()
                                     .px(if expanded { px(12.) } else { px(0.) })
                                     .gap_3()
@@ -658,10 +659,11 @@ impl PearTube {
                                     .when(expanded, |r| r.justify_start())
                                     .rounded(px(11.))
                                     .bg(if active_lib {
-                                        hsla(256. / 360., 0.85, 0.72, 0.18)
+                                        hsla(0., 0., 1., 0.11)
                                     } else {
                                         transparent_black().into()
                                     })
+                                    .when(active_lib, |r| r.border_1().border_color(hsla(0., 0., 1., 0.12)))
                                     .cursor_pointer()
                                     .hover(|s| {
                                         if active_lib {
@@ -680,10 +682,22 @@ impl PearTube {
                                             this.open_room(Room::Listen(ListenTab::Albums), cx);
                                         }
                                     }))
+                                    .when(active_lib, |r| {
+                                        r.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top(px(8.))
+                                                .bottom(px(8.))
+                                                .w(px(3.))
+                                                .rounded(px(2.))
+                                                .bg(rgb(BRAND_HOVER)),
+                                        )
+                                    })
                                     .child(
                                         Icon::new(Lucide::Disc3)
-                                            .with_size(px(17.))
-                                            .text_color(if active_lib { rgb(BRAND) } else { rgb(DIM) }),
+                                            .with_size(px(19.))
+                                            .text_color(if active_lib { rgb(PEARL) } else { rgb(DIM) }),
                                     )
                                     .when(expanded, |r| {
                                         r.child(

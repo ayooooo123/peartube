@@ -1152,32 +1152,49 @@ fun TvTopNavBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        // Quiet Velvet-style wordmark + subtle live dot
+        // Official PearTube rounded-square violet emblem + crisp wordmark
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(9.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(9.dp)
-                    .clip(CircleShape)
-                    .background(if (castActive) TvAccent else TvBrand),
-            )
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(
+                        Brush.linearGradient(
+                            0f to TvBrandHover,
+                            1f to TvBrand,
+                        ),
+                    )
+                    .tvOpticalFrame(RoundedCornerShape(8.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                TvGlyphIcon(TvGlyph.Play, tint = TvWhite, size = 14.dp)
+            }
             Text(
-                text = "peartube",
-                color = TvWhite,
+                text = "PearTube",
+                color = TvPearl,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.ExtraBold,
                 letterSpacing = (-0.5).sp,
             )
+            if (castActive) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(TvAccent),
+                )
+            }
         }
 
-        // Floating translucent glass pill capsule
+        // Floating translucent glass pill capsule with optical top-highlight hairline
         Row(
             modifier = Modifier
                 .clip(CircleShape)
-                .background(TvSurface.copy(alpha = 0.78f))
-                .border(1.dp, TvWhite.copy(alpha = 0.14f), CircleShape)
+                .background(TvSurface.copy(alpha = 0.82f))
+                .tvOpticalFrame(CircleShape)
                 .padding(horizontal = 6.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1387,7 +1404,7 @@ fun TvFullBleedBackdrop(
                     bitmap = bmp,
                     contentDescription = fallbackTitle,
                     contentScale = ContentScale.Crop,
-                    alignment = Alignment.Center,
+                    alignment = androidx.compose.ui.BiasAlignment(0f, -0.35f),
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {

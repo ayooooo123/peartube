@@ -20,7 +20,7 @@ export const page = `<!doctype html>
 <meta name="color-scheme" content="light dark">
 <title>PearTube</title>
 <script>try{document.documentElement.dataset.theme=localStorage.getItem('peartube-theme')||'system'}catch(e){document.documentElement.dataset.theme='system'}</script>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%239147ff'/%3E%3Cpath d='M12 9l12 7-12 7z' fill='white'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%239b7bff'/%3E%3Cpath d='M12 9l12 7-12 7z' fill='white'/%3E%3C/svg%3E">
 <style>
   /* design/tokens.json (LUMEN Cinema v2), kept inline because the relay ships without a build step
      and checked in CI by npm run tokens:check. */
@@ -43,7 +43,8 @@ export const page = `<!doctype html>
     --ok:#127a48; --warn:#8a5200; --bad:#b3261e; } }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
-  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: -0.005em; -webkit-font-smoothing: antialiased; background: var(--bg); color: var(--text); }
+  body { margin: 0; font: 15px/1.5 Inter, -apple-system, system-ui, 'Segoe UI', sans-serif; letter-spacing: -0.005em; -webkit-font-smoothing: antialiased; background: var(--bg); color: var(--text); }
+  .stat .v, .p2p-v, .facts, .clock { font-variant-numeric: tabular-nums; }
   a { color: var(--brand); }
   /* ==== Places: the top bar with the rooms and the search field; on a narrow screen the rooms are the row at the
      bottom. One nav element per group serves both layouts. No blur and no shadow on the page's own chrome.
@@ -55,10 +56,11 @@ export const page = `<!doctype html>
   @media (min-width: 701px) { .top { background: color-mix(in srgb, var(--bg) 86%, transparent); backdrop-filter: blur(18px); } }
   .bar { max-width: 1440px; margin: 0 auto; padding: 0 28px; min-height: 60px; display: flex; align-items: center; gap: 14px; }
   .brand { flex: none; display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 16.5px; letter-spacing: -0.025em; color: var(--text); text-decoration: none; }
-  .brand svg { width: 28px; height: 28px; border-radius: 8px; background: var(--wash-hover); border: 1px solid var(--hairline); transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease); }
-  .brand:hover svg { background: color-mix(in srgb, var(--text) 16%, transparent); }
+  .brand svg { width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, var(--brand-hover), var(--brand)); border: 1px solid rgba(255,255,255,.22); box-shadow: 0 2px 10px rgba(155,123,255,.28); transition: transform var(--t-fast) var(--ease), filter var(--t-fast) var(--ease); }
+  .brand:hover svg { filter: brightness(1.08); }
   .brand svg rect { fill: transparent; }
-  .brand svg path { fill: var(--text); }
+  .brand svg path { fill: #fff; }
+  @media (min-width: 1400px) { #settingsBtn { display: none; } }
   .place-name { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; font-size: 20px; font-weight: 700; letter-spacing: -0.015em; }
   .tabs { display: flex; align-items: center; }
   .tabs a { position: relative; color: var(--dim); text-decoration: none; font-weight: 600; white-space: nowrap; transition: color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
@@ -436,7 +438,9 @@ export const page = `<!doctype html>
   .switch input:hover:not(:disabled) { box-shadow: 0 0 0 4px var(--brand-soft); }
   .switch input:active:not(:disabled)::after { transform: scale(.85); }
   .switch input:checked:active:not(:disabled)::after { transform: translateX(18px) scale(.85); }
-  .setting { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); flex-wrap: wrap; }
+  .setting { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 13px 0; border-top: 1px solid var(--hairline); flex-wrap: wrap; }
+  #tab-settings { max-width: 880px; }
+  #tab-settings .card { box-shadow: var(--frame-optical); border-color: var(--hairline); }
   .setting:first-of-type { border-top: 0; }
   .setting .what { display: flex; flex-direction: column; gap: 4px; min-width: 200px; flex: 1; }
   .setting .control { flex: 1; min-width: 220px; max-width: 420px; }
@@ -485,10 +489,12 @@ export const page = `<!doctype html>
     .btn.dots { min-width: 44px; }
     .np-title, #detail .page-head a, #detail .track-by a, .track-of { display: inline-flex; align-items: center; min-height: 44px; }
     :root { --nav-h: calc(56px + env(safe-area-inset-bottom, 0px)); }
-    .bar { padding: 0 8px 0 16px; min-height: 56px; gap: 6px; }
-    .bar-right { gap: 4px; }
+    .bar { padding: 0 8px 0 10px; min-height: 56px; gap: 4px; }
+    .bar .brand { justify-content: center; }
+    .bar .net-pill { padding: 0 8px; gap: 5px; font-size: 12px; }
+    .bar .more-btn { padding: 0 8px; font-size: 13px; }
     .brand-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-    .place-name { position: static; width: auto; height: auto; clip: auto; flex: 0 1 auto; min-width: 0; text-overflow: ellipsis; }
+    .place-name { position: static; width: auto; height: auto; clip: auto; flex: 1 1 0; min-width: 0; font-size: 17px; overflow: hidden; text-overflow: ellipsis; }
     .find-box { display: none; max-width: none; margin: 0; }
     /* On Search the field takes the first row, so what the bar has to say (a stopped relay, an album being added)
        goes under it. */
@@ -496,7 +502,7 @@ export const page = `<!doctype html>
     body.at-search .bar { flex-wrap: wrap; padding-top: 6px; padding-bottom: 6px; }
     body.at-search .bar-right { display: contents; }
     body.at-search .pills { order: 10; flex: 0 0 100%; justify-content: center; overflow-x: visible; }
-    body.at-search .pills:empty, body.at-search .place-name, body.at-search .add-link, body.at-search #tvBtn, body.at-search #netPill { display: none; }
+    body.at-search .pills:empty, body.at-search .place-name, body.at-search .add-link, body.at-search #tvBtn, body.at-search #settingsBtn, body.at-search #netPill { display: none; }
     .rooms { position: fixed; left: 0; right: 0; bottom: 0; z-index: 29; margin: 0; gap: 0; align-items: stretch; padding-bottom: env(safe-area-inset-bottom, 0px); background: var(--bg); border-top: 1px solid var(--line); }
     .rooms a { flex: 1; min-height: 56px; padding: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font-size: 11px; line-height: 14px; }
     .rooms a[aria-current='page']::after { display: none; }
@@ -511,7 +517,7 @@ export const page = `<!doctype html>
     .page-acts .btn.primary { flex: 1; }
     .page-title.big { font-size: 22px; }
     .wide-grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
-    .bar-right { flex: 1 1 0; min-width: 0; gap: 4px; justify-content: flex-end; }
+    .bar-right { flex: 0 0 auto; gap: 2px; justify-content: flex-end; }
     .pills { flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
     .pills::-webkit-scrollbar { display: none; }
     .pill { flex: none; }
@@ -570,7 +576,7 @@ export const page = `<!doctype html>
   #playerModal.chrome-hidden .p-top, #playerModal.chrome-hidden .p-bar { opacity: 0; pointer-events: none; }
   /* Music: a dock above the room links and a full view of the same track and list. */
   :root { --np-h: 72px; --np-band: 22px; }
-  .np { position: fixed; inset: auto 0 var(--nav-h); height: calc(var(--np-h) + var(--np-band)); z-index: 30; display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); align-items: center; gap: 16px; padding: calc(6px + var(--np-band)) clamp(16px,3vw,48px) 4px; background: var(--surface); }
+  .np { position: fixed; inset: auto 0 var(--nav-h); height: calc(var(--np-h) + var(--np-band)); z-index: 30; display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); align-items: center; gap: 16px; padding: calc(6px + var(--np-band)) clamp(16px,3vw,48px) 4px; background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(20px); border-top: 1px solid var(--hairline); box-shadow: 0 -10px 36px rgba(0,0,0,.42); }
   body.np-on main { padding-bottom: calc(var(--np-h) + var(--np-band) + var(--nav-h) + 36px); }
   body.np-on #toast, body.np-on #castBar { bottom: calc(var(--np-h) + var(--np-band) + var(--nav-h) + 12px); }
   body.np-on #playerModal.mini { bottom: calc(var(--np-h) + var(--np-band) + var(--nav-h) + 12px); }
@@ -603,8 +609,8 @@ export const page = `<!doctype html>
   .np-btn:hover:not(:disabled) { background: var(--raised); }
   .np-btn[aria-pressed=true] { color: var(--ring); }
   .np-btn:disabled { opacity: .4; cursor: default; }
-  .np-btn.np-play { background: var(--text); color: var(--bg); }
-  .np-btn.np-play:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 84%, var(--bg)); }
+  .np-btn.np-play { background: var(--pearl); color: var(--pearl-ink); }
+  .np-btn.np-play:hover:not(:disabled) { background: #fff; }
   .np-btn svg, .track-play svg { width: 20px; height: 20px; fill: currentColor; }
   .i-pause, .on > .i-play { display: none; }
   .on > .i-pause { display: block; }
@@ -1695,6 +1701,7 @@ export const page = `<!doctype html>
   </section>
 
   <section id="tab-settings" data-panel="settings" hidden>
+    <div class="view-head"><h2 class="view-title">Settings</h2></div>
     <div id="settingsBody"></div>
   </section>
   <section id="tab-playing" data-panel="playing" aria-label="Music player" hidden>
@@ -10287,16 +10294,22 @@ function paintExternalSettings () {
   const shareMagnet = h('input', { id: 'extShareMagnetIndex', type: 'checkbox', role: 'switch', name: 'shareMagnetIndex', checked: !priv && extCfg.shareMagnetIndex !== false, disabled: priv })
   const allowClearnet = priv ? h('input', { id: 'extAllowClearnet', type: 'checkbox', role: 'switch', name: 'allowExternalOverClearnet', checked: Boolean(extCfg.allowExternalOverClearnet) }) : null
 
+  const btSwitchRow = (labelText, inputEl) => h('div', { class: 'setting' },
+    h('div', { class: 'what' }, h('span', null, labelText)),
+    h('label', { class: 'switch' }, inputEl))
+  const btNumRow = (idFor, labelText, inputEl) => h('div', { class: 'setting' },
+    h('div', { class: 'what' }, h('label', { for: idFor }, labelText)),
+    h('div', { class: 'control narrow' }, inputEl))
   const btForm = h('form', { id: 'extTorrentForm', class: 'panel', style: 'margin-bottom:8px' },
-    h('label', { class: 'row', style: 'justify-content:space-between;align-items:center' }, h('span', null, 'Enable embedded BitTorrent engine'), btEnabled),
-    h('div', { class: 'field' }, h('label', { for: 'extTorrentCacheMb' }, 'BitTorrent cache limit (MB)'), btCacheMb),
-    h('label', { class: 'row', style: 'justify-content:space-between;align-items:center' }, h('span', null, 'Seed downloaded torrent pieces'), btSeeding),
-    h('div', { class: 'field' }, h('label', { for: 'extTorrentUploadKbps' }, 'Max upload speed (KB/s, 0 = unlimited)'), btUploadKbps),
-    h('div', { class: 'field' }, h('label', { for: 'extTorrentRatio' }, 'Seed ratio limit'), btRatio),
-    h('label', { class: 'row', style: 'justify-content:space-between;align-items:center' }, h('span', null, 'Enable BitTorrent DHT' + (priv ? ' (off with private routing)' : '')), btDht),
-    h('label', { class: 'row', style: 'justify-content:space-between;align-items:center' }, h('span', null, 'Share P2P magnet index with PearTube peers' + (priv ? ' (off with private routing)' : '')), shareMagnet),
-    allowClearnet ? h('label', { class: 'row', style: 'justify-content:space-between;align-items:center' }, h('span', null, 'Allow external providers while private routing is on'), allowClearnet) : null,
-    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save BitTorrent & P2P settings')))
+    btSwitchRow('Enable embedded BitTorrent engine', btEnabled),
+    btNumRow('extTorrentCacheMb', 'BitTorrent cache limit (MB)', btCacheMb),
+    btSwitchRow('Seed downloaded torrent pieces', btSeeding),
+    btNumRow('extTorrentUploadKbps', 'Max upload speed (KB/s, 0 = unlimited)', btUploadKbps),
+    btNumRow('extTorrentRatio', 'Seed ratio limit', btRatio),
+    btSwitchRow('Enable BitTorrent DHT' + (priv ? ' (off with private routing)' : ''), btDht),
+    btSwitchRow('Share P2P magnet index with PearTube peers' + (priv ? ' (off with private routing)' : ''), shareMagnet),
+    allowClearnet ? btSwitchRow('Allow external providers while private routing is on', allowClearnet) : null,
+    h('div', { class: 'row', style: 'margin-top:12px' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save BitTorrent & P2P settings')))
   btForm.onsubmit = ev => {
     ev.preventDefault()
     act(btForm.querySelector('button[type=submit]'), async () => {

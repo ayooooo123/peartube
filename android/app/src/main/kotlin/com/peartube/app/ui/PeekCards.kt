@@ -131,7 +131,6 @@ fun PeekCardOverlay(
                         .shadow(28.dp, PeekCardShape)
                         .clip(PeekCardShape)
                         .background(CardBg)
-                        .border(1.dp, FloatingDockBorder, PeekCardShape)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -998,7 +997,7 @@ private fun DiscoverAlbumPeekContent(
 
             PeekGlassPillButton(
                 text = "Explore Artist",
-                icon = SparklesIcon,
+                icon = MusicNoteIcon,
                 onClick = {
                     onDismiss()
                     model.selectRoom(Room.Discover)
@@ -1686,8 +1685,7 @@ private fun PeekGlassPillButton(
         modifier = modifier
             .height(38.dp)
             .clip(PillShape)
-            .background(if (enabled) GlassBg else GlassBg.copy(alpha = 0.50f))
-            .border(0.75.dp, GlassBorder, PillShape)
+            .background(if (enabled) CardElevated else CardElevated.copy(alpha = 0.50f))
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 10.dp),
         horizontalArrangement = Arrangement.Center,

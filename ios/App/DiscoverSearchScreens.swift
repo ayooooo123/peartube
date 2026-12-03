@@ -849,7 +849,25 @@ struct SearchScreen: View {
         }
         .background(PTColor.bg)
         .onChange(of: model.focusSearchTrigger) { _, _ in
+            Task {
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                fieldFocused = true
+            }
+        }
+        .task(id: model.searchAutoFocus) {
+            guard model.searchAutoFocus else { return }
+            try? await Task.sleep(nanoseconds: 90_000_000)
             fieldFocused = true
+            model.searchAutoFocus = false
+        }
+        .onAppear {
+            if model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Task {
+                    try? await Task.sleep(nanoseconds: 90_000_000)
+                    fieldFocused = true
+                    model.searchAutoFocus = false
+                }
+            }
         }
         .onChange(of: model.query) { _, next in
             debounceTask?.cancel()

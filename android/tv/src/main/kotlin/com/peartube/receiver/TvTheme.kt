@@ -168,6 +168,17 @@ val TvTopScrim = Brush.verticalGradient(
     0.16f to Color.Transparent,
 )
 
+fun Modifier.tvOpticalFrame(shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(12.dp)): Modifier =
+    this.border(
+        width = 1.dp,
+        brush = Brush.verticalGradient(
+            0f to TvWhite.copy(alpha = 0.16f),
+            0.35f to TvWhite.copy(alpha = 0.06f),
+            1f to TvWhite.copy(alpha = 0.03f),
+        ),
+        shape = shape,
+    )
+
 fun Modifier.ditheredCubicScrim(
     baseColor: Color = TvBg,
     maxAlpha: Float = 1f,

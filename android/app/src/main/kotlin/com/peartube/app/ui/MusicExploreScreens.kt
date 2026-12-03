@@ -361,8 +361,7 @@ fun ExternalArtistDetailScreen(
                             modifier = Modifier
                                 .height(40.dp)
                                 .clip(PillShape)
-                                .background(if (isFavorited) Brand.copy(alpha = 0.22f) else GlassBg)
-                                .border(0.5.dp, if (isFavorited) BrandHover else GlassBorder, PillShape)
+                                .background(if (isFavorited) Brand.copy(alpha = 0.22f) else CardBg)
                                 .clickable {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     model.toggleFavoriteArtist(
@@ -1337,8 +1336,7 @@ private fun ExploreSecondaryPill(
         modifier = Modifier
             .height(40.dp)
             .clip(PillShape)
-            .background(GlassBg)
-            .border(0.5.dp, GlassBorder, PillShape)
+            .background(CardBg)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 15.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1557,8 +1555,7 @@ fun TrackDetailActionSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
-                    .background(GlassBg)
-                    .border(0.5.dp, GlassBorder, RoundedCornerShape(14.dp))
+                    .background(CardBg)
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -1602,8 +1599,7 @@ fun TrackDetailActionSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
-                    .background(CardElevated)
-                    .border(0.5.dp, Line, RoundedCornerShape(14.dp)),
+                    .background(CardElevated),
             ) {
                 TrackSheetActionRow(
                     icon = RadioIcon,

@@ -9576,6 +9576,14 @@ impl PearTube {
             })
             .detach();
         self.show_list(cx);
+        // Reclaim large decoder/ring-buffer malloc pages once the dropped PlayScreen finishes freeing.
+        let reclaim_delay = cx.background_executor().timer(Duration::from_millis(300));
+        cx.background_executor()
+            .spawn(async move {
+                reclaim_delay.await;
+                peartube::worker::release_unused_memory();
+            })
+            .detach();
         cx.spawn(async move |this, cx| refresh(&this, cx).await).detach();
     }
 

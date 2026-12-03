@@ -4411,8 +4411,9 @@ impl PearTube {
                     .child(
                         div()
                             .id("sources-picker-scroll")
-                            .flex_1()
-                            .min_h_0()
+                            .w_full()
+                            .h_auto()
+                            .max_h(px(580.))
                             .overflow_y_scrollbar()
                             .child(self.render_sources_picker_body(picker, cx)),
                     ),

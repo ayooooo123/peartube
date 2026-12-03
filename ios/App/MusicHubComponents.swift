@@ -105,20 +105,21 @@ struct SongArtworkThumbnail: View {
     var isActive: Bool = false
 
     var body: some View {
-        ZStack {
-            SleeveView(hue: hue, seed: seed, monogram: monogram, cornerRadius: cornerRadius, isActive: false)
-            if let artURL {
-                AsyncImage(url: artURL) { phase in
-                    if case .success(let image) = phase {
-                        image
-                            .resizable()
-                            .scaledToFill()
+        SleeveView(hue: hue, seed: seed, monogram: monogram, cornerRadius: cornerRadius, isActive: false)
+            .overlay {
+                if let artURL {
+                    AsyncImage(url: artURL) { phase in
+                        if case .success(let image) = phase {
+                            image
+                                .resizable()
+                                .scaledToFill()
+                        }
                     }
                 }
             }
-        }
-        .aspectRatio(1, contentMode: .fit)
-        .opticalFrame(cornerRadius: cornerRadius, isActive: isActive)
+            .aspectRatio(1, contentMode: .fit)
+            .clipped()
+            .opticalFrame(cornerRadius: cornerRadius, isActive: isActive)
     }
 }
 
@@ -144,6 +145,9 @@ struct ArtistPortraitCircle: View {
                 .font(.system(size: max(16, size * 0.30), weight: .bold))
                 .foregroundStyle(Color.white.opacity(0.92))
                 .lineLimit(1)
+        }
+        .frame(width: size, height: size)
+        .overlay {
             if let artURL {
                 AsyncImage(url: artURL) { phase in
                     if case .success(let image) = phase {
@@ -152,7 +156,7 @@ struct ArtistPortraitCircle: View {
                 }
             }
         }
-        .frame(width: size, height: size)
+        .clipped()
         .opticalCircleFrame()
         .accessibilityHidden(true)
     }
@@ -259,12 +263,12 @@ func buildQuickPickItems(
 
     for candidate in discoverTracks {
         if result.count >= 12 { break }
-        let kind: MediaSourceKind = candidate.source.lowercased() == "soundcloud" ? .soundcloud : .youtube
-        guard let rec = SavedSongRecord.fromCandidate(candidate, source: kind) else { continue }
+        guard candidate.source.lowercased() == "soundcloud" else { continue }
+        guard let rec = SavedSongRecord.fromCandidate(candidate, source: .soundcloud) else { continue }
         guard seen.insert(rec.id).inserted else { continue }
         let sig = "\(CatalogText.fold(rec.artist))|\(CatalogText.fold(rec.title))"
         let inLib = librarySigs.contains(sig)
-        result.append(QuickPickItem(record: rec, sourceLabel: kind.label, inLibrary: inLib))
+        result.append(QuickPickItem(record: rec, sourceLabel: MediaSourceKind.soundcloud.label, inLibrary: inLib))
     }
 
     if result.count < 8 && !catalog.tracks.isEmpty {

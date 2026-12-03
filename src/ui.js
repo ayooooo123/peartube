@@ -29,6 +29,9 @@ export const page = `<!doctype html>
     --brand:#9b7bff; --brand-hover:#b096ff; --brand-soft:rgba(155,123,255,.16); --ring:#c2adff; --on-brand:#fff;
     --ok:#45d08a; --warn:#e8b45c; --bad:#ff7d7d; --focus:var(--ring);
     --on-media:#f7f8fb; --on-media-dim:rgba(247,248,251,.74); --on-media-line:rgba(255,255,255,.3);
+    --hairline: color-mix(in srgb, var(--text) 8%, transparent);
+    --wash: color-mix(in srgb, var(--text) 5%, transparent);
+    --wash-hover: color-mix(in srgb, var(--text) 10%, transparent);
     --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:24px; --s6:32px; --s7:48px;
     --r-control:10px; --r-card:14px; --r-panel:18px; --r-pill:999px;
     --t-fast:120ms; --t-base:160ms; --ease:cubic-bezier(.2,.8,.2,1); }
@@ -48,51 +51,53 @@ export const page = `<!doctype html>
      pages into More, 1099 px drops the words of PearTube and Add and tightens spacing so the search field stays
      visible and usable down to 701 px, and 700 px moves the rooms to the bottom. ==== */
   :root { --nav-h: 0px; }
-  .top { position: sticky; top: 0; z-index: 20; background: var(--bg); border-bottom: 1px solid var(--line); }
-  @media (min-width: 701px) { .top { background: color-mix(in srgb, var(--bg) 90%, transparent); backdrop-filter: blur(14px); } }
-  .bar { max-width: 1440px; margin: 0 auto; padding: 0 28px; min-height: 64px; display: flex; align-items: center; gap: 14px; }
-  .brand { flex: none; display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 17px; letter-spacing: -0.02em; color: var(--text); text-decoration: none; }
-  .brand svg { width: 32px; height: 32px; border-radius: 10px; background: var(--brand); transition: background var(--t-fast) var(--ease); }
-  .brand:hover svg { background: var(--brand-hover); }
+  .top { position: sticky; top: 0; z-index: 20; background: var(--bg); border-bottom: 1px solid var(--hairline); }
+  @media (min-width: 701px) { .top { background: color-mix(in srgb, var(--bg) 86%, transparent); backdrop-filter: blur(18px); } }
+  .bar { max-width: 1440px; margin: 0 auto; padding: 0 28px; min-height: 60px; display: flex; align-items: center; gap: 14px; }
+  .brand { flex: none; display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 16.5px; letter-spacing: -0.025em; color: var(--text); text-decoration: none; }
+  .brand svg { width: 28px; height: 28px; border-radius: 8px; background: var(--wash-hover); border: 1px solid var(--hairline); transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease); }
+  .brand:hover svg { background: color-mix(in srgb, var(--text) 16%, transparent); }
   .brand svg rect { fill: transparent; }
-  .brand svg path { fill: var(--on-brand); }
+  .brand svg path { fill: var(--text); }
   .place-name { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; font-size: 20px; font-weight: 700; letter-spacing: -0.015em; }
   .tabs { display: flex; align-items: center; }
   .tabs a { position: relative; color: var(--dim); text-decoration: none; font-weight: 600; white-space: nowrap; transition: color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
   .tabs a:hover, .tabs a[aria-current='page'] { color: var(--text); }
-  .rooms { gap: 4px; margin-left: 10px; }
-  .rooms a { font-size: 15px; line-height: 20px; height: 40px; padding: 0 12px; display: inline-flex; align-items: center; border-radius: var(--r-control); }
-  .rooms a:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+  .rooms { gap: 2px; margin-left: 12px; }
+  .rooms a { font-size: 14.5px; line-height: 20px; height: 38px; padding: 0 12px; display: inline-flex; align-items: center; border-radius: 8px; }
+  .rooms a:hover { color: var(--text); background: var(--wash); }
   .rooms a:active { opacity: .75; }
-  .rooms a[aria-current='page'] { color: var(--text); background: var(--raised); }
+  .rooms a[aria-current='page'] { color: var(--text); background: transparent; }
+  .rooms a[aria-current='page']::after { content: ''; position: absolute; left: 12px; right: 12px; bottom: 2px; height: 2px; border-radius: 2px; background: var(--text); }
   .rooms .ti, .rooms .narrow-only { display: none; }
-  .ti { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-  .find-box { position: relative; flex: 1 1 260px; min-width: 160px; max-width: 420px; margin-left: auto; }
-  .find-box svg { position: absolute; left: 14px; top: 50%; width: 16px; height: 16px; margin-top: -8px; color: var(--dim); pointer-events: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
-  .find-box input[type=search] { min-height: 40px; padding-left: 38px; border-radius: var(--r-pill); background: var(--raised); border-color: transparent; }
-  .find-box input[type=search]:hover { border-color: var(--line); }
-  .find-box input[type=search]:focus-visible { background: var(--surface); }
-  .net-pill { display: inline-flex; align-items: center; gap: 8px; height: 38px; padding: 0 12px; border-radius: var(--r-pill); border: 1px solid var(--line); background: var(--surface); color: var(--text); text-decoration: none; font-size: 13px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
-  .net-pill:hover { border-color: var(--dim); background: var(--raised); }
-  .net-pill[aria-current='page'] { border-color: var(--brand); background: var(--brand-soft); }
-  .net-pill .state-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
-  .net-pill[data-peers='0'] .state-dot { background: var(--dim); }
-  .net-pill-spark { width: 46px; height: 16px; flex: none; overflow: visible; }
-  .net-pill-spark path { fill: none; stroke: var(--brand-hover); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .ti { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .find-box { position: relative; flex: 1 1 260px; min-width: 160px; max-width: 380px; margin-left: auto; }
+  .find-box svg { position: absolute; left: 13px; top: 50%; width: 15px; height: 15px; margin-top: -7.5px; color: var(--dim); pointer-events: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; }
+  .find-box input[type=search] { min-height: 36px; padding-left: 36px; border-radius: var(--r-pill); background: var(--wash); border: 1px solid transparent; font-size: 14px; }
+  .find-box input[type=search]:hover { background: var(--wash-hover); }
+  .find-box input[type=search]:focus-visible { background: var(--surface); border-color: var(--hairline); }
+  .net-pill { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 11px; border-radius: var(--r-pill); border: 1px solid transparent; background: var(--wash); color: var(--dim); text-decoration: none; font-size: 12.5px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; transition: color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
+  .net-pill:hover { color: var(--text); background: var(--wash-hover); }
+  .net-pill[aria-current='page'] { color: var(--text); background: var(--wash-hover); }
+  .net-pill .state-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
+  .net-pill[data-peers='0'] .state-dot { background: var(--dim); opacity: .6; }
+  .net-pill-spark { width: 42px; height: 15px; flex: none; overflow: visible; }
+  .net-pill-spark path { fill: none; stroke: var(--brand); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
   .net-pill-rate { color: var(--dim); text-align: right; }
   .net-pill-rate:empty { display: none; }
   @media (max-width: 1279px) { .net-pill-rate { display: none; } }
   @media (max-width: 1099px) { .net-pill-spark { display: none; } }
   @media (max-width: 700px) { .net-pill { height: 40px; padding: 0 10px; gap: 6px; font-size: 12.5px; } }
   .pills { display: flex; gap: 6px; align-items: center; }
-  .bar-right { flex: none; display: flex; align-items: center; gap: 12px; }
-  .btn.icon-btn { position: relative; width: 40px; padding: 0; justify-content: center; }
-  .bar .icon-btn { min-height: 38px; }
-  .icon-btn svg { flex: none; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-  .tv-dot { position: absolute; top: 6px; right: 6px; width: 9px; height: 9px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 2px var(--bg); }
-  .bar .add-link { min-height: 38px; gap: 6px; padding: 0 12px 0 10px; }
-  .add-link svg { flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
-  .bar .add-link[aria-current='page'] { border-color: var(--dim); }
+  .bar-right { flex: none; display: flex; align-items: center; gap: 6px; }
+  .btn.icon-btn { position: relative; width: 36px; padding: 0; justify-content: center; }
+  .bar .icon-btn, .bar .add-link, .bar .more-btn { min-height: 36px; background: transparent; border-color: transparent; color: var(--dim); }
+  .bar .icon-btn:hover:not(:disabled), .bar .add-link:hover:not(:disabled), .bar .more-btn:hover:not(:disabled) { background: var(--wash); border-color: transparent; color: var(--text); }
+  .icon-btn svg { flex: none; width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .tv-dot { position: absolute; top: 6px; right: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 2px var(--bg); }
+  .bar .add-link { gap: 6px; padding: 0 10px; }
+  .add-link svg { flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; }
+  .bar .add-link[aria-current='page'] { color: var(--text); background: var(--wash); }
   .more-wrap { position: relative; display: flex; align-items: center; }
   .bar .more-btn { display: none; min-height: 38px; padding: 0 10px; }
   .owner { gap: 18px; }
@@ -143,11 +148,11 @@ export const page = `<!doctype html>
   .room-ctl > .count { margin-left: auto; color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
   .kinds { display: flex; gap: 8px; flex-wrap: wrap; margin-right: auto; }
   /* Albums, artists or tracks: one of the three, and always one. */
-  .seg { display: inline-flex; gap: 2px; padding: 3px; border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--surface); }
-  .seg-btn { min-height: 30px; padding: 0 14px; border: 0; border-radius: var(--r-pill); background: transparent; color: var(--dim); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
+  .seg { display: inline-flex; gap: 2px; padding: 3px; border: 0; border-radius: var(--r-pill); background: var(--wash); }
+  .seg-btn { min-height: 30px; padding: 0 13px; border: 0; border-radius: var(--r-pill); background: transparent; color: var(--dim); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
   .seg-btn:hover { color: var(--text); }
-  .seg-btn[aria-pressed='true'] { background: var(--raised); color: var(--text); }
-  .seg-btn[aria-pressed='true']:hover { background: var(--line); }
+  .seg-btn[aria-pressed='true'] { background: var(--pearl); color: var(--pearl-ink); }
+  .seg-btn[aria-pressed='true']:hover { background: #fff; }
   .seg-btn:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
   .field.filter { max-width: 420px; margin: -8px 0 18px; }
   .row-head { display: flex; align-items: baseline; gap: 12px; margin: 0 0 14px; }
@@ -156,7 +161,7 @@ export const page = `<!doctype html>
   .row-head .count { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
   .row-all { margin-left: auto; padding: 6px 0; color: var(--dim); font-size: 13px; font-weight: 600; text-decoration: none; }
   .row-all:hover { color: var(--text); }
-  .home-row { margin-bottom: 40px; }
+  .home-row { margin-bottom: 24px; }
   .find-idle { color: var(--dim); margin: 8px 0 0; }
   #findLib > h2:first-child { margin-top: 8px; }
   .find-group { margin-bottom: 28px; }
@@ -177,60 +182,60 @@ export const page = `<!doctype html>
   h2 { font-size: 20px; font-weight: 700; letter-spacing: -0.015em; margin: 40px 0 16px; display: flex; align-items: baseline; gap: 10px; }
   h2 .count { color: var(--dim); font-weight: 500; font-size: 13px; font-variant-numeric: tabular-nums; }
   h3 { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
-  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-panel); padding: 18px; margin-bottom: 14px; }
+  .card { background: var(--surface); border: 1px solid var(--hairline); border-radius: var(--r-panel); padding: 18px; margin-bottom: 14px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .grow { flex: 1; min-width: 0; }
   .label, label { font-weight: 600; font-size: 14px; }
   .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
   .hint { color: var(--dim); font-size: 12.5px; }
-  input[type=text], input[type=url], input[type=number], input[type=password], input[type=search], select { min-height: 42px; width: 100%; background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: var(--r-control); padding: 8px 12px; font: inherit; transition: border-color var(--t-fast) var(--ease); }
+  input[type=text], input[type=url], input[type=number], input[type=password], input[type=search], select { min-height: 40px; width: 100%; background: var(--wash); color: var(--text); border: 1px solid var(--hairline); border-radius: var(--r-control); padding: 8px 12px; font: inherit; transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
   input::placeholder { color: var(--dim); }
   input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-  .btn { min-height: 38px; padding: 0 16px; border-radius: var(--r-control); border: 1px solid var(--line); background: var(--raised); color: var(--text); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 7px; transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
-  .btn:hover:not(:disabled) { border-color: color-mix(in srgb, var(--dim) 45%, transparent); }
-  .btn.primary { background: var(--brand); border-color: var(--brand); color: var(--on-brand); }
-  .btn.primary:hover:not(:disabled) { background: var(--brand-hover); border-color: var(--brand-hover); }
-  :is(#tab-home, #tab-listen, #tab-watch, #tab-search, #tab-discover, #tab-add, #detail) .btn.primary { background: var(--text); border-color: var(--text); color: var(--bg); }
-  :is(#tab-home, #tab-listen, #tab-watch, #tab-search, #tab-discover, #tab-add, #detail) .btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 84%, var(--bg)); border-color: color-mix(in srgb, var(--text) 84%, var(--bg)); }
+  .btn { min-height: 36px; padding: 0 14px; border-radius: var(--r-control); border: 1px solid var(--hairline); background: var(--wash); color: var(--text); font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer; white-space: nowrap; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 7px; transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
+  .btn:hover:not(:disabled) { background: var(--wash-hover); border-color: color-mix(in srgb, var(--text) 16%, transparent); }
+  .btn.primary { background: var(--pearl); border-color: transparent; color: var(--pearl-ink); }
+  .btn.primary:hover:not(:disabled) { background: #fff; border-color: transparent; }
+  :is(#tab-home, #tab-listen, #tab-watch, #tab-search, #tab-discover, #tab-add, #detail) .btn.primary { background: var(--pearl); border-color: transparent; color: var(--pearl-ink); }
+  :is(#tab-home, #tab-listen, #tab-watch, #tab-search, #tab-discover, #tab-add, #detail) .btn.primary:hover:not(:disabled) { background: #fff; border-color: transparent; }
   .btn.quiet { background: transparent; border-color: transparent; color: var(--dim); }
-  .btn.quiet:hover:not(:disabled) { color: var(--text); border-color: var(--line); }
-  .btn:disabled { opacity: .5; cursor: default; }
+  .btn.quiet:hover:not(:disabled) { color: var(--text); background: var(--wash); border-color: transparent; }
+  .btn:disabled { opacity: .45; cursor: default; }
   /* A press shows at once, before the click lands. */
   .btn:active:not(:disabled), .np-btn:active:not(:disabled), .seg-btn:active, .chip:active:not([aria-disabled='true']), .track-play:active, .person:active, .brand:active svg, .np-art:active, .album-open:active .sleeve { transform: scale(.96); }
   .tabs a:active, .row-all:active, .page-by:active, .track-of:active, .np-title:active, .np-sub a:active, .music-link:active, .np-action:active { opacity: .7; }
-  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
-  .chip { min-height: 32px; padding: 0 14px; border-radius: var(--r-pill); border: 1px solid var(--line); background: transparent; color: var(--dim); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: color var(--t-fast) var(--ease), background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease); }
-  .chip:hover { color: var(--text); border-color: color-mix(in srgb, var(--dim) 45%, transparent); }
-  .chip[aria-expanded='true'] { background: var(--raised); color: var(--text); border-color: var(--brand); }
-  .panel { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
-  .list { display: flex; flex-direction: column; gap: 8px; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 14px; }
+  .chip { min-height: 32px; padding: 0 13px; border-radius: var(--r-pill); border: 1px solid transparent; background: var(--wash); color: var(--dim); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: color var(--t-fast) var(--ease), background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease); }
+  .chip:hover { color: var(--text); background: var(--wash-hover); }
+  .chip[aria-expanded='true'] { background: var(--wash-hover); color: var(--text); border-color: var(--hairline); }
+  .panel { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--hairline); }
+  .list { display: flex; flex-direction: column; gap: 6px; }
   /* Jobs are ephemeral: keep them from pushing the library below the fold. */
   #jobs { max-height: 268px; overflow-y: auto; scrollbar-width: thin; padding-right: 4px; }
   .item.job { padding: 10px 14px; }
   .item.job .name { font-size: 14px; }
-  .item { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); padding: 14px; display: flex; gap: 14px; align-items: center; transition: border-color var(--t-fast) var(--ease); }
-  .item:hover { border-color: color-mix(in srgb, var(--dim) 35%, var(--line)); }
+  .item { background: var(--surface); border: 1px solid transparent; border-radius: var(--r-card); padding: 12px 14px; display: flex; gap: 14px; align-items: center; transition: background var(--t-fast) var(--ease); }
+  .item:hover { background: var(--raised); }
   .item .info { flex: 1; min-width: 0; }
   .item .name { font-weight: 600; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
   .meta { color: var(--dim); font-size: 12.5px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
   .poster { width: 48px; height: 72px; border-radius: 8px; flex: none; background: var(--raised); object-fit: cover; display: flex; align-items: center; justify-content: center; color: var(--dim); font-weight: 700; font-size: 18px; overflow: hidden; }
   .thumb { width: 128px; height: 72px; }
-  .chip[aria-pressed='true'] { background: var(--text); color: var(--bg); border-color: var(--text); }
-  .chip .count { opacity: .7; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .chip[aria-pressed='true'] { background: var(--pearl); color: var(--pearl-ink); border-color: transparent; }
+  .chip .count { opacity: .65; font-size: 12px; font-variant-numeric: tabular-nums; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 24px 16px; }
   .tile { display: flex; flex-direction: column; gap: 2px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; }
-  .tile .poster { width: 100%; height: auto; aspect-ratio: 2 / 3; border-radius: var(--r-card); font-size: 40px; margin-bottom: 8px; background: linear-gradient(160deg, var(--raised), var(--line)); box-shadow: var(--frame-optical); transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease); }
+  .tile .poster { width: 100%; height: auto; aspect-ratio: 2 / 3; border-radius: 10px; font-size: 40px; margin-bottom: 8px; background: var(--surface); box-shadow: none; transition: box-shadow var(--t-fast) var(--ease), opacity var(--t-fast) var(--ease); }
   .grid > .empty { grid-column: 1 / -1; }
-  .tile:hover .poster { transform: translateY(-3px); box-shadow: var(--frame-optical), 0 0 0 1px color-mix(in srgb, var(--ring) 45%, transparent); }
-  .tile:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; border-radius: var(--r-card); }
-  .tile:focus-visible .poster { transform: translateY(-4px); }
+  .tile:hover .poster { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--text) 85%, transparent); }
+  .tile:focus-visible { outline: none; }
+  .tile:focus-visible .poster { box-shadow: 0 0 0 2px var(--text); }
   .tile-title { font-weight: 600; font-size: 14px; line-height: 1.3; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
   .tile-meta { color: var(--dim); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .tile-meta.ok { color: var(--ok); }
   .tile-art { position: relative; }
-  .tile-progress { position: absolute; left: 8px; right: 8px; bottom: 8px; height: 3px; border-radius: 2px; background: rgba(255,255,255,.28); overflow: hidden; }
-  .tile-progress > span { display: block; height: 100%; background: var(--brand); border-radius: 2px; }
+  .tile-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; border-radius: 0; background: rgba(255,255,255,.22); overflow: hidden; }
+  .tile-progress > span { display: block; height: 100%; background: var(--brand); }
   .more { grid-column: 1 / -1; display: flex; justify-content: center; padding: 12px; }
   /* ==== Keep playing: the newest unfinished thing large, the others beside it ==== */
   #keepWrap { margin-bottom: 40px; }
@@ -290,22 +295,45 @@ export const page = `<!doctype html>
   a.tile { color: inherit; text-decoration: none; }
   #ytSave { width: min(760px, calc(100% - 24px)); max-height: calc(100% - 48px); padding: 0; border: 1px solid var(--line); border-radius: var(--r-panel); background: var(--surface); color: var(--text); box-shadow: 0 40px 90px rgba(0,0,0,.5); }
   #ytSave::backdrop { background: color-mix(in srgb, #05060a 72%, transparent); backdrop-filter: blur(6px); }
-  /* The TVs dialog: the save dialog's look at a smaller width. */
-  dialog.sheet { width: min(480px, calc(100% - 24px)); max-height: calc(100% - 48px); padding: 0; border: 1px solid var(--line); border-radius: var(--r-panel); background: var(--surface); color: var(--text); box-shadow: 0 40px 90px rgba(0,0,0,.5); }
-  dialog.sheet::backdrop { background: color-mix(in srgb, #05060a 72%, transparent); backdrop-filter: blur(6px); }
+  /* The TVs dialog: quiet cinema surface with hairline separation. */
+  dialog.sheet { width: min(440px, calc(100% - 24px)); max-height: calc(100% - 48px); padding: 0; border: 1px solid var(--hairline); border-radius: 20px; background: var(--surface); color: var(--text); box-shadow: 0 32px 80px rgba(0,0,0,.68); }
+  dialog.sheet::backdrop { background: color-mix(in srgb, #05060a 76%, transparent); backdrop-filter: blur(8px); }
   .sheet-body { position: relative; padding: 22px; }
-  .sheet-body h3 { font-size: 20px; margin: 0 96px 14px 0; }
+  .sheet-body h3 { font-size: 18px; font-weight: 700; letter-spacing: -0.015em; margin: 0 72px 16px 0; }
   .sheet-body h3:focus { outline: none; }
   .sheet-close { position: absolute; top: 14px; right: 14px; }
-  .tv-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); min-height: 44px; }
+  .tv-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--hairline); min-height: 44px; }
   .tv-row:first-child { border-top: 0; }
   .tv-row .text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-  .tv-row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .tv-row small { color: var(--dim); }
-  .tv-state { width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--dim); flex: none; box-sizing: border-box; }
+  .tv-row strong { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tv-row small { color: var(--dim); font-size: 12.5px; }
+  .tv-state { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--dim); flex: none; box-sizing: border-box; }
   .tv-state.ready { background: var(--ok); border-color: var(--ok); }
   .tv-state.playing { background: var(--brand); border-color: var(--brand); }
-  #castNow { padding: 14px; border-radius: var(--r-card); background: var(--raised); margin-bottom: 12px; }
+  #castNow { padding: 16px; border-radius: 16px; background: var(--bg); border: 1px solid var(--hairline); margin-bottom: 14px; display: flex; flex-direction: column; gap: 14px; }
+  .cast-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .cast-head-meta { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .cast-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
+  .cast-dot.handoff { background: var(--brand); }
+  .cast-dot.paused { background: var(--dim); }
+  .cast-where { font-size: 12px; font-weight: 600; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cast-stop-ic { width: 30px; height: 30px; padding: 0; border-radius: 50%; border: 0; background: transparent; color: var(--dim); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+  .cast-stop-ic:hover { background: var(--wash-hover); color: var(--text); }
+  .cast-now-title { font-size: 16px; font-weight: 700; letter-spacing: -0.015em; line-height: 1.25; }
+  .cast-scrub { display: flex; flex-direction: column; gap: 6px; }
+  .cast-scrub input[type=range] { -webkit-appearance: none; appearance: none; width: 100%; height: 3px; border-radius: 99px; background: var(--wash-hover); accent-color: var(--pearl); margin: 4px 0; cursor: pointer; border: 0; padding: 0; min-height: 0; }
+  .cast-scrub input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 11px; height: 11px; border-radius: 50%; background: var(--pearl); border: 0; }
+  .cast-times { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 11.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .cast-times strong { color: var(--text); font-weight: 600; }
+  .cast-transport { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 2px 4px; }
+  .cast-ic { border: 0; background: transparent; color: var(--text); border-radius: 10px; min-width: 44px; min-height: 44px; padding: 4px 6px; display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; cursor: pointer; font: inherit; font-size: 10.5px; color: var(--dim); transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
+  .cast-ic:hover { background: var(--wash); color: var(--text); }
+  .cast-ic svg { width: 19px; height: 19px; color: var(--text); }
+  .cast-ic span { max-width: 64px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cast-play-disc { width: 46px; height: 46px; border-radius: 50%; border: 0; background: var(--pearl); color: var(--pearl-ink); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex: none; transition: transform var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
+  .cast-play-disc:hover { background: #fff; transform: scale(1.04); }
+  .cast-play-disc:active { transform: scale(.95); }
+  .cast-play-disc svg { width: 19px; height: 19px; }
   #pairForm { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
   #pairForm .field { margin: 0; }
   .cc-sec { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
@@ -442,7 +470,7 @@ export const page = `<!doctype html>
     dialog.menu { left: 0; right: 0; top: auto; bottom: 0; width: 100%; max-width: none; max-height: calc(100dvh - 28px); border-radius: 20px 20px 0 0; border-width: 1px 0 0; padding: 8px 8px calc(10px + env(safe-area-inset-bottom, 0px)); }
     dialog.menu::backdrop { background: rgb(0 0 0 / .5); }
   }
-  #castBar { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(16px + var(--nav-h)); z-index: 40; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 8px 10px 8px 16px; box-shadow: 0 8px 28px #0004; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); }
+  #castBar { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(16px + var(--nav-h)); z-index: 40; background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(18px); border: 1px solid var(--hairline); border-radius: 14px; padding: 8px 10px 8px 14px; box-shadow: 0 12px 36px rgba(0,0,0,.48); display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); }
   #castBar .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(84px + var(--nav-h)); z-index: 50; display: inline-flex; align-items: center; gap: 10px; background: var(--text); color: var(--bg); padding: 10px 14px 10px 16px; border-radius: 10px; font-size: 14px; max-width: calc(100% - 24px); cursor: pointer; }
   #toast[hidden] { display: none; }
@@ -505,10 +533,10 @@ export const page = `<!doctype html>
   #playerModal { --p-bg:#08090c; --p-surface:#101218; --p-raised:#171a22; --p-line:#232733; --p-text:#f2f4f8; --p-dim:#98a0b3;
     position: fixed; inset: 0; background: var(--p-bg); color: var(--p-text); z-index: 100; display: none; flex-direction: column; overflow: hidden; }
   #playerModal.open { display: flex; }
-  #playerModal .btn { background: rgba(23,26,34,.72); border-color: rgba(255,255,255,.12); color: var(--p-text); min-height: 36px; padding: 0 12px; backdrop-filter: blur(12px); }
-  #playerModal .btn:hover:not(:disabled) { border-color: var(--brand); background: rgba(145,71,255,.22); }
-  #playerModal .btn.primary { background: var(--brand); border-color: var(--brand); color: var(--on-brand); }
-  #playerModal .btn.primary:hover:not(:disabled) { background: var(--brand-hover); border-color: var(--brand-hover); }
+  #playerModal .btn { background: rgba(255,255,255,.08); border-color: rgba(255,255,255,.10); color: var(--p-text); min-height: 34px; padding: 0 12px; backdrop-filter: blur(12px); }
+  #playerModal .btn:hover:not(:disabled) { border-color: rgba(255,255,255,.22); background: rgba(255,255,255,.15); }
+  #playerModal .btn.primary { background: var(--pearl); border-color: transparent; color: var(--pearl-ink); }
+  #playerModal .btn.primary:hover:not(:disabled) { background: #fff; border-color: transparent; }
   #playerModal select { background: rgba(23,26,34,.85); color: var(--p-text); border-color: rgba(255,255,255,.12); min-height: 36px; width: auto; backdrop-filter: blur(12px); }
   .p-top { position: absolute; z-index: 2; top: 0; left: 0; right: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 16px 22px 32px; background: linear-gradient(180deg,rgba(0,0,0,.82),transparent); transition: opacity .2s; }
   .p-head { min-width: 0; flex: 1; }
@@ -933,8 +961,8 @@ export const page = `<!doctype html>
   .view-head { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 18px; margin-bottom: 20px; }
   .view-head h2.view-title { margin: 0; font-size: 32px; line-height: 1.08; letter-spacing: -.025em; font-weight: 800; }
   .view-head .view-end { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-  .poster.gen { position: relative; display: flex; flex-direction: column; align-items: flex-start; justify-content: space-between; aspect-ratio: 2 / 3; width: 100%; height: auto; padding: 14px 15px; border-radius: var(--r-card); overflow: hidden; isolation: isolate; color: #fff; container-type: inline-size; text-align: left; font-size: inherit; background: linear-gradient(165deg, hsl(var(--h, 258) 58% 36%), hsl(calc(var(--h, 258) + 48) 64% 11%)); }
-  .poster.gen::before { content: ''; position: absolute; z-index: -1; pointer-events: none; }
+  .poster.gen { position: relative; display: flex; flex-direction: column; align-items: flex-start; justify-content: space-between; aspect-ratio: 2 / 3; width: 100%; height: auto; padding: 14px 15px; border-radius: 10px; overflow: hidden; isolation: isolate; color: #f4f5f7; container-type: inline-size; text-align: left; font-size: inherit; background: linear-gradient(165deg, hsl(var(--h, 258) 20% 18%), hsl(var(--h, 258) 18% 9%)); box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }
+  .poster.gen::before { display: none; }
   .poster.gen.v0::before { inset: -18% -42% 44% 22%; border-radius: 50%; background: hsl(calc(var(--h, 258) + 170) 78% 62% / .62); }
   .poster.gen.v1::before { inset: 0; background: repeating-linear-gradient(118deg, transparent 0 16px, hsl(0 0% 100% / .09) 16px 18px); }
   .poster.gen.v2::before { left: -30%; right: -30%; top: 26%; height: 34%; transform: rotate(-16deg); background: hsl(calc(var(--h, 258) + 140) 78% 56% / .62); }
@@ -951,10 +979,56 @@ export const page = `<!doctype html>
   .poster.gen.wide.long .poster-title { font-size: 7cqi; }
   .home-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-bottom: 28px; }
   .home-pair.single { grid-template-columns: 1fr; }
-  .home-hero, .watch-hero, .tonight-card { position: relative; overflow: hidden; isolation: isolate; display: flex; flex-direction: column; justify-content: flex-end; gap: 12px; min-height: 264px; padding: 28px 30px; border: 0; border-radius: 22px; color: #fff; background: linear-gradient(120deg, hsl(var(--h, 258) 60% 30%), hsl(calc(var(--h, 258) + 55) 66% 9%)); }
+  .home-hero, .watch-hero, .tonight-card { position: relative; overflow: hidden; isolation: isolate; display: flex; flex-direction: column; justify-content: flex-end; gap: 10px; min-height: 256px; padding: 26px 28px; border: 1px solid var(--hairline); border-radius: 18px; color: #fff; background: linear-gradient(135deg, #15171e 0%, #090a0e 100%); }
   .watch-hero { min-height: 316px; margin-bottom: 22px; }
-  .tonight-card { min-height: 248px; padding: 22px 24px; border-radius: 18px; }
-  .home-hero::before, .watch-hero::before, .tonight-card::before { content: ''; position: absolute; z-index: -1; right: -6%; top: -30%; width: 58%; aspect-ratio: 1; border-radius: 50%; pointer-events: none; background: radial-gradient(circle at 35% 35%, hsl(calc(var(--h, 258) + 165) 84% 66% / .88), hsl(calc(var(--h, 258) + 120) 80% 40% / .14) 70%); }
+  .tonight-card { min-height: 240px; padding: 22px 24px; border-radius: 16px; }
+  .home-hero::before, .watch-hero::before, .tonight-card::before { display: none; }
+  /* ==== Velvet Cinema Stage & Horizontal Curated Discovery Rails ==== */
+  .cinema-stage { position: relative; overflow: hidden; isolation: isolate; min-height: 390px; padding: 36px 38px 32px; margin: 0 0 32px; border-radius: 20px; background: #090a0e; color: #f4f5f7; display: flex; flex-direction: column; justify-content: flex-end; gap: 10px; }
+  .cinema-stage-bg { position: absolute; inset: 0; z-index: -2; width: 100%; height: 100%; object-fit: cover; object-position: center 22%; transition: opacity .35s var(--ease); }
+  .cinema-stage::after { content: ''; position: absolute; inset: 0; z-index: -1; pointer-events: none; background: linear-gradient(90deg, rgba(6,7,10,.94) 0%, rgba(6,7,10,.72) 32%, rgba(6,7,10,.18) 62%, transparent 82%), linear-gradient(180deg, rgba(6,7,10,.35) 0%, transparent 22%, rgba(6,7,10,.25) 55%, rgba(6,7,10,.92) 86%, #06070a 100%); }
+  .cinema-stage-body { max-width: 540px; display: flex; flex-direction: column; gap: 8px; }
+  .cinema-stage-logo { max-width: min(340px, 78%); max-height: 76px; width: auto; height: auto; object-fit: contain; object-position: left bottom; filter: drop-shadow(0 4px 16px rgba(0,0,0,.85)); display: block; margin-bottom: 4px; }
+  .cinema-stage-title { margin: 0; font-size: clamp(28px, 3.6vw, 44px); font-weight: 800; line-height: 1.04; letter-spacing: -.03em; color: #fff; }
+  .cinema-stage-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 13.5px; font-weight: 500; color: rgba(244,245,247,.78); font-variant-numeric: tabular-nums; }
+  .cinema-stage-facts strong { color: #fff; font-weight: 700; }
+  .cinema-stage-desc { margin: 2px 0 0; font-size: 14px; line-height: 1.48; color: rgba(244,245,247,.74); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; max-width: 52ch; }
+  .cinema-stage-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 8px; }
+  .cinema-stage-acts .btn { min-height: 40px; padding: 0 18px; border-radius: 999px; background: rgba(255,255,255,.10); border: 1px solid rgba(255,255,255,.14); color: #fff; backdrop-filter: blur(10px); }
+  .cinema-stage-acts .btn:hover { background: rgba(255,255,255,.18); border-color: rgba(255,255,255,.28); }
+  .cinema-stage-acts .btn.primary { background: var(--pearl); color: var(--pearl-ink); border-color: transparent; font-weight: 700; }
+  .cinema-stage-acts .btn.primary:hover { background: #fff; }
+  .cinema-shelf { margin-bottom: 22px; }
+  .cinema-shelf-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 0 8px; }
+  .cinema-shelf-head h2 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -.015em; }
+  .cinema-shelf-all { border: 0; background: transparent; color: var(--dim); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; padding: 2px 0; }
+  .cinema-shelf-all:hover { color: var(--text); }
+  .cinema-rail { display: flex; align-items: flex-start; gap: 12px; overflow-x: auto; padding: 2px 2px 4px; scrollbar-width: none; scroll-snap-type: x proximity; }
+  .cinema-rail::-webkit-scrollbar { display: none; }
+  .cinema-card { flex: 0 0 156px; width: 156px; min-width: 156px; max-width: 156px; display: flex; flex-direction: column; align-items: stretch; gap: 6px; border: 0; padding: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; scroll-snap-align: start; }
+  .cinema-card-art { position: relative; display: block; width: 100%; aspect-ratio: 2 / 3; border-radius: 9px; overflow: hidden; background: var(--surface); transition: box-shadow var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
+  .cinema-card-art > img, .cinema-card-art > .poster { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 0; margin: 0; }
+  .cinema-card:hover .cinema-card-art, .cinema-card:focus-visible .cinema-card-art { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--text) 92%, transparent); transform: translateY(-2px); }
+  .cinema-card:focus-visible { outline: none; }
+  .cinema-card-title { display: block; width: 100%; min-width: 0; font-size: 13px; font-weight: 600; line-height: 1.28; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cinema-card-sub { display: block; width: 100%; min-width: 0; font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cinema-skel { flex: 0 0 156px; width: 156px; min-width: 156px; aspect-ratio: 2 / 3; border-radius: 9px; background: var(--surface); opacity: .6; }
+  dialog.sheet.wide-sheet { width: min(820px, calc(100% - 24px)); }
+  .cat-hero { position: relative; overflow: hidden; min-height: 240px; margin: -22px -22px 18px; padding: 24px 22px 20px; display: flex; flex-direction: column; justify-content: flex-end; gap: 6px; background: #090a0e; color: #fff; }
+  .cat-hero img.bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center 22%; opacity: .72; }
+  .cat-hero::after { content: ''; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(6,7,10,.25) 0%, rgba(6,7,10,.78) 68%, var(--surface) 100%); }
+  .cat-hero > :not(img.bg) { position: relative; z-index: 1; }
+  .cat-hero h3 { margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -.025em; }
+  .cat-meta { font-size: 13px; color: rgba(244,245,247,.78); font-variant-numeric: tabular-nums; }
+  .cat-desc { font-size: 14px; line-height: 1.55; color: var(--dim); margin: 0 0 14px; }
+  .cat-cast { font-size: 12.5px; color: var(--dim); margin: 0 0 16px; }
+  .cat-cast strong { color: var(--text); font-weight: 600; }
+  .shelf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 18px 14px; margin-top: 12px; }
+  .shelf-grid .cinema-card { flex: none; width: 100%; min-width: 0; max-width: none; }
+  @media (max-width: 700px) {
+    .cinema-stage { min-height: 290px; padding: 22px 20px 20px; border-radius: 16px; }
+    .cinema-card, .cinema-skel { flex: 0 0 124px; width: 124px; min-width: 124px; max-width: 124px; }
+  }
   .home-hero.music::before { display: none; }
   .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: linear-gradient(90deg, color-mix(in srgb, var(--bg) 82%, transparent), transparent 68%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.38) 54%, rgba(6,7,10,.74) 80%, rgba(6,7,10,.96) 100%); }
   .hero-backdrop { position: absolute; z-index: -2; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
@@ -1288,6 +1362,7 @@ export const page = `<!doctype html>
       <a class="net-pill" id="netPill" href="#sharing" data-tab="sharing" data-peers="0" aria-label="Network and sharing" title="Network and sharing"><span class="state-dot" aria-hidden="true"></span><span id="netPillPeers">0 peers</span><svg class="net-pill-spark" viewBox="0 0 54 18" aria-hidden="true"><path id="netPillPath" d=""></path></svg><span class="net-pill-rate" id="netPillRate"></span></a>
       <a class="btn add-link" id="addLink" href="#add" data-tab="add" title="Add to library"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Add to library</span></a>
       <button class="btn quiet icon-btn" id="tvBtn" type="button" aria-haspopup="dialog" aria-label="TVs" title="TVs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V6a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-6M3 13a6 6 0 0 1 6 6M3 17a2 2 0 0 1 2 2"/></svg><span class="tv-dot" id="tvDot" hidden></span></button>
+      <a class="btn quiet icon-btn" id="settingsBtn" href="#settings" data-tab="settings" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></a>
       <div class="more-wrap">
         <button class="btn quiet more-btn" id="moreBtn" type="button" aria-haspopup="dialog">More</button>
         <nav class="tabs owner" id="ownerNav" aria-label="This relay">
@@ -1315,8 +1390,7 @@ export const page = `<!doctype html>
 
   <!-- ==== Home: paired Listen/Watch quick start, what is not finished, pinned Liked Songs, The Porch, then a row of music and a row of video ==== -->
   <section id="tab-home" data-panel="home">
-    <div class="view-head"><h2 class="view-title">Home</h2></div>
-    <div class="home-pair" id="homeHero" hidden></div>
+    <div id="homeHero" hidden></div>
     <section id="keepWrap" hidden>
       <div class="row-head"><h2>Keep playing</h2></div>
       <div class="keep" id="keep"></div>
@@ -1324,6 +1398,7 @@ export const page = `<!doctype html>
     <div id="homePinned" class="home-pinned" hidden></div>
     <section id="homePorch" class="home-porch" hidden></section>
     <div id="homeRows"></div>
+    <div id="homeCurated"></div>
   </section>
 
   <!-- ==== Listen: the music room ==== -->
@@ -1356,6 +1431,7 @@ export const page = `<!doctype html>
       <button class="chip" type="button" id="watchSaved" aria-pressed="false">Saved here</button>
     </div>
     <div id="entries"></div>
+    <div id="watchCurated"></div>
   </section>
 
   <!-- ==== One album, one artist, one title: a page of its own, under the room it belongs to ==== -->
@@ -1693,6 +1769,19 @@ export const page = `<!doctype html>
     <h3 id="coverTitle" tabindex="-1"></h3>
     <button class="btn quiet sheet-close" id="coverClose" type="button" data-close>Close</button>
     <div id="coverBody"></div>
+  </div>
+</dialog>
+<dialog id="catTitleDlg" class="sheet wide-sheet" aria-labelledby="catTitleHead">
+  <div class="sheet-body">
+    <button class="btn quiet sheet-close" id="catTitleClose" type="button" data-close style="z-index:3">Close</button>
+    <div id="catTitleBody"></div>
+  </div>
+</dialog>
+<dialog id="shelfDlg" class="sheet wide-sheet" aria-labelledby="shelfDlgTitle">
+  <div class="sheet-body">
+    <h3 id="shelfDlgTitle" tabindex="-1"></h3>
+    <button class="btn quiet sheet-close" id="shelfDlgClose" type="button" data-close>Close</button>
+    <div id="shelfDlgBody"></div>
   </div>
 </dialog>
 <dialog id="extSourcesDlg" class="sheet" aria-labelledby="extSourcesTitle">
@@ -3238,63 +3327,297 @@ function heroTitleEl (imdb, title, isLong) {
   wrap.appendChild(logo)
   return wrap
 }
+// ==== Curated Zero-Duplicate Discovery Shelves (parity with Android/iOS/Desktop/TV catalog_shelves) ====
+const CURATED_SHELVES = [
+  { id: 'home_trending_movies', title: 'Trending Movies', type: 'movie', list: 'top', genre: '' },
+  { id: 'home_trending_series', title: 'Trending TV Shows', type: 'series', list: 'top', genre: '' },
+  { id: 'home_scifi_movies', title: 'Sci-Fi & Future Cinema', type: 'movie', list: 'top', genre: 'Sci-Fi' },
+  { id: 'home_drama_series', title: 'Acclaimed Drama Series', type: 'series', list: 'imdbRating', genre: 'Drama' },
+  { id: 'home_action_movies', title: 'Action & Adventure', type: 'movie', list: 'top', genre: 'Action' },
+  { id: 'home_crime_series', title: 'Crime & Mystery Series', type: 'series', list: 'top', genre: 'Crime' },
+  { id: 'home_thriller_movies', title: 'Edge-of-Your-Seat Thrillers', type: 'movie', list: 'top', genre: 'Thriller' },
+  { id: 'home_comedy_series', title: 'Comedy Series', type: 'series', list: 'top', genre: 'Comedy' },
+  { id: 'home_top_rated_movies', title: 'Critically Acclaimed Films', type: 'movie', list: 'imdbRating', genre: '' },
+  { id: 'home_scifi_series', title: 'Sci-Fi & Fantasy Series', type: 'series', list: 'top', genre: 'Sci-Fi' },
+  { id: 'home_mystery_movies', title: 'Mystery & Detective Films', type: 'movie', list: 'top', genre: 'Mystery' },
+  { id: 'home_thriller_series', title: 'Binge-Worthy Thriller Series', type: 'series', list: 'top', genre: 'Thriller' },
+  { id: 'home_horror_movies', title: 'Horror & Midnight Cinema', type: 'movie', list: 'top', genre: 'Horror' },
+  { id: 'home_top_rated_series', title: 'Highest Rated TV Series', type: 'series', list: 'imdbRating', genre: '' },
+  { id: 'home_docs_movies', title: 'Documentaries & True Stories', type: 'movie', list: 'top', genre: 'Documentary' },
+  { id: 'home_fantasy_movies', title: 'Epic Fantasy & Adventure', type: 'movie', list: 'top', genre: 'Fantasy' },
+  { id: 'home_action_series', title: 'Action & Spy Series', type: 'series', list: 'top', genre: 'Action' },
+  { id: 'home_comedy_movies', title: 'Comedy Films', type: 'movie', list: 'top', genre: 'Comedy' },
+  { id: 'home_docs_series', title: 'Docuseries & Real World', type: 'series', list: 'top', genre: 'Documentary' },
+  { id: 'home_animation_movies', title: 'Animation & Family', type: 'movie', list: 'top', genre: 'Animation' }
+]
+const curatedCache = new Map()
+let curatedStageItem = null
+let curatedObserver = null
+
+function normCatalogId (item) {
+  const raw = String((item && (item.imdbId || item.id)) || '').trim().toLowerCase()
+  return raw.replace(/^imdb:/, '').split(':')[0]
+}
+function findLibraryTileByImdb (imdb) {
+  if (!imdb) return null
+  const clean = imdb.toLowerCase().replace(/^imdb:/, '')
+  return libraryTiles().find(t => t.imdb && t.imdb.toLowerCase() === clean) || null
+}
+function stageFactsLine (item, libTile) {
+  const parts = []
+  if (item.year) parts.push(String(item.year))
+  if (item.runtime) parts.push(String(item.runtime))
+  if (item.rating) parts.push('★ ' + String(item.rating))
+  if (Array.isArray(item.genres) && item.genres.length) parts.push(item.genres.slice(0, 2).join(' · '))
+  if (libTile) parts.push(libTile.saved ? 'Saved here' : 'In your library')
+  return parts.join(' · ')
+}
+function paintCinemaStage (box, item, libTile, albumsCount) {
+  if (!box || !item) return
+  const imdb = normCatalogId(item)
+  const title = item.title || (libTile && libTile.title) || 'PearTube'
+  const bg = imdb
+    ? h('img', { class: 'cinema-stage-bg', src: '/v1/backdrop/' + encodeURIComponent(imdb), alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } })
+    : null
+  const logoEl = imdb
+    ? h('img', {
+      class: 'cinema-stage-logo',
+      src: '/v1/logo/' + encodeURIComponent(imdb),
+      alt: title,
+      onerror: ev => { ev.currentTarget.replaceWith(h('h2', { class: 'cinema-stage-title' }, title)) }
+    })
+    : h('h2', { class: 'cinema-stage-title' }, title)
+  const facts = stageFactsLine(item, libTile)
+  const desc = item.description || item.overview || ''
+  const acts = []
+  if (libTile) {
+    acts.push(h('button', { class: 'btn primary', onclick: () => play(nextUp(libTile).i.e) }, heroIcon('play'), 'Play'))
+    acts.push(h('a', { class: 'btn', href: '#title/' + encodeURIComponent(libTile.key) }, 'Details'))
+  } else {
+    acts.push(h('button', {
+      class: 'btn primary',
+      onclick: ev => item.type === 'series' ? startCatalogSeriesQueue(item, false, ev.currentTarget) : playExternalTitle(item, ev.currentTarget)
+    }, heroIcon('play'), 'Play'))
+    acts.push(h('button', { class: 'btn', onclick: ev => openCatalogTitleSheet(item, ev.currentTarget) }, 'Details'))
+  }
+  if (albumsCount > 0) acts.push(h('a', { class: 'btn', href: '#listen' }, 'Listen (' + albumsCount + ')'))
+  box.hidden = false
+  box.className = 'cinema-stage'
+  box.replaceChildren(
+    bg,
+    h('div', { class: 'cinema-stage-body' },
+      logoEl,
+      facts ? h('div', { class: 'cinema-stage-facts' }, facts) : null,
+      desc ? h('p', { class: 'cinema-stage-desc' }, desc) : null,
+      h('div', { class: 'cinema-stage-acts' }, ...acts)))
+}
 function renderHomeHero (albums, videos) {
   const box = $('homeHero')
-  if (!albums.length && !videos.length) { box.hidden = true; box.replaceChildren(); return }
+  if (curatedStageItem) {
+    paintCinemaStage(box, curatedStageItem, findLibraryTileByImdb(normCatalogId(curatedStageItem)), albums.length)
+    return
+  }
+  const resuming = resumeTiles(videos)
+  const first = resuming[0] || null
+  const featured = first ? first.t : (videos.find(t => t.imdb && t.saved === t.items.length) || videos.find(t => t.imdb) || videos[0] || null)
+  if (featured) {
+    const mockItem = {
+      imdbId: featured.imdb || '',
+      title: featured.title,
+      year: featured.year || null,
+      type: featured.kind === 'show' ? 'series' : 'movie',
+      description: first ? (timeLeft(first.w.dur - first.w.at) + ' · Continue watching') : ''
+    }
+    paintCinemaStage(box, mockItem, featured, albums.length)
+    return
+  }
+  if (!albums.length) { box.hidden = true; box.replaceChildren(); return }
   box.hidden = false
-  const cards = []
-  if (albums.length) {
-    const allTracks = albumTracksList(albums).map(p => p.i.e).filter(canQueue)
-    const cur = queue.length ? queue[queueIndex] : null
-    const isPlayingNow = Boolean(cur && audioEl && !audioEl.paused && npState === 'playing')
-    const collage = albums.slice(0, 4).map(a => albumArt(a))
-    let listenTitle = plural(allTracks.length, 'track', 'tracks')
-    let listenSub = plural(albums.length, 'album', 'albums')
-    if (cur) {
-      listenTitle = trackName(cur)
-      listenSub = (cur.music && cur.music.artist) || albumName(cur.title)
-    }
-    let primaryBtn
-    if (cur) {
-      primaryBtn = h('button', { class: 'btn primary', type: 'button', onclick: () => musicToggle() }, heroIcon(isPlayingNow ? 'pause' : 'play'), isPlayingNow ? 'Pause' : 'Resume')
-    } else {
-      primaryBtn = h('button', { class: 'btn primary', type: 'button', disabled: !allTracks.length, title: allTracks.length ? null : 'No playable tracks yet.', onclick: () => startQueue(allTracks, allTracks[0], 'Library') }, heroIcon('play'), 'Play all')
-    }
-    cards.push(h('div', { class: 'home-hero music', style: '--h:258' },
-      h('div', { class: 'home-collage', 'aria-hidden': 'true' }, ...collage),
-      h('span', { class: 'eyebrow' }, 'Listen'),
-      h('h2', { class: 'hero-title' + (listenTitle.length > 22 ? ' long' : '') }, listenTitle),
-      h('div', { class: 'hero-facts' }, h('span', null, listenSub)),
-      h('div', { class: 'hero-acts' },
-        primaryBtn,
-        h('button', { class: 'btn', type: 'button', disabled: !allTracks.length, title: allTracks.length ? null : 'No playable tracks yet.', onclick: () => startQueue(shuffled(allTracks), undefined, 'Library', 'Shuffling') }, heroIcon('shuffle'), 'Shuffle'))))
-  }
-  if (videos.length) {
-    const resuming = resumeTiles(videos)
-    const first = resuming[0] || null
-    const featured = first ? first.t : videos.find(t => t.saved === t.items.length) || videos[0]
-    const watchHue = featured ? hueOf(featured.title) : 20
-    let watchTitle = plural(videos.length, 'title', 'titles')
-    let watchSub = 'Movies, series and clips'
-    if (first) {
-      watchTitle = first.t.kind === 'show' && first.i.season ? first.t.title + ' · ' + epWords(first.i) : first.t.title
-      watchSub = timeLeft(first.w.dur - first.w.at)
-    }
+  box.className = 'home-pair single'
+  const allTracks = albumTracksList(albums).map(p => p.i.e).filter(canQueue)
+  box.replaceChildren(h('div', { class: 'home-hero music', style: '--h:258' },
+    h('span', { class: 'eyebrow' }, 'Listen'),
+    h('h2', { class: 'hero-title' }, plural(albums.length, 'album', 'albums')),
+    h('div', { class: 'hero-acts' },
+      h('button', { class: 'btn primary', disabled: !allTracks.length, onclick: () => startQueue(allTracks, allTracks[0], 'Library') }, heroIcon('play'), 'Play all'),
+      h('button', { class: 'btn', disabled: !allTracks.length, onclick: () => startQueue(shuffled(allTracks), undefined, 'Library', 'Shuffling') }, heroIcon('shuffle'), 'Shuffle'))))
+}
+async function openCatalogTitleSheet (item, opener) {
+  const dlg = $('catTitleDlg')
+  const body = $('catTitleBody')
+  if (!dlg || !body) return
+  const imdb = normCatalogId(item)
+  const libTile = findLibraryTileByImdb(imdb)
+  const paint = det => {
+    const d = det || item
+    const title = d.title || item.title || imdb
+    const bg = imdb ? h('img', { class: 'bg', src: '/v1/backdrop/' + encodeURIComponent(imdb), alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } }) : null
+    const facts = [d.year ? String(d.year) : '', d.runtime ? String(d.runtime) : '', d.rating ? ('★ ' + String(d.rating)) : '', Array.isArray(d.genres) && d.genres.length ? d.genres.slice(0, 3).join(' · ') : ''].filter(Boolean).join(' · ')
     const acts = []
-    if (first) acts.push(h('button', { class: 'btn primary', type: 'button', onclick: () => play(first.i.e) }, heroIcon('play'), 'Continue'))
-    else if (featured) acts.push(h('button', { class: 'btn primary', type: 'button', onclick: () => play(nextUp(featured).i.e) }, heroIcon('play'), 'Play'))
-    acts.push(h('a', { class: 'btn', href: '#watch' }, 'Browse Watch'))
-    const heroImdb = first ? first.t.imdb : (videos[0] && videos[0].imdb)
-    cards.push(h('div', { class: 'home-hero', style: '--h:' + watchHue },
-      heroBackdropEl(heroImdb),
-      h('span', { class: 'eyebrow' }, 'Watch'),
-      heroTitleEl(heroImdb, watchTitle, watchTitle.length > 22),
-      h('div', { class: 'hero-facts' }, h('span', null, watchSub)),
-      first ? h('span', { class: 'hero-prog', 'aria-hidden': 'true' }, h('i', { style: 'width:' + Math.max(3, Math.round(first.pct * 100)) + '%' })) : null,
-      h('div', { class: 'hero-acts' }, ...acts)))
+    if (libTile) {
+      acts.push(h('button', { class: 'btn primary', onclick: () => { closeOverlay('ui'); play(nextUp(libTile).i.e) } }, heroIcon('play'), 'Play from Library'))
+      acts.push(h('a', { class: 'btn', href: '#title/' + encodeURIComponent(libTile.key), onclick: () => closeOverlay('ui') }, 'Open in Library'))
+    } else if (item.type === 'series') {
+      acts.push(h('button', { class: 'btn primary', onclick: ev => startCatalogSeriesQueue(d, false, ev.currentTarget) }, heroIcon('play'), 'Play Series'))
+      acts.push(h('button', { class: 'btn', onclick: ev => openExternalSources({ ...d, season: 1, episode: 1, id: d.id + ':s01e01' }, ev.currentTarget) }, 'Sources S1E1'))
+    } else {
+      acts.push(h('button', { class: 'btn primary', onclick: ev => playExternalTitle(d, ev.currentTarget) }, heroIcon('play'), 'Play'))
+      acts.push(h('button', { class: 'btn', onclick: ev => openExternalSources(d, ev.currentTarget) }, 'Sources'))
+      acts.push(h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'external', item: d, title, sub: d.year ? String(d.year) : 'Movie', id: d.id }) }, 'Queue'))
+    }
+    const castLine = Array.isArray(d.cast) && d.cast.length ? d.cast.slice(0, 6).join(', ') : ''
+    body.replaceChildren(
+      h('div', { class: 'cat-hero' }, bg, h('h3', { id: 'catTitleHead', tabindex: '-1' }, title), facts ? h('div', { class: 'cat-meta' }, facts) : null),
+      d.description ? h('p', { class: 'cat-desc' }, d.description) : null,
+      castLine ? h('p', { class: 'cat-cast' }, h('strong', null, 'Cast: '), castLine) : null,
+      h('div', { class: 'row' }, ...acts))
   }
-  box.className = 'home-pair' + (cards.length === 1 ? ' single' : '')
-  box.replaceChildren(...cards)
+  paint(item)
+  openOverlay(dlg, { opener })
+  if (imdb) {
+    try {
+      const det = await api('/v1/catalog/title/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(item.type || 'movie'))
+      if (det && dlg.open) paint({ ...item, ...det })
+    } catch {}
+  }
+}
+function catalogPosterCard (item, onHover) {
+  const imdb = normCatalogId(item)
+  const posterSrc = item.poster || (imdb ? '/v1/poster/' + encodeURIComponent(imdb) : '')
+  const art = posterSrc
+    ? h('img', { src: posterSrc, alt: item.title || '', loading: 'lazy', onerror: ev => { ev.currentTarget.replaceWith(generatedPoster(item.title || '', '', item.type === 'series' ? 'show' : 'movie')) } })
+    : generatedPoster(item.title || '', '', item.type === 'series' ? 'show' : 'movie')
+  const sub = [item.year ? String(item.year) : '', item.rating ? ('★ ' + item.rating) : ''].filter(Boolean).join(' · ')
+  return h('button', {
+    class: 'cinema-card',
+    onmouseenter: onHover ? () => onHover(item) : null,
+    onfocus: onHover ? () => onHover(item) : null,
+    onclick: ev => openCatalogTitleSheet(item, ev.currentTarget)
+  },
+    h('span', { class: 'cinema-card-art' }, art),
+    h('span', { class: 'cinema-card-title' }, item.title || imdb),
+    sub ? h('span', { class: 'cinema-card-sub' }, sub) : null)
+}
+async function openShelfBrowseDialog (spec, opener) {
+  const dlg = $('shelfDlg')
+  const titleEl = $('shelfDlgTitle')
+  const body = $('shelfDlgBody')
+  if (!dlg || !titleEl || !body) return
+  titleEl.textContent = spec.title
+  const entry = curatedCache.get(spec.id) || { items: [], skip: 0, done: false }
+  const paintGrid = () => {
+    const moreBtn = !entry.done
+      ? h('div', { class: 'more' }, h('button', { class: 'btn', onclick: ev => loadNext(ev.currentTarget) }, 'Load more'))
+      : null
+    body.replaceChildren(
+      h('div', { class: 'shelf-grid' }, ...entry.items.map(it => catalogPosterCard(it, null))),
+      moreBtn)
+  }
+  const loadNext = async btn => {
+    const run = async () => {
+      const q = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '') + '&skip=' + entry.skip
+      const r = await api(q)
+      const got = (r && Array.isArray(r.items)) ? r.items : []
+      const seen = new Set(entry.items.map(normCatalogId))
+      for (const it of got) {
+        const id = normCatalogId(it)
+        if (id && !seen.has(id)) { seen.add(id); entry.items.push(it) }
+      }
+      entry.skip += got.length
+      if (!got.length) entry.done = true
+      curatedCache.set(spec.id, entry)
+      paintGrid()
+    }
+    if (btn) return act(btn, run)
+    return run().catch(() => {})
+  }
+  paintGrid()
+  openOverlay(dlg, { opener })
+  if (!entry.items.length) loadNext()
+}
+function fetchCuratedShelf (spec, onDone) {
+  const cur = curatedCache.get(spec.id)
+  if (cur && (cur.items.length || cur.loading || cur.done)) return
+  const state = cur || { items: [], skip: 0, done: false, loading: false }
+  state.loading = true
+  curatedCache.set(spec.id, state)
+  const url = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '')
+  api(url).then(r => {
+    const got = (r && Array.isArray(r.items)) ? r.items : []
+    state.items = got
+    state.skip = got.length
+    state.loading = false
+    if (!got.length) state.done = true
+    curatedCache.set(spec.id, state)
+    onDone()
+  }, () => {
+    state.loading = false
+    state.done = true
+    curatedCache.set(spec.id, state)
+    onDone()
+  })
+}
+function renderCuratedShelvesInto (container, filterType, updateStage) {
+  if (!container) return
+  if (S.status && S.status.privateRouting) { container.replaceChildren(); return }
+  const specs = filterType ? CURATED_SHELVES.filter(s => s.type === filterType) : CURATED_SHELVES
+  const seenIds = new Set()
+  const nodes = []
+  const onHover = updateStage
+    ? item => {
+      curatedStageItem = item
+      const tiles = libraryTiles()
+      paintCinemaStage($('homeHero'), item, findLibraryTileByImdb(normCatalogId(item)), tiles.filter(t => t.kind === 'album').length)
+    }
+    : null
+  let promotedStage = Boolean(curatedStageItem)
+  for (let i = 0; i < specs.length; i++) {
+    const spec = specs[i]
+    const cached = curatedCache.get(spec.id)
+    const raw = (cached && cached.items) || []
+    const visible = []
+    for (const it of raw) {
+      const id = normCatalogId(it)
+      if (!id || seenIds.has(id)) continue
+      seenIds.add(id)
+      visible.push(it)
+    }
+    if (!promotedStage && updateStage && visible.length) {
+      promotedStage = true
+      curatedStageItem = visible[0]
+      const tiles = libraryTiles()
+      paintCinemaStage($('homeHero'), visible[0], findLibraryTileByImdb(normCatalogId(visible[0])), tiles.filter(t => t.kind === 'album').length)
+    }
+    if (cached && cached.done && !visible.length) continue
+    const rail = visible.length
+      ? h('div', { class: 'cinema-rail' }, ...visible.slice(0, 18).map(it => catalogPosterCard(it, onHover)))
+      : h('div', { class: 'cinema-rail' }, ...Array.from({ length: 7 }, () => h('div', { class: 'cinema-skel', 'aria-hidden': 'true' })))
+    const sec = h('section', { class: 'cinema-shelf', 'data-shelf': spec.id },
+      h('div', { class: 'cinema-shelf-head' },
+        h('h2', null, spec.title),
+        h('button', { class: 'cinema-shelf-all', onclick: ev => openShelfBrowseDialog(spec, ev.currentTarget) }, 'See all ›')),
+      rail)
+    nodes.push(sec)
+  }
+  container.replaceChildren(...nodes)
+  const triggerRedraw = () => renderCuratedShelvesInto(container, filterType, updateStage)
+  // Fetch the first 5 shelves immediately; lazy-load remaining shelves as the user scrolls.
+  for (let i = 0; i < Math.min(5, specs.length); i++) fetchCuratedShelf(specs[i], triggerRedraw)
+  if ('IntersectionObserver' in window) {
+    if (curatedObserver) curatedObserver.disconnect()
+    curatedObserver = new IntersectionObserver(entries => {
+      for (const e of entries) {
+        if (!e.isIntersecting) continue
+        const sid = e.target.dataset.shelf
+        const spec = specs.find(s => s.id === sid)
+        if (spec) fetchCuratedShelf(spec, triggerRedraw)
+        curatedObserver.unobserve(e.target)
+      }
+    }, { rootMargin: '600px' })
+    for (const el of container.querySelectorAll('[data-shelf]')) curatedObserver.observe(el)
+  } else {
+    for (const spec of specs) fetchCuratedShelf(spec, triggerRedraw)
+  }
 }
 function renderHomePinned (albums) {
   const box = $('homePinned')
@@ -3429,6 +3752,7 @@ function renderHome (force) {
   if (!rows.length && !keep.length) rows.push(emptyNote('Nothing in your library yet.'))
   $('homeRows').replaceChildren(...rows)
   paintRows()
+  renderCuratedShelvesInto($('homeCurated'), '', true)
 }
 
 // ---- Watch: the video room. Four views share one library: Rows (default, with kind chips), Tonight (three picks
@@ -3678,6 +4002,7 @@ function renderLibrary (force) {
   if (!every.length) {
     $('watchHero').hidden = true
     $('entries').replaceChildren(emptyNote(tiles.length ? 'No video yet. Your albums are in Listen.' : 'Nothing in your library yet.'))
+    if (!watchSaved) renderCuratedShelvesInto($('watchCurated'), '', false)
     return
   }
   if (!all.length) {
@@ -3705,6 +4030,12 @@ function renderLibrary (force) {
   parts.push(keep.length || extra.length ? homeRow(wide ? 'Clips' : 'Movies and series', '', '', grid) : grid)
   if (extra.length) parts.push(homeRow('Clips', 'All clips', '#watch/clips', h('div', { class: 'grid wide-grid' }, extra.slice(0, 12).map(t => wideTile(t, tileLine(t), 0, () => openDetail(t.key))))))
   $('entries').replaceChildren(...parts)
+  let curatedFilter = ''
+  if (kind === 'movie') curatedFilter = 'movie'
+  else if (kind === 'show') curatedFilter = 'series'
+  else if (kind === 'video') curatedFilter = null
+  if (curatedFilter === null || watchSaved) $('watchCurated').replaceChildren()
+  else renderCuratedShelvesInto($('watchCurated'), curatedFilter, false)
   const more = $('libMore')
   if (more && 'IntersectionObserver' in window) {
     const io = new IntersectionObserver(entries => { if (entries.some(x => x.isIntersecting)) { io.disconnect(); showMore() } }, { rootMargin: '600px' })
@@ -6070,10 +6401,14 @@ function tvMenu (opener, e) {
   return openMenu(opener, 'Play on a TV', items)
 }
 async function castTo (tv, e) {
+  const fromHere = Boolean(player && playerEntry === e)
+  const startPositionMs = fromHere ? Math.max(0, Math.round(currentMediaTime() * 1000)) : 0
   try {
-    await api('/v1/cast/play', { body: { receiverId: tv.id, key: e.key } })
-    if (player && playerEntry === e) closePlayer()
-    toast('Playing on ' + (tv.name || 'the TV'))
+    const body = { receiverId: tv.id, key: e.key }
+    if (startPositionMs > 0) body.startPositionMs = startPositionMs
+    await api('/v1/cast/play', { body })
+    if (fromHere) closePlayer()
+    toast(startPositionMs > 0 ? ('Playing on ' + (tv.name || 'the TV') + ' · ' + fmtClock(startPositionMs / 1000)) : ('Playing on ' + (tv.name || 'the TV')))
   } catch (err) {
     toast((tv.name || 'The TV') + ' is not reachable: ' + err.message)
   }
@@ -8619,6 +8954,10 @@ const ccList = () => (S.chromecast && S.chromecast.devices) || []
 const tvsOpen = () => Boolean(overlay && overlay.el === $('tvsDlg'))
 let tvsShown = ''
 let ccShown = ''
+function fmtEndsAtClock (remainSec) {
+  const d = new Date(Date.now() + Math.max(0, remainSec) * 1000)
+  return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+}
 // What a TV can do now, in the words of the dialog and of the Play on a TV menu.
 function tvState (tv) {
   const s = S.cast && S.cast.session
@@ -8676,7 +9015,8 @@ function renderCastBar () {
   if (session) {
     bar.hidden = false
     const state = session.state || {}
-    redrawKeepingFocus(bar, [h('div', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'name' }, state.title || 'A film'), h('div', { class: 'meta' }, 'on ' + session.receiverName)), ...castButtons()])
+    const title = (state.entry && state.entry.title) || state.title || 'A film'
+    redrawKeepingFocus(bar, [h('div', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'name' }, title), h('div', { class: 'meta' }, 'on ' + session.receiverName)), ...castButtons()])
     return
   }
   if (cc && cc.active && cc.device) {
@@ -8781,6 +9121,59 @@ $('ccHostForm').onsubmit = async ev => {
     say('ccMsg', 'Added Chromecast at ' + host + '.')
   }, 'ccMsg')
 }
+const CAST_SVG_PATHS = {
+  rew: 'M12 5a7 7 0 1 1-6.7 9M12 5L9 2M12 5l-3 3',
+  fwd: 'M12 5a7 7 0 1 0 6.7 9M12 5l3-3M12 5l3 3',
+  play: 'M8 5.5v13l11-6.5z',
+  pause: 'M7 5h3.5v14H7zM13.5 5H17v14h-3.5z',
+  stop: 'M6 6h12v12H6z',
+  audio: 'M11 5L6 9H3v6h3l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12',
+  subs: 'M4 6h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1zM7 13h4M13 13h4M7 10h2M11 10h6'
+}
+function castSvg (name, filled = false) {
+  const ns = 'http://www.w3.org/2000/svg'
+  const s = document.createElementNS(ns, 'svg')
+  s.setAttribute('viewBox', '0 0 24 24')
+  s.setAttribute('aria-hidden', 'true')
+  const p = document.createElementNS(ns, 'path')
+  p.setAttribute('d', CAST_SVG_PATHS[name] || '')
+  if (filled) {
+    p.setAttribute('fill', 'currentColor')
+    p.setAttribute('stroke', 'none')
+  } else {
+    p.setAttribute('fill', 'none')
+    p.setAttribute('stroke', 'currentColor')
+    p.setAttribute('stroke-width', '1.65')
+    p.setAttribute('stroke-linecap', 'round')
+    p.setAttribute('stroke-linejoin', 'round')
+  }
+  s.appendChild(p)
+  return s
+}
+function castTrackShort (t, idx) {
+  if (!t) return 'Off'
+  if (t.language) return t.language.slice(0, 10)
+  if (t.title) return t.title.slice(0, 10)
+  return 'Track ' + (idx + 1)
+}
+function cycleCastAudio (state, audioTracks) {
+  if (!audioTracks.length) return
+  const curIdx = audioTracks.findIndex(t => t.stream === state.audio)
+  const next = audioTracks[(curIdx + 1) % audioTracks.length]
+  castControl({ action: 'selectAudio', stream: next.stream })
+}
+function cycleCastSub (state, subTracks) {
+  if (!subTracks.length) return
+  const curIdx = subTracks.findIndex(t => t.stream === state.subtitle)
+  if (curIdx === -1) castControl({ action: 'selectSubtitle', stream: subTracks[0].stream })
+  else if (curIdx + 1 < subTracks.length) castControl({ action: 'selectSubtitle', stream: subTracks[curIdx + 1].stream })
+  else castControl({ action: 'selectSubtitle', stream: -1 })
+}
+function castStatusBadge (state) {
+  if (state.buffering) return 'Buffering'
+  if (state.playing) return 'Playing on TV'
+  return 'Paused on TV'
+}
 function renderCast () {
   const c = S.cast
   const session = c && c.session
@@ -8793,8 +9186,73 @@ function renderCast () {
   $('castNow').hidden = !session
   if (session) {
     const state = session.state || {}
-    const clock = state.durationMs ? fmtClock((state.positionMs || 0) / 1000) + ' / ' + fmtClock(state.durationMs / 1000) : ''
-    redrawKeepingFocus($('castNow'), [h('div', { class: 'label' }, 'Playing on ' + session.receiverName), h('strong', null, state.title || 'A film'), clock ? h('div', { class: 'meta' }, clock) : null, h('div', { class: 'row', style: 'margin-top:12px' }, castButtons())])
+    const paused = state.paused === true || state.playing === false
+    const posSec = Math.max(0, (Number(state.positionMs) || 0) / 1000)
+    const durSec = Math.max(0, (Number(state.durationMs) || 0) / 1000)
+    const title = (state.entry && state.entry.title) || state.title || 'A film'
+    const stopBtn = h('button', {
+      class: 'cast-stop-ic',
+      'data-fk': 'cast-stop',
+      'aria-label': 'Stop TV playback',
+      title: 'Stop',
+      onclick: e => act(e.currentTarget, async () => { S.cast = await api('/v1/cast/stop', { body: {} }); renderCast() })
+    }, castSvg('stop', true))
+    const kids = [
+      h('div', { class: 'cast-head' },
+        h('div', { class: 'cast-head-meta' },
+          h('span', { class: paused ? 'cast-dot paused' : 'cast-dot', 'aria-hidden': 'true' }),
+          h('span', { class: 'cast-where' }, (session.receiverName || 'TV') + ' · ' + castStatusBadge(state))),
+        stopBtn),
+      h('div', { class: 'cast-now-title' }, title)
+    ]
+    if (durSec > 0) {
+      const remainSec = Math.max(0, durSec - posSec)
+      const scrub = h('input', {
+        type: 'range',
+        min: '0',
+        max: String(Math.round(durSec)),
+        value: String(Math.min(Math.round(durSec), Math.round(posSec))),
+        'data-fk': 'cast-seek',
+        'aria-label': 'TV playback position',
+        onchange: ev => castControl({ action: 'seek', positionMs: Math.round(Number(ev.currentTarget.value) * 1000) })
+      })
+      kids.push(h('div', { class: 'cast-scrub' },
+        scrub,
+        h('div', { class: 'cast-times' },
+          h('span', null, fmtClock(posSec)),
+          h('strong', null, 'Ends at ' + fmtEndsAtClock(remainSec)),
+          h('span', null, fmtClock(durSec)))))
+    } else if (posSec > 0) {
+      kids.push(h('div', { class: 'meta' }, fmtClock(posSec)))
+    }
+    const tracks = Array.isArray(state.tracks) ? state.tracks : []
+    const audioTracks = tracks.filter(t => t.kind === 'audio')
+    const subTracks = tracks.filter(t => t.kind === 'subtitle')
+    const curAudioIdx = audioTracks.findIndex(t => t.stream === state.audio)
+    const curSubIdx = subTracks.findIndex(t => t.stream === state.subtitle)
+    const audioBtn = audioTracks.length
+      ? h('button', {
+        class: 'cast-ic',
+        'data-fk': 'cast-audio',
+        'aria-label': 'Switch audio track',
+        onclick: () => cycleCastAudio(state, audioTracks)
+      }, castSvg('audio'), h('span', null, curAudioIdx >= 0 ? castTrackShort(audioTracks[curAudioIdx], curAudioIdx) : 'Audio'))
+      : h('span', { style: 'min-width:44px', 'aria-hidden': 'true' })
+    const subBtn = subTracks.length
+      ? h('button', {
+        class: 'cast-ic',
+        'data-fk': 'cast-sub',
+        'aria-label': 'Switch subtitles',
+        onclick: () => cycleCastSub(state, subTracks)
+      }, castSvg('subs'), h('span', null, curSubIdx >= 0 ? castTrackShort(subTracks[curSubIdx], curSubIdx) : 'Off'))
+      : h('span', { style: 'min-width:44px', 'aria-hidden': 'true' })
+    kids.push(h('div', { class: 'cast-transport' },
+      audioBtn,
+      h('button', { class: 'cast-ic', 'data-fk': 'cast-back', 'aria-label': 'Back 15 seconds', onclick: () => castControl({ action: 'skip', deltaMs: -15000 }) }, castSvg('rew'), h('span', null, '15s')),
+      h('button', { class: 'cast-play-disc', 'data-fk': 'cast-play', 'aria-label': paused ? 'Play' : 'Pause', onclick: () => castControl({ action: 'togglePlay' }) }, castSvg(paused ? 'play' : 'pause', true)),
+      h('button', { class: 'cast-ic', 'data-fk': 'cast-fwd', 'aria-label': 'Forward 15 seconds', onclick: () => castControl({ action: 'skip', deltaMs: 15000 }) }, castSvg('fwd'), h('span', null, '15s')),
+      subBtn))
+    redrawKeepingFocus($('castNow'), kids)
   } else $('castNow').replaceChildren()
   // The list is drawn again only when a TV or its state changes, so a Forget that waits for its second press stays.
   const tvs = tvList()
@@ -10090,7 +10548,8 @@ setInterval(() => {
   const busy = S.jobs.some(j => j.status === 'running' || j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing') || plugin('p2p-replicate').replicating || plugin('blob-rechunk').running
   if (busy || document.visibilityState === 'visible') refresh()
 }, 4000)
-setInterval(() => { if (tvsOpen() || (S.cast && S.cast.session)) loadCast() }, 5000)
+setInterval(() => { if (tvsOpen()) loadCast() }, 2000)
+setInterval(() => { if (!tvsOpen() && S.cast && S.cast.session) loadCast() }, 5000)
 setInterval(() => { if (tvsOpen() || (S.chromecast && S.chromecast.status && S.chromecast.status.active)) loadChromecast() }, 5000)
 
 // In-browser peartube-media WebAssembly player: demuxes MKV/AVI/MP4/TS over same-origin HTTP Range,

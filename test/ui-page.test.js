@@ -174,3 +174,14 @@ test('player includes interactive Up Next, Skip Intro/Credits, and auto-dismissi
   assert.equal(shortFbCredits?.kind, 'credits')
   assert.equal(detectSkipCredits(100, 2400, [], true, true, 'Show · S01E02'), null, 'credits prompt inactive mid-episode')
 })
+
+test('TV cast controls wire refined transport, track cycling, and resume timestamp forwarding', async () => {
+  const { page } = await import(pathToFileURL(join(ROOT, 'src/ui.js')).href)
+  assert.ok(page.includes('startPositionMs'), 'castTo forwards current playback timestamp when casting from local player')
+  for (const fk of ['cast-back', 'cast-play', 'cast-fwd', 'cast-stop', 'cast-seek']) {
+    assert.ok(page.includes(`'${fk}'`), `cast controls keep focus key ${fk}`)
+  }
+  assert.ok(page.includes('id="settingsBtn"'), 'top bar exposes visible Settings button')
+  assert.ok(page.includes('CURATED_SHELVES'), 'Home and Watch include curated discovery shelves')
+  assert.ok(page.includes('id="catTitleDlg"') && page.includes('id="shelfDlg"'), 'curated shelf detail and See All dialogs exist')
+})

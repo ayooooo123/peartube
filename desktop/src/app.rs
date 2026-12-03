@@ -405,11 +405,14 @@ pub struct PearTube {
     pub discover_source_filter: Option<String>,
     pub discover_creator_filter: Option<String>,
     pub discover_active_topic: Option<String>,
-    pub discover_thumbs: HashMap<String, Arc<Image>>,
+    pub discover_thumbs: HashMap<String, Arc<RenderImage>>,
+    discover_thumbs_bytes: usize,
     discover_thumbs_touched: HashMap<String, u64>,
     discover_thumbs_seq: u64,
     pub(crate) discover_thumbs_pending: HashSet<String>,
     pub(crate) discover_thumbs_failed: HashMap<String, Instant>,
+    _window_activation_sub: Subscription,
+    idle_trim_task: Option<Task<()>>,
     discover_clear_input: bool,
     pub ext_video_url: String,
     pub ext_video: Option<DiscoverWatchResult>,
@@ -909,6 +912,15 @@ impl PearTube {
         let music_queue = MusicQueue::load();
         let inputs = Self::build_app_inputs(window, cx);
         let screen = if !settings.is_onboarded() { Screen::Welcome } else { Screen::List };
+        peartube::keychain::configure_main_window_metal_memory();
+        let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.idle_trim_task = None;
+                this.prefetch_visible_room_art(cx);
+            } else {
+                this.schedule_idle_memory_trim(cx);
+            }
+        });
 
         PearTube {
             settings,
@@ -993,10 +1005,13 @@ impl PearTube {
             discover_creator_filter: None,
             discover_active_topic: None,
             discover_thumbs: HashMap::new(),
+            discover_thumbs_bytes: 0,
             discover_thumbs_touched: HashMap::new(),
             discover_thumbs_seq: 0,
             discover_thumbs_pending: HashSet::new(),
             discover_thumbs_failed: HashMap::new(),
+            _window_activation_sub: window_activation_sub,
+            idle_trim_task: None,
             discover_clear_input: false,
             ext_video_url: String::new(),
             ext_video: None,
@@ -1207,48 +1222,165 @@ impl PearTube {
         pinned
     }
 
-    pub(crate) fn store_thumb(&mut self, key: String, img: Arc<Image>) {
-        const MAX_THUMBS: usize = 2048;
-        self.discover_thumbs_failed.remove(&key);
-        if self.discover_thumbs.len() >= MAX_THUMBS && !self.discover_thumbs.contains_key(&key) {
-            let pinned = self.active_pinned_thumbs();
-            // Evict oldest unpinned non-library thumbnails first so active search/channel
-            // avatars never disappear while browsing or while library posters finish loading.
-            let mut non_library: Vec<(u64, String)> = self
-                .discover_thumbs
-                .keys()
-                .filter(|k| {
-                    !pinned.contains(k.as_str())
-                        && !k.starts_with("poster:")
-                        && !k.starts_with("backdrop:")
-                        && !k.starts_with("logo:")
-                        && !k.starts_with("album:")
-                })
-                .map(|k| (self.discover_thumbs_touched.get(k).copied().unwrap_or(0), k.clone()))
-                .collect();
-            non_library.sort_by_key(|(seq, _)| *seq);
-            if !non_library.is_empty() {
-                for (_, k) in non_library.into_iter().take(128) {
-                    self.discover_thumbs.remove(&k);
-                    self.discover_thumbs_touched.remove(&k);
+    fn recompute_thumb_bytes(&mut self) {
+        let mut seen = HashSet::new();
+        let mut total = 0usize;
+        for img in self.discover_thumbs.values() {
+            if seen.insert(img.id) {
+                total = total.saturating_add(render_image_bytes(img));
+            }
+        }
+        self.discover_thumbs_bytes = total;
+    }
+
+    pub(crate) fn drop_render_images(&self, dropped: Vec<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        if dropped.is_empty() {
+            return;
+        }
+        // Defer to the next foreground turn so `App.windows` always contains the active window
+        // even when invoked inside a click handler or render pass.
+        cx.spawn(async move |_, cx| {
+            cx.update(|cx| {
+                for img in dropped {
+                    cx.drop_image(img, None);
                 }
-            } else {
-                let mut unpinned: Vec<(u64, String)> = self
-                    .discover_thumbs
-                    .keys()
-                    .filter(|k| !pinned.contains(k.as_str()))
-                    .map(|k| (self.discover_thumbs_touched.get(k).copied().unwrap_or(0), k.clone()))
-                    .collect();
-                unpinned.sort_by_key(|(seq, _)| *seq);
-                for (_, k) in unpinned.into_iter().take(128) {
-                    self.discover_thumbs.remove(&k);
-                    self.discover_thumbs_touched.remove(&k);
+            });
+            std::thread::spawn(peartube::worker::release_unused_memory);
+        })
+        .detach();
+    }
+
+    pub(crate) fn trim_thumb_cache(
+        &mut self,
+        max_items: usize,
+        max_bytes: usize,
+        drop_pinned_if_over: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.discover_thumbs.len() <= max_items && self.discover_thumbs_bytes <= max_bytes {
+            return;
+        }
+        let pinned = if drop_pinned_if_over {
+            HashSet::new()
+        } else {
+            self.active_pinned_thumbs()
+        };
+        let mut candidates: Vec<(bool, u64, String)> = self
+            .discover_thumbs
+            .keys()
+            .map(|k| {
+                let is_pinned = pinned.contains(k.as_str());
+                let seq = self.discover_thumbs_touched.get(k).copied().unwrap_or(0);
+                (is_pinned, seq, k.clone())
+            })
+            .collect();
+        // Evict unpinned oldest first; only evict pinned entries when `drop_pinned_if_over`
+        // or when still well over the hard byte cap.
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut dropped: Vec<Arc<RenderImage>> = Vec::new();
+        for (is_pinned, _, key) in candidates {
+            if self.discover_thumbs.len() <= max_items && self.discover_thumbs_bytes <= max_bytes {
+                break;
+            }
+            if is_pinned && !drop_pinned_if_over && self.discover_thumbs_bytes <= max_bytes.saturating_mul(2) {
+                break;
+            }
+            self.discover_thumbs_touched.remove(&key);
+            if let Some(evicted) = self.discover_thumbs.remove(&key) {
+                let still_aliased = self.discover_thumbs.values().any(|other| other.id == evicted.id);
+                if !still_aliased {
+                    self.discover_thumbs_bytes =
+                        self.discover_thumbs_bytes.saturating_sub(render_image_bytes(&evicted));
+                    dropped.push(evicted);
                 }
             }
+        }
+        if !dropped.is_empty() {
+            self.recompute_thumb_bytes();
+            self.drop_render_images(dropped, cx);
+        }
+    }
+
+    fn schedule_idle_memory_trim(&mut self, cx: &mut Context<Self>) {
+        self.idle_trim_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            let _ = this.update(cx, |this, cx| {
+                if matches!(this.screen, Screen::Play(_)) {
+                    return;
+                }
+                // Release decoded off-screen artwork and MetalAtlas tiles while backgrounded/idle.
+                this.trim_thumb_cache(8, 2 * 1024 * 1024, true, cx);
+                cx.notify();
+            });
+            std::thread::spawn(peartube::worker::release_unused_memory);
+        }));
+    }
+
+    fn prefetch_visible_room_art(&mut self, cx: &mut Context<Self>) {
+        if self.vault.configured && self.vault.locked {
+            return;
+        }
+        match &self.room {
+            Room::Home => {
+                if let Some(hero_imdb) = self.active_home_hero_imdb() {
+                    let hint = self
+                        .external_catalog
+                        .find_item_by_imdb(&hero_imdb)
+                        .and_then(|it| (!it.backdrop.trim().is_empty()).then_some(it.backdrop.clone()));
+                    self.prefetch_hero_art(hero_imdb, hint, cx);
+                }
+                let pairs: Vec<(String, String)> = self
+                    .external_catalog
+                    .home_shelves
+                    .iter()
+                    .take(3)
+                    .flat_map(|s| s.visible_items.iter().take(8))
+                    .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+                    .collect();
+                if !pairs.is_empty() {
+                    self.prefetch_catalog_item_posters(&pairs, cx);
+                }
+                self.prefetch_catalog_posters(cx);
+                self.prefetch_album_covers(cx);
+            }
+            Room::Watch(_) => {
+                self.prefetch_catalog_posters(cx);
+            }
+            Room::Listen(_) => {
+                self.prefetch_album_covers(cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn store_thumb(&mut self, key: String, img: Arc<RenderImage>, cx: &mut Context<Self>) {
+        const MAX_THUMBS_ITEMS: usize = 48;
+        const MAX_THUMBS_BYTES: usize = 10 * 1024 * 1024;
+        self.discover_thumbs_failed.remove(&key);
+        let already_present = self.discover_thumbs.values().any(|other| other.id == img.id);
+        let incoming_bytes = if already_present { 0 } else { render_image_bytes(&img) };
+
+        let mut dropped: Vec<Arc<RenderImage>> = Vec::new();
+        if let Some(prev) = self.discover_thumbs.remove(&key)
+            && prev.id != img.id
+            && !self.discover_thumbs.values().any(|other| other.id == prev.id)
+        {
+            self.discover_thumbs_bytes =
+                self.discover_thumbs_bytes.saturating_sub(render_image_bytes(&prev));
+            dropped.push(prev);
         }
         self.discover_thumbs_seq = self.discover_thumbs_seq.wrapping_add(1);
         self.discover_thumbs_touched.insert(key.clone(), self.discover_thumbs_seq);
         self.discover_thumbs.insert(key, img);
+        self.discover_thumbs_bytes = self.discover_thumbs_bytes.saturating_add(incoming_bytes);
+
+        if !dropped.is_empty() {
+            self.drop_render_images(dropped, cx);
+        }
+        if self.discover_thumbs.len() > MAX_THUMBS_ITEMS || self.discover_thumbs_bytes > MAX_THUMBS_BYTES {
+            self.trim_thumb_cache(MAX_THUMBS_ITEMS, MAX_THUMBS_BYTES, false, cx);
+        }
     }
 
     pub fn clear_failed_thumbs_and_prefetch(&mut self, cx: &mut Context<Self>) {
@@ -1278,8 +1410,12 @@ impl PearTube {
         self.menu_drawer_open = false;
         self.cmdk_open = false;
         self.detail = None;
+        let room_changed = self.room != room;
         self.room = room.clone();
         self.screen = Screen::List;
+        if room_changed {
+            self.trim_thumb_cache(20, 4 * 1024 * 1024, false, cx);
+        }
         if let Room::Watch(ref kind) = room {
             let expected_mt = match kind {
                 WatchKind::Movies => Some("movie"),
@@ -4147,17 +4283,19 @@ impl PearTube {
             }
             self.discover_thumbs_pending.insert(path.clone());
             to_fetch.push(path);
-            if to_fetch.len() >= 120 {
+            if to_fetch.len() >= 24 {
                 break;
             }
         }
         if to_fetch.is_empty() {
             return;
         }
+        let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
             for chunk in to_fetch.chunks(6) {
                 let batch = chunk.to_vec();
                 let client_chunk = client.clone();
+                let svg_chunk = svg_renderer.clone();
                 let fetched = run_blocking(move || {
                     std::thread::scope(|s| {
                         let handles: Vec<_> = batch
@@ -4165,10 +4303,10 @@ impl PearTube {
                             .map(|path| {
                                 let p = path.clone();
                                 let c = client_chunk.clone();
+                                let svg = svg_chunk.clone();
                                 s.spawn(move || {
                                     let img = c.get_bytes(&p).ok().and_then(|bytes| {
-                                        let fmt = detect_image_format(&bytes)?;
-                                        Some(Arc::new(Image::from_bytes(fmt, bytes)))
+                                        decode_art_image(bytes, ART_MAX_THUMB_PX, false, svg)
                                     });
                                     (p, img)
                                 })
@@ -4194,7 +4332,7 @@ impl PearTube {
                     for (path, maybe_img) in results {
                         this.discover_thumbs_pending.remove(&path);
                         if let Some(img) = maybe_img {
-                            this.store_thumb(path, img);
+                            this.store_thumb(path, img, cx);
                             changed = true;
                         }
                     }
@@ -4399,19 +4537,28 @@ impl PearTube {
                 this.discover_music_loading = false;
                 if let Ok(data) = res {
                     let mut art_urls = Vec::new();
-                    for a in &data.artists {
-                        if !a.art_url.is_empty() {
-                            art_urls.push(a.art_url.clone());
+                    if matches!(this.room, Room::Home) {
+                        // Home only renders up to 6 Quick Picks tracks; avoid prefetching 100+ hidden Listen/Discover thumbs at startup.
+                        for s in data.songs.iter().take(6) {
+                            if !s.art_url.is_empty() {
+                                art_urls.push(s.art_url.clone());
+                            }
                         }
-                    }
-                    for s in &data.songs {
-                        if !s.art_url.is_empty() {
-                            art_urls.push(s.art_url.clone());
+                    } else {
+                        for a in data.artists.iter().take(8) {
+                            if !a.art_url.is_empty() {
+                                art_urls.push(a.art_url.clone());
+                            }
                         }
-                    }
-                    for alb in &data.albums {
-                        if !alb.art_url.is_empty() {
-                            art_urls.push(alb.art_url.clone());
+                        for s in data.songs.iter().take(12) {
+                            if !s.art_url.is_empty() {
+                                art_urls.push(s.art_url.clone());
+                            }
+                        }
+                        for alb in data.albums.iter().take(8) {
+                            if !alb.art_url.is_empty() {
+                                art_urls.push(alb.art_url.clone());
+                            }
                         }
                     }
                     this.discover_music = Some(data);
@@ -4569,7 +4716,7 @@ impl PearTube {
                             && let Some(img) = this.discover_thumbs.get(&song.art_url).cloned()
                             && let Some(cov_key) = album_cover_key(&song.artist, &album_name)
                         {
-                            this.discover_thumbs.insert(cov_key, img);
+                            this.store_thumb(cov_key, img, cx);
                         }
                         if let Some(d) = dur_secs.or((song.duration_secs > 0).then_some(song.duration_secs)) {
                             this.track_durations.insert(song_key.clone(), d);
@@ -4624,7 +4771,7 @@ impl PearTube {
         .detach();
     }
 
-    pub fn video_poster_image(&self, tile: &crate::catalog::VideoTile) -> Option<Arc<Image>> {
+    pub fn video_poster_image(&self, tile: &crate::catalog::VideoTile) -> Option<Arc<RenderImage>> {
         let imdb = tile.imdb.as_deref()?;
         if let Some(img) = self.discover_thumbs.get(&format!("poster:{imdb}")) {
             return Some(img.clone());
@@ -4633,7 +4780,7 @@ impl PearTube {
         self.discover_thumbs.get(&url).cloned()
     }
 
-    pub fn video_backdrop_image(&self, imdb: Option<&str>) -> Option<Arc<Image>> {
+    pub fn video_backdrop_image(&self, imdb: Option<&str>) -> Option<Arc<RenderImage>> {
         let imdb = imdb?;
         if let Some(img) = self.discover_thumbs.get(&format!("backdrop:{imdb}")) {
             return Some(img.clone());
@@ -4642,7 +4789,7 @@ impl PearTube {
         self.discover_thumbs.get(&url).cloned()
     }
 
-    pub fn video_logo_image(&self, imdb: Option<&str>) -> Option<Arc<Image>> {
+    pub fn video_logo_image(&self, imdb: Option<&str>) -> Option<Arc<RenderImage>> {
         let imdb = imdb?;
         if let Some(img) = self.discover_thumbs.get(&format!("logo:{imdb}")) {
             return Some(img.clone());
@@ -4674,26 +4821,32 @@ impl PearTube {
         }
         let client = self.api_client();
         let p2p_only = self.is_p2p_only_metadata();
+        let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
             let imdb_req = imdb.clone();
             let res = run_blocking(move || {
-                let decode = |u: &str| {
+                let decode = |u: &str, max_px: u32, preserve_alpha: bool| {
                     fetch_art_bytes(u, client.as_ref(), p2p_only).ok().and_then(|bytes| {
-                        let fmt = detect_image_format(&bytes)?;
-                        Some(Arc::new(Image::from_bytes(fmt, bytes)))
+                        decode_art_image(bytes, max_px, preserve_alpha, svg_renderer.clone())
                     })
                 };
                 let bg = if need_bg {
                     backdrop_hint
                         .as_deref()
                         .filter(|s| !s.trim().is_empty())
-                        .and_then(decode)
-                        .or_else(|| imdb_backdrop_url(&imdb_req).as_deref().and_then(decode))
+                        .and_then(|u| decode(u, ART_MAX_BACKDROP_PX, false))
+                        .or_else(|| {
+                            imdb_backdrop_url(&imdb_req)
+                                .as_deref()
+                                .and_then(|u| decode(u, ART_MAX_BACKDROP_PX, false))
+                        })
                 } else {
                     None
                 };
                 let logo = if need_logo {
-                    imdb_logo_url(&imdb_req).as_deref().and_then(decode)
+                    imdb_logo_url(&imdb_req)
+                        .as_deref()
+                        .and_then(|u| decode(u, ART_MAX_LOGO_PX, true))
                 } else {
                     None
                 };
@@ -4710,12 +4863,12 @@ impl PearTube {
                 }
                 if let Ok((bg, logo)) = res {
                     if let Some(img) = bg {
-                        this.store_thumb(bg_key, img);
+                        this.store_thumb(bg_key, img, cx);
                     } else if need_bg {
                         this.mark_thumb_failed(bg_key);
                     }
                     if let Some(img) = logo {
-                        this.store_thumb(logo_key, img);
+                        this.store_thumb(logo_key, img, cx);
                     } else if need_logo {
                         this.mark_thumb_failed(logo_key);
                     }
@@ -4769,7 +4922,7 @@ impl PearTube {
                 continue;
             }
             let poster_key = format!("poster:{imdb}");
-            let want_bg = idx < 12;
+            let want_bg = idx < 1;
             let bg_key = format!("backdrop:{imdb}");
             let need_poster = !self.discover_thumbs.contains_key(&poster_key)
                 && !self.discover_thumbs_pending.contains(&poster_key)
@@ -4788,7 +4941,7 @@ impl PearTube {
                 self.discover_thumbs_pending.insert(bg_key);
             }
             targets.push((imdb.to_string(), need_bg));
-            if targets.len() >= 400 {
+            if targets.len() >= 16 {
                 break;
             }
         }
@@ -4796,10 +4949,12 @@ impl PearTube {
             return;
         }
 
+        let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
-            for chunk in targets.chunks(8) {
+            for chunk in targets.chunks(6) {
                 let batch = chunk.to_vec();
                 let client_chunk = client.clone();
+                let svg_chunk = svg_renderer.clone();
                 let fetched = run_blocking(move || {
                     std::thread::scope(|s| {
                         let handles: Vec<_> = batch
@@ -4808,32 +4963,38 @@ impl PearTube {
                                 let imdb = imdb.clone();
                                 let want_bg = *want_bg;
                                 let c = client_chunk.clone();
+                                let svg = svg_chunk.clone();
                                 s.spawn(move || {
                                     let resolved =
                                         resolve_video_art_with_options(&imdb, c.as_ref(), p2p_only, want_bg);
-                                    let decode_url = |u: &str| {
+                                    let decode_url = |u: &str, max_px: u32| {
                                         fetch_art_bytes(u, c.as_ref(), p2p_only).ok().and_then(|bytes| {
-                                            let fmt = detect_image_format(&bytes)?;
-                                            Some(Arc::new(Image::from_bytes(fmt, bytes)))
+                                            decode_art_image(bytes, max_px, false, svg.clone())
                                         })
                                     };
-                                    let mut poster_img = resolved.poster_url.as_deref().and_then(decode_url);
+                                    let mut poster_img = resolved
+                                        .poster_url
+                                        .as_deref()
+                                        .and_then(|u| decode_url(u, ART_MAX_POSTER_PX));
                                     if poster_img.is_none()
                                         && !p2p_only
                                         && let Some(fallback_url) = imdb_poster_url(&imdb)
                                         && resolved.poster_url.as_deref() != Some(fallback_url.as_str())
                                     {
-                                        poster_img = decode_url(&fallback_url);
+                                        poster_img = decode_url(&fallback_url, ART_MAX_POSTER_PX);
                                     }
                                     if poster_img.is_none()
                                         && let Some(th) = resolved.thumb_hash.as_deref()
                                         && let Some((w, h, rgba)) = peartube::thumbhash::decode_base64_thumbhash(th)
                                         && let Some(png) = peartube::thumbhash::rgba_to_png(w, h, &rgba)
                                     {
-                                        poster_img = Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+                                        poster_img = decode_art_image(png, ART_MAX_POSTER_PX, false, svg.clone());
                                     }
                                     let mut bg_img = if want_bg {
-                                        resolved.backdrop_url.as_deref().and_then(decode_url)
+                                        resolved
+                                            .backdrop_url
+                                            .as_deref()
+                                            .and_then(|u| decode_url(u, ART_MAX_BACKDROP_PX))
                                     } else {
                                         None
                                     };
@@ -4843,7 +5004,7 @@ impl PearTube {
                                         && let Some(fallback_bg) = imdb_backdrop_url(&imdb)
                                         && resolved.backdrop_url.as_deref() != Some(fallback_bg.as_str())
                                     {
-                                        bg_img = decode_url(&fallback_bg);
+                                        bg_img = decode_url(&fallback_bg, ART_MAX_BACKDROP_PX);
                                     }
                                     (imdb, want_bg, poster_img, bg_img)
                                 })
@@ -4865,7 +5026,7 @@ impl PearTube {
                         let p_key = format!("poster:{imdb}");
                         this.discover_thumbs_pending.remove(&p_key);
                         if let Some(img) = poster_img {
-                            this.store_thumb(p_key, img);
+                            this.store_thumb(p_key, img, cx);
                             changed = true;
                         } else {
                             this.mark_thumb_failed(p_key);
@@ -4874,7 +5035,7 @@ impl PearTube {
                             let b_key = format!("backdrop:{imdb}");
                             this.discover_thumbs_pending.remove(&b_key);
                             if let Some(img) = bg_img {
-                                this.store_thumb(b_key, img);
+                                this.store_thumb(b_key, img, cx);
                                 changed = true;
                             } else {
                                 this.mark_thumb_failed(b_key);
@@ -4893,7 +5054,7 @@ impl PearTube {
         .detach();
     }
 
-    pub fn album_cover(&self, artist: &str, album: &str) -> Option<Arc<Image>> {
+    pub fn album_cover(&self, artist: &str, album: &str) -> Option<Arc<RenderImage>> {
         if let Some(key) = album_cover_key(artist, album)
             && let Some(img) = self.discover_thumbs.get(&key)
         {
@@ -4913,7 +5074,7 @@ impl PearTube {
     pub fn artist_sleeves_with_covers(
         &self,
         artist: &ArtistGroup,
-    ) -> Vec<(u32, u32, String, Option<Arc<Image>>)> {
+    ) -> Vec<(u32, u32, String, Option<Arc<RenderImage>>)> {
         let mut out = Vec::with_capacity(3);
         for key in artist.album_keys.iter().take(3) {
             if let Some(alb) = self.catalog.album_by_key(key) {
@@ -5022,7 +5183,7 @@ impl PearTube {
                 local_stream_url,
                 synced_url,
             ));
-            if targets.len() >= 400 {
+            if targets.len() >= 16 {
                 break;
             }
         }
@@ -5030,10 +5191,12 @@ impl PearTube {
             return;
         }
 
+        let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
             for chunk in targets.chunks(6) {
                 let batch = chunk.to_vec();
                 let client_chunk = client.clone();
+                let svg_chunk = svg_renderer.clone();
                 let fetched = run_blocking(move || {
                     std::thread::scope(|s| {
                         let handles: Vec<_> = batch
@@ -5050,16 +5213,16 @@ impl PearTube {
                                 let local_url = local_url.clone();
                                 let synced_url = synced_url.clone();
                                 let c = client_chunk.clone();
+                                let svg = svg_chunk.clone();
                                 s.spawn(move || {
-                                    let mut cover_img: Option<Arc<Image>> = None;
+                                    let mut cover_img: Option<Arc<RenderImage>> = None;
                                     let mut resolved_sync_url: Option<String> = None;
 
                                     if !p2p_only
                                         && let Some(su) = synced_url.as_deref()
                                         && let Ok(bytes) = fetch_art_bytes(su, c.as_ref(), p2p_only)
-                                        && let Some(fmt) = detect_image_format(&bytes)
                                     {
-                                        cover_img = Some(Arc::new(Image::from_bytes(fmt, bytes)));
+                                        cover_img = decode_art_image(bytes, ART_MAX_COVER_PX, false, svg.clone());
                                     }
 
                                     if cover_img.is_none() {
@@ -5075,15 +5238,14 @@ impl PearTube {
                                             p2p_only,
                                         );
                                         cover_img = resolved.embedded_bytes.and_then(|bytes| {
-                                            let fmt = detect_image_format(&bytes)?;
-                                            Some(Arc::new(Image::from_bytes(fmt, bytes)))
+                                            decode_art_image(bytes, ART_MAX_COVER_PX, false, svg.clone())
                                         });
                                         if cover_img.is_none() {
                                             for url in &resolved.cover_urls {
                                                 if let Ok(bytes) = fetch_art_bytes(url, c.as_ref(), p2p_only)
-                                                    && let Some(fmt) = detect_image_format(&bytes)
+                                                    && let Some(img) = decode_art_image(bytes, ART_MAX_COVER_PX, false, svg.clone())
                                                 {
-                                                    cover_img = Some(Arc::new(Image::from_bytes(fmt, bytes)));
+                                                    cover_img = Some(img);
                                                     if url.starts_with("https://") && is_allowed_image_url(url) {
                                                         resolved_sync_url = Some(url.clone());
                                                     }
@@ -5096,7 +5258,7 @@ impl PearTube {
                                             && let Some((w, h, rgba)) = peartube::thumbhash::decode_base64_thumbhash(th)
                                             && let Some(png) = peartube::thumbhash::rgba_to_png(w, h, &rgba)
                                         {
-                                            cover_img = Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+                                            cover_img = decode_art_image(png, ART_MAX_COVER_PX, false, svg.clone());
                                         }
                                     }
                                     (cache_key, primary_key, artist, album, cover_img, resolved_sync_url)
@@ -5123,7 +5285,7 @@ impl PearTube {
                         this.discover_thumbs_pending.remove(&cache_key);
                         if let Some(img) = cover_img {
                             if let Some(pk) = primary_key {
-                                this.store_thumb(pk, Arc::clone(&img));
+                                this.store_thumb(pk, Arc::clone(&img), cx);
                             }
                             if let Some(sync_url) = resolved_sync_url
                                 && this.synced_album_art.get(&cache_key).map(String::as_str) != Some(sync_url.as_str())
@@ -5141,7 +5303,7 @@ impl PearTube {
                                     cx,
                                 );
                             }
-                            this.store_thumb(cache_key, img);
+                            this.store_thumb(cache_key, img, cx);
                             changed = true;
                         } else {
                             this.mark_thumb_failed(cache_key);
@@ -5179,19 +5341,21 @@ impl PearTube {
             }
             self.discover_thumbs_pending.insert(url.clone());
             to_fetch.push(url);
-            if to_fetch.len() >= 180 {
+            if to_fetch.len() >= 24 {
                 break;
             }
         }
         if to_fetch.is_empty() {
             return;
         }
+        let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
             // Fetch in 6-wide parallel chunks and notify after each chunk so posters pop in
             // progressively within ~200 ms instead of waiting for the whole catalog.
             for chunk in to_fetch.chunks(6) {
                 let batch: Vec<String> = chunk.to_vec();
                 let client_chunk = client.clone();
+                let svg_chunk = svg_renderer.clone();
                 let fetched = run_blocking(move || {
                     std::thread::scope(|s| {
                         let handles: Vec<_> = batch
@@ -5199,10 +5363,10 @@ impl PearTube {
                             .map(|u| {
                                 let url = u.clone();
                                 let c = client_chunk.clone();
+                                let svg = svg_chunk.clone();
                                 s.spawn(move || {
                                     let img = fetch_art_bytes(&url, c.as_ref(), p2p_only).ok().and_then(|bytes| {
-                                        let fmt = detect_image_format(&bytes)?;
-                                        Some(Arc::new(Image::from_bytes(fmt, bytes)))
+                                        decode_art_image(bytes, ART_MAX_COVER_PX, false, svg)
                                     });
                                     (url, img)
                                 })
@@ -5228,7 +5392,7 @@ impl PearTube {
                     for (url, maybe_img) in results {
                         this.discover_thumbs_pending.remove(&url);
                         if let Some(img) = maybe_img {
-                            this.store_thumb(url, img);
+                            this.store_thumb(url, img, cx);
                             changed = true;
                         } else {
                             this.mark_thumb_failed(url);
@@ -9674,6 +9838,33 @@ fn collect_discover_thumbs(creators: &[DiscoverCreator], items: &[DiscoverItem])
         }
     }
     paths
+}
+
+pub(crate) const ART_MAX_POSTER_PX: u32 = 240;
+pub(crate) const ART_MAX_COVER_PX: u32 = 200;
+pub(crate) const ART_MAX_THUMB_PX: u32 = 240;
+pub(crate) const ART_MAX_BACKDROP_PX: u32 = 800;
+pub(crate) const ART_MAX_LOGO_PX: u32 = 360;
+
+pub(crate) fn render_image_bytes(img: &RenderImage) -> usize {
+    let mut total = 0usize;
+    for idx in 0..img.frame_count() {
+        if let Some(buf) = img.as_bytes(idx) {
+            total = total.saturating_add(buf.len());
+        }
+    }
+    total
+}
+
+pub(crate) fn decode_art_image(
+    bytes: Vec<u8>,
+    max_px: u32,
+    preserve_alpha: bool,
+    svg_renderer: SvgRenderer,
+) -> Option<Arc<RenderImage>> {
+    let resized = peartube::keychain::downscale_image_bytes(bytes, max_px, preserve_alpha);
+    let fmt = detect_image_format(&resized)?;
+    Image::from_bytes(fmt, resized).to_image_data(svg_renderer).ok()
 }
 
 pub(crate) fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {

@@ -52,6 +52,16 @@ mod macos {
         fn pt_drag_bound_pip_window();
         fn pt_reparent_video_view(to_pip: c_int);
         fn pt_set_video_view_in_app_mini(active: c_int, corner_radius: f64, hidden: c_int);
+        fn pt_downscale_image_bytes(
+            in_bytes: *const u8,
+            in_len: usize,
+            max_px: u32,
+            preserve_alpha: c_int,
+            out_bytes: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> c_int;
+        fn pt_free_bytes(ptr: *mut u8);
+        fn pt_configure_main_window_metal_memory();
     }
 
     pub fn bind_pip_window_to_app() {
@@ -93,6 +103,42 @@ mod macos {
                 c_int::from(hidden),
             )
         };
+    }
+
+    pub fn downscale_image_bytes(bytes: Vec<u8>, max_px: u32, preserve_alpha: bool) -> Vec<u8> {
+        if bytes.is_empty() || max_px == 0 {
+            return bytes;
+        }
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len: usize = 0;
+        // SAFETY: `bytes` is a valid buffer for the duration of the call; `pt_downscale_image_bytes`
+        // only reads `bytes` and writes a malloc'd copy to `out_ptr` when returning 1, which we copy
+        // and immediately release via `pt_free_bytes`.
+        let rc = unsafe {
+            pt_downscale_image_bytes(
+                bytes.as_ptr(),
+                bytes.len(),
+                max_px,
+                c_int::from(preserve_alpha),
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        if rc == 1 && !out_ptr.is_null() && out_len > 0 {
+            let resized = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
+            unsafe { pt_free_bytes(out_ptr) };
+            resized
+        } else {
+            if !out_ptr.is_null() {
+                unsafe { pt_free_bytes(out_ptr) };
+            }
+            bytes
+        }
+    }
+
+    pub fn configure_main_window_metal_memory() {
+        // SAFETY: Dispatches to AppKit main queue and sets `maximumDrawableCount = 2` on our window's CAMetalLayer.
+        unsafe { pt_configure_main_window_metal_memory() };
     }
 
     pub fn authenticate_device_owner(prompt: &str) -> Result<(), String> {
@@ -479,10 +525,18 @@ mod macos {
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    bind_pip_window_to_app, configure_pip_window, delete_key, drag_bound_pip_window,
-    generate_vmk_hex, has_stored_key, load_key, reparent_video_view, save_key,
-    set_video_view_in_app_mini, unbind_pip_windows,
+    bind_pip_window_to_app, configure_main_window_metal_memory, configure_pip_window, delete_key,
+    downscale_image_bytes, drag_bound_pip_window, generate_vmk_hex, has_stored_key, load_key,
+    reparent_video_view, save_key, set_video_view_in_app_mini, unbind_pip_windows,
 };
+
+#[cfg(not(target_os = "macos"))]
+pub fn configure_main_window_metal_memory() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn downscale_image_bytes(bytes: Vec<u8>, _max_px: u32, _preserve_alpha: bool) -> Vec<u8> {
+    bytes
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn bind_pip_window_to_app() {}
@@ -525,4 +579,32 @@ pub fn load_key(_prompt: &str) -> Result<Vec<u8>, String> {
 #[cfg(not(target_os = "macos"))]
 pub fn delete_key() -> Result<(), String> {
     Err("Native Keychain vault is only supported on macOS.".to_string())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::downscale_image_bytes;
+
+    #[test]
+    fn downscales_oversized_png_and_preserves_small_png() {
+        let small_rgba = vec![0x80u8; 16 * 24 * 4];
+        let small_png = crate::thumbhash::rgba_to_png(16, 24, &small_rgba).expect("small png");
+        let kept = downscale_image_bytes(small_png.clone(), 32, false);
+        assert_eq!(kept, small_png, "small image within max_px must be kept untouched");
+
+        let big_rgba = vec![0x42u8; 48 * 64 * 4];
+        let big_png = crate::thumbhash::rgba_to_png(48, 64, &big_rgba).expect("big png");
+        let shrunk = downscale_image_bytes(big_png.clone(), 32, false);
+        assert_ne!(shrunk, big_png, "oversized image must be downscaled");
+        assert!(
+            shrunk.len() >= 3 && shrunk[0] == 0xff && shrunk[1] == 0xd8 && shrunk[2] == 0xff,
+            "opaque downscaled image should encode as JPEG"
+        );
+
+        let shrunk_alpha = downscale_image_bytes(big_png, 32, true);
+        assert!(
+            shrunk_alpha.len() >= 8 && &shrunk_alpha[..8] == b"\x89PNG\r\n\x1a\n",
+            "alpha-preserving downscaled image should encode as PNG"
+        );
+    }
 }

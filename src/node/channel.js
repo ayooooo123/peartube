@@ -161,16 +161,31 @@ export async function createChannel (ctx) {
     }
   }
   const primaryCache = { entries: [], byId: new Map(), discovered: [] }
+  let localIndexer = false
+  async function refreshLocalIndexer () {
+    if (ctx.life.closing || !channel?.local?.key || !channel.system) return
+    const info = await channel.system.get(channel.local.key).catch(() => null)
+    localIndexer = Boolean(info && !info.isRemoved && Math.max(info.weight || 0, info.maxWeight || 0) >= 2)
+  }
   channel = new Autobee(scopedChNs, targetKey ? b4a.from(targetKey, 'hex') : null, {
     ...(founderKeyPair ? { keyPair: founderKeyPair } : {}),
     apply: primaryApply,
-    update: (view, changes) => { mirrorLanding(changes, b4a.toString(channel.key, 'hex')); syncWriterCores().catch(() => {}); ctx.update() },
+    update: (view, changes) => { mirrorLanding(changes, b4a.toString(channel.key, 'hex')); syncWriterCores().catch(() => {}); refreshLocalIndexer().catch(() => {}); ctx.update() },
     optimistic: true,
     isTrusted: makeIsTrusted(() => b4a.toString(channel.key, 'hex')),
     wakeup
   })
   ctx.undo.push(() => channel.close())
   await channel.ready()
+  if (typeof channel.isIndexer !== 'boolean') {
+    Object.defineProperty(channel, 'isIndexer', {
+      configurable: true,
+      get: () => localIndexer
+    })
+  }
+  await refreshLocalIndexer()
+  channel.on('writable', () => { refreshLocalIndexer().catch(() => {}) })
+  channel.on('unwritable', () => { localIndexer = false })
 
   const primaryKey = b4a.toString(channel.key, 'hex')
   const primaryScope = `channel:${primaryKey}`

@@ -15,6 +15,9 @@ const { version } = JSON.parse(readFileSync(join(root, 'package.json')))
 const config = {
   name: 'PearTube',
   options: { deploymentTarget: { iOS: '17.0' }, createIntermediateGroups: true },
+  packages: {
+    BareStowHost: { path: 'Packages/BareStowHost' }
+  },
   settings: { base: {
     SWIFT_VERSION: '5.0', IPHONEOS_DEPLOYMENT_TARGET: '17.0', TARGETED_DEVICE_FAMILY: '1,2',
     MARKETING_VERSION: version, CURRENT_PROJECT_VERSION: version,
@@ -27,7 +30,7 @@ const config = {
   targets: {
     PearTube: {
       type: 'application', platform: 'iOS', sources: ['App', 'Runtime'],
-      dependencies: [{ target: 'PearTubeShare', embed: true }],
+      dependencies: [{ target: 'PearTubeShare', embed: true }, { package: 'BareStowHost' }],
       settings: { base: {
         FRAMEWORK_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/build/$(PLATFORM_NAME)/Frameworks'],
         LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/build/$(PLATFORM_NAME)'],

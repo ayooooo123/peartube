@@ -1,17 +1,20 @@
+import BareStowHost
 import Foundation
+
+extension IPC: @retroactive BareStowHost.Transport {}
 
 struct WorkerError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
 }
 
-/// The P2P worker over bare-kit-swift (Runtime/BareKit). Writes go one at a time from `writes`, so
-/// lines reach the worklet in the order they were sent.
+/// The P2P worker over bare-kit-swift (Runtime/BareKit) and BareStowHost. Writes go one at a time
+/// from `writes`, so lines reach the worklet in the order they were sent.
 @MainActor
 final class Worker {
     var onEvent: (([String: Any]) -> Void)?
     private var worklet: Worklet?
-    private var ipc: IPC?
+    private var stow: BareStowHost.IPC?
     private let bonjour = BonjourHost()
     private var pending = Data()
     private var nextID = 0
@@ -27,22 +30,33 @@ final class Worker {
         }
         let source = try Data(contentsOf: bundle)
         let worklet: Worklet
-        let ipc: IPC
+        let rawIpc: IPC
         do {
             worklet = try Worklet()
             // The ipc exists before the worker runs, so nothing it writes at start is missed.
-            ipc = try IPC(worklet: worklet)
+            rawIpc = try IPC(worklet: worklet)
             try worklet.start("/worker.bundle", source: source)
         } catch {
             throw WorkerError(message: "Cannot start the embedded P2P runtime: \(error)")
         }
+        let stow = BareStowHost.IPC(rawIpc, kill: { worklet.terminate() }, timeout: 30)
+        Task {
+            let code = await worklet.wait()
+            stow.exited(code: code)
+        }
         self.worklet = worklet
-        self.ipc = ipc
+        self.stow = stow
         bonjour.send = { [weak self] message in self?.send(message) }
         Task { [weak self] in
-            for await data in ipc { self?.receive(data) }
-            guard let self, !self.closed else { return }
-            self.fail("The embedded P2P worker closed its connection.")
+            do {
+                try await stow.ready()
+                for try await data in stow { self?.receive(data) }
+                guard let self, !self.closed else { return }
+                self.fail("The embedded P2P worker closed its connection.")
+            } catch {
+                guard let self, !self.closed else { return }
+                self.fail(error.localizedDescription)
+            }
         }
     }
 
@@ -191,12 +205,12 @@ final class Worker {
     }
 
     private func flush() {
-        guard !writing, !writes.isEmpty, let ipc, !closed else { return }
+        guard !writing, !writes.isEmpty, let stow, !closed else { return }
         writing = true
         let data = writes.removeFirst()
         Task { [weak self] in
             do {
-                try await ipc.write(data)
+                try await stow.write(data)
                 guard let self, !self.closed else { return }
                 self.writing = false
                 self.flush()
@@ -260,9 +274,15 @@ final class Worker {
         bonjour.close()
         closed = true
         fail("The P2P worker was closed.")
-        ipc?.close()
-        ipc = nil
-        // Releasing the worklet terminates it without blocking.
+        let activeStow = stow
+        let activeWorklet = worklet
+        stow = nil
         worklet = nil
+        if let activeStow {
+            Task {
+                _ = await activeStow.terminate()
+                _ = activeWorklet
+            }
+        }
     }
 }

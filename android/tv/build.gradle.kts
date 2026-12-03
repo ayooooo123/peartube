@@ -56,7 +56,7 @@ val workletTask = tasks.register<TvWorkletTask>("worklet") {
     repo.set(checkout)
     sources.from(
         File(checkout, "android/worklet.mjs"),
-        File(worklet, "worker.js"), File(worklet, "addons.js"), File(worklet, "build.mjs"), File(worklet, "pack.cjs"), File(worklet, "imports.json"), fileTree(File(worklet, "crypto")),
+        File(worklet, "worker.js"), File(worklet, "helpers.js"), File(worklet, "addons.js"), File(worklet, "build.mjs"), File(worklet, "pack.cjs"), File(worklet, "imports.json"), fileTree(File(worklet, "crypto")),
         fileTree(File(worklet, "vendor/bare-kit/android-v8/arm64-v8a")),
         File(checkout, "packages/peartube-torrent-bare/package.json"),
         File(checkout, "packages/peartube-torrent-bare/binding.js"),
@@ -285,6 +285,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-process:2.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.3")
     implementation("com.google.zxing:core:3.5.3")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

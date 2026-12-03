@@ -5,14 +5,14 @@
 //! documents the messages.
 
 use std::collections::HashMap;
-#[cfg(not(feature = "engine-rust"))]
-use std::collections::VecDeque;
 use std::ffi::c_void;
 #[cfg(not(feature = "engine-rust"))]
-use std::ffi::{c_char, c_int};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
+#[cfg(not(feature = "engine-rust"))]
+use std::time::Duration;
 
 use futures_channel::{mpsc, oneshot};
 use parking_lot::Mutex;
@@ -752,50 +752,104 @@ enum TransportError {
     Rejected(String),
 }
 
-// The JS engine: bare-kit 3's C API (include/bare-kit.h in the framework).
+// The JS engine: Holepunch's bare-kit-rust + bare-stow-host crates.
 
 #[cfg(not(feature = "engine-rust"))]
-#[repr(C)]
-struct BareWorklet {
-    _opaque: [u8; 0],
+struct Transport {
+    worklet: Arc<bare_kit::Worklet>,
+    ipc: Arc<bare_stow_host::Ipc>,
+    write_lock: Mutex<()>,
 }
 
 #[cfg(not(feature = "engine-rust"))]
-#[repr(C)]
-struct BareIpcPoll {
-    _private: [u8; 0],
+impl Drop for Transport {
+    fn drop(&mut self) {
+        let _ = self.ipc.terminate();
+    }
 }
 
 #[cfg(not(feature = "engine-rust"))]
-type IpcPollCb = extern "C" fn(*mut BareIpcPoll, c_int);
+impl Transport {
+    fn start(shared: &Arc<Shared>) -> Result<Transport, String> {
+        unsafe {
+            // A write to a closed socket or pipe must fail with EPIPE, not kill the app.
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
+        let worklet = Arc::new(
+            bare_kit::Worklet::builder()
+                .source(BUNDLE)
+                .start("/worker.bundle")
+                .map_err(|err| format!("bare-kit start failed: {err}"))?,
+        );
+        let ipc = Arc::new(
+            bare_stow_host::Ipc::builder()
+                .timeout(Duration::from_secs(30))
+                .wrap::<bare_kit::Worklet, _>(Arc::clone(&worklet), {
+                    let worklet = Arc::clone(&worklet);
+                    move || worklet.terminate()
+                }),
+        );
+        std::thread::Builder::new()
+            .name("peartube-worklet-exit".into())
+            .spawn({
+                let worklet = Arc::clone(&worklet);
+                let ipc = Arc::clone(&ipc);
+                move || ipc.exited(Some(worklet.wait()), None)
+            })
+            .map_err(|err| format!("bare-kit exit watcher failed: {err}"))?;
+        ipc.ready().map_err(|err| format!("bare-kit worker not ready: {err}"))?;
 
-#[cfg(not(feature = "engine-rust"))]
-const IPC_READABLE: c_int = 0x1;
-#[cfg(not(feature = "engine-rust"))]
-const IPC_WRITABLE: c_int = 0x2;
-#[cfg(not(feature = "engine-rust"))]
-const IPC_WOULD_BLOCK: c_int = -1;
+        std::thread::Builder::new()
+            .name("peartube-worklet-read".into())
+            .spawn({
+                let ipc = Arc::clone(&ipc);
+                let shared = Arc::clone(shared);
+                move || {
+                    let mut reader = BufReader::with_capacity(64 * 1024, &*ipc);
+                    let mut line = Vec::with_capacity(4096);
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if line.ends_with(b"\n") {
+                                    line.pop();
+                                }
+                                if !line.is_empty() {
+                                    shared.dispatch(&line);
+                                }
+                            }
+                            Err(err) => {
+                                shared.broadcast(Event::Fatal(err.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                    shared.pending.lock().clear();
+                    shared.broadcast(Event::Exited);
+                }
+            })
+            .map_err(|err| format!("bare-kit reader thread failed: {err}"))?;
 
-#[cfg(not(feature = "engine-rust"))]
-#[repr(C)]
-struct BareIpc {
-    _opaque: [u8; 0],
-}
+        Ok(Transport {
+            worklet,
+            ipc,
+            write_lock: Mutex::new(()),
+        })
+    }
 
-#[cfg(not(feature = "engine-rust"))]
-unsafe extern "C" {
-    fn bare_worklet_create(options: *const c_void, result: *mut *mut BareWorklet) -> c_int;
-    fn bare_worklet_start(worklet: *mut BareWorklet, filename: *const c_char, source: *const c_void, len: usize, argc: c_int, argv: *const *const c_char) -> c_int;
-    fn bare_worklet_suspend(worklet: *mut BareWorklet, linger: c_int);
-    fn bare_worklet_resume(worklet: *mut BareWorklet);
-    fn bare_ipc_create(worklet: *mut BareWorklet, result: *mut *mut BareIpc) -> c_int;
-    fn bare_ipc_read(ipc: *mut BareIpc, data: *mut c_void, len: usize) -> c_int;
-    fn bare_ipc_write(ipc: *mut BareIpc, data: *const c_void, len: usize) -> c_int;
-    fn bare_ipc_poll_create(ipc: *mut BareIpc, result: *mut *mut BareIpcPoll) -> c_int;
-    fn bare_ipc_poll_start(poll: *mut BareIpcPoll, events: c_int, cb: IpcPollCb) -> c_int;
-    fn bare_ipc_poll_stop(poll: *mut BareIpcPoll) -> c_int;
-    fn bare_ipc_poll_set_data(poll: *mut BareIpcPoll, data: *mut c_void);
-    fn bare_ipc_poll_get_data(poll: *mut BareIpcPoll) -> *mut c_void;
+    fn send(&self, line: &[u8]) -> Result<(), TransportError> {
+        let _guard = self.write_lock.lock();
+        (&*self.ipc).write_all(line).map_err(|_| TransportError::Stopped)
+    }
+
+    fn suspend(&self, linger_ms: u64) {
+        self.worklet.suspend(Some(Duration::from_millis(linger_ms)));
+    }
+
+    fn resume(&self) {
+        self.worklet.resume();
+    }
 }
 
 // The Rust engine: the six pt_* functions of peartube_native.h, ABI 1.
@@ -833,174 +887,6 @@ extern "C" fn engine_line(user_data: *mut c_void, line: *const u8, len: usize) {
     let bytes = unsafe { std::slice::from_raw_parts(line, len) };
     for line in bytes.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
         shared.dispatch(line);
-    }
-}
-
-#[cfg(not(feature = "engine-rust"))]
-struct IpcCtx {
-    shared: Arc<Shared>,
-    ipc: *mut BareIpc,
-    poll: *mut BareIpcPoll,
-    outbox: Mutex<VecDeque<Vec<u8>>>,
-    buffered: Mutex<Vec<u8>>,
-    writing: Mutex<()>,
-}
-
-#[cfg(not(feature = "engine-rust"))]
-unsafe impl Send for IpcCtx {}
-#[cfg(not(feature = "engine-rust"))]
-unsafe impl Sync for IpcCtx {}
-
-#[cfg(not(feature = "engine-rust"))]
-extern "C" fn ipc_callback(poll: *mut BareIpcPoll, events: c_int) {
-    let data = unsafe { bare_ipc_poll_get_data(poll) } as *const IpcCtx;
-    if data.is_null() {
-        return;
-    }
-    let ctx = unsafe { &*data };
-    if events & IPC_READABLE != 0 {
-        ctx.read_all();
-    }
-    if events & IPC_WRITABLE != 0 {
-        let _ = ctx.flush();
-    }
-}
-
-#[cfg(not(feature = "engine-rust"))]
-impl IpcCtx {
-    fn watch(&self, writable: bool) {
-        unsafe {
-            bare_ipc_poll_stop(self.poll);
-            let events = IPC_READABLE | if writable { IPC_WRITABLE } else { 0 };
-            bare_ipc_poll_start(self.poll, events, ipc_callback);
-        }
-    }
-
-    fn read_all(&self) {
-        let mut chunk = vec![0u8; 64 * 1024];
-        loop {
-            let n = unsafe { bare_ipc_read(self.ipc, chunk.as_mut_ptr().cast(), chunk.len()) };
-            if n > 0 {
-                let mut buffered = self.buffered.lock();
-                buffered.extend_from_slice(&chunk[..n as usize]);
-                while let Some(end) = buffered.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = buffered.drain(..=end).collect();
-                    drop(buffered);
-                    self.shared.dispatch(&line[..end]);
-                    buffered = self.buffered.lock();
-                }
-                continue;
-            }
-            if n == IPC_WOULD_BLOCK {
-                break;
-            }
-            self.shared.pending.lock().clear();
-            self.shared.broadcast(Event::Exited);
-            break;
-        }
-    }
-
-    fn flush(&self) -> Result<(), String> {
-        let _writer = self.writing.lock();
-        loop {
-            let front = self.outbox.lock().front().cloned();
-            let Some(bytes) = front else {
-                self.watch(false);
-                return Ok(());
-            };
-            let n = unsafe { bare_ipc_write(self.ipc, bytes.as_ptr().cast(), bytes.len()) };
-            if n >= 0 {
-                let mut outbox = self.outbox.lock();
-                if let Some(entry) = outbox.front_mut() {
-                    entry.drain(..(n as usize).min(entry.len()));
-                    if entry.is_empty() {
-                        outbox.pop_front();
-                    }
-                }
-                continue;
-            }
-            if n == IPC_WOULD_BLOCK {
-                self.watch(true);
-                return Ok(());
-            }
-            return Err("The P2P worker stopped".to_string());
-        }
-    }
-
-    fn send(&self, bytes: &[u8]) -> Result<(), TransportError> {
-        let _writer = self.writing.lock();
-        let n = unsafe { bare_ipc_write(self.ipc, bytes.as_ptr().cast(), bytes.len()) };
-        if n >= 0 {
-            if n as usize == bytes.len() {
-                return Ok(());
-            }
-            self.outbox.lock().push_back(bytes[n as usize..].to_vec());
-        } else if n == IPC_WOULD_BLOCK {
-            self.outbox.lock().push_back(bytes.to_vec());
-        } else {
-            return Err(TransportError::Stopped);
-        }
-        self.watch(true);
-        Ok(())
-    }
-}
-
-/// The worklet handle is only passed to bare-kit calls, which are thread safe;
-/// everything else is behind a Mutex or atomic.
-#[cfg(not(feature = "engine-rust"))]
-struct Transport {
-    worklet: *mut BareWorklet,
-    ctx: Arc<IpcCtx>,
-}
-
-#[cfg(not(feature = "engine-rust"))]
-unsafe impl Send for Transport {}
-#[cfg(not(feature = "engine-rust"))]
-unsafe impl Sync for Transport {}
-
-#[cfg(not(feature = "engine-rust"))]
-impl Transport {
-    fn start(shared: &Arc<Shared>) -> Result<Transport, String> {
-        let (worklet, ipc, poll) = unsafe {
-            // A write to a closed socket or pipe must fail with EPIPE, not kill the app.
-            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-            let mut worklet = std::ptr::null_mut();
-            // Default options: the heap limit follows the machine's memory.
-            check(bare_worklet_create(std::ptr::null(), &mut worklet), "create")?;
-            // The ipc exists before the worker runs, so nothing it writes at start is missed.
-            let mut ipc = std::ptr::null_mut();
-            check(bare_ipc_create(worklet, &mut ipc), "IPC create")?;
-            let mut poll = std::ptr::null_mut();
-            check(bare_ipc_poll_create(ipc, &mut poll), "IPC poll create")?;
-            // Returns once the filename and source have been copied in.
-            check(bare_worklet_start(worklet, c"/worker.bundle".as_ptr(), BUNDLE.as_ptr().cast(), BUNDLE.len(), 0, std::ptr::null()), "start")?;
-            (worklet, ipc, poll)
-        };
-        let ctx = Arc::new(IpcCtx {
-            shared: shared.clone(),
-            ipc,
-            poll,
-            outbox: Mutex::new(VecDeque::new()),
-            buffered: Mutex::new(Vec::new()),
-            writing: Mutex::new(()),
-        });
-        unsafe {
-            bare_ipc_poll_set_data(poll, Arc::as_ptr(&ctx) as *const c_void as *mut c_void);
-            check(bare_ipc_poll_start(poll, IPC_READABLE, ipc_callback), "IPC poll start")?;
-        }
-        Ok(Transport { worklet, ctx })
-    }
-
-    fn send(&self, line: &[u8]) -> Result<(), TransportError> {
-        self.ctx.send(line)
-    }
-
-    fn suspend(&self, linger_ms: u64) {
-        unsafe { bare_worklet_suspend(self.worklet, linger_ms.min(c_int::MAX as u64) as c_int) }
-    }
-
-    fn resume(&self) {
-        unsafe { bare_worklet_resume(self.worklet) }
     }
 }
 
@@ -1513,12 +1399,6 @@ impl Shared {
         self.subscribers.lock().retain(|tx| tx.unbounded_send(event.clone()).is_ok());
     }
 }
-
-#[cfg(not(feature = "engine-rust"))]
-fn check(code: c_int, what: &str) -> Result<(), String> {
-    if code == 0 { Ok(()) } else { Err(format!("bare-kit {what} failed ({code})")) }
-}
-
 
 fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|err| format!("Unexpected reply from the P2P worker: {err}"))

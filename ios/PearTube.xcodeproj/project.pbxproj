@@ -48,6 +48,7 @@
 		A96DCCB47FE96CA902AD0C41 /* QRCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA794DF05DA630E07BD6E746 /* QRCode.swift */; };
 		B0D943C9C90FF34D4212AE94 /* GeneratedTokens.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A561F148DA5E1A337866E2C /* GeneratedTokens.swift */; };
 		BB48DADD89A58ED73F6EBAD5 /* DiscoverSearchScreens.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE916CEDD6C04113BF7A9AD5 /* DiscoverSearchScreens.swift */; };
+		BCF7EEFA73CD5276E184ED22 /* BareStowHost in Frameworks */ = {isa = PBXBuildFile; productRef = 457A30EE4A3E00F7F0C1D019 /* BareStowHost */; };
 		C5ED418364CD8EC70A2A40DF /* LibraryCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC1B8B5614C68379B8548F6C /* LibraryCatalog.swift */; };
 		D8CA39D8B5E1828E75D3D4E8 /* NetworkScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28B60B9D8C6D26F6D6E18D7F /* NetworkScreen.swift */; };
 		DFEC9338228F04D4FC4289F8 /* ExternalStreamingApiTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C67676E08A74821433F5986 /* ExternalStreamingApiTests.swift */; };
@@ -139,6 +140,7 @@
 		D169D9DC7C20208A72DEC729 /* PlayerScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerScreen.swift; sourceTree = "<group>"; };
 		D20564F2F04FAA4534275F6F /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		D4A17A54BEF06AD8A74C2193 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		E26E1DA8736B2BD3F8347A5A /* BareStowHost */ = {isa = PBXFileReference; lastKnownFileType = folder; name = BareStowHost; path = Packages/BareStowHost; sourceTree = SOURCE_ROOT; };
 		E5E9DBC8B996AF34658DA828 /* LikedSongsStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LikedSongsStoreTests.swift; sourceTree = "<group>"; };
 		EE3F2D785975DAB347F6D6B6 /* ListenScreens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListenScreens.swift; sourceTree = "<group>"; };
 		EE630C60C7D0BE89C70C3CA9 /* NativePlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePlayer.swift; sourceTree = "<group>"; };
@@ -147,6 +149,17 @@
 		F2B69C976F4DBCD7A66103F6 /* PearTubeTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PearTubeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		FD4F5FDE97E83DED99CB0236 /* AccountMergePlanTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountMergePlanTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		22F2FFCAEF10BFE98CCB3254 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BCF7EEFA73CD5276E184ED22 /* BareStowHost in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
 		0A8438C6EDCB0D9DCE51A810 /* ShareExtension */ = {
@@ -237,6 +250,14 @@
 			path = BareKit;
 			sourceTree = "<group>";
 		};
+		AA4AB235AC16D0326FC7D6C4 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				E26E1DA8736B2BD3F8347A5A /* BareStowHost */,
+			);
+			path = Packages;
+			sourceTree = "<group>";
+		};
 		AB25EB2A5536AF9838E5B230 /* Tests */ = {
 			isa = PBXGroup;
 			children = (
@@ -254,6 +275,7 @@
 			isa = PBXGroup;
 			children = (
 				1BC790C69E73276D17D957BD /* App */,
+				AA4AB235AC16D0326FC7D6C4 /* Packages */,
 				12547AA51447B2FBE1604210 /* Runtime */,
 				0A8438C6EDCB0D9DCE51A810 /* ShareExtension */,
 				AB25EB2A5536AF9838E5B230 /* Tests */,
@@ -324,6 +346,7 @@
 			buildPhases = (
 				A67644388DACB87916E9A8F3 /* Prepare shared P2P runtime and Rust player */,
 				CA0668709C47D5B9BE582C4C /* Sources */,
+				22F2FFCAEF10BFE98CCB3254 /* Frameworks */,
 				F862A8FBE61F98294A2F342A /* Embed Foundation Extensions */,
 				4DEF0C480BE83039AA1D2DC5 /* Embed worklet and native addons */,
 			);
@@ -334,6 +357,7 @@
 			);
 			name = PearTube;
 			packageProductDependencies = (
+				457A30EE4A3E00F7F0C1D019 /* BareStowHost */,
 			);
 			productName = PearTube;
 			productReference = A8B51B81E7C4A61511DDCF7C /* PearTube.app */;
@@ -372,6 +396,9 @@
 			);
 			mainGroup = E2283F428B4A0E429298BFCD;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				9F2ACE8422946246C741CB79 /* XCLocalSwiftPackageReference "Packages/BareStowHost" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 339D7E5F165F545289057D49 /* Products */;
 			projectDirPath = "";
@@ -906,6 +933,20 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		9F2ACE8422946246C741CB79 /* XCLocalSwiftPackageReference "Packages/BareStowHost" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/BareStowHost;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		457A30EE4A3E00F7F0C1D019 /* BareStowHost */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = BareStowHost;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 8F776531134BC2EADBA794C1 /* Project object */;
 }

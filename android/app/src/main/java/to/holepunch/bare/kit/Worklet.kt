@@ -1,20 +1,16 @@
 package to.holepunch.bare.kit
 
-import android.content.Context
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 
 /**
- * A Bare runtime running on a thread of its own within the process.
+ * A Bare runtime running on a thread of its own within the process, created with the `Worklet()`
+ * function of the platform.
  *
  * Closing a worklet terminates it, so keep it open for as long as it should run. Use [Ipc] to
- * communicate with it.
- *
- * @param context A context of the application, whose application context is handed to the native
- *   addons of the worklet.
- * @throws BareKitException.Failed If the worklet could not be created.
+ * communicate with it. Once closed, [terminate] does nothing and the other methods throw
+ * [IllegalStateException].
  */
-public class Worklet(context: Context, options: Options = Options()) : AutoCloseable {
+public class Worklet internal constructor(internal val handle: Long) : AutoCloseable {
   /** The options of a worklet. */
   public data class Options(
     /**
@@ -24,15 +20,17 @@ public class Worklet(context: Context, options: Options = Options()) : AutoClose
     public val memoryLimit: Long = 0
   )
 
-  internal val handle = Native.workletCreate(options.memoryLimit, context.applicationContext)
-
-  private val closed = AtomicBoolean(false)
+  // The native worklet is freed once closed, so every call into it holds the lock.
+  private val lock = Any()
+  private var closed = false
   private val exited = CompletableDeferred<Int>()
 
   /**
-   * Starts the worklet, running [filename] with [arguments] as `Bare.argv`. A relative [filename]
-   * names an asset of the application. The assets listed in `<name>.assets`, one `/<path>` per
-   * line, are extracted from `<name>/<path>` before `<name>.bundle` first runs.
+   * Starts the worklet, running [filename] with [arguments] as `Bare.argv`.
+   *
+   * On Android, a relative [filename] names an asset of the application. The assets listed in
+   * `<name>.assets`, one `/<path>` per line, are extracted from `<name>/<path>` before
+   * `<name>.bundle` first runs. On macOS, it names a resource of the application bundle.
    *
    * @param filename The path or URL of the module to run.
    * @param source The source of the module, or `null` to read it from [filename].
@@ -44,7 +42,7 @@ public class Worklet(context: Context, options: Options = Options()) : AutoClose
     source: ByteArray? = null,
     arguments: List<String> = emptyList(),
   ) {
-    Native.workletStart(handle, this, filename, source, arguments.toTypedArray())
+    withHandle { Native.workletStart(it, this, filename, source, arguments.toTypedArray()) }
   }
 
   /**
@@ -53,10 +51,10 @@ public class Worklet(context: Context, options: Options = Options()) : AutoClose
    * @param linger How long in milliseconds the worklet may keep running before it idles, or -1 for
    *   as long as the platform allows.
    */
-  public fun suspend(linger: Int = -1): Unit = Native.workletSuspend(handle, linger)
+  public fun suspend(linger: Int = -1): Unit = withHandle { Native.workletSuspend(it, linger) }
 
   /** Resumes a suspended worklet, emitting `resume` on `Bare`. */
-  public fun resume(): Unit = Native.workletResume(handle)
+  public fun resume(): Unit = withHandle { Native.workletResume(it) }
 
   /**
    * Wakes up a suspended worklet, emitting `wakeup` on `Bare`.
@@ -64,10 +62,10 @@ public class Worklet(context: Context, options: Options = Options()) : AutoClose
    * @param deadline How long in milliseconds the worklet may run before it idles again, or -1 for
    *   as long as the platform allows.
    */
-  public fun wakeup(deadline: Int = -1): Unit = Native.workletWakeup(handle, deadline)
+  public fun wakeup(deadline: Int = -1): Unit = withHandle { Native.workletWakeup(it, deadline) }
 
-  /** Terminates the worklet. Use [wait] to wait for it to exit. */
-  public fun terminate(): Unit = Native.workletTerminate(handle)
+  /** Terminates the worklet unless it is closed. Use [wait] to wait for it to exit. */
+  public fun terminate(): Unit = synchronized(lock) { if (!closed) Native.workletTerminate(handle) }
 
   /**
    * Waits for a started worklet to exit, whether on its own or because it was terminated.
@@ -77,9 +75,21 @@ public class Worklet(context: Context, options: Options = Options()) : AutoClose
   public suspend fun wait(): Int = exited.await()
 
   /** Terminates the worklet if it is still running and releases it. Closing twice is a no-op. */
-  public override fun close() {
-    if (closed.compareAndSet(false, true)) Native.workletDestroy(handle)
-  }
+  public override fun close(): Unit =
+    synchronized(lock) {
+      if (closed) return
+
+      closed = true
+
+      Native.workletDestroy(handle)
+    }
+
+  internal fun <T> withHandle(block: (Long) -> T): T =
+    synchronized(lock) {
+      check(!closed) { "The worklet is closed" }
+
+      block(handle)
+    }
 
   // Called from native code on the worklet thread.
   @Suppress("unused")
@@ -101,3 +111,6 @@ public class Worklet(context: Context, options: Options = Options()) : AutoClose
     public fun teardown(): Unit = Native.teardown()
   }
 }
+
+public fun Worklet(context: android.content.Context, options: Worklet.Options = Worklet.Options()): Worklet =
+  Worklet(Native.workletCreate(options.memoryLimit, context.applicationContext))

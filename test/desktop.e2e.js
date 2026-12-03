@@ -28,7 +28,7 @@ const tmp = name => mkdtempSync(join(tmpdir(), `peartube-${name}-`))
 // PEARTUBE_ENGINE=rust builds smoke against the pinned peartube-native library.
 const smokeArgs = id => [
   'run', '--quiet', '--manifest-path', 'desktop/Cargo.toml',
-  ...(process.env.PEARTUBE_ENGINE === 'rust' ? ['--features', 'engine-rust'] : []),
+  ...(process.env.PEARTUBE_ENGINE === 'rust' ? ['--no-default-features', '--features', 'engine-rust'] : []),
   '--example', 'smoke', '--', id,
 ]
 

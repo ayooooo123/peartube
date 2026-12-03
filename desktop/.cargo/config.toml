@@ -1,0 +1,2 @@
+[env]
+BARE_KIT_DIR = { value = "../worklet/vendor/bare-kit/rust-darwin", relative = true }

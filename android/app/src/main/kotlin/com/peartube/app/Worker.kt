@@ -17,6 +17,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import to.holepunch.bare.kit.Ipc
 import to.holepunch.bare.kit.Worklet
+import to.holepunch.bare.stow.host.Ipc as StowIpc
+import kotlin.time.Duration.Companion.seconds
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -38,7 +40,7 @@ class Worker(context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val lifecycle = Executors.newSingleThreadExecutor { Thread(it, "peartube-worklet") }.asCoroutineDispatcher()
-    private val ready = CompletableDeferred<Ipc?>()
+    private val ready = CompletableDeferred<StowIpc?>()
     private var worklet: Worklet? = null
     private val native = BuildConfig.ENGINE == "rust"
 
@@ -60,10 +62,13 @@ class Worker(context: Context) {
                 try {
                     val bundle = context.assets.open("worker.bundle").use { it.readBytes() }
                     val worklet = Worklet(context)
-                    val ipc = Ipc(worklet)
+                    val rawIpc = Ipc(worklet)
                     worklet.start("/worker.bundle", bundle)
+                    val stowIpc = StowIpc(rawIpc.data, rawIpc::write, kill = { worklet.terminate() }, timeout = 30.seconds)
+                    scope.launch { stowIpc.exited(worklet.wait()) }
+                    stowIpc.ready()
                     this@Worker.worklet = worklet
-                    ready.complete(ipc)
+                    ready.complete(stowIpc)
                     scope.launch { bridge.read() }
                     afterStart()
                 } catch (e: Throwable) {

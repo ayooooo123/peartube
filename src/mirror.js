@@ -11,6 +11,7 @@ import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync
 import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import b4a from 'b4a'
+import TaskBackoff from 'task-backoff'
 import { ID, MAX_TITLE, MEDIA_FILE, mediaFormat, parseUri } from './protocol.js'
 import { albumKey, parseTags } from './tags.js'
 import { createHiverelaySeeder } from './hiverelay.js'
@@ -199,6 +200,7 @@ export async function createMirrorHost ({
 }) {
   const plugins = new Map()
   const stats = new Map()
+  const loopBackoff = new TaskBackoff({ maxDelay: 100, ref: false })
   const watchStateFile = join(storage, 'mirror-watch.json')
   let watchLedger = {}
   try { watchLedger = JSON.parse(readFileSync(watchStateFile, 'utf8')) } catch {}
@@ -1094,6 +1096,7 @@ export async function createMirrorHost ({
           const key = `${entry.blobs}:${entry.blob.blockOffset}`
           held.add(key)
           if (mediaChecked.has(key)) continue
+          if (loopBackoff.backoff()) await loopBackoff.wait()
           await new Promise(resolve => setTimeout(resolve, traffic.info().servingViewers ? 5000 : 500))
           if (closed || !mediaCheckEnabled) { whole = false; break }
           const head = await readFirstBlock(entry).catch(() => null)
@@ -1330,6 +1333,7 @@ export async function createMirrorHost ({
     // A stop's own close() must not wait for that stop, so this promise covers only the other plugins.
     others.resolve(Promise.allSettled(stops.filter(s => !closeCallers.has(s.plugin)).map(s => s.stop)).then(() => {}))
     const stopped = await Promise.allSettled(stops.map(s => s.stop))
+    loopBackoff.destroy()
     traffic.stop()
     const errors = stopped.filter(r => r.status === 'rejected').map(r => r.reason)
     if (errors.length === 1) throw errors[0]

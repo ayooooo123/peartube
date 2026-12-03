@@ -1,8 +1,8 @@
 diff --git a/src/js.c b/src/js.c
-index 575f035..6ff2f67 100644
+index 6f7934f..6e14e06 100644
 --- a/src/js.c
 +++ b/src/js.c
-@@ -104,7 +104,12 @@ struct js_env_s {
+@@ -117,6 +117,10 @@ struct js_env_s {
    intrusive_list_t finalizers;
    intrusive_list_t pending_finalizers;
  
@@ -10,13 +10,11 @@ index 575f035..6ff2f67 100644
 +  size_t released_len;
 +  size_t released_capacity;
 +
+   intrusive_list_t threadsafe_functions;
+ 
    bool destroying;
-+  bool closing;
- 
-   js_promise_rejection_t *promise_rejections;
- 
-@@ -663,10 +668,57 @@ js__run_microtasks(js_env_t *env) {
-   env->depth--;
+@@ -794,10 +798,57 @@ js__run_microtasks(js_env_t *env) {
+   js__run_pending_finalizers(env);
  }
  
 +// Native callers release a reference and then touch memory its object owned
@@ -62,7 +60,7 @@ index 575f035..6ff2f67 100644
 +    JS_FreeValueRT(env->runtime, env->released[--env->released_len]);
 +  }
 +
-+  if (!env->destroying) {
++  if (!env->destroying && !env->closing) {
 +    uv_unref((uv_handle_t *) &env->prepare);
 +  }
 +}
@@ -75,7 +73,7 @@ index 575f035..6ff2f67 100644
  }
  
  static void
-@@ -676,6 +728,7 @@ js__on_check(uv_check_t *handle) {
+@@ -807,6 +858,7 @@ js__on_check(uv_check_t *handle) {
    // would have to be held as work is queued rather than settled from here: the
    // loop runs timers after the check phase, so what their callbacks queue
    // cannot be observed from a check callback.
@@ -83,7 +81,7 @@ index 575f035..6ff2f67 100644
    js__run_pending_finalizers((js_env_t *) handle->data);
  }
  
-@@ -896,9 +949,11 @@ js__close_env(js_env_t *env) {
+@@ -1025,9 +1077,11 @@ js__dispose_env(js_env_t *env) {
      free(deferred);
    }
  
@@ -97,14 +95,11 @@ index 575f035..6ff2f67 100644
      js__run_pending_finalizers(env);
  
      if (intrusive_list_empty(&env->finalizers)) break;
-@@ -910,9 +965,15 @@ js__close_env(js_env_t *env) {
-   JS_FreeAtom(env->context, env->function_id_key);
-   JS_FreeAtom(env->context, env->function_bytecode_key);
+@@ -1042,9 +1096,12 @@ js__dispose_env(js_env_t *env) {
+   JS_FreeAtom(env->context, env->name_key);
+   JS_FreeAtom(env->context, env->length_key);
    JS_FreeValue(env->context, env->bindings);
 +  js__drain_released(env);
-+
-+  env->closing = true;
-+
    JS_FreeContext(env->context);
    JS_FreeRuntime(env->runtime);
  
@@ -113,7 +108,7 @@ index 575f035..6ff2f67 100644
    // Freeing the runtime releases the backing stores of external ArrayBuffers
    // that were still alive, whose callbacks are not tracked as finalizers.
    js__run_pending_finalizers(env);
-@@ -1016,7 +1077,12 @@ js_create_env(uv_loop_t *loop, js_platform_t *platform, const js_env_options_t *
+@@ -1207,6 +1264,10 @@ js_create_env(uv_loop_t *loop, js_platform_t *platform, const js_env_options_t *
  
    env->resolvers = NULL;
  
@@ -122,11 +117,9 @@ index 575f035..6ff2f67 100644
 +  env->released_capacity = 0;
 +
    env->destroying = false;
-+  env->closing = false;
+   env->closing = false;
  
-   env->promise_rejections = NULL;
- 
-@@ -2084,7 +2150,7 @@ js__set_weak_reference(js_env_t *env, js_ref_t *reference) {
+@@ -2490,7 +2551,7 @@ js__set_weak_reference(js_env_t *env, js_ref_t *reference) {
  
    reference->weakref = JS_NewWeakRef(env->context, reference->value);
  
@@ -135,7 +128,7 @@ index 575f035..6ff2f67 100644
  
    reference->value = JS_UNDEFINED;
  }
-@@ -2123,7 +2189,7 @@ js_delete_reference(js_env_t *env, js_ref_t *reference) {
+@@ -2529,7 +2590,7 @@ js_delete_reference(js_env_t *env, js_ref_t *reference) {
    // Allow continuing even with a pending exception
  
    JS_FreeValue(env->context, reference->weakref);
@@ -144,7 +137,7 @@ index 575f035..6ff2f67 100644
  
    free(reference);
  
-@@ -7130,6 +7196,8 @@ js_request_garbage_collection(js_env_t *env) {
+@@ -7588,6 +7649,8 @@ js_request_garbage_collection(js_env_t *env) {
    // Allow continuing even with a pending exception
  
    if (env->platform->options.expose_garbage_collection) {

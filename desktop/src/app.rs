@@ -8535,7 +8535,11 @@ impl PearTube {
             titlebar: None,
             focus: false,
             show: true,
-            kind: if bound_to_app { WindowKind::Normal } else { WindowKind::Floating },
+            // Always create as Floating (NSPanel) so macOS never tabs it into mainWin,
+            // hover mouse-moved events work immediately, and it stays visible during
+            // fullscreen exit; configure_pip_window demotes it to an NSNormalWindowLevel
+            // child window clamped inside mainWin when bound_to_app is true.
+            kind: WindowKind::Floating,
             is_movable: true,
             app_owns_titlebar_drag: true,
             is_resizable: true,

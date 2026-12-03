@@ -60,6 +60,7 @@ int pt_authenticate_device_owner(const char *reason_utf8, char *err_buf, size_t 
 static NSString *const kPearTubePipWindowId = @"com.peartube.app.pip";
 static id g_bound_pip_main_resize_obs = nil;
 static id g_bound_pip_self_resize_obs = nil;
+static id g_bound_pip_fullscreen_exit_obs = nil;
 static BOOL g_pip_clamping = NO;
 
 static void pt_find_windows(NSWindow **outMain, NSWindow **outPip) {
@@ -75,10 +76,19 @@ static void pt_find_windows(NSWindow **outMain, NSWindow **outPip) {
         }
     }
 
-    // Pass 2: find the largest non-PiP window as mainWin, and if no window is tagged
-    // yet, pick the smaller secondary window as pipWin and tag it.
-    NSWindow *fallbackPip = nil;
-    CGFloat minArea = CGFLOAT_MAX;
+    // Pass 2: prefer an NSPanel (WindowKind::Floating) since PiP is the only panel in PearTube.
+    if (!pipWin) {
+        for (NSWindow *w in [NSApp windows]) {
+            if (![w isKindOfClass:[NSPanel class]]) continue;
+            NSRect f = w.frame;
+            if (f.size.width < 200.0 || f.size.height < 110.0) continue;
+            pipWin = w;
+            [pipWin setIdentifier:kPearTubePipWindowId];
+            break;
+        }
+    }
+
+    // Pass 3: find the largest non-PiP visible/miniaturized window as mainWin.
     for (NSWindow *w in [NSApp windows]) {
         NSRect f = w.frame;
         if (f.size.width <= 0 || f.size.height <= 0) continue;
@@ -90,20 +100,22 @@ static void pt_find_windows(NSWindow **outMain, NSWindow **outPip) {
             mainWin = w;
         }
     }
+
+    // Fallback if pipWin wasn't an NSPanel: look for a landscape secondary window (never a square helper).
     if (!pipWin) {
+        CGFloat minArea = CGFLOAT_MAX;
         for (NSWindow *w in [NSApp windows]) {
             if (w == mainWin) continue;
-            if (!w.isVisible && !w.isMiniaturized) continue;
             NSRect f = w.frame;
             if (f.size.width < 200.0 || f.size.height < 110.0) continue;
+            if (f.size.width <= f.size.height * 1.25) continue;
             CGFloat area = f.size.width * f.size.height;
             if (area < minArea) {
                 minArea = area;
-                fallbackPip = w;
+                pipWin = w;
             }
         }
-        if (fallbackPip) {
-            pipWin = fallbackPip;
+        if (pipWin) {
             [pipWin setIdentifier:kPearTubePipWindowId];
         }
     }
@@ -151,6 +163,10 @@ static void pt_remove_bound_pip_observers(void) {
         [nc removeObserver:g_bound_pip_self_resize_obs];
         g_bound_pip_self_resize_obs = nil;
     }
+    if (g_bound_pip_fullscreen_exit_obs) {
+        [nc removeObserver:g_bound_pip_fullscreen_exit_obs];
+        g_bound_pip_fullscreen_exit_obs = nil;
+    }
 }
 
 static void pt_install_bound_pip_observers(NSWindow *mainWin, NSWindow *pipWin) {
@@ -185,16 +201,24 @@ static void pt_install_bound_pip_observers(NSWindow *mainWin, NSWindow *pipWin) 
 static void pt_style_pip_window(NSWindow *pipWin) {
     if (!pipWin) return;
     [pipWin setIdentifier:kPearTubePipWindowId];
+    [pipWin setTabbingMode:NSWindowTabbingModeDisallowed];
+    [pipWin setAcceptsMouseMovedEvents:YES];
+    [pipWin setHidesOnDeactivate:NO];
     [pipWin setOpaque:NO];
     [pipWin setBackgroundColor:[NSColor clearColor]];
     [pipWin setHasShadow:YES];
     [pipWin setContentAspectRatio:NSMakeSize(16.0, 9.0)];
+    if ([pipWin isKindOfClass:[NSPanel class]]) {
+        [(NSPanel *)pipWin setBecomesKeyOnlyIfNeeded:YES];
+    }
     if (pipWin.contentView) {
         pipWin.contentView.wantsLayer = YES;
         pipWin.contentView.layer.cornerRadius = 14.0;
         pipWin.contentView.layer.masksToBounds = YES;
     }
 }
+
+void pt_configure_pip_window(int bound_to_app);
 
 // Configures the PiP window as either:
 // - bound_to_app != 0: an AppKit child window at NSNormalWindowLevel strictly clamped inside
@@ -211,8 +235,28 @@ void pt_configure_pip_window(int bound_to_app) {
             if (!pipWin) return;
             pt_style_pip_window(pipWin);
             if (bound_to_app && mainWin) {
+                BOOL mainFullscreen = (mainWin.styleMask & NSWindowStyleMaskFullScreen) != 0;
+                if (mainFullscreen) {
+                    // Main window is still in/exiting macOS Fullscreen Space: keep PiP visible
+                    // immediately as FullScreenAuxiliary and attach as child the instant fullscreen exits.
+                    pt_remove_bound_pip_observers();
+                    if (pipWin.parentWindow) {
+                        [pipWin.parentWindow removeChildWindow:pipWin];
+                    }
+                    [pipWin setLevel:NSFloatingWindowLevel];
+                    [pipWin setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary];
+                    [pipWin orderFront:nil];
+                    g_bound_pip_fullscreen_exit_obs = [[NSNotificationCenter defaultCenter]
+                        addObserverForName:NSWindowDidExitFullScreenNotification
+                                    object:mainWin
+                                     queue:[NSOperationQueue mainQueue]
+                                usingBlock:^(NSNotification * _Nonnull note) {
+                                    (void)note;
+                                    pt_configure_pip_window(1);
+                                }];
+                    return;
+                }
                 [pipWin setLevel:NSNormalWindowLevel];
-                [pipWin setHidesOnDeactivate:NO];
                 [pipWin setCollectionBehavior:NSWindowCollectionBehaviorMoveToActiveSpace];
                 NSRect clamped = pt_clamp_rect_in_parent(pipWin.frame, mainWin.frame);
                 if (!NSEqualRects(clamped, pipWin.frame)) {
@@ -224,6 +268,7 @@ void pt_configure_pip_window(int bound_to_app) {
                     }
                     [mainWin addChildWindow:pipWin ordered:NSWindowAbove];
                 }
+                [pipWin orderFront:nil];
                 pt_install_bound_pip_observers(mainWin, pipWin);
             } else {
                 pt_remove_bound_pip_observers();
@@ -231,14 +276,14 @@ void pt_configure_pip_window(int bound_to_app) {
                     [pipWin.parentWindow removeChildWindow:pipWin];
                 }
                 [pipWin setLevel:NSFloatingWindowLevel];
-                [pipWin setHidesOnDeactivate:NO];
                 [pipWin setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary];
+                [pipWin orderFront:nil];
             }
         }
     };
     if ([NSThread isMainThread]) work();
     else dispatch_async(dispatch_get_main_queue(), work);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), work);
 }
 

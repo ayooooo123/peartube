@@ -660,7 +660,7 @@ impl PearTube {
             };
             self.discover_thumbs_pending.insert(key.clone());
             targets.push((imdb.clone(), key, url));
-            if targets.len() >= 24 {
+            if targets.len() >= 40 {
                 break;
             }
         }
@@ -670,7 +670,7 @@ impl PearTube {
 
         let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
-            for chunk in targets.chunks(6) {
+            for chunk in targets.chunks(8) {
                 let batch = chunk.to_vec();
                 let client_chunk = client.clone();
                 let svg_chunk = svg_renderer.clone();
@@ -685,12 +685,23 @@ impl PearTube {
                                 let c = client_chunk.clone();
                                 let svg = svg_chunk.clone();
                                 s.spawn(move || {
+                                    if let Some(hit) = crate::app::read_cached_art_image(
+                                        &key,
+                                        crate::app::ART_MAX_POSTER_PX,
+                                        false,
+                                        p2p_only,
+                                        svg.clone(),
+                                    ) {
+                                        return (key, Some(hit));
+                                    }
                                     let decode_url = |u: &str| {
                                         fetch_art_bytes(u, c.as_ref(), p2p_only).ok().and_then(|bytes| {
-                                            crate::app::decode_art_image(
+                                            crate::app::decode_and_cache_art_image(
+                                                &key,
                                                 bytes,
                                                 crate::app::ART_MAX_POSTER_PX,
                                                 false,
+                                                p2p_only,
                                                 svg.clone(),
                                             )
                                         })
@@ -917,7 +928,7 @@ impl PearTube {
                     .external_catalog
                     .because_you_watched_shelves
                     .iter()
-                    .flat_map(|s| s.visible_items.iter().take(8))
+                    .flat_map(|s| s.visible_items.iter().take(14))
                     .map(|it| (it.imdb_id.clone(), it.poster.clone()))
                     .collect();
                 this.prefetch_catalog_item_posters(&posters, cx);
@@ -1060,7 +1071,7 @@ impl PearTube {
             .shelves(surface)
             .iter()
             .filter(|s| wave_ids.iter().any(|id| id == &s.spec.id))
-            .flat_map(|s| s.visible_items.iter().take(8))
+            .flat_map(|s| s.visible_items.iter().take(14))
             .map(|it| (it.imdb_id.clone(), it.poster.clone()))
             .collect();
         self.prefetch_catalog_item_posters(&posters, cx);
@@ -1187,7 +1198,7 @@ impl PearTube {
                 s.visible_items
                     .iter()
                     .skip(first_idx)
-                    .take(10)
+                    .take(14)
                     .map(|it| (it.imdb_id.clone(), it.poster.clone()))
                     .collect()
             })
@@ -1597,6 +1608,36 @@ impl PearTube {
     pub fn maybe_paginate_main_scroll(&mut self, cx: &mut Context<Self>) {
         let max_y: f32 = self.main_scroll_handle.max_offset().y.into();
         let off_y: f32 = self.main_scroll_handle.offset().y.into();
+        // Hydrate visible shelves around the current vertical scroll position from the `< 1 ms`
+        // SSD cache if any cards were previously evicted while scrolling away.
+        if self.detail.is_none() && matches!(self.room, Room::Home | Room::Watch(_)) {
+            let surface = match &self.room {
+                Room::Watch(WatchKind::Movies) => ShelfSurface::Movies,
+                Room::Watch(WatchKind::Series) => ShelfSurface::Series,
+                _ => ShelfSurface::Home,
+            };
+            let approx_shelf = ((-off_y).max(0.0) / 330.0) as usize;
+            let start = approx_shelf.saturating_sub(1);
+            let pairs: Vec<(String, String)> = self
+                .external_catalog
+                .shelves(surface)
+                .iter()
+                .filter(|s| !s.visible_items.is_empty())
+                .skip(start)
+                .take(3)
+                .flat_map(|s| s.visible_items.iter().take(14))
+                .filter(|it| {
+                    let k = format!("poster:{}", it.imdb_id);
+                    !self.discover_thumbs.contains_key(&k)
+                        && !self.discover_thumbs_pending.contains(&k)
+                        && !self.is_thumb_recently_failed(&k)
+                })
+                .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+                .collect();
+            if !pairs.is_empty() {
+                self.prefetch_catalog_item_posters(&pairs, cx);
+            }
+        }
         if max_y <= 0.0 || (max_y + off_y) > 560.0 {
             return;
         }

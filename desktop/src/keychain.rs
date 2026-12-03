@@ -62,6 +62,14 @@ mod macos {
         ) -> c_int;
         fn pt_free_bytes(ptr: *mut u8);
         fn pt_configure_main_window_metal_memory();
+        fn pt_is_main_window_occluded() -> c_int;
+        fn pt_http_get_image_bytes(
+            url_utf8: *const c_char,
+            max_bytes: usize,
+            timeout_secs: f64,
+            out_bytes: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> c_int;
     }
 
     pub fn bind_pip_window_to_app() {
@@ -139,6 +147,42 @@ mod macos {
     pub fn configure_main_window_metal_memory() {
         // SAFETY: Dispatches to AppKit main queue and sets `maximumDrawableCount = 2` on our window's CAMetalLayer.
         unsafe { pt_configure_main_window_metal_memory() };
+    }
+
+    pub fn is_main_window_occluded() -> bool {
+        // SAFETY: Safely queries NSWindow visibility/occlusion state on the main thread.
+        unsafe { pt_is_main_window_occluded() != 0 }
+    }
+
+    pub fn http_get_image_bytes(url: &str, max_bytes: usize, timeout_secs: f64) -> Result<Vec<u8>, String> {
+        let c_url = CString::new(url).map_err(|_| "Invalid URL".to_string())?;
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len: usize = 0;
+        // SAFETY: `c_url` is a valid NUL-terminated string; on rc == 0 `out_ptr` holds `out_len`
+        // malloc'd bytes which we copy and free via `pt_free_bytes`.
+        let rc = unsafe {
+            pt_http_get_image_bytes(
+                c_url.as_ptr(),
+                max_bytes,
+                timeout_secs,
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        if rc == 0 && !out_ptr.is_null() && out_len > 0 {
+            let bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
+            unsafe { pt_free_bytes(out_ptr) };
+            Ok(bytes)
+        } else {
+            if !out_ptr.is_null() {
+                unsafe { pt_free_bytes(out_ptr) };
+            }
+            if rc >= 400 {
+                Err(format!("HTTP {rc}"))
+            } else {
+                Err("Image HTTP request failed".to_string())
+            }
+        }
     }
 
     pub fn authenticate_device_owner(prompt: &str) -> Result<(), String> {
@@ -526,12 +570,23 @@ mod macos {
 #[cfg(target_os = "macos")]
 pub use macos::{
     bind_pip_window_to_app, configure_main_window_metal_memory, configure_pip_window, delete_key,
-    downscale_image_bytes, drag_bound_pip_window, generate_vmk_hex, has_stored_key, load_key,
-    reparent_video_view, save_key, set_video_view_in_app_mini, unbind_pip_windows,
+    downscale_image_bytes, drag_bound_pip_window, generate_vmk_hex, has_stored_key,
+    http_get_image_bytes, is_main_window_occluded, load_key, reparent_video_view, save_key,
+    set_video_view_in_app_mini, unbind_pip_windows,
 };
 
 #[cfg(not(target_os = "macos"))]
 pub fn configure_main_window_metal_memory() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_main_window_occluded() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn http_get_image_bytes(_url: &str, _max_bytes: usize, _timeout_secs: f64) -> Result<Vec<u8>, String> {
+    Err("Native NSURLSession unavailable".to_string())
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn downscale_image_bytes(bytes: Vec<u8>, _max_px: u32, _preserve_alpha: bool) -> Vec<u8> {

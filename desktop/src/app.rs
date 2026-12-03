@@ -1447,6 +1447,7 @@ impl PearTube {
                 }
                 self.prefetch_catalog_posters(cx);
                 self.prefetch_album_covers(cx);
+                self.prefetch_discover_music_art(cx);
             }
             Room::Watch(kind) => {
                 let off_y: f32 = self.main_scroll_handle.offset().y.into();
@@ -1481,8 +1482,37 @@ impl PearTube {
             }
             Room::Listen(_) => {
                 self.prefetch_album_covers(cx);
+                self.prefetch_discover_music_art(cx);
+            }
+            Room::Discover => {
+                self.prefetch_discover_music_art(cx);
             }
             _ => {}
+        }
+    }
+
+    pub(crate) fn prefetch_discover_music_art(&mut self, cx: &mut Context<Self>) {
+        let Some(data) = self.discover_music.as_ref() else {
+            return;
+        };
+        let mut art_urls = Vec::new();
+        for a in data.artists.iter().take(24) {
+            if !a.art_url.is_empty() {
+                art_urls.push(a.art_url.clone());
+            }
+        }
+        for s in data.songs.iter().take(36) {
+            if !s.art_url.is_empty() {
+                art_urls.push(s.art_url.clone());
+            }
+        }
+        for alb in data.albums.iter().take(24) {
+            if !alb.art_url.is_empty() {
+                art_urls.push(alb.art_url.clone());
+            }
+        }
+        if !art_urls.is_empty() {
+            self.prefetch_external_thumbs(art_urls, cx);
         }
     }
 
@@ -4668,33 +4698,8 @@ impl PearTube {
                 }
                 this.discover_music_loading = false;
                 if let Ok(data) = res {
-                    let mut art_urls = Vec::new();
-                    if matches!(this.room, Room::Home) {
-                        // Home only renders up to 6 Quick Picks tracks; avoid prefetching 100+ hidden Listen/Discover thumbs at startup.
-                        for s in data.songs.iter().take(6) {
-                            if !s.art_url.is_empty() {
-                                art_urls.push(s.art_url.clone());
-                            }
-                        }
-                    } else {
-                        for a in data.artists.iter().take(8) {
-                            if !a.art_url.is_empty() {
-                                art_urls.push(a.art_url.clone());
-                            }
-                        }
-                        for s in data.songs.iter().take(12) {
-                            if !s.art_url.is_empty() {
-                                art_urls.push(s.art_url.clone());
-                            }
-                        }
-                        for alb in data.albums.iter().take(8) {
-                            if !alb.art_url.is_empty() {
-                                art_urls.push(alb.art_url.clone());
-                            }
-                        }
-                    }
                     this.discover_music = Some(data);
-                    this.prefetch_external_thumbs(art_urls, cx);
+                    this.prefetch_discover_music_art(cx);
                 }
                 cx.notify();
             });
@@ -5145,7 +5150,7 @@ impl PearTube {
                 is_backdrop: false,
             };
             targets.push((imdb.to_string(), need_bg, meta_info));
-            if targets.len() >= 16 {
+            if targets.len() >= 64 {
                 break;
             }
         }
@@ -5475,7 +5480,7 @@ impl PearTube {
                 local_stream_url,
                 synced_url,
             ));
-            if targets.len() >= 16 {
+            if targets.len() >= 64 {
                 break;
             }
         }
@@ -5661,7 +5666,7 @@ impl PearTube {
             }
             self.discover_thumbs_pending.insert(url.clone());
             to_fetch.push(url);
-            if to_fetch.len() >= 24 {
+            if to_fetch.len() >= 96 {
                 break;
             }
         }
@@ -5670,9 +5675,9 @@ impl PearTube {
         }
         let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
-            // Fetch in 6-wide parallel chunks and notify after each chunk so posters pop in
+            // Fetch in 12-wide parallel chunks and notify after each chunk so covers pop in
             // progressively within ~200 ms instead of waiting for the whole catalog.
-            for chunk in to_fetch.chunks(6) {
+            for chunk in to_fetch.chunks(12) {
                 let batch: Vec<String> = chunk.to_vec();
                 let client_chunk = client.clone();
                 let svg_chunk = svg_renderer.clone();
@@ -9827,20 +9832,35 @@ async fn follow_urls(this: WeakEntity<PearTube>, mut rx: UnboundedReceiver<Strin
 async fn poll_network_status(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
     let mut tick_count: u64 = 0;
     loop {
-        let (alive, animating) = this
+        let (alive, on_net_room, animating, has_live_activity) = this
             .read_with(cx, |this, _| {
-                let on_net_canvas = matches!(this.screen, Screen::List)
+                let on_net_room = matches!(this.screen, Screen::List)
                     && this.detail.is_none()
+                    && matches!(this.room, Room::Network(_));
+                let on_net_canvas = on_net_room
                     && matches!(this.room, Room::Network(NetworkTab::Globe | NetworkTab::Swarm));
-                (true, on_net_canvas)
+                let has_live_activity = this.active_job_count() > 0
+                    || this.chromecast_status.active
+                    || this.cast_modal.is_some();
+                (true, on_net_room, on_net_canvas, has_live_activity)
             })
-            .unwrap_or((false, false));
+            .unwrap_or((false, false, false, false));
         if !alive {
             break;
         }
-        let step_ms = if animating { 120 } else { 2000 };
+        let occluded = peartube::keychain::is_main_window_occluded();
+        let animate_now = animating && !occluded;
+        // Event-driven at idle: only poll frequently when viewing Network or running active
+        // transfers/cast; otherwise sleep 10s (real peer/channel updates arrive via pushed events).
+        let step_ms = if animate_now {
+            120
+        } else if on_net_room || has_live_activity {
+            2_000
+        } else {
+            10_000
+        };
         cx.background_executor().timer(Duration::from_millis(step_ms)).await;
-        if animating {
+        if animate_now {
             tick_count = tick_count.wrapping_add(1);
             let _ = this.update(cx, |this, cx| {
                 this.net_phase += 0.12;
@@ -9863,8 +9883,22 @@ async fn poll_network_status(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
             && let Ok(st) = w.status().await
         {
             let _ = this.update(cx, |this, cx| {
+                let prev = this.status.as_ref();
+                let visible_changed = on_net_room
+                    || prev.is_none_or(|p| {
+                        p.peers != st.peers
+                            || p.lan_peers != st.lan_peers
+                            || p.sources.len() != st.sources.len()
+                            || p.discovered_sources.len() != st.discovered_sources.len()
+                            || (p.down_bps > 0) != (st.down_bps > 0)
+                            || (p.up_bps > 0) != (st.up_bps > 0)
+                            || st.down_bps > 0
+                            || st.up_bps > 0
+                    });
                 this.record_status_sample(st);
-                cx.notify();
+                if visible_changed {
+                    cx.notify();
+                }
             });
         }
         let cc_client = this

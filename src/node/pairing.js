@@ -184,11 +184,12 @@ export function createDevicePairing (ctx, { claimWithSeed = null, claimWithMnemo
   const unsubLock = ctx.identity.onVaultLock(() => endActive('Vault locked'))
 
   function start ({ ttlMs = PAIR_DEFAULT_TTL_MS, deviceName = '' } = {}) {
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) {
+    if (ctx.identity.isVaultLocked()) {
       throw new Error('Unlock your vault before adding a device')
     }
-    if (ctx.channel?.primaryKey && !ctx.channel.channel?.writable && ctx.identity.idVault.channelKey !== ctx.channel.primaryKey) {
-      throw new Error('This device is read-only for this channel — link it from an owner device first')
+    const idVault = ctx.identity.idVault || ctx.identity.ensureVault?.()
+    if (!idVault) {
+      throw new Error('Unlock your vault before adding a device')
     }
     endActive('Replaced by a new pairing session')
     const boundedTtl = Math.min(Math.max(15_000, Number(ttlMs) || PAIR_DEFAULT_TTL_MS), 15 * 60_000)
@@ -238,9 +239,11 @@ export function createDevicePairing (ctx, { claimWithSeed = null, claimWithMnemo
       candidatePub: req.candidatePub,
       nonceC: req.nonceC
     })
+    const accountChannelKey = idVault.channelKey || ctx.channel?.primaryKey || ''
     try {
       if (
-        ctx.channel.channel.writable &&
+        ctx.channel?.channel?.writable &&
+        ctx.channel.primaryKey === accountChannelKey &&
         req.channelWriterKeyHex &&
         !/^0+$/.test(req.channelWriterKeyHex) &&
         req.channelWriterKeyHex !== ctx.channel.primaryKey
@@ -249,7 +252,7 @@ export function createDevicePairing (ctx, { claimWithSeed = null, claimWithMnemo
       }
       const { nonce, ciphertext } = encryptPairPayload(sessionKey, {
         masterSeed: idVault.masterSeedHex(),
-        channelKey: ctx.channel.primaryKey,
+        channelKey: accountChannelKey,
         accountKey: idVault.accountKey,
         inviterName: cur.deviceName
       })

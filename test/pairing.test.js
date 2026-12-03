@@ -11,7 +11,7 @@ import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
 import * as protocolsMod from '../spec/protocols.js'
 import { openChannel } from '../src/control-channel.js'
-import { generateMnemonic, mnemonicToMasterSeed } from '../src/mnemonic.js'
+import { deriveIdentityFromSeed, generateMnemonic, mnemonicToMasterSeed } from '../src/mnemonic.js'
 import { createIdentity } from '../src/node/identity.js'
 const { PAIR } = protocolsMod
 let nodePairingMod = null
@@ -604,6 +604,61 @@ test('M1 Caveat 1: candidate joined to another channel reopens in same storage d
     await Promise.allSettled([inviter?.close(), other?.close(), candidate?.close(), testnet.destroy()])
     rmSync(dirInv, { recursive: true, force: true })
     rmSync(dirOther, { recursive: true, force: true })
+    rmSync(dirCand, { recursive: true, force: true })
+  }
+})
+
+test('Keet-style account pairing: device following a read-only foreign channel can pair another device onto its own account vault', { timeout: 60_000 }, async () => {
+  requirePairingModules()
+  const testnet = await createTestnet(3)
+  const dirForeign = mkdtempSync(join(tmpdir(), 'pt-pair-keet-for-'))
+  const dirInv = mkdtempSync(join(tmpdir(), 'pt-pair-keet-inv-'))
+  const dirCand = mkdtempSync(join(tmpdir(), 'pt-pair-keet-cand-'))
+  const inviterPhrase = generateMnemonic(12)
+  const expectedSeed = mnemonicToMasterSeed(inviterPhrase)
+  const expected = deriveIdentityFromSeed(expectedSeed)
+  let foreign = null
+  let inviter = null
+  let candidate = null
+  try {
+    foreign = await createNode({ storage: dirForeign, mnemonic: generateMnemonic(12), bootstrap: testnet.bootstrap })
+    inviter = await createNode({
+      storage: dirInv,
+      tracker: foreign.status().channel,
+      mnemonic: inviterPhrase,
+      bootstrap: testnet.bootstrap
+    })
+    candidate = await createNode({ storage: dirCand, bootstrap: testnet.bootstrap })
+
+    assert.equal(inviter.status().channel, foreign.status().channel)
+    assert.equal(inviter.status().writable, false)
+    assert.notEqual(expected.channelKey, foreign.status().channel)
+
+    const started = inviter.pairStart({ deviceName: 'Follower Inviter' })
+    assert.equal(started.active, true)
+
+    const joinPromise = candidate.pairJoin({ uri: started.uri, deviceName: 'Second Device', timeoutMs: 20_000, applyNow: false })
+    const pending = await waitFor(() => inviter.pairStatus().pendingRequest, { label: 'pending request on follower inviter' })
+    assert.equal(pending.deviceName, 'Second Device')
+
+    const approved = await inviter.pairApprove(pending.requestId)
+    assert.equal(approved.approved, true)
+
+    const joined = await joinPromise
+    assert.equal(joined.paired, true)
+    assert.equal(joined.channelKey, expected.channelKey)
+    assert.equal(joined.accountKey, expected.accountKey)
+    const derived = deriveIdentityFromSeed(joined.masterSeed)
+    try {
+      assert.equal(derived.channelKey, expected.channelKey)
+    } finally {
+      derived.zeroize()
+    }
+  } finally {
+    expected.zeroize()
+    await Promise.allSettled([foreign?.close(), inviter?.close(), candidate?.close(), testnet.destroy()])
+    rmSync(dirForeign, { recursive: true, force: true })
+    rmSync(dirInv, { recursive: true, force: true })
     rmSync(dirCand, { recursive: true, force: true })
   }
 })

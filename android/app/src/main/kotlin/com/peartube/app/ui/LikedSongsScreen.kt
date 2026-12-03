@@ -6,9 +6,11 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -66,9 +68,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.FavoriteArtistReducer
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.Room
 import com.peartube.app.SavedSongRecord
+import com.peartube.app.TrackMenuTarget
+import com.peartube.app.YtmArtistSummary
 import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
 import com.peartube.app.plural
@@ -247,6 +252,8 @@ fun LikedSongsContent(
     onExploreMusic: (() -> Unit)? = null,
 ) {
     val likedSongs by model.likedSongs.collectAsState()
+    val favoriteArtists by model.favoriteArtists.collectAsState()
+    val includeFollowed by model.includeFollowedArtistsInLiked.collectAsState()
     val musicState by model.musicState.collectAsState()
     var filterQuery by rememberSaveable { mutableStateOf("") }
     var sort by rememberSaveable { mutableStateOf(LikedSort.Recent) }
@@ -254,6 +261,13 @@ fun LikedSongsContent(
     var selectedArtist by rememberSaveable { mutableStateOf<String?>(null) }
     var sortMenu by remember { mutableStateOf(false) }
     var undoRemoved by remember { mutableStateOf<SavedSongRecord?>(null) }
+
+    val individuallyLikedIds = remember(likedSongs) {
+        likedSongs.map { it.id }.toHashSet()
+    }
+    val effectiveSongs = remember(likedSongs, favoriteArtists, includeFollowed) {
+        FavoriteArtistReducer.mergeLikedWithFollowedArtists(likedSongs, favoriteArtists, includeFollowed)
+    }
 
     LaunchedEffect(undoRemoved?.id) {
         if (undoRemoved != null) {
@@ -274,11 +288,11 @@ fun LikedSongsContent(
         return sig != "|" && sig in librarySigs
     }
 
-    val inLibraryCount = remember(likedSongs, libraryKeys, librarySigs) {
-        likedSongs.count { isInLibrary(it) }
+    val inLibraryCount = remember(effectiveSongs, libraryKeys, librarySigs) {
+        effectiveSongs.count { isInLibrary(it) }
     }
-    val topArtists = remember(likedSongs) {
-        likedSongs
+    val topArtists = remember(effectiveSongs) {
+        effectiveSongs
             .mapNotNull { it.artist.trim().takeIf { a -> a.isNotEmpty() } }
             .groupingBy { it }
             .eachCount()
@@ -288,9 +302,9 @@ fun LikedSongsContent(
             .map { it.key }
     }
 
-    val visibleSongs = remember(likedSongs, filterQuery, sort, facet, selectedArtist, libraryKeys, librarySigs) {
+    val visibleSongs = remember(effectiveSongs, filterQuery, sort, facet, selectedArtist, libraryKeys, librarySigs) {
         val needle = fold(filterQuery)
-        val filtered = likedSongs.filter { song ->
+        val filtered = effectiveSongs.filter { song ->
             val matchesFacet = when (facet) {
                 LikedFacet.All -> true
                 LikedFacet.Library -> isInLibrary(song)
@@ -402,9 +416,10 @@ fun LikedSongsContent(
                                     letterSpacing = (-0.6).sp,
                                     maxLines = 1,
                                 )
-                                val streamingCount = (likedSongs.size - inLibraryCount).coerceAtLeast(0)
+                                val streamingCount = (effectiveSongs.size - inLibraryCount).coerceAtLeast(0)
                                 val facts = buildList {
-                                    add(plural(likedSongs.size, "song", "songs"))
+                                    add(plural(effectiveSongs.size, "song", "songs"))
+                                    if (favoriteArtists.isNotEmpty()) add(plural(favoriteArtists.size, "artist", "artists"))
                                     if (inLibraryCount > 0) add("$inLibraryCount in library")
                                     if (streamingCount > 0 && inLibraryCount > 0) add("$streamingCount streaming")
                                 }.joinToString(" · ")
@@ -418,7 +433,7 @@ fun LikedSongsContent(
                             }
                         }
 
-                        if (likedSongs.isNotEmpty()) {
+                        if (effectiveSongs.isNotEmpty()) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -454,7 +469,7 @@ fun LikedSongsContent(
                                     },
                                     modifier = Modifier.weight(1f).height(44.dp),
                                 )
-                                if (onBack == null && likedSongs.size > 1) {
+                                if (onBack == null && effectiveSongs.size > 1) {
                                     Box {
                                         Box(
                                             modifier = Modifier
@@ -489,7 +504,62 @@ fun LikedSongsContent(
                 }
             }
 
-            if (likedSongs.size >= 4) {
+            if (favoriteArtists.isNotEmpty()) {
+                item(key = "liked-favorite-artists") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Followed Artists",
+                                color = Ink,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = plural(favoriteArtists.size, "artist", "artists"),
+                                color = Dim,
+                                fontSize = 12.sp,
+                            )
+                        }
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            items(favoriteArtists, key = { "fav-art-${it.stableKey}" }) { fav ->
+                                YtmArtistChipCard(
+                                    artist = YtmArtistSummary(
+                                        browseId = fav.browseId,
+                                        name = fav.name,
+                                        subscribers = fav.songs.takeIf { it.isNotEmpty() }
+                                            ?.let { plural(it.size, "song", "songs") }
+                                            ?: fav.subscribers,
+                                        artUrl = fav.artUrl,
+                                    ),
+                                    onClick = {
+                                        model.openExternalArtist(
+                                            browseId = fav.browseId,
+                                            name = fav.name,
+                                            artUrl = fav.artUrl,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (effectiveSongs.size >= 4 || favoriteArtists.isNotEmpty()) {
                 item(key = "liked-filter") {
                     Column(
                         modifier = Modifier
@@ -497,50 +567,61 @@ fun LikedSongsContent(
                             .padding(bottom = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 20.dp)
-                                .height(40.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(CardBg)
-                                .border(1.dp, Line, RoundedCornerShape(10.dp))
-                                .padding(horizontal = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(SearchIcon, null, tint = Dim, modifier = Modifier.size(16.dp))
-                            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                                if (filterQuery.isEmpty()) {
-                                    Text("Filter liked songs…", color = Dim, fontSize = 13.5.sp)
+                        if (effectiveSongs.size >= 4) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp)
+                                    .height(40.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(CardBg)
+                                    .border(1.dp, Line, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(SearchIcon, null, tint = Dim, modifier = Modifier.size(16.dp))
+                                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                    if (filterQuery.isEmpty()) {
+                                        Text("Filter liked songs…", color = Dim, fontSize = 13.5.sp)
+                                    }
+                                    BasicTextField(
+                                        value = filterQuery,
+                                        onValueChange = { filterQuery = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(color = Ink, fontSize = 13.5.sp),
+                                        cursorBrush = SolidColor(BrandHover),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
                                 }
-                                BasicTextField(
-                                    value = filterQuery,
-                                    onValueChange = { filterQuery = it },
-                                    singleLine = true,
-                                    textStyle = TextStyle(color = Ink, fontSize = 13.5.sp),
-                                    cursorBrush = SolidColor(BrandHover),
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
-                            if (filterQuery.isNotEmpty()) {
-                                Icon(
-                                    imageVector = CloseIcon,
-                                    contentDescription = "Clear filter",
-                                    tint = Dim,
-                                    modifier = Modifier
-                                        .size(16.dp)
-                                        .clickable { filterQuery = "" },
-                                )
+                                if (filterQuery.isNotEmpty()) {
+                                    Icon(
+                                        imageVector = CloseIcon,
+                                        contentDescription = "Clear filter",
+                                        tint = Dim,
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clickable { filterQuery = "" },
+                                    )
+                                }
                             }
                         }
 
-                        if (inLibraryCount > 0 && inLibraryCount < likedSongs.size || topArtists.size >= 2) {
+                        if (favoriteArtists.isNotEmpty() || (inLibraryCount > 0 && inLibraryCount < effectiveSongs.size) || topArtists.size >= 2) {
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 20.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                if (inLibraryCount > 0 && inLibraryCount < likedSongs.size) {
+                                if (favoriteArtists.isNotEmpty()) {
+                                    item(key = "toggle-followed-artists") {
+                                        LikedFacetPill(
+                                            label = if (includeFollowed) "✓ Include followed artists" else "+ Include followed artists",
+                                            selected = includeFollowed,
+                                            onClick = { model.setIncludeFollowedArtistsInLiked(!includeFollowed) },
+                                        )
+                                    }
+                                }
+                                if (inLibraryCount > 0 && inLibraryCount < effectiveSongs.size) {
                                     items(LikedFacet.entries, key = { "facet-${it.name}" }) { f ->
                                         val active = facet == f && selectedArtist == null
                                         LikedFacetPill(
@@ -569,7 +650,7 @@ fun LikedSongsContent(
                 }
             }
 
-            if (likedSongs.isEmpty()) {
+            if (effectiveSongs.isEmpty()) {
                 item(key = "liked-empty") {
                     Column(
                         modifier = Modifier
@@ -639,10 +720,12 @@ fun LikedSongsContent(
                 itemsIndexed(visibleSongs, key = { _, song -> song.id }) { idx, song ->
                     val isPlaying = song.id == activeTrackId
                     val inLibrary = isInLibrary(song)
+                    val isIndividuallyLiked = song.id in individuallyLikedIds
                     LikedSongRow(
                         song = song,
                         inLibrary = inLibrary,
                         isPlaying = isPlaying,
+                        liked = isIndividuallyLiked,
                         onPlay = {
                             model.playSavedSongsList(
                                 songs = visibleSongs,
@@ -651,7 +734,24 @@ fun LikedSongsContent(
                                 shuffleOn = false,
                             )
                         },
-                        onUnlike = {
+                        onLongClick = {
+                            model.openTrackMenu(
+                                TrackMenuTarget(
+                                    title = song.title,
+                                    artist = song.artist,
+                                    album = song.album,
+                                    albumBrowseId = song.albumBrowseId,
+                                    albumKey = song.albumKey,
+                                    videoId = song.externalVideoId,
+                                    entryKey = song.entryKey,
+                                    artUrl = song.artUrl,
+                                    inLibrary = inLibrary,
+                                    isExternal = !inLibrary,
+                                    savedRecord = song,
+                                ),
+                            )
+                        },
+                        onToggleLike = {
                             val nowLiked = model.toggleLikeSong(song)
                             if (!nowLiked) {
                                 undoRemoved = song
@@ -778,24 +878,34 @@ private fun LikedFacetPill(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LikedSongRow(
     song: SavedSongRecord,
     inLibrary: Boolean,
     isPlaying: Boolean,
+    liked: Boolean,
     onPlay: () -> Unit,
-    onUnlike: () -> Unit,
+    onLongClick: () -> Unit,
+    onToggleLike: () -> Unit,
     onPlayNext: () -> Unit,
     onPlayLast: () -> Unit,
     onSaveToLibrary: (() -> Unit)?,
     onOpenArtist: (() -> Unit)?,
     onOpenAlbum: (() -> Unit)?,
 ) {
+    val haptics = LocalHapticFeedback.current
     var menu by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onPlay)
+            .combinedClickable(
+                onClick = onPlay,
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                },
+            )
             .padding(start = 20.dp, end = 6.dp, top = 9.dp, bottom = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -867,8 +977,8 @@ private fun LikedSongRow(
             }
         }
         LikeSongButton(
-            liked = true,
-            onToggle = onUnlike,
+            liked = liked,
+            onToggle = onToggleLike,
             touchSize = 40.dp,
             iconSize = 19.dp,
         )
@@ -886,7 +996,10 @@ private fun LikedSongRow(
                 if (onOpenArtist != null) {
                     DropdownMenuItem(text = { Text("Go to artist") }, onClick = { menu = false; onOpenArtist() })
                 }
-                DropdownMenuItem(text = { Text("Remove from Liked Songs") }, onClick = { menu = false; onUnlike() })
+                DropdownMenuItem(
+                    text = { Text(if (liked) "Remove from Liked Songs" else "Add to Liked Songs") },
+                    onClick = { menu = false; onToggleLike() },
+                )
             }
         }
     }

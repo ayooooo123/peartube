@@ -354,3 +354,169 @@ class SongCollectionFileStore(private val file: File) {
         }
     }
 }
+
+/** A followed/favorited artist with a cached snapshot of their songs for instant Liked Songs blending. */
+data class FavoriteArtistRecord(
+    val browseId: String = "",
+    val name: String,
+    val artUrl: String = "",
+    val subscribers: String = "",
+    val favoritedAtMs: Long = 0L,
+    val songs: List<SavedSongRecord> = emptyList(),
+) {
+    val stableKey: String
+        get() = browseId.trim().ifEmpty { "name:${fold(name)}" }
+
+    fun matches(otherBrowseId: String, otherName: String): Boolean {
+        val bid = browseId.trim()
+        val obid = otherBrowseId.trim()
+        if (bid.isNotEmpty() && obid.isNotEmpty() && bid == obid) return true
+        val n1 = fold(name)
+        val n2 = fold(otherName)
+        return n1.isNotEmpty() && n1 == n2
+    }
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("browseId", browseId)
+        .put("name", name)
+        .put("artUrl", artUrl)
+        .put("subscribers", subscribers)
+        .put("favoritedAtMs", favoritedAtMs)
+        .put(
+            "songs",
+            JSONArray().apply {
+                songs.take(300).forEach { put(it.toJson()) }
+            },
+        )
+
+    companion object {
+        fun fromJson(json: JSONObject): FavoriteArtistRecord? {
+            val name = json.optString("name").trim()
+            if (name.isEmpty()) return null
+            val songsArr = json.optJSONArray("songs")
+            val parsedSongs = buildList {
+                if (songsArr != null) {
+                    val seen = HashSet<String>(songsArr.length())
+                    for (i in 0 until songsArr.length()) {
+                        val s = songsArr.optJSONObject(i)?.let(SavedSongRecord::fromJson) ?: continue
+                        if (seen.add(s.id)) add(s)
+                    }
+                }
+            }
+            return FavoriteArtistRecord(
+                browseId = json.optString("browseId").trim(),
+                name = name,
+                artUrl = json.optString("artUrl").trim(),
+                subscribers = json.optString("subscribers").trim(),
+                favoritedAtMs = json.optLong("favoritedAtMs", 0L),
+                songs = parsedSongs,
+            )
+        }
+    }
+}
+
+/** Pure immutable operations on followed/favorite artists and Liked Songs blending. */
+object FavoriteArtistReducer {
+    fun isFavorited(current: List<FavoriteArtistRecord>, browseId: String, name: String): Boolean =
+        current.any { it.matches(browseId, name) }
+
+    fun toggleFavorite(
+        current: List<FavoriteArtistRecord>,
+        record: FavoriteArtistRecord,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Pair<List<FavoriteArtistRecord>, Boolean> {
+        val existingIdx = current.indexOfFirst { it.matches(record.browseId, record.name) }
+        return if (existingIdx >= 0) {
+            current.filterNot { it.matches(record.browseId, record.name) } to false
+        } else {
+            val clean = record.copy(favoritedAtMs = nowMs)
+            (listOf(clean) + current) to true
+        }
+    }
+
+    fun updateArtistMetadata(
+        current: List<FavoriteArtistRecord>,
+        browseId: String,
+        name: String,
+        songs: List<SavedSongRecord>,
+        artUrl: String = "",
+        subscribers: String = "",
+    ): List<FavoriteArtistRecord> {
+        var changed = false
+        val updated = current.map { existing ->
+            if (!existing.matches(browseId, name)) {
+                existing
+            } else {
+                changed = true
+                existing.copy(
+                    browseId = existing.browseId.ifBlank { browseId.trim() },
+                    artUrl = artUrl.trim().ifBlank { existing.artUrl },
+                    subscribers = subscribers.trim().ifBlank { existing.subscribers },
+                    songs = if (songs.isNotEmpty()) songs.distinctBy { it.id }.take(300) else existing.songs,
+                )
+            }
+        }
+        return if (changed) updated else current
+    }
+
+    fun mergeLikedWithFollowedArtists(
+        likedSongs: List<SavedSongRecord>,
+        favoriteArtists: List<FavoriteArtistRecord>,
+        includeFollowed: Boolean,
+    ): List<SavedSongRecord> {
+        if (!includeFollowed || favoriteArtists.isEmpty()) return likedSongs
+        val seen = HashSet<String>(likedSongs.size + favoriteArtists.sumOf { it.songs.size })
+        val merged = ArrayList<SavedSongRecord>(likedSongs.size + 32)
+        for (s in likedSongs) {
+            if (seen.add(s.id)) merged.add(s)
+        }
+        for (artist in favoriteArtists) {
+            for (s in artist.songs) {
+                if (seen.add(s.id)) merged.add(s)
+            }
+        }
+        return merged
+    }
+
+    fun encode(items: List<FavoriteArtistRecord>): String {
+        val arr = JSONArray()
+        items.forEach { arr.put(it.toJson()) }
+        return JSONObject().put("version", 1).put("artists", arr).toString()
+    }
+
+    fun decode(raw: String): List<FavoriteArtistRecord> = runCatching {
+        val obj = JSONObject(raw)
+        val arr = obj.optJSONArray("artists") ?: return emptyList()
+        val out = ArrayList<FavoriteArtistRecord>(arr.length())
+        for (i in 0 until arr.length()) {
+            val rec = arr.optJSONObject(i)?.let(FavoriteArtistRecord::fromJson) ?: continue
+            if (out.none { it.matches(rec.browseId, rec.name) }) {
+                out.add(rec)
+            }
+        }
+        out
+    }.getOrDefault(emptyList())
+}
+
+/** Atomic JSON file store for followed/favorite artists. */
+class FavoriteArtistFileStore(private val file: File) {
+    private val atomic = AtomicFile(file)
+
+    fun load(): List<FavoriteArtistRecord> = runCatching {
+        if (!file.exists()) return emptyList()
+        val text = atomic.openRead().bufferedReader().use { it.readText() }
+        FavoriteArtistReducer.decode(text)
+    }.getOrDefault(emptyList())
+
+    fun save(items: List<FavoriteArtistRecord>) {
+        var stream: FileOutputStream? = null
+        try {
+            file.parentFile?.mkdirs()
+            stream = atomic.startWrite()
+            stream.write(FavoriteArtistReducer.encode(items).toByteArray(Charsets.UTF_8))
+            atomic.finishWrite(stream)
+        } catch (_: Exception) {
+            stream?.let(atomic::failWrite)
+        }
+    }
+}

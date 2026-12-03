@@ -1105,4 +1105,235 @@ class ExternalDiscoveryApiTest {
         assertEquals(listOf("UCA2FXEWJelEn11VtIVlpnJA", "UCdeleteVip000000000001"), merged.artists.map { it.browseId })
         assertEquals(listOf("atvSong0002", "atvSong0001"), merged.songs.map { it.videoId })
     }
+
+    @Test
+    fun pickSpellingCorrectionDoesNotRewriteRecognizedExactQueriesLikeDelete() {
+        val deleteSuggestions = listOf(
+            "deleted",
+            "deleted version",
+            "delete",
+            "delete ninajirachi",
+            "delete ya djo",
+        )
+        assertEquals(null, ExternalDiscoveryApi.pickSpellingCorrection("delete", deleteSuggestions))
+        assertEquals(
+            "interstellar",
+            ExternalDiscoveryApi.pickSpellingCorrection("interstelar", listOf("interstellar", "interstellar soundtrack")),
+        )
+        assertEquals(
+            "nick fuentes",
+            ExternalDiscoveryApi.pickSpellingCorrection("nivk fuentes", listOf("nick fuentes", "nick fuentes clips")),
+        )
+    }
+
+    @Test
+    fun parseYtmArtistPageExtractsFullDiscographyEndpointsAndParsesSongsAndReleases() {
+        val artistBody = JSONObject()
+            .put(
+                "header",
+                JSONObject().put(
+                    "musicImmersiveHeaderRenderer",
+                    JSONObject().put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Delete")))),
+                ),
+            )
+            .put(
+                "contents",
+                JSONArray()
+                    .put(
+                        JSONObject().put(
+                            "musicShelfRenderer",
+                            JSONObject()
+                                .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Top songs"))))
+                                .put(
+                                    "bottomEndpoint",
+                                    JSONObject().put(
+                                        "browseEndpoint",
+                                        JSONObject()
+                                            .put("browseId", "VLOLAK5uy_allDeleteSongs")
+                                            .put("params", "ggMCCAI%3D"),
+                                    ),
+                                )
+                                .put("contents", JSONArray()),
+                        ),
+                    )
+                    .put(
+                        JSONObject().put(
+                            "musicCarouselShelfRenderer",
+                            JSONObject()
+                                .put(
+                                    "header",
+                                    JSONObject().put(
+                                        "musicCarouselShelfBasicHeaderRenderer",
+                                        JSONObject()
+                                            .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Singles & EPs"))))
+                                            .put(
+                                                "moreContentButton",
+                                                JSONObject().put(
+                                                    "buttonRenderer",
+                                                    JSONObject().put(
+                                                        "navigationEndpoint",
+                                                        JSONObject().put(
+                                                            "browseEndpoint",
+                                                            JSONObject()
+                                                                .put("browseId", "MPADUCA2FXEWJelEn11VtIVlpnJA")
+                                                                .put("params", "ggMHegUIAhoBAg%3D%3D"),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                    ),
+                                )
+                                .put("contents", JSONArray()),
+                        ),
+                    ),
+            )
+            .toString()
+
+        val artistPage = ExternalDiscoveryApi.parseYtmArtistPage(artistBody, "UCA2FXEWJelEn11VtIVlpnJA")
+        assertNotNull(artistPage)
+        assertEquals("VLOLAK5uy_allDeleteSongs", artistPage?.songsBrowseId)
+        assertEquals("ggMCCAI%3D", artistPage?.songsBrowseParams)
+        assertEquals("MPADUCA2FXEWJelEn11VtIVlpnJA", artistPage?.singlesBrowseId)
+        assertEquals("ggMHegUIAhoBAg%3D%3D", artistPage?.singlesBrowseParams)
+
+        val songsPageBody = JSONObject()
+            .put(
+                "contents",
+                JSONArray()
+                    .put(
+                        JSONObject().put(
+                            "musicResponsiveListItemRenderer",
+                            JSONObject()
+                                .put("playlistItemData", JSONObject().put("videoId", "xEI6RXTj1Lc"))
+                                .put(
+                                    "flexColumns",
+                                    JSONArray()
+                                        .put(
+                                            JSONObject().put(
+                                                "musicResponsiveListItemFlexColumnRenderer",
+                                                JSONObject().put(
+                                                    "text",
+                                                    JSONObject().put(
+                                                        "runs",
+                                                        JSONArray().put(
+                                                            JSONObject()
+                                                                .put("text", "Disco Weapon")
+                                                                .put(
+                                                                    "navigationEndpoint",
+                                                                    JSONObject().put(
+                                                                        "watchEndpoint",
+                                                                        JSONObject()
+                                                                            .put("videoId", "xEI6RXTj1Lc")
+                                                                            .put(
+                                                                                "watchEndpointMusicSupportedConfigs",
+                                                                                JSONObject().put(
+                                                                                    "watchEndpointMusicConfig",
+                                                                                    JSONObject().put("musicVideoType", "MUSIC_VIDEO_TYPE_ATV"),
+                                                                                ),
+                                                                            ),
+                                                                    ),
+                                                                ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        )
+                                        .put(
+                                            JSONObject().put(
+                                                "musicResponsiveListItemFlexColumnRenderer",
+                                                JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Delete • 3:40")))),
+                                            ),
+                                        ),
+                                ),
+                        ),
+                    )
+                    .put(
+                        JSONObject().put(
+                            "musicResponsiveListItemRenderer",
+                            JSONObject()
+                                .put("playlistItemData", JSONObject().put("videoId", "ugcVideo999"))
+                                .put(
+                                    "flexColumns",
+                                    JSONArray()
+                                        .put(
+                                            JSONObject().put(
+                                                "musicResponsiveListItemFlexColumnRenderer",
+                                                JSONObject().put(
+                                                    "text",
+                                                    JSONObject().put(
+                                                        "runs",
+                                                        JSONArray().put(
+                                                            JSONObject()
+                                                                .put("text", "Random Vlog")
+                                                                .put(
+                                                                    "navigationEndpoint",
+                                                                    JSONObject().put(
+                                                                        "watchEndpoint",
+                                                                        JSONObject()
+                                                                            .put("videoId", "ugcVideo999")
+                                                                            .put(
+                                                                                "watchEndpointMusicSupportedConfigs",
+                                                                                JSONObject().put(
+                                                                                    "watchEndpointMusicConfig",
+                                                                                    JSONObject().put("musicVideoType", "MUSIC_VIDEO_TYPE_UGC"),
+                                                                                ),
+                                                                            ),
+                                                                    ),
+                                                                ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        )
+                                        .put(
+                                            JSONObject().put(
+                                                "musicResponsiveListItemFlexColumnRenderer",
+                                                JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Video • 10K views")))),
+                                            ),
+                                        ),
+                                ),
+                        ),
+                    ),
+            )
+            .put("continuations", JSONArray().put(JSONObject().put("nextContinuationData", JSONObject().put("continuation", "nextTok123"))))
+            .toString()
+
+        val (songs, nextTok) = ExternalDiscoveryApi.parseYtmArtistSongsPage(songsPageBody, "Delete", "UCA2FXEWJelEn11VtIVlpnJA")
+        assertEquals(listOf("xEI6RXTj1Lc"), songs.map { it.videoId })
+        assertEquals("Disco Weapon", songs[0].title)
+        assertEquals("nextTok123", nextTok)
+
+        val releasesBody = JSONObject().put(
+            "contents",
+            JSONArray().put(
+                JSONObject().put(
+                    "musicTwoRowItemRenderer",
+                    JSONObject()
+                        .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Shut The Mind Up"))))
+                        .put("subtitle", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Single • 2020"))))
+                        .put(
+                            "navigationEndpoint",
+                            JSONObject().put(
+                                "browseEndpoint",
+                                JSONObject()
+                                    .put("browseId", "MPREb_shutTheMindUp")
+                                    .put(
+                                        "browseEndpointContextSupportedConfigs",
+                                        JSONObject().put(
+                                            "browseEndpointContextMusicConfig",
+                                            JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ALBUM"),
+                                        ),
+                                    ),
+                            ),
+                        ),
+                ),
+            ),
+        ).toString()
+
+        val releases = ExternalDiscoveryApi.parseYtmArtistReleasesList(releasesBody, "Delete")
+        assertEquals(1, releases.size)
+        assertEquals("MPREb_shutTheMindUp", releases[0].browseId)
+        assertEquals("Shut The Mind Up", releases[0].title)
+        assertEquals("2020", releases[0].year)
+    }
 }

@@ -1,8 +1,10 @@
 package com.peartube.app.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -72,9 +74,12 @@ import com.peartube.app.EntryMediaInfo
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryTile
 import com.peartube.app.PeekTarget
+import com.peartube.app.SavedSongRecord
 import com.peartube.app.Screen
+import com.peartube.app.TrackMenuTarget
 import com.peartube.app.TrackRow
 import com.peartube.app.TrackSort
+import com.peartube.app.YtmArtistSummary
 import com.peartube.app.buildArtists
 import com.peartube.app.MUSIC_MOODS
 import com.peartube.app.SuggestedSong
@@ -100,6 +105,7 @@ private enum class ListenTab(val label: String) {
     Tracks("Tracks"),
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ListenDiscoverSongRow(
     song: SuggestedSong,
@@ -108,14 +114,24 @@ private fun ListenDiscoverSongRow(
     onToggleLike: () -> Unit,
     onPlay: () -> Unit,
     modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
 ) {
+    val haptics = LocalHapticFeedback.current
     val shape = RoundedCornerShape(10.dp)
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(shape)
             .background(if (isPlaying) Brand.copy(alpha = 0.14f) else Color.Transparent)
-            .clickable(onClick = onPlay)
+            .combinedClickable(
+                onClick = onPlay,
+                onLongClick = onLongClick?.let { cb ->
+                    {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        cb()
+                    }
+                },
+            )
             .padding(start = 6.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -241,6 +257,7 @@ fun ListenScreen(
 
     val musicState by model.musicState.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
+    val favoriteArtists by model.favoriteArtists.collectAsState()
     val recentSongs by model.recentSongs.collectAsState()
     val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
     val settings by model.settings.collectAsState()
@@ -285,7 +302,7 @@ fun ListenScreen(
             musicDiscoverLoading
         )
 
-    if (!hasLibraryMusic && !hasDiscoverMusic && likedSongs.isEmpty() && recentSongs.isEmpty()) {
+    if (!hasLibraryMusic && !hasDiscoverMusic && likedSongs.isEmpty() && favoriteArtists.isEmpty() && recentSongs.isEmpty()) {
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(
@@ -349,6 +366,42 @@ fun ListenScreen(
                         )
                     }
 
+                    if (favoriteArtists.isNotEmpty()) {
+                        item(key = "listen-followed-artists") {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                SectionHeader(
+                                    title = "Followed Artists",
+                                    actionLabel = "All artists →",
+                                    onAction = { tab = ListenTab.Artists },
+                                )
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = edgePad),
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    items(favoriteArtists, key = { "listen-fav-${it.stableKey}" }) { fav ->
+                                        YtmArtistChipCard(
+                                            artist = YtmArtistSummary(
+                                                browseId = fav.browseId,
+                                                name = fav.name,
+                                                subscribers = fav.songs.takeIf { it.isNotEmpty() }
+                                                    ?.let { plural(it.size, "song", "songs") }
+                                                    ?: fav.subscribers,
+                                                artUrl = fav.artUrl,
+                                            ),
+                                            onClick = {
+                                                model.openExternalArtist(
+                                                    browseId = fav.browseId,
+                                                    name = fav.name,
+                                                    artUrl = fav.artUrl,
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (quickPickTracks.isNotEmpty() || (!settings.privateRouting && musicDiscoverLoading)) {
                         item(key = "listen-quick-picks") {
                             QuickPicksPagerSection(
@@ -378,6 +431,24 @@ fun ListenScreen(
                                     )
                                 },
                                 onToggleLike = { model.toggleLikeSong(it) },
+                                onLongClickTrack = { pick ->
+                                    val s = pick.record
+                                    model.openTrackMenu(
+                                        TrackMenuTarget(
+                                            title = s.title,
+                                            artist = s.artist,
+                                            album = s.album,
+                                            albumBrowseId = s.albumBrowseId,
+                                            albumKey = s.albumKey,
+                                            videoId = s.externalVideoId,
+                                            entryKey = s.entryKey,
+                                            artUrl = s.artUrl,
+                                            inLibrary = pick.inLibrary,
+                                            isExternal = !pick.inLibrary,
+                                            savedRecord = s,
+                                        ),
+                                    )
+                                },
                             )
                         }
                     }
@@ -563,54 +634,94 @@ fun ListenScreen(
             }
 
             ListenTab.Artists -> {
-                if (artists.isNotEmpty()) {
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(2),
-                        contentPadding = PaddingValues(start = edgePad, end = edgePad, top = 8.dp, bottom = bottomPadding),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        items(artists, key = { it.key }) { artist ->
-                            Column(
-                                modifier = Modifier.fillMaxWidth().clickable { onOpenArtist(artist.key) },
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (favoriteArtists.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier.padding(top = 4.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "Followed Artists",
+                                color = Ink,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = edgePad),
+                            )
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = edgePad),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
-                                ArtistSleeveStack(albums = artist.albums, modifier = Modifier.fillMaxWidth())
-                                Text(artist.name, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(plural(artist.albumCount, "album", "albums"), color = Dim, fontSize = 12.sp)
+                                items(favoriteArtists, key = { "tab-fav-${it.stableKey}" }) { fav ->
+                                    YtmArtistChipCard(
+                                        artist = YtmArtistSummary(
+                                            browseId = fav.browseId,
+                                            name = fav.name,
+                                            subscribers = fav.songs.takeIf { it.isNotEmpty() }
+                                                ?.let { plural(it.size, "song", "songs") }
+                                                ?: fav.subscribers,
+                                            artUrl = fav.artUrl,
+                                        ),
+                                        onClick = {
+                                            model.openExternalArtist(
+                                                browseId = fav.browseId,
+                                                name = fav.name,
+                                                artUrl = fav.artUrl,
+                                            )
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
-                } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(3),
-                        contentPadding = PaddingValues(start = edgePad, end = edgePad, top = 12.dp, bottom = bottomPadding),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(20.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        items(unifiedArtists, key = { it.key }) { artist ->
-                            Column(
-                                modifier = Modifier.fillMaxWidth().clickable(onClick = artist.onClick),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(7.dp),
-                            ) {
-                                ArtistPortraitCircle(
-                                    name = artist.name,
-                                    artUrl = artist.artUrl,
-                                    hue = artist.hue,
-                                    size = 92.dp,
-                                )
-                                Text(
-                                    text = artist.name,
-                                    color = Ink,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    textAlign = TextAlign.Center,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                    if (artists.isNotEmpty()) {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(2),
+                            contentPadding = PaddingValues(start = edgePad, end = edgePad, top = 8.dp, bottom = bottomPadding),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(18.dp),
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                        ) {
+                            items(artists, key = { it.key }) { artist ->
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().clickable { onOpenArtist(artist.key) },
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    ArtistSleeveStack(albums = artist.albums, modifier = Modifier.fillMaxWidth())
+                                    Text(artist.name, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(plural(artist.albumCount, "album", "albums"), color = Dim, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    } else {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(3),
+                            contentPadding = PaddingValues(start = edgePad, end = edgePad, top = 12.dp, bottom = bottomPadding),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(20.dp),
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                        ) {
+                            items(unifiedArtists, key = { it.key }) { artist ->
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().clickable(onClick = artist.onClick),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                                ) {
+                                    ArtistPortraitCircle(
+                                        name = artist.name,
+                                        artUrl = artist.artUrl,
+                                        hue = artist.hue,
+                                        size = 92.dp,
+                                    )
+                                    Text(
+                                        text = artist.name,
+                                        color = Ink,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
@@ -746,6 +857,20 @@ fun ListenScreen(
                                         val key = fold(row.artist)
                                         if (key.isNotEmpty()) onOpenArtist(key)
                                     },
+                                    onLongClick = {
+                                        model.openTrackMenu(
+                                            TrackMenuTarget(
+                                                title = row.name,
+                                                artist = row.artist,
+                                                album = row.albumName,
+                                                albumKey = row.album.key,
+                                                entryKey = row.entry.key,
+                                                inLibrary = true,
+                                                isExternal = false,
+                                                localTrack = row.toTrackItem(),
+                                            ),
+                                        )
+                                    },
                                 )
                                 HorizontalDivider(color = Line.copy(alpha = 0.45f))
                             }
@@ -773,6 +898,19 @@ fun ListenScreen(
                                         shuffleOn = false,
                                     )
                                 },
+                                onLongClick = {
+                                    model.openTrackMenu(
+                                        TrackMenuTarget(
+                                            title = song.title,
+                                            artist = song.artist,
+                                            album = song.album,
+                                            artUrl = song.artUrl,
+                                            inLibrary = false,
+                                            isExternal = true,
+                                            savedRecord = SavedSongRecord.fromSuggestedSong(song),
+                                        ),
+                                    )
+                                },
                                 modifier = Modifier.padding(horizontal = 14.dp),
                             )
                         }
@@ -783,6 +921,7 @@ fun ListenScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FlatTrackRow(
     row: TrackRow,
@@ -794,13 +933,21 @@ private fun FlatTrackRow(
     onPlayLast: () -> Unit,
     onOpenAlbum: () -> Unit,
     onOpenArtist: () -> Unit,
+    onLongClick: () -> Unit = {},
 ) {
+    val haptics = LocalHapticFeedback.current
     var menu by remember { mutableStateOf(false) }
     val copyText = rememberCopyText()
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(onClick = onPlay)
+            .combinedClickable(
+                onClick = onPlay,
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                },
+            )
             .padding(start = 20.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -879,6 +1026,7 @@ private fun FlatTrackRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AlbumDetailScreen(
     model: AppModel,
@@ -910,6 +1058,7 @@ fun AlbumDetailScreen(
     val status by model.status.collectAsState()
     val downloads by model.downloads.collectAsState()
     val copyText = rememberCopyText()
+    val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     var moreMenu by remember { mutableStateOf(false) }
     var showProvenance by remember(album.key) { mutableStateOf(false) }
@@ -1114,10 +1263,28 @@ fun AlbumDetailScreen(
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .clickable {
-                            // Rule 13: A row on an album page plays the album from that row.
-                            model.music.playTrackList(trackItems, idx, albumTitle)
-                        }
+                        .combinedClickable(
+                            onClick = {
+                                // Rule 13: A row on an album page plays the album from that row.
+                                model.music.playTrackList(trackItems, idx, albumTitle)
+                            },
+                            onLongClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                val rowTrack = trackItems[idx]
+                                model.openTrackMenu(
+                                    TrackMenuTarget(
+                                        title = rowTrack.title,
+                                        artist = rowTrack.artist,
+                                        album = albumTitle,
+                                        albumKey = album.key,
+                                        entryKey = rowTrack.key,
+                                        inLibrary = true,
+                                        isExternal = false,
+                                        localTrack = rowTrack,
+                                    ),
+                                )
+                            },
+                        )
                         .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

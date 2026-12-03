@@ -831,6 +831,26 @@ sealed interface PeekTarget {
     data class DiscoverAlbum(val album: SuggestedAlbum) : PeekTarget
 }
 
+/** Target for the Spotify/Apple Music-style long-press track detail & action sheet. */
+data class TrackMenuTarget(
+    val title: String,
+    val artist: String,
+    val artistBrowseId: String = "",
+    val album: String = "",
+    val albumBrowseId: String = "",
+    val albumKey: String = "",
+    val videoId: String = "",
+    val entryKey: String = "",
+    val durationText: String = "",
+    val playsText: String = "",
+    val artUrl: String = "",
+    val inLibrary: Boolean = false,
+    val isExternal: Boolean = true,
+    val savedRecord: SavedSongRecord? = null,
+    val ytmSong: YtmSongItem? = null,
+    val localTrack: TrackItem? = null,
+)
+
 data class DownloadProgress(val bytes: Long, val total: Long)
 
 data class AddSheetState(
@@ -1049,6 +1069,7 @@ class AppModel(private val app: Application) {
     val showAddSheet = MutableStateFlow(false)
     val showMusicPlayer = MutableStateFlow(false)
     val peekTarget = MutableStateFlow<PeekTarget?>(null)
+    val trackMenuTarget = MutableStateFlow<TrackMenuTarget?>(null)
     val cinemaDetailItem = MutableStateFlow<CinemaDiscoverItem?>(null)
     val showTonightsPick = MutableStateFlow(false)
     val addSheet = MutableStateFlow(AddSheetState())
@@ -1068,6 +1089,14 @@ class AppModel(private val app: Application) {
     fun closePeek() {
         peekTarget.value = null
     }
+
+    fun openTrackMenu(target: TrackMenuTarget) {
+        trackMenuTarget.value = target
+    }
+
+    fun closeTrackMenu() {
+        trackMenuTarget.value = null
+    }
     val searchAutoFocus = MutableStateFlow(false)
     val notice = MutableStateFlow<String?>(null)
     val streamingSaveJobs = MutableStateFlow<Map<String, String>>(emptyMap())
@@ -1079,6 +1108,9 @@ class AppModel(private val app: Application) {
     val watchHistory = MutableStateFlow(loadWatchHistory())
     private val likedSongsStore = SongCollectionFileStore(File(dataDir, "liked-songs.json"))
     val likedSongs = MutableStateFlow(likedSongsStore.load())
+    private val favoriteArtistsStore = FavoriteArtistFileStore(File(dataDir, "favorite-artists.json"))
+    val favoriteArtists = MutableStateFlow(favoriteArtistsStore.load())
+    val includeFollowedArtistsInLiked = MutableStateFlow(loadIncludeFollowedArtistsInLiked())
     private val recentSongsStore = SongCollectionFileStore(File(dataDir, "recent-songs.json"))
     val recentSongs = MutableStateFlow(recentSongsStore.load())
     private var lastRecordedRecentTrackId: String = ""
@@ -1372,6 +1404,93 @@ class AppModel(private val app: Application) {
         return toggleLikeSong(record)
     }
 
+    fun isArtistFavorited(browseId: String, name: String): Boolean =
+        FavoriteArtistReducer.isFavorited(favoriteArtists.value, browseId, name)
+
+    fun toggleFavoriteArtist(
+        browseId: String,
+        name: String,
+        artUrl: String = "",
+        subscribers: String = "",
+        songs: List<YtmSongItem> = emptyList(),
+    ): Boolean {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) return false
+        val savedSongs = songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName) }
+        val record = FavoriteArtistRecord(
+            browseId = browseId.trim(),
+            name = cleanName,
+            artUrl = artUrl.trim(),
+            subscribers = subscribers.trim(),
+            songs = savedSongs,
+        )
+        val (updated, nowFavorited) = FavoriteArtistReducer.toggleFavorite(favoriteArtists.value, record)
+        favoriteArtists.value = updated
+        scope.launch(Dispatchers.IO) {
+            favoriteArtistsStore.save(updated)
+        }
+        if (nowFavorited && savedSongs.size < 10) {
+            // Backfill the artist's full discography so "Include followed artists" in Liked Songs has all tracks.
+            scope.launch {
+                val page = ExternalDiscoveryApi.loadYtmArtist(
+                    browseId = browseId.takeIf { it.isNotBlank() },
+                    artistName = cleanName,
+                ) ?: return@launch
+                val fullSongs = if (page.songsBrowseId.isNotBlank()) {
+                    ExternalDiscoveryApi.loadYtmArtistAllSongs(
+                        songsBrowseId = page.songsBrowseId,
+                        songsBrowseParams = page.songsBrowseParams,
+                        artistName = page.name.ifBlank { cleanName },
+                        artistBrowseId = page.browseId,
+                    ).ifEmpty { page.topSongs }
+                } else {
+                    page.topSongs
+                }
+                if (fullSongs.isNotEmpty()) {
+                    updateFavoriteArtistDiscography(
+                        browseId = page.browseId,
+                        name = page.name.ifBlank { cleanName },
+                        songs = fullSongs,
+                        artUrl = page.artUrl.ifBlank { artUrl },
+                        subscribers = page.monthlyListeners.ifBlank { subscribers },
+                    )
+                }
+            }
+        }
+        return nowFavorited
+    }
+
+    fun updateFavoriteArtistDiscography(
+        browseId: String,
+        name: String,
+        songs: List<YtmSongItem>,
+        artUrl: String = "",
+        subscribers: String = "",
+    ) {
+        if (!isArtistFavorited(browseId, name)) return
+        val savedSongs = songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = name) }
+        val updated = FavoriteArtistReducer.updateArtistMetadata(
+            current = favoriteArtists.value,
+            browseId = browseId,
+            name = name,
+            songs = savedSongs,
+            artUrl = artUrl,
+            subscribers = subscribers,
+        )
+        if (updated !== favoriteArtists.value) {
+            favoriteArtists.value = updated
+            scope.launch(Dispatchers.IO) {
+                favoriteArtistsStore.save(updated)
+            }
+        }
+    }
+
+    fun setIncludeFollowedArtistsInLiked(include: Boolean) {
+        if (includeFollowedArtistsInLiked.value == include) return
+        includeFollowedArtistsInLiked.value = include
+        saveUiPrefs(includeFollowed = include)
+    }
+
     fun playSavedSongsList(
         songs: List<SavedSongRecord>,
         startIndex: Int = 0,
@@ -1418,11 +1537,15 @@ class AppModel(private val app: Application) {
     private fun loadOnboardingCompleted(): Boolean =
         readUiPrefsJson()?.optBoolean("onboardingCompleted", false) == true
 
+    private fun loadIncludeFollowedArtistsInLiked(): Boolean =
+        readUiPrefsJson()?.optBoolean("includeFollowedArtistsInLiked", false) == true
+
     private fun saveUiPrefs(
         room: Room = currentRoom.value,
         shareMode: ShareImportMode = shareImportMode.value,
         podcastFormat: PodcastImportFormat = podcastImportFormat.value,
         onboarding: Boolean = onboardingCompleted.value,
+        includeFollowed: Boolean = includeFollowedArtistsInLiked.value,
     ) {
         scope.launch(Dispatchers.IO) {
             var stream: java.io.FileOutputStream? = null
@@ -1433,6 +1556,7 @@ class AppModel(private val app: Application) {
                     .put("shareImportMode", shareMode.id)
                     .put("podcastImportFormat", podcastFormat.id)
                     .put("onboardingCompleted", onboarding)
+                    .put("includeFollowedArtistsInLiked", includeFollowed)
                 stream = prefsFile.startWrite()
                 stream.write(json.toString().toByteArray(Charsets.UTF_8))
                 prefsFile.finishWrite(stream)

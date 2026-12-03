@@ -31,6 +31,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -235,6 +237,7 @@ internal fun QuickPicksPagerSection(
     onPlayTrack: (Int) -> Unit,
     onPlayAll: () -> Unit,
     onToggleLike: (SavedSongRecord) -> Unit,
+    onLongClickTrack: ((QuickPickTrack) -> Unit)? = null,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
 ) {
@@ -342,6 +345,7 @@ internal fun QuickPicksPagerSection(
                                 liked = pick.record.id in likedIds,
                                 onPlay = { onPlayTrack(flatIdx) },
                                 onToggleLike = { onToggleLike(pick.record) },
+                                onLongClick = onLongClickTrack?.let { cb -> { cb(pick) } },
                             )
                         }
                     }
@@ -351,6 +355,7 @@ internal fun QuickPicksPagerSection(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun QuickPickTrackRow(
     pick: QuickPickTrack,
@@ -358,7 +363,9 @@ internal fun QuickPickTrackRow(
     liked: Boolean,
     onPlay: () -> Unit,
     onToggleLike: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
+    val haptics = LocalHapticFeedback.current
     val song = pick.record
     val shape = RoundedCornerShape(10.dp)
     Row(
@@ -367,7 +374,15 @@ internal fun QuickPickTrackRow(
             .height(56.dp)
             .clip(shape)
             .background(if (isPlaying) Brand.copy(alpha = 0.14f) else Color.Transparent)
-            .clickable(onClick = onPlay)
+            .combinedClickable(
+                onClick = onPlay,
+                onLongClick = onLongClick?.let { cb ->
+                    {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        cb()
+                    }
+                },
+            )
             .padding(start = 2.dp, end = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

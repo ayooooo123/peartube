@@ -117,6 +117,7 @@ fun App(model: AppModel, player: PlayerHost) {
     val showAdd by model.showAddSheet.collectAsState()
     val showMusicPlayer by model.showMusicPlayer.collectAsState()
     val peekTarget by model.peekTarget.collectAsState()
+    val trackMenuTarget by model.trackMenuTarget.collectAsState()
     val cinemaDetailItem by model.cinemaDetailItem.collectAsState()
     val showTonightsPick by model.showTonightsPick.collectAsState()
     val acquireJobs by model.acquireJobs.collectAsState()
@@ -210,12 +211,13 @@ fun App(model: AppModel, player: PlayerHost) {
 
     BackHandler(
         enabled = !videoFullscreen && !videoPip && !showMusicPlayer &&
-            (showAddDevice || showLinkDevice || externalSearchState.target != null || cinemaDetailItem != null || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || showMenu || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
+            (showAddDevice || showLinkDevice || externalSearchState.target != null || trackMenuTarget != null || cinemaDetailItem != null || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || showMenu || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
     ) {
         when {
             showAddDevice -> model.closeAddDeviceSheet()
             showLinkDevice -> model.closeLinkDeviceSheet()
             externalSearchState.target != null -> model.closeSourcesPicker()
+            trackMenuTarget != null -> model.closeTrackMenu()
             cinemaDetailItem != null -> model.closeCinemaDetail()
             peekTarget != null -> model.closePeek()
             showTonightsPick -> model.showTonightsPick.value = false
@@ -800,6 +802,17 @@ fun App(model: AppModel, player: PlayerHost) {
                 onDismiss = { model.closePeek() },
                 onOpenTitle = { model.pushScreen(Screen.TitleDetail(it)) },
                 onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
+            )
+        }
+        val activeTrackMenu = trackMenuTarget
+        if (activeTrackMenu != null) {
+            TrackDetailActionSheet(
+                model = model,
+                catalog = catalog,
+                target = activeTrackMenu,
+                onDismiss = { model.closeTrackMenu() },
+                onOpenLocalAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
+                onOpenLocalArtist = { model.pushScreen(Screen.ArtistDetail(it)) },
             )
         }
         if (showTonightsPick) {

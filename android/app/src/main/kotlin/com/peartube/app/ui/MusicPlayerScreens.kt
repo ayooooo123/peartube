@@ -1118,9 +1118,10 @@ fun MusicPlayerFullScreen(
                                     },
                             )
                         }
-                        if (track.album.isNotBlank() && !track.album.equals(track.title, ignoreCase = true)) {
+                        if (track.album.isNotBlank() || track.albumBrowseId.isNotBlank()) {
+                            val albumLabel = track.album.ifBlank { track.title }
                             Text(
-                                text = track.album,
+                                text = albumLabel,
                                 color = Dim,
                                 fontSize = 12.5.sp,
                                 lineHeight = 16.sp,
@@ -1134,7 +1135,7 @@ fun MusicPlayerFullScreen(
                                         if (track.isExternalStream || track.albumKey.isBlank()) {
                                             model.openExternalAlbum(
                                                 browseId = track.albumBrowseId,
-                                                title = track.album,
+                                                title = albumLabel,
                                                 artist = track.artist,
                                                 artUrl = track.artUrl,
                                             )
@@ -1728,7 +1729,16 @@ fun MusicPlayerFullScreen(
             onOpenAlbum = {
                 showTrackInfo = false
                 onClose()
-                onOpenAlbum(track.albumKey)
+                if (track.isExternalStream || track.albumKey.isBlank()) {
+                    model.openExternalAlbum(
+                        browseId = track.albumBrowseId,
+                        title = track.album.ifBlank { track.title },
+                        artist = track.artist,
+                        artUrl = track.artUrl,
+                    )
+                } else {
+                    onOpenAlbum(track.albumKey)
+                }
             },
             onOpenArtist = {
                 showTrackInfo = false
@@ -1896,7 +1906,7 @@ private fun TrackInfoSheet(
                         onClick = onFindLossless,
                     )
                 }
-                if (!track.isExternalStream && track.albumKey.isNotBlank()) {
+                if (track.albumKey.isNotBlank() || track.album.isNotBlank() || track.albumBrowseId.isNotBlank()) {
                     TrackInfoActionChip(
                         label = "Go to Album",
                         icon = MusicNoteIcon,

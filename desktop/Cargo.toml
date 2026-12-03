@@ -38,8 +38,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The video player: peartube-media's engine, OxideAV codecs and the
 # platform video decoders. See [patch.crates-io] below.
-player = { git = "https://github.com/ayooooo123/peartube-media", rev = "b1fab0c7c39a8f3664ea418c4ecf6379e9fb40af", features = ["https"] }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "b1fab0c7c39a8f3664ea418c4ecf6379e9fb40af" }
+player = { git = "https://github.com/ayooooo123/peartube-media", rev = "159fe8f1f7a8f80468f060ea492e7e5366e52c02", features = ["https"] }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "159fe8f1f7a8f80468f060ea492e7e5366e52c02" }
 oxideav-core = "*"
 
 [dev-dependencies]

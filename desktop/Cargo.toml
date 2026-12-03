@@ -207,3 +207,6 @@ oxideav-vp8 = { git = "https://github.com/ayooooo123/oxideav-vp8", rev = "7ce916
 oxideav-vp9 = { git = "https://github.com/ayooooo123/oxideav-vp9", rev = "297a778660a053e14bb8ae5d79938e55e87995a5" }
 oxideav-wma = { git = "https://github.com/OxideAV/oxideav-wma", rev = "080c9198121b7b61fda84854ad323e5d2e0db9ad" }
 # END pin-oxideav
+gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
+gpui-pre-macos = { path = "vendor/gpui-pre-macos" }

@@ -836,6 +836,8 @@ impl PearTube {
                     break;
                 }
             }
+            // Return freed decode/CPU pixel buffers to macOS immediately once the warm completes.
+            std::thread::spawn(peartube::worker::release_unused_memory);
         })
         .detach();
     }

@@ -1527,6 +1527,9 @@ impl PearTube {
                 self.discover_thumbs_bytes.saturating_sub(render_image_bytes(&prev));
             dropped.push(prev);
         }
+        // Pre-upload straight into the Metal SpriteAtlas and free the duplicate CPU BGRA buffer
+        // immediately (~100+ MB saved in Malloc Small while keeping every poster instant on GPU).
+        cx.preupload_image(&img);
         self.discover_thumbs_seq = self.discover_thumbs_seq.wrapping_add(1);
         self.discover_thumbs_touched.insert(key.clone(), self.discover_thumbs_seq);
         self.discover_thumbs.insert(key, img);
@@ -10228,9 +10231,10 @@ pub(crate) const ART_MAX_LOGO_PX: u32 = 560;
 pub(crate) fn render_image_bytes(img: &RenderImage) -> usize {
     let mut total = 0usize;
     for idx in 0..img.frame_count() {
-        if let Some(buf) = img.as_bytes(idx) {
-            total = total.saturating_add(buf.len());
-        }
+        let sz = img.size(idx);
+        let w = sz.width.0.max(0) as usize;
+        let h = sz.height.0.max(0) as usize;
+        total = total.saturating_add(w.saturating_mul(h).saturating_mul(4));
     }
     total
 }

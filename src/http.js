@@ -12,10 +12,15 @@ import { MEDIA_FILE, ipv6Groups, mediaFormat, parseUri, safeEqual } from './prot
 
 const MAX_BODY = 64 * 1024
 // Loopback, RFC 1918, CGNAT/Tailscale (100.64/10), link-local, and IPv6 ULA/link-local, plain or IPv4-mapped.
-const PRIVATE_ADDR = /^(::ffff:)?(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.)|^(::1$|f[cd][0-9a-f]{2}:|fe80:)/i
+const PRIVATE_ADDR =
+  /^(::ffff:)?(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.)|^(::1$|f[cd][0-9a-f]{2}:|fe80:)/i
 // bare-https wraps bare-tcp in HTTPSSocket without forwarding remoteAddress; unwrap .socket so LAN settings work over TLS.
-const remoteAddr = req => req.socket?.remoteAddress || req.socket?.socket?.remoteAddress || ''
-const reqProto = req => (req.socket?.encrypted || (PRIVATE_ADDR.test(remoteAddr(req)) && req.headers['x-forwarded-proto'] === 'https')) ? 'https' : 'http'
+const remoteAddr = (req) => req.socket?.remoteAddress || req.socket?.socket?.remoteAddress || ''
+const reqProto = (req) =>
+  req.socket?.encrypted ||
+  (PRIVATE_ADDR.test(remoteAddr(req)) && req.headers['x-forwarded-proto'] === 'https')
+    ? 'https'
+    : 'http'
 // Players, Stremio clients and M3U readers on other origins may read (GET/HEAD); nothing else crosses origins. Writes
 // and the owner's routes (settings, identity) answer without Access-Control-Allow-Origin, and a preflight for any
 // other method fails, so another site's page can neither drive the relay nor read those replies.
@@ -25,50 +30,79 @@ const CORS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, HEAD, OPTIONS',
   'access-control-allow-headers': 'content-type, authorization, range',
-  'access-control-expose-headers': 'content-length, content-range, accept-ranges, content-disposition'
+  'access-control-expose-headers':
+    'content-length, content-range, accept-ranges, content-disposition'
 }
-const ownerPath = path => path === '/v1/settings' || path === '/v1/restart' || path.startsWith('/v1/identity') || path.startsWith('/v1/vault') || path.startsWith('/v1/account') || path.startsWith('/v1/pair') || (path.startsWith('/v1/discover') && !path.startsWith('/v1/discover/stream/') && !path.startsWith('/v1/discover/sub/')) || (path.startsWith('/v1/external') && !path.startsWith('/v1/external/stream/'))
-const isWrite = req => req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE'
+const ownerPath = (path) =>
+  path === '/v1/settings' ||
+  path === '/v1/restart' ||
+  path.startsWith('/v1/identity') ||
+  path.startsWith('/v1/vault') ||
+  path.startsWith('/v1/account') ||
+  path.startsWith('/v1/pair') ||
+  (path.startsWith('/v1/discover') &&
+    !path.startsWith('/v1/discover/stream/') &&
+    !path.startsWith('/v1/discover/sub/')) ||
+  (path.startsWith('/v1/external') && !path.startsWith('/v1/external/stream/'))
+const isWrite = (req) => req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE'
 // On an open LAN relay (no token), a DNS-rebound page can send matching `Host` and `Origin` (`evil.example:8174`)
 // to `127.0.0.1` or `10.x`. Only an IP literal, `localhost` or `.local` counts as the relay's own host without a token.
-const ipv4Literal = h => {
+const ipv4Literal = (h) => {
   const p = h.split('.')
-  return p.length === 4 && p.every(s => /^\d{1,3}$/.test(s) && Number(s) <= 255)
+  return p.length === 4 && p.every((s) => /^\d{1,3}$/.test(s) && Number(s) <= 255)
 }
-const localHost = raw => {
+const localHost = (raw) => {
   if (!raw) return false
   try {
     const h = new URL(`http://${raw}`).hostname.replace(/^\[|\]$/g, '').toLowerCase()
     return h === 'localhost' || h.endsWith('.local') || ipv4Literal(h) || Boolean(ipv6Groups(h))
-  } catch { return false }
+  } catch {
+    return false
+  }
 }
 // A request from no page (curl, apps) or from the relay's own page; anything else is another site's page.
-const sameOrigin = req => {
+const sameOrigin = (req) => {
   const origin = req.headers.origin
   if (!origin) return true
-  try { return new URL(origin).host === req.headers.host } catch { return false }
+  try {
+    return new URL(origin).host === req.headers.host
+  } catch {
+    return false
+  }
 }
-const ISOLATION = { 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'credentialless' }
+const ISOLATION = {
+  'cross-origin-opener-policy': 'same-origin',
+  'cross-origin-embedder-policy': 'credentialless'
+}
 
 // Caches compiled WASM player flesh in memory on first lick so browser streams open instantly on relays and daemons.
 // The ETag is the bytes' SHA-256, so a rebuilt asset of the same size never answers 304.
 const webCache = new Map()
-function readWebAsset (name) {
+function readWebAsset(name) {
   if (webCache.has(name)) return webCache.get(name)
   const candidates = []
-  try { candidates.push(decodeURIComponent(new URL('../web/assets/' + name, import.meta.url).pathname)) } catch {}
+  try {
+    candidates.push(decodeURIComponent(new URL('../web/assets/' + name, import.meta.url).pathname))
+  } catch {}
   candidates.push(join('web', 'assets', name))
   for (const file of candidates) {
     let buf
-    try { buf = readFileSync(file) } catch { continue }
-    const asset = { buf, etag: '"' + createHash('sha256').update(buf).digest('hex').slice(0, 32) + '"' }
+    try {
+      buf = readFileSync(file)
+    } catch {
+      continue
+    }
+    const asset = {
+      buf,
+      etag: '"' + createHash('sha256').update(buf).digest('hex').slice(0, 32) + '"'
+    }
     webCache.set(name, asset)
     return asset
   }
   return null
 }
 
-function stremioToPearId (raw) {
+function stremioToPearId(raw) {
   const clean = decodeURIComponent(raw).replace(/\.json$/i, '')
   if (/^tt\d+$/i.test(clean)) return `imdb:${clean.toLowerCase()}`
   const ep = clean.match(/^(tt\d+):(\d+):(\d+)$/i)
@@ -78,7 +112,7 @@ function stremioToPearId (raw) {
 
 // Catalog items must be ids another addon (Cinemeta) can describe: this addon serves no `meta`, so a `clip:` tile
 // would not open. A series is named after its show, not the first episode found.
-function pearToStremioMeta (entry) {
+function pearToStremioMeta(entry) {
   const ep = entry.id.match(/^imdb:(tt\d+):s\d{2}e\d{2,3}$/)
   if (ep) return { id: ep[1], type: 'series', name: entry.title.replace(/\s+S\d{2}E\d{2,3}$/i, '') }
   const mv = entry.id.match(/^imdb:(tt\d+)$/)
@@ -87,18 +121,38 @@ function pearToStremioMeta (entry) {
 
 // Bytes start..end of a stream, through the node's own blob server. Only a 206 is accepted: a server that ignores
 // the range would send the whole video.
-function readStream (host, port, search, start, end) {
+function readStream(host, port, search, start, end) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => req.destroy(new Error('Stream read timed out')), 4000)
-    const fail = err => { clearTimeout(timer); reject(err) }
-    const req = httpRequest({ host, port, path: '/' + search, headers: { range: `bytes=${start}-${end}`, 'x-peartube-probe': '1' } }, res => {
-      if (res.statusCode !== 206) { res.destroy(); fail(new Error(`Stream read returned ${res.statusCode}`)); return }
-      const chunks = []
-      res.on('data', chunk => chunks.push(chunk))
-      res.once('end', () => { clearTimeout(timer); resolve(b4a.concat(chunks)) })
-      res.once('error', fail)
-      res.once('close', () => { if (!res.complete) fail(new Error('Stream closed early')) })
-    })
+    const fail = (err) => {
+      clearTimeout(timer)
+      reject(err)
+    }
+    const req = httpRequest(
+      {
+        host,
+        port,
+        path: '/' + search,
+        headers: { range: `bytes=${start}-${end}`, 'x-peartube-probe': '1' }
+      },
+      (res) => {
+        if (res.statusCode !== 206) {
+          res.destroy()
+          fail(new Error(`Stream read returned ${res.statusCode}`))
+          return
+        }
+        const chunks = []
+        res.on('data', (chunk) => chunks.push(chunk))
+        res.once('end', () => {
+          clearTimeout(timer)
+          resolve(b4a.concat(chunks))
+        })
+        res.once('error', fail)
+        res.once('close', () => {
+          if (!res.complete) fail(new Error('Stream closed early'))
+        })
+      }
+    )
     req.once('error', fail)
     req.end()
   })
@@ -122,12 +176,17 @@ const DOWNLOAD_FORMATS = {
   ts: { ext: '.ts', mime: 'video/mp2t' },
   m2ts: { ext: '.m2ts', mime: 'video/mp2t' }
 }
-function sniffDownloadFormat (head) {
+function sniffDownloadFormat(head) {
   return DOWNLOAD_FORMATS[mediaFormat(head)] || { ext: '.mkv', mime: 'application/octet-stream' }
 }
 
-function contentDispositionFor (rawTitle, ext) {
-  const base = String(rawTitle || 'video').replace(/[/\\:*?"<>|\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180) || 'video'
+function contentDispositionFor(rawTitle, ext) {
+  const base =
+    String(rawTitle || 'video')
+      .replace(/[/\\:*?"<>|\x00-\x1f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 180) || 'video'
   const hasExt = MEDIA_FILE.test(base)
   const full = hasExt ? base : base + ext
   const ascii = full.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_')
@@ -135,7 +194,7 @@ function contentDispositionFor (rawTitle, ext) {
 }
 
 // Single HTTP surface for relays AND local client daemons: /v1 API, SSE events, Stremio v3 addon, and M3U playlist.
-export function createApi (state) {
+export function createApi(state) {
   const sse = new Set()
   // What each stream holds (container, duration, tracks), read once from its header. A header that could not be
   // read is tried again after 10 minutes: it may not have been reachable yet. At most 512 streams; the oldest goes.
@@ -149,10 +208,14 @@ export function createApi (state) {
   }
   // Every stream URL the API hands out goes through /v1/blob on the address the client reached: one port for
   // the relay, and clients that admit private addresses only for their configured add-on (MediaStorm) can play.
-  const viaApi = (req, e) => req.headers.host && state.node?.blobServer && e.streamUrl
-    ? { ...e, streamUrl: `${reqProto(req)}://${req.headers.host}/v1/blob${new URL(e.streamUrl).search}` }
-    : e
-  function reqOrigin (req) {
+  const viaApi = (req, e) =>
+    req.headers.host && state.node?.blobServer && e.streamUrl
+      ? {
+          ...e,
+          streamUrl: `${reqProto(req)}://${req.headers.host}/v1/blob${new URL(e.streamUrl).search}`
+        }
+      : e
+  function reqOrigin(req) {
     if (!req.headers.host) return ''
     try {
       const u = new URL(`${reqProto(req)}://${req.headers.host}`)
@@ -163,7 +226,7 @@ export function createApi (state) {
       return ''
     }
   }
-  function mediaOf (streamUrl) {
+  function mediaOf(streamUrl) {
     const port = state.node?.blobServer?.port
     if (!port) return Promise.resolve(null)
     const search = new URL(streamUrl).search
@@ -172,32 +235,37 @@ export function createApi (state) {
     const record = { at: Date.now(), info: undefined }
     record.promise = mediaInfo((start, end) => readStream(blobHost(), port, search, start, end))
       .catch(() => null)
-      .then(info => { record.info = info; return info })
+      .then((info) => {
+        record.info = info
+        return info
+      })
     if (mediaInfos.size >= 512) mediaInfos.delete(mediaInfos.keys().next().value)
     mediaInfos.set(search, record)
     return record.promise
   }
-  async function isHeldOrOpen (n, entry, streamUrl) {
+  async function isHeldOrOpen(n, entry, streamUrl) {
     if (mediaInfos.get(new URL(streamUrl).search)?.info) return true
     if (n.entryHealth(entry).open) return true
     return (await n.heldBytes(entry)) >= entry.size
   }
-  async function canProbeEntry (n, entry) {
+  async function canProbeEntry(n, entry) {
     if (!entry?.streamUrl || entry.locked) return false
     if (mediaInfos.get(new URL(entry.streamUrl).search)?.info) return true
-    if (entry.local || (Number(entry.size) > 0 && Number(entry.cachedBytes) >= Number(entry.size))) return true
-    if (typeof n?.findEntry !== 'function' || typeof n?.entryHealth !== 'function' || !entry.key) return false
+    if (entry.local || (Number(entry.size) > 0 && Number(entry.cachedBytes) >= Number(entry.size)))
+      return true
+    if (typeof n?.findEntry !== 'function' || typeof n?.entryHealth !== 'function' || !entry.key)
+      return false
     const raw = await n.findEntry(entry.key).catch(() => null)
     if (!raw?.blobs || !raw.blob) return false
     return isHeldOrOpen(n, raw, entry.streamUrl)
   }
-  async function resolutionOf (entry) {
+  async function resolutionOf(entry) {
     if (!(await canProbeEntry(state.node, entry))) return null
-    const picture = (await mediaOf(entry.streamUrl))?.video.find(v => v.width && v.height)
+    const picture = (await mediaOf(entry.streamUrl))?.video.find((v) => v.width && v.height)
     return picture ? resolutionLabel(picture) : null
   }
 
-  async function body (req, maxBytes = MAX_BODY) {
+  async function body(req, maxBytes = MAX_BODY) {
     let size = 0
     const chunks = []
     for await (const chunk of req) {
@@ -206,40 +274,54 @@ export function createApi (state) {
       chunks.push(chunk)
     }
     if (size === 0) return {}
-    try { return JSON.parse(b4a.toString(b4a.concat(chunks))) } catch { throw Object.assign(new Error('Body must be JSON'), { status: 400 }) }
+    try {
+      return JSON.parse(b4a.toString(b4a.concat(chunks)))
+    } catch {
+      throw Object.assign(new Error('Body must be JSON'), { status: 400 })
+    }
   }
 
-  function requireNode (node) {
+  function requireNode(node) {
     if (!node) throw Object.assign(new Error('Node still starting'), { status: 503 })
     return node
   }
 
-  const hasToken = req => safeEqual(req.headers.authorization, `Bearer ${state.apiToken}`)
-  const isOwner = req => sameOrigin(req) && (
-    state.apiToken
+  const hasToken = (req) => safeEqual(req.headers.authorization, `Bearer ${state.apiToken}`)
+  const isOwner = (req) =>
+    sameOrigin(req) &&
+    (state.apiToken
       ? hasToken(req)
-      : PRIVATE_ADDR.test(remoteAddr(req)) && localHost(req.headers.host)
-  )
+      : PRIVATE_ADDR.test(remoteAddr(req)) && localHost(req.headers.host))
   // The owner's routes: every write, plus settings and identity. With a token set, the token; without one, a private
   // address whose `Host` is local (`localhost`, `.local`, or an IP literal, never a DNS-rebound public domain). Either
   // way only from no page or the relay's own page: reads are open to players on other origins, writes never are.
-  function requireOwner (req) {
+  function requireOwner(req) {
     if (state.apiToken) {
       if (!hasToken(req)) throw Object.assign(new Error('Unauthorized'), { status: 401 })
     } else if (!PRIVATE_ADDR.test(remoteAddr(req))) {
-      throw Object.assign(new Error('Set PEARTUBE_API_TOKEN to change this relay over the internet'), { status: 403 })
+      throw Object.assign(
+        new Error('Set PEARTUBE_API_TOKEN to change this relay over the internet'),
+        { status: 403 }
+      )
     } else if (!localHost(req.headers.host)) {
-      throw Object.assign(new Error('Open this relay by its IP address or .local name, or set PEARTUBE_API_TOKEN'), { status: 403 })
+      throw Object.assign(
+        new Error('Open this relay by its IP address or .local name, or set PEARTUBE_API_TOKEN'),
+        { status: 403 }
+      )
     }
-    if (!sameOrigin(req)) throw Object.assign(new Error('This relay can only be changed from its own page'), { status: 403 })
+    if (!sameOrigin(req))
+      throw Object.assign(new Error('This relay can only be changed from its own page'), {
+        status: 403
+      })
   }
 
-  async function route (req, url) {
+  async function route(req, url) {
     const { node, acquirer } = state
     const path = url.pathname
     if (isWrite(req) || ownerPath(path)) requireOwner(req)
     // Whether this client may manage the relay without a token (the UI asks before showing settings).
-    const settingsOpen = Boolean(state.apiToken) || (PRIVATE_ADDR.test(remoteAddr(req)) && localHost(req.headers.host))
+    const settingsOpen =
+      Boolean(state.apiToken) || (PRIVATE_ADDR.test(remoteAddr(req)) && localHost(req.headers.host))
     if (req.method === 'GET' && path === '/v1/status') {
       const st = node ? { ...node.status(), ...state.extraStatus?.() } : state.fallbackStatus
       return { ...st, tokenRequired: Boolean(state.apiToken), settingsOpen }
@@ -251,7 +333,11 @@ export function createApi (state) {
         const { changed } = state.settings.update(await body(req))
         let warning
         if (changed.length) {
-          try { await state.applySettings?.(changed) } catch (err) { warning = err.message }
+          try {
+            await state.applySettings?.(changed)
+          } catch (err) {
+            warning = err.message
+          }
         }
         return { changed, ...state.settings.view(), ...(warning ? { warning } : {}) }
       }
@@ -277,7 +363,9 @@ export function createApi (state) {
       }
       const writerPath = path.match(/^\/v1\/identity\/writers\/([0-9a-f]{64})$/i)
       if (writerPath && req.method === 'DELETE') {
-        const res = await n.revokeWriter(writerPath[1], { purgeEntries: url.searchParams.get('purge') === '1' })
+        const res = await n.revokeWriter(writerPath[1], {
+          purgeEntries: url.searchParams.get('purge') === '1'
+        })
         srv.notify('update')
         return { ...res, ...(await n.identity()) }
       }
@@ -335,7 +423,9 @@ export function createApi (state) {
       }
       const slotDel = path.match(/^\/v1\/vault\/slots\/([^/]+)$/)
       if (slotDel && req.method === 'DELETE') {
-        const res = n.removeVaultSlot(decodeURIComponent(slotDel[1]), { force: url.searchParams.get('force') === '1' })
+        const res = n.removeVaultSlot(decodeURIComponent(slotDel[1]), {
+          force: url.searchParams.get('force') === '1'
+        })
         srv.notify('update')
         return { ...res, vault: n.vaultStatus() }
       }
@@ -359,7 +449,7 @@ export function createApi (state) {
     }
     if (path === '/v1/pair' || path.startsWith('/v1/pair/')) {
       const n = requireNode(node)
-      const withQr = st => (st?.active && st.uri ? { ...st, qrSvg: qrSvg(st.uri) } : st)
+      const withQr = (st) => (st?.active && st.uri ? { ...st, qrSvg: qrSvg(st.uri) } : st)
       if (req.method === 'GET' && path === '/v1/pair/status') return withQr(n.pairStatus())
       if (req.method === 'POST' && path === '/v1/pair/start') {
         const st = n.pairStart(await body(req))
@@ -391,12 +481,21 @@ export function createApi (state) {
           await state.recoverMnemonic(pairSecret, payload.deviceName || 'Relay')
         }
         srv.notify('update')
-        return { paired: true, sasCode: res.sasCode, channelKey: res.channelKey, accountKey: res.accountKey, inviterName: res.inviterName, reopenNeeded: res.reopenNeeded }
+        return {
+          paired: true,
+          sasCode: res.sasCode,
+          channelKey: res.channelKey,
+          accountKey: res.accountKey,
+          inviterName: res.inviterName,
+          reopenNeeded: res.reopenNeeded
+        }
       }
     }
     if (path.startsWith('/v1/discover')) {
-      if (!state.discover) throw Object.assign(new Error('Discover unavailable on this peer'), { status: 404 })
-      if (req.method === 'GET' && path === '/v1/discover/creators') return state.discover.listCreators()
+      if (!state.discover)
+        throw Object.assign(new Error('Discover unavailable on this peer'), { status: 404 })
+      if (req.method === 'GET' && path === '/v1/discover/creators')
+        return state.discover.listCreators()
       if (req.method === 'POST' && path === '/v1/discover/creators') {
         const res = await state.discover.followCreator(await body(req))
         srv.notify('update')
@@ -427,20 +526,24 @@ export function createApi (state) {
       }
     }
     if (path.startsWith('/v1/external/') && !path.startsWith('/v1/external/stream/')) {
-      if (!state.external) throw Object.assign(new Error('External streaming unavailable on this peer'), { status: 404 })
+      if (!state.external)
+        throw Object.assign(new Error('External streaming unavailable on this peer'), {
+          status: 404
+        })
       if (req.method === 'GET' && path === '/v1/external/config') return state.external.getConfig()
       if (req.method === 'PUT' && path === '/v1/external/config') {
         const res = await state.external.updateConfig(await body(req))
         srv.notify('update')
         return res
       }
-      if (req.method === 'POST' && path === '/v1/external/test') return state.external.testTarget(await body(req))
+      if (req.method === 'POST' && path === '/v1/external/test')
+        return state.external.testTarget(await body(req))
       if (req.method === 'POST' && path === '/v1/external/search') {
         const res = await state.external.searchStreams(await body(req))
         if (res?.peartube?.library?.length) {
-          const library = res.peartube.library.map(e => viaApi(req, e))
-          const libByKey = new Map(library.map(e => [e.key || e.id, e]))
-          const peartubeHits = (res.peartubeHits || []).map(h => {
+          const library = res.peartube.library.map((e) => viaApi(req, e))
+          const libByKey = new Map(library.map((e) => [e.key || e.id, e]))
+          const peartubeHits = (res.peartubeHits || []).map((h) => {
             if (h.sourceKind !== 'peartube-library') return h
             const mapped = libByKey.get(h.key || h.id)
             return mapped ? { ...mapped, sourceKind: 'peartube-library' } : viaApi(req, h)
@@ -449,8 +552,10 @@ export function createApi (state) {
         }
         return res
       }
-      if (req.method === 'POST' && path === '/v1/external/resolve') return state.external.resolveCandidate((await body(req)).candidateId)
-      if (req.method === 'POST' && path === '/v1/external/refresh') return state.external.refreshStream((await body(req)).token)
+      if (req.method === 'POST' && path === '/v1/external/resolve')
+        return state.external.resolveCandidate((await body(req)).candidateId)
+      if (req.method === 'POST' && path === '/v1/external/refresh')
+        return state.external.refreshStream((await body(req)).token)
       if (req.method === 'POST' && path === '/v1/external/play') {
         const res = await state.external.resolvePlay(await body(req))
         if ((res?.mode === 'peartube' || res?.kind === 'peartube') && res.entry) {
@@ -463,13 +568,16 @@ export function createApi (state) {
         return state.external.prewarmPlay(await body(req))
       }
       if (req.method === 'POST' && path === '/v1/external/save') {
-        const res = await state.external.saveToPearTube(await body(req), { requestOrigin: reqOrigin(req) })
+        const res = await state.external.saveToPearTube(await body(req), {
+          requestOrigin: reqOrigin(req)
+        })
         srv.notify('update')
         return res
       }
     }
     if (path.startsWith('/v1/catalog/')) {
-      if (!state.external) throw Object.assign(new Error('Catalog unavailable on this peer'), { status: 404 })
+      if (!state.external)
+        throw Object.assign(new Error('Catalog unavailable on this peer'), { status: 404 })
       if (req.method === 'GET' && path === '/v1/catalog/browse') {
         return state.external.browseCatalog({
           type: url.searchParams.get('type') || 'movie',
@@ -488,7 +596,8 @@ export function createApi (state) {
     }
     if (req.method === 'POST' && path === '/v1/identify' && state.identify) {
       const { url: link } = await body(req)
-      if (typeof link !== 'string' || !/^https?:\/\//i.test(link.trim())) throw Object.assign(new Error('Paste an http(s) link'), { status: 400 })
+      if (typeof link !== 'string' || !/^https?:\/\//i.test(link.trim()))
+        throw Object.assign(new Error('Paste an http(s) link'), { status: 400 })
       return state.identify(link.trim())
     }
     // Global search asks relays across the network (src/search.js), so only the relay's owner starts one
@@ -500,7 +609,8 @@ export function createApi (state) {
       const addr = remoteAddr(req)
       const key = `${query}\n${id || ''}`
       const last = globalSearches.get(addr)
-      if (last && last.key !== key && Date.now() - last.at < 3000) throw Object.assign(new Error('Wait a moment before the next search'), { status: 429 })
+      if (last && last.key !== key && Date.now() - last.at < 3000)
+        throw Object.assign(new Error('Wait a moment before the next search'), { status: 429 })
       if (globalSearches.size >= 256) globalSearches.clear()
       globalSearches.set(addr, { key, at: last?.key === key ? last.at : Date.now() })
       try {
@@ -515,14 +625,22 @@ export function createApi (state) {
       const source = url.searchParams.get('source') || null
       const limit = Number(url.searchParams.get('limit')) || 0
       const offset = Number(url.searchParams.get('offset')) || 0
-      return { results: node ? (await node.search(id, { source, limit, offset })).map(e => viaApi(req, e)) : [] }
+      return {
+        results: node
+          ? (await node.search(id, { source, limit, offset })).map((e) => viaApi(req, e))
+          : []
+      }
     }
     if (req.method === 'GET' && path === '/v1/entries') {
       const source = url.searchParams.get('source') || null
       const query = url.searchParams.get('q') || null
       const limit = Number(url.searchParams.get('limit')) || 0
       const offset = Number(url.searchParams.get('offset')) || 0
-      return { results: node ? (await node.search(null, { source, query, limit, offset })).map(e => viaApi(req, e)) : [] }
+      return {
+        results: node
+          ? (await node.search(null, { source, query, limit, offset })).map((e) => viaApi(req, e))
+          : []
+      }
     }
     // What a file holds (container, duration, tracks) and how well it streams here now. Privacy rules:
     // - The header is read only when this node holds the whole file, already has its core open (it is playing or
@@ -535,17 +653,29 @@ export function createApi (state) {
       const n = requireNode(node)
       const key = url.searchParams.get('key') || ''
       const entry = key ? await n.findEntry(key) : null
-      if (!entry?.blobs || !entry.blob) throw Object.assign(new Error('No such entry'), { status: 404 })
+      if (!entry?.blobs || !entry.blob)
+        throw Object.assign(new Error('No such entry'), { status: 404 })
       const trusted = isOwner(req)
       const streamUrl = n.streamUrl(entry)
-      const readable = (await isHeldOrOpen(n, entry, streamUrl)) || (trusted && url.searchParams.get('read') === '1')
+      const readable =
+        (await isHeldOrOpen(n, entry, streamUrl)) ||
+        (trusted && url.searchParams.get('read') === '1')
       let media
       if (readable) {
         let timer
-        media = await Promise.race([mediaOf(streamUrl), new Promise(resolve => { timer = setTimeout(resolve, 3000) })])
+        media = await Promise.race([
+          mediaOf(streamUrl),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, 3000)
+          })
+        ])
         clearTimeout(timer)
       }
-      return { media, mediaDeferred: !readable, ...(trusted ? { health: n.entryHealth(entry) } : {}) }
+      return {
+        media,
+        mediaDeferred: !readable,
+        ...(trusted ? { health: n.entryHealth(entry) } : {})
+      }
     }
     // One entry by `key`, every track of an album by `seriesKey`, or a list of `ids`, in one request (owner only:
     // every write is). Each file matched loses every announce this relay's channel holds for it, so a second copy of
@@ -561,9 +691,22 @@ export function createApi (state) {
       return handleMetaApiRoute(req, url, state, { body, requireNode, srv })
     }
     if (req.method === 'GET' && path === '/v1/sources') {
-      if (!node) return { tracker: state.fallbackStatus?.tracker || '', channel: '', sources: [], discovered: [], published: [] }
+      if (!node)
+        return {
+          tracker: state.fallbackStatus?.tracker || '',
+          channel: '',
+          sources: [],
+          discovered: [],
+          published: []
+        }
       const st = node.status()
-      return { tracker: st.tracker, channel: st.channel, sources: node.listSources(), discovered: await node.discoveredSources(), published: await node.publishedSources() }
+      return {
+        tracker: st.tracker,
+        channel: st.channel,
+        sources: node.listSources(),
+        discovered: await node.discoveredSources(),
+        published: await node.publishedSources()
+      }
     }
     if (req.method === 'POST' && path === '/v1/sources') {
       const n = requireNode(node)
@@ -600,7 +743,8 @@ export function createApi (state) {
       }
       const n = requireNode(node)
       const res = await n.openUri(uri)
-      if (res.action === 'source' || res.action === 'access') await state.onSourcesChanged?.(n.listSources())
+      if (res.action === 'source' || res.action === 'access')
+        await state.onSourcesChanged?.(n.listSources())
       else if (res.action === 'meta') {
         await state.onMetaSourcesChanged?.(n.meta?.listSources?.() || [])
         srv.notify('update')
@@ -613,22 +757,39 @@ export function createApi (state) {
       return n.clearCache(key)
     }
     if (req.method === 'POST' && path === '/v1/acquire') {
-      if (!acquirer) throw Object.assign(new Error('Acquire unavailable on read-only peer'), { status: 404 })
-      const { id, title, source, channel, private: isPrivate = false, music = null } = await body(req)
+      if (!acquirer)
+        throw Object.assign(new Error('Acquire unavailable on read-only peer'), { status: 404 })
+      const {
+        id,
+        title,
+        source,
+        channel,
+        private: isPrivate = false,
+        music = null
+      } = await body(req)
       return acquirer.add({ id, title, source, channel, private: isPrivate, music })
     }
     if (req.method === 'GET' && path === '/v1/jobs') {
-      const base = acquirer ? acquirer.list() : (state.fallbackJobs?.() || [])
+      const base = acquirer ? acquirer.list() : state.fallbackJobs?.() || []
       const extra = state.mirror?.listProviderJobs?.() || []
       return { jobs: extra.length ? [...base, ...extra] : base }
     }
     const match = path.match(/^\/v1\/jobs\/([0-9a-f-]{36})$/)
     if (match && req.method === 'GET') {
-      return (acquirer ? acquirer.get(match[1]) : (state.fallbackJobs?.().find(j => j.jobId === match[1]) || null)) ||
-        state.mirror?.getProviderJob?.(match[1]) || null
+      return (
+        (acquirer
+          ? acquirer.get(match[1])
+          : state.fallbackJobs?.().find((j) => j.jobId === match[1]) || null) ||
+        state.mirror?.getProviderJob?.(match[1]) ||
+        null
+      )
     }
     if (match && req.method === 'DELETE') {
-      return (acquirer ? acquirer.cancel(match[1]) : null) || state.mirror?.cancelProviderJob?.(match[1]) || null
+      return (
+        (acquirer ? acquirer.cancel(match[1]) : null) ||
+        state.mirror?.cancelProviderJob?.(match[1]) ||
+        null
+      )
     }
     if (req.method === 'POST' && path === '/v1/jobs/resume') {
       acquirer?.kick?.()
@@ -644,17 +805,21 @@ export function createApi (state) {
     }
     const plugMatch = req.method === 'POST' && path.match(/^\/v1\/plugins\/([^/]+)\/run$/)
     if (plugMatch) {
-      if (!state.mirror) throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
+      if (!state.mirror)
+        throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
       return state.mirror.run(decodeURIComponent(plugMatch[1]), await body(req))
     }
     if (req.method === 'POST' && path === '/v1/mirror') {
-      if (!state.mirror) throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
+      if (!state.mirror)
+        throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
       const { plugin = 'http-acquire', ...payload } = await body(req)
       return state.mirror.run(plugin, payload)
     }
-    const provMatch = req.method === 'POST' && path.match(/^\/v1\/providers\/([^/]+)\/(search|browse|mirror)$/)
+    const provMatch =
+      req.method === 'POST' && path.match(/^\/v1\/providers\/([^/]+)\/(search|browse|mirror)$/)
     if (provMatch) {
-      if (!state.mirror) throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
+      if (!state.mirror)
+        throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
       const name = decodeURIComponent(provMatch[1])
       const action = provMatch[2]
       const payload = await body(req)
@@ -665,19 +830,27 @@ export function createApi (state) {
 
     if (state.cast && path.startsWith('/v1/cast/')) {
       if (req.method === 'GET' && path === '/v1/cast/status') return state.cast.status()
-      if (req.method === 'POST' && path === '/v1/cast/pair') return state.cast.pairReceiver(await body(req))
+      if (req.method === 'POST' && path === '/v1/cast/pair')
+        return state.cast.pairReceiver(await body(req))
       const recDel = req.method === 'DELETE' && path.match(/^\/v1\/cast\/receivers\/([^/]+)$/)
       if (recDel) return state.cast.removeReceiver(decodeURIComponent(recDel[1]))
-      if (req.method === 'POST' && path === '/v1/cast/play') return state.cast.castPlay(await body(req))
-      if (req.method === 'POST' && path === '/v1/cast/control') return state.cast.castControl(await body(req))
-      if (req.method === 'POST' && path === '/v1/cast/stop') return state.cast.castStop(await body(req))
+      if (req.method === 'POST' && path === '/v1/cast/play')
+        return state.cast.castPlay(await body(req))
+      if (req.method === 'POST' && path === '/v1/cast/control')
+        return state.cast.castControl(await body(req))
+      if (req.method === 'POST' && path === '/v1/cast/stop')
+        return state.cast.castStop(await body(req))
     }
     if (state.chromecast && path.startsWith('/v1/chromecast/')) {
-      if (req.method === 'GET' && path === '/v1/chromecast/devices') return { devices: state.chromecast.devices() }
-      if (req.method === 'POST' && path === '/v1/chromecast/discover') return { devices: await state.chromecast.discover(await body(req)) }
+      if (req.method === 'GET' && path === '/v1/chromecast/devices')
+        return { devices: state.chromecast.devices() }
+      if (req.method === 'POST' && path === '/v1/chromecast/discover')
+        return { devices: await state.chromecast.discover(await body(req)) }
       if (req.method === 'GET' && path === '/v1/chromecast/status') return state.chromecast.status()
-      if (req.method === 'POST' && path === '/v1/chromecast/play') return state.chromecast.play(await body(req))
-      if (req.method === 'POST' && path === '/v1/chromecast/control') return state.chromecast.control(await body(req))
+      if (req.method === 'POST' && path === '/v1/chromecast/play')
+        return state.chromecast.play(await body(req))
+      if (req.method === 'POST' && path === '/v1/chromecast/control')
+        return state.chromecast.control(await body(req))
       if (req.method === 'POST' && path === '/v1/chromecast/stop') return state.chromecast.stop()
     }
     // Stremio v3 Addon endpoints: zero-account plug-and-play P2P streams for Stremio, Omni, and Fusion.
@@ -706,26 +879,37 @@ export function createApi (state) {
       }
       // Stremio requires a poster on every catalog item; /v1/poster checks P2P metadata before Cinemeta.
       const host = req.headers.host
-      if ((state.posterUrl || state.node?.meta) && host) for (const meta of seen.values()) meta.poster = `${reqProto(req)}://${host}/v1/poster/${meta.id}`
+      if ((state.posterUrl || state.node?.meta) && host)
+        for (const meta of seen.values())
+          meta.poster = `${reqProto(req)}://${host}/v1/poster/${meta.id}`
       return { metas: [...seen.values()] }
     }
     const streamMatch = req.method === 'GET' && path.match(/^\/stream\/[^/]+\/(.+)\.json$/)
     if (streamMatch) {
-      const entries = (node ? await node.search(stremioToPearId(streamMatch[1])) : []).map(e => viaApi(req, e))
+      const entries = (node ? await node.search(stremioToPearId(streamMatch[1])) : []).map((e) =>
+        viaApi(req, e)
+      )
       // Clients rank by resolution (MediaStorm puts an unknown one below every 480p source); release names say it.
       const resolutions = await Promise.all(entries.map(resolutionOf))
       return {
         streams: entries.map((e, i) => {
           // Release-name matchers read the episode from the title, as they do from other add-ons' release names.
           const ep = e.id.match(/:(s\d{2}e\d{2,3})$/)
-          const label = ep && !/\bS\d{2}E\d{2,3}\b/i.test(e.title) ? `${e.title} ${ep[1].toUpperCase()}` : e.title
+          const label =
+            ep && !/\bS\d{2}E\d{2,3}\b/i.test(e.title)
+              ? `${e.title} ${ep[1].toUpperCase()}`
+              : e.title
           const name = e.local ? 'PearTube (Local)' : `PearTube (${e.sourceKind})`
           return {
             name: resolutions[i] ? `${name}\n${resolutions[i]}` : name,
             title: `${label}\n${(e.size / 1048576).toFixed(1)} MB · ${e.source.slice(0, 8)}…`,
             url: e.streamUrl,
             // Plain http and mostly MKV: Stremio must route it through its streaming server rather than a web <video>.
-            behaviorHints: { bingeGroup: `peartube-${e.source.slice(0, 12)}`, notWebReady: true, videoSize: e.size }
+            behaviorHints: {
+              bingeGroup: `peartube-${e.source.slice(0, 12)}`,
+              notWebReady: true,
+              videoSize: e.size
+            }
           }
         })
       }
@@ -733,7 +917,7 @@ export function createApi (state) {
     return undefined
   }
 
-  async function handle (req, res) {
+  async function handle(req, res) {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, CORS)
       res.end()
@@ -741,33 +925,73 @@ export function createApi (state) {
     }
     const url = new URL(req.url, 'http://127.0.0.1')
     if (req.method === 'GET' && url.pathname === '/') {
-      res.writeHead(200, { ...CORS, ...ISOLATION, 'cache-control': 'no-cache', 'content-type': 'text/html; charset=utf-8' })
+      res.writeHead(200, {
+        ...CORS,
+        ...ISOLATION,
+        'cache-control': 'no-cache',
+        'content-type': 'text/html; charset=utf-8'
+      })
       res.end(page)
       return
     }
-    if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/v1/chromecast/receiver') {
+    if (
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      url.pathname === '/v1/chromecast/receiver'
+    ) {
       const buf = Buffer.from(RECEIVER_HTML, 'utf8')
-      res.writeHead(200, { ...CORS, 'content-type': 'text/html; charset=utf-8', 'accept-ranges': 'bytes', 'content-length': String(buf.byteLength), 'cache-control': 'no-store' })
+      res.writeHead(200, {
+        ...CORS,
+        'content-type': 'text/html; charset=utf-8',
+        'accept-ranges': 'bytes',
+        'content-length': String(buf.byteLength),
+        'cache-control': 'no-store'
+      })
       res.end(req.method === 'HEAD' ? undefined : buf)
       return
     }
-    if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/v1/chromecast/receiver.js') {
+    if (
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      url.pathname === '/v1/chromecast/receiver.js'
+    ) {
       const buf = Buffer.from(RECEIVER_JS, 'utf8')
-      res.writeHead(200, { ...CORS, 'content-type': 'text/javascript; charset=utf-8', 'accept-ranges': 'bytes', 'content-length': String(buf.byteLength), 'cache-control': 'no-store' })
+      res.writeHead(200, {
+        ...CORS,
+        'content-type': 'text/javascript; charset=utf-8',
+        'accept-ranges': 'bytes',
+        'content-length': String(buf.byteLength),
+        'cache-control': 'no-store'
+      })
       res.end(req.method === 'HEAD' ? undefined : buf)
       return
     }
-    if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/ca.crt' && state.tls?.ca) {
-      res.writeHead(200, { ...CORS, 'content-type': 'application/x-x509-ca-cert', 'content-disposition': 'attachment; filename="peartube-ca.crt"', 'content-length': String(state.tls.ca.byteLength) })
+    if (
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      url.pathname === '/ca.crt' &&
+      state.tls?.ca
+    ) {
+      res.writeHead(200, {
+        ...CORS,
+        'content-type': 'application/x-x509-ca-cert',
+        'content-disposition': 'attachment; filename="peartube-ca.crt"',
+        'content-length': String(state.tls.ca.byteLength)
+      })
       res.end(req.method === 'HEAD' ? undefined : state.tls.ca)
       return
     }
-    if ((req.method === 'GET' || req.method === 'HEAD') && (url.pathname === '/web/peartube_web.wasm' || url.pathname === '/web/player-worker.js')) {
+    if (
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      (url.pathname === '/web/peartube_web.wasm' || url.pathname === '/web/player-worker.js')
+    ) {
       const name = url.pathname.slice(5)
-      const acceptsGzip = name.endsWith('.wasm') && String(req.headers['accept-encoding'] || '').includes('gzip')
+      const acceptsGzip =
+        name.endsWith('.wasm') && String(req.headers['accept-encoding'] || '').includes('gzip')
       const gzAsset = acceptsGzip ? readWebAsset(name + '.gz') : null
       const asset = gzAsset || readWebAsset(name)
-      if (!asset) { res.writeHead(404, CORS); res.end('not found'); return }
+      if (!asset) {
+        res.writeHead(404, CORS)
+        res.end('not found')
+        return
+      }
       const { buf, etag } = asset
       if (req.headers['if-none-match'] === etag) {
         res.writeHead(304, { ...CORS, ...ISOLATION, etag, 'cache-control': 'no-cache' })
@@ -775,13 +999,25 @@ export function createApi (state) {
         return
       }
       const mime = name.endsWith('.wasm') ? 'application/wasm' : 'text/javascript; charset=utf-8'
-      const headers = { ...CORS, ...ISOLATION, 'content-type': mime, 'content-length': String(buf.byteLength), 'cache-control': 'no-cache', vary: 'accept-encoding', etag }
+      const headers = {
+        ...CORS,
+        ...ISOLATION,
+        'content-type': mime,
+        'content-length': String(buf.byteLength),
+        'cache-control': 'no-cache',
+        vary: 'accept-encoding',
+        etag
+      }
       if (gzAsset) headers['content-encoding'] = 'gzip'
       res.writeHead(200, headers)
       res.end(req.method === 'HEAD' ? undefined : buf)
       return
     }
-    if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/v1/blob' && state.node?.blobServer) {
+    if (
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      url.pathname === '/v1/blob' &&
+      state.node?.blobServer
+    ) {
       // Same-origin path to the node's hypercore-blob-server for the web player and direct file downloads.
       const dlTitle = url.searchParams.get('download')
       const upUrl = new URL(url.href)
@@ -790,7 +1026,13 @@ export function createApi (state) {
       if (dlTitle !== null) {
         let fmt = downloadFormats.get(upUrl.search)
         if (!fmt) {
-          const head = await readStream(blobHost(), state.node.blobServer.port, upUrl.search, 0, 255).catch(() => null)
+          const head = await readStream(
+            blobHost(),
+            state.node.blobServer.port,
+            upUrl.search,
+            0,
+            255
+          ).catch(() => null)
           fmt = sniffDownloadFormat(head)
           if (head && head.length >= 4) {
             if (downloadFormats.size >= 512) downloadFormats.clear()
@@ -801,36 +1043,56 @@ export function createApi (state) {
       }
       if (res.destroyed) return
       const headers = req.headers.range ? { range: req.headers.range } : {}
-      const up = httpRequest({ host: blobHost(), port: state.node.blobServer.port, path: '/' + upUrl.search, method: req.method, headers }, upRes => {
-        const out = { ...CORS }
-        for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
-          if (upRes.headers[h] !== undefined) out[h] = upRes.headers[h]
+      const up = httpRequest(
+        {
+          host: blobHost(),
+          port: state.node.blobServer.port,
+          path: '/' + upUrl.search,
+          method: req.method,
+          headers
+        },
+        (upRes) => {
+          const out = { ...CORS }
+          for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+            if (upRes.headers[h] !== undefined) out[h] = upRes.headers[h]
+          }
+          if (dlMeta) {
+            out['content-type'] = dlMeta.mime
+            out['content-disposition'] = dlMeta.disposition
+          }
+          res.writeHead(upRes.statusCode || 502, out)
+          // A player that drops a Range read closes `res` first; if upstream aborts mid-body (`clearCache`), tear `res` down too so it never hangs.
+          upRes.once('error', () => res.destroy())
+          upRes.once('close', () => {
+            if (!upRes.complete && !res.writableEnded && !res.destroyed) res.destroy()
+          })
+          upRes.pipe(res)
         }
-        if (dlMeta) {
-          out['content-type'] = dlMeta.mime
-          out['content-disposition'] = dlMeta.disposition
-        }
-        res.writeHead(upRes.statusCode || 502, out)
-        // A player that drops a Range read closes `res` first; if upstream aborts mid-body (`clearCache`), tear `res` down too so it never hangs.
-        upRes.once('error', () => res.destroy())
-        upRes.once('close', () => { if (!upRes.complete && !res.writableEnded && !res.destroyed) res.destroy() })
-        upRes.pipe(res)
-      })
+      )
       up.once('error', () => {
-        if (!res.headersSent) { res.writeHead(502, CORS); res.end() }
-        else if (!res.destroyed) res.destroy()
+        if (!res.headersSent) {
+          res.writeHead(502, CORS)
+          res.end()
+        } else if (!res.destroyed) res.destroy()
       })
       res.once('close', () => up.destroy())
       up.end()
       return
     }
-    const extStreamMatch = (req.method === 'GET' || req.method === 'HEAD') && url.pathname.match(/^\/v1\/external\/stream\/([0-9a-f]{48})$/)
+    const extStreamMatch =
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      url.pathname.match(/^\/v1\/external\/stream\/([0-9a-f]{48})$/)
     if (extStreamMatch && state.external) {
       await state.external.proxyStream(extStreamMatch[1], req, res, CORS)
       return
     }
     if (req.method === 'GET' && url.pathname === '/v1/events') {
-      res.writeHead(200, { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
+      res.writeHead(200, {
+        ...CORS,
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive'
+      })
       res.write(': connected\n\n')
       sse.add(res)
       req.once('close', () => sse.delete(res))
@@ -839,17 +1101,22 @@ export function createApi (state) {
     if (await handleArtRequest(req, res, url, state, CORS)) return
     if (await handleLegacyArtRequest(req, res, url, state, CORS)) return
     if (req.method === 'GET' && url.pathname === '/v1/playlist.m3u') {
-      const entries = state.node ? (await state.node.search()).map(e => viaApi(req, e)) : []
+      const entries = state.node ? (await state.node.search()).map((e) => viaApi(req, e)) : []
       const lines = ['#EXTM3U']
       for (const e of entries) {
         const safeTitle = e.title.replace(/[\r\n,]/g, ' ')
-        lines.push(`#EXTINF:-1 tvg-id="${e.id}" group-title="${e.sourceKind}:${e.source.slice(0, 8)}",${safeTitle} (${e.id})`, e.streamUrl)
+        lines.push(
+          `#EXTINF:-1 tvg-id="${e.id}" group-title="${e.sourceKind}:${e.source.slice(0, 8)}",${safeTitle} (${e.id})`,
+          e.streamUrl
+        )
       }
       res.writeHead(200, { ...CORS, 'content-type': 'audio/x-mpegurl; charset=utf-8' })
       res.end(lines.join('\n') + '\n')
       return
     }
-    const discoverStreamMatch = (req.method === 'GET' || req.method === 'HEAD') && url.pathname.match(/^\/v1\/discover\/stream\/([0-9a-f]{48})$/)
+    const discoverStreamMatch =
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      url.pathname.match(/^\/v1\/discover\/stream\/([0-9a-f]{48})$/)
     if (discoverStreamMatch) {
       if (!state.discover?.serveStream) {
         res.writeHead(404, { ...CORS, 'content-type': 'application/json' })
@@ -859,7 +1126,9 @@ export function createApi (state) {
       await state.discover.serveStream(discoverStreamMatch[1], req, res, CORS)
       return
     }
-    const discoverSubMatch = (req.method === 'GET' || req.method === 'HEAD') && url.pathname.match(/^\/v1\/discover\/sub\/([0-9a-f]{48})$/)
+    const discoverSubMatch =
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      url.pathname.match(/^\/v1\/discover\/sub\/([0-9a-f]{48})$/)
     if (discoverSubMatch) {
       if (!state.discover?.serveSubtitle) {
         res.writeHead(404, CORS)
@@ -869,7 +1138,8 @@ export function createApi (state) {
       await state.discover.serveSubtitle(discoverSubMatch[1], req, res, CORS)
       return
     }
-    const discoverThumbMatch = req.method === 'GET' && url.pathname.match(/^\/v1\/discover\/thumb\/([0-9a-f]{20})$/)
+    const discoverThumbMatch =
+      req.method === 'GET' && url.pathname.match(/^\/v1\/discover\/thumb\/([0-9a-f]{20})$/)
     if (discoverThumbMatch) {
       let thumb = null
       try {
@@ -880,13 +1150,25 @@ export function createApi (state) {
         res.end(JSON.stringify({ error: err.message }))
         return
       }
-      res.writeHead(thumb ? 200 : 204, thumb ? { ...CORP, 'content-type': thumb.type, 'content-length': String(thumb.bytes.byteLength), 'cache-control': 'private, max-age=86400' } : CORP)
+      res.writeHead(
+        thumb ? 200 : 204,
+        thumb
+          ? {
+              ...CORP,
+              'content-type': thumb.type,
+              'content-length': String(thumb.bytes.byteLength),
+              'cache-control': 'private, max-age=86400'
+            }
+          : CORP
+      )
       res.end(thumb ? thumb.bytes : undefined)
       return
     }
     // A source result's picture, through the relay: the owner's browser never asks the source's image host. 204 when
     // there is none, so a missing picture is not a console error.
-    const thumbMatch = req.method === 'GET' && url.pathname.match(/^\/v1\/providers\/([a-z0-9-]+)\/thumb\/([\w-]{1,64})$/)
+    const thumbMatch =
+      req.method === 'GET' &&
+      url.pathname.match(/^\/v1\/providers\/([a-z0-9-]+)\/thumb\/([\w-]{1,64})$/)
     if (thumbMatch) {
       let thumb = null
       try {
@@ -897,7 +1179,17 @@ export function createApi (state) {
         res.end(JSON.stringify({ error: err.message }))
         return
       }
-      res.writeHead(thumb ? 200 : 204, thumb ? { ...CORP, 'content-type': thumb.type, 'content-length': String(thumb.bytes.byteLength), 'cache-control': 'private, max-age=86400' } : CORP)
+      res.writeHead(
+        thumb ? 200 : 204,
+        thumb
+          ? {
+              ...CORP,
+              'content-type': thumb.type,
+              'content-length': String(thumb.bytes.byteLength),
+              'cache-control': 'private, max-age=86400'
+            }
+          : CORP
+      )
       res.end(thumb ? thumb.bytes : undefined)
       return
     }
@@ -909,24 +1201,43 @@ export function createApi (state) {
         if (res.destroyed || res.writableEnded) return
         if (!streaming) {
           streaming = true
-          res.writeHead(200, { ...CORP, 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+          res.writeHead(200, {
+            ...CORP,
+            'content-type': 'text/event-stream',
+            'cache-control': 'no-cache'
+          })
         }
         res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
       }
       try {
         requireOwner(req)
-        if (!state.mirror) throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
+        if (!state.mirror)
+          throw Object.assign(new Error('Mirror host unavailable on read-only peer'), {
+            status: 404
+          })
         const { stream = false, ...query } = await body(req)
-        const all = await state.mirror.searchSources(query, stream ? part => frame('source', part) : null)
+        const all = await state.mirror.searchSources(
+          query,
+          stream ? (part) => frame('source', part) : null
+        )
         if (stream) {
-          frame('done', { query: all.query, sources: all.sources, bySource: all.bySource, truncated: all.truncated, errors: all.errors })
+          frame('done', {
+            query: all.query,
+            sources: all.sources,
+            bySource: all.bySource,
+            truncated: all.truncated,
+            errors: all.errors
+          })
           res.end()
         } else {
           res.writeHead(200, { ...CORP, 'content-type': 'application/json' })
           res.end(JSON.stringify(all))
         }
       } catch (err) {
-        if (streaming) { if (!res.destroyed) res.end(); return }
+        if (streaming) {
+          if (!res.destroyed) res.end()
+          return
+        }
         res.writeHead(err.status || 400, { ...CORP, 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: err.message }))
       }
@@ -936,7 +1247,10 @@ export function createApi (state) {
     let payload
     try {
       payload = await route(req, url)
-      if (payload === undefined || payload === null) { status = 404; payload = { error: 'not found' } }
+      if (payload === undefined || payload === null) {
+        status = 404
+        payload = { error: 'not found' }
+      }
     } catch (err) {
       status = err.status || 400
       payload = {
@@ -957,8 +1271,15 @@ export function createApi (state) {
   srv.notify = (event = 'update') => {
     const frame = `data: ${JSON.stringify({ event })}\n\n`
     for (const res of sse) {
-      if (res.destroyed || res.writableEnded) { sse.delete(res); continue }
-      try { res.write(frame) } catch { sse.delete(res) }
+      if (res.destroyed || res.writableEnded) {
+        sse.delete(res)
+        continue
+      }
+      try {
+        res.write(frame)
+      } catch {
+        sse.delete(res)
+      }
     }
   }
   srv.once('close', () => {
@@ -971,16 +1292,23 @@ export function createApi (state) {
 // Removing entries is the owner's one destructive action, and it is shared by three call shapes (`key`,
 // `seriesKey`, a list of `ids`, or a list of whole announce `keys`). Exported so a test can drive the real code
 // rather than a copy of it.
-export async function removeEntries (node, state, srv, body) {
+export async function removeEntries(node, state, srv, body) {
   const n = node
   const { key, seriesKey, ids, keys } = body || {}
-  const clean = s => (typeof s === 'string' ? s.trim() : '')
+  const clean = (s) => (typeof s === 'string' ? s.trim() : '')
   const idList = Array.isArray(ids) ? ids.map(clean).filter(Boolean).slice(0, 2000) : []
   const keyList = Array.isArray(keys) ? keys.map(clean).filter(Boolean).slice(0, 2000) : []
-  if (!clean(key) && !clean(seriesKey) && !idList.length && !keyList.length) throw Object.assign(new Error('key, seriesKey, ids or keys is required'), { status: 400 })
+  if (!clean(key) && !clean(seriesKey) && !idList.length && !keyList.length)
+    throw Object.assign(new Error('key, seriesKey, ids or keys is required'), { status: 400 })
   const own = n.status().channel
   const rows = await n.search(null)
-  const picked = rows.filter(r => r.key === clean(key) || (clean(seriesKey) && r.seriesKey === clean(seriesKey).toLowerCase()) || idList.includes(r.id) || keyList.includes(r.key))
+  const picked = rows.filter(
+    (r) =>
+      r.key === clean(key) ||
+      (clean(seriesKey) && r.seriesKey === clean(seriesKey).toLowerCase()) ||
+      idList.includes(r.id) ||
+      keyList.includes(r.key)
+  )
   // A key the listing does not show (a duplicate announce, or one written before it) is still removed as asked.
   if (clean(key) && !picked.length) {
     await n.remove(clean(key))
@@ -990,11 +1318,15 @@ export async function removeEntries (node, state, srv, body) {
   // A key the listing collapses away — a sibling announce for the same id+sha256, which `catalog.search` dedupes
   // to one record per file — is still removed when the caller names it. Without this, a merged album's delete
   // leaves such an announce behind and the tile regroups from it: the resurrection `keys` exists to prevent.
-  const unseen = keyList.filter(k => !picked.some(r => r.key === k))
-  const notRemoved = picked.filter(r => r.source !== own).map(r => ({ key: r.key, id: r.id, reason: 'Published by another channel' }))
+  const unseen = keyList.filter((k) => !picked.some((r) => r.key === k))
+  const notRemoved = picked
+    .filter((r) => r.source !== own)
+    .map((r) => ({ key: r.key, id: r.id, reason: 'Published by another channel' }))
   // Keyed by id+sha256, so one release's copy of a track is removed without taking a sibling release's copy of a
   // different file that happens to carry the same id.
-  const files = new Map(picked.filter(r => r.source === own).map(r => [`${r.id}/${r.sha256}`, r]))
+  const files = new Map(
+    picked.filter((r) => r.source === own).map((r) => [`${r.id}/${r.sha256}`, r])
+  )
   const removed = []
   // Every announce actually removed, one row each, so the count the caller reports is the count we did. A file
   // held under two of this channel's announces is two removals, and the toast must not say one.
@@ -1003,7 +1335,9 @@ export async function removeEntries (node, state, srv, body) {
   // here; the caller's own `keys` is what reaches those, below. The second pass exists only to catch the window
   // where a just-removed announce is still visible in the listing.
   for (let pass = 0; pass < 4 && files.size; pass++) {
-    const left = (pass ? await n.search(null) : picked).filter(r => r.source === own && files.has(`${r.id}/${r.sha256}`) && !removedKeys.has(r.key))
+    const left = (pass ? await n.search(null) : picked).filter(
+      (r) => r.source === own && files.has(`${r.id}/${r.sha256}`) && !removedKeys.has(r.key)
+    )
     if (!left.length) break
     for (const r of left) {
       try {
@@ -1030,5 +1364,5 @@ export async function removeEntries (node, state, srv, body) {
   const fate = state.mirror?.forgetImported ? await state.mirror.forgetImported(removed) : new Map()
   for (const r of removed) r.file = fate.get(`${r.id}/${r.sha256}`) || null
   srv.notify('update')
-  return { removed, notRemoved, filesDeleted: removed.filter(r => r.file === 'deleted').length }
+  return { removed, notRemoved, filesDeleted: removed.filter((r) => r.file === 'deleted').length }
 }

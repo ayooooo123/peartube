@@ -21,7 +21,7 @@ const SAFE_DATA_ART_MIMES = new Set([
   'image/vnd.microsoft.icon'
 ])
 
-function hasValidBase64Shape (b64) {
+function hasValidBase64Shape(b64) {
   let dataLen = 0
   let padLen = 0
   for (let i = 0; i < b64.length; i++) {
@@ -34,10 +34,14 @@ function hasValidBase64Shape (b64) {
     if (padLen > 0) return false
     dataLen++
   }
-  return dataLen >= 2 && dataLen % 4 !== 1 && (padLen === 0 || (padLen <= 2 && (dataLen + padLen) % 4 === 0))
+  return (
+    dataLen >= 2 &&
+    dataLen % 4 !== 1 &&
+    (padLen === 0 || (padLen <= 2 && (dataLen + padLen) % 4 === 0))
+  )
 }
 
-function parseSafeDataImage (art) {
+function parseSafeDataImage(art) {
   if (typeof art !== 'string' || art.slice(0, 5).toLowerCase() !== 'data:') return null
   const comma = art.indexOf(',', 5)
   if (comma < 0) return null
@@ -56,7 +60,7 @@ function parseSafeDataImage (art) {
   return { mime, body }
 }
 
-function decodePart (raw, label) {
+function decodePart(raw, label) {
   try {
     return decodeURIComponent(raw)
   } catch (err) {
@@ -65,7 +69,7 @@ function decodePart (raw, label) {
   }
 }
 
-export function serializeCard (card, source = undefined) {
+export function serializeCard(card, source = undefined) {
   if (!card) return null
   return {
     ...card,
@@ -76,7 +80,7 @@ export function serializeCard (card, source = undefined) {
   }
 }
 
-export function serializeDetail (detail, source = undefined) {
+export function serializeDetail(detail, source = undefined) {
   if (!detail) return null
   return {
     ...detail,
@@ -85,13 +89,13 @@ export function serializeDetail (detail, source = undefined) {
   }
 }
 
-export function isClearnetMetaBlocked (state) {
+export function isClearnetMetaBlocked(state) {
   if (state?.node?.privateRouting) return true
   if (state?.node?.meta?.isP2pOnly) return Boolean(state.node.meta.isP2pOnly())
   return Boolean(state?.p2pOnlyMetadata?.())
 }
 
-export async function handleArtRequest (req, res, url, state, cors) {
+export async function handleArtRequest(req, res, url, state, cors) {
   if (req.method !== 'GET' && req.method !== 'HEAD') return false
   const match = url.pathname.match(ART_HASH_PATH)
   if (!match) return false
@@ -126,7 +130,7 @@ export async function handleArtRequest (req, res, url, state, cors) {
   return true
 }
 
-export async function handleLegacyArtRequest (req, res, url, state, cors) {
+export async function handleLegacyArtRequest(req, res, url, state, cors) {
   if (req.method !== 'GET') return false
   const match = url.pathname.match(LEGACY_ART_PATH)
   if (!match) return false
@@ -154,7 +158,11 @@ export async function handleLegacyArtRequest (req, res, url, state, cors) {
   }
   if (kind === 'backdrop' && !hash) hash = card?.posterHash || ''
   if (hash && HEX64_LOWER.test(hash)) {
-    res.writeHead(302, { ...cors, location: `/v1/art/${hash}`, 'cache-control': 'public, max-age=86400' })
+    res.writeHead(302, {
+      ...cors,
+      location: `/v1/art/${hash}`,
+      'cache-control': 'public, max-age=86400'
+    })
     res.end()
     return true
   }
@@ -187,14 +195,15 @@ export async function handleLegacyArtRequest (req, res, url, state, cors) {
     res.end(parsedData.body)
     return true
   }
-  const canRedirect = typeof art === 'string' && /^https?:\/\//i.test(art) && !/[\x00-\x1f\x7f-\uffff]/.test(art)
+  const canRedirect =
+    typeof art === 'string' && /^https?:\/\//i.test(art) && !/[\x00-\x1f\x7f-\uffff]/.test(art)
   const headers = canRedirect ? { ...cors, location: art, 'cache-control': 'max-age=86400' } : cors
   res.writeHead(canRedirect ? 302 : missingStatus, headers)
   res.end()
   return true
 }
 
-async function postMetaSources (req, state, { body, requireNode, srv }) {
+async function postMetaSources(req, state, { body, requireNode, srv }) {
   const n = requireNode(state.node)
   if (!n.meta) throw Object.assign(new Error('Metadata subsystem unavailable'), { status: 503 })
   const payload = await body(req)
@@ -202,7 +211,9 @@ async function postMetaSources (req, state, { body, requireNode, srv }) {
   const hasP2p = typeof payload?.p2pOnlyMetadata === 'boolean'
   const hasSeed = typeof payload?.seedFullMetadata === 'boolean'
   if (!hasSource && !hasP2p && !hasSeed) {
-    throw Object.assign(new Error('uri, key, p2pOnlyMetadata, or seedFullMetadata is required'), { status: 400 })
+    throw Object.assign(new Error('uri, key, p2pOnlyMetadata, or seedFullMetadata is required'), {
+      status: 400
+    })
   }
   let source = null
   if (hasSource) {
@@ -220,7 +231,11 @@ async function postMetaSources (req, state, { body, requireNode, srv }) {
     const patch = {}
     if (hasP2p) patch.p2pOnlyMetadata = payload.p2pOnlyMetadata
     if (hasSeed) patch.seedFullMetadata = payload.seedFullMetadata
-    try { state.settings.update(patch) } catch (err) { void err }
+    try {
+      state.settings.update(patch)
+    } catch (err) {
+      void err
+    }
   }
   srv.notify('update')
   return {
@@ -234,7 +249,7 @@ async function postMetaSources (req, state, { body, requireNode, srv }) {
 
 const MAX_META_CACHE_BODY = 512 * 1024
 
-function decodeOptArtBase64 (raw, label) {
+function decodeOptArtBase64(raw, label) {
   if (raw === undefined || raw === null || raw === '') return null
   if (typeof raw !== 'string' || !/^[A-Za-z0-9+/=\r\n]+$/.test(raw) || !hasValidBase64Shape(raw)) {
     throw Object.assign(new Error(`Invalid ${label}`), { status: 400 })
@@ -244,15 +259,18 @@ function decodeOptArtBase64 (raw, label) {
   return buf
 }
 
-async function postMetaCache (req, state, { body, requireNode }) {
+async function postMetaCache(req, state, { body, requireNode }) {
   const n = requireNode(state.node)
-  if (!n.meta?.cacheLocal) throw Object.assign(new Error('Metadata subsystem unavailable'), { status: 503 })
+  if (!n.meta?.cacheLocal)
+    throw Object.assign(new Error('Metadata subsystem unavailable'), { status: 503 })
   const payload = await body(req, MAX_META_CACHE_BODY)
   const posterBytes = decodeOptArtBase64(payload?.posterBase64, 'posterBase64')
   const backdropBytes = decodeOptArtBase64(payload?.backdropBase64, 'backdropBase64')
   const hasTitle = typeof payload?.title === 'string' && payload.title.trim().length > 0
   if (!posterBytes && !backdropBytes && !hasTitle) {
-    throw Object.assign(new Error('posterBase64, backdropBase64, or title is required'), { status: 400 })
+    throw Object.assign(new Error('posterBase64, backdropBase64, or title is required'), {
+      status: 400
+    })
   }
   const res = n.meta.cacheLocal({
     id: payload?.id,
@@ -276,7 +294,7 @@ async function postMetaCache (req, state, { body, requireNode }) {
   }
 }
 
-export async function handleMetaApiRoute (req, url, state, { body, requireNode, srv }) {
+export async function handleMetaApiRoute(req, url, state, { body, requireNode, srv }) {
   const path = url.pathname
   if (!path.startsWith('/v1/meta/')) return undefined
   const meta = state.node?.meta
@@ -310,10 +328,11 @@ export async function handleMetaApiRoute (req, url, state, { body, requireNode, 
     const kind = (url.searchParams.get('kind') || '').trim().toLowerCase()
     const q = url.searchParams.get('q') || ''
     const rawLimit = Number(url.searchParams.get('limit'))
-    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 64) : 20
+    const limit =
+      Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 64) : 20
     const raw = meta?.searchIndex ? await meta.searchIndex(kind, q, { limit }) : []
-    const list = Array.isArray(raw) ? raw : (raw?.hits || [])
-    const hits = list.map(h => ({
+    const list = Array.isArray(raw) ? raw : raw?.hits || []
+    const hits = list.map((h) => ({
       ...h,
       thumbHash: h.thumbHash?.byteLength ? b4a.toString(h.thumbHash, 'base64') : '',
       posterUrl: h.posterHash ? `/v1/art/${h.posterHash}` : null
@@ -343,7 +362,7 @@ export async function handleMetaApiRoute (req, url, state, { body, requireNode, 
     if (!list) return null
     return {
       ...list,
-      cards: (list.cards || []).map(c => serializeCard(c, c.source ?? list.source ?? null)),
+      cards: (list.cards || []).map((c) => serializeCard(c, c.source ?? list.source ?? null)),
       source: list.source ?? null
     }
   }

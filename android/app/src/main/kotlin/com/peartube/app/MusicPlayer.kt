@@ -934,6 +934,20 @@ class MusicPlayerController(
         }
     }
 
+    /** Ensures infinite radio autoplay is active without toggling it off when already enabled. */
+    fun ensureAutoplayEnabled(refillNow: Boolean = true) {
+        val cur = _state.value
+        val next = if (cur.autoplay) cur else cur.copy(autoplay = true, updatedAt = System.currentTimeMillis())
+        if (!cur.autoplay) {
+            _state.value = next
+            persist(next)
+        }
+        if (refillNow && next.hasQueue) {
+            lastAutoplaySeedKey = null
+            maybeRefillAutoplay(force = true)
+        }
+    }
+
     fun removeFromQueue(orderIndex: Int) {
         val step = MusicQueue.removeFromQueue(_state.value, orderIndex)
         _state.value = step.state

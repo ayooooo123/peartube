@@ -1722,6 +1722,10 @@ fun MusicPlayerFullScreen(
             details = audioDetails,
             saveState = saveState,
             onDismiss = { showTrackInfo = false },
+            onStartRadio = {
+                showTrackInfo = false
+                model.startSongRadio(track)
+            },
             onSaveToLibrary = {
                 showTrackInfo = false
                 model.saveStreamingTrackToLibrary(track)
@@ -1768,6 +1772,7 @@ private fun TrackInfoSheet(
     details: TrackAudioDetails,
     saveState: StreamSaveState,
     onDismiss: () -> Unit,
+    onStartRadio: () -> Unit,
     onSaveToLibrary: () -> Unit,
     onOpenAlbum: () -> Unit,
     onOpenArtist: () -> Unit,
@@ -1876,6 +1881,12 @@ private fun TrackInfoSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                TrackInfoActionChip(
+                    label = "Start Radio",
+                    icon = RadioIcon,
+                    primary = false,
+                    onClick = onStartRadio,
+                )
                 if (track.isExternalStream) {
                     when (saveState) {
                         StreamSaveState.Saved -> TrackInfoActionChip(

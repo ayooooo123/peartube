@@ -243,6 +243,9 @@ data class YtmArtistPage(
     val albumsBrowseParams: String = "",
     val singlesBrowseId: String = "",
     val singlesBrowseParams: String = "",
+    val radioPlaylistId: String = "",
+    val radioParams: String = "",
+    val radioVideoId: String = "",
 )
 
 data class YtmAlbumPage(
@@ -1582,7 +1585,7 @@ object ExternalDiscoveryApi {
 
     /**
      * Fetches YouTube Music's curated RDAMVM Up Next radio queue for infinite playback (matching RiPlay/RiMusic).
-     * Resolves a seed videoId from artist+title when the currently playing track is a local library file.
+     * Resolves a pure ATV seed videoId from artist+title when the currently playing track is a local library file.
      */
     suspend fun fetchRadioNext(
         seedVideoId: String?,
@@ -1595,12 +1598,15 @@ object ExternalDiscoveryApi {
         val seedId = seedVideoId?.trim()?.takeIf { it.length == 11 } ?: run {
             val baseQuery = listOf(artist.trim(), title.trim()).filter { it.isNotEmpty() }.joinToString(" ")
             if (baseQuery.length < 2) return@withContext emptyList()
-            val candidates = discoverYouTubeVideos("$baseQuery official audio").ifEmpty {
-                discoverYouTubeVideos(baseQuery)
+            val ytmSeed = searchYouTubeMusic(baseQuery).songs.firstOrNull { it.videoId.length == 11 }?.videoId
+            ytmSeed ?: run {
+                val candidates = discoverYouTubeVideos("$baseQuery official audio").ifEmpty {
+                    discoverYouTubeVideos(baseQuery)
+                }
+                val pick = candidates.firstOrNull { (parseDurationTextSeconds(it.durationText) ?: 0) in 60..900 }
+                    ?: candidates.firstOrNull()
+                pick?.videoId?.trim().orEmpty()
             }
-            val pick = candidates.firstOrNull { (parseDurationTextSeconds(it.durationText) ?: 0) in 60..900 }
-                ?: candidates.firstOrNull()
-            pick?.videoId?.trim().orEmpty()
         }
         if (seedId.length != 11) return@withContext emptyList()
 
@@ -1610,27 +1616,8 @@ object ExternalDiscoveryApi {
                 .put("videoId", seedId)
                 .put("playlistId", "RDAMVM$seedId")
                 .put("isAudioOnly", true)
-                .put(
-                    "context",
-                    JSONObject().put(
-                        "client",
-                        JSONObject()
-                            .put("clientName", "WEB_REMIX")
-                            .put("clientVersion", "1.20250301.01.00")
-                            .put("hl", "en")
-                            .put("gl", "US"),
-                    ),
-                )
-            val body = httpPostText(
-                url = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false",
-                body = payload.toString(),
-                headers = mapOf(
-                    "Content-Type" to "application/json",
-                    "User-Agent" to USER_AGENT,
-                    "Origin" to "https://music.youtube.com",
-                ),
-            ) ?: return@withContext emptyList()
-            val parsed = parseYouTubeRadioNext(body, excludeVideoIds = setOf(seedId), limit = 30)
+            val body = ytmPost("next", payload) ?: return@withContext emptyList()
+            val parsed = parseYouTubeRadioNext(body, excludeVideoIds = setOf(seedId), limit = 40)
             if (parsed.isNotEmpty()) {
                 radioNextCache[seedId] = System.currentTimeMillis() to parsed
             }
@@ -1638,6 +1625,39 @@ object ExternalDiscoveryApi {
         }
         val excluded = excludeVideoIds + seedId
         rawList.filter { it.videoId !in excluded }.take(limit)
+    }
+
+    /**
+     * Fetches YouTube Music's official Artist Radio station (`RDEM...` / `RDAMPL...` from `startRadioButton`).
+     */
+    suspend fun fetchPlaylistRadio(
+        playlistId: String,
+        params: String = "",
+        seedVideoId: String = "",
+        excludeVideoIds: Set<String> = emptySet(),
+        limit: Int = 35,
+    ): List<RadioTrackSuggestion> = withContext(Dispatchers.IO) {
+        if (failClosedMeta) return@withContext emptyList()
+        val pid = playlistId.trim()
+        if (pid.isEmpty()) return@withContext emptyList()
+        val cacheKey = "pl:$pid|${params.trim()}"
+        val now = System.currentTimeMillis()
+        val rawList = radioNextCache[cacheKey]?.takeIf { now - it.first < RADIO_NEXT_TTL_MS }?.second ?: run {
+            val payload = JSONObject()
+                .put("playlistId", pid)
+                .put("isAudioOnly", true)
+                .apply {
+                    if (params.isNotBlank()) put("params", params.trim())
+                    if (seedVideoId.trim().length == 11) put("videoId", seedVideoId.trim())
+                }
+            val body = ytmPost("next", payload) ?: return@withContext emptyList()
+            val parsed = parseYouTubeRadioNext(body, excludeVideoIds = emptySet(), limit = 50)
+            if (parsed.isNotEmpty()) {
+                radioNextCache[cacheKey] = System.currentTimeMillis() to parsed
+            }
+            parsed
+        }
+        rawList.filter { it.videoId !in excludeVideoIds }.take(limit)
     }
 
     internal fun parseYouTubeRadioNext(
@@ -2964,6 +2984,13 @@ object ExternalDiscoveryApi {
             val listeners = readYtText(immersive?.optJSONObject("monthlyListenerCount")).trim()
                 .ifBlank { readYtText(immersive?.optJSONObject("subscriptionButton")?.optJSONObject("subscribeButtonRenderer")?.optJSONObject("longSubscriberCountText")).trim() }
             val description = readYtText(immersive?.optJSONObject("description")).trim()
+            val radioWatch = (immersive?.optJSONObject("startRadioButton") ?: visual?.optJSONObject("startRadioButton"))
+                ?.optJSONObject("buttonRenderer")
+                ?.optJSONObject("navigationEndpoint")
+                ?.optJSONObject("watchEndpoint")
+            val radioPlaylistId = radioWatch?.optString("playlistId").orEmpty().trim()
+            val radioParams = radioWatch?.optString("params").orEmpty().trim()
+            val radioVideoId = radioWatch?.optString("videoId").orEmpty().trim()
             val artUrl = upsizeYtmThumb(
                 lastThumbnailUrl(
                     hdr?.optJSONObject("thumbnail")
@@ -3135,6 +3162,9 @@ object ExternalDiscoveryApi {
                 albumsBrowseParams = albumsBrowseParams,
                 singlesBrowseId = singlesBrowseId,
                 singlesBrowseParams = singlesBrowseParams,
+                radioPlaylistId = radioPlaylistId,
+                radioParams = radioParams,
+                radioVideoId = radioVideoId,
             )
         } catch (e: Exception) {
             if (e is CancellationException) throw e

@@ -8,6 +8,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -79,6 +81,7 @@ import kotlinx.coroutines.coroutineScope
 /**
  * RiPlay-style Artist Page backed by live YouTube Music discography + unified PearTube library shelf.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ExternalArtistDetailScreen(
     model: AppModel,
@@ -114,14 +117,27 @@ fun ExternalArtistDetailScreen(
             artistName = initialName,
         )
         page = loaded
-        allSongs = loaded?.topSongs.orEmpty()
+        val resolvedName = loaded?.name?.ifBlank { initialName } ?: initialName
+        fun dedupCanonicalSongs(raw: List<YtmSongItem>): List<YtmSongItem> {
+            val seenIds = HashSet<String>(raw.size)
+            val seenVids = HashSet<String>(raw.size)
+            val out = ArrayList<YtmSongItem>(raw.size)
+            for (s in raw) {
+                val artist = s.artist.ifBlank { resolvedName }
+                val cid = canonicalSongId(s.title, artist, externalVideoId = s.videoId)
+                if (seenVids.add(s.videoId) && (cid.isEmpty() || seenIds.add(cid))) {
+                    out.add(s)
+                }
+            }
+            return out
+        }
+        allSongs = dedupCanonicalSongs(loaded?.topSongs.orEmpty())
         allAlbums = loaded?.albums.orEmpty()
         allSingles = loaded?.singles.orEmpty()
         loading = false
         failed = loaded == null
 
         if (loaded != null) {
-            val resolvedName = loaded.name.ifBlank { initialName }
             val hasExtra = loaded.songsBrowseId.isNotBlank() ||
                 loaded.albumsBrowseId.isNotBlank() ||
                 loaded.singlesBrowseId.isNotBlank()
@@ -165,12 +181,7 @@ fun ExternalArtistDetailScreen(
                     Triple(sDef.await(), aDef.await(), gDef.await())
                 }
                 if (fullSongs.isNotEmpty()) {
-                    val seen = HashSet<String>()
-                    val merged = ArrayList<YtmSongItem>(loaded.topSongs.size + fullSongs.size)
-                    for (s in loaded.topSongs + fullSongs) {
-                        if (seen.add(s.videoId)) merged.add(s)
-                    }
-                    allSongs = merged
+                    allSongs = dedupCanonicalSongs(loaded.topSongs + fullSongs)
                 }
                 if (fullAlbums.isNotEmpty()) {
                     val seen = HashSet<String>()
@@ -309,10 +320,10 @@ fun ExternalArtistDetailScreen(
                         )
                     }
                     Spacer(Modifier.height(16.dp))
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         ExplorePrimaryPill(
                             label = "Play",
@@ -330,12 +341,28 @@ fun ExternalArtistDetailScreen(
                                 model.playYtmSongList(allSongs, startIndex = -1, sourceLabel = displayName, shuffleOn = true)
                             },
                         )
+                        ExploreSecondaryPill(
+                            label = "Radio",
+                            icon = RadioIcon,
+                            enabled = allSongs.isNotEmpty() || !page?.radioPlaylistId.isNullOrBlank(),
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                model.startArtistRadio(
+                                    artistName = displayName,
+                                    browseId = resolvedBrowseId,
+                                    radioPlaylistId = page?.radioPlaylistId.orEmpty(),
+                                    radioParams = page?.radioParams.orEmpty(),
+                                    radioVideoId = page?.radioVideoId.orEmpty(),
+                                    fallbackSongs = allSongs,
+                                )
+                            },
+                        )
                         Row(
                             modifier = Modifier
-                                .height(42.dp)
+                                .height(40.dp)
                                 .clip(PillShape)
                                 .background(if (isFavorited) Brand.copy(alpha = 0.22f) else GlassBg)
-                                .border(1.dp, if (isFavorited) BrandHover else GlassBorder, PillShape)
+                                .border(0.5.dp, if (isFavorited) BrandHover else GlassBorder, PillShape)
                                 .clickable {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     model.toggleFavoriteArtist(
@@ -346,7 +373,7 @@ fun ExternalArtistDetailScreen(
                                         songs = allSongs,
                                     )
                                 }
-                                .padding(horizontal = 16.dp),
+                                .padding(horizontal = 15.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
@@ -359,8 +386,8 @@ fun ExternalArtistDetailScreen(
                             Text(
                                 text = if (isFavorited) "Following" else "Follow",
                                 color = if (isFavorited) BrandHover else Ink,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
                             )
                         }
                     }
@@ -1578,6 +1605,34 @@ fun TrackDetailActionSheet(
                     .background(CardElevated)
                     .border(0.5.dp, Line, RoundedCornerShape(14.dp)),
             ) {
+                TrackSheetActionRow(
+                    icon = RadioIcon,
+                    iconTint = BrandHover,
+                    label = "Start Song Radio",
+                    subtitle = "Similar tracks based on ${target.title}",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        model.startSongRadio(toPlayableTrack())
+                        onDismiss()
+                    },
+                )
+                if (canOpenArtist) {
+                    HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                    TrackSheetActionRow(
+                        icon = RadioIcon,
+                        label = "Start Artist Radio",
+                        subtitle = "$effectiveArtist & similar artists",
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            model.startArtistRadio(
+                                artistName = effectiveArtist,
+                                browseId = target.artistBrowseId,
+                            )
+                            onDismiss()
+                        },
+                    )
+                }
+                HorizontalDivider(color = Line.copy(alpha = 0.5f))
                 TrackSheetActionRow(
                     icon = if (isLiked) HeartFilledIcon else HeartOutlineIcon,
                     iconTint = if (isLiked) BrandHover else Ink,

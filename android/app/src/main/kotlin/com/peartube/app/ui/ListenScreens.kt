@@ -852,6 +852,7 @@ fun ListenScreen(
                                     },
                                     onPlayNext = { model.music.playNext(listOf(row.toTrackItem()), row.albumName) },
                                     onPlayLast = { model.music.playLast(listOf(row.toTrackItem()), row.albumName) },
+                                    onStartRadio = { model.startSongRadio(row.toTrackItem()) },
                                     onOpenAlbum = { onOpenAlbum(row.album.key) },
                                     onOpenArtist = {
                                         val key = fold(row.artist)
@@ -931,6 +932,7 @@ private fun FlatTrackRow(
     onPlay: () -> Unit,
     onPlayNext: () -> Unit,
     onPlayLast: () -> Unit,
+    onStartRadio: () -> Unit,
     onOpenAlbum: () -> Unit,
     onOpenArtist: () -> Unit,
     onLongClick: () -> Unit = {},
@@ -1009,6 +1011,7 @@ private fun FlatTrackRow(
         Box {
             CinemaIcon(MoreVertIcon, "More options") { menu = true }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text("Start song radio") }, onClick = { menu = false; onStartRadio() })
                 DropdownMenuItem(text = { Text("Play next") }, onClick = { menu = false; onPlayNext() })
                 DropdownMenuItem(text = { Text("Play last") }, onClick = { menu = false; onPlayLast() })
                 DropdownMenuItem(text = { Text("Go to album") }, onClick = { menu = false; onOpenAlbum() })
@@ -1217,6 +1220,15 @@ fun AlbumDetailScreen(
                                     Icon(MoreVertIcon, null, tint = Ink, modifier = Modifier.size(20.dp))
                                 }
                                 DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
+                                    if (album.artist.isNotBlank()) {
+                                        DropdownMenuItem(
+                                            text = { Text("Start artist radio") },
+                                            onClick = {
+                                                moreMenu = false
+                                                model.startArtistRadio(artistName = album.artist)
+                                            },
+                                        )
+                                    }
                                     DropdownMenuItem(
                                         text = { Text("Play next") },
                                         onClick = { moreMenu = false; model.music.playNext(trackItems, albumTitle) },
@@ -1325,6 +1337,10 @@ fun AlbumDetailScreen(
                     Box {
                         CinemaIcon(MoreVertIcon, "More options") { rowMenu = true }
                         DropdownMenu(expanded = rowMenu, onDismissRequest = { rowMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Start song radio") },
+                                onClick = { rowMenu = false; model.startSongRadio(trackItems[idx]) },
+                            )
                             DropdownMenuItem(
                                 text = { Text("Play next") },
                                 onClick = { rowMenu = false; model.music.playNext(listOf(trackItems[idx]), albumTitle) },
@@ -1574,6 +1590,13 @@ fun ArtistDetailScreen(
                                 }
                                 DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
                                     DropdownMenuItem(
+                                        text = { Text("Start artist radio") },
+                                        onClick = {
+                                            moreMenu = false
+                                            model.startArtistRadio(artistName = artist.name)
+                                        },
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text("Play next") },
                                         onClick = { moreMenu = false; model.music.playNext(allItems, artist.name) },
                                     )
@@ -1633,8 +1656,23 @@ fun ArtistDetailScreen(
                     },
                     onPlayNext = { model.music.playNext(listOf(row.toTrackItem()), artist.name) },
                     onPlayLast = { model.music.playLast(listOf(row.toTrackItem()), artist.name) },
+                    onStartRadio = { model.startSongRadio(row.toTrackItem()) },
                     onOpenAlbum = { onOpenAlbum(row.album.key) },
                     onOpenArtist = {},
+                    onLongClick = {
+                        model.openTrackMenu(
+                            TrackMenuTarget(
+                                title = row.name,
+                                artist = row.artist,
+                                album = row.albumName,
+                                albumKey = row.album.key,
+                                entryKey = row.entry.key,
+                                inLibrary = true,
+                                isExternal = false,
+                                localTrack = row.toTrackItem(),
+                            ),
+                        )
+                    },
                 )
                 HorizontalDivider(color = Line.copy(alpha = 0.30f), modifier = Modifier.padding(horizontal = 20.dp))
             }

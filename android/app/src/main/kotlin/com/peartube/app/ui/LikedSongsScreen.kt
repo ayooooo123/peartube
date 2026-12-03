@@ -765,6 +765,9 @@ fun LikedSongsContent(
                             val item = song.toPlayableTrackItem(catalog)
                             model.music.playLast(listOf(item), song.album.ifBlank { song.title })
                         },
+                        onStartRadio = {
+                            model.startSongRadio(song.toPlayableTrackItem(catalog))
+                        },
                         onSaveToLibrary = if (!inLibrary && song.externalVideoId.isNotBlank()) {
                             {
                                 val item = song.toPlayableTrackItem(catalog)
@@ -890,6 +893,7 @@ private fun LikedSongRow(
     onToggleLike: () -> Unit,
     onPlayNext: () -> Unit,
     onPlayLast: () -> Unit,
+    onStartRadio: () -> Unit,
     onSaveToLibrary: (() -> Unit)?,
     onOpenArtist: (() -> Unit)?,
     onOpenAlbum: (() -> Unit)?,
@@ -985,6 +989,7 @@ private fun LikedSongRow(
         Box {
             CinemaIcon(MoreVertIcon, "More options", Dim) { menu = true }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text("Start song radio") }, onClick = { menu = false; onStartRadio() })
                 DropdownMenuItem(text = { Text("Play next") }, onClick = { menu = false; onPlayNext() })
                 DropdownMenuItem(text = { Text("Add to queue") }, onClick = { menu = false; onPlayLast() })
                 if (onSaveToLibrary != null) {

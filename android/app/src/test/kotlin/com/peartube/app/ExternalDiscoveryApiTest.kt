@@ -1133,7 +1133,24 @@ class ExternalDiscoveryApiTest {
                 "header",
                 JSONObject().put(
                     "musicImmersiveHeaderRenderer",
-                    JSONObject().put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Delete")))),
+                    JSONObject()
+                        .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Delete"))))
+                        .put(
+                            "startRadioButton",
+                            JSONObject().put(
+                                "buttonRenderer",
+                                JSONObject().put(
+                                    "navigationEndpoint",
+                                    JSONObject().put(
+                                        "watchEndpoint",
+                                        JSONObject()
+                                            .put("videoId", "xEI6RXTj1Lc")
+                                            .put("playlistId", "RDEMpzh2RtUJWCF1EvTbxYyw7g")
+                                            .put("params", "wAEB"),
+                                    ),
+                                ),
+                            ),
+                        ),
                 ),
             )
             .put(
@@ -1195,6 +1212,9 @@ class ExternalDiscoveryApiTest {
         assertEquals("ggMCCAI%3D", artistPage?.songsBrowseParams)
         assertEquals("MPADUCA2FXEWJelEn11VtIVlpnJA", artistPage?.singlesBrowseId)
         assertEquals("ggMHegUIAhoBAg%3D%3D", artistPage?.singlesBrowseParams)
+        assertEquals("RDEMpzh2RtUJWCF1EvTbxYyw7g", artistPage?.radioPlaylistId)
+        assertEquals("wAEB", artistPage?.radioParams)
+        assertEquals("xEI6RXTj1Lc", artistPage?.radioVideoId)
 
         val songsPageBody = JSONObject()
             .put(

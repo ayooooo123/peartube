@@ -1300,6 +1300,7 @@ class AppModel(private val app: Application) {
     private var creatorChannelRequestKey: String = ""
     private var searchExternalVideosQuery: String = ""
     private var externalStreamResolveJob: Job? = null
+    private var radioStartJob: Job? = null
     private var externalPlayJob: Job? = null
     private var externalSourcesJob: Job? = null
     private var unifiedExternalSearchJob: Job? = null
@@ -2709,8 +2710,31 @@ class AppModel(private val app: Application) {
             artist = seed.artist,
             title = seed.title,
             excludeVideoIds = excludeVideoIds,
-            limit = 14,
+            limit = 20,
         )
+        val out = radioTrackItemsFromSuggestions(radioPicks, streamSource = "Autoplay · Radio")
+        // Offline fallback: continue seamlessly from unqueued tracks in the local library.
+        if (out.isEmpty()) {
+            val libraryTracks = catalog.value.allTracks
+            if (libraryTracks.isNotEmpty()) {
+                val seedArtistFold = fold(seed.artist)
+                val sameArtist = libraryTracks.filter { seedArtistFold.isNotEmpty() && fold(it.artist) == seedArtistFold }
+                val others = libraryTracks.filter { seedArtistFold.isEmpty() || fold(it.artist) != seedArtistFold }.shuffled()
+                val fallback = ArrayList<TrackItem>()
+                (sameArtist.shuffled() + others).take(12).forEach { row ->
+                    fallback.add(trackItemFromRow(row))
+                }
+                return fallback
+            }
+        }
+        return out
+    }
+
+    private fun radioTrackItemsFromSuggestions(
+        radioPicks: List<RadioTrackSuggestion>,
+        streamSource: String,
+    ): List<TrackItem> {
+        if (radioPicks.isEmpty()) return emptyList()
         val libraryTracks = catalog.value.allTracks
         val byArtistTitle = HashMap<String, TrackRow>(libraryTracks.size)
         for (row in libraryTracks) {
@@ -2719,12 +2743,13 @@ class AppModel(private val app: Application) {
                 byArtistTitle[sig] = row
             }
         }
-        val out = ArrayList<TrackItem>()
+        val out = ArrayList<TrackItem>(radioPicks.size)
+        val seenKeys = HashSet<String>(radioPicks.size)
         for (pick in radioPicks) {
             val sig = "${fold(pick.artist)}|${fold(pick.title)}"
             val localMatch = byArtistTitle[sig]
-            if (localMatch != null) {
-                out.add(trackItemFromRow(localMatch))
+            val item = if (localMatch != null) {
+                trackItemFromRow(localMatch)
             } else {
                 val itemSeed = sleeveHash("${pick.artist}|${pick.album}|${pick.title}|${pick.videoId}")
                 val hue = ((itemSeed % 360L).toInt() + 360) % 360
@@ -2745,34 +2770,122 @@ class AppModel(private val app: Application) {
                 if (pick.album.isNotBlank() && pick.artUrl.isNotBlank()) {
                     ExternalDiscoveryApi.rememberAlbumArtUrl(pick.artist, pick.album, pick.artUrl)
                 }
-                out.add(
-                    TrackItem(
-                        entry = entry,
-                        title = pick.title,
-                        artist = pick.artist,
-                        album = pick.album,
-                        albumKey = "",
-                        hue = hue,
-                        seed = itemSeed,
-                        artUrl = pick.artUrl,
-                        externalStreamSource = "Autoplay · Radio",
-                        externalSaveUrl = "https://www.youtube.com/watch?v=${pick.videoId}",
-                        externalSaveKind = "youtube",
-                        externalVideoId = pick.videoId,
-                    ),
+                TrackItem(
+                    entry = entry,
+                    title = pick.title,
+                    artist = pick.artist,
+                    album = pick.album,
+                    albumKey = "",
+                    hue = hue,
+                    seed = itemSeed,
+                    artUrl = pick.artUrl,
+                    externalStreamSource = streamSource,
+                    externalSaveUrl = "https://www.youtube.com/watch?v=${pick.videoId}",
+                    externalSaveKind = "youtube",
+                    externalVideoId = pick.videoId,
                 )
             }
-        }
-        // Offline fallback: continue seamlessly from unqueued tracks in the local library.
-        if (out.isEmpty() && libraryTracks.isNotEmpty()) {
-            val seedArtistFold = fold(seed.artist)
-            val sameArtist = libraryTracks.filter { seedArtistFold.isNotEmpty() && fold(it.artist) == seedArtistFold }
-            val others = libraryTracks.filter { seedArtistFold.isEmpty() || fold(it.artist) != seedArtistFold }.shuffled()
-            (sameArtist.shuffled() + others).take(12).forEach { row ->
-                out.add(trackItemFromRow(row))
+            if (seenKeys.add(item.key)) {
+                out.add(item)
             }
         }
         return out
+    }
+
+    /** Starts an instant infinite Song Radio station seeded from [seedTrack]. */
+    fun startSongRadio(seedTrack: TrackItem) {
+        radioStartJob?.cancel()
+        externalStreamResolveJob?.cancel()
+        val label = "${seedTrack.title.ifBlank { "Song" }} · Radio"
+        music.playTrackList(listOf(seedTrack), 0, label, shuffleOn = false)
+        music.ensureAutoplayEnabled(refillNow = true)
+        notice.value = "Started $label"
+    }
+
+    /**
+     * Starts an infinite Artist Radio station (preferring YouTube Music's curated RDEM Artist Radio mix,
+     * falling back to RDAMVM song radio on the artist's top track, or local library tracks when offline).
+     */
+    fun startArtistRadio(
+        artistName: String,
+        browseId: String = "",
+        radioPlaylistId: String = "",
+        radioParams: String = "",
+        radioVideoId: String = "",
+        fallbackSongs: List<YtmSongItem> = emptyList(),
+    ) {
+        val cleanName = artistName.trim()
+        if (cleanName.isEmpty() && browseId.isBlank()) return
+        val label = "${cleanName.ifBlank { "Artist" }} · Radio"
+        radioStartJob?.cancel()
+        notice.value = "Starting $label…"
+        radioStartJob = scope.launch {
+            try {
+                var pid = radioPlaylistId.trim()
+                var params = radioParams.trim()
+                var rvid = radioVideoId.trim()
+                var songsPool = fallbackSongs
+                if (pid.isEmpty()) {
+                    val page = ExternalDiscoveryApi.loadYtmArtist(
+                        browseId = browseId.takeIf { it.isNotBlank() },
+                        artistName = cleanName,
+                    )
+                    if (page != null) {
+                        pid = page.radioPlaylistId
+                        params = page.radioParams
+                        rvid = page.radioVideoId
+                        if (songsPool.isEmpty()) songsPool = page.topSongs
+                    }
+                }
+                val picks = if (pid.isNotEmpty()) {
+                    ExternalDiscoveryApi.fetchPlaylistRadio(
+                        playlistId = pid,
+                        params = params,
+                        seedVideoId = rvid,
+                        limit = 35,
+                    )
+                } else {
+                    emptyList()
+                }
+                var stationItems = radioTrackItemsFromSuggestions(picks, streamSource = label)
+                if (stationItems.isEmpty()) {
+                    val topSeed = songsPool.firstOrNull { it.videoId.length == 11 }
+                    val localSeed = catalog.value.allTracks.firstOrNull { fold(it.artist) == fold(cleanName) }
+                    val seedItem = topSeed?.let {
+                        SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName)?.toPlayableTrackItem(catalog.value)
+                    } ?: localSeed?.let { trackItemFromRow(it) }
+                    val seedPicks = ExternalDiscoveryApi.fetchRadioNext(
+                        seedVideoId = topSeed?.videoId,
+                        artist = cleanName,
+                        title = topSeed?.title ?: localSeed?.name.orEmpty(),
+                        limit = 25,
+                    )
+                    val radioItems = radioTrackItemsFromSuggestions(seedPicks, streamSource = label)
+                    stationItems = buildList {
+                        if (seedItem != null) add(seedItem)
+                        radioItems.forEach { item -> if (none { it.key == item.key }) add(item) }
+                    }
+                }
+                if (stationItems.isEmpty()) {
+                    val localArtistTracks = catalog.value.allTracks
+                        .filter { fold(it.artist) == fold(cleanName) }
+                        .shuffled()
+                        .map { trackItemFromRow(it) }
+                    stationItems = localArtistTracks
+                }
+                if (stationItems.isNotEmpty()) {
+                    externalStreamResolveJob?.cancel()
+                    music.playTrackList(stationItems, 0, label, shuffleOn = false)
+                    music.ensureAutoplayEnabled(refillNow = false)
+                    notice.value = "Playing $label"
+                } else {
+                    notice.value = "Could not start radio for $cleanName right now."
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                notice.value = "Could not start radio for $cleanName right now."
+            }
+        }
     }
 
     private fun trackItemFromRow(row: TrackRow): TrackItem = TrackItem(

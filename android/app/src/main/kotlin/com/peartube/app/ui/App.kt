@@ -280,10 +280,14 @@ fun App(model: AppModel, player: PlayerHost) {
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val floatingTopInset = statusBarTop + 58.dp
-    val fallbackBottomInset = navBarBottom + 78.dp
-    val floatingBottomInset by remember(fallbackBottomInset) {
+    val fallbackBottomInset = navBarBottom + 96.dp
+    val floatingBottomInset by remember(navBarBottom, fallbackBottomInset) {
         derivedStateOf {
-            if (measuredBottomChromePx > 0) with(density) { measuredBottomChromePx.toDp() } + 8.dp else fallbackBottomInset
+            if (measuredBottomChromePx > 0) {
+                navBarBottom + with(density) { measuredBottomChromePx.toDp() } + 28.dp
+            } else {
+                fallbackBottomInset
+            }
         }
     }
 

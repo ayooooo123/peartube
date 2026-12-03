@@ -98,14 +98,14 @@ If a match is correct code, put a comment on the line before it: `// ast-grep-ig
 
 ### Module boundaries
 
-- **The one way:** `src/protocol.js` and `src/apply.js` hold what peers and the apps agree on. Everything may import them, and they import no PearTube code (`src/apply.js` may import `./protocol.js` only). `worklet/` never imports relay-only modules (`src/ssrf.js`, `src/identify.js`, `bare-subprocess`, `node:child_process`). `bin/relay.js` puts the parts together.
+- **The one way:** `src/protocol.js` and `src/apply.js` hold what peers and the apps agree on. Everything may import them, and they import no PearTube implementation code (`src/protocol.js` has no relative imports; `src/apply.js` may import `./protocol.js` and `./mnemonic.js` only). `worklet/` never imports relay-only modules (`src/ssrf.js`, `src/identify.js`, `bare-subprocess`, `node:child_process`). `bin/relay.js` puts the parts together.
 - **Why:** the apps and the Rust engine read the same rules; a rule that depends on relay code cannot be shared, and mobile worklets pack no subprocess runtime.
 - **Fault:** none found in the last checks.
-- **Check:** ast-grep rules `protocol-no-peartube-imports` and `worklet-no-relay-imports`.
+- **Check:** `.oxlintrc.json` (`no-restricted-imports` overrides on `src/protocol.js`, `src/apply.js`, and `worklet/**/*.js`).
 
 ### Additional machine-checked hygiene and safety rules
 
-- `no-holepunch-private-api` (JS): use documented Holepunch APIs instead of private underscore fields (`._stream`, `._core`, `._dht`, `._swarm`, `._bee`, `._store`, `._mux`).
+- `no-restricted-properties` (`.oxlintrc.json`, JS): use documented Holepunch APIs instead of private underscore fields (`._stream`, `._core`, `._dht`, `._swarm`, `._bee`, `._store`, `._mux`).
 - `js-open-upstream-stream-shape` (JS): `openUpstreamStream` returns `{ req, res, status, headers, url }`, never `{ stream }` or `{ body }`; destructuring `stream` silently broke Rumble HLS playback (PR #656).
 - `js-e2e-no-fake-status-write` (JS, `test/**/*.e2e.js`): never mutate `S.status = ...` directly inside browser E2E scripts; serve status responses through `GET /v1/status` so real polling and UI rendering are exercised (PR #654).
 - `ui-no-nonzero-findbox-basis` (JS, `src/ui.js`): `.find-box` must use `flex: 1 1 0; min-width: ...` rather than a non-zero pixel `flex-basis`, so middle-width top bars shrink instead of wrapping on wider Linux fonts (PR #654).
@@ -117,5 +117,5 @@ If a match is correct code, put a comment on the line before it: `// ast-grep-ig
 - `kt-no-force-nonnull`, `kt-no-catch-throwable` & `kt-no-hardcoded-hex-color` (Kotlin, `android/**/src/main/`): avoid `!!`, un-rethrown `catch (e: Throwable)` (which breaks coroutine cancellation), and hardcoded `Color(0x...)` literals outside `Theme.kt` and `Sleeves.kt`.
 - `swift-no-force-try-cast` & `swift-no-force-unwrap-url` (Swift, `ios/App/` & `ios/Runtime/`): avoid `try!`, `as!`, and force-unwrapped `URL(string: ...)!`.
 - `test/ui-page.test.js` (Relay web UI invariants): parses every inline `<script>` in `src/ui.js`, rejects single-escaped `/s+/` regex mistakes, rejects `a.bitsPerSample`/`a.sampleRate` mismatches (`src/resolution.js` emits `a.depth`/`a.rate`), rejects base `.top { backdrop-filter: ... }` (which breaks fixed bottom navigation on narrow screens) and `cqi` padding on `.poster.gen` itself, and enforces `data-close` on every `.sheet` dialog.
-- `.oxlintrc.json`: enforces `eqeqeq`, `no-var`, `max-depth` (4), `max-params` (5), and `max-lines` (500) on all new and non-grandfathered JS files.
+- `.oxlintrc.json`: enforces `eqeqeq`, `no-var`, `max-depth` (4), `max-params` (5), and `max-lines` (500) on all new and non-grandfathered JS files, plus whole-repo module boundary (`no-restricted-imports`) and private Holepunch API (`no-restricted-properties`) checks.
 - `desktop/clippy.toml` & `web/clippy.toml`: set Clippy complexity thresholds and deny `todo`, `dbg_macro`, and `await_holding_lock`.

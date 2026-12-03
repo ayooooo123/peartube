@@ -1,22 +1,28 @@
 import b4a from 'b4a'
 import Hyperbee2 from 'hyperbee2'
-import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { HEX64, ROLES, cleanText, parseUri } from '../protocol.js'
 import {
-  ART_MIMES, ART_MIME_CODES, MAX_ART_BYTES, artHashHex, decodeIndexBucket, decodeList,
-  decodeMetaOp, decodeSearchSnapshot, decodeShardEntry, encodeIndexBucket, encodeList, foldText
+  ART_MIMES,
+  ART_MIME_CODES,
+  META_KINDS,
+  decodeCard,
+  decodeIndexBucket,
+  decodeList,
+  decodeMetaOp,
+  decodeSearchSnapshot,
+  decodeShardEntry,
+  encodeIndexBucket,
+  encodeList,
+  foldPrefix3,
+  foldText
 } from '../meta-wire.js'
 import { applied } from './channel.js'
 
-const ART_MAGIC_0 = 0x50
-const ART_MAGIC_1 = 0x41
-const ART_HEADER_BYTES = 8
+export const pad5 = (n) => String(n).padStart(5, '0')
+export const isRemovableKey = (k) =>
+  k.startsWith('card/') || k.startsWith('detail/') || k.startsWith('art/') || k.startsWith('shard/')
 
-export const pad5 = n => String(n).padStart(5, '0')
-export const isRemovableKey = k => k.startsWith('card/') || k.startsWith('detail/') || k.startsWith('art/') || k.startsWith('shard/')
-
-export function withTimeout (promise, ms) {
+export function withTimeout(promise, ms) {
   let timer = null
   const limit = new Promise((_resolve, reject) => {
     timer = setTimeout(() => reject(new Error('Metadata read timed out')), ms)
@@ -25,13 +31,14 @@ export function withTimeout (promise, ms) {
   return Promise.race([promise, limit]).finally(() => clearTimeout(timer))
 }
 
-export function asMimeCode (v) {
+export function asMimeCode(v) {
   if (typeof v === 'number' && ART_MIMES[v]) return v
-  if (typeof v === 'string' && ART_MIME_CODES[v.toLowerCase()]) return ART_MIME_CODES[v.toLowerCase()]
+  if (typeof v === 'string' && ART_MIME_CODES[v.toLowerCase()])
+    return ART_MIME_CODES[v.toLowerCase()]
   throw new Error(`Unsupported artwork mime: ${v}`)
 }
 
-export function parseMetaSpec (spec, opts = {}) {
+export function parseMetaSpec(spec, opts = {}) {
   if (typeof spec === 'string') {
     const raw = spec.trim()
     const lower = raw.toLowerCase()
@@ -41,13 +48,15 @@ export function parseMetaSpec (spec, opts = {}) {
     return { key: parsed.key, alias: cleanText(opts.alias ?? parsed.alias) }
   }
   if (spec && typeof spec === 'object') {
-    const base = parseMetaSpec(String(spec.uri || spec.key || ''), { alias: opts.alias ?? spec.alias })
+    const base = parseMetaSpec(String(spec.uri || spec.key || ''), {
+      alias: opts.alias ?? spec.alias
+    })
     return { ...base, seedFull: opts.seedFull ?? spec.seedFull }
   }
   throw new Error('Metadata source URI or 64-hex key required')
 }
 
-function tryDecodeShardOwner (rec) {
+function tryDecodeShardOwner(rec) {
   if (!rec) return null
   try {
     const dec = decodeShardEntry(rec.value)
@@ -60,21 +69,25 @@ function tryDecodeShardOwner (rec) {
 
 // Deterministic ACL gate for multi-writer Metadata Autobees: founder is owner; every other writer
 // must hold an explicit `writer/<hex>` grant (never an open-writer fallback).
-export function makeMetaApply (getChHex) {
-  return async function apply (nodes, view, host) {
+export function makeMetaApply(getChHex) {
+  return async function apply(nodes, view, host) {
     const chHex = getChHex()
     const roles = new Map()
     const seenArt = new Set()
     const deletedArt = new Set()
     const pendingShards = new Map() // shardKey -> { writer, coreKey }
     const ops = []
-    async function resolveRole (writer) {
+    async function resolveRole(writer) {
       if (writer === chHex) return 'owner'
       if (roles.has(writer)) return roles.get(writer)
       let role = ''
       const rec = await view.get(b4a.from(`writer/${writer}`))
       if (rec) {
-        try { role = JSON.parse(b4a.toString(rec.value))?.role || '' } catch (err) { void err }
+        try {
+          role = JSON.parse(b4a.toString(rec.value))?.role || ''
+        } catch (err) {
+          void err
+        }
       }
       roles.set(writer, role)
       return role
@@ -88,7 +101,11 @@ export function makeMetaApply (getChHex) {
       if (op.type === 'init') {
         if (writer !== chHex) continue
         roles.set(writer, 'owner')
-        ops.push(['put', b4a.from(`writer/${writer}`), b4a.from(JSON.stringify({ role: 'owner', alias: op.alias || 'primary' }))])
+        ops.push([
+          'put',
+          b4a.from(`writer/${writer}`),
+          b4a.from(JSON.stringify({ role: 'owner', alias: op.alias || 'primary' }))
+        ])
         if (op.owner) ops.push(['put', b4a.from('meta/owner'), b4a.from(op.owner)])
         if (op.alias) ops.push(['put', b4a.from('meta/alias'), b4a.from(op.alias)])
       } else if (op.type === 'grant') {
@@ -150,113 +167,7 @@ export function makeMetaApply (getChHex) {
   }
 }
 
-export function createArtDiskCache (dir, maxBytes) {
-  const index = new Map() // hashHex -> size (insertion order = LRU, oldest first)
-  let totalBytes = 0
-  let tmpSeq = 0
-  const fileFor = h => join(dir, `${h}.art`)
-
-  function evict () {
-    while (totalBytes > maxBytes && index.size > 0) {
-      const oldest = index.keys().next().value
-      const sz = index.get(oldest) || 0
-      index.delete(oldest)
-      totalBytes = Math.max(0, totalBytes - sz)
-      try { unlinkSync(fileFor(oldest)) } catch (err) { void err }
-    }
-  }
-
-  try {
-    const entries = []
-    for (const name of readdirSync(dir)) {
-      if (name.includes('.tmp.')) {
-        try { unlinkSync(join(dir, name)) } catch (err) { void err }
-        continue
-      }
-      if (!name.endsWith('.art')) continue
-      const h = name.slice(0, -4).toLowerCase()
-      if (!HEX64.test(h)) continue
-      try {
-        const st = statSync(join(dir, name))
-        if (st.isFile()) entries.push({ h, size: st.size, mtimeMs: st.mtimeMs })
-      } catch (err) { void err }
-    }
-    entries.sort((a, b) => a.mtimeMs - b.mtimeMs)
-    for (const e of entries) { index.set(e.h, e.size); totalBytes += e.size }
-    evict()
-  } catch (err) { void err }
-
-  function remove (hashHex) {
-    const sz = index.get(hashHex) || 0
-    index.delete(hashHex)
-    totalBytes = Math.max(0, totalBytes - sz)
-    try { unlinkSync(fileFor(hashHex)) } catch (err) { void err }
-  }
-
-  function get (hashHex) {
-    let raw
-    try { raw = readFileSync(fileFor(hashHex)) } catch (err) { void err; return null }
-    if (
-      raw.byteLength <= ART_HEADER_BYTES ||
-      raw.byteLength > ART_HEADER_BYTES + MAX_ART_BYTES ||
-      raw[0] !== ART_MAGIC_0 ||
-      raw[1] !== ART_MAGIC_1
-    ) {
-      remove(hashHex)
-      return null
-    }
-    const mime = ART_MIMES[raw[2]]
-    const width = (raw[4] << 8) | raw[5]
-    const height = (raw[6] << 8) | raw[7]
-    const bytes = b4a.from(raw.subarray(ART_HEADER_BYTES))
-    if (!mime || artHashHex(bytes) !== hashHex) {
-      remove(hashHex)
-      return null
-    }
-    const sz = raw.byteLength
-    if (index.has(hashHex)) {
-      totalBytes = Math.max(0, totalBytes - index.get(hashHex))
-      index.delete(hashHex)
-    }
-    index.set(hashHex, sz)
-    totalBytes += sz
-    return { bytes, mime, width, height, hash: hashHex, cached: true }
-  }
-
-  function put (hashHex, bytes, { mimeCode, width = 0, height = 0 }) {
-    const totalLen = ART_HEADER_BYTES + bytes.byteLength
-    if (totalLen > maxBytes) return
-    const hdr = b4a.alloc(ART_HEADER_BYTES)
-    hdr[0] = ART_MAGIC_0
-    hdr[1] = ART_MAGIC_1
-    hdr[2] = mimeCode
-    hdr[4] = (width >> 8) & 0xff
-    hdr[5] = width & 0xff
-    hdr[6] = (height >> 8) & 0xff
-    hdr[7] = height & 0xff
-    const payload = b4a.concat([hdr, bytes])
-    const tmpPath = join(dir, `${hashHex}.tmp.${process.pid}.${++tmpSeq}`)
-    try {
-      mkdirSync(dir, { recursive: true })
-      writeFileSync(tmpPath, payload, { mode: 0o600 })
-      renameSync(tmpPath, fileFor(hashHex))
-      if (index.has(hashHex)) {
-        totalBytes = Math.max(0, totalBytes - index.get(hashHex))
-        index.delete(hashHex)
-      }
-      index.set(hashHex, payload.byteLength)
-      totalBytes += payload.byteLength
-      evict()
-    } catch (err) {
-      void err
-      try { unlinkSync(tmpPath) } catch (e) { void e }
-    }
-  }
-
-  return { get, put, remove }
-}
-
-export function mirrorMetaLanding (ctx, src, changes, globalSeedFull) {
+export function mirrorMetaLanding(ctx, src, changes, globalSeedFull) {
   if (src.closed) return
   const scopeId = `meta:${src.key}`
   for (const name of ['system', 'view']) {
@@ -269,56 +180,89 @@ export function mirrorMetaLanding (ctx, src, changes, globalSeedFull) {
     if (prev?.hex === hex) continue
     const core = src.scopedNs.get({ key: b4a.from(hex, 'hex') })
     src.landedCores.set(name, { hex, core })
-    if (prev) prev.core.close().catch(err => { void err })
-    core.ready().then(() => core.download({ start: 0, end: -1 })).catch(err => { void err })
+    if (prev)
+      prev.core.close().catch((err) => {
+        void err
+      })
+    core
+      .ready()
+      .then(() => core.download({ start: 0, end: -1 }))
+      .catch((err) => {
+        void err
+      })
   }
 }
 
-export async function registerKnownMetaCores (ctx, src) {
+export async function registerKnownMetaCores(ctx, src) {
   if (ctx.life.closing || src.closed || !src.bee?.view?.head()?.length) return
   const scopeId = `meta:${src.key}`
   try {
-    for await (const n of src.bee.view.createReadStream({ gte: b4a.from('shard/'), lt: b4a.from('shard/\xff'), timeout: 500 })) {
+    for await (const n of src.bee.view.createReadStream({
+      gte: b4a.from('shard/'),
+      lt: b4a.from('shard/\xff'),
+      timeout: 500
+    })) {
       if (ctx.life.closing || src.closed) return
       ctx.replication.registerKey(decodeShardEntry(n.value).coreKey, scopeId)
     }
-    const snapNode = await src.bee.view.get(b4a.from('meta/searchSnapshot'), { timeout: 500 }).catch(() => null)
+    const snapNode = await src.bee.view
+      .get(b4a.from('meta/searchSnapshot'), { timeout: 500 })
+      .catch(() => null)
     if (snapNode && !ctx.life.closing && !src.closed) {
       ctx.replication.registerKey(decodeSearchSnapshot(snapNode.value).coreKey, scopeId)
     }
-  } catch (err) { void err }
+  } catch (err) {
+    void err
+  }
 }
 
-export async function seedMetaSource (ctx, src, globalSeedFull) {
+export async function seedMetaSource(ctx, src, globalSeedFull) {
   if (ctx.life.closing || src.closed || !(src.seedFull || globalSeedFull)) return
-  const seedCore = coreKey => {
+  const seedCore = (coreKey) => {
     if (ctx.life.closing || src.closed) return
     ctx.replication.registerKey(coreKey, `meta:${src.key}`)
     if (src.seedCores.has(coreKey)) return
     const c = src.scopedNs.get({ key: b4a.from(coreKey, 'hex') })
     src.seedCores.set(coreKey, c)
-    c.ready().then(() => { if (!src.closed) return c.download({ start: 0, end: -1 }) }).catch(err => { void err })
+    c.ready()
+      .then(() => {
+        if (!src.closed) return c.download({ start: 0, end: -1 })
+      })
+      .catch((err) => {
+        void err
+      })
   }
   try {
-    for await (const n of src.bee.view.createReadStream({ gte: b4a.from('shard/'), lt: b4a.from('shard/\xff') })) {
+    for await (const n of src.bee.view.createReadStream({
+      gte: b4a.from('shard/'),
+      lt: b4a.from('shard/\xff')
+    })) {
       if (ctx.life.closing || src.closed) return
       seedCore(decodeShardEntry(n.value).coreKey)
     }
     const snapNode = await src.bee.view.get(b4a.from('meta/searchSnapshot'))
-    if (snapNode && !ctx.life.closing && !src.closed) seedCore(decodeSearchSnapshot(snapNode.value).coreKey)
-  } catch (err) { void err }
+    if (snapNode && !ctx.life.closing && !src.closed)
+      seedCore(decodeSearchSnapshot(snapNode.value).coreKey)
+  } catch (err) {
+    void err
+  }
 }
 
-export function matchBucketHit (hit, qFold, qWords) {
+export function matchBucketHit(hit, qFold, qWords) {
   const hay = foldText(`${hit.title} ${hit.subtitle}`)
-  if (!qWords.every(w => hay.includes(w))) return -1
+  if (!qWords.every((w) => hay.includes(w))) return -1
   const titleFold = foldText(hit.title)
   if (titleFold === qFold) return hit.score + 20_000
   if (titleFold.startsWith(qFold)) return hit.score + 10_000
   return hit.score
 }
 
-export async function buildAndPublishSnapshot (ctx, src, appendMeta, { lists = [], buckets = [], titleCount = 0 } = {}) {
+export async function buildAndPublishSnapshot(
+  ctx,
+  src,
+  appendMeta,
+  { lists = [], buckets = [], titleCount = 0 } = {}
+) {
   await src.bee.update()
   if (!src.bee.writable) throw new Error('Metadata channel is not writable by this node')
   const prevNode = await src.bee.view.get(b4a.from('meta/searchSnapshot'))
@@ -347,17 +291,24 @@ export async function buildAndPublishSnapshot (ctx, src, appendMeta, { lists = [
     await appendMeta(src, { type: 'setSnapshot', snapshot })
     const prevSnap = src.snapCache
     src.snapCache = { coreKey, bee: snapBee }
-    if (prevSnap && prevSnap.bee !== snapBee) prevSnap.bee.close().catch(err => { void err })
+    if (prevSnap && prevSnap.bee !== snapBee)
+      prevSnap.bee.close().catch((err) => {
+        void err
+      })
     return snapshot
   } catch (err) {
-    await snapBee.close().catch(e => { void e })
+    await snapBee.close().catch((e) => {
+      void e
+    })
     throw err
   }
 }
 
-export async function openSnapshotBee (ctx, src, timeoutMs) {
+export async function openSnapshotBee(ctx, src, timeoutMs) {
   await applied(src.bee)
-  const node = await src.bee.view.get(b4a.from('meta/searchSnapshot'), { timeout: timeoutMs }).catch(() => null)
+  const node = await src.bee.view
+    .get(b4a.from('meta/searchSnapshot'), { timeout: timeoutMs })
+    .catch(() => null)
   if (!node) return null
   const snap = decodeSearchSnapshot(node.value)
   ctx.replication.registerKey(snap.coreKey, `meta:${src.key}`)
@@ -365,27 +316,106 @@ export async function openSnapshotBee (ctx, src, timeoutMs) {
     if (!src.snapOpening || src.snapOpening.coreKey !== snap.coreKey) {
       const promise = (async () => {
         const snapStore = src.scopedNs.session()
-        const bee = new Hyperbee2(snapStore, { key: b4a.from(snap.coreKey, 'hex'), writable: false, autoUpdate: true })
+        const bee = new Hyperbee2(snapStore, {
+          key: b4a.from(snap.coreKey, 'hex'),
+          writable: false,
+          autoUpdate: true
+        })
         await bee.ready()
         if (src.closed || ctx.life.closing) {
-          await bee.close().catch(err => { void err })
+          await bee.close().catch((err) => {
+            void err
+          })
           return null
         }
         const prev = src.snapCache
         src.snapCache = { coreKey: snap.coreKey, bee }
-        if (prev && prev.bee !== bee) prev.bee.close().catch(err => { void err })
+        if (prev && prev.bee !== bee)
+          prev.bee.close().catch((err) => {
+            void err
+          })
         return bee
       })()
       src.snapOpening = { coreKey: snap.coreKey, promise }
-      promise.finally(() => { if (src.snapOpening?.promise === promise) src.snapOpening = null })
+      promise.finally(() => {
+        if (src.snapOpening?.promise === promise) src.snapOpening = null
+      })
     }
     await src.snapOpening.promise
   }
   const bee = src.snapCache?.bee
   if (!bee) return null
   if (bee.core.length === 0) {
-    await withTimeout(bee.core.update({ wait: true }), timeoutMs).catch(err => { void err })
+    await withTimeout(bee.core.update({ wait: true }), timeoutMs).catch((err) => {
+      void err
+    })
     bee.update()
   }
   return bee.core.length > 0 ? bee : null
+}
+
+export async function querySnapshotList(ctx, sources, { kind, slug, timeoutMs }) {
+  const k = String(kind || '')
+    .trim()
+    .toLowerCase()
+  const s = String(slug || '')
+    .trim()
+    .toLowerCase()
+  for (const src of sources.values()) {
+    const snapBee = await openSnapshotBee(ctx, src, timeoutMs)
+    if (!snapBee) continue
+    const node = await snapBee
+      .get(b4a.from(`list/${k}/${s}`), { timeout: timeoutMs })
+      .catch(() => null)
+    if (!node) continue
+    const list = decodeList(node.value)
+    const cards = []
+    for (let i = 0; i < list.ids.length; i += 16) {
+      const chunk = list.ids.slice(i, i + 16)
+      const got = await Promise.all(
+        chunk.map(async (id) => {
+          const n = await src.bee.view
+            .get(b4a.from(`card/${id}`), { timeout: timeoutMs })
+            .catch(() => null)
+          return n ? { ...decodeCard(n.value), source: src.key } : null
+        })
+      )
+      for (const c of got) if (c) cards.push(c)
+    }
+    return { ...list, cards, source: src.key }
+  }
+  return null
+}
+
+export async function querySnapshotSearch(ctx, sources, { kind, query, limit = 20, timeoutMs }) {
+  const pfx = foldPrefix3(query)
+  if (!pfx) return []
+  const qFold = foldText(query)
+  const qWords = qFold.split(' ').filter(Boolean)
+  const lim = Math.max(1, Math.min(200, Number(limit) || 20))
+  const kNorm = typeof kind === 'string' && kind.trim() ? kind.trim().toLowerCase() : ''
+  const kinds = kNorm ? [kNorm] : META_KINDS
+  const byId = new Map()
+  for (const src of sources.values()) {
+    const snapBee = await openSnapshotBee(ctx, src, timeoutMs)
+    if (!snapBee) continue
+    for (const curKind of kinds) {
+      const node = await snapBee
+        .get(b4a.from(`idx/${curKind}/${pfx}`), { timeout: timeoutMs })
+        .catch(() => null)
+      if (!node) continue
+      const bucket = decodeIndexBucket(node.value)
+      for (const hit of bucket.hits) {
+        const rank = matchBucketHit(hit, qFold, qWords)
+        if (rank < 0) continue
+        const prev = byId.get(hit.id)
+        if (!prev || rank > prev._rank)
+          byId.set(hit.id, { ...hit, kind: curKind, source: src.key, _rank: rank })
+      }
+    }
+  }
+  return [...byId.values()]
+    .sort((a, b) => b._rank - a._rank || b.score - a.score || a.title.localeCompare(b.title))
+    .slice(0, lim)
+    .map(({ _rank, ...rest }) => rest)
 }

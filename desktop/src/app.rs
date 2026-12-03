@@ -4956,7 +4956,7 @@ impl PearTube {
             let res = run_blocking(move || {
                 let decode = |cache_k: &str, u: &str, max_px: u32, preserve_alpha: bool| {
                     fetch_art_bytes(u, client.as_ref(), p2p_only).ok().and_then(|bytes| {
-                        decode_and_cache_art_image(
+                        decode_and_cache_art_image_with_bytes(
                             cache_k,
                             bytes,
                             max_px,
@@ -4967,18 +4967,57 @@ impl PearTube {
                     })
                 };
                 let bg = if need_bg {
-                    read_cached_art_image(&bg_key_req, ART_MAX_BACKDROP_PX, false, p2p_only, svg_renderer.clone())
-                        .or_else(|| {
-                            backdrop_hint
-                                .as_deref()
-                                .filter(|s| !s.trim().is_empty())
-                                .and_then(|u| decode(&bg_key_req, u, ART_MAX_BACKDROP_PX, false))
-                                .or_else(|| {
-                                    imdb_backdrop_url(&imdb_req)
-                                        .as_deref()
-                                        .and_then(|u| decode(&bg_key_req, u, ART_MAX_BACKDROP_PX, false))
-                                })
-                        })
+                    if let Some((hit, cached_bytes)) = read_cached_art_image_with_bytes(
+                        &bg_key_req,
+                        ART_MAX_BACKDROP_PX,
+                        false,
+                        p2p_only,
+                        svg_renderer.clone(),
+                    ) {
+                        peartube::api::enqueue_meta_art_writeback(
+                            client.as_ref(),
+                            peartube::api::MetaCardWriteback {
+                                imdb: imdb_req.clone(),
+                                is_backdrop: true,
+                                ..Default::default()
+                            },
+                            cached_bytes,
+                            true,
+                        );
+                        Some(hit)
+                    } else if let Some(api) = client.as_ref()
+                        && let Ok(Some(card)) = api.meta_card(&imdb_req)
+                        && let Some(p2p_bg) = card.backdrop_url.as_deref()
+                        && p2p_bg.starts_with("/v1/art/")
+                        && let Some((hit, _)) = decode(&bg_key_req, p2p_bg, ART_MAX_BACKDROP_PX, false)
+                    {
+                        Some(hit)
+                    } else {
+                        let fetched = backdrop_hint
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .and_then(|u| decode(&bg_key_req, u, ART_MAX_BACKDROP_PX, false))
+                            .or_else(|| {
+                                imdb_backdrop_url(&imdb_req)
+                                    .as_deref()
+                                    .and_then(|u| decode(&bg_key_req, u, ART_MAX_BACKDROP_PX, false))
+                            });
+                        if let Some((hit, resized_bytes)) = fetched {
+                            peartube::api::enqueue_meta_art_writeback(
+                                client.as_ref(),
+                                peartube::api::MetaCardWriteback {
+                                    imdb: imdb_req.clone(),
+                                    is_backdrop: true,
+                                    ..Default::default()
+                                },
+                                resized_bytes,
+                                false,
+                            );
+                            Some(hit)
+                        } else {
+                            None
+                        }
+                    }
                 } else {
                     None
                 };
@@ -4987,7 +5026,7 @@ impl PearTube {
                         .or_else(|| {
                             imdb_logo_url(&imdb_req)
                                 .as_deref()
-                                .and_then(|u| decode(&logo_key_req, u, ART_MAX_LOGO_PX, true))
+                                .and_then(|u| decode(&logo_key_req, u, ART_MAX_LOGO_PX, true).map(|(img, _)| img))
                         })
                 } else {
                     None
@@ -5025,7 +5064,7 @@ impl PearTube {
         let client = self.api_client();
         let p2p_only = self.is_p2p_only_metadata();
         let mut seen = HashSet::new();
-        let mut targets: Vec<(String, bool)> = Vec::new();
+        let mut targets: Vec<(String, bool, peartube::api::MetaCardWriteback)> = Vec::new();
 
         // 1. Prioritize unfinished/resume videos first so Home & Watch hero backdrops pop in immediately.
         let mut ordered: Vec<&VideoTile> = Vec::new();
@@ -5082,7 +5121,25 @@ impl PearTube {
             if need_bg {
                 self.discover_thumbs_pending.insert(bg_key);
             }
-            targets.push((imdb.to_string(), need_bg));
+            let kind = match tile.kind {
+                crate::catalog::VideoKind::Series => Some("series".to_string()),
+                crate::catalog::VideoKind::Movie => Some("movie".to_string()),
+                _ => None,
+            };
+            let year = tile
+                .year
+                .as_deref()
+                .and_then(|y| y.trim().parse::<u16>().ok());
+            let meta_info = peartube::api::MetaCardWriteback {
+                imdb: imdb.to_string(),
+                kind,
+                title: (!tile.title.trim().is_empty()).then(|| tile.title.clone()),
+                year,
+                rating_x10: None,
+                genres: Vec::new(),
+                is_backdrop: false,
+            };
+            targets.push((imdb.to_string(), need_bg, meta_info));
             if targets.len() >= 16 {
                 break;
             }
@@ -5101,29 +5158,50 @@ impl PearTube {
                     std::thread::scope(|s| {
                         let handles: Vec<_> = batch
                             .iter()
-                            .map(|(imdb, want_bg)| {
+                            .map(|(imdb, want_bg, meta_info)| {
                                 let imdb = imdb.clone();
                                 let want_bg = *want_bg;
+                                let meta_info = meta_info.clone();
                                 let c = client_chunk.clone();
                                 let svg = svg_chunk.clone();
                                 s.spawn(move || {
                                     let p_key = format!("poster:{imdb}");
                                     let b_key = format!("backdrop:{imdb}");
-                                    let cached_poster = read_cached_art_image(
+                                    let cached_poster = read_cached_art_image_with_bytes(
                                         &p_key,
                                         ART_MAX_POSTER_PX,
                                         false,
                                         p2p_only,
                                         svg.clone(),
-                                    );
+                                    )
+                                    .map(|(img, bytes)| {
+                                        peartube::api::enqueue_meta_art_writeback(
+                                            c.as_ref(),
+                                            meta_info.clone(),
+                                            bytes,
+                                            true,
+                                        );
+                                        img
+                                    });
                                     let cached_bg = if want_bg {
-                                        read_cached_art_image(
+                                        read_cached_art_image_with_bytes(
                                             &b_key,
                                             ART_MAX_BACKDROP_PX,
                                             false,
                                             p2p_only,
                                             svg.clone(),
                                         )
+                                        .map(|(img, bytes)| {
+                                            let mut bg_info = meta_info.clone();
+                                            bg_info.is_backdrop = true;
+                                            peartube::api::enqueue_meta_art_writeback(
+                                                c.as_ref(),
+                                                bg_info,
+                                                bytes,
+                                                true,
+                                            );
+                                            img
+                                        })
                                     } else {
                                         None
                                     };
@@ -5134,7 +5212,7 @@ impl PearTube {
                                         resolve_video_art_with_options(&imdb, c.as_ref(), p2p_only, want_bg);
                                     let decode_url = |cache_k: &str, u: &str, max_px: u32| {
                                         fetch_art_bytes(u, c.as_ref(), p2p_only).ok().and_then(|bytes| {
-                                            decode_and_cache_art_image(
+                                            decode_and_cache_art_image_with_bytes(
                                                 cache_k,
                                                 bytes,
                                                 max_px,
@@ -5144,18 +5222,34 @@ impl PearTube {
                                             )
                                         })
                                     };
-                                    let mut poster_img = cached_poster.or_else(|| {
-                                        resolved
-                                            .poster_url
-                                            .as_deref()
-                                            .and_then(|u| decode_url(&p_key, u, ART_MAX_POSTER_PX))
-                                    });
+                                    let mut poster_img = cached_poster;
+                                    if poster_img.is_none()
+                                        && let Some(u) = resolved.poster_url.as_deref()
+                                        && let Some((img, resized)) = decode_url(&p_key, u, ART_MAX_POSTER_PX)
+                                    {
+                                        if !p2p_only && !u.starts_with("/v1/art/") {
+                                            peartube::api::enqueue_meta_art_writeback(
+                                                c.as_ref(),
+                                                meta_info.clone(),
+                                                resized,
+                                                false,
+                                            );
+                                        }
+                                        poster_img = Some(img);
+                                    }
                                     if poster_img.is_none()
                                         && !p2p_only
                                         && let Some(fallback_url) = imdb_poster_url(&imdb)
                                         && resolved.poster_url.as_deref() != Some(fallback_url.as_str())
+                                        && let Some((img, resized)) = decode_url(&p_key, &fallback_url, ART_MAX_POSTER_PX)
                                     {
-                                        poster_img = decode_url(&p_key, &fallback_url, ART_MAX_POSTER_PX);
+                                        peartube::api::enqueue_meta_art_writeback(
+                                            c.as_ref(),
+                                            meta_info.clone(),
+                                            resized,
+                                            false,
+                                        );
+                                        poster_img = Some(img);
                                     }
                                     if poster_img.is_none()
                                         && let Some(th) = resolved.thumb_hash.as_deref()
@@ -5164,23 +5258,40 @@ impl PearTube {
                                     {
                                         poster_img = decode_art_image(png, ART_MAX_POSTER_PX, false, svg.clone());
                                     }
-                                    let mut bg_img = if want_bg {
-                                        cached_bg.or_else(|| {
-                                            resolved
-                                                .backdrop_url
-                                                .as_deref()
-                                                .and_then(|u| decode_url(&b_key, u, ART_MAX_BACKDROP_PX))
-                                        })
-                                    } else {
-                                        None
-                                    };
+                                    let mut bg_img = cached_bg;
+                                    if want_bg
+                                        && bg_img.is_none()
+                                        && let Some(u) = resolved.backdrop_url.as_deref()
+                                        && let Some((img, resized)) = decode_url(&b_key, u, ART_MAX_BACKDROP_PX)
+                                    {
+                                        if !p2p_only && !u.starts_with("/v1/art/") {
+                                            let mut bg_info = meta_info.clone();
+                                            bg_info.is_backdrop = true;
+                                            peartube::api::enqueue_meta_art_writeback(
+                                                c.as_ref(),
+                                                bg_info,
+                                                resized,
+                                                false,
+                                            );
+                                        }
+                                        bg_img = Some(img);
+                                    }
                                     if want_bg
                                         && bg_img.is_none()
                                         && !p2p_only
                                         && let Some(fallback_bg) = imdb_backdrop_url(&imdb)
                                         && resolved.backdrop_url.as_deref() != Some(fallback_bg.as_str())
+                                        && let Some((img, resized)) = decode_url(&b_key, &fallback_bg, ART_MAX_BACKDROP_PX)
                                     {
-                                        bg_img = decode_url(&b_key, &fallback_bg, ART_MAX_BACKDROP_PX);
+                                        let mut bg_info = meta_info.clone();
+                                        bg_info.is_backdrop = true;
+                                        peartube::api::enqueue_meta_art_writeback(
+                                            c.as_ref(),
+                                            bg_info,
+                                            resized,
+                                            false,
+                                        );
+                                        bg_img = Some(img);
                                     }
                                     (imdb, want_bg, poster_img, bg_img)
                                 })
@@ -10088,6 +10199,22 @@ pub(crate) fn decode_art_image(
 }
 
 /// Fast `< 1 ms` SSD hit for already-downscaled artwork (0 B RAM cost while on disk).
+pub(crate) fn read_cached_art_image_with_bytes(
+    cache_key: &str,
+    max_px: u32,
+    preserve_alpha: bool,
+    p2p_only: bool,
+    svg_renderer: SvgRenderer,
+) -> Option<(Arc<RenderImage>, Vec<u8>)> {
+    if p2p_only {
+        return None;
+    }
+    let cached = peartube::api::art_disk_cache_read(cache_key, max_px, preserve_alpha)?;
+    let fmt = detect_image_format(&cached)?;
+    let img = Image::from_bytes(fmt, cached.clone()).to_image_data(svg_renderer).ok()?;
+    Some((img, cached))
+}
+
 pub(crate) fn read_cached_art_image(
     cache_key: &str,
     max_px: u32,
@@ -10095,15 +10222,28 @@ pub(crate) fn read_cached_art_image(
     p2p_only: bool,
     svg_renderer: SvgRenderer,
 ) -> Option<Arc<RenderImage>> {
-    if p2p_only {
-        return None;
-    }
-    let cached = peartube::api::art_disk_cache_read(cache_key, max_px, preserve_alpha)?;
-    let fmt = detect_image_format(&cached)?;
-    Image::from_bytes(fmt, cached).to_image_data(svg_renderer).ok()
+    read_cached_art_image_with_bytes(cache_key, max_px, preserve_alpha, p2p_only, svg_renderer)
+        .map(|(img, _)| img)
 }
 
 /// Downscales artwork bytes via ImageIO, persists compact bytes to SSD cache, and decodes to `RenderImage`.
+pub(crate) fn decode_and_cache_art_image_with_bytes(
+    cache_key: &str,
+    bytes: Vec<u8>,
+    max_px: u32,
+    preserve_alpha: bool,
+    p2p_only: bool,
+    svg_renderer: SvgRenderer,
+) -> Option<(Arc<RenderImage>, Vec<u8>)> {
+    let resized = peartube::keychain::downscale_image_bytes(bytes, max_px, preserve_alpha);
+    let fmt = detect_image_format(&resized)?;
+    if !p2p_only {
+        peartube::api::art_disk_cache_write(cache_key, max_px, preserve_alpha, &resized);
+    }
+    let img = Image::from_bytes(fmt, resized.clone()).to_image_data(svg_renderer).ok()?;
+    Some((img, resized))
+}
+
 pub(crate) fn decode_and_cache_art_image(
     cache_key: &str,
     bytes: Vec<u8>,
@@ -10112,12 +10252,8 @@ pub(crate) fn decode_and_cache_art_image(
     p2p_only: bool,
     svg_renderer: SvgRenderer,
 ) -> Option<Arc<RenderImage>> {
-    let resized = peartube::keychain::downscale_image_bytes(bytes, max_px, preserve_alpha);
-    let fmt = detect_image_format(&resized)?;
-    if !p2p_only {
-        peartube::api::art_disk_cache_write(cache_key, max_px, preserve_alpha, &resized);
-    }
-    Image::from_bytes(fmt, resized).to_image_data(svg_renderer).ok()
+    decode_and_cache_art_image_with_bytes(cache_key, bytes, max_px, preserve_alpha, p2p_only, svg_renderer)
+        .map(|(img, _)| img)
 }
 
 pub(crate) fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {

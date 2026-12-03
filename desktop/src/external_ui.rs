@@ -638,7 +638,7 @@ impl PearTube {
         let client = self.api_client();
         let p2p_only = self.is_p2p_only_metadata();
         let mut seen = HashSet::new();
-        let mut targets: Vec<(String, String, String)> = Vec::new();
+        let mut targets: Vec<(String, String, String, peartube::api::MetaCardWriteback)> = Vec::new();
 
         for (imdb, poster) in items {
             if imdb.is_empty() || !seen.insert(imdb.clone()) {
@@ -658,8 +658,37 @@ impl PearTube {
             } else {
                 continue;
             };
+            let meta_info = if let Some(it) = self.external_catalog.find_item_by_imdb(imdb) {
+                let rating_x10 = it
+                    .rating
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|r| r.is_finite() && *r > 0.0 && *r <= 10.0)
+                    .map(|r| (r * 10.0).round() as u16);
+                let kind = match it.media_type.trim().to_ascii_lowercase().as_str() {
+                    "series" | "tv" => Some("series".to_string()),
+                    "movie" => Some("movie".to_string()),
+                    _ => None,
+                };
+                peartube::api::MetaCardWriteback {
+                    imdb: imdb.clone(),
+                    kind,
+                    title: (!it.title.trim().is_empty()).then(|| it.title.clone()),
+                    year: it.year.and_then(|y| u16::try_from(y).ok()),
+                    rating_x10,
+                    genres: it.genres.clone(),
+                    is_backdrop: false,
+                }
+            } else {
+                peartube::api::MetaCardWriteback {
+                    imdb: imdb.clone(),
+                    is_backdrop: false,
+                    ..Default::default()
+                }
+            };
             self.discover_thumbs_pending.insert(key.clone());
-            targets.push((imdb.clone(), key, url));
+            targets.push((imdb.clone(), key, url, meta_info));
             if targets.len() >= 40 {
                 break;
             }
@@ -678,25 +707,50 @@ impl PearTube {
                     std::thread::scope(|s| {
                         let handles: Vec<_> = batch
                             .iter()
-                            .map(|(imdb, key, url)| {
+                            .map(|(imdb, key, url, meta_info)| {
                                 let imdb = imdb.clone();
                                 let key = key.clone();
                                 let url = url.clone();
+                                let meta_info = meta_info.clone();
                                 let c = client_chunk.clone();
                                 let svg = svg_chunk.clone();
                                 s.spawn(move || {
-                                    if let Some(hit) = crate::app::read_cached_art_image(
+                                    if let Some((hit, cached_bytes)) = crate::app::read_cached_art_image_with_bytes(
                                         &key,
                                         crate::app::ART_MAX_POSTER_PX,
                                         false,
                                         p2p_only,
                                         svg.clone(),
                                     ) {
+                                        peartube::api::enqueue_meta_art_writeback(
+                                            c.as_ref(),
+                                            meta_info,
+                                            cached_bytes,
+                                            true,
+                                        );
                                         return (key, Some(hit));
                                     }
+                                    // 1. P2P-first: check local node / connected peers before hitting clearnet!
+                                    if let Some(api) = c.as_ref()
+                                        && let Ok(Some(card)) = api.meta_card(&imdb)
+                                        && let Some(p2p_url) = card.poster_url.as_deref()
+                                        && p2p_url.starts_with("/v1/art/")
+                                        && let Ok(bytes) = fetch_art_bytes(p2p_url, Some(api), p2p_only)
+                                        && let Some((img, _)) = crate::app::decode_and_cache_art_image_with_bytes(
+                                            &key,
+                                            bytes,
+                                            crate::app::ART_MAX_POSTER_PX,
+                                            false,
+                                            p2p_only,
+                                            svg.clone(),
+                                        )
+                                    {
+                                        return (key, Some(img));
+                                    }
+                                    // 2. Clearnet fallback: fetch, downscale, cache locally, and write-through to P2P store!
                                     let decode_url = |u: &str| {
                                         fetch_art_bytes(u, c.as_ref(), p2p_only).ok().and_then(|bytes| {
-                                            crate::app::decode_and_cache_art_image(
+                                            crate::app::decode_and_cache_art_image_with_bytes(
                                                 &key,
                                                 bytes,
                                                 crate::app::ART_MAX_POSTER_PX,
@@ -706,15 +760,26 @@ impl PearTube {
                                             )
                                         })
                                     };
-                                    let mut img = decode_url(&url);
-                                    if img.is_none()
+                                    let mut decoded = decode_url(&url);
+                                    if decoded.is_none()
                                         && !p2p_only
                                         && let Some(fallback) = imdb_poster_url(&imdb)
                                         && fallback != url
                                     {
-                                        img = decode_url(&fallback);
+                                        decoded = decode_url(&fallback);
                                     }
-                                    (key, img)
+                                    if let Some((img, resized_bytes)) = decoded {
+                                        if !p2p_only && !url.starts_with("/v1/art/") {
+                                            peartube::api::enqueue_meta_art_writeback(
+                                                c.as_ref(),
+                                                meta_info,
+                                                resized_bytes,
+                                                false,
+                                            );
+                                        }
+                                        return (key, Some(img));
+                                    }
+                                    (key, None)
                                 })
                             })
                             .collect();

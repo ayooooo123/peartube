@@ -281,6 +281,10 @@ impl ApiClient {
         self.get_optional_json(&format!("/v1/meta/card/{encoded}"), "meta card")
     }
 
+    pub fn post_meta_cache(&self, payload: &Value) -> Result<Value, String> {
+        self.post("/v1/meta/cache", payload, Duration::from_secs(3))
+    }
+
     pub fn meta_detail(&self, id: &str) -> Result<Option<MetaDetail>, String> {
         let clean = id.trim();
         if clean.is_empty() {
@@ -4217,8 +4221,154 @@ fn prune_art_disk_cache(dir: &std::path::Path, max_files: usize, target_files: u
     }
 }
 
+/// Standard RFC 4648 base64 encoder used for `POST /v1/meta/cache` artwork write-through.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Metadata attached to a downscaled poster or backdrop written through to `POST /v1/meta/cache`.
+#[derive(Clone, Debug, Default)]
+pub struct MetaCardWriteback {
+    pub imdb: String,
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub year: Option<u16>,
+    pub rating_x10: Option<u16>,
+    pub genres: Vec<String>,
+    pub is_backdrop: bool,
+}
+
+const MAX_META_WRITEBACK_ART_BYTES: usize = 256 * 1024;
+
+struct MetaWritebackJob {
+    client: ApiClient,
+    info: MetaCardWriteback,
+    art_bytes: Vec<u8>,
+    check_existing_first: bool,
+}
+
+fn meta_writeback_sender() -> &'static std::sync::mpsc::SyncSender<MetaWritebackJob> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<MetaWritebackJob>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<MetaWritebackJob>(64);
+        let _ = std::thread::Builder::new()
+            .name("peartube-meta-writeback".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if job.check_existing_first
+                        && let Ok(Some(card)) = job.client.meta_card(&job.info.imdb)
+                    {
+                        let already_has = if job.info.is_backdrop {
+                            !card.backdrop_hash.trim().is_empty()
+                        } else {
+                            !card.poster_hash.trim().is_empty()
+                        };
+                        if already_has {
+                            continue;
+                        }
+                    }
+                    let mut map = serde_json::Map::new();
+                    map.insert("id".into(), Value::String(job.info.imdb.clone()));
+                    if let Some(kind) = job.info.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        map.insert("kind".into(), Value::String(kind.to_string()));
+                    }
+                    if let Some(title) = job.info.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        map.insert("title".into(), Value::String(title.to_string()));
+                    }
+                    if let Some(year) = job.info.year.filter(|&y| y > 0) {
+                        map.insert("year".into(), Value::from(year));
+                    }
+                    if let Some(rating) = job.info.rating_x10.filter(|&r| r > 0 && r <= 100) {
+                        map.insert("ratingX10".into(), Value::from(rating));
+                    }
+                    if !job.info.genres.is_empty() {
+                        map.insert(
+                            "genres".into(),
+                            Value::Array(job.info.genres.iter().cloned().map(Value::String).collect()),
+                        );
+                    }
+                    let field = if job.info.is_backdrop {
+                        "backdropBase64"
+                    } else {
+                        "posterBase64"
+                    };
+                    map.insert(field.into(), Value::String(encode_base64(&job.art_bytes)));
+                    let _ = job.client.post_meta_cache(&Value::Object(map));
+                }
+            });
+        tx
+    })
+}
+
+/// Non-blocking fire-and-forget write-through of downscaled poster/backdrop bytes to the local
+/// node's `POST /v1/meta/cache` disk store so connected LAN/WAN peers can fetch them over P2P.
+///
+/// Deduplicated per `(imdb, slot)` for the lifetime of the process and bounded to 64 queued items
+/// on a single background worker thread so rendering latency and idle RAM stay flat.
+pub fn enqueue_meta_art_writeback(
+    client: Option<&ApiClient>,
+    info: MetaCardWriteback,
+    art_bytes: Vec<u8>,
+    check_existing_first: bool,
+) {
+    let Some(client) = client else {
+        return;
+    };
+    let clean_id = info.imdb.trim();
+    if clean_id.is_empty()
+        || art_bytes.is_empty()
+        || art_bytes.len() > MAX_META_WRITEBACK_ART_BYTES
+    {
+        return;
+    }
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let slot = if info.is_backdrop { "backdrop" } else { "poster" };
+    let dedup_key = format!("{}:{slot}", clean_id.to_ascii_lowercase());
+    if let Ok(mut guard) = seen.lock()
+        && !guard.insert(dedup_key)
+    {
+        return;
+    }
+    let _ = meta_writeback_sender().try_send(MetaWritebackJob {
+        client: client.clone(),
+        info,
+        art_bytes,
+        check_existing_first,
+    });
+}
+
 #[cfg(test)]
 mod art_cache_tests {
+    #[test]
+    fn encode_base64_matches_rfc4648() {
+        assert_eq!(super::encode_base64(b""), "");
+        assert_eq!(super::encode_base64(b"f"), "Zg==");
+        assert_eq!(super::encode_base64(b"fo"), "Zm8=");
+        assert_eq!(super::encode_base64(b"foo"), "Zm9v");
+        assert_eq!(super::encode_base64(b"foobar"), "Zm9vYmFy");
+    }
     use super::*;
 
     #[test]

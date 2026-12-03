@@ -489,7 +489,7 @@ impl PearTube {
             ),
         };
 
-        let rec_shelves: Vec<_> = self
+        let rec_shelves: Vec<&crate::catalog_shelves::ShelfData> = self
             .external_catalog
             .because_you_watched_shelves
             .iter()
@@ -497,12 +497,10 @@ impl PearTube {
                 !s.visible_items.is_empty()
                     && genre_media_type.is_none_or(|mt| s.spec.media_type == mt)
             })
-            .cloned()
             .collect();
-        let curated_shelves: Vec<_> = surface_shelves
+        let curated_shelves: Vec<&crate::catalog_shelves::ShelfData> = surface_shelves
             .iter()
             .filter(|s| !s.visible_items.is_empty() || s.loading)
-            .cloned()
             .collect();
         let any_shelf_items = !rec_shelves.is_empty()
             || curated_shelves.iter().any(|s| !s.visible_items.is_empty());
@@ -514,20 +512,32 @@ impl PearTube {
             })
             .when(genre_active, |col| col.child(self.render_watch_genre_grid(cx)))
             .when(!genre_active, |col| {
-                col.when(!rec_shelves.is_empty(), |c| {
-                    c.children(rec_shelves.iter().map(|shelf| {
-                        self.render_catalog_shelf_rail(
+                col.when(!rec_shelves.is_empty() || !curated_shelves.is_empty(), |c| {
+                    let mut y_cursor = 560.0;
+                    let mut rails = Vec::with_capacity(rec_shelves.len() + curated_shelves.len());
+                    for shelf in &rec_shelves {
+                        let h = Self::shelf_rail_height(shelf);
+                        rails.push(self.render_windowed_shelf_rail(
                             ShelfSurface::Recommendations,
                             shelf,
                             "watch-rec-shelf",
+                            y_cursor,
                             cx,
-                        )
-                    }))
-                })
-                .when(!curated_shelves.is_empty(), |c| {
-                    c.children(curated_shelves.iter().map(|shelf| {
-                        self.render_catalog_shelf_rail(surface, shelf, id_prefix, cx)
-                    }))
+                        ));
+                        y_cursor += h + 28.0;
+                    }
+                    for shelf in &curated_shelves {
+                        let h = Self::shelf_rail_height(shelf);
+                        rails.push(self.render_windowed_shelf_rail(
+                            surface,
+                            shelf,
+                            id_prefix,
+                            y_cursor,
+                            cx,
+                        ));
+                        y_cursor += h + 28.0;
+                    }
+                    c.children(rails)
                 })
                 .when(!any_shelf_items && surface_loading, |c| {
                     c.child(

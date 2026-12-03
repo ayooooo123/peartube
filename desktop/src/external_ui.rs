@@ -2611,17 +2611,10 @@ impl PearTube {
     ) -> Div {
         let shelf_id_left = shelf.spec.id.clone();
         let shelf_id_right = shelf.spec.id.clone();
+        let shelf_id_all = shelf.spec.id.clone();
         let has_more_right = shelf.has_more;
         let left_handle = scroll_handle.clone();
         let right_handle = scroll_handle;
-        let spec_all = shelf.spec.clone();
-        let items_all = if !shelf.raw_items.is_empty() {
-            shelf.raw_items.clone()
-        } else {
-            shelf.visible_items.clone()
-        };
-        let next_skip_all = shelf.next_skip;
-        let has_more_all = shelf.has_more;
         let sid = shelf.spec.id.as_str();
 
         let step_btn = |btn_id: String, icon: Lucide| {
@@ -2703,16 +2696,56 @@ impl PearTube {
                             .small()
                             .label("See all")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_catalog_shelf(
-                                    spec_all.clone(),
-                                    items_all.clone(),
-                                    next_skip_all,
-                                    has_more_all,
-                                    cx,
-                                );
+                                let found = this
+                                    .external_catalog
+                                    .shelves(surface)
+                                    .iter()
+                                    .find(|s| s.spec.id == shelf_id_all)
+                                    .map(|s| {
+                                        let items = if !s.raw_items.is_empty() {
+                                            s.raw_items.clone()
+                                        } else {
+                                            s.visible_items.clone()
+                                        };
+                                        (s.spec.clone(), items, s.next_skip, s.has_more)
+                                    });
+                                if let Some((spec, items, next_skip, has_more)) = found {
+                                    this.open_catalog_shelf(spec, items, next_skip, has_more, cx);
+                                }
                             })),
                     ),
             )
+    }
+
+    pub(crate) fn shelf_rail_height(shelf: &ShelfData) -> f32 {
+        if shelf.spec.subtitle.is_some() {
+            344.0
+        } else {
+            326.0
+        }
+    }
+
+    /// Virtualizes vertical shelf rails against `main_scroll_handle`: shelves more than 900px
+    /// outside the viewport render a single fixed-height spacer div instead of hundreds of poster
+    /// elements, keeping vertical scrolling O(visible shelves).
+    pub(crate) fn render_windowed_shelf_rail(
+        &self,
+        surface: ShelfSurface,
+        shelf: &ShelfData,
+        id_prefix: &str,
+        shelf_top_y: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let shelf_h = Self::shelf_rail_height(shelf);
+        let scroll_y = (-f32::from(self.main_scroll_handle.offset().y)).max(0.0);
+        let viewport_h = f32::from(self.main_scroll_handle.bounds().size.height).max(900.0);
+        const OVERSCAN: f32 = 900.0;
+        if shelf_top_y + shelf_h < scroll_y - OVERSCAN
+            || shelf_top_y > scroll_y + viewport_h + OVERSCAN
+        {
+            return div().w_full().h(px(shelf_h));
+        }
+        self.render_catalog_shelf_rail(surface, shelf, id_prefix, cx)
     }
 
     pub(crate) fn render_catalog_shelf_rail(
@@ -2768,16 +2801,38 @@ impl PearTube {
                         }
                     }))
                     .children({
-                        let off_x: f32 = scroll_handle.offset().x.into();
-                        let needed = ((-off_x).max(0.0) / 172.0) as usize + 24;
-                        let render_limit = needed.div_ceil(24).saturating_mul(24).min(shelf.visible_items.len());
-                        shelf.visible_items.iter().take(render_limit).enumerate().map(|(idx, item)| {
-                            self.render_shelf_poster_card(
-                                item,
-                                format!("{id_prefix}-{sid}-{idx}-{}", item.imdb_id),
-                                cx,
-                            )
-                        })
+                        const CARD_STRIDE: f32 = 172.0; // 156px card + 16px gap_4
+                        const CARD_GAP: f32 = 16.0;
+                        let off_x = (-f32::from(scroll_handle.offset().x)).max(0.0);
+                        let viewport_w = f32::from(scroll_handle.bounds().size.width).max(1280.0);
+                        let total = shelf.visible_items.len();
+                        let start = ((off_x / CARD_STRIDE).floor() as usize)
+                            .saturating_sub(2)
+                            .min(total);
+                        let visible_count = ((viewport_w / CARD_STRIDE).ceil() as usize + 5).max(10);
+                        let end = (start + visible_count).min(total);
+                        let mut elems: Vec<AnyElement> =
+                            Vec::with_capacity((end - start) + 2);
+                        if start > 0 {
+                            let lead_w = (start as f32 * CARD_STRIDE - CARD_GAP).max(0.0);
+                            elems.push(div().flex_none().w(px(lead_w)).h(px(1.)).into_any_element());
+                        }
+                        for (idx, item) in shelf.visible_items[start..end].iter().enumerate() {
+                            let abs_idx = start + idx;
+                            elems.push(
+                                self.render_shelf_poster_card(
+                                    item,
+                                    format!("{id_prefix}-{sid}-{abs_idx}-{}", item.imdb_id),
+                                    cx,
+                                )
+                                .into_any_element(),
+                            );
+                        }
+                        if end < total {
+                            let trail_w = ((total - end) as f32 * CARD_STRIDE - CARD_GAP).max(0.0);
+                            elems.push(div().flex_none().w(px(trail_w)).h(px(1.)).into_any_element());
+                        }
+                        elems
                     })
                     .when(loading_more, |row| {
                         row.child(

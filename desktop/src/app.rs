@@ -373,6 +373,7 @@ pub struct PearTube {
     pub net_up_hist: VecDeque<u64>,
     pub net_phase: f32,
     _net_poll: Task<()>,
+    status_poll_wake: futures_channel::mpsc::UnboundedSender<()>,
     pub artist_show_all: HashSet<String>,
     pub add_modal: Option<AddModalForm>,
     pub cast_modal: Option<CastSheetForm>,
@@ -923,6 +924,8 @@ impl PearTube {
             }
         });
 
+        let (status_poll_wake, status_poll_wake_rx) = futures_channel::mpsc::unbounded();
+
         PearTube {
             settings,
             status: None,
@@ -972,7 +975,8 @@ impl PearTube {
             net_down_hist: VecDeque::with_capacity(40),
             net_up_hist: VecDeque::with_capacity(40),
             net_phase: 0.6,
-            _net_poll: cx.spawn(async move |this, cx| poll_network_status(this, cx).await),
+            _net_poll: cx.spawn(async move |this, cx| poll_network_status(this, status_poll_wake_rx, cx).await),
+            status_poll_wake,
             artist_show_all: HashSet::new(),
             add_modal: None,
             cast_modal: None,
@@ -1575,6 +1579,9 @@ impl PearTube {
         let room_changed = self.room != room;
         self.room = room.clone();
         self.screen = Screen::List;
+        if matches!(room, Room::Network(_)) {
+            let _ = self.status_poll_wake.unbounded_send(());
+        }
         if room_changed {
             self.prefetch_visible_room_art(cx);
         }
@@ -2060,6 +2067,7 @@ impl PearTube {
     }
 
     pub fn ensure_jobs_poller(&mut self, cx: &mut Context<Self>) {
+        let _ = self.status_poll_wake.unbounded_send(());
         if self.jobs_poll.is_some() {
             return;
         }
@@ -7739,6 +7747,7 @@ impl PearTube {
         self.cmdk_open = false;
         self.add_modal = None;
         self.cast_modal = Some(CastSheetForm::new(pending_entry, window, cx));
+        let _ = self.status_poll_wake.unbounded_send(());
         if let Screen::Play(play) = &self.screen {
             play.update(cx, |s, cx| s.set_cast_open(true, cx));
         }
@@ -9829,10 +9838,14 @@ async fn follow_urls(this: WeakEntity<PearTube>, mut rx: UnboundedReceiver<Strin
     }
 }
 
-async fn poll_network_status(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
+async fn poll_network_status(
+    this: WeakEntity<PearTube>,
+    mut wake_rx: UnboundedReceiver<()>,
+    cx: &mut AsyncApp,
+) {
     let mut tick_count: u64 = 0;
     loop {
-        let (alive, on_net_room, animating, has_live_activity) = this
+        let (alive, on_net_room, animating, has_live_activity, has_status) = this
             .read_with(cx, |this, _| {
                 let on_net_room = matches!(this.screen, Screen::List)
                     && this.detail.is_none()
@@ -9842,22 +9855,27 @@ async fn poll_network_status(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 let has_live_activity = this.active_job_count() > 0
                     || this.chromecast_status.active
                     || this.cast_modal.is_some();
-                (true, on_net_room, on_net_canvas, has_live_activity)
+                (true, on_net_room, on_net_canvas, has_live_activity, this.status.is_some())
             })
-            .unwrap_or((false, false, false, false));
+            .unwrap_or((false, false, false, false, false));
         if !alive {
             break;
         }
         let occluded = peartube::keychain::is_main_window_occluded();
         let animate_now = animating && !occluded;
-        // Event-driven at idle: only poll frequently when viewing Network or running active
-        // transfers/cast; otherwise sleep 10s (real peer/channel updates arrive via pushed events).
+        // Pure push-only at idle: zero timers and zero HTTP/FFI polls until the user enters
+        // Network, starts a transfer/cast, or the engine pushes an event.
+        if !animate_now && !on_net_room && !has_live_activity && has_status {
+            if wake_rx.next().await.is_none() {
+                break;
+            }
+            while wake_rx.try_recv().is_ok() {}
+            continue;
+        }
         let step_ms = if animate_now {
             120
-        } else if on_net_room || has_live_activity {
-            2_000
         } else {
-            10_000
+            2_000
         };
         cx.background_executor().timer(Duration::from_millis(step_ms)).await;
         if animate_now {

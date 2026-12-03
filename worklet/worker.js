@@ -531,7 +531,6 @@ Bare.on('resume', () => { suspendState.resume().catch(fatal) })
 
 function start ({ ipc: channel }, ready) {
   ipc = channel
-  Bare.on('workerSend', send)
   let pending = b4a.alloc(0)
   ipc.on('data', chunk => {
     pending = b4a.concat([pending, chunk])
@@ -551,7 +550,6 @@ function start ({ ipc: channel }, ready) {
   }, 2000)
   ready()
   return async function stop () {
-    Bare.off('workerSend', send)
     clearInterval(lanTimer)
     clearInterval(transferTimer)
     await serial(close)

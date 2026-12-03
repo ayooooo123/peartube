@@ -820,6 +820,9 @@ impl Transport {
                                 }
                             }
                             Err(err) => {
+                                let detail = format_bare_worker_error(&err);
+                                eprintln!("PearTube P2P worker exited with error: {detail}");
+                                log_worker_error(&detail);
                                 shared.broadcast(Event::Fatal(err.to_string()));
                                 break;
                             }
@@ -849,6 +852,47 @@ impl Transport {
 
     fn resume(&self) {
         self.worklet.resume();
+    }
+}
+
+#[cfg(not(feature = "engine-rust"))]
+fn format_bare_worker_error(err: &std::io::Error) -> String {
+    if let Some(we) = err.get_ref().and_then(|e| e.downcast_ref::<bare_stow_host::WorkerError>()) {
+        let mut out = format!("[{}] {}", we.code, we.message);
+        if let Some(code) = we.exit_code {
+            out.push_str(&format!(" (exit={code})"));
+        }
+        if let Some(sig) = we.signal {
+            out.push_str(&format!(" (signal={sig})"));
+        }
+        if let Some(stack) = we.stack.as_deref().filter(|s| !s.is_empty()) {
+            out.push('\n');
+            out.push_str(stack);
+        }
+        out
+    } else {
+        err.to_string()
+    }
+}
+
+#[cfg(not(feature = "engine-rust"))]
+fn log_worker_error(detail: &str) {
+    let dir = DATA_DIR.as_path();
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join("worker-error.log");
+    let truncate = std::fs::metadata(&path).map(|m| m.len() > 64 * 1024).unwrap_or(false);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!truncate)
+        .truncate(truncate)
+        .open(&path)
+    {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(file, "[{ts}] {detail}");
     }
 }
 

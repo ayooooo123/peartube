@@ -505,9 +505,11 @@ async function handle (line) {
   }
 }
 
-// Non-fatal background warnings log to native system log and notify the host; uncaught errors
-// are caught by bare-stow-runtime, which runs stop() and sends structured error/exit frames.
+// Non-fatal background warnings log to native system log and notify the host; keep the
+// P2P node alive across transient peer/socket/mDNS errors instead of letting
+// bare-stow-runtime tear down RocksDB and exit the worklet.
 const fatal = err => {
+  console.error('worker fatal:', err?.stack || err)
   logger.error('worker fatal: %s', err?.stack || err)
   send({ event: 'fatal', error: String(err?.message || err) })
 }
@@ -554,5 +556,14 @@ function start ({ ipc: channel }, ready) {
   }
 }
 
+const prevUncaught = new Set(Bare.listeners('uncaughtException'))
+const prevRejection = new Set(Bare.listeners('unhandledRejection'))
 const stow = runtime.attach(Bare.IPC)
+for (const fn of Bare.listeners('uncaughtException')) {
+  if (!prevUncaught.has(fn)) Bare.off('uncaughtException', fn)
+}
+for (const fn of Bare.listeners('unhandledRejection')) {
+  if (!prevRejection.has(fn)) Bare.off('unhandledRejection', fn)
+}
+Bare.on('uncaughtException', fatal).on('unhandledRejection', fatal)
 stow.run(() => start, { ipc: stow })

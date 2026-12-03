@@ -9240,6 +9240,7 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
     while let Some(mut event) = events.next().await {
         let mut needs_refresh = false;
         let mut needs_account_sync = false;
+        let mut saw_fatal = false;
         cx.background_executor().timer(Duration::from_millis(180)).await;
         loop {
             match event {
@@ -9285,10 +9286,13 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 }
                 Event::ReceiverCommand(_) => {}
                 Event::Fatal(msg) => {
+                    saw_fatal = true;
                     let _ = this.update(cx, |this, cx| this.fail(msg, cx));
                 }
                 Event::Exited => {
-                    let _ = this.update(cx, |this, cx| this.fail("The P2P worker stopped".into(), cx));
+                    if !saw_fatal {
+                        let _ = this.update(cx, |this, cx| this.fail("The P2P worker stopped".into(), cx));
+                    }
                     return;
                 }
             }

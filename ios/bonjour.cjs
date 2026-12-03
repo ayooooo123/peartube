@@ -4,7 +4,15 @@ const EventEmitter = require('bare-events')
 // This implements the BonjourAdapter dependency without a multicast entitlement.
 let next = 0
 const handles = new Map()
-const send = msg => Bare.IPC.write(JSON.stringify({ event: 'bonjour', ...msg }) + '\n')
+// Route through worklet/worker.js's bare-stow framed sender so raw JSON never
+// corrupts Bare.IPC's length-prefixed framing; fall back to Bare.IPC only when
+// loaded standalone without the stow runtime.
+const send = msg => {
+  const payload = { event: 'bonjour', ...msg }
+  if (!Bare.emit('workerSend', payload)) {
+    Bare.IPC.write(JSON.stringify(payload) + '\n')
+  }
+}
 Bare.on('appEvent', msg => {
   if (msg.event !== 'bonjour') return
   const handle = handles.get(msg.handle)

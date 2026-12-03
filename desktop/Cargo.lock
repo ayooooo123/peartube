@@ -478,7 +478,7 @@ dependencies = [
 [[package]]
 name = "audio-trim"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -927,7 +927,7 @@ dependencies = [
 [[package]]
 name = "codec-als"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -935,7 +935,7 @@ dependencies = [
 [[package]]
 name = "codec-ape"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -943,7 +943,7 @@ dependencies = [
 [[package]]
 name = "codec-apple-audio"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -951,7 +951,7 @@ dependencies = [
 [[package]]
 name = "codec-atrac"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -959,7 +959,7 @@ dependencies = [
 [[package]]
 name = "codec-dca"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -968,7 +968,7 @@ dependencies = [
 [[package]]
 name = "codec-dv"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -976,7 +976,7 @@ dependencies = [
 [[package]]
 name = "codec-gsm"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -984,7 +984,7 @@ dependencies = [
 [[package]]
 name = "codec-lpcm"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -992,7 +992,7 @@ dependencies = [
 [[package]]
 name = "codec-midi"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1000,7 +1000,7 @@ dependencies = [
 [[package]]
 name = "codec-mlp"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -1009,7 +1009,7 @@ dependencies = [
 [[package]]
 name = "codec-mp1"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "mpegaudiodsp",
  "oxideav-core",
@@ -1018,7 +1018,7 @@ dependencies = [
 [[package]]
 name = "codec-mp2"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
  "oxideav-mp2",
@@ -1027,7 +1027,7 @@ dependencies = [
 [[package]]
 name = "codec-musepack"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "mpegaudiodsp",
  "oxideav-core",
@@ -1036,7 +1036,7 @@ dependencies = [
 [[package]]
 name = "codec-ra"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1044,7 +1044,7 @@ dependencies = [
 [[package]]
 name = "codec-rv"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1052,7 +1052,7 @@ dependencies = [
 [[package]]
 name = "codec-shorten"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1060,7 +1060,7 @@ dependencies = [
 [[package]]
 name = "codec-speech"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1068,7 +1068,7 @@ dependencies = [
 [[package]]
 name = "codec-speex"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1076,7 +1076,7 @@ dependencies = [
 [[package]]
 name = "codec-svq1"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1084,7 +1084,7 @@ dependencies = [
 [[package]]
 name = "codec-svq3"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "compcol",
  "oxideav-core",
@@ -1093,7 +1093,7 @@ dependencies = [
 [[package]]
 name = "codec-tak"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1101,7 +1101,7 @@ dependencies = [
 [[package]]
 name = "codec-tracker"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1109,7 +1109,7 @@ dependencies = [
 [[package]]
 name = "codec-tta"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1117,7 +1117,7 @@ dependencies = [
 [[package]]
 name = "codec-vp3"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1125,7 +1125,7 @@ dependencies = [
 [[package]]
 name = "codec-vp56"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1133,7 +1133,7 @@ dependencies = [
 [[package]]
 name = "codec-wavpack"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -1142,7 +1142,7 @@ dependencies = [
 [[package]]
 name = "codec-wma"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1150,7 +1150,7 @@ dependencies = [
 [[package]]
 name = "codec-wmv"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -1159,7 +1159,7 @@ dependencies = [
 [[package]]
 name = "codecs"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "codec-als",
  "codec-ape",
@@ -1564,7 +1564,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 [[package]]
 name = "demux-asf"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -1573,7 +1573,7 @@ dependencies = [
 [[package]]
 name = "demux-misc"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -1582,7 +1582,7 @@ dependencies = [
 [[package]]
 name = "demux-mxf"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -1590,7 +1590,7 @@ dependencies = [
 [[package]]
 name = "demux-rm"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -1599,7 +1599,7 @@ dependencies = [
 [[package]]
 name = "demux-seek-core"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -4175,7 +4175,7 @@ dependencies = [
 [[package]]
 name = "mpegaudiodsp"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 
 [[package]]
 name = "multiversion_no_op"
@@ -5592,7 +5592,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "player"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "audio-trim",
  "block2 0.6.2",
@@ -7029,7 +7029,7 @@ dependencies = [
 [[package]]
 name = "subs-bitmap"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -7037,7 +7037,7 @@ dependencies = [
 [[package]]
 name = "subs-cc"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
 ]
@@ -7045,7 +7045,7 @@ dependencies = [
 [[package]]
 name = "subs-render"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "ab_glyph_rasterizer",
  "oxideav-subtitle",
@@ -7060,7 +7060,7 @@ dependencies = [
 [[package]]
 name = "subs-text"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=a433b125f4076dae5b6a7789758e39befb11c849#a433b125f4076dae5b6a7789758e39befb11c849"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
 dependencies = [
  "oxideav-core",
  "roxmltree 0.20.0",

@@ -46,12 +46,23 @@ function parseMasterBestVariant (playlistUrl, body) {
 
 function parseHlsTsSegments (playlistUrl, body) {
   const segments = []
-  let offset = 0, allSized = true, pendingBr = null, nextBrOff = 0
+  let offset = 0, allSized = true, pendingBr = null, nextBrOff = 0, hasEndlist = false, mediaSequence = 0, targetDuration = 4
   for (const raw of String(body || '').split(/\r?\n/)) {
     const line = raw.trim()
     if (!line) continue
+    if (line === '#EXT-X-ENDLIST' || line.startsWith('#EXT-X-ENDLIST:')) { hasEndlist = true; continue }
+    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+      const seq = Number(line.slice(22).trim())
+      if (Number.isFinite(seq) && seq >= 0) mediaSequence = Math.floor(seq)
+      continue
+    }
+    if (line.startsWith('#EXT-X-TARGETDURATION:')) {
+      const td = Number(line.slice(22).trim())
+      if (Number.isFinite(td) && td > 0) targetDuration = td
+      continue
+    }
     if (line.startsWith('#EXT-X-BYTERANGE:')) {
-      const [lenStr, offStr] = line.slice('#EXT-X-BYTERANGE:'.length).trim().split('@')
+      const [lenStr, offStr] = line.slice(17).trim().split('@')
       const len = Number(lenStr)
       if (Number.isFinite(len) && len > 0) pendingBr = { len, off: offStr !== undefined ? Number(offStr) : null }
       continue
@@ -68,11 +79,11 @@ function parseHlsTsSegments (playlistUrl, body) {
       size = parseRRangeSize(url)
       if (!size) allSized = false
     }
-    segments.push({ url, offset, size, upstreamOffset })
+    segments.push({ url, offset, size, upstreamOffset, mediaSequence: mediaSequence + segments.length })
     offset += size
   }
   if (!segments.length) throw Object.assign(new Error('HLS playlist contains no media segments'), { status: 502 })
-  return { segments, totalSize: allSized ? offset : 0 }
+  return { segments, totalSize: allSized ? offset : 0, isLive: !hasEndlist && !allSized, mediaSequence, targetDuration }
 }
 
 function parseClientRange (header, total) {
@@ -167,31 +178,68 @@ async function fetchVirtualRange (segments, vStart, vEnd, opts) {
   return parts.length === 1 ? parts[0] : b4a.concat(parts)
 }
 
+async function streamSegmentToRes (segUrl, opts, res, onAbort) {
+  const { status, req: upReq, res: stream } = await openUpstreamStream(segUrl, { headers: opts.headers, allowPrivate: opts.allowPrivate, agent: opts.agent || false, onAbort, timeoutMs: 20_000 })
+  if (status < 200 || status >= 300) { stream?.resume?.(); upReq?.destroy?.(); return false }
+  const onClose = () => { stream.destroy?.(); upReq?.destroy?.() }
+  res.once('close', onClose)
+  try {
+    for await (const raw of stream) {
+      if (res.destroyed) { onClose(); return false }
+      const chunk = typeof raw === 'string' ? b4a.from(raw) : raw
+      if (!res.write(chunk)) await waitDrainOrClose(res)
+    }
+    return true
+  } finally { res.removeListener?.('close', onClose) }
+}
+
 async function serveUnbounded (segments, opts, req, res, cors) {
   res.writeHead(200, { ...cors, 'content-type': 'video/mp2t' })
   if (req.method === 'HEAD') { res.end(); return }
   const onAbort = makeAbortHook(res)
   for (const seg of segments) {
-    if (res.destroyed) return
-    const { status, req: upReq, res: stream } = await openUpstreamStream(seg.url, {
-      headers: opts.headers,
-      allowPrivate: opts.allowPrivate,
-      agent: opts.agent || false,
-      onAbort,
-      timeoutMs: 20_000
-    })
-    if (status < 200 || status >= 300) { stream?.resume?.(); upReq?.destroy?.(); break }
-    const onClose = () => { stream.destroy?.(); upReq?.destroy?.() }
-    res.once('close', onClose)
-    try {
-      for await (const raw of stream) {
-        if (res.destroyed) { onClose(); return }
-        const chunk = typeof raw === 'string' ? b4a.from(raw) : raw
-        if (!res.write(chunk)) await waitDrainOrClose(res)
+    if (res.destroyed || !(await streamSegmentToRes(seg.url, opts, res, onAbort))) break
+  }
+  if (!res.destroyed) res.end()
+}
+
+function waitLivePollOrClose (ms, res) {
+  return new Promise(resolve => {
+    if (res.destroyed) { resolve(); return }
+    const done = () => { clearTimeout(timer); res.removeListener?.('close', done); resolve() }
+    res.once('close', done)
+    const timer = setTimeout(done, ms)
+  })
+}
+
+async function serveLive ({ activeUrl, parsed, opts }, req, res, cors) {
+  res.writeHead(200, { ...cors, 'content-type': 'video/mp2t' })
+  if (req.method === 'HEAD') { res.end(); return }
+  const onAbort = makeAbortHook(res)
+  let current = parsed, lastSeq = null, firstIter = true, pollErrors = 0
+  while (!res.destroyed) {
+    if (!firstIter) {
+      const waitMs = Math.max(1000, Math.min(3000, Math.round((current.targetDuration || 4) * 500)))
+      await waitLivePollOrClose(waitMs, res)
+      if (res.destroyed) return
+      try {
+        current = parseHlsTsSegments(activeUrl, await fetchText(activeUrl, opts.headers, opts.allowPrivate, opts.agent))
+        pollErrors = 0
+      } catch {
+        if (++pollErrors >= 6) break
+        continue
       }
-    } finally {
-      res.removeListener?.('close', onClose)
     }
+    firstIter = false
+    const nextSegs = lastSeq === null
+      ? current.segments.slice(Math.max(0, current.segments.length - 3))
+      : current.segments.filter(s => s.mediaSequence > lastSeq)
+    for (const seg of nextSegs) {
+      if (res.destroyed) return
+      await streamSegmentToRes(seg.url, opts, res, onAbort).catch(() => false)
+      lastSeq = seg.mediaSequence
+    }
+    if (!current.isLive) break
   }
   if (!res.destroyed) res.end()
 }
@@ -390,7 +438,8 @@ async function createHlsTsSession ({ playlistUrl, headers = {}, allowPrivate = f
     }
     break
   }
-  const { segments, totalSize } = parseHlsTsSegments(activeUrl, body)
+  const parsed = parseHlsTsSegments(activeUrl, body)
+  const { segments, totalSize, isLive } = parsed
 
   const netOpts = { headers, allowPrivate, agent }
   const blockCache = new Map()
@@ -421,6 +470,7 @@ async function createHlsTsSession ({ playlistUrl, headers = {}, allowPrivate = f
   }
 
   async function serve (req, res, cors = {}) {
+    if (isLive) return serveLive({ activeUrl, parsed, opts: netOpts }, req, res, cors)
     if (totalSize === 0) return serveUnbounded(segments, netOpts, req, res, cors)
     let status = 200, start = 0, end = totalSize - 1
     if (req.headers.range) {

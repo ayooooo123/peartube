@@ -83,7 +83,9 @@ function readWebAsset(name) {
   const candidates = []
   try {
     candidates.push(decodeURIComponent(new URL('../web/assets/' + name, import.meta.url).pathname))
-  } catch {}
+  } catch (err) {
+    void err
+  }
   candidates.push(join('web', 'assets', name))
   for (const file of candidates) {
     let buf

@@ -146,7 +146,6 @@ fun TvsDialog(model: AppModel) {
                                 .fillMaxWidth()
                                 .clip(CardShape)
                                 .background(CardElevated)
-                                .border(1.dp, Line, CardShape)
                                 .clickable { model.playPendingOnThisPhone() }
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -169,7 +168,6 @@ fun TvsDialog(model: AppModel) {
                                 .fillMaxWidth()
                                 .clip(CardShape)
                                 .background(CardElevated)
-                                .border(1.dp, Line, CardShape)
                                 .padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
@@ -251,7 +249,6 @@ fun TvsDialog(model: AppModel) {
                                 .fillMaxWidth()
                                 .clip(CardShape)
                                 .background(CardElevated)
-                                .border(1.dp, Accent.copy(alpha = 0.35f), CardShape)
                                 .padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
@@ -424,7 +421,9 @@ fun TvsDialog(model: AppModel) {
                                 .fillMaxWidth()
                                 .clip(CardShape)
                                 .background(CardElevated)
-                                .border(1.dp, if (isPlayingHere) Accent.copy(alpha = 0.45f) else Line, CardShape)
+                                .then(
+                                    if (isPlayingHere) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), CardShape) else Modifier,
+                                )
                                 .clickable(enabled = !ccBusy) { model.castToChromecast(dev) }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -480,7 +479,9 @@ fun TvsDialog(model: AppModel) {
                                 .fillMaxWidth()
                                 .clip(CardShape)
                                 .background(CardElevated)
-                                .border(1.dp, if (isPlayingHere) Accent.copy(alpha = 0.4f) else Line, CardShape)
+                                .then(
+                                    if (isPlayingHere) Modifier.border(0.75.dp, Accent.copy(alpha = 0.4f), CardShape) else Modifier,
+                                )
                                 .clickable(enabled = canSelect) { model.selectCastReceiver(receiver) }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -607,7 +608,6 @@ fun CastRemoteBar(model: AppModel) {
     val ccStatus by model.chromecastStatus.collectAsState()
     val density = LocalDensity.current
     val upThresholdPx = remember(density) { with(density) { 40.dp.toPx() } }
-    val pillShape = RoundedCornerShape(20.dp)
 
     if (cast.session == null && ccStatus.active) {
         val devName = ccStatus.device?.name?.ifBlank { "Chromecast" } ?: "Chromecast"
@@ -627,19 +627,18 @@ fun CastRemoteBar(model: AppModel) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 4.dp)
-                .clip(pillShape)
-                .background(CardBg.copy(alpha = 0.96f), pillShape)
-                .border(0.75.dp, Accent.copy(alpha = 0.35f), pillShape)
+                .background(CardBg)
                 .clickable { model.openCastSheet() },
         ) {
             if (durMs > 0L) {
                 LinearProgressIndicator(
                     progress = { ratio },
-                    modifier = Modifier.fillMaxWidth().height(2.5.dp),
-                    color = Accent,
-                    trackColor = Ink.copy(alpha = 0.08f),
+                    modifier = Modifier.fillMaxWidth().height(2.dp),
+                    color = Brand,
+                    trackColor = Line,
                 )
+            } else {
+                HorizontalDivider(thickness = 0.5.dp, color = Line)
             }
             Row(
                 Modifier
@@ -717,13 +716,10 @@ fun CastRemoteBar(model: AppModel) {
     val session = cast.session ?: lastCastSession.takeIf { reconnecting } ?: return
     val state = session.state
     val title = state.entry?.title?.ifBlank { session.receiverName } ?: session.receiverName
-    Row(
+    Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 4.dp)
-            .clip(pillShape)
-            .background(CardBg.copy(alpha = 0.94f), pillShape)
-            .border(0.5.dp, Ink.copy(alpha = 0.08f), pillShape)
+            .background(CardBg)
             .pointerInput(upThresholdPx) {
                 var dragUp = 0f
                 var opened = false
@@ -746,27 +742,34 @@ fun CastRemoteBar(model: AppModel) {
                     },
                 )
             }
-            .clickable { model.openCastSheet() }
-            .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .clickable { model.openCastSheet() },
     ) {
-        Icon(TvIcon, null, tint = if (reconnecting) Warn else Accent, modifier = Modifier.size(20.dp))
-        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            Text(title, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(
-                text = if (reconnecting) "Reconnecting to ${session.receiverName}…" else "Playing on ${session.receiverName}",
-                color = if (reconnecting) Warn else Accent,
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        CinemaIcon(
-            icon = if (state.playing) PauseIcon else PlayIcon,
-            description = if (state.playing) "Pause" else "Play",
-            tint = Ink,
+        HorizontalDivider(thickness = 0.5.dp, color = Line)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            model.sendCastControl(JSONObject().put("action", "togglePlay"))
+            Icon(TvIcon, null, tint = if (reconnecting) Warn else Accent, modifier = Modifier.size(20.dp))
+            Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                Text(title, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    text = if (reconnecting) "Reconnecting to ${session.receiverName}…" else "Playing on ${session.receiverName}",
+                    color = if (reconnecting) Warn else Accent,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            CinemaIcon(
+                icon = if (state.playing) PauseIcon else PlayIcon,
+                description = if (state.playing) "Pause" else "Play",
+                tint = Ink,
+            ) {
+                model.sendCastControl(JSONObject().put("action", "togglePlay"))
+            }
         }
     }
 }
+

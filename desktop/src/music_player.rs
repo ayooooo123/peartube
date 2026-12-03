@@ -175,14 +175,12 @@ impl PearTube {
                                         .id("dock-play-pause")
                                         .size(px(34.))
                                         .rounded(px(99.))
-                                        .bg(hsla(0., 0., 1., 0.12))
-                                        .border_1()
-                                        .border_color(hsla(0., 0., 1., 0.14))
+                                        .bg(rgb(PEARL))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.22)))
+                                        .hover(|s| s.opacity(0.90))
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             cx.stop_propagation();
@@ -191,7 +189,7 @@ impl PearTube {
                                         .child(
                                             Icon::new(if playing { Lucide::Pause } else { Lucide::Play })
                                                 .with_size(px(14.))
-                                                .text_color(rgb(PEARL)),
+                                                .text_color(rgb(crate::theme::PEARL_INK)),
                                         ),
                                 )
                                 .when(has_next, |row| {

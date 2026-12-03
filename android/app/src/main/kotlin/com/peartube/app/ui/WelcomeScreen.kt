@@ -85,27 +85,14 @@ fun WelcomeScreen(model: AppModel) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(72.dp)
-                    .clip(CircleShape)
-                    .background(Brand.copy(alpha = 0.16f))
-                    .border(1.5.dp, BrandRing.copy(alpha = 0.55f), CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = DevicesIcon,
-                    contentDescription = null,
-                    tint = BrandRing,
-                    modifier = Modifier.size(34.dp),
-                )
-            }
+            PearlOrb(size = 64.dp)
 
             Text(
                 text = "Welcome to PearTube",
                 color = Ink,
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.6).sp,
                 textAlign = TextAlign.Center,
             )
 
@@ -132,12 +119,13 @@ fun WelcomeScreen(model: AppModel) {
                 )
             }
 
-            PrimaryBrandButton(
+            HeroPrimaryButton(
                 text = if (busy) "Generating recovery phrase…" else "Start a new channel",
                 icon = AddIcon,
                 enabled = !busy,
+                shape = ControlShape,
                 onClick = model::beginNewChannelOnboarding,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().height(48.dp),
             )
 
             QuietActionButton(
@@ -151,7 +139,7 @@ fun WelcomeScreen(model: AppModel) {
             Spacer(Modifier.height(4.dp))
 
             Text(
-                text = "Your account keys stay private on your devices — no servers or sign-ups required.",
+                text = "Your account keys stay private on your devices. No servers or sign-ups required.",
                 color = Dim,
                 fontSize = 12.sp,
                 lineHeight = 18.sp,

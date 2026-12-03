@@ -3,13 +3,22 @@ package com.peartube.app.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode as AnimRepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -17,8 +26,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,13 +43,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -52,6 +68,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,9 +82,11 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -102,8 +121,6 @@ fun App(model: AppModel, player: PlayerHost) {
     val screen by model.screen.collectAsState()
     val room by model.currentRoom.collectAsState()
     val catalog by model.catalog.collectAsState()
-    val settings by model.settings.collectAsState()
-    val cinemaDiscover by model.cinemaDiscoverData.collectAsState()
     val status by model.status.collectAsState()
     val cast by model.cast.collectAsState()
     val castReconnecting by model.castReconnecting.collectAsState()
@@ -135,6 +152,12 @@ fun App(model: AppModel, player: PlayerHost) {
     val externalSearchState by model.externalSearchState.collectAsState()
     val error by model.error.collectAsState()
     val notice by model.notice.collectAsState()
+    val savedNavbarStyle by model.navbarStyleName.collectAsState()
+    val savedPendulumRight by model.pendulumOnRight.collectAsState()
+    LaunchedEffect(savedNavbarStyle, savedPendulumRight) {
+        NavbarStyle.entries.firstOrNull { it.name == savedNavbarStyle }?.let { NavbarLabState.style = it }
+        NavbarLabState.pendulumOnRight = savedPendulumRight
+    }
     val context = LocalContext.current
     val activeTransferCount = remember(acquireJobs, downloads) {
         acquireJobs.count { it.isActive } + downloads.size
@@ -168,7 +191,7 @@ fun App(model: AppModel, player: PlayerHost) {
     }
 
     var showHood by remember { mutableStateOf(false) }
-    var showMenu by remember { mutableStateOf(false) }
+    var navExpanded by remember { mutableStateOf(false) }
     var measuredBottomChromePx by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     var miniCutoutRect by remember { mutableStateOf<MiniCutoutRect?>(null) }
@@ -211,18 +234,18 @@ fun App(model: AppModel, player: PlayerHost) {
 
     BackHandler(
         enabled = !videoFullscreen && !videoPip && !showMusicPlayer &&
-            (showAddDevice || showLinkDevice || externalSearchState.target != null || trackMenuTarget != null || cinemaDetailItem != null || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || showMenu || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
+            (showAddDevice || showLinkDevice || externalSearchState.target != null || trackMenuTarget != null || (cinemaDetailItem != null && screen == Screen.Main) || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || navExpanded || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
     ) {
         when {
             showAddDevice -> model.closeAddDeviceSheet()
             showLinkDevice -> model.closeLinkDeviceSheet()
             externalSearchState.target != null -> model.closeSourcesPicker()
             trackMenuTarget != null -> model.closeTrackMenu()
-            cinemaDetailItem != null -> model.closeCinemaDetail()
+            cinemaDetailItem != null && screen == Screen.Main -> model.closeCinemaDetail()
             peekTarget != null -> model.closePeek()
             showTonightsPick -> model.showTonightsPick.value = false
             showTvs -> model.cancelCast()
-            showMenu -> showMenu = false
+            navExpanded -> navExpanded = false
             showHood -> showHood = false
             showAdd -> model.closeAddSheet()
             screen != Screen.Main -> model.popScreen()
@@ -257,11 +280,10 @@ fun App(model: AppModel, player: PlayerHost) {
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val floatingTopInset = statusBarTop + 58.dp
-    val fallbackBottomInset = navBarBottom + 92.dp +
-        (if (musicState.hasQueue || hasCastRemote) 68.dp else 0.dp)
+    val fallbackBottomInset = navBarBottom + 78.dp
     val floatingBottomInset by remember(fallbackBottomInset) {
         derivedStateOf {
-            if (measuredBottomChromePx > 0) with(density) { measuredBottomChromePx.toDp() } else fallbackBottomInset
+            if (measuredBottomChromePx > 0) with(density) { measuredBottomChromePx.toDp() } + 8.dp else fallbackBottomInset
         }
     }
 
@@ -362,8 +384,8 @@ fun App(model: AppModel, player: PlayerHost) {
                                             )
                                         }
 
-                                        // Single-row contextual top header (zero permanent logo chrome stack)
-                                        val homeHeroBleed = false
+                                        // Single-row contextual top header: full-bleed overlay on Home cinema stage
+                                        val homeHeroBleed = room == Room.Home
                                         RoomTopBar(
                                             room = room,
                                             homeHasHero = homeHeroBleed,
@@ -378,45 +400,38 @@ fun App(model: AppModel, player: PlayerHost) {
                                             modifier = Modifier.align(Alignment.TopCenter),
                                         )
 
-                                    // Floating Bottom Stack: measured dynamically with onSizeChanged before navigationBarsPadding
-                                    Column(
-                                        modifier = Modifier
-                                            .align(Alignment.BottomCenter)
-                                            .fillMaxWidth()
-                                            .onSizeChanged { size ->
-                                                if (measuredBottomChromePx != size.height) {
-                                                    measuredBottomChromePx = size.height
-                                                }
-                                            }
-                                            .background(
-                                                Brush.verticalGradient(
-                                                    0.0f to Color.Transparent,
-                                                    0.45f to BottomScrimStrong,
-                                                    1.0f to Bg,
-                                                ),
-                                            )
-                                            .navigationBarsPadding(),
-                                    ) {
-                                        AutoAcquireToastBar(model)
-                                        if (hasCastRemote) {
-                                            CastRemoteBar(model)
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomCenter)
+                                                .fillMaxWidth()
+                                                .padding(bottom = floatingBottomInset),
+                                        ) {
+                                            AutoAcquireToastBar(model)
                                         }
-                                        if (musicState.hasQueue) {
-                                            MiniPlayerDock(model, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+
+                                        val liveMusicProgress = if (musicState.hasQueue) {
+                                            musicState.durationMs?.takeIf { it > 0L }
+                                                ?.let { (musicState.positionMs.toFloat() / it).coerceIn(0f, 1f) }
+                                        } else {
+                                            null
                                         }
-                                        BottomRoomsBar(
+                                        PearlOrbNavigator(
+                                            model = model,
                                             current = room,
+                                            expanded = navExpanded,
+                                            onExpandedChange = { navExpanded = it },
+                                            musicProgress = liveMusicProgress,
                                             menuBadgeActive = hasCastRemote || activeTransferCount > 0,
+                                            hasCast = hasCastRemote,
+                                            peerCount = (status?.routes?.totalPeers ?: 0L).toInt(),
                                             onSelect = { model.selectRoom(it) },
-                                            onOpenMenu = { showMenu = true },
-                                            onOpenLiked = { model.pushScreen(Screen.LikedSongs) },
+                                            onOpenMusicFull = { model.pushScreen(Screen.MusicPlayerFull) },
                                             onOpenAdd = { model.openAddSheet() },
                                             onOpenCast = { model.openCastSheet() },
                                             onOpenHood = { showHood = true },
                                             onOpenSettings = { model.pushScreen(Screen.Settings) },
-                                            onFocusSearch = { model.selectRoom(Room.Search, focusSearch = true) },
+                                            onHeightChanged = { measuredBottomChromePx = it },
                                         )
-                                    }
                                 }
                             }
                             is Screen.AlbumDetail -> {
@@ -589,13 +604,62 @@ fun App(model: AppModel, player: PlayerHost) {
                     }
                     }
                 }
+                val activeCinema = cinemaDetailItem
+                if (activeCinema != null && screen == Screen.Main) {
+                    val inLibTile = catalog.videos.firstOrNull {
+                        it.imdb.equals(activeCinema.imdbId, ignoreCase = true)
+                    }
+                    ShowDetailScreen(
+                        model = model,
+                        item = activeCinema,
+                        inLibraryTile = inLibTile,
+                        onDismiss = { model.closeCinemaDetail() },
+                        onOpenInLibrary = { tile ->
+                            model.closeCinemaDetail()
+                            model.pushScreen(Screen.TitleDetail(tile.key))
+                        },
+                        onFindOnPearTube = {
+                            model.closeCinemaDetail()
+                            model.openSearchFor(activeCinema.title, askRelays = true)
+                        },
+                        onSelectGenre = { genre ->
+                            model.closeCinemaDetail()
+                            model.selectRoom(Room.Discover)
+                            model.setDiscoverTab(DiscoverTab.Cinema)
+                            model.loadCinemaDiscover(genre)
+                        },
+                        onSearchCast = { actor ->
+                            model.closeCinemaDetail()
+                            model.openSearchFor(actor, askRelays = false)
+                        },
+                    )
+                }
+
                 SnackbarHost(
-                    snackbar,
-                    Modifier
+                    hostState = snackbar,
+                    modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(bottom = 86.dp, start = 16.dp, end = 16.dp),
-                )
+                        .padding(bottom = floatingBottomInset, start = 16.dp, end = 16.dp),
+                ) { data ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(CardElevated)
+                            .border(0.5.dp, GlassBorder.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = data.visuals.message,
+                            color = Ink,
+                            fontSize = 13.5.sp,
+                            lineHeight = 18.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
         }
 
@@ -696,38 +760,6 @@ fun App(model: AppModel, player: PlayerHost) {
     }
 
     if (!videoPip) {
-        if (showMenu) {
-            CinemaMenuOverlay(
-                hasCast = hasCastRemote,
-                activeTransfers = activeTransferCount,
-                peerCount = (status?.peers ?: 0L).toInt(),
-                onDismiss = { showMenu = false },
-                onSearch = {
-                    showMenu = false
-                    model.selectRoom(Room.Search, focusSearch = true)
-                },
-                onAddLink = {
-                    showMenu = false
-                    model.openAddSheet()
-                },
-                onCast = {
-                    showMenu = false
-                    model.openCastSheet()
-                },
-                onDevices = {
-                    showMenu = false
-                    model.openAddDeviceSheet()
-                },
-                onHood = {
-                    showMenu = false
-                    showHood = true
-                },
-                onSettings = {
-                    showMenu = false
-                    model.pushScreen(Screen.Settings)
-                },
-            )
-        }
         if (showHood) {
             UnderTheHoodSheet(
                 model = model,
@@ -757,41 +789,11 @@ fun App(model: AppModel, player: PlayerHost) {
                 onOpenSettings = { model.pushScreen(Screen.Settings) },
             )
         }
-        if (externalSearchState.target != null) {
-            ExternalSourcesSheet(model = model)
-        }
         if (showTvs) {
             TvsDialog(model)
         }
-        val activeCinema = cinemaDetailItem
-        if (activeCinema != null) {
-            val inLibTile = catalog.videos.firstOrNull {
-                it.imdb.equals(activeCinema.imdbId, ignoreCase = true)
-            }
-            DiscoverCinemaSheet(
-                model = model,
-                item = activeCinema,
-                inLibraryTile = inLibTile,
-                onDismiss = { model.closeCinemaDetail() },
-                onOpenInLibrary = { tile ->
-                    model.closeCinemaDetail()
-                    model.pushScreen(Screen.TitleDetail(tile.key))
-                },
-                onFindOnPearTube = {
-                    model.closeCinemaDetail()
-                    model.openSearchFor(activeCinema.title, askRelays = true)
-                },
-                onSelectGenre = { genre ->
-                    model.closeCinemaDetail()
-                    model.selectRoom(Room.Discover)
-                    model.setDiscoverTab(DiscoverTab.Cinema)
-                    model.loadCinemaDiscover(genre)
-                },
-                onSearchCast = { actor ->
-                    model.closeCinemaDetail()
-                    model.openSearchFor(actor, askRelays = false)
-                },
-            )
+        if (externalSearchState.target != null) {
+            ExternalSourcesSheet(model = model)
         }
         val activePeek = peekTarget
         if (activePeek != null) {
@@ -860,55 +862,37 @@ fun App(model: AppModel, player: PlayerHost) {
 }
 
 /**
- * Luminous 3D Pearl Orb (warm ivory highlight -> soft pearl -> subtle obsidian rim).
+ * Official PearTube brand mark mirroring Web, Desktop, iOS, and the Android launcher icon:
+ * rounded square with the crisp white play triangle (`M12 9l12 7-12 7z` on 32x32).
  */
 @Composable
 internal fun PearlOrb(
     size: Dp,
     modifier: Modifier = Modifier,
 ) {
+    val shape = RoundedCornerShape(percent = 26)
     Canvas(
         modifier = modifier
             .size(size)
-            .shadow(elevation = 6.dp, shape = CircleShape)
-            .clip(CircleShape)
-            .border(0.75.dp, GlassBorder, CircleShape),
+            .clip(shape)
+            .background(Brand),
     ) {
         val w = this.size.width
         val h = this.size.height
-        val r = maxOf(w, h) * 0.72f
-        drawCircle(
-            brush = Brush.radialGradient(
-                0.0f to PearlHighlight,
-                0.38f to Pearl,
-                0.76f to PearlMid,
-                1.0f to PearlRim,
-                center = Offset(w * 0.32f, h * 0.28f),
-                radius = r.coerceAtLeast(1f),
-            ),
-        )
+        val tri = Path().apply {
+            moveTo(w * (12f / 32f), h * (9f / 32f))
+            lineTo(w * (24f / 32f), h * (16f / 32f))
+            lineTo(w * (12f / 32f), h * (23f / 32f))
+            close()
+        }
+        drawPath(path = tri, color = Color.White)
     }
 }
 
 @Composable
 private fun AmbientRoomWash(room: Room) {
-    val primaryGlow = when (room) {
-        Room.Discover -> AmbientBrandGlow
-        Room.Library, Room.Listen, Room.Watch -> AmbientAccentGlow
-        Room.Home, Room.Search -> AmbientPearlGlow
-    }
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(260.dp)
-            .background(
-                Brush.verticalGradient(
-                    0.0f to primaryGlow,
-                    0.55f to primaryGlow.copy(alpha = 0.04f),
-                    1.0f to Color.Transparent,
-                ),
-            ),
-    )
+    // Keep the cinema surface pure monochrome dark without tinted radial blobs.
+    if (room == Room.Home) return
 }
 
 /**
@@ -971,8 +955,8 @@ private fun RoomTopBar(
         )
     } else {
         Brush.verticalGradient(
-            0.0f to Bg.copy(alpha = 0.78f),
-            0.60f to Bg.copy(alpha = 0.36f),
+            0.0f to Bg.copy(alpha = 0.88f),
+            0.62f to Bg.copy(alpha = 0.56f),
             1.0f to Color.Transparent,
         )
     }
@@ -994,12 +978,12 @@ private fun RoomTopBar(
         ) {
             when (room) {
                 Room.Home -> {
-                    if (!homeHasHero) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(9.dp),
-                        ) {
-                            PearlOrb(size = 24.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                    ) {
+                        PearlOrb(size = 24.dp)
+                        if (!homeHasHero) {
                             Text(
                                 text = "PearTube",
                                 color = Ink,
@@ -1132,8 +1116,7 @@ private fun TopCircleButton(
         modifier = Modifier
             .size(36.dp)
             .clip(CircleShape)
-            .background(GlassBg)
-            .border(0.75.dp, GlassBorder, CircleShape)
+            .background(CardBg.copy(alpha = 0.72f))
             .semantics { contentDescription = description }
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -1157,14 +1140,9 @@ private fun TopStatusPill(
 ) {
     Row(
         modifier = Modifier
-            .height(36.dp)
+            .height(34.dp)
             .clip(PillShape)
-            .background(GlassBg)
-            .border(
-                width = 0.75.dp,
-                color = if (highlighted) FloatingDockBorder else GlassBorder,
-                shape = PillShape,
-            )
+            .background(CardBg.copy(alpha = if (highlighted) 0.85f else 0.65f))
             .semantics { contentDescription = "Swarm status: $label" }
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp),
@@ -1173,15 +1151,15 @@ private fun TopStatusPill(
     ) {
         Box(
             modifier = Modifier
-                .size(8.dp)
+                .size(7.dp)
                 .clip(CircleShape)
                 .background(dotColor.copy(alpha = dotAlpha)),
         )
         Text(
             text = label,
-            color = Ink,
+            color = Ink.copy(alpha = 0.88f),
             fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
+            fontWeight = FontWeight.Medium,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
@@ -1199,321 +1177,19 @@ private fun TopStatusDotCircle(
 ) {
     Box(
         modifier = Modifier
-            .size(36.dp)
+            .size(34.dp)
             .clip(CircleShape)
-            .background(GlassBg)
-            .border(
-                width = 0.75.dp,
-                color = if (highlighted) FloatingDockBorder else GlassBorder,
-                shape = CircleShape,
-            )
+            .background(CardBg.copy(alpha = if (highlighted) 0.85f else 0.65f))
             .semantics { contentDescription = "Swarm status: $label" }
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Box(
             modifier = Modifier
-                .size(9.dp)
+                .size(8.dp)
                 .clip(CircleShape)
                 .background(dotColor.copy(alpha = dotAlpha)),
         )
-    }
-}
-
-private data class DockRoomTab(
-    val room: Room,
-    val label: String,
-    val icon: ImageVector,
-)
-
-private val DOCK_TABS = listOf(
-    DockRoomTab(Room.Home, "Home", HomeIcon),
-    DockRoomTab(Room.Watch, "Watch", WatchIcon),
-    DockRoomTab(Room.Listen, "Listen", ListenIcon),
-    DockRoomTab(Room.Search, "Find", SearchIcon),
-)
-
-private data class TabQuickAction(
-    val label: String,
-    val icon: ImageVector,
-    val onClick: () -> Unit,
-)
-
-/**
- * Floating 4-tab spatial full-capsule bottom dock matching iOS LUMEN v2:
- * Home | Watch | Listen | Find + detached Menu circle, with Prototype 1 quasimodal
- * long-press quick menus blooming directly above each tab.
- */
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun BottomRoomsBar(
-    current: Room,
-    menuBadgeActive: Boolean,
-    onSelect: (Room) -> Unit,
-    onOpenMenu: () -> Unit,
-    onOpenLiked: () -> Unit,
-    onOpenAdd: () -> Unit,
-    onOpenCast: () -> Unit,
-    onOpenHood: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onFocusSearch: () -> Unit,
-) {
-    val haptics = LocalHapticFeedback.current
-    var menuTab by remember { mutableStateOf<Room?>(null) }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 18.dp)
-            .padding(bottom = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .height(56.dp)
-                .shadow(20.dp, PillShape)
-                .clip(PillShape)
-                .background(FloatingDockBg)
-                .border(1.dp, FloatingDockBorder, PillShape)
-                .padding(horizontal = 5.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            DOCK_TABS.forEach { tab ->
-                val isSelected = when (tab.room) {
-                    Room.Watch -> current == Room.Watch || current == Room.Library || current == Room.Discover
-                    else -> current == tab.room
-                }
-                val tint = if (isSelected) Pearl else Dim
-                val actions = when (tab.room) {
-                    Room.Home -> listOf(
-                        TabQuickAction("Liked Songs", HeartFilledIcon, onOpenLiked),
-                        TabQuickAction("Swarm status", ShareIcon, onOpenHood),
-                        TabQuickAction("Settings", SettingsIcon, onOpenSettings),
-                    )
-                    Room.Watch -> listOf(
-                        TabQuickAction("Watch cinema", WatchIcon) { onSelect(Room.Watch) },
-                        TabQuickAction("Cast to TV", TvIcon, onOpenCast),
-                        TabQuickAction("Add link", AddIcon, onOpenAdd),
-                    )
-                    Room.Listen -> listOf(
-                        TabQuickAction("Liked Songs", HeartFilledIcon, onOpenLiked),
-                        TabQuickAction("Listen hub", ListenIcon) { onSelect(Room.Listen) },
-                        TabQuickAction("Add music", AddIcon, onOpenAdd),
-                    )
-                    Room.Search -> listOf(
-                        TabQuickAction("Find media", SearchIcon, onFocusSearch),
-                        TabQuickAction("Add link", AddIcon, onOpenAdd),
-                        TabQuickAction("Cast to TV", TvIcon, onOpenCast),
-                    )
-                    else -> emptyList()
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(PillShape)
-                            .background(if (isSelected) GlassHighlight else Color.Transparent)
-                            .semantics {
-                                role = Role.Tab
-                                selected = isSelected
-                            }
-                            .combinedClickable(
-                                onClick = {
-                                    if (!isSelected) {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    }
-                                    onSelect(tab.room)
-                                },
-                                onLongClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    menuTab = tab.room
-                                },
-                            )
-                            .padding(vertical = 3.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Icon(
-                            imageVector = tab.icon,
-                            contentDescription = null,
-                            tint = tint,
-                            modifier = Modifier.size(19.dp),
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = tab.label,
-                            color = tint,
-                            fontSize = 10.sp,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = menuTab == tab.room && actions.isNotEmpty(),
-                        onDismissRequest = { menuTab = null },
-                        containerColor = FloatingDockBg,
-                    ) {
-                        actions.forEach { act ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = act.label,
-                                        color = Ink,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = act.icon,
-                                        contentDescription = null,
-                                        tint = Pearl,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                },
-                                onClick = {
-                                    menuTab = null
-                                    act.onClick()
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .size(56.dp)
-                .shadow(20.dp, CircleShape)
-                .clip(CircleShape)
-                .background(FloatingDockBg)
-                .border(1.dp, FloatingDockBorder, CircleShape)
-                .testTag(ContractIds.navMenu)
-                .semantics { contentDescription = "Menu" }
-                .clickable(onClick = onOpenMenu),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = MenuIcon,
-                contentDescription = "Menu",
-                tint = Ink,
-                modifier = Modifier.size(22.dp),
-            )
-            if (menuBadgeActive) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 12.dp, end = 12.dp)
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(Accent),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CinemaMenuOverlay(
-    hasCast: Boolean,
-    activeTransfers: Int,
-    peerCount: Int,
-    onDismiss: () -> Unit,
-    onSearch: () -> Unit,
-    onAddLink: () -> Unit,
-    onCast: () -> Unit,
-    onDevices: () -> Unit,
-    onHood: () -> Unit,
-    onSettings: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Bg.copy(alpha = 0.68f))
-            .clickable(onClick = onDismiss),
-        contentAlignment = Alignment.BottomCenter,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(PanelShape)
-                .background(OverlayPanelBg)
-                .border(1.dp, FloatingDockBorder, PanelShape)
-                .clickable(enabled = false) {}
-                .navigationBarsPadding()
-                .padding(horizontal = 18.dp, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Menu", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                CinemaIcon(CloseIcon, "Close menu", Dim, onClick = onDismiss)
-            }
-            CinemaMenuRow(SearchIcon, "Search & Find", "Library, movies, Soulseek, YouTube, relays", BrandHover, onSearch)
-            CinemaMenuRow(
-                AddIcon,
-                "Add Link",
-                if (activeTransfers > 0) "$activeTransfers active transfer(s)" else "Paste a channel, magnet, or page link",
-                Pearl,
-                onAddLink,
-            )
-            CinemaMenuRow(
-                TvIcon,
-                "TVs & Cast",
-                if (hasCast) "Connected to TV receiver" else "Find or pair a nearby TV",
-                if (hasCast) Accent else Ink,
-                onCast,
-            )
-            CinemaMenuRow(QrCodeIcon, "Devices & Pairing", "Link a phone, Mac, or TV via QR", Ink, onDevices)
-            CinemaMenuRow(InfoIcon, "Under the Hood", "$peerCount peer(s) connected", if (peerCount > 0) Accent else Dim, onHood)
-            CinemaMenuRow(SettingsIcon, "Settings & Vault", "Sources, privacy, relay mode & storage", Ink, onSettings)
-        }
-    }
-}
-
-@Composable
-private fun CinemaMenuRow(
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    tint: Color,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(ControlShape)
-                .background(CardElevated),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(19.dp))
-        }
-        Column(Modifier.weight(1f)) {
-            Text(title, color = Ink, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-            Text(subtitle, color = Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        Icon(ChevronRightIcon, contentDescription = null, tint = Dim, modifier = Modifier.size(18.dp))
     }
 }
 

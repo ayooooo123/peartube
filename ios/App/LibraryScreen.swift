@@ -21,6 +21,7 @@ struct MainShellView: View {
     @ObservedObject var music: MusicController
     @State private var path = NavigationPath()
     @State private var showMenu = false
+    @State private var navExpanded = false
 
     private let primaryTabs: [Room] = [.home, .watch, .listen, .search]
 
@@ -71,10 +72,21 @@ struct MainShellView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 8) {
-                FloatingStatusPill(model: model, music: music)
-                floatingBottomBar
-            }
+            PearlOrbNavigator(
+                model: model,
+                music: music,
+                expanded: $navExpanded,
+                onSelectRoom: { room in
+                    if model.room == room {
+                        if !path.isEmpty { path = NavigationPath() }
+                        if room == .search { model.searchAutoFocus = true }
+                    } else {
+                        model.room = room
+                        if room == .search { model.searchAutoFocus = true }
+                    }
+                },
+                onOpenMenu: { showMenu = true }
+            )
             .padding(.horizontal, 14)
             .padding(.bottom, 6)
             .background(
@@ -96,6 +108,7 @@ struct MainShellView: View {
         }
         .onChange(of: model.room) { _, _ in
             if !path.isEmpty { path = NavigationPath() }
+            navExpanded = false
         }
     }
 
@@ -103,14 +116,15 @@ struct MainShellView: View {
         let snap = model.networkSnapshot
         return HStack(spacing: 10) {
             Button { model.showDiagnostics = true } label: {
-                HStack(spacing: 7) {
+                HStack(spacing: 8) {
+                    PTPearTubeLogoMark(size: 20)
                     Text("PearTube")
                         .font(.headline.weight(.bold))
                         .tracking(-0.3)
                         .foregroundStyle(PTColor.ink)
                         .lineLimit(1)
                     Circle()
-                        .fill(snap.totalPeers > 0 ? PTColor.ok : PTColor.dim.opacity(0.5))
+                        .fill(snap.totalPeers > 0 ? PTColor.ok : PTColor.warn)
                         .frame(width: 6, height: 6)
                     if model.busy {
                         ProgressView()
@@ -118,8 +132,8 @@ struct MainShellView: View {
                             .tint(PTColor.brandHover)
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
                 .adaptiveGlass(in: Capsule())
             }
             .buttonStyle(.plain)

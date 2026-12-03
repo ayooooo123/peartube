@@ -1032,6 +1032,8 @@ class AppModel(private val app: Application) {
     val currentRoom = MutableStateFlow(loadLastRoom())
     val shareImportMode = MutableStateFlow(loadShareImportMode())
     val podcastImportFormat = MutableStateFlow(loadPodcastImportFormat())
+    val navbarStyleName = MutableStateFlow(loadNavbarStyleName())
+    val pendulumOnRight = MutableStateFlow(loadPendulumOnRight())
     val autoAcquireBanner = MutableStateFlow<AutoAcquireBanner?>(null)
     val libraryTab = MutableStateFlow(LibrarySubTab.Movies)
     private var lastNonSearchRoom: Room = currentRoom.value.takeUnless { it == Room.Search } ?: Room.Home
@@ -1541,12 +1543,20 @@ class AppModel(private val app: Application) {
     private fun loadIncludeFollowedArtistsInLiked(): Boolean =
         readUiPrefsJson()?.optBoolean("includeFollowedArtistsInLiked", false) == true
 
+    private fun loadNavbarStyleName(): String =
+        readUiPrefsJson()?.optString("navbarStyle").orEmpty().ifBlank { "OpticalLoupe" }
+
+    private fun loadPendulumOnRight(): Boolean =
+        readUiPrefsJson()?.optBoolean("pendulumOnRight", false) == true
+
     private fun saveUiPrefs(
         room: Room = currentRoom.value,
         shareMode: ShareImportMode = shareImportMode.value,
         podcastFormat: PodcastImportFormat = podcastImportFormat.value,
         onboarding: Boolean = onboardingCompleted.value,
         includeFollowed: Boolean = includeFollowedArtistsInLiked.value,
+        navbarStyle: String = navbarStyleName.value,
+        pendulumRight: Boolean = pendulumOnRight.value,
     ) {
         scope.launch(Dispatchers.IO) {
             var stream: java.io.FileOutputStream? = null
@@ -1558,6 +1568,8 @@ class AppModel(private val app: Application) {
                     .put("podcastImportFormat", podcastFormat.id)
                     .put("onboardingCompleted", onboarding)
                     .put("includeFollowedArtistsInLiked", includeFollowed)
+                    .put("navbarStyle", navbarStyle)
+                    .put("pendulumOnRight", pendulumRight)
                 stream = prefsFile.startWrite()
                 stream.write(json.toString().toByteArray(Charsets.UTF_8))
                 prefsFile.finishWrite(stream)
@@ -1654,6 +1666,18 @@ class AppModel(private val app: Application) {
         saveUiPrefs(podcastFormat = format)
     }
 
+    fun setNavbarStyleName(name: String) {
+        if (navbarStyleName.value == name) return
+        navbarStyleName.value = name
+        saveUiPrefs(navbarStyle = name)
+    }
+
+    fun setPendulumOnRight(onRight: Boolean) {
+        if (pendulumOnRight.value == onRight) return
+        pendulumOnRight.value = onRight
+        saveUiPrefs(pendulumRight = onRight)
+    }
+
     private fun showAutoAcquireBanner(banner: AutoAcquireBanner) {
         autoAcquireBannerJob?.cancel()
         autoAcquireBanner.value = banner
@@ -1701,7 +1725,7 @@ class AppModel(private val app: Application) {
         currentRoom.value = resolvedRoom
         showMusicPlayer.value = false
         saveUiPrefs(room = resolvedRoom)
-        if (focusSearch) searchAutoFocus.value = true
+        if (focusSearch || resolvedRoom == Room.Search) searchAutoFocus.value = true
         navStack.value = listOf(Screen.Main)
         when (resolvedRoom) {
             Room.Home -> {
@@ -8515,11 +8539,9 @@ class AppModel(private val app: Application) {
             val res = loopbackApi.testExternalTarget(kind = kind, id = id, config = config)
             res.onSuccess { outcome ->
                 externalTestResult.value = targetKey to outcome
-                notice.value = outcome.detail
             }.onFailure { err ->
                 val msg = err.message ?: "Connection test failed."
                 externalTestResult.value = targetKey to ExternalTestResult(ok = false, detail = msg)
-                notice.value = msg
             }
             externalTestBusy.value = false
         }

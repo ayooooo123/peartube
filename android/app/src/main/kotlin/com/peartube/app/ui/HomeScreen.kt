@@ -26,6 +26,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -379,15 +382,84 @@ fun HomeScreen(
         return
     }
 
+    val stageItems: List<CinemaSpotlight> = remember(startedVideos, films, catalog.clips, cinemaData, homeCatalogShelves) {
+        buildList {
+            startedVideos.firstOrNull()?.let { add(CinemaSpotlight.ContinueVideo(it)) }
+            val addedImdb = mapNotNull { (it as? CinemaSpotlight.ContinueVideo)?.info?.tile?.imdb }.toMutableSet()
+            films.filter { !it.imdb.isNullOrBlank() && it.imdb !in addedImdb }.take(2).forEach { tile ->
+                tile.imdb?.let { addedImdb.add(it) }
+                add(CinemaSpotlight.FeaturedLibraryVideo(tile))
+            }
+            val shelfPool = homeCatalogShelves
+                .take(2)
+                .flatMap { it.items.take(4) }
+                .map { it.toCinemaDiscoverItem() }
+            val discoverPool = (shelfPool + cinemaData?.movies.orEmpty().take(4) + cinemaData?.series.orEmpty().take(3))
+                .filter { it.imdbId.isNotBlank() && it.imdbId !in addedImdb }
+            discoverPool.forEach { item ->
+                if (size < 5 && item.imdbId !in addedImdb) {
+                    addedImdb.add(item.imdbId)
+                    add(CinemaSpotlight.FeaturedDiscoverCinema(item))
+                }
+            }
+            if (isEmpty() && catalog.clips.isNotEmpty()) {
+                add(CinemaSpotlight.FeaturedLibraryVideo(catalog.clips.first()))
+            }
+        }.take(5)
+    }
+
     val showMusic = scope == HomeScope.All || scope == HomeScope.Music
     val showWatch = scope == HomeScope.All || scope == HomeScope.Watch
+    val showFullBleedStage = showWatch && stageItems.isNotEmpty()
+    val listState = rememberLazyListState()
+    LaunchedEffect(showFullBleedStage) {
+        if (showFullBleedStage && listState.firstVisibleItemIndex <= 1) {
+            listState.scrollToItem(0)
+        }
+    }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = contentTop + 4.dp, bottom = bottomPadding),
-        verticalArrangement = Arrangement.spacedBy(26.dp),
+        contentPadding = PaddingValues(
+            top = if (showFullBleedStage) 0.dp else contentTop + 4.dp,
+            bottom = bottomPadding,
+        ),
+        verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
-        // Band 1: Quiet mode scope pills (All · Music · Liked · Watch)
+        // Opening Full-Bleed Editorial Cinema Stage (bleeds cleanly behind status bar)
+        if (showFullBleedStage) {
+            item(key = "home-editorial-stage") {
+                HomeEditorialCinemaStage(
+                    items = stageItems,
+                    topSafeInset = heroTopInset,
+                    onPlayVideo = { tile ->
+                        val entry = primaryEntryForVideo(tile, history)
+                        if (entry != null) {
+                            model.playEntryOrCascade(entry, tile = tile)
+                        } else if (tile.kind == LibraryKind.Movie || tile.kind == LibraryKind.Series) {
+                            model.openSourcesForTitle(tile)
+                        } else {
+                            onOpenTitle(tile.key)
+                        }
+                    },
+                    onResumeVideo = { info ->
+                        model.playEntryOrCascade(
+                            entry = info.entry,
+                            tile = info.tile,
+                            startPositionMs = info.progress.positionMs,
+                        )
+                    },
+                    onSourcesVideo = { tile, entry ->
+                        model.openSourcesForTitle(tile, primaryEntry = entry)
+                    },
+                    onOpenTitle = onOpenTitle,
+                    onOpenDiscoverCinema = { model.openCinemaDetail(it) },
+                )
+            }
+        }
+
+        // Band 1: Unboxed editorial mode tabs (All · Music · Liked · Watch)
         item(key = "home-scope-pills") {
             HomeScopeStrip(
                 selected = scope,
@@ -413,12 +485,12 @@ fun HomeScreen(
             }
         }
 
-        // Band 3: Compact 2-column Quick-Access Grid (Liked Songs pinned first + recent/albums)
+        // Band 3: Editorial Vinyl Rotation Shelf (1:1 large borderless record sleeves instead of cramped 2x3 boxes)
         if (showMusic && quickGridTiles.isNotEmpty()) {
             item(key = "home-quick-grid") {
-                QuickAccessTwoColumnGrid(
+                EditorialVinylRotationShelf(
                     tiles = quickGridTiles,
-                    modifier = Modifier.padding(horizontal = 20.dp),
+                    onSeeAll = { model.selectRoom(Room.Listen) },
                 )
             }
         }
@@ -660,8 +732,8 @@ fun HomeScreen(
             }
         }
 
-        // Band 9: Compact Editorial Cinema Card (only when no Cinema Seat is active, so no duplication)
-        if (showWatch && cinemaSpotlight != null && cinemaSeat == null && (scope == HomeScope.Watch || continueVideos.isEmpty())) {
+        // Band 9: Compact Editorial Cinema Card (only when stage isn't already showing it)
+        if (showWatch && !showFullBleedStage && cinemaSpotlight != null && cinemaSeat == null && (scope == HomeScope.Watch || continueVideos.isEmpty())) {
             item(key = "home-cinema-spotlight") {
                 CompactCinemaSpotlightCard(
                     spotlight = cinemaSpotlight,
@@ -800,41 +872,49 @@ private fun HomeScopeStrip(
     LazyRow(
         modifier = modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 20.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(22.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         items(HomeScope.entries, key = { it.name }) { item ->
             val active = item == selected
             val label = if (item == HomeScope.Liked && likedCount > 0) "Liked · $likedCount" else item.label
-            Row(
+            Column(
                 modifier = Modifier
-                    .height(32.dp)
-                    .clip(PillShape)
-                    .background(if (active) Pearl else Color.Transparent)
-                    .border(1.dp, if (active) Pearl else Line, PillShape)
                     .clickable { onSelect(item) }
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    .padding(vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                if (item == HomeScope.Liked) {
-                    Icon(
-                        imageVector = if (active || likedCount > 0) HeartFilledIcon else HeartOutlineIcon,
-                        contentDescription = null,
-                        tint = when {
-                            active -> PearlInk
-                            likedCount > 0 -> BrandHover
-                            else -> Dim
-                        },
-                        modifier = Modifier.size(13.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (item == HomeScope.Liked) {
+                        Icon(
+                            imageVector = if (active || likedCount > 0) HeartFilledIcon else HeartOutlineIcon,
+                            contentDescription = null,
+                            tint = when {
+                                active -> Pearl
+                                likedCount > 0 -> BrandHover
+                                else -> Dim
+                            },
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                    Text(
+                        text = label,
+                        color = if (active) Pearl else Dim,
+                        fontSize = 14.5.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
                     )
                 }
-                Text(
-                    text = label,
-                    color = if (active) PearlInk else Ink.copy(alpha = 0.82f),
-                    fontSize = 13.sp,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1,
+                Box(
+                    modifier = Modifier
+                        .width(20.dp)
+                        .height(2.dp)
+                        .clip(PillShape)
+                        .background(if (active) Pearl else Color.Transparent),
                 )
             }
         }
@@ -867,7 +947,6 @@ private fun ResumeMusicCard(
             .fillMaxWidth()
             .clip(shape)
             .background(CardBg)
-            .border(1.dp, GlassBorder, shape)
             .clickable(onClick = onOpenPlayer),
     ) {
         Row(
@@ -956,6 +1035,362 @@ private fun ResumeMusicCard(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+private fun HomeEditorialCinemaStage(
+    items: List<CinemaSpotlight>,
+    topSafeInset: Dp,
+    onPlayVideo: (LibraryTile) -> Unit,
+    onResumeVideo: (VideoResumeInfo) -> Unit,
+    onSourcesVideo: (LibraryTile, Entry?) -> Unit,
+    onOpenTitle: (String) -> Unit,
+    onOpenDiscoverCinema: (CinemaDiscoverItem) -> Unit,
+) {
+    if (items.isEmpty()) return
+    val pagerState = rememberPagerState(pageCount = { items.size })
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(418.dp),
+    ) {
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.fillMaxSize(),
+        ) { page ->
+            val spotlight = items[page]
+            val imdb = when (spotlight) {
+                is CinemaSpotlight.ContinueVideo -> spotlight.info.tile.imdb
+                is CinemaSpotlight.FeaturedLibraryVideo -> spotlight.tile.imdb
+                is CinemaSpotlight.FeaturedDiscoverCinema -> spotlight.item.imdbId
+            }
+            val explicitBackdrop = (spotlight as? CinemaSpotlight.FeaturedDiscoverCinema)?.item?.backdropUrl.orEmpty()
+            val explicitPoster = (spotlight as? CinemaSpotlight.FeaturedDiscoverCinema)?.item?.posterUrl.orEmpty()
+            val backdropUrl = remember(imdb, explicitBackdrop) {
+                explicitBackdrop.ifBlank { imdbHeroBackdropUrl(imdb) ?: imdbBackdropUrl(imdb) ?: explicitPoster }
+            }
+            val posterFallbackUrl = remember(imdb, explicitPoster) {
+                explicitPoster.ifBlank { imdbPosterUrl(imdb).orEmpty() }
+            }
+            val logoUrl = remember(imdb) { imdbLogoUrl(imdb) }
+
+            val heroArt by produceState<ImageBitmap?>(
+                initialValue = backdropUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) }
+                    ?: posterFallbackUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) },
+                key1 = backdropUrl,
+                key2 = posterFallbackUrl,
+            ) {
+                value = when {
+                    backdropUrl.isNotBlank() -> ExternalImageCache.load(backdropUrl)
+                        ?: posterFallbackUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.load(it) }
+                    posterFallbackUrl.isNotBlank() -> ExternalImageCache.load(posterFallbackUrl)
+                    else -> null
+                }
+            }
+            val logoArt by produceState<ImageBitmap?>(
+                initialValue = logoUrl?.let { ExternalImageCache.get(it) },
+                key1 = logoUrl,
+            ) {
+                value = if (!logoUrl.isNullOrBlank()) ExternalImageCache.load(logoUrl) else null
+            }
+
+            val resumeLabel = if (spotlight is CinemaSpotlight.ContinueVideo) "Continue watching" else null
+            val title = when (spotlight) {
+                is CinemaSpotlight.ContinueVideo -> spotlight.info.tile.title
+                is CinemaSpotlight.FeaturedLibraryVideo -> spotlight.tile.title
+                is CinemaSpotlight.FeaturedDiscoverCinema -> spotlight.item.title
+            }
+            val meta = when (spotlight) {
+                is CinemaSpotlight.ContinueVideo -> {
+                    val info = spotlight.info
+                    val ep = if (info.tile.kind == LibraryKind.Series && info.entry.isEpisode) "${info.entry.episodeLabel} · " else ""
+                    val left = if (info.progress.durationMs > 0L) formatTimeLeft(info.progress.durationMs - info.progress.positionMs) else "In progress"
+                    "$ep$left"
+                }
+                is CinemaSpotlight.FeaturedLibraryVideo -> when (spotlight.tile.kind) {
+                    LibraryKind.Movie -> listOfNotNull("Movie", spotlight.tile.year).joinToString(" · ")
+                    LibraryKind.Series -> listOfNotNull("TV Show", tileFactsLine(spotlight.tile).takeIf { it.isNotBlank() }).joinToString(" · ")
+                    else -> tileFactsLine(spotlight.tile).ifBlank { "Video" }
+                }
+                is CinemaSpotlight.FeaturedDiscoverCinema -> listOf(
+                    spotlight.item.year,
+                    spotlight.item.runtime,
+                    spotlight.item.rating.takeIf { it.isNotBlank() }?.let { "★ $it" }.orEmpty(),
+                    spotlight.item.genres.firstOrNull().orEmpty(),
+                ).filter { it.isNotBlank() }.joinToString(" · ")
+            }
+            val synopsis = (spotlight as? CinemaSpotlight.FeaturedDiscoverCinema)?.item?.description.orEmpty()
+            val progressFraction = (spotlight as? CinemaSpotlight.ContinueVideo)?.let {
+                val p = it.info.progress
+                if (p.positionMs > 0L && p.durationMs > 0L) it.info.fraction.coerceIn(0.03f, 1f) else null
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable {
+                        when (spotlight) {
+                            is CinemaSpotlight.ContinueVideo -> onOpenTitle(spotlight.info.tile.key)
+                            is CinemaSpotlight.FeaturedLibraryVideo -> onOpenTitle(spotlight.tile.key)
+                            is CinemaSpotlight.FeaturedDiscoverCinema -> onOpenDiscoverCinema(spotlight.item)
+                        }
+                    },
+            ) {
+                val resolvedArt = heroArt
+                if (resolvedArt != null) {
+                    Image(
+                        bitmap = resolvedArt,
+                        contentDescription = title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Box(Modifier.fillMaxSize().background(CardBg))
+                }
+                // Cinematic multi-stop obsidian scrim melting invisibly into Bg at bottom
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0.0f to Bg.copy(alpha = 0.52f),
+                                0.28f to Bg.copy(alpha = 0.14f),
+                                0.58f to Bg.copy(alpha = 0.52f),
+                                0.84f to Bg.copy(alpha = 0.90f),
+                                1.0f to Bg,
+                            ),
+                        ),
+                )
+
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .padding(start = 20.dp, end = 20.dp, top = topSafeInset, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (resumeLabel != null) {
+                        Text(
+                            text = resumeLabel,
+                            color = Pearl.copy(alpha = 0.76f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    val resolvedLogo = logoArt
+                    if (resolvedLogo != null) {
+                        Image(
+                            bitmap = resolvedLogo,
+                            contentDescription = title,
+                            contentScale = ContentScale.Fit,
+                            alignment = Alignment.CenterStart,
+                            modifier = Modifier.heightIn(max = 52.dp).widthIn(max = 240.dp),
+                        )
+                    } else {
+                        Text(
+                            text = title,
+                            color = Ink,
+                            fontSize = 30.sp,
+                            lineHeight = 33.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.8).sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (meta.isNotBlank()) {
+                        Text(
+                            text = meta,
+                            color = Ink.copy(alpha = 0.82f),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (synopsis.isNotBlank()) {
+                        Text(
+                            text = synopsis,
+                            color = Ink.copy(alpha = 0.68f),
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (progressFraction != null) {
+                        LinearProgressIndicator(
+                            progress = { progressFraction },
+                            modifier = Modifier
+                                .fillMaxWidth(0.55f)
+                                .height(3.dp)
+                                .clip(PillShape),
+                            color = Brand,
+                            trackColor = Color.White.copy(alpha = 0.22f),
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(top = 4.dp),
+                    ) {
+                        HeroPrimaryButton(
+                            text = when (spotlight) {
+                                is CinemaSpotlight.ContinueVideo -> "Resume"
+                                is CinemaSpotlight.FeaturedLibraryVideo -> "Play"
+                                is CinemaSpotlight.FeaturedDiscoverCinema -> "Watch"
+                            },
+                            icon = PlayIcon,
+                            shape = PillShape,
+                            onClick = {
+                                when (spotlight) {
+                                    is CinemaSpotlight.ContinueVideo -> onResumeVideo(spotlight.info)
+                                    is CinemaSpotlight.FeaturedLibraryVideo -> onPlayVideo(spotlight.tile)
+                                    is CinemaSpotlight.FeaturedDiscoverCinema -> onOpenDiscoverCinema(spotlight.item)
+                                }
+                            },
+                        )
+                        val libTile = when (spotlight) {
+                            is CinemaSpotlight.ContinueVideo -> spotlight.info.tile
+                            is CinemaSpotlight.FeaturedLibraryVideo -> spotlight.tile
+                            is CinemaSpotlight.FeaturedDiscoverCinema -> null
+                        }
+                        if (libTile != null && (libTile.kind == LibraryKind.Movie || libTile.kind == LibraryKind.Series)) {
+                            HeroGlassButton(
+                                text = "Sources",
+                                icon = GlobeIcon,
+                                shape = PillShape,
+                                onClick = {
+                                    val entry = (spotlight as? CinemaSpotlight.ContinueVideo)?.info?.entry
+                                        ?: libTile.items.firstOrNull()?.entry
+                                    onSourcesVideo(libTile, entry)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Minimal editorial hairline dash indicators for swiping featured cinema
+        if (items.size > 1) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 20.dp, bottom = 22.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                repeat(items.size) { idx ->
+                    val active = pagerState.currentPage == idx
+                    Box(
+                        modifier = Modifier
+                            .width(if (active) 18.dp else 6.dp)
+                            .height(3.dp)
+                            .clip(PillShape)
+                            .background(if (active) Pearl else Ink.copy(alpha = 0.28f)),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun EditorialVinylRotationShelf(
+    tiles: List<QuickGridTile>,
+    onSeeAll: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptics = LocalHapticFeedback.current
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        SectionHeader(
+            title = "In Rotation",
+            actionLabel = "Listen",
+            onAction = onSeeAll,
+        )
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            items(tiles.take(8), key = { "vinyl-${it.id}" }) { tile ->
+                Column(
+                    modifier = Modifier
+                        .width(134.dp)
+                        .combinedClickable(
+                            onClick = tile.onClick,
+                            onLongClick = tile.onLongClick?.let { cb ->
+                                {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    cb()
+                                }
+                            },
+                        ),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    val sleeveShape = RoundedCornerShape(12.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(134.dp)
+                            .clip(sleeveShape)
+                            .then(
+                                if (tile.isPlaying) {
+                                    Modifier.border(1.5.dp, Brand, sleeveShape)
+                                } else {
+                                    Modifier.opticalFrame(sleeveShape)
+                                },
+                            ),
+                    ) {
+                        if (tile.isLikedCollection) {
+                            LikedSongsEmblem(
+                                size = 134.dp,
+                                cornerRadius = 12.dp,
+                                iconSize = 44.dp,
+                            )
+                        } else {
+                            AlbumSleeve(
+                                hue = tile.hue,
+                                seed = tile.seed,
+                                monogramText = tile.monogram,
+                                artist = tile.artist,
+                                albumName = tile.albumName.ifBlank { tile.title },
+                                artUrl = tile.artUrl.takeIf { it.isNotBlank() },
+                                cornerRadius = 12.dp,
+                                fontSize = 24.sp,
+                                borderless = true,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = tile.title,
+                            color = if (tile.isPlaying) BrandHover else Ink,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (tile.subtitle.isNotBlank()) {
+                            Text(
+                                text = tile.subtitle,
+                                color = Dim,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun QuickAccessTwoColumnGrid(
     tiles: List<QuickGridTile>,
     modifier: Modifier = Modifier,
@@ -979,10 +1414,12 @@ private fun QuickAccessTwoColumnGrid(
                             .height(56.dp)
                             .clip(shape)
                             .background(CardBg)
-                            .border(
-                                width = 0.75.dp,
-                                color = if (tile.isPlaying) Brand.copy(alpha = 0.55f) else GlassHighlight,
-                                shape = shape,
+                            .then(
+                                if (tile.isPlaying) {
+                                    Modifier.border(0.75.dp, Brand.copy(alpha = 0.5f), shape)
+                                } else {
+                                    Modifier
+                                },
                             )
                             .combinedClickable(
                                 onClick = tile.onClick,

@@ -42,6 +42,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -241,7 +243,6 @@ fun ExternalVideoWatchScreen(
                                 .padding(horizontal = 16.dp)
                                 .aspectRatio(16f / 9f)
                                 .clip(HeroShape)
-                                .border(0.75.dp, GlassBorder, HeroShape)
                                 .clickable {
                                     model.playExternalVideoStream(data, qualityId = activeQualityId)
                                 },
@@ -259,29 +260,12 @@ fun ExternalVideoWatchScreen(
                                     .fillMaxSize()
                                     .background(
                                         Brush.verticalGradient(
-                                            0.0f to Bg.copy(alpha = 0.25f),
+                                            0.0f to Bg.copy(alpha = 0.20f),
                                             0.5f to Color.Transparent,
                                             1.0f to Bg.copy(alpha = 0.72f),
                                         ),
                                     ),
                             )
-                            // Source badge top-left
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .padding(12.dp)
-                                    .clip(PillShape)
-                                    .background(Bg.copy(alpha = 0.80f))
-                                    .border(0.75.dp, accent.copy(alpha = 0.60f), PillShape)
-                                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text(
-                                    text = sourceDisplayLabel(data.source),
-                                    color = Ink,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
                             // Selected quality badge top-right
                             activeQualityOption?.let { q ->
                                 Box(
@@ -289,8 +273,7 @@ fun ExternalVideoWatchScreen(
                                         .align(Alignment.TopEnd)
                                         .padding(12.dp)
                                         .clip(PillShape)
-                                        .background(Bg.copy(alpha = 0.80f))
-                                        .border(0.75.dp, GlassBorder, PillShape)
+                                        .background(Bg.copy(alpha = 0.78f))
                                         .padding(horizontal = 10.dp, vertical = 4.dp),
                                 ) {
                                     Text(
@@ -307,8 +290,7 @@ fun ExternalVideoWatchScreen(
                                     .align(Alignment.Center)
                                     .size(62.dp)
                                     .clip(CircleShape)
-                                    .background(Pearl.copy(alpha = 0.94f))
-                                    .border(1.dp, Color.White.copy(alpha = 0.50f), CircleShape),
+                                    .background(Pearl.copy(alpha = 0.94f)),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
@@ -463,11 +445,10 @@ fun ExternalVideoWatchScreen(
                         item(key = "watch-qualities") {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text(
-                                    text = "STREAM QUALITY",
+                                    text = "Stream quality",
                                     color = Dim,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.8.sp,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
                                     modifier = Modifier.padding(horizontal = 16.dp),
                                 )
                                 LazyRow(
@@ -480,12 +461,7 @@ fun ExternalVideoWatchScreen(
                                         Box(
                                             modifier = Modifier
                                                 .clip(PillShape)
-                                                .background(if (isSel) Brand else CardElevated)
-                                                .border(
-                                                    width = 0.75.dp,
-                                                    color = if (isSel) BrandRing else Line,
-                                                    shape = PillShape,
-                                                )
+                                                .background(if (isSel) Pearl else CardBg)
                                                 .clickable {
                                                     model.selectExternalVideoQuality(option.id)
                                                     model.playExternalVideoStream(data, qualityId = option.id)
@@ -494,7 +470,7 @@ fun ExternalVideoWatchScreen(
                                         ) {
                                             Text(
                                                 text = option.displayLabel,
-                                                color = if (isSel) Color.White else Ink,
+                                                color = if (isSel) PearlInk else Ink,
                                                 fontSize = 12.5.sp,
                                                 fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
                                                 maxLines = 1,
@@ -516,7 +492,6 @@ fun ExternalVideoWatchScreen(
                                     .padding(horizontal = 16.dp)
                                     .clip(CardShape)
                                     .background(CardBg)
-                                    .border(0.75.dp, GlassBorder, CardShape)
                                     .then(
                                         if (canOpenChannel) {
                                             Modifier.clickable {
@@ -602,7 +577,6 @@ fun ExternalVideoWatchScreen(
                                     .padding(horizontal = 16.dp)
                                     .clip(CardShape)
                                     .background(CardBg)
-                                    .border(0.75.dp, Line, CardShape)
                                     .clickable { descriptionExpanded = !descriptionExpanded }
                                     .animateContentSize()
                                     .padding(14.dp),
@@ -984,21 +958,6 @@ fun CreatorChannelScreen(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    Box(
-                                        modifier = Modifier
-                                            .padding(top = 2.dp)
-                                            .clip(PillShape)
-                                            .background(accent.copy(alpha = 0.16f))
-                                            .border(0.75.dp, accent.copy(alpha = 0.45f), PillShape)
-                                            .padding(horizontal = 8.dp, vertical = 2.dp),
-                                    ) {
-                                        Text(
-                                            text = sourceDisplayLabel(profile.source),
-                                            color = Ink,
-                                            fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                    }
                                 }
                                 FollowPillButton(
                                     followed = isFollowed,
@@ -1026,7 +985,6 @@ fun CreatorChannelScreen(
                                         .fillMaxWidth()
                                         .clip(CardShape)
                                         .background(CardBg)
-                                        .border(0.75.dp, Line, CardShape)
                                         .clickable { descExpanded = !descExpanded }
                                         .animateContentSize()
                                         .padding(12.dp),
@@ -1037,14 +995,14 @@ fun CreatorChannelScreen(
                                         color = Dim,
                                         fontSize = 12.5.sp,
                                         lineHeight = 18.sp,
-                                        maxLines = if (descExpanded) Int.MAX_VALUE else 3,
+                                        maxLines = if (descExpanded) Int.MAX_VALUE else 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
                                         text = if (descExpanded) "Show less" else "About",
-                                        color = Brand,
+                                        color = Pearl,
                                         fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
+                                        fontWeight = FontWeight.Medium,
                                     )
                                 }
                             }
@@ -1078,27 +1036,29 @@ fun CreatorChannelScreen(
                         item(key = "channel-tabs") {
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(22.dp),
                             ) {
                                 items(data.tabs, key = { "ch-tab-$it" }) { tabKey ->
                                     val selected = activeTab.equals(tabKey, ignoreCase = true)
-                                    Box(
+                                    Column(
                                         modifier = Modifier
-                                            .clip(PillShape)
-                                            .background(if (selected) Brand else CardBg)
-                                            .border(
-                                                0.75.dp,
-                                                if (selected) Brand else Line,
-                                                PillShape,
-                                            )
                                             .clickable { model.switchCreatorChannelTab(tabKey) }
-                                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                                            .padding(vertical = 4.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(5.dp),
                                     ) {
                                         Text(
                                             text = channelTabLabel(tabKey),
-                                            color = if (selected) Color.White else Ink,
-                                            fontSize = 12.5.sp,
+                                            color = if (selected) Pearl else Dim,
+                                            fontSize = 14.sp,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .width(20.dp)
+                                                .height(2.dp)
+                                                .clip(PillShape)
+                                                .background(if (selected) Pearl else Color.Transparent),
                                         )
                                     }
                                 }
@@ -1118,8 +1078,7 @@ fun CreatorChannelScreen(
                                     .fillMaxWidth()
                                     .clip(PillShape)
                                     .background(CardBg)
-                                    .border(0.75.dp, Line, PillShape)
-                                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
@@ -1136,14 +1095,14 @@ fun CreatorChannelScreen(
                                         onValueChange = { filterQuery = it },
                                         singleLine = true,
                                         textStyle = TextStyle(color = Ink, fontSize = 13.sp),
-                                        cursorBrush = SolidColor(Brand),
+                                        cursorBrush = SolidColor(Pearl),
                                         modifier = Modifier.fillMaxWidth(),
                                     )
                                 }
                                 if (filterQuery.isNotEmpty()) {
                                     Text(
                                         text = "Clear",
-                                        color = Brand,
+                                        color = Pearl,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier.clickable { filterQuery = "" },
@@ -1159,19 +1118,14 @@ fun CreatorChannelScreen(
                                     Box(
                                         modifier = Modifier
                                             .clip(PillShape)
-                                            .background(if (selected) CardElevated else CardBg)
-                                            .border(
-                                                0.75.dp,
-                                                if (selected) Brand else Line,
-                                                PillShape,
-                                            )
+                                            .background(if (selected) Pearl else CardBg)
                                             .clickable { sortOption = opt }
-                                            .padding(horizontal = 11.dp, vertical = 5.dp),
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
                                     ) {
                                         Text(
                                             text = opt.label,
-                                            color = if (selected) Ink else Dim,
-                                            fontSize = 11.5.sp,
+                                            color = if (selected) PearlInk else Ink.copy(alpha = 0.78f),
+                                            fontSize = 12.sp,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                         )
                                     }
@@ -1477,10 +1431,8 @@ private fun RelatedVideoRow(
         modifier = modifier
             .fillMaxWidth()
             .clip(CardShape)
-            .background(CardBg)
-            .border(0.75.dp, Line, CardShape)
             .clickable(onClick = onClick)
-            .padding(10.dp),
+            .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -1581,10 +1533,8 @@ private fun ChannelVideoCard(
         modifier = modifier
             .fillMaxWidth()
             .clip(CardShape)
-            .background(CardBg)
-            .border(0.75.dp, Line, CardShape)
             .clickable(onClick = onWatch)
-            .padding(10.dp),
+            .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -1691,8 +1641,8 @@ private fun ChannelVideoCard(
             if (metaLine.isNotBlank()) {
                 Text(
                     text = metaLine,
-                    color = Pearl,
-                    fontSize = 11.5.sp,
+                    color = Dim,
+                    fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1706,60 +1656,34 @@ private fun ChannelVideoCard(
             if (engagementLine.isNotBlank()) {
                 Text(
                     text = engagementLine,
-                    color = Dim,
+                    color = Dim.copy(alpha = 0.78f),
                     fontSize = 11.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .background(Pearl)
-                        .clickable(onClick = onWatch)
-                        .padding(horizontal = 11.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(PlayIcon, null, tint = PearlInk, modifier = Modifier.size(13.dp))
-                    Text("Watch", color = PearlInk, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+        }
+        when {
+            inLibrary -> {
+                Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                    Icon(CheckIcon, "Saved in library", tint = Accent, modifier = Modifier.size(18.dp))
                 }
-                when {
-                    inLibrary -> {
-                        Row(
-                            modifier = Modifier
-                                .clip(PillShape)
-                                .background(Accent.copy(alpha = 0.16f))
-                                .padding(horizontal = 9.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(CheckIcon, null, tint = Accent, modifier = Modifier.size(13.dp))
-                            Text("Saved", color = Accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                    isAdding -> {
-                        CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
-                    }
-                    else -> {
-                        Row(
-                            modifier = Modifier
-                                .clip(PillShape)
-                                .background(GlassBg)
-                                .border(0.75.dp, GlassBorder, PillShape)
-                                .clickable(onClick = onSave)
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(AddIcon, null, tint = Ink, modifier = Modifier.size(13.dp))
-                            Text("Save", color = Ink, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
-                        }
-                    }
+            }
+            isAdding -> {
+                Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                }
+            }
+            else -> {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .semantics { contentDescription = "Save" }
+                        .clickable(onClick = onSave),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(AddIcon, null, tint = Dim, modifier = Modifier.size(19.dp))
                 }
             }
         }

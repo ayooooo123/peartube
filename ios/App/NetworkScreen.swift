@@ -77,12 +77,18 @@ struct NetworkView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Picker("Network view", selection: $mode) {
-                ForEach(NetworkVizMode.allCases) { item in
-                    Text(item.rawValue).tag(item)
+            let modes = NetworkVizMode.allCases
+            PTGlidingSegmentedRail(
+                labels: modes.map(\.rawValue),
+                selectedIndex: modes.firstIndex(of: mode) ?? 0,
+                height: 38,
+                subtle: true,
+                onSelect: { idx in
+                    if modes.indices.contains(idx) {
+                        mode = modes[idx]
+                    }
                 }
-            }
-            .pickerStyle(.segmented)
+            )
             .accessibilityIdentifier("network.modePicker")
 
             if isWideLayout {

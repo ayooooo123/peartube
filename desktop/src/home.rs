@@ -1083,12 +1083,15 @@ impl PearTube {
                 && (self.discover_music_loading
                     || self.discover_music.as_ref().is_some_and(|d| !d.songs.is_empty())));
 
+        let has_hero = !use_night_table && spotlight.is_some();
         v_flex()
             .w_full()
             .pb_24()
             .gap_6()
-            // Quiet top scope pills (`All · Music · Liked · Watch`) cleanly anchored across scopes
-            .child(column().pt(px(58.)).child(self.render_home_scope_strip(cx)))
+            // Quiet top scope pills: overlaid directly on full-bleed Cinema Hero (no dead top band!) or in-flow above Night Table
+            .when(!has_hero, |root| {
+                root.child(column().pt(px(58.)).child(self.render_home_scope_strip(cx)))
+            })
             // Wave 2 #3 Night Table (60/40 Cinema Seat + Audio Thread) when both cinema & music exist
             .when(use_night_table, |root| {
                 if let Some(first_vid) = resume_videos.first() {
@@ -1097,10 +1100,22 @@ impl PearTube {
                     root
                 }
             })
-            // Otherwise full-bleed Cinema Hero when Watch scope is active
-            .when(!use_night_table, |root| {
+            // Otherwise full-bleed Cinema Hero with overlaid translucent scope pills aligned to top-right ⌘K pill
+            .when(has_hero, |root| {
                 root.when_some(spotlight, |r, sp| {
-                    r.child(self.render_cinema_hero(sp, active_slide_idx, &slide_imdbs, cx))
+                    r.child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .child(self.render_cinema_hero(sp, active_slide_idx, &slide_imdbs, cx))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(34.))
+                                    .left(px(76.))
+                                    .child(self.render_home_scope_strip(cx)),
+                            ),
+                    )
                 })
             })
             .child(

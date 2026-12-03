@@ -4429,26 +4429,66 @@ fun TvCastQrOverlay(model: TvModel, onDismiss: () -> Unit) {
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(28.dp),
+            horizontalArrangement = Arrangement.spacedBy(32.dp),
         ) {
-            Box(Modifier.size(210.dp), contentAlignment = Alignment.Center) {
+            // Rounded Pearl QR Mat legible from 10 feet away
+            Box(
+                modifier = Modifier
+                    .size(228.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(TvPearl)
+                    .padding(12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
                 val uri = info?.pairingUri.orEmpty()
                 if (uri.isNotEmpty()) QrCodeView(uri, Modifier.fillMaxSize())
-                else CircularProgressIndicator(color = TvAccent)
+                else CircularProgressIndicator(color = TvBrand)
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 TvBadge("READY TO CAST", color = TvAccent, background = TvAccentSoft)
-                if (!info?.pairCode.isNullOrBlank()) {
-                    Text("Pair Code: ${info?.pairCode}", color = TvInk, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                val pairCode = info?.pairCode?.trim().orEmpty()
+                if (pairCode.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "PAIR CODE",
+                            color = TvDim,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.4.sp,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            pairCode.uppercase().forEach { ch ->
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 40.dp, height = 48.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(TvCardElevated)
+                                        .tvOpticalFrame(RoundedCornerShape(10.dp)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = ch.toString(),
+                                        color = TvPearl,
+                                        fontSize = 24.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
                 val peers = status?.peers ?: info?.p2pPeers ?: 0L
-                Text("Connected P2P peers: $peers", color = TvDim, fontSize = 14.sp)
                 val free = info?.storageFreeBytes ?: 0L
-                if (free > 0L) {
-                    val label = if (info?.externalStorage == true) "${formatBytes(free)} external seed drive ready"
-                    else "${formatBytes(free)} internal seed storage"
-                    Text(label, color = if (info?.externalStorage == true) TvAccent else TvDim, fontSize = 13.sp)
-                }
+                val telemetry = buildList {
+                    add("$peers P2P ${if (peers == 1L) "peer" else "peers"}")
+                    if (free > 0L) {
+                        add(
+                            if (info?.externalStorage == true) "${formatBytes(free)} external seed drive"
+                            else "${formatBytes(free)} seed storage",
+                        )
+                    }
+                }.joinToString("  ·  ")
+                Text(telemetry, color = TvDim, fontSize = 14.sp)
                 workerErr?.let { err ->
                     Text(err, color = TvDanger, fontSize = 13.sp)
                 }

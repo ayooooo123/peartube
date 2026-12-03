@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -108,6 +110,8 @@ import com.peartube.app.formatDurationWords
 import com.peartube.app.formatTimeLeft
 import com.peartube.app.getCatalogTitle
 import com.peartube.app.imdbBackdropUrl
+import com.peartube.app.imdbHeroBackdropUrl
+import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
 import com.peartube.app.indexLetter
 import com.peartube.app.isSaved
@@ -299,11 +303,11 @@ fun WatchScreen(
     }
 
     Column(Modifier.fillMaxSize().padding(top = topPadding)) {
-        // Single quiet LUMEN pill bar: All | Movies | TV Shows | Creators | Clips | Saved
+        // Unboxed editorial text tabs: All · Movies · TV Shows · Creators · Clips · Saved
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(22.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val pills = buildList {
@@ -315,47 +319,51 @@ fun WatchScreen(
             }
             items(pills, key = { it.name }) { kind ->
                 val selected = filter == kind
-                Box(
+                Column(
                     modifier = Modifier
-                        .clip(PillShape)
-                        .background(if (selected) Pearl else GlassBg)
-                        .then(
-                            if (selected) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
-                        )
                         .clickable { filter = kind }
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
-                    contentAlignment = Alignment.Center,
+                        .padding(vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     Text(
                         text = kind.label,
-                        color = if (selected) PearlInk else Dim,
-                        fontSize = 12.sp,
+                        color = if (selected) Pearl else Dim,
+                        fontSize = 14.5.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(20.dp)
+                            .height(2.dp)
+                            .clip(PillShape)
+                            .background(if (selected) Pearl else Color.Transparent),
                     )
                 }
             }
             if (catalog.videos.isNotEmpty() && filter != WatchFilter.Creators) {
                 item(key = "saved-pill") {
-                    Box(
+                    Column(
                         modifier = Modifier
-                            .clip(PillShape)
-                            .background(if (savedOnly) Brand.copy(alpha = 0.22f) else GlassBg)
-                            .border(
-                                width = 0.75.dp,
-                                color = if (savedOnly) Brand.copy(alpha = 0.65f) else GlassBorder,
-                                shape = PillShape,
-                            )
                             .clickable { savedOnly = !savedOnly }
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                        contentAlignment = Alignment.Center,
+                            .padding(vertical = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Text(
                             text = "Saved",
-                            color = if (savedOnly) Ink else Dim,
-                            fontSize = 12.sp,
+                            color = if (savedOnly) BrandHover else Dim,
+                            fontSize = 14.5.sp,
                             fontWeight = if (savedOnly) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(20.dp)
+                                .height(2.dp)
+                                .clip(PillShape)
+                                .background(if (savedOnly) BrandHover else Color.Transparent),
                         )
                     }
                 }
@@ -401,19 +409,14 @@ fun WatchScreen(
                     Box(
                         modifier = Modifier
                             .clip(PillShape)
-                            .background(if (selected) Brand.copy(alpha = 0.24f) else GlassBg)
-                            .border(
-                                width = 0.75.dp,
-                                color = if (selected) Brand.copy(alpha = 0.75f) else GlassBorder,
-                                shape = PillShape,
-                            )
+                            .background(if (selected) Pearl else CardBg)
                             .clickable { model.setWatchCatalogGenre(activeCatalogType, genreKey) }
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = label,
-                            color = if (selected) Ink else Dim,
+                            color = if (selected) PearlInk else Ink.copy(alpha = 0.80f),
                             fontSize = 12.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,
@@ -448,11 +451,21 @@ fun WatchScreen(
                 (showSeries && discoverSeries.isNotEmpty()) ||
                 (!settings.privateRouting && cinemaLoading && (showMovies || showSeries))
             if (hasDiscover && !savedOnly) {
+                val heroBrowseItem = curatedShelvesForTab.firstOrNull()?.items?.firstOrNull()?.toCinemaDiscoverItem()
+                    ?: if (filter == WatchFilter.Series) discoverSeries.firstOrNull() else discoverMovies.firstOrNull() ?: discoverSeries.firstOrNull()
                 LazyColumn(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
-                    contentPadding = PaddingValues(top = 12.dp, bottom = bottomPadding),
-                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                    contentPadding = PaddingValues(top = 8.dp, bottom = bottomPadding),
+                    verticalArrangement = Arrangement.spacedBy(22.dp),
                 ) {
+                    if (heroBrowseItem != null) {
+                        item(key = "watch-editorial-hero") {
+                            WatchEditorialHeroBanner(
+                                item = heroBrowseItem,
+                                onOpen = { model.openCinemaDetail(heroBrowseItem) },
+                            )
+                        }
+                    }
                     if (recentlyWatchedForTab.isNotEmpty()) {
                         item(key = "watch-empty-recent-watches") {
                             RecentlyWatchedRail(
@@ -913,18 +926,13 @@ private fun WatchCreatorsBrowser(
                         Box(
                             modifier = Modifier
                                 .clip(PillShape)
-                                .background(if (active) Brand.copy(alpha = 0.22f) else GlassBg)
-                                .border(
-                                    width = 0.75.dp,
-                                    color = if (active) Brand.copy(alpha = 0.65f) else GlassBorder,
-                                    shape = PillShape,
-                                )
+                                .background(if (active) Pearl else CardBg)
                                 .clickable { model.setDiscoverSourceFilter(src) }
                                 .padding(horizontal = 13.dp, vertical = 6.dp),
                         ) {
                             Text(
                                 text = label,
-                                color = if (active) Ink else Dim,
+                                color = if (active) PearlInk else Dim,
                                 fontSize = 12.sp,
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                             )
@@ -1028,7 +1036,7 @@ private fun WatchCreatorsBrowser(
                     Box(
                         modifier = Modifier
                             .clip(PillShape)
-                            .background(if (isFollowed) GlassBg else Pearl)
+                            .background(if (isFollowed) Color.Transparent else CardElevated)
                             .clickable(enabled = !followBusy && !isFollowed) {
                                 model.followDiscoverCreator(
                                     input = suggestion.url,
@@ -1042,9 +1050,9 @@ private fun WatchCreatorsBrowser(
                     ) {
                         Text(
                             text = if (isFollowed) "Following" else "Follow",
-                            color = if (isFollowed) Dim else PearlInk,
+                            color = if (isFollowed) Dim else Ink,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Medium,
                         )
                     }
                 }
@@ -1293,12 +1301,118 @@ internal fun CatalogPosterImage(
 }
 
 @Composable
+private fun WatchEditorialHeroBanner(
+    item: CinemaDiscoverItem,
+    onOpen: () -> Unit,
+) {
+    val backdropUrl = remember(item.imdbId, item.backdropUrl, item.posterUrl) {
+        item.backdropUrl.ifBlank { imdbHeroBackdropUrl(item.imdbId) ?: imdbBackdropUrl(item.imdbId) ?: item.posterUrl }
+    }
+    val logoUrl = remember(item.imdbId) { imdbLogoUrl(item.imdbId) }
+    val heroArt by produceState<ImageBitmap?>(
+        initialValue = backdropUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) },
+        key1 = backdropUrl,
+    ) {
+        value = if (backdropUrl.isNotBlank()) ExternalImageCache.load(backdropUrl) else null
+    }
+    val logoArt by produceState<ImageBitmap?>(
+        initialValue = logoUrl?.let { ExternalImageCache.get(it) },
+        key1 = logoUrl,
+    ) {
+        value = if (!logoUrl.isNullOrBlank()) ExternalImageCache.load(logoUrl) else null
+    }
+
+    val meta = listOf(
+        item.year,
+        item.runtime,
+        item.rating.takeIf { it.isNotBlank() }?.let { "★ $it" }.orEmpty(),
+        item.genres.firstOrNull().orEmpty(),
+    ).filter { it.isNotBlank() }.joinToString(" · ")
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(276.dp)
+            .clickable(onClick = onOpen),
+    ) {
+        val art = heroArt
+        if (art != null) {
+            Image(
+                bitmap = art,
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Box(Modifier.fillMaxSize().background(CardBg))
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to Bg.copy(alpha = 0.25f),
+                        0.48f to Bg.copy(alpha = 0.50f),
+                        0.82f to Bg.copy(alpha = 0.90f),
+                        1.0f to Bg,
+                    ),
+                ),
+        )
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val resolvedLogo = logoArt
+            if (resolvedLogo != null) {
+                Image(
+                    bitmap = resolvedLogo,
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Fit,
+                    alignment = Alignment.CenterStart,
+                    modifier = Modifier.heightIn(max = 46.dp).widthIn(max = 220.dp),
+                )
+            } else {
+                Text(
+                    text = item.title,
+                    color = Ink,
+                    fontSize = 26.sp,
+                    lineHeight = 29.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.7).sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (meta.isNotBlank()) {
+                Text(
+                    text = meta,
+                    color = Ink.copy(alpha = 0.80f),
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            HeroPrimaryButton(
+                text = "Watch",
+                icon = PlayIcon,
+                shape = PillShape,
+                onClick = onOpen,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+    }
+}
+
+@Composable
 internal fun CatalogPosterCard(
     item: CatalogBrowseItem,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(10.dp)
     Column(
         modifier = modifier.clickable(onClick = onClick),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1315,25 +1429,6 @@ internal fun CatalogPosterCard(
                 cornerRadius = 10.dp,
                 modifier = Modifier.fillMaxSize(),
             )
-            if (item.rating.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(GlassBg)
-                        .border(0.5.dp, GlassBorder, RoundedCornerShape(6.dp))
-                        .padding(horizontal = 5.dp, vertical = 2.dp),
-                ) {
-                    Text(
-                        text = item.rating,
-                        color = Warn,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
-                }
-            }
             if (item.inLibrary) {
                 Box(
                     modifier = Modifier
@@ -1355,7 +1450,10 @@ internal fun CatalogPosterCard(
         )
         val subText = buildString {
             item.year?.takeIf { it > 0 }?.let { append(it) }
-            if (item.genres.isNotEmpty()) {
+            if (item.rating.isNotBlank()) {
+                if (isNotEmpty()) append(" · ")
+                append("★ ${item.rating}")
+            } else if (item.genres.isNotEmpty()) {
                 if (isNotEmpty()) append(" · ")
                 append(item.genres.first())
             }
@@ -1747,8 +1845,7 @@ fun CatalogShelfBrowseScreen(
                 modifier = Modifier
                     .size(40.dp)
                     .clip(CircleShape)
-                    .background(GlassBg)
-                    .border(0.75.dp, GlassBorder, CircleShape)
+                    .background(CardBg)
                     .clickable(onClick = onBack),
                 contentAlignment = Alignment.Center,
             ) {
@@ -1783,8 +1880,7 @@ fun CatalogShelfBrowseScreen(
             Row(
                 modifier = Modifier
                     .clip(PillShape)
-                    .background(GlassBg)
-                    .border(0.75.dp, GlassBorder, PillShape)
+                    .background(CardBg)
                     .padding(3.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -3577,81 +3673,13 @@ private fun CatalogEpisodeRow(
     onQueue: () -> Unit,
     onSources: () -> Unit,
 ) {
-    val thumbUrl = ep.thumbnail.takeIf { it.isNotBlank() }
-    val thumbBitmap by produceState<ImageBitmap?>(
-        initialValue = thumbUrl?.let { ExternalImageCache.get(it) },
-        key1 = thumbUrl,
-    ) {
-        value = if (thumbUrl != null) ExternalImageCache.load(thumbUrl) else null
-    }
-    val thumbShape = RoundedCornerShape(8.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp)
-            .clip(CardShape)
-            .background(CardBg)
-            .border(0.75.dp, Line.copy(alpha = 0.7f), CardShape)
-            .clickable(onClick = onPlay)
-            .padding(start = 10.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .width(112.dp)
-                .height(63.dp)
-                .clip(thumbShape)
-                .background(CardElevated)
-                .opticalFrame(thumbShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            val loadedStill = thumbBitmap
-            if (loadedStill != null) {
-                Image(
-                    bitmap = loadedStill,
-                    contentDescription = ep.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Text(
-                    text = "E${ep.episode}",
-                    color = Dim,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    fontFamily = FontFamily.Monospace,
-                )
-            }
-        }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(
-                text = ep.codeLabel,
-                color = Dim,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
-            )
-            Text(
-                text = ep.title.ifBlank { "Episode ${ep.episode}" },
-                color = Ink,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (ep.overview.isNotBlank()) {
-                Text(
-                    text = ep.overview,
-                    color = Dim,
-                    fontSize = 11.5.sp,
-                    lineHeight = 15.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        CinemaIcon(QueueMusicIcon, "Add to queue", Dim, onQueue)
-        CinemaIcon(GlobeIcon, "Sources", Dim, onSources)
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        NetflixEpisodeCard(
+            ep = ep,
+            onPlay = onPlay,
+            onQueue = onQueue,
+            onSources = onSources,
+        )
+        HorizontalDivider(color = Line.copy(alpha = 0.35f))
     }
 }

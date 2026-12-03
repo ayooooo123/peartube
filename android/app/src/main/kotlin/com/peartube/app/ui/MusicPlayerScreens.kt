@@ -305,7 +305,6 @@ fun MiniPlayerDock(
     val progress = state.durationMs?.takeIf { it > 0L }
         ?.let { (state.positionMs.toFloat() / it).coerceIn(0f, 1f) }
         ?: 0f
-    val pillShape = RoundedCornerShape(16.dp)
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -317,25 +316,17 @@ fun MiniPlayerDock(
     val dragX = remember { Animatable(0f) }
     val dragY = remember { Animatable(0f) }
 
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .graphicsLayer {
-                    translationX = dragX.value * 0.45f
-                    val pullDown = dragY.value.coerceAtLeast(0f)
-                    translationY = pullDown * 0.65f
-                    alpha = (1f - (pullDown / (downThresholdPx * 2.4f))).coerceIn(0.32f, 1f)
-                }
-                .shadow(16.dp, pillShape)
-                .clip(pillShape)
-                .background(FloatingDockBg)
-                .border(1.dp, FloatingDockBorder, pillShape)
-                .pointerInput(horizThresholdPx, upThresholdPx, downThresholdPx) {
+            .graphicsLayer {
+                translationX = dragX.value * 0.45f
+                val pullDown = dragY.value.coerceAtLeast(0f)
+                translationY = pullDown * 0.65f
+                alpha = (1f - (pullDown / (downThresholdPx * 2.4f))).coerceIn(0.32f, 1f)
+            }
+            .background(CardBg)
+            .pointerInput(horizThresholdPx, upThresholdPx, downThresholdPx) {
                     var totalX = 0f
                     var totalY = 0f
                     detectDragGestures(
@@ -425,25 +416,33 @@ fun MiniPlayerDock(
                     }
                 }
                 .clickable(onClick = onOpenFull),
+    ) {
+        LinearProgressIndicator(
+            progress = { progress },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp),
+            color = Brand,
+            trackColor = Line,
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp)
+                .padding(start = 14.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp)
-                    .padding(start = 8.dp, end = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AlbumSleeve(
-                    hue = track.hue,
-                    seed = track.seed,
-                    monogramText = track.monogramText,
-                    artist = track.artist,
-                    albumName = track.album.ifBlank { track.title },
-                    artUrl = track.artUrl.takeIf { it.isNotBlank() },
-                    cornerRadius = 10.dp,
-                    fontSize = 13.sp,
-                    modifier = Modifier.size(42.dp),
-                )
+            AlbumSleeve(
+                hue = track.hue,
+                seed = track.seed,
+                monogramText = track.monogramText,
+                artist = track.artist,
+                albumName = track.album.ifBlank { track.title },
+                artUrl = track.artUrl.takeIf { it.isNotBlank() },
+                cornerRadius = 8.dp,
+                fontSize = 13.sp,
+                modifier = Modifier.size(40.dp),
+            )
                 Spacer(Modifier.width(10.dp))
                 Column(
                     modifier = Modifier.weight(1f),
@@ -561,18 +560,10 @@ fun MiniPlayerDock(
                         model.music.stopMusic()
                     },
                 )
-            }
-            LinearProgressIndicator(
-                progress = { progress },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.dp),
-                color = Brand,
-                trackColor = GlassHighlight,
-            )
         }
     }
 }
+
 
 private val SheetTopRoundedShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
 
@@ -920,12 +911,7 @@ fun MusicPlayerFullScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Row(
-                            modifier = Modifier
-                                .clip(PillShape)
-                                .background(GlassBg)
-                                .border(1.dp, GlassBorder, PillShape)
-                                .padding(3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(20.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             PlayerTabPill(
@@ -1146,51 +1132,38 @@ fun MusicPlayerFullScreen(
                             )
                         }
 
-                        // Compact single-row streaming badge + Save to Library / Saved in library state
+                        // Quiet inline source status + Save to Library action (no stacked outlined pills)
                         if (track.isExternalStream) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(top = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 if (saveState == StreamSaveState.Saved) {
                                     Row(
-                                        modifier = Modifier
-                                            .height(34.dp)
-                                            .clip(PillShape)
-                                            .background(GlassBg)
-                                            .border(1.dp, Accent.copy(alpha = 0.5f), PillShape)
-                                            .padding(horizontal = 14.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                                     ) {
                                         Icon(
                                             imageVector = CheckIcon,
                                             contentDescription = null,
                                             tint = Accent,
-                                            modifier = Modifier.size(15.dp),
+                                            modifier = Modifier.size(14.dp),
                                         )
                                         Text(
                                             text = "Saved in library",
                                             color = Accent,
                                             fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
+                                            fontWeight = FontWeight.Medium,
                                             maxLines = 1,
                                         )
                                     }
                                 } else {
                                     Row(
-                                        modifier = Modifier
-                                            .weight(1f, fill = false)
-                                            .height(34.dp)
-                                            .clip(PillShape)
-                                            .background(GlassBg)
-                                            .border(1.dp, Brand.copy(alpha = 0.45f), PillShape)
-                                            .padding(horizontal = 12.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                                     ) {
                                         Box(
                                             modifier = Modifier
@@ -1200,22 +1173,15 @@ fun MusicPlayerFullScreen(
                                         )
                                         Text(
                                             text = track.externalStreamSource.orEmpty().ifBlank { "Streaming" },
-                                            color = BrandHover,
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            letterSpacing = 0.2.sp,
+                                            color = Dim,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                     if (saveState == StreamSaveState.Saving) {
                                         Row(
-                                            modifier = Modifier
-                                                .height(34.dp)
-                                                .clip(PillShape)
-                                                .background(GlassBg)
-                                                .border(1.dp, GlassBorder, PillShape)
-                                                .padding(horizontal = 14.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
@@ -1228,32 +1194,32 @@ fun MusicPlayerFullScreen(
                                                 text = "Saving…",
                                                 color = Ink,
                                                 fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
+                                                fontWeight = FontWeight.Medium,
                                                 maxLines = 1,
                                             )
                                         }
                                     } else {
                                         Row(
                                             modifier = Modifier
-                                                .height(34.dp)
+                                                .height(30.dp)
                                                 .clip(PillShape)
-                                                .background(Pearl)
+                                                .background(CardElevated)
                                                 .clickable { model.saveStreamingTrackToLibrary(track) }
-                                                .padding(horizontal = 14.dp),
+                                                .padding(horizontal = 12.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                                         ) {
                                             Icon(
                                                 imageVector = AddIcon,
                                                 contentDescription = null,
-                                                tint = PearlInk,
-                                                modifier = Modifier.size(15.dp),
+                                                tint = Pearl,
+                                                modifier = Modifier.size(14.dp),
                                             )
                                             Text(
                                                 text = "Save to Library",
-                                                color = PearlInk,
+                                                color = Pearl,
                                                 fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
+                                                fontWeight = FontWeight.Medium,
                                                 maxLines = 1,
                                             )
                                         }
@@ -1404,90 +1370,78 @@ fun MusicPlayerFullScreen(
                         )
                     }
 
-                    // Autoplay, Queue, Cast & Stop thumb-zone utility pills
+                    // Bare monochrome thumb-zone utility row (Autoplay, Queue, Cast, Stop)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
-                                .height(38.dp)
-                                .clip(PillShape)
-                                .background(if (state.autoplay) Brand.copy(alpha = 0.22f) else GlassBg)
-                                .border(
-                                    width = 1.dp,
-                                    color = if (state.autoplay) Brand.copy(alpha = 0.65f) else GlassBorder,
-                                    shape = PillShape,
-                                )
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
                                 .clickable { model.music.toggleAutoplay() }
-                                .padding(horizontal = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Icon(
                                 imageVector = InfinityIcon,
                                 contentDescription = "Toggle Autoplay",
                                 tint = if (state.autoplay) BrandHover else Dim,
-                                modifier = Modifier.size(15.dp),
+                                modifier = Modifier.size(19.dp),
                             )
                             Text(
                                 text = "Autoplay",
                                 color = if (state.autoplay) BrandHover else Dim,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.sp,
+                                fontWeight = if (state.autoplay) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = 1,
                             )
                         }
-                        Row(
+                        Column(
                             modifier = Modifier
-                                .height(38.dp)
-                                .clip(PillShape)
-                                .background(GlassBg)
-                                .border(1.dp, GlassBorder, PillShape)
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
                                 .clickable { activeTab = MusicSheetTab.UpNext }
-                                .padding(horizontal = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Icon(QueueMusicIcon, "Up Next queue", tint = Ink, modifier = Modifier.size(15.dp))
+                            Icon(QueueMusicIcon, "Up Next queue", tint = Ink, modifier = Modifier.size(19.dp))
                             Text(
                                 text = if (ordered.size > 1) "Queue · ${ordered.size}" else "Queue",
                                 color = Ink,
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                             )
                         }
-                        Row(
+                        Column(
                             modifier = Modifier
-                                .height(38.dp)
-                                .clip(PillShape)
-                                .background(GlassBg)
-                                .border(1.dp, GlassBorder, PillShape)
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
                                 .clickable { model.openCastSheet() }
-                                .padding(horizontal = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Icon(CastIcon, "Cast to TV", tint = Ink, modifier = Modifier.size(15.dp))
-                            Text("Cast", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                            Icon(CastIcon, "Cast to TV", tint = Ink, modifier = Modifier.size(19.dp))
+                            Text("Cast", color = Ink, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                         }
-                        Row(
+                        Column(
                             modifier = Modifier
-                                .height(38.dp)
-                                .clip(PillShape)
-                                .background(GlassBg)
-                                .border(1.dp, GlassBorder, PillShape)
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
                                 .clickable {
                                     animateDismiss { model.music.stopMusic() }
                                 }
-                                .padding(horizontal = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Icon(CloseIcon, "Stop playback", tint = Dim, modifier = Modifier.size(15.dp))
-                            Text("Stop", color = Dim, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                            Icon(CloseIcon, "Stop playback", tint = Dim, modifier = Modifier.size(19.dp))
+                            Text("Stop", color = Dim, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                         }
                     }
                 }
@@ -1583,12 +1537,7 @@ fun MusicPlayerFullScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(rowShape)
-                                .background(if (isCurrent) Brand.copy(alpha = 0.14f) else CardBg.copy(alpha = 0.65f))
-                                .border(
-                                    width = 1.dp,
-                                    color = if (isCurrent) Brand.copy(alpha = 0.45f) else Line.copy(alpha = 0.55f),
-                                    shape = rowShape,
-                                )
+                                .background(if (isCurrent) Brand.copy(alpha = 0.14f) else Color.Transparent)
                                 .clickable { model.music.jumpTo(orderIdx) }
                                 .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1686,8 +1635,7 @@ fun MusicPlayerFullScreen(
                             .weight(1f)
                             .height(40.dp)
                             .clip(PillShape)
-                            .background(GlassBg)
-                            .border(1.dp, GlassBorder, PillShape)
+                            .background(CardBg)
                             .clickable { activeTab = MusicSheetTab.NowPlaying }
                             .padding(horizontal = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1701,8 +1649,7 @@ fun MusicPlayerFullScreen(
                             .weight(1f)
                             .height(40.dp)
                             .clip(PillShape)
-                            .background(GlassBg)
-                            .border(1.dp, GlassBorder, PillShape)
+                            .background(CardBg)
                             .clickable { animateDismiss() }
                             .padding(horizontal = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -2304,20 +2251,26 @@ private fun PlayerTabPill(
     selected: Boolean,
     onClick: () -> Unit,
 ) {
-    Box(
+    Column(
         modifier = Modifier
-            .clip(PillShape)
-            .background(if (selected) Pearl else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 7.dp),
-        contentAlignment = Alignment.Center,
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Text(
             text = label,
-            color = if (selected) PearlInk else Dim,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
+            color = if (selected) Pearl else Dim,
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
+        )
+        Box(
+            modifier = Modifier
+                .width(24.dp)
+                .height(2.dp)
+                .clip(PillShape)
+                .background(if (selected) Pearl else Color.Transparent),
         )
     }
 }

@@ -192,7 +192,7 @@ struct ListenScreen: View {
 
     private var listenScopeStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 ForEach(ListenSection.allCases) { item in
                     let active = section == item
                     let likedCount = model.likedSongs.count
@@ -200,18 +200,18 @@ struct ListenScreen: View {
                     Button {
                         section = item
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             if item == .liked {
                                 Image(systemName: (active || likedCount > 0) ? "heart.fill" : "heart")
-                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(active ? PTColor.pearlInk : (likedCount > 0 ? PTColor.brandHover : PTColor.dim))
                             }
                             Text(label)
-                                .font(.subheadline.weight(active ? .semibold : .medium))
+                                .font(.system(size: 13, weight: active ? .semibold : .medium))
                                 .foregroundStyle(active ? PTColor.pearlInk : PTColor.ink.opacity(0.84))
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 11)
                         .frame(height: 32)
                         .background(active ? PTColor.pearl : Color.clear, in: Capsule())
                         .overlay(Capsule().strokeBorder(active ? PTColor.pearl : PTColor.line, lineWidth: 1))
@@ -221,7 +221,7 @@ struct ListenScreen: View {
                     .accessibilityIdentifier("listen.section.\(item.rawValue.lowercased().replacingOccurrences(of: " ", with: ""))")
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
         }
     }
 

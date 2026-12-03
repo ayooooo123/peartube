@@ -199,8 +199,7 @@ fun NetworkScreen(
                 modifier = Modifier
                     .size(38.dp)
                     .clip(CircleShape)
-                    .background(GlassBg)
-                    .border(0.75.dp, GlassBorder, CircleShape)
+                    .background(CardBg)
                     .semantics { contentDescription = "Back" }
                     .clickable(onClick = onBack),
                 contentAlignment = Alignment.Center,
@@ -219,8 +218,7 @@ fun NetworkScreen(
                 modifier = Modifier
                     .height(34.dp)
                     .clip(PillShape)
-                    .background(GlassBg)
-                    .border(0.75.dp, GlassBorder, PillShape)
+                    .background(CardBg)
                     .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -247,8 +245,7 @@ fun NetworkScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp, vertical = 6.dp)
                 .clip(PillShape)
-                .background(GlassBg)
-                .border(0.75.dp, GlassBorder, PillShape)
+                .background(CardBg)
                 .padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -418,13 +415,12 @@ private fun NetworkSceneCard(
                 drawRect(CardBg)
                 drawRect(
                     brush = Brush.radialGradient(
-                        colors = listOf(Brand.copy(alpha = 0.18f), Color.Transparent),
+                        colors = listOf(Brand.copy(alpha = 0.14f), Color.Transparent),
                         center = Offset(size.width * 0.5f, size.height * 0.42f),
                         radius = max(size.width, size.height) * 0.62f,
                     ),
                 )
             }
-            .border(0.75.dp, GlassBorder, HeroShape)
             .semantics { contentDescription = sceneDesc },
     ) {
         when (mode) {
@@ -868,7 +864,6 @@ private fun RateSparkCard(
         modifier
             .clip(CardShape)
             .background(CardBg)
-            .border(0.75.dp, GlassBorder, CardShape)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -960,7 +955,6 @@ private fun ReciprocityCard(
             .fillMaxWidth()
             .clip(CardShape)
             .background(CardBg)
-            .border(0.75.dp, GlassBorder, CardShape)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -1007,7 +1001,6 @@ private fun RoutesCard(
             .fillMaxWidth()
             .clip(CardShape)
             .background(CardBg)
-            .border(0.75.dp, GlassBorder, CardShape)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {

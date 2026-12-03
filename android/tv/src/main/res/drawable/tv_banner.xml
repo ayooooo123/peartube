@@ -4,13 +4,21 @@
     android:height="180dp"
     android:viewportWidth="320"
     android:viewportHeight="180">
+    <!-- LUMEN Cinema v2 Obsidian Ground -->
     <path
-        android:fillColor="#0B0E14"
+        android:fillColor="#06070A"
         android:pathData="M0,0h320v180h-320z" />
+    <!-- Subtle inner anodized frame -->
     <path
-        android:fillColor="#162820"
-        android:pathData="M16,16h288v148h-288z" />
+        android:fillColor="#0E1017"
+        android:strokeColor="#222634"
+        android:strokeWidth="1.5"
+        android:pathData="M18,18h284a16,16 0,0 1,16 16v112a16,16 0,0 1,-16 16h-284a16,16 0,0 1,-16 -16v-112a16,16 0,0 1,16 -16z" />
+    <!-- Official PearTube Violet Rounded-Square Play Emblem -->
     <path
-        android:fillColor="#4ADE80"
-        android:pathData="M132,58L198,90L132,122Z" />
+        android:fillColor="#9B7BFF"
+        android:pathData="M126,52h68a16,16 0,0 1,16 16v44a16,16 0,0 1,-16 16h-68a16,16 0,0 1,-16 -16v-44a16,16 0,0 1,16 -16z" />
+    <path
+        android:fillColor="#EAE6DD"
+        android:pathData="M148,70L182,90L148,110Z" />
 </vector>

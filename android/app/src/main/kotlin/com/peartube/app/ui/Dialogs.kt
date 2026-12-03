@@ -1,6 +1,13 @@
 package com.peartube.app.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -9,6 +16,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -19,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -45,8 +54,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import kotlinx.coroutines.delay
+import java.util.Locale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -82,6 +99,8 @@ fun UnderTheHoodSheet(
     },
 ) {
     val status by model.status.collectAsState()
+    val settings by model.settings.collectAsState()
+    val networkHistory by model.networkHistory.collectAsState()
     val identity by model.identity.collectAsState()
     val cast by model.cast.collectAsState()
     val castReconnecting by model.castReconnecting.collectAsState()
@@ -89,16 +108,49 @@ fun UnderTheHoodSheet(
     val acquireJobs by model.acquireJobs.collectAsState()
     val downloads by model.downloads.collectAsState()
     val copyText = rememberCopyText()
-    var share by remember { mutableStateOf(false) }
-    val peers = status?.routes?.totalPeers ?: status?.let { it.peers + it.lanPeers } ?: 0L
+
+    var showQrFace by remember { mutableStateOf(false) }
+    var copiedFlash by remember { mutableStateOf(false) }
+    LaunchedEffect(copiedFlash) {
+        if (copiedFlash) {
+            delay(1400)
+            copiedFlash = false
+        }
+    }
+
+    val routes = status?.routes
+    val lanPeers = routes?.lan?.peers ?: status?.lanPeers ?: 0L
+    val dhtPeers = routes?.publicRoute?.peers ?: status?.peers ?: 0L
+    val privatePeers = routes?.privateRoute?.peers ?: 0L
+    val peers = routes?.totalPeers ?: (lanPeers + dhtPeers + privatePeers)
     val activeTransfers = acquireJobs.count { it.isActive } + downloads.size
+    val downBps = status?.downBps ?: 0L
+    val upBps = status?.upBps ?: 0L
+    val rttMs = status?.rtt ?: 0L
+    val ratio = status?.reciprocity?.ratio ?: 0.0
     val activeCast = cast.session ?: lastCastSession.takeIf { castReconnecting }
     val casting = activeCast != null
+    val channel = status?.channel.orEmpty()
+    val passUri = identity?.accessUri.orEmpty()
+    val savedCache = status?.cachedBytes ?: 0L
+    val cacheMax = status?.cacheMaxBytes ?: 0L
+    val cacheFraction = if (cacheMax > 0L) (savedCache.toFloat() / cacheMax.toFloat()).coerceIn(0f, 1f) else 0f
+    val statusBadgeText = when {
+        settings.privateRouting -> "2-HOP"
+        peers > 0L -> "ONLINE"
+        else -> "DISCOVERING"
+    }
+    val statusBadgeColor = when {
+        settings.privateRouting -> Warn
+        peers > 0L -> Accent
+        else -> Warn
+    }
 
     ModalBottomSheet(
         onDismissRequest = onClose,
-        containerColor = CardBg,
-        scrimColor = Bg.copy(alpha = 0.78f),
+        containerColor = Bg,
+        scrimColor = Bg.copy(alpha = 0.82f),
+        dragHandle = null,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         modifier = Modifier.statusBarsPadding(),
     ) {
@@ -107,226 +159,468 @@ fun UnderTheHoodSheet(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp),
+                .padding(horizontal = 16.dp)
+                .padding(top = 14.dp, bottom = 22.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                PearlOrb(size = 28.dp)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = "Pearl Node",
-                        color = Ink,
-                        fontSize = 21.sp,
-                        fontFamily = FontFamily.SansSerif,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.6).sp,
-                    )
-                    Text(
-                        text = when {
-                            (status?.lanPeers ?: 0L) > 0L -> "Local network discovery active · $peers peers"
-                            peers > 0L -> "Connected to $peers peers"
-                            else -> "Looking for peers…"
-                        },
-                        color = if (peers > 0L) Accent else Warn,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-                CinemaIcon(CloseIcon, "Close Pearl Node", Ink, onClick = onClose)
-            }
-
-            // Spatial obsidian-glass Quick Action tiles (1 tap to every node control)
+            // 1. INSTRUMENT HEADER STRIP (flush on OLED Bg with 0.5dp structural hairline)
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    NodeQuickActionTile(
-                        icon = GlobeIcon,
-                        title = "Network & Swarm",
-                        subtitle = if (peers > 0L) "$peers peers" else "Idle",
-                        accent = if (peers > 0L) Accent else Dim,
-                        onClick = onOpenNetwork,
-                        modifier = Modifier.weight(1f),
-                    )
-                    NodeQuickActionTile(
-                        icon = DownloadIcon,
-                        title = "Activity",
-                        subtitle = if (activeTransfers > 0) "$activeTransfers running" else "Queue empty",
-                        accent = if (activeTransfers > 0) BrandHover else Dim,
-                        onClick = onOpenAdd,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    NodeQuickActionTile(
-                        icon = AddIcon,
-                        title = "Add Link / File",
-                        subtitle = "URL, QR, or key",
-                        accent = Pearl,
-                        onClick = onOpenAdd,
-                        modifier = Modifier.weight(1f),
-                    )
-                    NodeQuickActionTile(
-                        icon = TvIcon,
-                        title = "Cast to TV",
-                        subtitle = when {
-                            cast.session != null -> cast.session?.receiverName.orEmpty().ifBlank { "Casting" }
-                            castReconnecting && activeCast != null -> "Reconnecting…"
-                            else -> "Nearby TVs"
-                        },
-                        accent = if (casting) Accent else Dim,
-                        onClick = onOpenTvs,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(CardShape)
-                        .background(CardElevated)
-                        .border(1.dp, GlassBorder, CardShape)
-                        .clickable(onClick = onOpenSettings)
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(SettingsIcon, null, tint = Pearl, modifier = Modifier.size(20.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("Settings", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Channels, Soulseek, routing, storage", color = Dim, fontSize = 12.sp)
+                    PearlOrb(size = 24.dp)
+                    Text(
+                        text = "PEARTUBE NODE",
+                        color = Ink,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.4.sp,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .clip(PillShape)
+                            .background(statusBadgeColor.copy(alpha = 0.14f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(5.dp)
+                                .clip(CircleShape)
+                                .background(statusBadgeColor),
+                        )
+                        Text(
+                            text = statusBadgeText,
+                            color = statusBadgeColor,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp,
+                        )
                     }
-                    Icon(ChevronRightIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.weight(1f))
+                    if (rttMs > 0L) {
+                        Text(
+                            text = "${rttMs}ms",
+                            color = Dim,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            style = TabularNumStyle,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(CardBg)
+                            .tactilePress(onClick = onClose),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(CloseIcon, "Close PearTube Node", tint = Ink, modifier = Modifier.size(16.dp))
+                    }
                 }
+                HorizontalDivider(thickness = 0.5.dp, color = Line)
             }
 
-            // Single calm rounded obsidian card for Your Channel + Storage summary
-            val channel = status?.channel.orEmpty()
-            val passUri = identity?.accessUri.orEmpty()
-            val savedCache = status?.cachedBytes ?: 0L
+            // 2. ASYMMETRIC TELEMETRY FACEPLATE (tap anywhere to open 3D Network & Swarm Globe)
+            val panelShape = RoundedCornerShape(18.dp)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(CardShape)
-                    .background(CardElevated)
-                    .border(1.dp, GlassBorder, CardShape)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .clip(panelShape)
+                    .background(CardBg)
+                    .opticalFrame(panelShape)
+                    .tactilePress(onClick = onOpenNetwork),
             ) {
+                // Top Split 54% / 46%: Hero Peer Numeral + 3-Channel Route LEDs | Real 18-Bar Oscilloscope
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "Your Channel",
-                            color = Ink,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = if (channel.isNotBlank()) "${channel.take(12)}…" else "Starting node…",
-                            color = Dim,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (channel.isNotBlank()) {
+                    Column(
+                        modifier = Modifier.weight(1.05f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Row(
-                            modifier = Modifier
-                                .clip(PillShape)
-                                .background(if (share) Pearl else GlassBg)
-                                .then(
-                                    if (share) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
-                                )
-                                .clickable { share = !share }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
                         ) {
-                            Icon(
-                                imageVector = ShareIcon,
-                                contentDescription = null,
-                                tint = if (share) PearlInk else Ink,
-                                modifier = Modifier.size(14.dp),
+                            Text(
+                                text = peers.toString(),
+                                color = if (peers > 0L) Accent else Ink,
+                                fontSize = 38.sp,
+                                lineHeight = 38.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-1.2).sp,
+                                style = TabularNumStyle,
                             )
                             Text(
-                                text = "Share",
-                                color = if (share) PearlInk else Ink,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                text = "PEERS",
+                                color = Dim,
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.0.sp,
+                                modifier = Modifier.padding(bottom = 5.dp),
                             )
                         }
+                        // 3-Channel Route LED Matrix (real LAN / DHT / 2-HOP counts)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            RouteLedBadge("LAN", lanPeers, if (lanPeers > 0L) Accent else Line)
+                            RouteLedBadge("DHT", dhtPeers, if (dhtPeers > 0L) BrandHover else Line)
+                            RouteLedBadge("2H", privatePeers, if (privatePeers > 0L || settings.privateRouting) Warn else Line)
+                        }
                     }
-                    if (passUri.isNotBlank()) {
-                        Box(
+
+                    Box(Modifier.width(0.5.dp).height(70.dp).background(Line))
+
+                    Column(
+                        modifier = Modifier.weight(0.95f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        SwarmMeterBars(
+                            downSamples = networkHistory.down,
+                            upSamples = networkHistory.up,
                             modifier = Modifier
-                                .clip(PillShape)
-                                .background(GlassBg)
-                                .border(0.75.dp, GlassBorder, PillShape)
-                                .clickable {
-                                    copyText(passUri)
-                                    model.notice.value = "Subscriber pass copied"
-                                }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center,
+                                .fillMaxWidth()
+                                .height(54.dp),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = "Copy pass",
-                                color = Ink,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                text = "↓ ${if (downBps > 0L) "${formatBytes(downBps)}/s" else "0 B/s"}",
+                                color = if (downBps > 0L) BrandHover else Dim,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                style = TabularNumStyle,
+                                maxLines = 1,
+                            )
+                            Text(
+                                text = "↑ ${if (upBps > 0L) "${formatBytes(upBps)}/s" else "0 B/s"}",
+                                color = if (upBps > 0L) Accent else Dim,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                style = TabularNumStyle,
+                                maxLines = 1,
                             )
                         }
                     }
                 }
 
-                if (channel.isNotBlank()) {
-                    AnimatedVisibility(share) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                HorizontalDivider(thickness = 0.5.dp, color = Line)
+
+                // Bottom Meter Rail: 16-Segment Cache Fuel Gauge | Ratio or Active Transfers + 3D Globe cue
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1.25f),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            QrCodeView("peartube://channel/$channel", Modifier.size(200.dp))
+                            Text(
+                                text = "CACHE",
+                                color = Dim,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp,
+                            )
+                            Text(
+                                text = "${if (savedCache > 0L) formatBytes(savedCache) else "0 B"} / ${if (cacheMax > 0L) formatBytes(cacheMax) else "∞"}",
+                                color = Ink,
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                style = TabularNumStyle,
+                            )
+                        }
+                        DiscreteLedBar(
+                            fraction = cacheFraction,
+                            segments = 16,
+                            activeColor = BrandHover,
+                            warnColor = Warn,
+                            barHeight = 5.dp,
+                        )
+                    }
+
+                    Box(Modifier.width(0.5.dp).height(26.dp).background(Line))
+
+                    Column(
+                        modifier = Modifier.weight(0.75f),
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = if (activeTransfers > 0) "↓ $activeTransfers ACTIVE" else "RATIO ${"%.2f".format(Locale.ROOT, ratio)}×",
+                            color = if (activeTransfers > 0) BrandHover else Ink,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            style = TabularNumStyle,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = "3D GLOBE ›",
+                            color = Dim,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            letterSpacing = 0.6.sp,
+                        )
+                    }
+                }
+            }
+
+            // 3. COLLECTIBLE CRYPTOGRAPHIC CHANNEL PASS (Flighty Passport / flips in place to QR Stub)
+            val prettyKey = remember(channel) {
+                if (channel.length >= 16) {
+                    "${channel.substring(0, 4)} · ${channel.substring(4, 8)} · ${channel.substring(8, 12)} · ${channel.substring(12, 16)}"
+                } else {
+                    channel.ifBlank { "INITIALIZING KEY…" }
+                }
+            }
+            AnimatedContent(
+                targetState = showQrFace,
+                transitionSpec = {
+                    (fadeIn(tween(170)) + scaleIn(initialScale = 0.96f, animationSpec = tween(190))) togetherWith
+                        fadeOut(tween(120))
+                },
+                label = "channelPassFlip",
+            ) { isQr ->
+                if (!isQr) {
+                    // FRONT FACE: Metallic Keycard with Viewfinder Sigil + Tap-to-Copy Fingerprint
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(panelShape)
+                            .background(CardElevated)
+                            .opticalFrame(panelShape),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = channel.isNotBlank()) {
+                                    copyText("peartube://channel/$channel")
+                                    copiedFlash = true
+                                }
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            Box(modifier = Modifier.size(56.dp), contentAlignment = Alignment.Center) {
+                                ChannelKeySigil(hexKey = channel, modifier = Modifier.size(48.dp))
+                                // Precision viewfinder registration ticks
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    val tick = 7.dp.toPx()
+                                    val sw = 1.25.dp.toPx()
+                                    val c = Pearl.copy(alpha = 0.45f)
+                                    // Top-left
+                                    drawLine(c, Offset(0f, 0f), Offset(tick, 0f), sw)
+                                    drawLine(c, Offset(0f, 0f), Offset(0f, tick), sw)
+                                    // Top-right
+                                    drawLine(c, Offset(size.width, 0f), Offset(size.width - tick, 0f), sw)
+                                    drawLine(c, Offset(size.width, 0f), Offset(size.width, tick), sw)
+                                    // Bottom-left
+                                    drawLine(c, Offset(0f, size.height), Offset(tick, size.height), sw)
+                                    drawLine(c, Offset(0f, size.height), Offset(0f, size.height - tick), sw)
+                                    // Bottom-right
+                                    drawLine(c, Offset(size.width, size.height), Offset(size.width - tick, size.height), sw)
+                                    drawLine(c, Offset(size.width, size.height), Offset(size.width, size.height - tick), sw)
+                                }
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "PERSONAL CHANNEL · ${if (status?.writable == true) "OWNER" else "NODE"}",
+                                    color = Dim,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.0.sp,
+                                )
+                                Text(
+                                    text = if (copiedFlash) "CHANNEL LINK COPIED" else prettyKey.uppercase(Locale.ROOT),
+                                    color = if (copiedFlash) Accent else Ink,
+                                    fontSize = 13.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = if (channel.isNotBlank()) "Tap key to copy · Share QR to invite peers" else "Starting local corestore…",
+                                    color = Dim,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
+                        if (channel.isNotBlank() || passUri.isNotBlank()) {
+                            HorizontalDivider(thickness = 0.5.dp, color = Line)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().height(44.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (channel.isNotBlank()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxSize()
+                                            .clickable { showQrFace = true },
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(QrCodeScannerIcon, null, tint = Pearl, modifier = Modifier.size(16.dp))
+                                        Text("Show QR Pass", color = Pearl, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                                if (channel.isNotBlank() && passUri.isNotBlank()) {
+                                    Box(Modifier.width(0.5.dp).height(24.dp).background(Line))
+                                }
+                                if (passUri.isNotBlank()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxSize()
+                                            .clickable {
+                                                copyText(passUri)
+                                                model.notice.value = "Subscriber pass copied"
+                                            },
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(ShareIcon, null, tint = Ink, modifier = Modifier.size(15.dp))
+                                        Text("Copy Pass", color = Ink, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // BACK FACE: High-contrast Pearl Boarding-Pass QR Stub (in-place flip, zero sheet jump)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(panelShape)
+                            .background(CardElevated)
+                            .opticalFrame(panelShape)
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White)
+                                .padding(8.dp),
+                        ) {
+                            QrCodeView("peartube://channel/$channel", Modifier.size(126.dp))
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "CHANNEL PASS",
+                                color = Dim,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.1.sp,
+                            )
+                            Text(
+                                text = prettyKey.uppercase(Locale.ROOT),
+                                color = Ink,
+                                fontSize = 11.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 2,
+                            )
                             Box(
                                 modifier = Modifier
+                                    .fillMaxWidth()
                                     .clip(PillShape)
                                     .background(Pearl)
-                                    .clickable {
+                                    .tactilePress {
                                         copyText("peartube://channel/$channel")
                                         model.notice.value = "Channel link copied"
                                     }
-                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                                    .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Text(
-                                    text = "Copy channel link",
-                                    color = PearlInk,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
+                                Text("Copy Link", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(PillShape)
+                                    .background(CardBg)
+                                    .tactilePress { showQrFace = false }
+                                    .padding(vertical = 7.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("Flip Back", color = Dim, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                             }
                         }
                     }
                 }
+            }
 
-                HorizontalDivider(color = Line.copy(alpha = 0.55f))
-
-                Text(
-                    text = if (savedCache > 0L) "Storage · ${formatBytes(savedCache)} cached" else "Storage · No cached files",
-                    color = Dim,
-                    fontSize = 12.sp,
+            // 4. CONTROL CENTER 4-COLUMN HARDWARE KEYCAP DECK
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                NodeKeycapTile(
+                    icon = TvIcon,
+                    label = "Cast",
+                    sublabel = if (casting) (activeCast?.receiverName?.ifBlank { "Active" } ?: "Active") else "TVs",
+                    tint = if (casting) Accent else Ink,
+                    ringColor = if (casting) Accent.copy(alpha = 0.45f) else null,
+                    onClick = onOpenTvs,
+                    modifier = Modifier.weight(1f),
+                )
+                NodeKeycapTile(
+                    icon = if (activeTransfers > 0) DownloadIcon else AddIcon,
+                    label = if (activeTransfers > 0) "Queue" else "Add",
+                    sublabel = if (activeTransfers > 0) "$activeTransfers live" else "Link",
+                    tint = if (activeTransfers > 0) BrandHover else Pearl,
+                    ringColor = if (activeTransfers > 0) BrandHover.copy(alpha = 0.45f) else null,
+                    onClick = onOpenAdd,
+                    modifier = Modifier.weight(1f),
+                )
+                NodeKeycapTile(
+                    icon = GlobeIcon,
+                    label = if (settings.privateRouting) "2-Hop" else if (settings.lanDiscovery) "LAN" else "DHT",
+                    sublabel = "Globe",
+                    tint = if (settings.privateRouting) Warn else if (peers > 0L) Accent else Dim,
+                    ringColor = if (settings.privateRouting) Warn.copy(alpha = 0.45f) else null,
+                    onClick = onOpenNetwork,
+                    modifier = Modifier.weight(1f),
+                )
+                NodeKeycapTile(
+                    icon = SettingsIcon,
+                    label = "Settings",
+                    sublabel = "Patch Bay",
+                    tint = Ink,
+                    ringColor = null,
+                    onClick = onOpenSettings,
+                    modifier = Modifier.weight(1f),
                 )
             }
         }
@@ -334,50 +628,122 @@ fun UnderTheHoodSheet(
 }
 
 @Composable
-private fun NodeQuickActionTile(
+private fun RouteLedBadge(
+    label: String,
+    count: Long,
+    dotColor: Color,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(5.dp)
+                .clip(CircleShape)
+                .background(dotColor),
+        )
+        Text(
+            text = "$label $count",
+            color = if (count > 0L) Ink else Dim,
+            fontSize = 10.5.sp,
+            fontFamily = FontFamily.Monospace,
+            style = TabularNumStyle,
+            maxLines = 1,
+        )
+    }
+}
+
+/** Deterministic 5x5 symmetric geometric sigil derived directly from the channel key hex. */
+@Composable
+internal fun ChannelKeySigil(
+    hexKey: String,
+    modifier: Modifier = Modifier,
+) {
+    val cells = remember(hexKey) {
+        val seed = hexKey.ifBlank { "peartube0000" }
+        BooleanArray(15) { i ->
+            val ch = seed[i % seed.length].code
+            ((ch + i * 7) % 2) == 0
+        }
+    }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Bg)
+            .padding(6.dp),
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val cols = 5
+            val rows = 5
+            val gap = 2.dp.toPx()
+            val cw = (size.width - gap * (cols - 1)) / cols
+            val ch = (size.height - gap * (rows - 1)) / rows
+            val corner = CornerRadius(1.5.dp.toPx(), 1.5.dp.toPx())
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    val mirrorC = if (c > 2) 4 - c else c
+                    val active = cells[r * 3 + mirrorC]
+                    val color = when {
+                        active && mirrorC == 2 -> Pearl
+                        active -> BrandHover
+                        else -> CardBg
+                    }
+                    drawRoundRect(
+                        color = color,
+                        topLeft = Offset(c * (cw + gap), r * (ch + gap)),
+                        size = Size(cw, ch),
+                        cornerRadius = corner,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NodeKeycapTile(
     icon: ImageVector,
-    title: String,
-    subtitle: String,
-    accent: Color,
+    label: String,
+    sublabel: String,
+    tint: Color,
+    ringColor: Color?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val shape = RoundedCornerShape(16.dp)
     Column(
         modifier = modifier
-            .clip(CardShape)
-            .background(CardElevated)
-            .border(1.dp, GlassBorder, CardShape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .clip(shape)
+            .background(CardBg)
+            .then(
+                if (ringColor != null) Modifier.border(0.75.dp, ringColor, shape)
+                else Modifier.opticalFrame(shape),
+            )
+            .tactilePress(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Box(
-                modifier = Modifier
-                    .size(30.dp)
-                    .clip(CircleShape)
-                    .background(GlassBg)
-                    .border(1.dp, GlassBorder, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(icon, null, tint = accent, modifier = Modifier.size(16.dp))
-            }
+        Icon(icon, null, tint = tint, modifier = Modifier.size(19.dp))
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
-                text = title,
+                text = label,
                 color = Ink,
-                fontSize = 13.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            Text(
+                text = sublabel,
+                color = Dim,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
-        Text(
-            text = subtitle,
-            color = Dim,
-            fontSize = 11.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 
@@ -505,7 +871,6 @@ fun AddToLibrarySheet(
                             .fillMaxWidth()
                             .clip(CardShape)
                             .background(CardElevated)
-                            .border(1.dp, Line, CardShape)
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -545,7 +910,6 @@ fun AddToLibrarySheet(
                             .fillMaxWidth()
                             .clip(CardShape)
                             .background(CardElevated)
-                            .border(1.dp, Line, CardShape)
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {

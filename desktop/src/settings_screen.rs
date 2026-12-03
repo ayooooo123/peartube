@@ -149,16 +149,20 @@ impl SettingsForm {
 
 pub(crate) fn card_section(title: &'static str, subtitle: &'static str, body: impl IntoElement) -> Div {
     v_flex()
+        .relative()
         .p_5()
-        .gap_3()
+        .gap_3p5()
         .rounded(px(16.))
         .bg(rgb(CARD))
         .border_1()
-        .border_color(rgb(LINE))
+        .border_color(crate::theme::HAIRLINE_SUBTLE)
+        .shadow_md()
+        .overflow_hidden()
+        .child(crate::theme::specular_top_edge())
         .child(
             v_flex()
                 .gap_0p5()
-                .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(rgb(crate::theme::PEARL)).child(title))
                 .child(div().text_xs().text_color(rgb(DIM)).child(subtitle)),
         )
         .child(body)

@@ -172,7 +172,6 @@ internal fun LikedSongsQuickHeroCard(
             .fillMaxWidth()
             .clip(shape)
             .background(CardBg)
-            .border(1.dp, Brand.copy(alpha = 0.36f), shape)
             .clickable(onClick = onOpen)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -201,7 +200,6 @@ internal fun LikedSongsQuickHeroCard(
                     .size(36.dp)
                     .clip(CircleShape)
                     .background(CardElevated)
-                    .border(1.dp, Line, CircleShape)
                     .clickable(onClick = onShuffle),
                 contentAlignment = Alignment.Center,
             ) {
@@ -269,7 +267,6 @@ internal fun QuickPicksPagerSection(
                                 .height(28.dp)
                                 .clip(PillShape)
                                 .background(CardBg)
-                                .border(1.dp, Line, PillShape)
                                 .clickable(onClick = onPlayAll)
                                 .padding(horizontal = 11.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -296,15 +293,14 @@ internal fun QuickPicksPagerSection(
                         modifier = Modifier
                             .height(30.dp)
                             .clip(PillShape)
-                            .background(if (active) Pearl else Color.Transparent)
-                            .border(1.dp, if (active) Pearl else Line, PillShape)
+                            .background(if (active) Pearl else CardBg)
                             .clickable { onSelectMood(mood.id) }
                             .padding(horizontal = 12.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = mood.label,
-                            color = if (active) PearlInk else Dim,
+                            color = if (active) PearlInk else Ink.copy(alpha = 0.80f),
                             fontSize = 12.sp,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,

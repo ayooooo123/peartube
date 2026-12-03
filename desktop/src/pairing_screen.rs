@@ -211,29 +211,39 @@ impl PearTube {
             .p_6()
             .child(
                 v_flex()
+                    .relative()
                     .w_full()
                     .max_w(px(560.))
                     .p_7()
                     .gap_5()
                     .rounded(px(22.))
-                    .bg(rgb(CARD))
+                    .bg(crate::theme::GLASS_PANEL_BG)
                     .border_1()
-                    .border_color(rgb(LINE))
+                    .border_color(crate::theme::HAIRLINE_SUBTLE)
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .child(crate::theme::specular_top_edge())
                     .child(
                         v_flex()
                             .gap_1p5()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(BRAND))
-                                    .child("PEARTUBE"),
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(crate::theme::status_led(crate::theme::BRAND_HOVER))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(crate::theme::BRAND_HOVER))
+                                            .child("PEARTUBE"),
+                                    ),
                             )
                             .child(
                                 div()
                                     .text_2xl()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(INK))
+                                    .text_color(rgb(crate::theme::PEARL))
                                     .child("Welcome to PearTube"),
                             )
                             .child(

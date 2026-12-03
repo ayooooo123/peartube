@@ -74,6 +74,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -1984,30 +1985,10 @@ fun DiscoverScreen(
         }
     }
 
-    selectedCinemaItem?.let { item ->
-        DiscoverCinemaSheet(
-            model = model,
-            item = item,
-            inLibraryTile = libraryTilesByImdb[item.imdbId],
-            onDismiss = { selectedCinemaItem = null },
-            onOpenInLibrary = { tile ->
-                selectedCinemaItem = null
-                onOpenTitle(tile.key)
-            },
-            onFindOnPearTube = {
-                selectedCinemaItem = null
-                model.openSearchFor(item.title, askRelays = true)
-            },
-            onSelectGenre = { genre ->
-                selectedCinemaItem = null
-                model.setDiscoverTab(DiscoverTab.Cinema)
-                model.loadCinemaDiscover(genre)
-            },
-            onSearchCast = { actor ->
-                selectedCinemaItem = null
-                model.openSearchFor(actor, askRelays = true)
-            },
-        )
+    LaunchedEffect(selectedCinemaItem) {
+        val chosen = selectedCinemaItem ?: return@LaunchedEffect
+        selectedCinemaItem = null
+        model.openCinemaDetail(chosen)
     }
 
     if (showManageFollowing) {
@@ -2289,585 +2270,239 @@ private fun FeaturedCreatorCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+private fun formatEpisodeAirDate(raw: String): String {
+    val clean = raw.trim().take(10)
+    if (clean.length != 10 || clean[4] != '-' || clean[7] != '-') return raw.trim().take(12)
+    val year = clean.substring(0, 4)
+    val month = when (clean.substring(5, 7)) {
+        "01" -> "Jan"
+        "02" -> "Feb"
+        "03" -> "Mar"
+        "04" -> "Apr"
+        "05" -> "May"
+        "06" -> "Jun"
+        "07" -> "Jul"
+        "08" -> "Aug"
+        "09" -> "Sep"
+        "10" -> "Oct"
+        "11" -> "Nov"
+        "12" -> "Dec"
+        else -> return clean
+    }
+    val day = clean.substring(8, 10).trimStart('0').ifEmpty { "1" }
+    return "$month $day, $year"
+}
+
 @Composable
-internal fun DiscoverCinemaSheet(
-    model: AppModel,
-    item: CinemaDiscoverItem,
-    inLibraryTile: LibraryTile?,
-    onDismiss: () -> Unit,
-    onOpenInLibrary: (LibraryTile) -> Unit,
-    onFindOnPearTube: () -> Unit,
-    onSelectGenre: (String) -> Unit,
-    onSearchCast: (String) -> Unit,
+internal fun NetflixEpisodeCard(
+    ep: CatalogEpisode,
+    showRuntime: String = "",
+    fallbackBackdrop: ImageBitmap? = null,
+    onPlay: () -> Unit,
+    onQueue: () -> Unit,
+    onSources: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    val haptics = LocalHapticFeedback.current
-    val playBusy by model.externalPlayBusy.collectAsState()
-    val isSeries = item.kind == "series"
-    val catalogDetail by produceState<CatalogTitleDetail?>(
-        initialValue = null,
-        key1 = item.imdbId,
-        key2 = isSeries,
+    var expandSynopsis by remember(ep.id) { mutableStateOf(false) }
+    val thumbUrl = ep.thumbnail.takeIf { it.isNotBlank() }
+    val thumbBitmap by produceState<ImageBitmap?>(
+        initialValue = thumbUrl?.let { ExternalImageCache.get(it) },
+        key1 = thumbUrl,
     ) {
-        value = model.loopbackApi.getCatalogTitle(item.imdbId, type = item.kind).getOrNull()
+        value = if (thumbUrl != null) ExternalImageCache.load(thumbUrl) else null
     }
-    val fullMeta by produceState<CinemaTitleMeta?>(
-        initialValue = ExternalDiscoveryApi.cachedTitleMeta(item.imdbId, isSeries = isSeries),
-        key1 = item.imdbId,
-        key2 = isSeries,
-    ) {
-        value = ExternalDiscoveryApi.loadTitleMeta(item.imdbId, isSeries = isSeries)
+    val stillShape = RoundedCornerShape(10.dp)
+    val airDate = remember(ep.released) { formatEpisodeAirDate(ep.released) }
+    val metaLine = remember(airDate, showRuntime, ep.inLibrary) {
+        buildList {
+            if (showRuntime.isNotBlank()) add(showRuntime)
+            if (airDate.isNotBlank()) add(airDate)
+        }.joinToString(" · ")
     }
 
-    val backdropUrl = catalogDetail?.backdrop?.takeIf { it.isNotBlank() }
-        ?: fullMeta?.backdropUrl?.takeIf { it.isNotBlank() }
-        ?: item.backdropUrl.takeIf { it.isNotBlank() }
-        ?: imdbBackdropUrl(item.imdbId)
-    val posterUrl = catalogDetail?.poster?.takeIf { it.isNotBlank() }
-        ?: fullMeta?.posterUrl?.takeIf { it.isNotBlank() }
-        ?: item.posterUrl.takeIf { it.isNotBlank() }
-        ?: imdbPosterUrl(item.imdbId)
-    val backdropBitmap by produceState<ImageBitmap?>(
-        initialValue = backdropUrl?.let { ExternalImageCache.get(it) }
-            ?: posterUrl?.let { ExternalImageCache.get(it) },
-        key1 = backdropUrl,
-        key2 = posterUrl,
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(onClick = onPlay)
+            .padding(vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        value = when {
-            backdropUrl != null -> ExternalImageCache.load(backdropUrl)
-                ?: posterUrl?.let { ExternalImageCache.load(it) }
-            posterUrl != null -> ExternalImageCache.load(posterUrl)
-            else -> null
-        }
-    }
-
-    val year = catalogDetail?.year?.toString()?.takeIf { it.isNotBlank() }
-        ?: fullMeta?.year?.takeIf { it.isNotBlank() }
-        ?: item.year
-    val yearInt = remember(year) { year.take(4).toIntOrNull() }
-    val runtime = catalogDetail?.runtime?.takeIf { it.isNotBlank() }
-        ?: fullMeta?.runtime?.takeIf { it.isNotBlank() }
-        ?: item.runtime
-    val rating = catalogDetail?.rating?.takeIf { it.isNotBlank() }
-        ?: fullMeta?.rating?.takeIf { it.isNotBlank() }
-        ?: item.rating
-    val genres = catalogDetail?.genres?.takeIf { it.isNotEmpty() }
-        ?: fullMeta?.genres?.takeIf { it.isNotEmpty() }
-        ?: item.genres
-    val description = catalogDetail?.description?.takeIf { it.isNotBlank() }
-        ?: fullMeta?.description?.takeIf { it.isNotBlank() }
-        ?: item.description
-    val cast = catalogDetail?.cast?.takeIf { it.isNotEmpty() }
-        ?: fullMeta?.cast?.takeIf { it.isNotEmpty() }
-        ?: item.cast
-
-    val allEpisodes = remember(catalogDetail, fullMeta, item.imdbId) {
-        val fromApi = catalogDetail?.episodes.orEmpty()
-        if (fromApi.isNotEmpty()) {
-            fromApi
-        } else {
-            fullMeta?.episodes?.values.orEmpty()
-                .sortedWith(compareBy({ it.season }, { it.episode }))
-                .map { ep ->
-                    CatalogEpisode(
-                        id = "imdb:${item.imdbId}:s%02de%02d".format(Locale.ROOT, ep.season, ep.episode),
-                        season = ep.season,
-                        episode = ep.episode,
-                        title = ep.name.ifBlank { "Episode ${ep.episode}" },
-                        overview = ep.overview,
-                        thumbnail = ep.thumbnailUrl,
-                        inLibrary = false,
-                    )
-                }
-        }
-    }
-    val seasons = remember(allEpisodes) {
-        allEpisodes.map { it.season }.distinct().sortedWith(compareBy<Int> { if (it <= 0) Int.MAX_VALUE else it })
-    }
-    var selectedSeason by remember(item.imdbId, seasons) {
-        mutableStateOf(seasons.firstOrNull { it > 0 } ?: seasons.firstOrNull() ?: 1)
-    }
-    val seasonEpisodes = remember(allEpisodes, selectedSeason) {
-        allEpisodes.filter { it.season == selectedSeason }
-    }
-    val defaultEpisode = seasonEpisodes.firstOrNull() ?: allEpisodes.firstOrNull()
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = CardBg,
-        scrimColor = Bg.copy(alpha = 0.78f),
-        dragHandle = null,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        modifier = Modifier.statusBarsPadding(),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(bottom = 24.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // Full-width 16:9 real backdrop melting cleanly into CardBg
+            // 16:9 Cinema Episode Still (142x80dp) with frosted Play disc & crisp episode tag
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
-                    .background(CardElevated),
+                    .width(142.dp)
+                    .height(80.dp)
+                    .clip(stillShape)
+                    .background(CardElevated)
+                    .semantics { contentDescription = "Play ${ep.codeLabel}" },
+                contentAlignment = Alignment.Center,
             ) {
-                val art = backdropBitmap
-                if (art != null) {
-                    Image(
-                        bitmap = art,
-                        contentDescription = item.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-                Canvas(Modifier.fillMaxSize()) {
-                    drawRect(
-                        Brush.verticalGradient(
-                            0.0f to Bg.copy(alpha = 0.30f),
-                            0.45f to Color.Transparent,
-                            0.82f to CardBg.copy(alpha = 0.85f),
-                            1.0f to CardBg,
-                        ),
-                    )
+                val still = thumbBitmap
+                when {
+                    still != null -> {
+                        Image(
+                            bitmap = still,
+                            contentDescription = ep.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    fallbackBackdrop != null -> {
+                        Image(
+                            bitmap = fallbackBackdrop,
+                            contentDescription = ep.title,
+                            contentScale = ContentScale.Crop,
+                            alpha = 0.55f,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                 }
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(14.dp)
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0.0f to Color.Transparent,
+                                0.55f to Bg.copy(alpha = 0.25f),
+                                1.0f to Bg.copy(alpha = 0.72f),
+                            ),
+                        ),
+                )
+                // Frosted circular Play emblem
+                Box(
+                    modifier = Modifier
                         .size(34.dp)
                         .clip(CircleShape)
-                        .background(Bg.copy(alpha = 0.64f))
-                        .border(0.75.dp, GlassBorder, CircleShape)
-                        .semantics { contentDescription = "Close" }
-                        .clickable(onClick = onDismiss),
+                        .background(Bg.copy(alpha = 0.62f))
+                        .border(1.dp, Pearl.copy(alpha = 0.85f), CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(CloseIcon, null, tint = Ink, modifier = Modifier.size(17.dp))
+                    Icon(
+                        imageVector = PlayIcon,
+                        contentDescription = null,
+                        tint = Pearl,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                // Crisp bottom-left episode number tag
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Bg.copy(alpha = 0.78f))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = ep.codeLabel,
+                        color = Ink,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                if (ep.inLibrary) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(Accent),
+                    )
                 }
             }
 
+            // Right column: Numbered episode title + runtime/airdate + compact Sources & Queue actions
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = item.title,
+                    text = "${ep.episode}. ${ep.title.ifBlank { "Episode ${ep.episode}" }}",
                     color = Ink,
-                    fontSize = 23.sp,
-                    lineHeight = 27.sp,
-                    fontFamily = FontFamily.SansSerif,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.6).sp,
+                    fontSize = 14.5.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    val infoLine = listOfNotNull(
-                        year.takeIf { it.isNotBlank() },
-                        runtime.takeIf { it.isNotBlank() },
-                        if (isSeries) "TV Show" else "Movie",
-                    ).joinToString(" · ")
-                    Text(infoLine, color = Ink.copy(alpha = 0.80f), fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    if (rating.isNotBlank()) {
-                        Text("·", color = Dim, fontSize = 13.sp)
-                        Text("★ $rating", color = Warn, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    if (inLibraryTile != null || catalogDetail?.inLibrary == true) {
-                        Text("·", color = Dim, fontSize = 13.sp)
-                        Text("In Library", color = Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-
-                if (genres.isNotEmpty()) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                if (metaLine.isNotBlank() || ep.inLibrary) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        genres.take(4).forEach { genre ->
-                            Box(
-                                modifier = Modifier
-                                    .clip(PillShape)
-                                    .background(GlassBg)
-                                    .border(0.75.dp, GlassBorder, PillShape)
-                                    .clickable { onSelectGenre(genre) }
-                                    .padding(horizontal = 11.dp, vertical = 5.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = genre,
-                                    color = Ink.copy(alpha = 0.88f),
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                )
-                            }
+                        if (metaLine.isNotBlank()) {
+                            Text(
+                                text = metaLine,
+                                color = Dim,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (ep.inLibrary) {
+                            Text(
+                                text = if (metaLine.isNotBlank()) "· Saved" else "Saved",
+                                color = Accent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
                         }
                     }
                 }
-
-                if (description.isNotBlank()) {
-                    Text(
-                        text = description,
-                        color = Ink.copy(alpha = 0.86f),
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                    )
-                }
-
-                if (cast.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Row(
+                    modifier = Modifier.padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(PillShape)
+                            .background(CardElevated)
+                            .clickable(onClick = onSources)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Text(
-                            text = "Starring",
-                            color = Dim,
+                            text = "Sources",
+                            color = Ink.copy(alpha = 0.88f),
                             fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                            verticalArrangement = Arrangement.spacedBy(7.dp),
-                        ) {
-                            cast.take(4).forEach { actor ->
-                                Box(
-                                    modifier = Modifier
-                                        .clip(PillShape)
-                                        .background(CardElevated)
-                                        .border(0.5.dp, GlassBorder, PillShape)
-                                        .clickable { onSearchCast(actor) }
-                                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = actor,
-                                        color = Ink.copy(alpha = 0.86f),
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(4.dp))
-
-                // Unified PearTube-first Play Cascade, TV Show Shuffle, Queue & Sources Picker
-                val primaryPlayLabel = when {
-                    playBusy -> "Finding stream…"
-                    isSeries && defaultEpisode != null -> "Play ${defaultEpisode.codeLabel}"
-                    isSeries -> "Play S01E01"
-                    else -> "Play"
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    HeroPrimaryButton(
-                        text = primaryPlayLabel,
-                        icon = PlayIcon,
-                        enabled = !playBusy,
-                        shape = PillShape,
-                        onClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onDismiss()
-                            if (isSeries) {
-                                model.startCatalogSeriesQueue(
-                                    imdbId = item.imdbId,
-                                    title = item.title,
-                                    year = yearInt,
-                                    posterUrl = posterUrl.orEmpty(),
-                                    episodes = allEpisodes,
-                                    startSeason = defaultEpisode?.season ?: 1,
-                                    startEpisode = defaultEpisode?.episode ?: 1,
-                                    shuffle = false,
-                                )
-                            } else {
-                                model.playAnyTitle(
-                                    id = "imdb:${item.imdbId}",
-                                    imdbId = item.imdbId,
-                                    type = "movie",
-                                    title = item.title,
-                                    year = yearInt,
-                                )
-                            }
-                        },
-                        modifier = Modifier.weight(1f).height(46.dp),
-                    )
-                    if (isSeries) {
-                        HeroGlassButton(
-                            text = "Shuffle",
-                            icon = ShuffleIcon,
-                            enabled = !playBusy,
-                            shape = PillShape,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onDismiss()
-                                model.startCatalogSeriesQueue(
-                                    imdbId = item.imdbId,
-                                    title = item.title,
-                                    year = yearInt,
-                                    posterUrl = posterUrl.orEmpty(),
-                                    episodes = allEpisodes,
-                                    shuffle = true,
-                                )
-                            },
-                            modifier = Modifier.height(46.dp),
-                        )
-                    } else {
-                        HeroGlassButton(
-                            text = "Queue",
-                            icon = QueueMusicIcon,
-                            shape = PillShape,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                model.enqueueVideo(
-                                    VideoQueueItem.fromCatalogMovie(
-                                        imdbId = item.imdbId,
-                                        title = item.title,
-                                        year = yearInt,
-                                        posterUrl = posterUrl.orEmpty(),
-                                    ),
-                                )
-                            },
-                            modifier = Modifier.height(46.dp),
+                            fontWeight = FontWeight.Medium,
                         )
                     }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    HeroGlassButton(
-                        text = "Cast to TV",
-                        icon = CastIcon,
-                        enabled = !playBusy,
-                        shape = PillShape,
-                        onClick = {
-                            val epSeason = if (isSeries) (defaultEpisode?.season ?: 1) else null
-                            val epNumber = if (isSeries) (defaultEpisode?.episode ?: 1) else null
-                            val targetId = if (isSeries && epSeason != null && epNumber != null) {
-                                "imdb:${item.imdbId}:s%02de%02d".format(Locale.ROOT, epSeason, epNumber)
-                            } else {
-                                "imdb:${item.imdbId}"
-                            }
-                            onDismiss()
-                            model.castAnyTitle(
-                                id = targetId,
-                                imdbId = item.imdbId,
-                                type = if (isSeries) "series" else "movie",
-                                title = item.title,
-                                year = yearInt,
-                                season = epSeason,
-                                episode = epNumber,
-                            )
-                        },
-                        modifier = Modifier.weight(1f).height(44.dp),
-                    )
-                    HeroGlassButton(
-                        text = "Sources",
-                        icon = GlobeIcon,
-                        shape = PillShape,
-                        onClick = {
-                            val epSeason = if (isSeries) (defaultEpisode?.season ?: 1) else null
-                            val epNumber = if (isSeries) (defaultEpisode?.episode ?: 1) else null
-                            val targetId = if (isSeries && epSeason != null && epNumber != null) {
-                                "imdb:${item.imdbId}:s%02de%02d".format(Locale.ROOT, epSeason, epNumber)
-                            } else {
-                                "imdb:${item.imdbId}"
-                            }
-                            onDismiss()
-                            model.openSourcesPicker(
-                                id = targetId,
-                                imdbId = item.imdbId,
-                                type = if (isSeries) "series" else "movie",
-                                title = item.title,
-                                year = yearInt,
-                                season = epSeason,
-                                episode = epNumber,
-                            )
-                        },
-                        modifier = Modifier.weight(1f).height(44.dp),
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (inLibraryTile != null) {
-                        TextButton(onClick = { onOpenInLibrary(inLibraryTile) }) {
-                            Text("Open in Library →", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    } else {
-                        TextButton(onClick = onFindOnPearTube) {
-                            Text("Search PearTube relays →", color = Dim, fontSize = 12.5.sp)
-                        }
-                    }
-                }
-
-                // Series Seasons & Episodes with per-episode Play, Queue & Sources buttons
-                if (isSeries && seasons.isNotEmpty()) {
-                    HorizontalDivider(color = Line.copy(alpha = 0.5f))
-                    Text(
-                        text = "Episodes",
-                        color = Ink,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(CardElevated)
+                            .semantics { contentDescription = "Queue ${ep.codeLabel}" }
+                            .clickable(onClick = onQueue),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        items(seasons, key = { "cseason-$it" }) { seasonNum ->
-                            val selected = selectedSeason == seasonNum
-                            Box(
-                                modifier = Modifier
-                                    .clip(PillShape)
-                                    .background(if (selected) Pearl else GlassBg)
-                                    .then(
-                                        if (selected) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
-                                    )
-                                    .clickable { selectedSeason = seasonNum }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = if (seasonNum == 0) "Specials" else "Season $seasonNum",
-                                    color = if (selected) PearlInk else Dim,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                )
-                            }
-                        }
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        seasonEpisodes.forEach { ep ->
-                            val epQueueItem = VideoQueueItem.fromCatalogEpisode(
-                                imdbId = item.imdbId,
-                                showTitle = item.title,
-                                year = yearInt,
-                                ep = ep,
-                                posterUrl = posterUrl.orEmpty(),
-                            )
-                            val startFromEpisode: () -> Unit = {
-                                onDismiss()
-                                model.startCatalogSeriesQueue(
-                                    imdbId = item.imdbId,
-                                    title = item.title,
-                                    year = yearInt,
-                                    posterUrl = posterUrl.orEmpty(),
-                                    episodes = allEpisodes,
-                                    startSeason = ep.season,
-                                    startEpisode = ep.episode,
-                                    shuffle = false,
-                                )
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(ControlShape)
-                                    .background(CardElevated)
-                                    .border(0.5.dp, GlassBorder, ControlShape)
-                                    .clickable(onClick = startFromEpisode)
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text(
-                                            text = ep.codeLabel,
-                                            color = BrandRing,
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                        if (ep.inLibrary) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(6.dp)
-                                                    .clip(CircleShape)
-                                                    .background(Accent),
-                                            )
-                                        }
-                                    }
-                                    Text(
-                                        text = ep.title,
-                                        color = Ink,
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(CircleShape)
-                                        .background(GlassBg)
-                                        .border(0.75.dp, GlassBorder, CircleShape)
-                                        .semantics { contentDescription = "Queue ${ep.codeLabel}" }
-                                        .clickable {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            model.enqueueVideo(epQueueItem)
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(QueueMusicIcon, null, tint = Ink, modifier = Modifier.size(16.dp))
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .clip(PillShape)
-                                        .background(GlassBg)
-                                        .border(0.75.dp, GlassBorder, PillShape)
-                                        .clickable {
-                                            onDismiss()
-                                            model.openSourcesPicker(
-                                                id = ep.id,
-                                                imdbId = item.imdbId,
-                                                type = "series",
-                                                title = item.title,
-                                                year = yearInt,
-                                                season = ep.season,
-                                                episode = ep.episode,
-                                            )
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text("Sources", color = Ink, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(CircleShape)
-                                        .background(Pearl)
-                                        .semantics { contentDescription = "Play ${ep.codeLabel}" }
-                                        .clickable(onClick = startFromEpisode),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(PlayIcon, null, tint = PearlInk, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                        }
+                        Icon(QueueMusicIcon, null, tint = Dim, modifier = Modifier.size(15.dp))
                     }
                 }
             }
+        }
+
+        // Full-width Netflix-style episode synopsis underneath
+        if (ep.overview.isNotBlank()) {
+            Text(
+                text = ep.overview,
+                color = Dim,
+                fontSize = 13.sp,
+                lineHeight = 18.5.sp,
+                maxLines = if (expandSynopsis) Int.MAX_VALUE else 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.clickable { expandSynopsis = !expandSynopsis },
+            )
         }
     }
 }
@@ -4139,11 +3774,15 @@ fun SearchScreen(
 
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val haptics = LocalHapticFeedback.current
 
     LaunchedEffect(autoFocus) {
         if (autoFocus) {
+            // Wait for room transition layout so BasicTextField is attached before raising the IME.
+            delay(90L)
             runCatching { focusRequester.requestFocus() }
+            keyboardController?.show()
             model.searchAutoFocus.value = false
         }
     }
@@ -4441,8 +4080,7 @@ fun SearchScreen(
                 .padding(horizontal = 20.dp, vertical = 6.dp)
                 .height(48.dp)
                 .clip(PillShape)
-                .background(CardElevated)
-                .border(0.75.dp, GlassBorder, PillShape)
+                .background(CardBg)
                 .padding(start = 16.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -4498,6 +4136,8 @@ fun SearchScreen(
                             model.query.value = ""
                             model.clearCreatorSuggestions()
                             model.searchScope.value = SearchScope.Top
+                            runCatching { focusRequester.requestFocus() }
+                            keyboardController?.show()
                         },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -4657,8 +4297,7 @@ fun SearchScreen(
                                         Row(
                                             modifier = Modifier
                                                 .clip(PillShape)
-                                                .background(GlassBg)
-                                                .border(0.75.dp, GlassBorder, PillShape)
+                                                .background(CardBg)
                                                 .clickable {
                                                     focusManager.clearFocus()
                                                     model.openSearchFor(term, askRelays = false)
@@ -4710,8 +4349,7 @@ fun SearchScreen(
                                         Box(
                                             modifier = Modifier
                                                 .clip(PillShape)
-                                                .background(GlassBg)
-                                                .border(0.75.dp, GlassBorder, PillShape)
+                                                .background(CardBg)
                                                 .clickable {
                                                     focusManager.clearFocus()
                                                     model.openSearchFor(name, askRelays = false)
@@ -4763,6 +4401,30 @@ fun SearchScreen(
                                         focusManager.clearFocus()
                                         model.openAddSheet()
                                     },
+                                )
+                            }
+                        }
+                    }
+
+                    if (recentSearches.isEmpty() && sampleArtists.isEmpty()) {
+                        item(key = "empty-find-hint") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 24.dp, vertical = 32.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "Search everything in one place",
+                                    color = Ink.copy(alpha = 0.85f),
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "Type a movie, show, artist, album, @handle, or paste any YouTube, SoundCloud, or peartube:// link.",
+                                    color = Dim,
+                                    fontSize = 13.sp,
+                                    lineHeight = 19.sp,
                                 )
                             }
                         }
@@ -6414,31 +6076,10 @@ fun SearchScreen(
         }
     }
 
-    selectedCatalogCinema?.let { cinemaItem ->
-        DiscoverCinemaSheet(
-            model = model,
-            item = cinemaItem,
-            inLibraryTile = libraryTilesByImdb[cinemaItem.imdbId],
-            onDismiss = { selectedCatalogCinema = null },
-            onOpenInLibrary = { tile ->
-                selectedCatalogCinema = null
-                onOpenTitle(tile.key)
-            },
-            onFindOnPearTube = {
-                selectedCatalogCinema = null
-                model.openSearchFor(cinemaItem.title, askRelays = true)
-            },
-            onSelectGenre = { genre ->
-                selectedCatalogCinema = null
-                model.setDiscoverTab(DiscoverTab.Cinema)
-                model.loadCinemaDiscover(genre)
-                model.selectRoom(Room.Discover)
-            },
-            onSearchCast = { actor ->
-                selectedCatalogCinema = null
-                model.openSearchFor(actor, askRelays = true)
-            },
-        )
+    LaunchedEffect(selectedCatalogCinema) {
+        val chosen = selectedCatalogCinema ?: return@LaunchedEffect
+        selectedCatalogCinema = null
+        model.openCinemaDetail(chosen)
     }
 
     pendingYouTubeSave?.let { yt ->
@@ -6727,23 +6368,22 @@ private fun SearchQuickJumpChip(
     Row(
         modifier = Modifier
             .clip(PillShape)
-            .background(GlassBg)
-            .border(0.75.dp, GlassBorder, PillShape)
+            .background(CardBg)
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 7.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = Dim,
+            tint = Ink.copy(alpha = 0.78f),
             modifier = Modifier.size(15.dp),
         )
         Text(
             text = label,
-            color = Dim,
-            fontSize = 12.sp,
+            color = Ink.copy(alpha = 0.86f),
+            fontSize = 12.5.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )

@@ -326,13 +326,12 @@ fun HeroGlassButton(
     enabled: Boolean = true,
     shape: Shape = HeroButtonShape,
 ) {
-    OutlinedButton(
+    Button(
         onClick = onClick,
         enabled = enabled,
         shape = shape,
-        border = BorderStroke(1.dp, Color.White.copy(alpha = if (enabled) 0.24f else 0.12f)),
-        colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = Color.White.copy(alpha = 0.14f),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = Color.White.copy(alpha = 0.16f),
             contentColor = Color.White,
             disabledContainerColor = Color.White.copy(alpha = 0.08f),
             disabledContentColor = Color.White.copy(alpha = 0.45f),
@@ -391,7 +390,7 @@ fun QuietActionButton(
         onClick = onClick,
         enabled = enabled,
         shape = ControlShape,
-        border = BorderStroke(1.dp, if (active) Brand else Line),
+        border = if (active) BorderStroke(1.dp, Brand.copy(alpha = 0.55f)) else null,
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = if (active) Brand.copy(alpha = 0.16f) else CardElevated,
             contentColor = Ink,

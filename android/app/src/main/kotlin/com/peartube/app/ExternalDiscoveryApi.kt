@@ -1732,13 +1732,14 @@ object ExternalDiscoveryApi {
     }
 
     private fun ytmPost(endpoint: String, payload: JSONObject): String? {
+        val clientVersion = "1.20261101.01.00"
         payload.put(
             "context",
             JSONObject().put(
                 "client",
                 JSONObject()
                     .put("clientName", "WEB_REMIX")
-                    .put("clientVersion", "1.20250301.01.00")
+                    .put("clientVersion", clientVersion)
                     .put("hl", "en")
                     .put("gl", "US"),
             ),
@@ -1750,6 +1751,11 @@ object ExternalDiscoveryApi {
                 "Content-Type" to "application/json",
                 "User-Agent" to USER_AGENT,
                 "Origin" to "https://music.youtube.com",
+                "Referer" to "https://music.youtube.com/",
+                "Accept-Language" to "en-US,en;q=0.9",
+                "X-YouTube-Client-Name" to "67",
+                "X-YouTube-Client-Version" to clientVersion,
+                "Cookie" to YT_CONSENT_COOKIE,
             ),
         )
     }
@@ -2286,9 +2292,10 @@ object ExternalDiscoveryApi {
         }
         // Step 1: Query local P2P metadata first whenever loopback API is configured
         if (localApiBaseUrl != null) {
+            val metaTimeoutMs = if (failClosedMeta) 8_000 else 1_500
             val (albumHits, artistHits) = coroutineScope {
-                val a = async { localMetaClient.searchMeta(kind = "album", query = clean, limit = 12) }
-                val ar = async { localMetaClient.searchMeta(kind = "artist", query = clean, limit = 8) }
+                val a = async { localMetaClient.searchMeta(kind = "album", query = clean, limit = 12, readTimeoutMs = metaTimeoutMs) }
+                val ar = async { localMetaClient.searchMeta(kind = "artist", query = clean, limit = 8, readTimeoutMs = metaTimeoutMs) }
                 a.await() to ar.await()
             }
             val albums = albumHits.mapNotNull { hit ->
@@ -2334,34 +2341,155 @@ object ExternalDiscoveryApi {
         // Step 2: Fail closed with zero clearnet calls
         if (failClosedMeta) return@withContext YtmSearchResult(query = clean)
         val body = ytmPost("search", JSONObject().put("query", clean))
-            ?: return@withContext YtmSearchResult(query = clean)
-        val parsed = parseYtmSearch(body, clean)
-        if (!parsed.isEmpty) {
-            ytmSearchCache[cacheKey] = System.currentTimeMillis() to parsed
+        val parsed = if (body != null) parseYtmSearch(body, clean) else YtmSearchResult(query = clean)
+        val finalResult = if (!parsed.isEmpty) parsed else searchItunesMusicCatalog(clean)
+        if (!finalResult.isEmpty) {
+            ytmSearchCache[cacheKey] = System.currentTimeMillis() to finalResult
         }
-        parsed
+        finalResult
+    }
+
+    private fun formatDurationSeconds(secs: Int): String {
+        if (secs <= 0) return ""
+        val mins = secs / 60
+        val rem = secs % 60
+        return "$mins:${rem.toString().padStart(2, '0')}"
+    }
+
+    internal fun searchItunesMusicCatalog(query: String): YtmSearchResult {
+        val rows = fetchItunesSongs(query, 28)
+        if (rows.isEmpty()) return YtmSearchResult(query = query)
+        val disc = parseItunesDiscovery("featured", query, rows)
+        val artists = disc.artists.take(10).map { a ->
+            YtmArtistSummary(
+                browseId = "itunes:artist:${a.name}",
+                name = a.name,
+                subscribers = a.genre.ifBlank { "Artist" },
+                artUrl = a.artUrl,
+            )
+        }
+        val songs = disc.songs.take(20).map { s ->
+            YtmSongItem(
+                videoId = "",
+                title = s.title,
+                artist = s.artist,
+                artistBrowseId = if (s.artist.isNotBlank()) "itunes:artist:${s.artist}" else "",
+                album = s.album,
+                albumBrowseId = if (s.album.isNotBlank()) "itunes:album:${s.artist}|${s.album}" else "",
+                durationText = formatDurationSeconds(s.durationSecs),
+                durationSecs = s.durationSecs,
+                artUrl = s.artUrl,
+            )
+        }
+        val albums = disc.albums.take(12).map { alb ->
+            YtmAlbumSummary(
+                browseId = "itunes:album:${alb.artist}|${alb.title}",
+                title = alb.title,
+                artist = alb.artist,
+                year = alb.year,
+                subtitle = listOfNotNull(alb.artist.takeIf { it.isNotBlank() }, alb.year.takeIf { it.isNotBlank() }).joinToString(" • "),
+                artUrl = alb.artUrl,
+            )
+        }
+        return YtmSearchResult(query = query, artists = artists, songs = songs, albums = albums)
+    }
+
+    private fun loadItunesArtistPage(artistName: String, browseId: String): YtmArtistPage? {
+        val clean = artistName.trim().ifBlank { browseId.removePrefix("itunes:artist:").trim() }
+        if (clean.length < 2) return null
+        val rows = fetchItunesSongs(clean, 36)
+        if (rows.isEmpty()) return null
+        val disc = parseItunesDiscovery("featured", clean, rows)
+        val targetFold = fold(clean)
+        val matchedSongs = disc.songs.filter { fold(it.artist).contains(targetFold) }.ifEmpty { disc.songs }
+        val matchedAlbums = disc.albums.filter { fold(it.artist).contains(targetFold) }.ifEmpty { disc.albums }
+        val art = disc.artists.firstOrNull { fold(it.name) == targetFold }?.artUrl
+            ?: matchedSongs.firstOrNull()?.artUrl.orEmpty()
+        return YtmArtistPage(
+            browseId = browseId.ifBlank { "itunes:artist:$clean" },
+            name = clean,
+            artUrl = art,
+            topSongs = matchedSongs.take(15).map { s ->
+                YtmSongItem(
+                    videoId = "",
+                    title = s.title,
+                    artist = s.artist,
+                    album = s.album,
+                    durationText = formatDurationSeconds(s.durationSecs),
+                    durationSecs = s.durationSecs,
+                    artUrl = s.artUrl,
+                )
+            },
+            albums = matchedAlbums.take(12).map { alb ->
+                YtmAlbumSummary(
+                    browseId = "itunes:album:${alb.artist}|${alb.title}",
+                    title = alb.title,
+                    artist = alb.artist,
+                    year = alb.year,
+                    artUrl = alb.artUrl,
+                )
+            },
+        )
+    }
+
+    private fun loadItunesAlbumPage(artist: String, albumTitle: String, browseId: String): YtmAlbumPage? {
+        val rawSpec = browseId.removePrefix("itunes:album:")
+        val cleanArtist = artist.trim().ifBlank { rawSpec.substringBefore('|', "").trim() }
+        val cleanAlbum = albumTitle.trim().ifBlank { rawSpec.substringAfter('|', "").trim() }
+        val query = listOf(cleanArtist, cleanAlbum).filter { it.isNotEmpty() }.joinToString(" ")
+        if (query.length < 2) return null
+        val rows = fetchItunesSongs(query, 30)
+        if (rows.isEmpty()) return null
+        val disc = parseItunesDiscovery("featured", query, rows)
+        val albumFold = fold(cleanAlbum)
+        val tracks = disc.songs.filter { albumFold.isEmpty() || fold(it.album).contains(albumFold) }.ifEmpty { disc.songs }
+        val first = tracks.firstOrNull() ?: return null
+        return YtmAlbumPage(
+            browseId = browseId.ifBlank { "itunes:album:$cleanArtist|$cleanAlbum" },
+            title = cleanAlbum.ifBlank { first.album.ifBlank { query } },
+            artist = cleanArtist.ifBlank { first.artist },
+            artUrl = first.artUrl,
+            tracks = tracks.take(25).map { s ->
+                YtmSongItem(
+                    videoId = "",
+                    title = s.title,
+                    artist = s.artist,
+                    album = s.album,
+                    durationText = formatDurationSeconds(s.durationSecs),
+                    durationSecs = s.durationSecs,
+                    artUrl = s.artUrl,
+                )
+            },
+        )
     }
 
     suspend fun loadYtmArtist(browseId: String?, artistName: String = ""): YtmArtistPage? = withContext(Dispatchers.IO) {
         if (failClosedMeta) return@withContext null
-        val resolvedId = browseId?.trim()?.takeIf { it.isNotEmpty() } ?: run {
-            val cleanName = artistName.trim()
-            if (cleanName.length < 2) return@withContext null
-            val res = searchYouTubeMusic(cleanName)
-            val targetFold = fold(cleanName)
-            res.artists.firstOrNull { fold(it.name) == targetFold }?.browseId
-                ?: res.artists.firstOrNull()?.browseId
-                ?: res.songs.firstOrNull { it.artistBrowseId.isNotBlank() }?.artistBrowseId
+        val rawId = browseId?.trim().orEmpty()
+        val isItunesId = rawId.startsWith("itunes:")
+        val resolvedName = artistName.trim().ifBlank { rawId.removePrefix("itunes:artist:").trim() }
+        val resolvedId = rawId.takeIf { it.isNotEmpty() && !isItunesId } ?: run {
+            if (resolvedName.length < 2) return@withContext null
+            val res = searchYouTubeMusic(resolvedName)
+            val targetFold = fold(resolvedName)
+            res.artists.firstOrNull { !it.browseId.startsWith("itunes:") && fold(it.name) == targetFold }?.browseId
+                ?: res.artists.firstOrNull { !it.browseId.startsWith("itunes:") }?.browseId
+                ?: res.songs.firstOrNull { it.artistBrowseId.isNotBlank() && !it.artistBrowseId.startsWith("itunes:") }?.artistBrowseId
                 .orEmpty()
         }
-        if (resolvedId.isEmpty()) return@withContext null
+        val cacheKey = resolvedId.ifEmpty { "itunes:artist:$resolvedName" }
         val now = System.currentTimeMillis()
-        ytmArtistCache[resolvedId]?.let { (ts, cached) ->
+        ytmArtistCache[cacheKey]?.let { (ts, cached) ->
             if (now - ts < YTM_CACHE_TTL_MS) return@withContext cached
         }
-        val body = ytmPost("browse", JSONObject().put("browseId", resolvedId)) ?: return@withContext null
-        val parsed = parseYtmArtistPage(body, resolvedId, fallbackName = artistName) ?: return@withContext null
-        ytmArtistCache[resolvedId] = System.currentTimeMillis() to parsed
+        val ytmParsed = if (resolvedId.isNotEmpty()) {
+            ytmPost("browse", JSONObject().put("browseId", resolvedId))
+                ?.let { parseYtmArtistPage(it, resolvedId, fallbackName = resolvedName) }
+        } else {
+            null
+        }
+        val parsed = ytmParsed ?: loadItunesArtistPage(resolvedName, cacheKey) ?: return@withContext null
+        ytmArtistCache[cacheKey] = System.currentTimeMillis() to parsed
         parsed
     }
 
@@ -2371,25 +2499,31 @@ object ExternalDiscoveryApi {
         albumTitle: String = "",
     ): YtmAlbumPage? = withContext(Dispatchers.IO) {
         if (failClosedMeta) return@withContext null
-        val resolvedId = browseId?.trim()?.takeIf { it.isNotEmpty() } ?: run {
+        val rawId = browseId?.trim().orEmpty()
+        val isItunesId = rawId.startsWith("itunes:")
+        val resolvedId = rawId.takeIf { it.isNotEmpty() && !isItunesId } ?: run {
             val query = listOf(artist.trim(), albumTitle.trim()).filter { it.isNotEmpty() }.joinToString(" ")
             if (query.length < 2) return@withContext null
             val res = searchYouTubeMusic(query)
             val targetAlbum = fold(albumTitle)
-            res.albums.firstOrNull { targetAlbum.isNotEmpty() && fold(it.title).contains(targetAlbum) }?.browseId
-                ?: res.albums.firstOrNull()?.browseId
-                ?: res.songs.firstOrNull { it.albumBrowseId.isNotBlank() }?.albumBrowseId
+            res.albums.firstOrNull { !it.browseId.startsWith("itunes:") && targetAlbum.isNotEmpty() && fold(it.title).contains(targetAlbum) }?.browseId
+                ?: res.albums.firstOrNull { !it.browseId.startsWith("itunes:") }?.browseId
+                ?: res.songs.firstOrNull { it.albumBrowseId.isNotBlank() && !it.albumBrowseId.startsWith("itunes:") }?.albumBrowseId
                 .orEmpty()
         }
-        if (resolvedId.isEmpty()) return@withContext null
+        val cacheKey = resolvedId.ifEmpty { rawId.ifBlank { "itunes:album:${artist.trim()}|${albumTitle.trim()}" } }
         val now = System.currentTimeMillis()
-        ytmAlbumCache[resolvedId]?.let { (ts, cached) ->
+        ytmAlbumCache[cacheKey]?.let { (ts, cached) ->
             if (now - ts < YTM_CACHE_TTL_MS) return@withContext cached
         }
-        val body = ytmPost("browse", JSONObject().put("browseId", resolvedId)) ?: return@withContext null
-        val parsed = parseYtmAlbumPage(body, resolvedId, fallbackTitle = albumTitle, fallbackArtist = artist)
-            ?: return@withContext null
-        ytmAlbumCache[resolvedId] = System.currentTimeMillis() to parsed
+        val ytmParsed = if (resolvedId.isNotEmpty()) {
+            ytmPost("browse", JSONObject().put("browseId", resolvedId))
+                ?.let { parseYtmAlbumPage(it, resolvedId, fallbackTitle = albumTitle, fallbackArtist = artist) }
+        } else {
+            null
+        }
+        val parsed = ytmParsed ?: loadItunesAlbumPage(artist, albumTitle, cacheKey) ?: return@withContext null
+        ytmAlbumCache[cacheKey] = System.currentTimeMillis() to parsed
         parsed
     }
 
@@ -3677,7 +3811,8 @@ object ExternalDiscoveryApi {
             val artists = ArrayList<SuggestedArtist>()
             val seenArtists = HashSet<String>()
             if (cleanQuery.isNotEmpty()) {
-                val hits = localMetaClient.searchMeta(kind = "album", query = cleanQuery, limit = 20)
+                val metaTimeoutMs = if (failClosedMeta) 8_000 else 1_500
+                val hits = localMetaClient.searchMeta(kind = "album", query = cleanQuery, limit = 20, readTimeoutMs = metaTimeoutMs)
                 for (hit in hits) {
                     if (hit.title.isBlank()) continue
                     val artUrl = resolveLocalArtUrl(hit.posterUrl, hit.posterHash)
@@ -3830,6 +3965,10 @@ object ExternalDiscoveryApi {
         }
     }
 
+    private fun logDiscoverWarn(msg: String) {
+        runCatching { android.util.Log.w("PearTubeDiscover", msg) }
+    }
+
     private fun httpPostText(url: String, body: String, headers: Map<String, String>): String? {
         if (!ExternalImageCache.isLoopbackUrl(url)) {
             if (failClosedMeta) return null
@@ -3847,7 +3986,11 @@ object ExternalDiscoveryApi {
             }
             val payloadBytes = body.toByteArray(Charsets.UTF_8)
             conn.outputStream.use { it.write(payloadBytes) }
-            if (conn.responseCode !in 200..299) return null
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                logDiscoverWarn("POST $url -> HTTP $code")
+                return null
+            }
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                 val sb = StringBuilder()
                 val buf = CharArray(8192)
@@ -3863,6 +4006,7 @@ object ExternalDiscoveryApi {
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
+            logDiscoverWarn("POST $url failed: ${e.javaClass.simpleName}: ${e.message}")
             null
         } finally {
             runCatching { conn?.disconnect() }
@@ -3894,7 +4038,10 @@ object ExternalDiscoveryApi {
                     currentUrl = next
                     continue
                 }
-                if (code !in 200..299) return null
+                if (code !in 200..299) {
+                    logDiscoverWarn("GET $currentUrl -> HTTP $code")
+                    return null
+                }
                 return conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                     val sb = StringBuilder()
                     val buf = CharArray(8192)
@@ -3910,6 +4057,7 @@ object ExternalDiscoveryApi {
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                logDiscoverWarn("GET $currentUrl failed: ${e.javaClass.simpleName}: ${e.message}")
                 return null
             } finally {
                 runCatching { conn?.disconnect() }

@@ -1257,6 +1257,7 @@ class AppModel(private val app: Application) {
     private var discoverBrowseJob: Job? = null
     private var creatorSuggestJob: Job? = null
     private var ytmSearchJob: Job? = null
+    private var ytmSearchSeq: Long = 0L
     private var musicDiscoverJob: Job? = null
     private var cinemaDiscoverJob: Job? = null
     private var externalVideosJob: Job? = null
@@ -1271,6 +1272,7 @@ class AppModel(private val app: Application) {
     private var externalSourcesJob: Job? = null
     private var unifiedExternalSearchJob: Job? = null
     private var catalogSearchJob: Job? = null
+    private var catalogSearchSeq: Long = 0L
     private var catalogRefreshBurstJob: Job? = null
     private val cinemaDiscoverCache = ConcurrentHashMap<String, CinemaDiscoverData>()
     private var featuredCreatorsLoaded = false
@@ -2665,6 +2667,7 @@ class AppModel(private val app: Application) {
     fun searchMusicCatalog(rawQuery: String) {
         val q = rawQuery.trim()
         ytmSearchJob?.cancel()
+        val seq = ++ytmSearchSeq
         if (q.length < 2 || q.startsWith("@") || isSearchLink(q)) {
             ytmSearch.value = YtmSearchResult("")
             ytmSearchBusy.value = false
@@ -2672,16 +2675,15 @@ class AppModel(private val app: Application) {
         }
         ytmSearchBusy.value = true
         ytmSearchJob = scope.launch {
-            delay(260L)
             try {
                 val result = ExternalDiscoveryApi.searchYouTubeMusic(q)
-                if (query.value.trim() == q) {
+                if (seq == ytmSearchSeq) {
                     ytmSearch.value = result
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
             } finally {
-                if (query.value.trim() == q) {
+                if (seq == ytmSearchSeq) {
                     ytmSearchBusy.value = false
                 }
             }
@@ -2733,7 +2735,7 @@ class AppModel(private val app: Application) {
             } else {
                 val seed = sleeveHash("${song.artist}|${song.album}|${song.title}|${song.videoId}")
                 val hue = ((seed % 360L).toInt() + 360) % 360
-                val key = "ext:ytm:${song.videoId}"
+                val key = if (song.videoId.isNotBlank()) "ext:ytm:${song.videoId}" else "ext:itunes:${seed.toUInt()}"
                 val entry = Entry(
                     key = key,
                     id = key,
@@ -2764,8 +2766,8 @@ class AppModel(private val app: Application) {
                     artUrl = song.artUrl,
                     albumBrowseId = song.albumBrowseId,
                     externalStreamSource = "Streaming",
-                    externalSaveUrl = "https://www.youtube.com/watch?v=${song.videoId}",
-                    externalSaveKind = "youtube",
+                    externalSaveUrl = song.videoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
+                    externalSaveKind = if (song.videoId.isNotBlank()) "youtube" else null,
                     externalVideoId = song.videoId,
                 )
             }
@@ -8790,20 +8792,20 @@ class AppModel(private val app: Application) {
     fun searchExternalCatalog(rawQuery: String) {
         val q = rawQuery.trim()
         catalogSearchJob?.cancel()
+        val seq = ++catalogSearchSeq
         if (q.length < 2 || isSearchLink(q) || q.startsWith("@")) {
             catalogSearch.value = CatalogSearchState()
             return
         }
         catalogSearch.value = catalogSearch.value.copy(query = q, busy = true, error = null)
         catalogSearchJob = scope.launch {
-            delay(280L)
             try {
                 coroutineScope {
                     val moviesDef = async { loopbackApi.browseCatalog(type = "movie", list = "top", query = q) }
                     val seriesDef = async { loopbackApi.browseCatalog(type = "series", list = "top", query = q) }
                     val moviesRes = moviesDef.await()
                     val seriesRes = seriesDef.await()
-                    if (query.value.trim() != q) return@coroutineScope
+                    if (seq != catalogSearchSeq) return@coroutineScope
                     val movies = moviesRes.getOrNull()?.items.orEmpty()
                     val series = seriesRes.getOrNull()?.items.orEmpty()
                     val err = if (movies.isEmpty() && series.isEmpty()) {
@@ -8821,7 +8823,7 @@ class AppModel(private val app: Application) {
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                if (query.value.trim() == q) {
+                if (seq == catalogSearchSeq) {
                     catalogSearch.value = catalogSearch.value.copy(
                         busy = false,
                         error = e.message,

@@ -2109,19 +2109,12 @@ final class AppModel: ObservableObject {
         defer { if listenDiscoverGenre == activeGenre { listenDiscoverBusy = false } }
         do {
             let api = try await ensureLoopback()
-            let resp = try await api.searchSources(query: query, sources: [.soundcloud, .youtube])
+            let resp = try await api.searchSources(query: query, sources: [.soundcloud])
             guard listenDiscoverGenre == activeGenre else { return }
-            let sc = resp.results(for: .soundcloud).prefix(8)
-            let yt = resp.results(for: .youtube).filter { ($0.length ?? 0) <= 900 }.prefix(6)
-            var merged: [SourceCandidate] = []
-            let maxCount = max(sc.count, yt.count)
-            let scArr = Array(sc)
-            let ytArr = Array(yt)
-            for idx in 0..<maxCount {
-                if idx < scArr.count { merged.append(scArr[idx]) }
-                if idx < ytArr.count { merged.append(ytArr[idx]) }
-            }
-            listenDiscoverTracks = merged
+            let tracks = resp.results(for: .soundcloud)
+                .filter { ($0.length ?? 0) <= 900 }
+                .prefix(12)
+            listenDiscoverTracks = Array(tracks)
         } catch {
             if listenDiscoverGenre == activeGenre && listenDiscoverTracks.isEmpty {
                 listenDiscoverTracks = []

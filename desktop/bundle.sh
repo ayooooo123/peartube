@@ -61,18 +61,23 @@ else
 fi
 
 # Panic messages name source files; write this machine's home directory as ~.
-rustflags="--remap-path-prefix=$HOME=~"
+# Pass --target so CARGO_ENCODED_RUSTFLAGS applies only to the target binary and
+# never strips symbols from host proc-macro dylibs. Match LSMinimumSystemVersion (13.0).
+export MACOSX_DEPLOYMENT_TARGET=13.0
+triple="$(uname -m)-apple-darwin"
+us=$(printf '\037')
+rustflags="-C${us}force-unwind-tables=no${us}-C${us}link-arg=-Wl,-dead_strip,-x${us}--remap-path-prefix=$HOME=~"
 if [ "$engine" = "rust" ]; then
-  CARGO_ENCODED_RUSTFLAGS="$rustflags" cargo build --release --bin "$exe" --no-default-features --features engine-rust
+  CARGO_ENCODED_RUSTFLAGS="$rustflags" cargo build --release --target "$triple" --bin "$exe" --no-default-features --features engine-rust
 else
-  CARGO_ENCODED_RUSTFLAGS="$rustflags" cargo build --release --bin "$exe"
+  CARGO_ENCODED_RUSTFLAGS="$rustflags" cargo build --release --target "$triple" --bin "$exe"
 fi
 
 stage="target/release/bundle-$engine"
 app="$stage/$exe.app"
 rm -rf "$stage"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks"
-cp "target/release/$exe" "$app/Contents/MacOS/"
+cp "target/$triple/release/$exe" "$app/Contents/MacOS/"
 if [ "$engine" = "rust" ]; then
   # build.rs staged the library the build linked (pinned, or the local checkout).
   lib="target/native/$host/libpeartube_native_ffi.dylib"

@@ -2634,6 +2634,8 @@ impl PearTube {
 
     fn open_current_music_track(&mut self, start_pos_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.close_video_for_music(window, cx);
+        let api_base = self.status.as_ref().and_then(|s| s.api_url.as_deref());
+        self.music_queue.refresh_entries(&self.entries, api_base);
         let Some(track) = self.music_queue.current().cloned() else {
             return;
         };
@@ -3215,7 +3217,7 @@ impl PearTube {
         if !self.music_queue.has_list() {
             return;
         }
-        if self.music_audio.is_open() {
+        if self.music_audio.is_open() && self.music_state.error.is_none() {
             if self.music_state.playing {
                 self.music_audio.pause();
                 self.music_state.playing = false;
@@ -3267,7 +3269,7 @@ impl PearTube {
         let pos = self.music_position_ms();
         match self.music_queue.previous(pos) {
             PreviousAction::Restart => {
-                if self.music_audio.is_open() {
+                if self.music_audio.is_open() && self.music_state.error.is_none() {
                     self.music_audio.seek(Duration::ZERO);
                     self.music_queue.saved_position_ms = 0;
                     self.music_queue.save();
@@ -10014,6 +10016,12 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                     count_changed = this.entries.len() != entries.len();
                     this.catalog = build_catalog(&entries);
                     this.entries = entries;
+                    let api_base = this.status.as_ref().and_then(|s| s.api_url.as_deref());
+                    if this.music_queue.refresh_entries(&this.entries, api_base)
+                        && !this.vault.configured
+                    {
+                        this.music_queue.save();
+                    }
                     if !this.music_is_playing()
                         && this.music_queue.apply_pending_remote_music_state(&this.entries)
                     {

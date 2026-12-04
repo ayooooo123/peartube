@@ -55,14 +55,16 @@ todo = "deny"
 dbg_macro = "deny"
 await_holding_lock = "deny"
 
-# Stripped, fat LTO, one codegen unit. Cold dependencies build for size ("z");
-# the hot media decoders and player engine keep opt-level = 3 (matching
-# android/native/Cargo.toml and peartube-media/Cargo.toml). Unwinding stays on:
-# the player catches decoder panics.
+# Stripped, fat LTO, one codegen unit, panic=abort (drops ~6 MB of unwind
+# tables + landing pads alongside -C force-unwind-tables=no). Cold code and
+# dependencies build for size ("z"); all hot media decoders, player engine,
+# GPUI renderer, and crypto keep opt-level = 3.
 [profile.release]
+opt-level = "z"
 strip = true
 lto = "fat"
 codegen-units = 1
+panic = "abort"
 
 [profile.release.package."*"]
 opt-level = "z"

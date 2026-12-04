@@ -152,6 +152,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.parseIpcArtUrl
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
@@ -178,6 +180,21 @@ private object LoopbackThumbCache {
 
 private suspend fun fetchLoopbackBitmap(url: String): ImageBitmap? = withContext(Dispatchers.IO) {
     LoopbackThumbCache.get(url)?.let { return@withContext it }
+    val ipcArtReq = parseIpcArtUrl(url)
+    val bridge = if (ipcArtReq != null) ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc } else null
+    if (ipcArtReq != null && bridge != null) {
+        return@withContext try {
+            val art = bridge.artGet(ipcArtReq)
+            if (!art.found || art.bytes.isEmpty()) return@withContext null
+            val decoded = BitmapFactory.decodeByteArray(art.bytes, 0, art.bytes.size)?.asImageBitmap()
+            if (decoded != null) LoopbackThumbCache.put(url, decoded)
+            decoded
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
+    }
     var conn: HttpURLConnection? = null
     try {
         conn = (URL(url).openConnection() as HttpURLConnection).apply {

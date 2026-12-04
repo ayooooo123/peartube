@@ -2,6 +2,22 @@ package com.peartube.app.player
 
 import android.view.Surface
 import org.json.JSONObject
+import java.nio.ByteBuffer
+
+/**
+ * Host-supplied random-access byte stream invoked directly by `libpeartube.so`
+ * on `peartube-media`'s background read-ahead thread (never main).
+ */
+interface ByteSourceCallback {
+    /** Reads up to [len] bytes at [offset] into [dest]. Returns >0 bytes, 0 EOF, -2 cancel, -1 error. */
+    fun readAt(offset: Long, dest: ByteBuffer, len: Int): Int
+
+    /** Aborts any in-flight [readAt] promptly. Safe to call from any thread. */
+    fun cancel()
+
+    /** Releases native/IPC resources once read-ahead stops. */
+    fun release()
+}
 
 /** libpeartube.so (android/native): peartube-media's player, MediaCodec and AAudio. */
 object NativePlayer {
@@ -15,6 +31,16 @@ object NativePlayer {
         audioMode: String?,
         frameRateMode: String?,
         preferFel12Bit: Boolean,
+    ): Long
+
+    @JvmStatic external fun openWithSource(
+        knownSize: Long,
+        extensionHint: String?,
+        soundfont: String?,
+        audioMode: String?,
+        frameRateMode: String?,
+        preferFel12Bit: Boolean,
+        source: ByteSourceCallback,
     ): Long
     @JvmStatic external fun close(handle: Long)
     @JvmStatic external fun play(handle: Long)

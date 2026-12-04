@@ -19,14 +19,17 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.AtomicFile
 import androidx.fragment.app.FragmentActivity
+import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.BecauseYouWatchedLogic
 import com.peartube.shared.CatalogShelf
 import com.peartube.shared.CatalogShelfLogic
 import com.peartube.shared.CatalogShelfSpec
+import com.peartube.shared.MediaOpenReq
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
 import com.peartube.shared.SimilarTitlesLogic
 import com.peartube.shared.formatBytes
+import com.peartube.shared.isP2PMediaTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -2262,7 +2265,10 @@ class AppModel(private val app: Application) {
             }
             liveMatch = findLiveCatalogEntry(entry)
         }
-        if (liveMatch != null && liveMatch.streamUrl.isNotBlank()) {
+        val canStreamViaIpc = liveMatch != null &&
+            ActiveEngineBridge.current()?.isBinaryRpc == true &&
+            isP2PMediaTarget(liveMatch.key, liveMatch.streamUrl, liveMatch.locked, liveMatch.sourceKind)
+        if (liveMatch != null && (liveMatch.streamUrl.isNotBlank() || canStreamViaIpc)) {
             if (!isSaved(liveMatch)) {
                 val target = liveMatch
                 scope.launch {
@@ -5896,7 +5902,9 @@ class AppModel(private val app: Application) {
     fun downloadEntry(entry: Entry, nameOverride: String? = null) {
         if (downloadJobs.containsKey(entry.key)) return
         val url = entry.downloadUrl ?: entry.streamUrl
-        if (url.isBlank()) {
+        val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+        val useIpc = bridge != null && isP2PMediaTarget(entry.key, url, entry.locked, entry.sourceKind)
+        if (!useIpc && url.isBlank()) {
             error.value = "This file has no local stream URL yet"
             return
         }
@@ -5906,8 +5914,66 @@ class AppModel(private val app: Application) {
         val job = scope.launch(Dispatchers.IO) {
             var itemUri: Uri? = null
             var conn: HttpURLConnection? = null
+            var mediaHandle: Long? = null
             try {
                 runCatching { worker.warm(entry.key) }
+                val ipcBridge = if (useIpc) bridge else null
+                if (ipcBridge != null) {
+                    val opened = ipcBridge.mediaOpen(MediaOpenReq(kind = "p2p", key = entry.key, purpose = "download"))
+                    mediaHandle = opened.handle
+                    val expectedTotal = if (opened.size > 0L) opened.size else entry.size
+                    val ext = opened.ext.takeIf { it.isNotBlank() }?.let { if (it.startsWith(".")) it else ".$it" } ?: ".mkv"
+                    val mime = opened.mime.ifBlank { "application/octet-stream" }
+                    val cleanBase = (if (nameOverride.isNullOrBlank() && opened.suggestedFilename.isNotBlank()) opened.suggestedFilename else rawTitle)
+                        .replace(Regex("[/\\\\:*?\"<>|\\x00-\\x1f]+"), " ")
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                        .take(160)
+                        .ifEmpty { "PearTube File" }
+                    val fileName = if (cleanBase.contains('.')) cleanBase else "$cleanBase$ext"
+
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val resolver = app.contentResolver
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: error("Cannot create file in Downloads")
+                    itemUri = uri
+                    var written = 0L
+                    var lastTick = 0L
+                    val readLen = if (expectedTotal > 0L) expectedTotal else 0L
+                    val stream = ipcBridge.mediaRead(opened.handle, 0L, readLen)
+                    try {
+                        resolver.openOutputStream(uri)?.use { out ->
+                            while (true) {
+                                ensureActive()
+                                val chunk = stream.next() ?: break
+                                if (chunk.isEmpty()) continue
+                                out.write(chunk)
+                                written += chunk.size
+                                val now = System.currentTimeMillis()
+                                if (now - lastTick >= 200L) {
+                                    lastTick = now
+                                    downloads.value = downloads.value + (entry.key to DownloadProgress(written, expectedTotal))
+                                }
+                            }
+                            out.flush()
+                        } ?: error("Cannot open Downloads output stream")
+                    } catch (e: Exception) {
+                        stream.cancel()
+                        throw e
+                    }
+                    if (expectedTotal > 0L && written != expectedTotal) {
+                        error("Incomplete download ($written of $expectedTotal bytes)")
+                    }
+                    resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                    itemUri = null
+                    notice.value = "Saved $fileName to Downloads"
+                    return@launch
+                }
                 conn = (URL(url).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 15_000
                     readTimeout = 45_000
@@ -5963,6 +6029,11 @@ class AppModel(private val app: Application) {
                 itemUri?.let { runCatching { app.contentResolver.delete(it, null, null) } }
                 error.value = "Download failed: ${e.message ?: e}"
             } finally {
+                mediaHandle?.let { h ->
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        runCatching { bridge?.mediaClose(h) }
+                    }
+                }
                 runCatching { conn?.disconnect() }
                 downloadJobs.remove(entry.key)
                 downloads.value = downloads.value - entry.key

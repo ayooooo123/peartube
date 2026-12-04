@@ -3204,7 +3204,14 @@ impl PearTube {
                                             }
                                         })
                                         .when_some(lan, |t, l| t.child(format!("LAN {l}")))
-                                        .when_some(api_url, |t, a| t.child(format!("Local daemon {a}")))
+                                        .when_some(api_url, |t, a| {
+                                            let label = if a == "http://peartube.ipc" {
+                                                "Local IPC (HRPC)".to_string()
+                                            } else {
+                                                format!("Local daemon {a}")
+                                            };
+                                            t.child(label)
+                                        })
                                         .when_some(p2p, |t, p| t.child(div().text_color(rgb(BRAND)).child(p))),
                                 )
                             }),

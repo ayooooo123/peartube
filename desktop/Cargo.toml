@@ -40,10 +40,14 @@ libc = "0.2"
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+bytes = "1"
+tokio = { version = "1", features = ["io-util", "rt", "rt-multi-thread", "sync"] }
+bare-rpc-rs = { git = "https://github.com/ayooooo123/bare-rpc-rs", rev = "75d723ff22bec4b97741875aa9d0584823b664be" }
+compact-encoding-rs = { git = "https://github.com/ayooooo123/compact-encoding-rs", rev = "4569c81973fce378d6b214939b341cf9ec46ce0d" }
 # The video player: peartube-media's engine, OxideAV codecs and the
 # platform video decoders. See [patch.crates-io] below.
-player = { git = "https://github.com/ayooooo123/peartube-media", rev = "2b1dd7f6c01cc02cb6d229f2e81c443ef569930f", features = ["https"] }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "2b1dd7f6c01cc02cb6d229f2e81c443ef569930f" }
+player = { git = "https://github.com/ayooooo123/peartube-media", rev = "8841403e96563be41198b16e73ce0e1886f19df0", features = ["https"] }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "8841403e96563be41198b16e73ce0e1886f19df0" }
 oxideav-core = "*"
 
 [dev-dependencies]
@@ -53,6 +57,8 @@ ureq = { version = "3", default-features = false }
 
 [build-dependencies]
 serde_json = "1"
+hyperschema-rs = { git = "https://github.com/ayooooo123/hyperschema-rs", rev = "489b147c575378629a1a29bf5f43faf057e9d256" }
+hrpc-rs = { git = "https://github.com/ayooooo123/hrpc-rs", rev = "ef7acdd6a78ef2b0fe87aff7eed5106f158c722a" }
 
 [lints.clippy]
 todo = "deny"

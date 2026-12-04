@@ -56,7 +56,8 @@ val workletTask = tasks.register<TvWorkletTask>("worklet") {
     repo.set(checkout)
     sources.from(
         File(checkout, "android/worklet.mjs"),
-        File(worklet, "worker.js"), File(worklet, "helpers.js"), File(worklet, "addons.js"), File(worklet, "build.mjs"), File(worklet, "pack.cjs"), File(worklet, "imports.json"), fileTree(File(worklet, "crypto")),
+        File(worklet, "worker.js"), File(worklet, "hrpc-server.js"), File(worklet, "helpers.js"), File(worklet, "addons.js"), File(worklet, "build.mjs"), File(worklet, "pack.cjs"), File(worklet, "imports.json"), fileTree(File(worklet, "crypto")),
+        fileTree(File(checkout, "spec")),
         fileTree(File(worklet, "vendor/bare-kit/android-v8/arm64-v8a")),
         File(checkout, "packages/peartube-torrent-bare/package.json"),
         File(checkout, "packages/peartube-torrent-bare/binding.js"),

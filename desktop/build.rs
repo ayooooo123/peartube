@@ -37,6 +37,7 @@ fn main() {
     };
 
     build_macos_auth(&manifest, &out);
+    build_ipc_codegen(root);
 
     if env::var_os("CARGO_FEATURE_ENGINE_RUST_STATIC").is_some() {
         // Static linking: peartube-native-ffi is linked as an rlib directly into the binary.
@@ -47,6 +48,22 @@ fn main() {
         return;
     }
     bare_worklet(&manifest, root, &out, host);
+}
+
+/// Generates Rust codecs and HRPC client/server bindings from `spec/ipc-*`.
+fn build_ipc_codegen(root: &Path) {
+    hyperschema::build(
+        root.join("spec/ipc-schema/schema.json"),
+        "peartube_ipc_schema.rs",
+        &hyperschema::Options::new(),
+    )
+    .expect("compile PearTube IPC schema");
+    hrpc::build(
+        root.join("spec/ipc-hrpc/hrpc.json"),
+        "peartube_ipc_hrpc.rs",
+        "super::ipc_schema",
+    )
+    .expect("compile PearTube IPC HRPC");
 }
 
 /// Compiles the tiny LocalAuthentication.framework shim so Touch ID / macOS login password prompts
@@ -123,10 +140,10 @@ fn rust_engine(manifest: &Path, root: &Path, out: &Path, host: &str) {
 /// The JS engine: worklet/worker.js packed with bare-pack and run by bare-kit-rust.
 fn bare_worklet(manifest: &Path, root: &Path, out: &Path, host: &str) {
     let worklet = root.join("worklet");
-    for path in ["worker.js", "helpers.js", "addons.js", "build.mjs", "pack.cjs", "imports.json", "crypto", "vendor/bare-kit/rust-darwin"] {
+    for path in ["worker.js", "hrpc-server.js", "helpers.js", "addons.js", "build.mjs", "pack.cjs", "imports.json", "crypto", "vendor/bare-kit/rust-darwin"] {
         println!("cargo:rerun-if-changed={}", worklet.join(path).display());
     }
-    for path in ["src", "patches", "package.json", "package-lock.json"] {
+    for path in ["src", "spec", "patches", "package.json", "package-lock.json"] {
         println!("cargo:rerun-if-changed={}", root.join(path).display());
     }
 

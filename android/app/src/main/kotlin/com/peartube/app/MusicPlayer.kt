@@ -4,6 +4,9 @@ import android.content.Context
 import android.util.AtomicFile
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.IpcByteSource
+import com.peartube.shared.isP2PMediaTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1347,6 +1350,8 @@ class MusicPlayerController(
             } else {
                 null
             }
+            var ipcEntry: Entry? = null
+            val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
             val url = if (cachedLocalFile != null) {
                 withContext(Dispatchers.IO) {
                     LocalStreamProxy.registerFile(cachedLocalFile)
@@ -1387,39 +1392,60 @@ class MusicPlayerController(
                     runCatching { resolveStreamUrl(track.entry) }.getOrDefault(track.entry)
                 }
                 val rawUrl = resolved.streamUrl.trim()
-                if (rawUrl.isBlank()) {
-                    if (activeTrack.isExternalStream && autoSkipDepth < 3 && _state.value.upNextCount > 0) {
-                        val step = MusicQueue.next(_state.value, userTriggered = false)
-                        _state.value = step.state
-                        persist(step.state)
-                        if (step.openTrack != null) {
-                            openAndPlay(step.openTrack, seekMs = 0L, autoSkipDepth = autoSkipDepth + 1)
-                            return@launch
-                        }
-                    }
-                    _state.value = _state.value.copy(
-                        playing = false,
-                        buffering = false,
-                        error = "Track stream is not available yet.",
-                    )
-                    onPlaybackActiveChanged(false)
-                    return@launch
-                }
-                // Only bridge HTTPS audio streams that need a custom User-Agent (e.g. YouTube audio/mp4).
-                // Plain HTTPS audio opens directly in NativePlayer via oxideav-http/tls.
-                if (rawUrl.startsWith("https://", ignoreCase = true) && activeTrack.streamUserAgent.isNotBlank()) {
-                    withContext(Dispatchers.IO) {
-                        LocalStreamProxy.register(rawUrl, activeTrack.streamUserAgent)
-                    }
+                val useIpcSource = !activeTrack.isExternalStream &&
+                    bridge != null &&
+                    isP2PMediaTarget(resolved.key, rawUrl, resolved.locked, resolved.sourceKind)
+                if (useIpcSource) {
+                    ipcEntry = resolved
+                    ""
                 } else {
-                    rawUrl
+                    if (rawUrl.isBlank()) {
+                        if (activeTrack.isExternalStream && autoSkipDepth < 3 && _state.value.upNextCount > 0) {
+                            val step = MusicQueue.next(_state.value, userTriggered = false)
+                            _state.value = step.state
+                            persist(step.state)
+                            if (step.openTrack != null) {
+                                openAndPlay(step.openTrack, seekMs = 0L, autoSkipDepth = autoSkipDepth + 1)
+                                return@launch
+                            }
+                        }
+                        _state.value = _state.value.copy(
+                            playing = false,
+                            buffering = false,
+                            error = "Track stream is not available yet.",
+                        )
+                        onPlaybackActiveChanged(false)
+                        return@launch
+                    }
+                    // Only bridge HTTPS audio streams that need a custom User-Agent (e.g. YouTube audio/mp4).
+                    // Plain HTTPS audio opens directly in NativePlayer via oxideav-http/tls.
+                    if (rawUrl.startsWith("https://", ignoreCase = true) && activeTrack.streamUserAgent.isNotBlank()) {
+                        withContext(Dispatchers.IO) {
+                            LocalStreamProxy.register(rawUrl, activeTrack.streamUserAgent)
+                        }
+                    } else {
+                        rawUrl
+                    }
                 }
             }
             val soundfont = SoundFont.file(dataDir).takeIf { it.isFile }?.path
             var failure: String? = null
+            val ipcTarget = ipcEntry
             val opened = withContext(Dispatchers.IO) {
                 try {
-                    NativePlayer.openWithOptions(url, soundfont, "auto", "off", false)
+                    if (ipcTarget != null && bridge != null) {
+                        NativePlayer.openWithSource(
+                            ipcTarget.size.takeIf { it > 0L } ?: -1L,
+                            null,
+                            soundfont,
+                            "auto",
+                            "off",
+                            false,
+                            IpcByteSource(bridge, ipcTarget.key),
+                        )
+                    } else {
+                        NativePlayer.openWithOptions(url, soundfont, "auto", "off", false)
+                    }
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     failure = "The player did not start: ${e.message ?: e}"
@@ -1519,7 +1545,9 @@ class MusicPlayerController(
         handle = 0L
         openedKey = null
         if (h != 0L) {
-            runCatching { NativePlayer.close(h) }
+            scope.launch(Dispatchers.IO) {
+                runCatching { NativePlayer.close(h) }
+            }
         }
     }
 

@@ -16,7 +16,10 @@ const config = {
   name: 'PearTube',
   options: { deploymentTarget: { iOS: '17.0' }, createIntermediateGroups: true },
   packages: {
-    BareStowHost: { path: 'Packages/BareStowHost' }
+    BareStowHost: { path: 'Packages/BareStowHost' },
+    BareRPC: { url: 'https://github.com/holepunchto/bare-rpc-swift', from: '1.0.0' },
+    PearTubeIPCSchema: { path: 'Packages/PearTubeIPC/Schema' },
+    PearTubeIPCHRPC: { path: 'Packages/PearTubeIPC/HRPC' }
   },
   settings: { base: {
     SWIFT_VERSION: '5.0', IPHONEOS_DEPLOYMENT_TARGET: '17.0', TARGETED_DEVICE_FAMILY: '1,2',
@@ -30,7 +33,13 @@ const config = {
   targets: {
     PearTube: {
       type: 'application', platform: 'iOS', sources: ['App', 'Runtime'],
-      dependencies: [{ target: 'PearTubeShare', embed: true }, { package: 'BareStowHost' }],
+      dependencies: [
+        { target: 'PearTubeShare', embed: true },
+        { package: 'BareStowHost' },
+        { package: 'BareRPC', product: 'BareRPC' },
+        { package: 'PearTubeIPCSchema', product: 'Schema' },
+        { package: 'PearTubeIPCHRPC', product: 'HRPC' }
+      ],
       settings: { base: {
         FRAMEWORK_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/build/$(PLATFORM_NAME)/Frameworks'],
         LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/build/$(PLATFORM_NAME)'],
@@ -76,7 +85,11 @@ const config = {
     },
     PearTubeTests: {
       type: 'bundle.unit-test', platform: 'iOS', sources: ['Tests'],
-      dependencies: [{ target: 'PearTube' }],
+      dependencies: [
+        { target: 'PearTube' },
+        { package: 'PearTubeIPCSchema', product: 'Schema' },
+        { package: 'PearTubeIPCHRPC', product: 'HRPC' }
+      ],
       settings: { base: {
         PRODUCT_BUNDLE_IDENTIFIER: 'com.peartube.app.dev.tests',
         GENERATE_INFOPLIST_FILE: 'YES',

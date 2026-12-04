@@ -2106,6 +2106,21 @@ class AppModel(private val app: Application) {
     }
 
     private suspend fun resolveEntry(entry: Entry): Entry {
+        val liveMatch = entries.value.firstOrNull { it.key == entry.key }
+        val canStreamViaIpc = liveMatch != null &&
+            ActiveEngineBridge.current()?.isBinaryRpc == true &&
+            isP2PMediaTarget(liveMatch.key, liveMatch.streamUrl, liveMatch.locked, liveMatch.sourceKind)
+        if (liveMatch != null && (liveMatch.streamUrl.isNotBlank() || canStreamViaIpc)) {
+            if (!isSaved(liveMatch)) {
+                scope.launch {
+                    if (liveMatch.sourceKind == "channel" && liveMatch.source.isNotEmpty()) {
+                        runCatching { worker.focusSource(liveMatch.source) }
+                    }
+                    runCatching { worker.warm(liveMatch.key) }
+                }
+            }
+            return liveMatch
+        }
         val current = runCatching {
             if (entry.sourceKind == "channel" && entry.source.isNotEmpty()) worker.focusSource(entry.source)
             runCatching { worker.warm(entry.key) }

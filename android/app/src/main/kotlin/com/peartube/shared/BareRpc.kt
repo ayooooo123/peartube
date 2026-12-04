@@ -118,12 +118,31 @@ class BareRpcIncomingStream internal constructor(
         }
     }
 
+    sealed interface PollResult {
+        data object Empty : PollResult
+        data object End : PollResult
+        data class Chunk(val bytes: ByteArray) : PollResult
+    }
+
     /** Returns the next chunk, or `null` on clean EOF. Throws on remote error or cancellation. */
     suspend fun next(): ByteArray? {
         val item = channel.receiveCatching().getOrNull() ?: return null
         return when (item) {
             is Item.Chunk -> item.bytes
             Item.End -> null
+            is Item.Failure -> throw item.error
+        }
+    }
+
+    /** Non-blocking poll for already-buffered chunks so [IpcByteSource] can coalesce without stalling. */
+    fun tryNext(): PollResult {
+        val res = channel.tryReceive()
+        if (res.isFailure) {
+            return if (res.isClosed) PollResult.End else PollResult.Empty
+        }
+        return when (val item = res.getOrThrow()) {
+            is Item.Chunk -> PollResult.Chunk(item.bytes)
+            Item.End -> PollResult.End
             is Item.Failure -> throw item.error
         }
     }

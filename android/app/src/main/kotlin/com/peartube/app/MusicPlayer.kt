@@ -1327,7 +1327,9 @@ class MusicPlayerController(
         handle = 0L
         openedKey = null
         if (h != 0L) {
-            runCatching { NativePlayer.close(h) }
+            scope.launch(Dispatchers.IO) {
+                runCatching { NativePlayer.close(h) }
+            }
         }
     }
 }

@@ -215,10 +215,13 @@ export function createMediaSessionManager(opts = {}) {
     const core = store.get(openOpts)
     await core.ready()
 
-    const head =
-      req.purpose === 'probe'
-        ? b4a.alloc(0)
-        : await sniffHeadBytes(core, activeBlob, sniffTimeoutMs)
+    let head = b4a.alloc(0)
+    if (req.purpose === 'download') {
+      head = await sniffHeadBytes(core, activeBlob, sniffTimeoutMs)
+    } else if (!probe && core.length > activeBlob.blockOffset) {
+      const hasFirst = await core.has(activeBlob.blockOffset).catch(() => false)
+      if (hasFirst) head = await sniffHeadBytes(core, activeBlob, sniffTimeoutMs)
+    }
     const meta = sniffMediaFormat(head, title)
     const handle = nextHandle++
     const activeReads = new Set()

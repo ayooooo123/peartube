@@ -638,7 +638,8 @@ fun TvSwitchRow(
                 modifier = Modifier
                     .size(20.dp)
                     .clip(CircleShape)
-                    .background(TvWhite),
+                    // The checked knob is content on the brand track: white is 3.15:1 there, TvBrandOn 6.21:1.
+                    .background(if (checked) TvBrandOn else TvWhite),
             )
         }
     }

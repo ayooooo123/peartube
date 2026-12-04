@@ -432,7 +432,8 @@ export const page = `<!doctype html>
   .switch input { appearance: none; width: 44px; height: 26px; border-radius: 13px; background: var(--line); position: relative; cursor: pointer; flex: none; margin: 0; transition: background .2s; }
   .switch input::after { content: ''; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: var(--on-media); transition: transform .2s; box-shadow: 0 1px 2px #0004; }
   .switch input:checked { background: var(--brand); }
-  .switch input:checked::after { transform: translateX(18px); }
+  /* The checked knob is content on the brand track: --on-media there is 2.96:1 on the dark brand, --on-brand 6.21:1. */
+  .switch input:checked::after { transform: translateX(18px); background: var(--on-brand); }
   .switch input:disabled { opacity: .5; cursor: default; }
   .switch input:hover:not(:disabled) { box-shadow: 0 0 0 4px var(--brand-soft); }
   .switch input:active:not(:disabled)::after { transform: scale(.85); }
@@ -677,9 +678,10 @@ export const page = `<!doctype html>
   .rooms a:hover { color: var(--text); background: var(--raised); }
   .row-item.now .label { color: var(--ring); }
   .tag.now { color: var(--ring); background: transparent; border: 1px solid currentColor; margin-left: 8px; vertical-align: 1px; }
-  /* Light --ring (the brand violet) on the brand-soft row over the page renders at 4.49:1, below 4.5, so the light theme uses the darker violet. */
-  html[data-theme='light'] .row-item.now .label, html[data-theme='light'] .tag.now { color: var(--brand-hover); }
-  @media (prefers-color-scheme: light) { html[data-theme='system'] .row-item.now .label, html[data-theme='system'] .tag.now, html:not([data-theme]) .row-item.now .label, html:not([data-theme]) .tag.now { color: var(--brand-hover); } }
+  /* Light --ring (the brand violet) on the brand-soft row over the page renders at 4.49:1, below 4.5, so the light theme uses the darker violet
+     for the playing row's label, its tag, and its play button with the song title inside it. */
+  html[data-theme='light'] .row-item.now .label, html[data-theme='light'] .tag.now, html[data-theme='light'] .rows.tracks .row-item.now .track-play { color: var(--brand-hover); }
+  @media (prefers-color-scheme: light) { html[data-theme='system'] .row-item.now .label, html[data-theme='system'] .tag.now, html[data-theme='system'] .rows.tracks .row-item.now .track-play, html:not([data-theme]) .row-item.now .label, html:not([data-theme]) .tag.now, html:not([data-theme]) .rows.tracks .row-item.now .track-play { color: var(--brand-hover); } }
   .track-play { flex: none; width: 36px; height: 36px; padding: 0; border-radius: 50%; border: 1px solid var(--line); background: transparent; color: var(--text); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
   .track-play svg { width: 14px; height: 14px; }
   .track-play:hover { border-color: var(--brand); }
@@ -1300,9 +1302,10 @@ export const page = `<!doctype html>
   }
   /* Signal-Weave Scrubber & Floating Time Loupe (Wave 1 #2) */
   .np-progress { --played: 0; --buffered: 0; }
-  .np-progress .scrub-buf, .fp-progress .scrub-buf { position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: rgba(234, 230, 221, 0.28); transform: scaleX(var(--buffered, 0)); transform-origin: left; border-radius: 2px; }
-  html[data-theme='light'] .np-progress .scrub-buf, html[data-theme='light'] .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.16); }
-  @media (prefers-color-scheme: light) { html[data-theme='system'] .np-progress .scrub-buf, html[data-theme='system'] .fp-progress .scrub-buf, html:not([data-theme]) .np-progress .scrub-buf, html:not([data-theme]) .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.16); } }
+  /* The buffered part must differ from the unbuffered --line rail by 3:1 (non-text): 3.37:1 dark, 3.38:1 light. */
+  .np-progress .scrub-buf, .fp-progress .scrub-buf { position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: rgba(234, 230, 221, 0.42); transform: scaleX(var(--buffered, 0)); transform-origin: left; border-radius: 2px; }
+  html[data-theme='light'] .np-progress .scrub-buf, html[data-theme='light'] .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.5); }
+  @media (prefers-color-scheme: light) { html[data-theme='system'] .np-progress .scrub-buf, html[data-theme='system'] .fp-progress .scrub-buf, html:not([data-theme]) .np-progress .scrub-buf, html:not([data-theme]) .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.5); } }
   .fp-progress { position: relative; height: 44px; display: flex; align-items: center; margin: 4px 0 -8px; --played: 0; --buffered: 0; }
   .fp-progress::before, .fp-progress::after { content: ''; position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: var(--line); border-radius: 2px; }
   .fp-progress::after { background: var(--brand); transform: scaleX(var(--played, 0)); transform-origin: left; }

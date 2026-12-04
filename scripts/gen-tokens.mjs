@@ -299,26 +299,31 @@ function checkWebTokens(tokens, diffs) {
   }
   // An explicit light theme and a system light theme each have their own block; both must match the light tokens.
   const blocks = [
-    [':root', /:root\s*\{([^}]*)\}/, dark],
-    ["html[data-theme='light']", /html\[data-theme='light'\]\s*\{([^}]*)\}/, light],
+    [':root', /:root\s*\{([^}]*)\}/g, dark],
+    ["html[data-theme='light']", /html\[data-theme='light'\]\s*\{([^}]*)\}/g, light],
     [
       'prefers-color-scheme: light',
-      /@media \(prefers-color-scheme: light\)\s*\{\s*html\[data-theme='system'\], html:not\(\[data-theme\]\)\s*\{([^}]*)\}/,
+      /@media \(prefers-color-scheme: light\)\s*\{\s*html\[data-theme='system'\], html:not\(\[data-theme\]\)\s*\{([^}]*)\}/g,
       light
     ]
   ]
   const fullHex = (hex) =>
     (hex.length === 4 ? '#' + [...hex.slice(1)].map((c) => c + c).join('') : hex).toLowerCase()
   for (const [name, blockRe, expected] of blocks) {
-    const blockMatch = text.match(blockRe)
-    if (!blockMatch) {
+    // CSS uses the last declaration, so a variable declared twice, in one block or in two blocks with
+    // this selector, is drift even when the first value matches.
+    const body = [...text.matchAll(blockRe)].map((m) => m[1]).join(';')
+    if (!body) {
       diffs.push(`${relPath} (missing ${name} token block)`)
       continue
     }
     for (const [cssVar, want] of Object.entries(expected)) {
-      const m = blockMatch[1].match(new RegExp(`${cssVar}\\s*:\\s*(#[0-9a-fA-F]{3,6})\\b`))
-      if (!m || fullHex(m[1]) !== want.toLowerCase()) {
-        diffs.push(`${relPath} ${name} (${cssVar}: expected ${want}, got ${m ? m[1] : 'missing'})`)
+      const declRe = new RegExp(`(?<![\\w-])${cssVar}\\s*:\\s*([^;]+)`, 'g')
+      const got = [...body.matchAll(declRe)].map((m) => m[1].trim())
+      if (got.length > 1) {
+        diffs.push(`${relPath} ${name} (${cssVar}: declared ${got.length} times)`)
+      } else if (got.length === 0 || fullHex(got[0]) !== want.toLowerCase()) {
+        diffs.push(`${relPath} ${name} (${cssVar}: expected ${want}, got ${got[0] ?? 'missing'})`)
       }
     }
   }

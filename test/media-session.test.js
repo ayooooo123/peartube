@@ -204,3 +204,57 @@ test('media session honors AbortSignal mid-stream and supports findEntry + probe
   assert.deepEqual(await extMgr.close(extSess.handle), { ok: true })
   assert.equal(extMgr.activeCount, 0)
 })
+
+test('media session skips download prefetch when a non-writable blob is already stored locally', async (t) => {
+  const { blobSpecEncoding, createMediaSessionManager } = await loadMediaSession()
+  const dir = mkdtempSync(join(tmpdir(), 'pt-media-local-'))
+  const store = new Corestore(dir)
+  t.after(async () => {
+    await store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const payload = makeMkvPayload(128 * 1024)
+  const core = store.get({ name: 'local-cached-blob' })
+  await core.ready()
+  const blobs = new Hyperblobs(core)
+  const blob = await blobs.put(payload)
+  const hex = b4a.toString(core.key, 'hex')
+
+  let downloadCalls = 0
+  const mgr = createMediaSessionManager({
+    getStore: () => ({
+      get(opts) {
+        const s = store.get(opts)
+        Object.defineProperty(s, 'writable', { value: false, configurable: true })
+        s.download = () => {
+          downloadCalls++
+          return { destroy() {} }
+        }
+        return s
+      },
+      async close() {}
+    }),
+    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: true })
+  })
+  t.after(async () => {
+    await mgr.abortAll()
+  })
+
+  const opened = await mgr.open({
+    kind: 'p2p',
+    key: 'cached-track',
+    blobs: hex,
+    blobSpec: c.encode(blobSpecEncoding, blob),
+    purpose: 'play'
+  })
+  const received = []
+  await mgr.readStream(
+    { handle: opened.handle, offset: 0, length: payload.byteLength },
+    async (ch) => {
+      received.push(ch)
+    }
+  )
+  assert.ok(b4a.equals(b4a.concat(received), payload))
+  assert.equal(downloadCalls, 0, 'fully local non-writable blob must skip core.download prefetch')
+})

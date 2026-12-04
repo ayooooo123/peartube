@@ -1544,17 +1544,28 @@ export async function createBlobs(ctx) {
 
   const blobWindowBytes = ctx.storage.isMobileWorklet ? 96 * 1024 * 1024 : 256 * 1024 * 1024
 
+  async function hasBlobLocally(core, blob) {
+    if (!core?.opened) return false
+    if (wholeHere(core)) return true
+    if (!blob || !(blob.blockLength > 0)) return false
+    const end = blob.blockOffset + blob.blockLength
+    if (core.length < end) return false
+    return await core.has(blob.blockOffset, end).catch(() => false)
+  }
+
   async function resolveBlob(key, info) {
     const hex = b4a.toString(key, 'hex')
     const encryptionKey = resolveBlobEncryptionKey(hex)
     if (encryptedBlobs.has(hex) && !encryptionKey) return null
     ctx.net.wantContent(hex)
     if (!isWorklet && !info?.head) lastHttpViewAt = Date.now()
+    let blobLocal = false
     if (!isOwnedBlob(hex)) {
       const core = await blobCore(hex).catch(() => null)
-      if (core && core.peers.length === 0 && !wholeHere(core)) ctx.net.refreshAllOverlayTopics()
+      blobLocal = await hasBlobLocally(core, info?.blob)
+      if (core && core.peers.length === 0 && !blobLocal) ctx.net.refreshAllOverlayTopics()
       const copy =
-        !info?.head && !encryptionKey && info?.blob
+        !blobLocal && !info?.head && !encryptionKey && info?.blob
           ? await pickCopy(hex, info.blob).catch(() => null)
           : null
       if (copy) return { key: b4a.from(copy.blobs, 'hex'), blob: copy.blob, active: true }
@@ -1591,7 +1602,7 @@ export async function createBlobs(ctx) {
         warmAhead(rec.core, Math.floor((info?.range?.start || 0) / BLOB_BLOCK_SIZE) - 1, 32)
       }
     }
-    const active = !isOwnedBlob(hex)
+    const active = !isOwnedBlob(hex) && !blobLocal
     return encryptionKey ? { key, encryptionKey, active } : { key, active }
   }
 

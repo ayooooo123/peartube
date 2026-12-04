@@ -57,7 +57,7 @@ fn build_macos_auth(manifest: &Path, out: &Path) {
     let obj = out.join("macos_auth.o");
     let lib = out.join("libpt_macos_auth.a");
     run(Command::new("clang")
-        .args(["-fobjc-arc", "-O2", "-c"])
+        .args(["-fobjc-arc", "-O2", "-mmacosx-version-min=13.0", "-c"])
         .arg(&src)
         .arg("-o")
         .arg(&obj));

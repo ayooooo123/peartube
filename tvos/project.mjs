@@ -44,6 +44,7 @@ const config = {
             '-framework AVKit',
             '-framework CoreMedia',
             '-framework Foundation',
+            '-framework Network',
             '-framework SwiftUI',
             '-framework UIKit'
           ]
@@ -58,7 +59,7 @@ const config = {
           UILaunchScreen: {},
           UIUserInterfaceStyle: 'Dark',
           NSLocalNetworkUsageDescription: 'PearTube discovers nearby PearTube relays and peers on your Wi-Fi network.',
-          NSBonjourServices: ['_hyperdht-mdns._udp', '_peartube-cast._tcp', '_peartube._tcp'],
+          NSBonjourServices: ['_hyperdht-mdns._udp', '_peartube-cast._tcp', '_peartube-tvcast._tcp', '_peartube._tcp'],
           NSAppTransportSecurity: {
             NSAllowsLocalNetworking: true,
             NSAllowsArbitraryLoads: true

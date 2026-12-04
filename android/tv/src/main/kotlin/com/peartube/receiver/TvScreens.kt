@@ -111,6 +111,8 @@ fun TvRootScreen(model: TvModel) {
     val errorBanner by model.errorBanner.collectAsState()
     val videoQueue by model.videoQueue.collectAsState()
     val externalPlayBusy by model.externalPlayBusy.collectAsState()
+    val musicState by model.musicState.collectAsState()
+    val musicExpanded = musicState.isActive && musicState.expanded
     val view = LocalView.current
     val tabFocusRequesters = remember { TvTab.entries.associateWith { FocusRequester() } }
     var quickMenu by remember { mutableStateOf<TvQuickActionMenu?>(null) }
@@ -141,12 +143,12 @@ fun TvRootScreen(model: TvModel) {
         }
     }
 
-    LaunchedEffect(navState.overlay, navState.currentRoute, quickMenu != null) {
+    LaunchedEffect(navState.overlay, navState.currentRoute, quickMenu != null, musicExpanded) {
         val overlayJustClosed = lastOverlay != TvOverlay.None && navState.overlay == TvOverlay.None
         val quickJustClosed = lastQuickMenuOpen && quickMenu == null
         lastOverlay = navState.overlay
         lastQuickMenuOpen = quickMenu != null
-        if (navState.overlay == TvOverlay.None && quickMenu == null) {
+        if (navState.overlay == TvOverlay.None && quickMenu == null && !musicExpanded) {
             delay(80)
             view.requestFocus()
             if (quickJustClosed) {
@@ -185,9 +187,10 @@ fun TvRootScreen(model: TvModel) {
             }
         }
     }
-    val hasAnyModal = quickMenu != null || navState.overlay != TvOverlay.None
+    val hasAnyModal = quickMenu != null || navState.overlay != TvOverlay.None || musicExpanded
     BackHandler(enabled = hasAnyModal || navState.backStack.size > 1 || navState.activeTab != TvTab.Home || !topNavFocused) {
         when {
+            musicExpanded -> model.minimizeMusicPlayer()
             quickMenu != null -> quickMenu = null
             navState.overlay != TvOverlay.None || navState.backStack.size > 1 || navState.activeTab != TvTab.Home -> model.navigateBack()
             else -> runCatching { tabFocusRequesters[TvTab.Home]?.requestFocus() }
@@ -314,11 +317,11 @@ fun TvRootScreen(model: TvModel) {
         }
 
         // Apple TV+ / Velvet floating frosted-glass top navigation bar on main tabs
-        if (navState.currentRoute == TvRoute.Main) {
+        if (navState.currentRoute == TvRoute.Main && !musicExpanded) {
             TvTopNavBar(
                 activeTab = navState.activeTab,
                 tabFocusRequesters = tabFocusRequesters,
-                castActive = info?.mode != null,
+                castActive = info?.mode != null || musicState.isCastActive,
                 peerCount = status?.peers ?: info?.p2pPeers ?: 0L,
                 queuedCount = videoQueue.remainingCount,
                 onSelectTab = { tab ->
@@ -328,9 +331,18 @@ fun TvRootScreen(model: TvModel) {
                 onOpenQueue = model::openVideoQueueOverlay,
                 onOpenCastQr = model::openCastQrOverlay,
                 downTarget = contentFocusRequester,
+                musicState = musicState,
+                onOpenMusicPlayer = model::expandMusicPlayer,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .onFocusChanged { topNavFocused = it.hasFocus },
+            )
+        }
+
+        if (musicExpanded) {
+            TvFullMusicPlayerScreen(
+                model = model,
+                state = musicState,
             )
         }
 
@@ -3954,61 +3966,6 @@ private fun TvAlbumDetailScreen(model: TvModel, tileKey: String) {
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun TvMusicMiniBarHost(model: TvModel) {
-    val musicState by model.musicState.collectAsState()
-    if (!musicState.isActive) return
-    Box(Modifier.padding(horizontal = 44.dp, vertical = 10.dp)) {
-        TvMusicMiniBar(
-            state = musicState,
-            onTogglePlay = model::toggleMusicPlayPause,
-            onPrev = model::prevMusicTrack,
-            onNext = model::nextMusicTrack,
-            onStop = model::stopMusic,
-        )
-    }
-}
-
-@Composable
-private fun TvMusicMiniBar(
-    state: TvMusicPlayerState,
-    onTogglePlay: () -> Unit,
-    onPrev: () -> Unit,
-    onNext: () -> Unit,
-    onStop: () -> Unit,
-) {
-    val track = state.currentTrack ?: return
-    val progressFrac = if (state.durationMs > 0L) (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(TvSurface.copy(alpha = 0.94f))
-            .border(1.dp, TvWhite.copy(alpha = 0.12f), RoundedCornerShape(16.dp)),
-    ) {
-        Box(Modifier.fillMaxWidth().height(2.5.dp).background(TvWhite.copy(alpha = 0.08f))) {
-            Box(Modifier.fillMaxWidth(progressFrac).fillMaxHeight().background(TvBrand))
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(track.name, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val timeStr = if (state.durationMs > 0L) "${clock(state.positionMs)} / ${clock(state.durationMs)}" else clock(state.positionMs)
-                Text("${state.artist} · ${state.albumTitle} · $timeStr", color = TvDim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            TvFocusButton("Prev", onClick = onPrev)
-            TvFocusButton(if (state.playing) "Pause" else "Play", primary = true, onClick = onTogglePlay)
-            TvFocusButton("Next", onClick = onNext)
-            TvFocusButton("Stop", accent = TvDanger, onClick = onStop)
         }
     }
 }

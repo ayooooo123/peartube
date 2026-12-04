@@ -73,4 +73,51 @@ final class MusicHubAndCraftUITests: XCTestCase {
         closeButton.tap()
         XCTAssertTrue(dock.waitForNonExistence(timeout: 5))
     }
+
+    func testCastMusicFromIosToAppleTvSimulator() throws {
+        // Requires a running Apple TV Simulator advertising _peartube-tvcast._tcp on the local machine
+        app.terminate()
+        let audioUrl = ProcessInfo.processInfo.environment["PEARTUBE_E2E_AUDIO_URL"] ?? "http://127.0.0.1:18177/sample.m4a"
+        app.launchArguments = [
+            "-peartube-e2e",
+            "-peartube-ui-seed-music",
+            "-peartube-storage", "cast-appletv-\(UUID().uuidString)",
+            "-peartube-lan", "true"
+        ]
+        app.launchEnvironment["PEARTUBE_E2E_AUDIO_URL"] = audioUrl
+        app.launch()
+
+        // 1. Play seeded track from Listen -> Tracks and open full Music Player
+        XCTAssertTrue(element("home.scope.all").waitForExistence(timeout: 15))
+        tapElement("nav.listen")
+        tapElement("listen.section.tracks")
+        tapElement("listen.track.seed-track-1")
+
+        let dock = element("music.dock")
+        XCTAssertTrue(dock.waitForExistence(timeout: 10), "Expected iOS music dock after playing track")
+        dock.tap()
+
+        // 2. Tap Cast inside iOS Music Player
+        tapElement("music.cast", timeout: 12)
+
+        // 3. Verify the running Apple TV Simulator is discovered via Bonjour (_peartube-tvcast._tcp)
+        let appleTvRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'cast.appletv.'")).firstMatch
+        XCTAssertTrue(appleTvRow.waitForExistence(timeout: 15), "Expected iOS Cast sheet to discover running Apple TV Simulator via Bonjour")
+
+        let shot1 = XCUIScreen.main.screenshot()
+        let att1 = XCTAttachment(screenshot: shot1)
+        att1.name = "01-ios-cast-sheet-appletv-discovered"
+        att1.lifetime = .keepAlways
+        add(att1)
+
+        // 4. Tap the discovered Apple TV to cast the active music track
+        appleTvRow.tap()
+        Thread.sleep(forTimeInterval: 2.0)
+
+        let shot2 = XCUIScreen.main.screenshot()
+        let att2 = XCTAttachment(screenshot: shot2)
+        att2.name = "02-ios-after-cast-to-appletv"
+        att2.lifetime = .keepAlways
+        add(att2)
+    }
 }

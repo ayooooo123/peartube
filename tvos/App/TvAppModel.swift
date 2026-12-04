@@ -147,6 +147,10 @@ final class TvAppModel: ObservableObject {
     @Published var quickMenu: TvQuickActionMenu?
     @Published var activePlayback: TvPlaybackSession?
 
+    // Dedicated Music Player & LAN Cast Receiver
+    let musicPlayer = TvMusicPlayerController()
+    let castReceiver = TvCastReceiverServer()
+
     // Banners & Notices
     @Published var notice: String?
     @Published var noticeIsError: Bool = false
@@ -246,8 +250,89 @@ final class TvAppModel: ObservableObject {
         self.searchHistory = loadSearchHistory()
 
         relayDiscovery.start()
+        configureCastReceiver()
         Task {
             await bootstrap()
+        }
+    }
+
+    private func configureCastReceiver() {
+        castReceiver.onLoad = { [weak self] req in
+            self?.receiveCastLoad(req)
+        }
+        castReceiver.onCommand = { [weak self] cmd in
+            self?.receiveCastCommand(cmd)
+        }
+        castReceiver.stateProvider = { [weak self] in
+            guard let self else { return ["status": "idle"] }
+            if self.musicPlayer.state.isCastActive {
+                return self.musicPlayer.castStateDictionary()
+            }
+            if let video = self.activePlayback, video.kind == "cast" {
+                return [
+                    "status": "playing",
+                    "playing": true,
+                    "mediaKind": "video",
+                    "entry": ["key": video.entryKey, "title": video.title]
+                ]
+            }
+            return ["status": "idle", "playing": false]
+        }
+        castReceiver.start()
+    }
+
+    func receiveCastLoad(_ req: TvCastLoadRequest) {
+        if TvMusicCastLogic.isMusicCast(
+            mediaKind: req.mediaKind,
+            entryId: req.entryId,
+            entryKey: req.entryKey,
+            title: req.title,
+            streamUrl: req.streamUrl
+        ) {
+            stopPlayback()
+            quickMenu = nil
+            musicPlayer.loadCastMusic(
+                streamUrl: req.streamUrl,
+                title: req.title,
+                artist: req.artist,
+                album: req.album,
+                artUrl: req.artUrl,
+                entryKey: req.entryKey,
+                startPositionMs: req.startPositionMs,
+                mode: "lan"
+            )
+            let displayTitle = musicPlayer.state.currentTrack?.title ?? req.title
+            showToast("Playing on TV · \(displayTitle)")
+            return
+        }
+        musicPlayer.stop()
+        clearVideoQueue()
+        startPlaybackSession(
+            TvPlaybackSession(
+                recentWatchId: "cast:\(req.entryKey.isEmpty ? req.streamUrl : req.entryKey)",
+                kind: "cast",
+                title: req.title,
+                subtitle: "Cast from Phone",
+                imdbId: "",
+                mediaType: "movie",
+                entryKey: req.entryKey,
+                year: nil,
+                season: nil,
+                episode: nil,
+                provider: "Cast",
+                streamUrl: req.streamUrl,
+                backdropUrl: req.artUrl,
+                startPositionMs: req.startPositionMs
+            )
+        )
+    }
+
+    func receiveCastCommand(_ cmd: TvCastControlRequest) {
+        if musicPlayer.handleCastCommand(action: cmd.action, positionMs: cmd.positionMs, deltaMs: cmd.deltaMs) {
+            return
+        }
+        if cmd.action == "stop", activePlayback?.kind == "cast" {
+            stopPlayback()
         }
     }
 
@@ -1156,6 +1241,36 @@ final class TvAppModel: ObservableObject {
         explicitStartPositionMs: Int64? = nil,
         preserveQueue: Bool = false
     ) {
+        if entry.isAudio {
+            let audioEntries = libraryEntries.filter { $0.isAudio }
+            let tracks = (audioEntries.isEmpty ? [entry] : audioEntries).map { e in
+                let meta = TvMusicCastLogic.parseMetadata(
+                    title: e.trackTitle.isEmpty ? e.title : e.trackTitle,
+                    artist: e.artist,
+                    album: e.album.isEmpty ? e.title : e.album,
+                    artUrl: e.artUrl,
+                    entryKey: e.key
+                )
+                return TvMusicTrack(
+                    id: e.key,
+                    entryKey: e.key,
+                    title: meta.title,
+                    artist: meta.artist,
+                    album: meta.album,
+                    artUrl: meta.artUrl,
+                    streamUrl: e.streamUrl,
+                    seed: meta.seed,
+                    monogram: meta.monogram
+                )
+            }
+            let startIdx = tracks.firstIndex(where: { $0.entryKey == entry.key }) ?? 0
+            stopPlayback()
+            musicPlayer.playLibraryTracks(tracks, startIndex: startIdx, expanded: false)
+            if let cur = musicPlayer.state.currentTrack {
+                showToast("Now playing · \(cur.title)")
+            }
+            return
+        }
         let recentId = "lib:\(entry.key)"
         let imdb = TvArtworkURL.extractImdbId(entry.mediaId) ?? ""
         let backdrop = TvArtworkURL.backdropURL(rawUrl: nil, imdbOrId: imdb, relayUrl: effectiveRelayUrl)
@@ -1204,6 +1319,7 @@ final class TvAppModel: ObservableObject {
     }
 
     func startPlaybackSession(_ session: TvPlaybackSession) {
+        musicPlayer.stop()
         showSourcesSheet = false
         recordRecentWatch(
             TvRecentWatchItem(

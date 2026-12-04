@@ -174,6 +174,33 @@ class ReceiverActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
+            if (activePlayerHandle == 0L) {
+                val model = (application as ReceiverApp).model
+                if (model.musicState.value.isActive) {
+                    when (event.keyCode) {
+                        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                            model.toggleMusicPlayPause()
+                            return true
+                        }
+                        KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                            if (!model.musicState.value.playing) model.toggleMusicPlayPause()
+                            return true
+                        }
+                        KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                            if (model.musicState.value.playing) model.toggleMusicPlayPause()
+                            return true
+                        }
+                        KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                            model.nextMusicTrack()
+                            return true
+                        }
+                        KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                            model.prevMusicTrack()
+                            return true
+                        }
+                    }
+                }
+            }
             when (event.keyCode) {
                 KeyEvent.KEYCODE_DPAD_UP,
                 KeyEvent.KEYCODE_DPAD_DOWN,
@@ -923,6 +950,9 @@ private fun TvAppRoot(
         worker.commands.collect { cmd ->
             if (cmd.seq <= worker.lastHandledSeq) return@collect
             worker.lastHandledSeq = cmd.seq
+            if (cmd.action != "load" && model.handleCastMusicCommand(cmd)) {
+                return@collect
+            }
             touchHud()
             when (cmd.action) {
                 "load" -> model.launchCastPlayback(cmd)
@@ -987,6 +1017,15 @@ private fun TvAppRoot(
                 val snap = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
                 if (snap != null) {
                     latestHolder.snap = snap
+                    if (curPlay.kind == TvPlaybackKind.Cast && TvMusicCastLogic.isAudioOnlyTracks(snap.tracks)) {
+                        closeStream(clearModelPlayback = true, reportCastIdle = false)
+                        model.promoteActiveCastToMusic(
+                            playback = curPlay,
+                            positionMs = snap.positionMs,
+                            durationMs = snap.durationMs,
+                        )
+                        break
+                    }
                     snap.displayAspect?.let { host.fit(it) }
                     snap.videoFps?.let { host.matchFrameRate(it) }
                     val snapChapters = normalizePlaybackChapters(

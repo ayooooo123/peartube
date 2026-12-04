@@ -1079,6 +1079,48 @@ class MusicPlayerController(
         maybeRefillAutoplay()
     }
 
+    /**
+     * Resolves a castable stream URL for [track]. Library P2P tracks return "" so the cast engine
+     * sends their `peartube://watch/...` URI; external/cached tracks return a loopback or HTTPS URL
+     * that the cast stream relay exposes to the TV receiver.
+     */
+    suspend fun resolveCastStreamUrl(track: TrackItem): String {
+        if (!track.isExternalStream) return ""
+        val cachedLocalFile = withContext(Dispatchers.IO) {
+            audioCache.getCachedFile(AudioStreamCache.cacheKeyFor(track))
+        }
+        if (cachedLocalFile != null) {
+            return withContext(Dispatchers.IO) {
+                LocalStreamProxy.registerFile(cachedLocalFile)
+            }
+        }
+        var rawUrl = track.entry.streamUrl.trim()
+        var userAgent = track.streamUserAgent
+        if (rawUrl.isBlank()) {
+            val fresh = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (track.externalVideoId.isNotBlank()) {
+                        ExternalDiscoveryApi.resolveYouTubeAudioStream(track.externalVideoId)
+                    } else {
+                        ExternalDiscoveryApi.resolveFullSongStream(track.artist, track.title)
+                    }
+                }.getOrNull()
+            }
+            if (fresh != null) {
+                rawUrl = fresh.streamUrl.trim()
+                userAgent = fresh.userAgent
+            }
+        }
+        if (rawUrl.isBlank()) return ""
+        return if (rawUrl.startsWith("https://", ignoreCase = true) && userAgent.isNotBlank()) {
+            withContext(Dispatchers.IO) {
+                LocalStreamProxy.register(rawUrl, userAgent)
+            }
+        } else {
+            rawUrl
+        }
+    }
+
     /** Rule 3: Music waits for a video. Pauses audio, retains track, position, and queue. */
     fun pauseForVideo() {
         val cur = _state.value

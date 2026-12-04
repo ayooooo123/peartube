@@ -530,6 +530,36 @@ final class MusicController: ObservableObject {
         persist(force: true)
     }
 
+    func pause() {
+        guard hasQueue else { return }
+        if audioPlayer.entry != nil {
+            parkedPositionMs = max(parkedPositionMs, audioPlayer.state.positionMs)
+            audioPlayer.pause()
+        }
+        isPlaying = false
+        isBuffering = false
+        syncPublished()
+        persist(force: true)
+    }
+
+    func resume(at positionMs: Double? = nil) {
+        guard let current = engine.currentTrack else { return }
+        let target = max(0, positionMs ?? parkedPositionMs)
+        parkedPositionMs = target
+        if audioPlayer.entry?.key == current.entry.key && errorMessage == nil {
+            onBeforeStartMusic?()
+            engine.pausedForVideo = false
+            endedHandled = false
+            if target > 0 { audioPlayer.seek(target) }
+            audioPlayer.play()
+            isPlaying = true
+            syncPublished()
+            persist(force: true)
+        } else {
+            openAndPlay(current, at: target)
+        }
+    }
+
     /// Rule 3: Music waits for a video. Keeps track, position, and list; shows `Paused for a video` when video closes.
     func pauseForVideo() {
         guard hasQueue else { return }

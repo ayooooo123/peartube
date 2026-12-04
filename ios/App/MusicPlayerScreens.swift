@@ -14,6 +14,7 @@ struct MusicPlayerScreen: View {
     @State private var scrubbing = false
     @State private var scrubMs: Double = 0
     @State private var showQueue = false
+    @State private var showCastSheet = false
     @State private var dragOffset: CGFloat = 0
     @State private var seekUndoPreviousMs: Double? = nil
     @State private var seekUndoTask: Task<Void, Never>? = nil
@@ -76,14 +77,33 @@ struct MusicPlayerScreen: View {
                         nowPlayingBody(track: track)
                     }
 
-                    // Bottom bar: Queue toggle + track position
-                    HStack {
+                    // Bottom bar: Track position + Cast to TV + Up Next toggle
+                    HStack(spacing: 10) {
                         Text(music.positionLabel)
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(PTColor.dim)
                             .accessibilityIdentifier("music.positionLabel")
 
                         Spacer()
+
+                        Button {
+                            model.chooseCastMusic(track, presentFromRoot: false)
+                            showCastSheet = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "tv")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Cast")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(PTColor.ink)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color.white.opacity(0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Cast music to TV")
+                        .accessibilityIdentifier("music.cast")
 
                         Button {
                             withAnimation(.snappy(duration: 0.24)) { showQueue.toggle() }
@@ -140,6 +160,16 @@ struct MusicPlayerScreen: View {
                     }
                 }
         )
+        .sheet(isPresented: $showCastSheet, onDismiss: {
+            model.pendingCast = nil
+        }) {
+            CastScreen(model: model)
+        }
+        .onChange(of: model.castDismissCounter) { _, _ in
+            if showCastSheet {
+                showCastSheet = false
+            }
+        }
     }
 
     @ViewBuilder

@@ -792,6 +792,44 @@ internal object VideoQueueLogic {
     }
 }
 
+/**
+ * Pure encoding helpers for music casts over peartube-cast/v2 without breaking the wire schema.
+ */
+object MusicCastEncoding {
+    private val MUSIC_ID_PREFIXES = listOf("music:", "audio:", "album:", "mb:", "discogs:", "track:", "ytmusic:", "soundcloud:")
+    private val AUDIO_EXT_REGEX = Regex("""\.(mp3|flac|m4a|aac|ogg|opus|wav|alac|aiff)(\?.*)?$""", RegexOption.IGNORE_CASE)
+
+    fun isAudioEntry(entry: Entry): Boolean {
+        if (entry.music != null) return true
+        val idLower = entry.id.trim().lowercase(Locale.ROOT)
+        if (MUSIC_ID_PREFIXES.any { idLower.startsWith(it) }) return true
+        if (AUDIO_EXT_REGEX.containsMatchIn(entry.title) || AUDIO_EXT_REGEX.containsMatchIn(entry.streamUrl)) return true
+        return false
+    }
+
+    fun isAudioId(rawId: String): Boolean {
+        val idLower = rawId.trim().lowercase(Locale.ROOT)
+        return MUSIC_ID_PREFIXES.any { idLower.startsWith(it) }
+    }
+
+    fun musicCastId(rawId: String, key: String = ""): String {
+        val clean = rawId.trim()
+        if (clean.isNotEmpty() && isAudioId(clean)) return clean.take(128)
+        val fallback = clean.ifBlank { key.trim() }.ifBlank { "track" }
+        return "music:$fallback".take(128)
+    }
+
+    fun musicCastTitle(title: String, artist: String): String {
+        val cleanTitle = title.trim().ifBlank { "Music" }
+        val cleanArtist = artist.trim()
+        if (cleanArtist.isEmpty() || cleanTitle.contains(cleanArtist, ignoreCase = true)) {
+            return cleanTitle.take(80)
+        }
+        val combined = "$cleanTitle — $cleanArtist"
+        return if (combined.length <= 80) combined else combined.take(80)
+    }
+}
+
 sealed interface Screen {
     data object Main : Screen
     data class AlbumDetail(val albumKey: String) : Screen
@@ -1063,6 +1101,9 @@ class AppModel(private val app: Application) {
     val castReconnecting = MutableStateFlow(false)
     val lastCastSession = MutableStateFlow<CastSession?>(null)
     val pendingCast = MutableStateFlow<PendingCast?>(null)
+    val lanTvDevices = MutableStateFlow<List<LanTvCastDevice>>(emptyList())
+    val lanTvSession = MutableStateFlow<LanTvCastSession?>(null)
+    private var stopLanTvDiscovery: (() -> Unit)? = null
     val chromecastDevices = MutableStateFlow<List<ChromecastDevice>>(emptyList())
     val chromecastStatus = MutableStateFlow(ChromecastStatus())
     val chromecastScanning = MutableStateFlow(false)
@@ -4154,12 +4195,149 @@ class AppModel(private val app: Application) {
     }
 
     fun openCastSheet() {
-        pendingCast.value = null
+        val activeTrack = if (activeVideo.value == null) {
+            music.state.value.takeIf { it.playing && it.currentTrack != null }?.currentTrack
+        } else {
+            null
+        }
+        pendingCast.value = activeTrack?.let { pendingCastForMusicTrack(it, music.state.value.positionMs) }
         chromecastError.value = null
         chromecastStatusText.value = null
         showTvsDialog.value = true
         discoverChromecasts(force = false)
+        discoverLanTvDevices()
         refreshChromecastStatus()
+        refreshLanTvSession()
+    }
+
+    fun openCastSheetForMusic(trackOverride: TrackItem? = null) {
+        val st = music.state.value
+        val track = trackOverride ?: st.currentTrack
+        val posMs = if (trackOverride == null || trackOverride.key == st.currentTrack?.key) st.positionMs else 0L
+        pendingCast.value = track?.let { pendingCastForMusicTrack(it, posMs) }
+        chromecastError.value = null
+        chromecastStatusText.value = null
+        showTvsDialog.value = true
+        discoverChromecasts(force = false)
+        discoverLanTvDevices()
+        refreshChromecastStatus()
+        refreshLanTvSession()
+    }
+
+    fun discoverLanTvDevices() {
+        stopLanTvDiscovery?.invoke()
+        stopLanTvDiscovery = LanTvCastClient.startDiscovery(app) { found ->
+            scope.launch {
+                val cur = lanTvDevices.value
+                val next = if (cur.any { it.id == found.id }) {
+                    cur.map { if (it.id == found.id) found else it }
+                } else {
+                    cur + found
+                }
+                lanTvDevices.value = next
+            }
+        }
+    }
+
+    fun refreshLanTvSession() {
+        val active = lanTvSession.value ?: return
+        scope.launch {
+            LanTvCastClient.fetchState(active.device).onSuccess { st ->
+                lanTvSession.value = if (st.active) st else null
+            }
+        }
+    }
+
+    fun castToLanTv(device: LanTvCastDevice) {
+        val pending = pendingCast.value ?: activePlaybackCastTarget() ?: return
+        chromecastBusy.value = true
+        chromecastStatusText.value = "Starting playback on ${device.name}…"
+        chromecastError.value = null
+        scope.launch {
+            try {
+                val apiBase = status.value?.apiUrl?.trim()?.trimEnd('/').orEmpty()
+                val rawUrl = when {
+                    pending.isAudio && pending.musicTrack != null && pending.musicTrack.isExternalStream ->
+                        music.resolveCastStreamUrl(pending.musicTrack)
+                    pending.streamUrl.isNotBlank() -> {
+                        val s = pending.streamUrl.trim()
+                        if (s.startsWith("/") && apiBase.isNotBlank()) "$apiBase$s" else s
+                    }
+                    pending.entryKey.isNotBlank() && apiBase.isNotBlank() ->
+                        "$apiBase/v1/blob?key=${Uri.encode(pending.entryKey)}"
+                    else -> ""
+                }
+                if (rawUrl.isBlank()) {
+                    chromecastError.value = "No playable stream URL available for ${device.name}."
+                    return@launch
+                }
+                LanTvCastClient.load(
+                    device = device,
+                    streamUrl = rawUrl,
+                    title = pending.musicTrack?.title?.ifBlank { pending.title } ?: pending.title,
+                    artist = pending.artist,
+                    album = pending.album,
+                    artUrl = pending.artUrl,
+                    entryKey = pending.entryKey,
+                    entryId = if (pending.isAudio) MusicCastEncoding.musicCastId(pending.id, pending.entryKey) else pending.id,
+                    mediaKind = if (pending.isAudio) "music" else "video",
+                    startPositionMs = pending.startPositionMs,
+                ).onSuccess { st ->
+                    lanTvSession.value = st
+                    pendingCast.value = null
+                    showTvsDialog.value = false
+                    if (pending.isAudio) {
+                        music.pause()
+                    } else if (activeVideo.value != null || screen.value is Screen.Play) {
+                        closeVideo()
+                    }
+                    notice.value = "Playing on ${device.name}"
+                }.onFailure { err ->
+                    chromecastError.value = err.message ?: "Could not cast to ${device.name}."
+                }
+            } finally {
+                chromecastBusy.value = false
+                chromecastStatusText.value = null
+            }
+        }
+    }
+
+    fun controlLanTv(action: String, positionMs: Long? = null, deltaMs: Long? = null) {
+        val active = lanTvSession.value ?: return
+        scope.launch {
+            LanTvCastClient.command(
+                device = active.device,
+                action = action,
+                positionMs = positionMs,
+                deltaMs = deltaMs,
+            ).onSuccess { st ->
+                lanTvSession.value = if (action == "stop" || !st.active) null else st
+            }.onFailure { err ->
+                error.value = err.message
+            }
+        }
+    }
+
+    private fun pendingCastForMusicTrack(track: TrackItem, startPositionMs: Long): PendingCast {
+        val isLibrary = !track.isExternalStream && entries.value.any { it.key == track.entry.key }
+        val castTitle = MusicCastEncoding.musicCastTitle(track.title, track.artist)
+        val castId = MusicCastEncoding.musicCastId(track.entry.id, track.key)
+        return PendingCast(
+            entryKey = track.entry.key,
+            title = castTitle,
+            startPositionMs = startPositionMs.coerceAtLeast(0L),
+            streamUrl = if (isLibrary) "" else track.entry.streamUrl.trim(),
+            id = castId,
+            size = track.entry.size,
+            entry = track.entry,
+            isAudio = true,
+            artist = track.artist,
+            album = track.album,
+            artUrl = track.artUrl,
+            streamUserAgent = track.streamUserAgent,
+            externalVideoId = track.externalVideoId,
+            musicTrack = track,
+        )
     }
 
     fun cancelCast() {
@@ -4444,9 +4622,7 @@ class AppModel(private val app: Application) {
         val ms = musicState.value
         val track = ms.currentTrack
         if (track != null && (ms.playing || ms.buffering || showMusicPlayer.value)) {
-            val base = pendingCastForEntry(track.entry, ms.positionMs.coerceAtLeast(0L))
-            val label = track.title.ifBlank { base.title }
-            return base.copy(title = label)
+            return pendingCastForMusicTrack(track, ms.positionMs.coerceAtLeast(0L))
         }
         return null
     }
@@ -4811,15 +4987,45 @@ class AppModel(private val app: Application) {
                 return
             }
             lastCastEntry = pending.entry
+            val musicTrack = pending.musicTrack
+            if (pending.isAudio && musicTrack != null && musicTrack.isExternalStream) {
+                chromecastBusy.value = true
+                chromecastStatusText.value = "Preparing audio stream for ${receiver.name}…"
+                scope.launch {
+                    try {
+                        val resolvedUrl = music.resolveCastStreamUrl(musicTrack)
+                        if (resolvedUrl.isBlank()) {
+                            chromecastError.value = "Could not resolve audio stream for ${receiver.name}."
+                            return@launch
+                        }
+                        castToReceiver(
+                            receiverId = receiver.id,
+                            key = pending.entryKey,
+                            preferMode = "auto",
+                            startPositionMs = pending.startPositionMs,
+                            streamUrl = resolvedUrl,
+                            title = MusicCastEncoding.musicCastTitle(pending.title, pending.artist),
+                            id = MusicCastEncoding.musicCastId(pending.id, pending.entryKey),
+                            size = pending.size,
+                            isAudio = true,
+                        )
+                    } finally {
+                        chromecastBusy.value = false
+                        chromecastStatusText.value = null
+                    }
+                }
+                return
+            }
             castToReceiver(
                 receiverId = receiver.id,
                 key = pending.entryKey,
                 preferMode = "auto",
                 startPositionMs = pending.startPositionMs,
                 streamUrl = pending.streamUrl,
-                title = pending.title,
-                id = pending.id,
+                title = if (pending.isAudio) MusicCastEncoding.musicCastTitle(pending.title, pending.artist) else pending.title,
+                id = if (pending.isAudio) MusicCastEncoding.musicCastId(pending.id, pending.entryKey) else pending.id,
                 size = pending.size,
+                isAudio = pending.isAudio,
             )
         } else {
             showTvsDialog.value = false
@@ -4838,6 +5044,19 @@ class AppModel(private val app: Application) {
         val pending = pendingCast.value ?: return
         pendingCast.value = null
         showTvsDialog.value = false
+        if (pending.musicTrack != null) {
+            val cur = music.state.value
+            if (cur.currentTrack?.key == pending.musicTrack.key) {
+                if (!cur.playing) music.play()
+            } else {
+                music.playTrackList(
+                    items = listOf(pending.musicTrack),
+                    startIndex = 0,
+                    sourceLabel = pending.album.ifBlank { pending.musicTrack.title },
+                )
+            }
+            return
+        }
         val entry = entries.value.firstOrNull { it.key == pending.entryKey }
             ?: pending.entry
         if (entry != null) {
@@ -4865,15 +5084,46 @@ class AppModel(private val app: Application) {
 
     fun switchCastToPhone() {
         val session = cast.value.session ?: lastCastSession.value ?: return
-        val castKey = session.state.entry?.key
+        val castEntry = session.state.entry
+        val castKey = castEntry?.key
+        val castId = castEntry?.id.orEmpty()
+        val resumePos = session.state.positionMs
+        val currentMusic = music.state.value.currentTrack
+        val isMusicCast = MusicCastEncoding.isAudioId(castId) ||
+            (currentMusic != null && !castKey.isNullOrBlank() && currentMusic.key == castKey)
+        if (isMusicCast && currentMusic != null && (castKey.isNullOrBlank() || currentMusic.key == castKey)) {
+            selectedCastReceiver.value = null
+            stopCasting()
+            showTvsDialog.value = false
+            if (resumePos > 0L) music.seekTo(resumePos)
+            music.play()
+            return
+        }
         val entry = entries.value.firstOrNull { it.key == castKey }
             ?: lastCastEntry?.takeIf { castKey.isNullOrBlank() || it.key == castKey }
             ?: return
-        recordWatchProgress(entry, session.state.positionMs, session.state.durationMs)
         selectedCastReceiver.value = null
         stopCasting()
         showTvsDialog.value = false
-        openVideo(entry, startPositionMs = session.state.positionMs.takeIf { it > 0L })
+        if (MusicCastEncoding.isAudioEntry(entry)) {
+            val item = TrackItem(
+                entry = entry,
+                title = trackName(entry),
+                artist = entry.music?.artist.orEmpty(),
+                album = entry.title,
+                albumKey = "album:${entry.seriesKey.ifEmpty { entry.id }}",
+                hue = (sleeveHash(fold(entry.title)) % 360L).toInt(),
+                seed = sleeveHash(fold(entry.title)),
+                trackNo = trackNo(entry),
+                disc = entry.season,
+                track = entry.episode,
+            )
+            music.playTrackList(listOf(item), 0, item.album.ifBlank { item.title })
+            if (resumePos > 0L) music.seekTo(resumePos)
+            return
+        }
+        recordWatchProgress(entry, resumePos, session.state.durationMs)
+        openVideo(entry, startPositionMs = resumePos.takeIf { it > 0L })
     }
 
     @Volatile var inForeground: Boolean = true
@@ -5597,28 +5847,42 @@ class AppModel(private val app: Application) {
         return if (isExternal) raw else ""
     }
 
-    private fun pendingCastForEntry(entry: Entry, startPositionMs: Long): PendingCast =
-        PendingCast(
+    private fun pendingCastForEntry(entry: Entry, startPositionMs: Long): PendingCast {
+        val isAudio = MusicCastEncoding.isAudioEntry(entry)
+        val artist = entry.music?.artist.orEmpty()
+        val displayTitle = if (isAudio) {
+            MusicCastEncoding.musicCastTitle(trackName(entry), artist)
+        } else {
+            entry.title
+        }
+        return PendingCast(
             entryKey = entry.key,
-            title = entry.title,
+            title = displayTitle,
             startPositionMs = startPositionMs,
             streamUrl = castStreamUrlForEntry(entry),
-            id = entry.id,
+            id = if (isAudio) MusicCastEncoding.musicCastId(entry.id, entry.key) else entry.id,
             size = entry.size,
             entry = entry,
+            isAudio = isAudio,
+            artist = artist,
+            album = if (isAudio) entry.title else "",
         )
+    }
 
     private fun castEntryToReceiver(receiverId: String, entry: Entry, startPositionMs: Long) {
         lastCastEntry = entry
+        val isAudio = MusicCastEncoding.isAudioEntry(entry)
+        val artist = entry.music?.artist.orEmpty()
         castToReceiver(
             receiverId = receiverId,
             key = entry.key,
             preferMode = "auto",
             startPositionMs = startPositionMs,
             streamUrl = castStreamUrlForEntry(entry),
-            title = entry.title,
-            id = entry.id,
+            title = if (isAudio) MusicCastEncoding.musicCastTitle(trackName(entry), artist) else entry.title,
+            id = if (isAudio) MusicCastEncoding.musicCastId(entry.id, entry.key) else entry.id,
             size = entry.size,
+            isAudio = isAudio,
         )
     }
 
@@ -5745,6 +6009,7 @@ class AppModel(private val app: Application) {
         title: String = "",
         id: String = "",
         size: Long = 0L,
+        isAudio: Boolean = false,
     ) {
         castReconnectJob?.cancel()
         castReconnectJob = null
@@ -5762,19 +6027,28 @@ class AppModel(private val app: Application) {
                     id = id,
                     size = size,
                 )
-                pauseOnLoadUntilMs = System.currentTimeMillis() + 6_000L
-                pauseOnLoadSent = false
+                if (!isAudio) {
+                    pauseOnLoadUntilMs = System.currentTimeMillis() + 6_000L
+                    pauseOnLoadSent = false
+                } else {
+                    pauseOnLoadUntilMs = 0L
+                    pauseOnLoadSent = false
+                }
                 result.receivers.firstOrNull { it.id == receiverId }?.let { selectedCastReceiver.value = it }
                 handleCastStatusUpdate(result)
                 pendingCast.value = null
                 showMusicPlayer.value = false
                 showTvsDialog.value = true
-                if (activeVideo.value != null || screen.value is Screen.Play) closeVideo()
-                if (musicState.value.playing || musicState.value.buffering) music.pause()
-                if (!pauseOnLoadSent) {
-                    runCatching { worker.castControl(JSONObject().put("action", "pause")) }
-                        .getOrNull()
-                        ?.let { handleCastStatusUpdate(it) }
+                if (isAudio) {
+                    music.pause()
+                } else {
+                    if (activeVideo.value != null || screen.value is Screen.Play) closeVideo()
+                    if (musicState.value.playing || musicState.value.buffering) music.pause()
+                    if (!pauseOnLoadSent) {
+                        runCatching { worker.castControl(JSONObject().put("action", "pause")) }
+                            .getOrNull()
+                            ?.let { handleCastStatusUpdate(it) }
+                    }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e

@@ -1,19 +1,22 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import b4a from 'b4a'
 import c from 'compact-encoding'
 import Corestore from 'corestore'
 import Hyperblobs from 'hyperblobs'
 import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
-import {
-  MEDIA_CHUNK_BYTES,
-  blobSpecEncoding,
-  createMediaSessionManager,
-  sniffMediaFormat
-} from '../src/media-session.js'
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url))
+
+async function loadMediaSession() {
+  const modPath = join(ROOT, 'src/media-session.js')
+  assert.ok(existsSync(modPath), 'expected src/media-session.js to exist')
+  return import(pathToFileURL(modPath).href)
+}
 
 function makeMkvPayload(size) {
   const buf = b4a.alloc(size)
@@ -26,7 +29,7 @@ function makeMkvPayload(size) {
   return buf
 }
 
-async function createSeededBlob(t, size = 1_400_000) {
+async function createSeededBlob(t, blobSpecEncoding, size = 1_400_000) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-media-session-'))
   const store = new Corestore(dir)
   t.after(async () => {
@@ -44,7 +47,8 @@ async function createSeededBlob(t, size = 1_400_000) {
   return { store, core, hex, blob, blobSpec, payload }
 }
 
-test('sniffMediaFormat detects Matroska and builds clean suggested filenames', () => {
+test('sniffMediaFormat detects Matroska and builds clean suggested filenames', async () => {
+  const { sniffMediaFormat } = await loadMediaSession()
   const mkv = makeMkvPayload(256)
   const res = sniffMediaFormat(mkv, 'Movie: Part 1 / Cut')
   assert.equal(res.ext, 'mkv')
@@ -53,7 +57,9 @@ test('sniffMediaFormat detects Matroska and builds clean suggested filenames', (
 })
 
 test('media session opens P2P blob, tracks streamingHexes, streams 60 KiB chunks, and cleans up on close', async (t) => {
-  const { store, hex, blobSpec, payload } = await createSeededBlob(t, 1_200_000)
+  const { MEDIA_CHUNK_BYTES, blobSpecEncoding, createMediaSessionManager } =
+    await loadMediaSession()
+  const { store, hex, blobSpec, payload } = await createSeededBlob(t, blobSpecEncoding, 1_200_000)
 
   const mgr = createMediaSessionManager({
     getStore: () => store.session(),
@@ -107,7 +113,9 @@ test('media session opens P2P blob, tracks streamingHexes, streams 60 KiB chunks
 })
 
 test('media session honors AbortSignal mid-stream and supports findEntry + probe + abortAll filters', async (t) => {
-  const { store, hex, blob, payload } = await createSeededBlob(t, 1_500_000)
+  const { MEDIA_CHUNK_BYTES, blobSpecEncoding, createMediaSessionManager } =
+    await loadMediaSession()
+  const { store, hex, blob, payload } = await createSeededBlob(t, blobSpecEncoding, 1_500_000)
 
   const mgr = createMediaSessionManager({
     getStore: () => store.session(),

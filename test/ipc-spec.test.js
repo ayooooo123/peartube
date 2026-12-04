@@ -1,16 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import b4a from 'b4a'
 import c from 'compact-encoding'
-import { getEncoding } from '../spec/ipc-schema/index.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 
 function readText(relPath) {
-  return readFileSync(join(ROOT, relPath), 'utf8')
+  const full = join(ROOT, relPath)
+  assert.ok(existsSync(full), `expected ${relPath} to exist`)
+  return readFileSync(full, 'utf8')
 }
 
 test('JS and Swift generated IPC schema and HRPC specs are byte-identical', () => {
@@ -49,7 +50,10 @@ test('HRPC spec pins expected command IDs and raw wire-identical streaming respo
   }
 })
 
-test('all canonical cross-language vectors in spec/ipc-fixtures.json round-trip byte-identically', () => {
+test('all canonical cross-language vectors in spec/ipc-fixtures.json round-trip byte-identically', async () => {
+  const schemaPath = join(ROOT, 'spec/ipc-schema/index.js')
+  assert.ok(existsSync(schemaPath), 'expected spec/ipc-schema/index.js to exist')
+  const { getEncoding } = await import(pathToFileURL(schemaPath).href)
   const fixtures = JSON.parse(readText('spec/ipc-fixtures.json'))
   assert.ok(fixtures.vectors.length >= 10)
 

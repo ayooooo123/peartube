@@ -1,20 +1,25 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import b4a from 'b4a'
 import c from 'compact-encoding'
 import Corestore from 'corestore'
 import Hyperblobs from 'hyperblobs'
 import { Duplex } from 'streamx'
-import HRPC from '../spec/ipc-hrpc/index.js'
 import { createNode } from '../src/index.js'
-import { openPeerApi, VIRTUAL_IPC_API_URL } from '../src/peer-api.js'
+import * as peerApiMod from '../src/peer-api.js'
 import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
-import { blobSpecEncoding, createMediaSessionManager } from '../src/media-session.js'
-import { createPeerCommands } from '../src/peer-commands.js'
-import { createProtocolBridge, isBinaryRpcHeader } from '../worklet/hrpc-server.js'
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url))
+
+async function loadModule(relPath) {
+  const full = join(ROOT, relPath)
+  assert.ok(existsSync(full), `expected ${relPath} to exist`)
+  return import(pathToFileURL(full).href)
+}
 
 function createPipePair() {
   let a = null
@@ -42,7 +47,8 @@ function createPipePair() {
   return [a, b]
 }
 
-test('isBinaryRpcHeader distinguishes bare-rpc framing from NDJSON text', () => {
+test('isBinaryRpcHeader distinguishes bare-rpc framing from NDJSON text', async () => {
+  const { isBinaryRpcHeader } = await loadModule('worklet/hrpc-server.js')
   const rpcHdr = b4a.from([0x10, 0x00, 0x00, 0x00])
   const jsonHdr = b4a.from('{"id":1}')
   assert.equal(isBinaryRpcHeader(rpcHdr), true)
@@ -51,6 +57,10 @@ test('isBinaryRpcHeader distinguishes bare-rpc framing from NDJSON text', () => 
 })
 
 test('protocol bridge auto-detects HRPC and serves all 8 commands including streaming cancel', async (t) => {
+  const { default: HRPC } = await loadModule('spec/ipc-hrpc/index.js')
+  const { blobSpecEncoding, createMediaSessionManager } = await loadModule('src/media-session.js')
+  const { createPeerCommands } = await loadModule('src/peer-commands.js')
+  const { createProtocolBridge } = await loadModule('worklet/hrpc-server.js')
   const dir = mkdtempSync(join(tmpdir(), 'peartube-worker-hrpc-'))
   const store = new Corestore(dir)
   t.after(async () => {
@@ -206,6 +216,7 @@ test('protocol bridge auto-detects HRPC and serves all 8 commands including stre
 })
 
 test('protocol bridge preserves legacy NDJSON mode for unmigrated hosts', async () => {
+  const { createProtocolBridge } = await loadModule('worklet/hrpc-server.js')
   const [clientEnd, serverEnd] = createPipePair()
   const hostEvents = []
   const bridge = createProtocolBridge(serverEnd, {
@@ -242,6 +253,7 @@ test('protocol bridge preserves legacy NDJSON mode for unmigrated hosts', async 
 })
 
 test('peerCommands lazily invokes ensureHttpBridge only for proxy stream paths and chromecast.play', async () => {
+  const { createPeerCommands } = await loadModule('src/peer-commands.js')
   let bridgeCalls = []
   const peerState = {
     settings: { view: () => ({ cacheMaxGb: 4 }) },
@@ -278,7 +290,10 @@ test('peerCommands lazily invokes ensureHttpBridge only for proxy stream paths a
   assert.equal(bridgeCalls.length, 1)
   assert.deepEqual(bridgeCalls[0], { bindAll: false, needBlobServer: false })
   assert.equal(watched.streamUrl, 'http://127.0.0.1:49999/v1/discover/stream/tok123')
-  assert.equal(watched.qualities[0].streamUrl, 'http://127.0.0.1:49999/v1/discover/stream/tok123-1080')
+  assert.equal(
+    watched.qualities[0].streamUrl,
+    'http://127.0.0.1:49999/v1/discover/stream/tok123-1080'
+  )
 
   // external.resolve qualifies /v1/external/stream/*.
   const resolved = await commands.dispatchControl('external.resolve', { candidateId: 'c1' })
@@ -295,6 +310,8 @@ test('peerCommands lazily invokes ensureHttpBridge only for proxy stream paths a
 })
 
 test('createNode(streamServer: false) + openPeerApi(listen: false) binds zero TCP ports until ensureHttpBridge', async (t) => {
+  const { openPeerApi, VIRTUAL_IPC_API_URL } = peerApiMod
+  assert.ok(VIRTUAL_IPC_API_URL, 'expected VIRTUAL_IPC_API_URL export')
   const dir = mkdtempSync(join(tmpdir(), 'peartube-zero-ports-'))
   const node = await createNode({
     storage: dir,

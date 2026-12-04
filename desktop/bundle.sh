@@ -72,12 +72,15 @@ else
 fi
 
 # Panic messages name source files; write this machine's home directory as ~.
-# Pass --target so CARGO_ENCODED_RUSTFLAGS applies only to the target binary and
-# never strips symbols from host proc-macro dylibs. Match LSMinimumSystemVersion (13.0).
-export MACOSX_DEPLOYMENT_TARGET=13.0
-triple="$(uname -m)-apple-darwin"
+# Pass --target (normalizing macOS arm64 -> Rust aarch64) so CARGO_ENCODED_RUSTFLAGS
+# applies only to the target binary and never strips symbols from host proc-macro
+# dylibs. Set the macOS 13.0 floor via -mmacosx-version-min on the target link instead
+# of exporting MACOSX_DEPLOYMENT_TARGET, which causes Xcode's strip on host proc-macro
+# dylibs with chained fixups to emit a misaligned LINKEDIT string pool.
+arch=$(uname -m | sed 's/^arm64$/aarch64/')
+triple="$arch-apple-darwin"
 us=$(printf '\037')
-rustflags="-C${us}llvm-args=-vectorize-loops${us}-C${us}llvm-args=-vectorize-slp${us}-C${us}force-unwind-tables=no${us}-C${us}link-arg=-Wl,-dead_strip,-x${us}--remap-path-prefix=$HOME=~"
+rustflags="-C${us}llvm-args=-vectorize-loops${us}-C${us}llvm-args=-vectorize-slp${us}-C${us}force-unwind-tables=no${us}-C${us}link-arg=-Wl,-dead_strip,-x${us}-C${us}link-arg=-mmacosx-version-min=13.0${us}--remap-path-prefix=$HOME/.cargo/git/checkouts/=${us}--remap-path-prefix=$HOME/.cargo/registry/src/=${us}--remap-path-prefix=$HOME=~"
 rust_static=0
 [ "$engine" = "rust" ] && [ -n "$static_stack" ] && rust_static=1
 
@@ -91,30 +94,36 @@ if [ "$engine" = "rust" ]; then
   if [ "$nightly_size" = "1" ]; then
     rustflags="$rustflags${us}-Z${us}unstable-options${us}-C${us}panic=immediate-abort${us}-Z${us}location-detail=none"
     if [ "$rust_static" = "1" ]; then
-      PEARTUBE_DESKTOP_DIR="$PWD" CARGO_ENCODED_RUSTFLAGS="$rustflags" \
+      env -u MACOSX_DEPLOYMENT_TARGET PEARTUBE_DESKTOP_DIR="$PWD" CARGO_ENCODED_RUSTFLAGS="$rustflags" \
         cargo +nightly build --release --manifest-path "$manifest" --target-dir "$PWD/target/static" \
         --target "$triple" --bin "$exe" --no-default-features --features engine-rust-static \
         -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size \
         --config 'profile.release.build-override.opt-level=0' \
         --config 'profile.release.build-override.strip="none"'
     else
-      CARGO_ENCODED_RUSTFLAGS="$rustflags" \
+      env -u MACOSX_DEPLOYMENT_TARGET CARGO_ENCODED_RUSTFLAGS="$rustflags" \
         cargo +nightly build --release --target "$triple" --bin "$exe" --no-default-features --features engine-rust \
         -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size \
         --config 'profile.release.build-override.opt-level=0' \
         --config 'profile.release.build-override.strip="none"'
     fi
   elif [ "$rust_static" = "1" ]; then
-    PEARTUBE_DESKTOP_DIR="$PWD" CARGO_ENCODED_RUSTFLAGS="$rustflags" \
+    env -u MACOSX_DEPLOYMENT_TARGET PEARTUBE_DESKTOP_DIR="$PWD" CARGO_ENCODED_RUSTFLAGS="$rustflags" \
       cargo build --release --manifest-path "$manifest" --target-dir "$PWD/target/static" \
       --target "$triple" --bin "$exe" --no-default-features --features engine-rust-static \
       --config 'profile.release.build-override.opt-level=0' \
       --config 'profile.release.build-override.strip="none"'
   else
-    CARGO_ENCODED_RUSTFLAGS="$rustflags" cargo build --release --target "$triple" --bin "$exe" --no-default-features --features engine-rust
+    env -u MACOSX_DEPLOYMENT_TARGET CARGO_ENCODED_RUSTFLAGS="$rustflags" \
+      cargo build --release --target "$triple" --bin "$exe" --no-default-features --features engine-rust \
+      --config 'profile.release.build-override.opt-level=0' \
+      --config 'profile.release.build-override.strip="none"'
   fi
 else
-  CARGO_ENCODED_RUSTFLAGS="$rustflags" cargo build --release --target "$triple" --bin "$exe"
+  env -u MACOSX_DEPLOYMENT_TARGET CARGO_ENCODED_RUSTFLAGS="$rustflags" \
+    cargo build --release --target "$triple" --bin "$exe" \
+    --config 'profile.release.build-override.opt-level=0' \
+    --config 'profile.release.build-override.strip="none"'
 fi
 
 stage="target/release/bundle-$engine"

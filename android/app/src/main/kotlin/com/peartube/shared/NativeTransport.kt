@@ -74,7 +74,7 @@ class NativeTransport(private val config: JSONObject = JSONObject()) : EngineTra
             check(handle != 0L) { "the engine did not start" }
             this.handle = handle
             started.complete(true)
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             started.complete(false)
             throw e
         }
@@ -94,7 +94,7 @@ class NativeTransport(private val config: JSONObject = JSONObject()) : EngineTra
             check(handle != 0L) { "the engine did not start" }
             this.handle = handle
             started.complete(true)
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             started.complete(false)
             throw e
         }

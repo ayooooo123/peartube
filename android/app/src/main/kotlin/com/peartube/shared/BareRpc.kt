@@ -330,7 +330,7 @@ class BareRpcSession(
                     pendingStreams.remove(id)?.pushError(err)
                 }
             }
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             fail("Malformed bare-rpc frame: ${e.message ?: e}")
         }
     }

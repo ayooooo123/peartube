@@ -5390,9 +5390,9 @@ class AppModel(private val app: Application) {
                             }
                             out.flush()
                         } ?: error("Cannot open Downloads output stream")
-                    } catch (t: Throwable) {
+                    } catch (e: Exception) {
                         stream.cancel()
-                        throw t
+                        throw e
                     }
                     if (expectedTotal > 0L && written != expectedTotal) {
                         error("Incomplete download ($written of $expectedTotal bytes)")

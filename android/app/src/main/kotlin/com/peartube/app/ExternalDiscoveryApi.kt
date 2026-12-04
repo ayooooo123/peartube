@@ -1008,7 +1008,8 @@ object ExternalDiscoveryApi {
     }
 
     private fun resolveLocalArtUrl(rawPath: String?, hashFallback: String = ""): String {
-        val base = localApiBaseUrl ?: return ""
+        val base = localApiBaseUrl
+            ?: if (ActiveEngineBridge.current()?.isBinaryRpc == true) "http://peartube.ipc" else return ""
         val path = rawPath?.trim().orEmpty().ifBlank {
             if (hashFallback.length == 64) "/v1/art/$hashFallback" else ""
         }
@@ -3825,7 +3826,7 @@ object ExternalDiscoveryApi {
         }
 
         val failedAt = albumArtNegativeCache[key]
-        if (failedAt != null && System.currentTimeMillis() - failedAt < 10 * 60_000L) {
+        if (failedAt != null && System.currentTimeMillis() - failedAt < 30_000L) {
             return@withContext null
         }
 
@@ -3835,7 +3836,7 @@ object ExternalDiscoveryApi {
         if (term.length < 2) return@withContext null
 
         // Step 1: Check local P2P metadata search for album artwork first
-        if (localApiBaseUrl != null) {
+        if (localApiBaseUrl != null || ActiveEngineBridge.current()?.isBinaryRpc == true) {
             val hits = localMetaClient.searchMeta(kind = "album", query = term, limit = 6)
             val targetAlbum = fold(cleanAlbum)
             val targetArtist = fold(cleanArtist)

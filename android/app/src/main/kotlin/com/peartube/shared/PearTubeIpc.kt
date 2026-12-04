@@ -500,7 +500,7 @@ class IpcByteSource(
             ensureHandle()
         } catch (_: CancellationException) {
             return -2
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             return -1
         } ?: return if (cancelled.get()) -2 else -1
 
@@ -539,7 +539,7 @@ class IpcByteSource(
             return -2
         } catch (_: BareRpcRemoteException) {
             return if (cancelled.get()) -2 else if (filled > 0) filled else -1
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             return if (cancelled.get()) -2 else if (filled > 0) filled else -1
         } finally {
             activeStream = null

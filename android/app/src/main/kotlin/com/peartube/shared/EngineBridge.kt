@@ -94,7 +94,7 @@ class EngineBridge(
                     throw e
                 } catch (e: EngineClosedException) {
                     fail(failure ?: stoppedMessage)
-                } catch (e: Throwable) {
+                } catch (e: Exception) {
                     fail(e.message ?: stoppedMessage)
                 }
             }
@@ -177,7 +177,9 @@ class EngineBridge(
         return try {
             val replyBytes = session.request(PearTubeIpcCommands.MEDIA_CLOSE, MediaCloseReq(handle).encode())
             OkRes.decode(replyBytes).ok
-        } catch (_: Throwable) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             false
         }
     }

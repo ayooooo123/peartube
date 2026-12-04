@@ -34,6 +34,7 @@ import com.peartube.app.LoopbackApi
 import com.peartube.app.MusicMeta
 import com.peartube.app.PairStatus
 import com.peartube.app.PendingLocalMigration
+import com.peartube.app.PlaybackFailureKind
 import com.peartube.app.Settings
 import com.peartube.app.SourceSpec
 import com.peartube.app.Status
@@ -43,6 +44,7 @@ import com.peartube.app.VaultStatus
 import com.peartube.app.VideoChapter
 import com.peartube.app.VideoQualityOption
 import com.peartube.app.WatchProgress
+import com.peartube.app.classifyPlaybackError
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.IpcByteSource
 import com.peartube.shared.isP2PMediaTarget
@@ -195,6 +197,7 @@ data class ActiveExternalPlayback(
     val season: Int? = null,
     val episode: Int? = null,
     val currentCandidateId: String = "",
+    val currentSizeBytes: Long = 0L,
     val fallbackCandidates: List<ExternalCandidate> = emptyList(),
     val triedCandidateIds: Set<String> = emptySet(),
     val searchedForFallbacks: Boolean = false,
@@ -4225,6 +4228,7 @@ class TvModel(
         }
 
         val effectiveError = if (manualRetry) "Manual connection retry" else errorText
+        val isBufferingStall = !manualRetry && classifyPlaybackError(effectiveError) == PlaybackFailureKind.BufferingStall
         playbackRecoveryJob = scope.launch {
             try {
                 var exhausted = false
@@ -4241,6 +4245,8 @@ class TvModel(
                         searchedForFallbacks = ext?.searchedForFallbacks ?: true,
                         hasSearchTarget = ext?.hasSearchTarget ?: false,
                         maxFallbackStreams = TV_MAX_STREAM_FALLBACK_CANDIDATES,
+                        stalledProvider = if (isBufferingStall) ext?.provider.orEmpty() else "",
+                        stalledSizeBytes = if (isBufferingStall) ext?.currentSizeBytes ?: 0L else 0L,
                     )
                     when (action) {
                         is StreamRecoveryAction.RetryCurrent -> {
@@ -4316,11 +4322,18 @@ class TvModel(
                             val nextCand = action.candidate
                             _playbackRecovery.value = TvPlaybackRecoveryState(
                                 active = true,
-                                statusText = "Switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…",
+                                statusText = if (isBufferingStall) {
+                                    "Stream buffering — switching to a faster source (${action.fallbackIndex}/${action.maxFallbacks})…"
+                                } else {
+                                    "Switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…"
+                                },
                             )
                             val updatedTried = ext.triedCandidateIds + nextCand.id
                             val remaining = ext.fallbackCandidates.filterNot { it.id == nextCand.id }
-                            val resolved = loopbackApi.resolveExternalCandidate(nextCand.id)
+                            val resolved = loopbackApi.resolveExternalCandidate(
+                                candidateId = nextCand.id,
+                                avoidProvider = if (isBufferingStall) ext.provider else "",
+                            )
                             if (_activePlayback.value?.sessionId != sessionId) return@launch
                             val playResult = resolved.getOrNull()
                             if (playResult != null && (playResult.isPearTube || playResult.playbackUrl.isNotBlank())) {
@@ -4328,7 +4341,11 @@ class TvModel(
                                 val providerLabel = DebridProviderType.labelFor(
                                     playResult.provider.ifBlank { nextCand.indexers.firstOrNull().orEmpty().ifBlank { "external" } },
                                 )
-                                _notice.value = "Switched to alternate stream ($providerLabel)."
+                                _notice.value = if (isBufferingStall) {
+                                    "Switched to faster stream ($providerLabel)."
+                                } else {
+                                    "Switched to alternate stream ($providerLabel)."
+                                }
                                 launchExternalPlayResult(
                                     result = playResult,
                                     fallbackId = ext.id,
@@ -4365,11 +4382,17 @@ class TvModel(
                 }
                 if (_activePlayback.value?.sessionId == sessionId) {
                     _playbackRecovery.value = TvPlaybackRecoveryState(active = false, statusText = "", exhausted = true)
+                    if (isBufferingStall) {
+                        _notice.value = "No faster alternate source available; continuing current stream."
+                    }
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 if (_activePlayback.value?.sessionId == sessionId) {
                     _playbackRecovery.value = TvPlaybackRecoveryState(active = false, statusText = "", exhausted = true)
+                    if (isBufferingStall) {
+                        _notice.value = "No faster alternate source available; continuing current stream."
+                    }
                 }
             }
         }
@@ -4487,6 +4510,7 @@ class TvModel(
             season = effSeason,
             episode = effEpisode,
             currentCandidateId = currentCandId,
+            currentSizeBytes = result.sizeBytes.takeIf { it > 0L } ?: result.candidate?.sizeBytes ?: 0L,
             fallbackCandidates = fallbackPool,
             triedCandidateIds = allTried,
             searchedForFallbacks = searchedForFallbacks,

@@ -946,6 +946,7 @@ data class ActiveExternalPlayback(
     val season: Int? = null,
     val episode: Int? = null,
     val currentCandidateId: String = "",
+    val currentSizeBytes: Long = 0L,
     val fallbackCandidates: List<ExternalCandidate> = emptyList(),
     val triedCandidateIds: Set<String> = emptySet(),
     val searchedForFallbacks: Boolean = false,
@@ -9917,6 +9918,7 @@ class AppModel(private val app: Application) {
         }
 
         val effectiveError = if (manualRetry) "Manual connection retry" else errorText
+        val isBufferingStall = !manualRetry && classifyPlaybackError(effectiveError) == PlaybackFailureKind.BufferingStall
         videoRecoveryJob = scope.launch {
             try {
                 var exhausted = false
@@ -9932,6 +9934,8 @@ class AppModel(private val app: Application) {
                         triedCandidateIds = ext?.triedCandidateIds.orEmpty(),
                         searchedForFallbacks = ext?.searchedForFallbacks ?: true,
                         hasSearchTarget = ext?.hasSearchTarget ?: false,
+                        stalledProvider = if (isBufferingStall) ext?.provider.orEmpty() else "",
+                        stalledSizeBytes = if (isBufferingStall) ext?.currentSizeBytes ?: 0L else 0L,
                     )
                     when (action) {
                         is StreamRecoveryAction.RetryCurrent -> {
@@ -10003,11 +10007,18 @@ class AppModel(private val app: Application) {
                             val nextCand = action.candidate
                             videoRecovery.value = VideoRecoveryState(
                                 active = true,
-                                statusText = "Switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…",
+                                statusText = if (isBufferingStall) {
+                                    "Stream buffering — switching to a faster source (${action.fallbackIndex}/${action.maxFallbacks})…"
+                                } else {
+                                    "Switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…"
+                                },
                             )
                             val updatedTried = ext.triedCandidateIds + nextCand.id
                             val remaining = ext.fallbackCandidates.filterNot { it.id == nextCand.id }
-                            val resolved = loopbackApi.resolveExternalCandidate(nextCand.id)
+                            val resolved = loopbackApi.resolveExternalCandidate(
+                                candidateId = nextCand.id,
+                                avoidProvider = if (isBufferingStall) ext.provider else "",
+                            )
                             if (activeVideo.value?.playbackId != playbackId) return@launch
                             val playResult = resolved.getOrNull()
                             if (playResult != null && (playResult.isPearTube || playResult.playbackUrl.isNotBlank())) {
@@ -10015,7 +10026,11 @@ class AppModel(private val app: Application) {
                                 val providerLabel = DebridProviderType.labelFor(
                                     playResult.provider.ifBlank { nextCand.indexers.firstOrNull().orEmpty().ifBlank { "external" } },
                                 )
-                                notice.value = "Switched to alternate stream ($providerLabel)."
+                                notice.value = if (isBufferingStall) {
+                                    "Switched to faster stream ($providerLabel)."
+                                } else {
+                                    "Switched to alternate stream ($providerLabel)."
+                                }
                                 launchExternalPlayResult(
                                     result = playResult,
                                     fallbackId = ext.id,
@@ -10052,11 +10067,17 @@ class AppModel(private val app: Application) {
                 }
                 if (activeVideo.value?.playbackId == playbackId) {
                     videoRecovery.value = VideoRecoveryState(active = false, statusText = "", exhausted = true)
+                    if (isBufferingStall) {
+                        notice.value = "No faster alternate source available; continuing current stream."
+                    }
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 if (activeVideo.value?.playbackId == playbackId) {
                     videoRecovery.value = VideoRecoveryState(active = false, statusText = "", exhausted = true)
+                    if (isBufferingStall) {
+                        notice.value = "No faster alternate source available; continuing current stream."
+                    }
                 }
             }
         }
@@ -10150,6 +10171,7 @@ class AppModel(private val app: Application) {
             season = season,
             episode = episode,
             currentCandidateId = currentCandId,
+            currentSizeBytes = result.sizeBytes.takeIf { it > 0L } ?: result.candidate?.sizeBytes ?: 0L,
             fallbackCandidates = fallbackPool,
             triedCandidateIds = allTried,
             searchedForFallbacks = searchedForFallbacks,

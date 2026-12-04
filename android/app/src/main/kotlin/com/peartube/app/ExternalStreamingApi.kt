@@ -1200,16 +1200,24 @@ data class ExternalRefreshResult(
     }
 }
 
-suspend fun LoopbackApi.resolveExternalCandidate(candidateId: String): Result<ExternalPlayResult> {
+suspend fun LoopbackApi.resolveExternalCandidate(
+    candidateId: String,
+    avoidProvider: String = "",
+): Result<ExternalPlayResult> {
     val cleanId = candidateId.trim()
     if (cleanId.isEmpty()) {
         return Result.failure(LoopbackApiException("Candidate id is required."))
     }
     val base = baseUrl()
+    val body = JSONObject().put("candidateId", cleanId)
+    val cleanAvoid = avoidProvider.trim()
+    if (cleanAvoid.isNotEmpty()) {
+        body.put("avoidProvider", cleanAvoid)
+    }
     return requestJson(
         method = "POST",
         path = "/v1/external/resolve",
-        body = JSONObject().put("candidateId", cleanId),
+        body = body,
         readTimeoutMs = 30_000,
     ).mapCatching { ExternalPlayResult.from(it, base) }
 }

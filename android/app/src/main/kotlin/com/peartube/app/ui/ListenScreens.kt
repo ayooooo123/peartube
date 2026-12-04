@@ -272,7 +272,13 @@ fun ListenScreen(
     val musicMood by model.musicDiscoverMood.collectAsState()
     val musicDiscover by model.musicDiscoverData.collectAsState()
     val musicDiscoverLoading by model.musicDiscoverLoading.collectAsState()
+    val globalRadioLoading by model.globalRadioLoading.collectAsState()
+    val globalRadioSubtitle by model.globalRadioSubtitle.collectAsState()
     val haptics = LocalHapticFeedback.current
+
+    LaunchedEffect(likedSongs.size, recentSongs.size, favoriteArtists.size, catalog.allTracks.size) {
+        model.refreshGlobalRadioSubtitle()
+    }
 
     LaunchedEffect(settings.privateRouting, musicDiscover) {
         if (!settings.privateRouting && musicDiscover == null && !musicDiscoverLoading) {
@@ -345,11 +351,49 @@ fun ListenScreen(
 
         when (tab) {
             ListenTab.ForYou -> {
+                val savedTrackCount = remember(catalog.allTracks) { catalog.allTracks.count { isSaved(it.entry) } }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(top = 4.dp, bottom = bottomPadding),
-                    verticalArrangement = Arrangement.spacedBy(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
+                    item(key = "listen-global-radio-hero") {
+                        GlobalRadioHeroCard(
+                            musicState = musicState,
+                            subtitle = globalRadioSubtitle,
+                            loading = globalRadioLoading,
+                            privateRouting = settings.privateRouting,
+                            onPlayRadio = { model.startGlobalRadio(freshMix = true) },
+                            onShuffleFreshMix = { model.startGlobalRadio(freshMix = true) },
+                            onTogglePlayPause = { model.music.togglePlayPause() },
+                            modifier = Modifier.padding(horizontal = edgePad),
+                        )
+                    }
+
+                    item(key = "listen-fast-launch") {
+                        MusicFastLaunchStrip(
+                            musicState = musicState,
+                            likedCount = likedSongs.size,
+                            savedTrackCount = savedTrackCount,
+                            recentSongs = recentSongs,
+                            showSearchBar = true,
+                            onSearchMusic = { model.openMusicSearch() },
+                            onResumeMusic = { model.music.play() },
+                            onShuffleLiked = { model.shuffleLikedMusic() },
+                            onPlaySaved = { model.playSavedLibraryMusic(shuffle = true) },
+                            onReplayRecent = {
+                                if (recentSongs.isNotEmpty()) {
+                                    model.playSavedSongsList(
+                                        songs = recentSongs.take(12),
+                                        startIndex = 0,
+                                        sourceLabel = "Listen Again",
+                                        shuffleOn = false,
+                                    )
+                                }
+                            },
+                        )
+                    }
+
                     item(key = "listen-liked-hero") {
                         LikedSongsQuickHeroCard(
                             count = likedSongs.size,

@@ -92,6 +92,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.withResumed
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -159,17 +162,22 @@ fun App(model: AppModel, player: PlayerHost) {
         NavbarLabState.pendulumOnRight = savedPendulumRight
     }
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val activeTransferCount = remember(acquireJobs, downloads) {
         acquireJobs.count { it.isActive } + downloads.size
     }
     val vaultLockedGate = vaultStatus.configured && vaultStatus.locked
 
-    LaunchedEffect(vaultLockedGate, autoUnlockRequested) {
+    LaunchedEffect(vaultLockedGate, autoUnlockRequested, lifecycleOwner) {
         if (vaultLockedGate && autoUnlockRequested && !vaultBusy) {
-            model.consumeAutoUnlockRequest()
-            val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
-            if (activity != null) {
-                model.unlockVaultWithBiometrics(activity)
+            lifecycleOwner.lifecycle.withResumed {
+                if (model.vaultStatus.value.configured && model.vaultStatus.value.locked && model.autoUnlockRequested.value && !model.vaultBusy.value) {
+                    model.consumeAutoUnlockRequest()
+                    val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
+                    if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
+                        model.unlockVaultWithBiometrics(activity)
+                    }
+                }
             }
         }
     }

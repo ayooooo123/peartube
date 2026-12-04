@@ -214,4 +214,121 @@ class StreamRecoveryTest {
         assertTrue(notRefreshed.ok)
         assertFalse(notRefreshed.refreshed)
     }
+
+    @Test
+    fun bufferingStallSkipsRetriesAndPrefersDifferentProviderThenSmallerRelease() {
+        assertEquals(
+            PlaybackFailureKind.BufferingStall,
+            classifyPlaybackError("Repeated buffering stall (3 stalls in 60s)"),
+        )
+        assertEquals(
+            PlaybackFailureKind.BufferingStall,
+            classifyPlaybackError("Playback stalled while buffering (12s)"),
+        )
+
+        val torboxHuge = ExternalCandidate(
+            id = "tb-remux",
+            title = "Movie 2160p REMUX",
+            kind = "magnet",
+            sizeBytes = 42_000_000_000L,
+            cachedProviders = listOf("torbox"),
+        )
+        val torboxSmall = ExternalCandidate(
+            id = "tb-1080p",
+            title = "Movie 1080p WEB-DL",
+            kind = "magnet",
+            sizeBytes = 8_000_000_000L,
+            cachedProviders = listOf("torbox"),
+        )
+        val rd4k = ExternalCandidate(
+            id = "rd-4k",
+            title = "Movie 2160p WEB-DL",
+            kind = "magnet",
+            sizeBytes = 18_000_000_000L,
+            cachedProviders = listOf("realdebrid"),
+        )
+
+        // With another provider available, skips RetryCurrent and immediately migrates off TorBox
+        val actionDiffProvider = nextStreamRecoveryAction(
+            error = "Repeated buffering stall (3 stalls in 60s)",
+            isExternal = true,
+            retryAttempt = 0,
+            fallbackAttempt = 0,
+            fallbackCandidates = listOf(torboxHuge, torboxSmall, rd4k),
+            triedCandidateIds = setOf("tb-initial"),
+            searchedForFallbacks = true,
+            hasSearchTarget = true,
+            stalledProvider = "torbox",
+            stalledSizeBytes = 45_000_000_000L,
+        )
+        assertTrue(actionDiffProvider is StreamRecoveryAction.FallbackCandidate)
+        assertEquals("rd-4k", (actionDiffProvider as StreamRecoveryAction.FallbackCandidate).candidate.id)
+
+        // When only TorBox candidates exist, prefers the meaningfully smaller release (<=65% size)
+        val actionSmaller = nextStreamRecoveryAction(
+            error = "Playback stalled while buffering (12s)",
+            isExternal = true,
+            retryAttempt = 0,
+            fallbackAttempt = 0,
+            fallbackCandidates = listOf(torboxHuge, torboxSmall),
+            triedCandidateIds = setOf("tb-initial"),
+            searchedForFallbacks = true,
+            hasSearchTarget = true,
+            stalledProvider = "torbox",
+            stalledSizeBytes = 45_000_000_000L,
+        )
+        assertTrue(actionSmaller is StreamRecoveryAction.FallbackCandidate)
+        assertEquals("tb-1080p", (actionSmaller as StreamRecoveryAction.FallbackCandidate).candidate.id)
+    }
+
+    @Test
+    fun bufferingStallTrackerTriggersOnRepeatedRebuffersAndRespectsPauseAndSeekGrace() {
+        val tracker = BufferingStallTracker()
+
+        // Smooth playback establishes hasPlayed = true
+        assertEquals(null, tracker.onSample(1_000L, buffering = false, positionMs = 2_000L, paused = false, seeking = false, ended = false))
+
+        // Brief 500ms blip does NOT count as a rebuffer episode
+        assertEquals(null, tracker.onSample(2_000L, buffering = true, positionMs = 2_000L, paused = false, seeking = false, ended = false))
+        assertEquals(null, tracker.onSample(2_500L, buffering = false, positionMs = 2_500L, paused = false, seeking = false, ended = false))
+
+        // Seek jump activates 8s grace period so buffering right after seek is ignored
+        assertEquals(null, tracker.onSample(3_000L, buffering = true, positionMs = 60_000L, paused = false, seeking = false, ended = false))
+        assertEquals(null, tracker.onSample(5_000L, buffering = true, positionMs = 60_000L, paused = false, seeking = false, ended = false))
+        assertEquals(null, tracker.onSample(6_000L, buffering = false, positionMs = 61_000L, paused = false, seeking = false, ended = false))
+
+        // Paused buffering never triggers
+        assertEquals(null, tracker.onSample(15_000L, buffering = true, positionMs = 61_000L, paused = true, seeking = false, ended = false))
+        assertEquals(null, tracker.onSample(35_000L, buffering = true, positionMs = 61_000L, paused = true, seeking = false, ended = false))
+
+        // 3 distinct rebuffer episodes >= 1.5s within 60s trigger migration on the 3rd stall
+        assertEquals(null, tracker.onSample(40_000L, buffering = true, positionMs = 62_000L, paused = false, seeking = false, ended = false))
+        assertEquals(null, tracker.onSample(41_600L, buffering = true, positionMs = 62_000L, paused = false, seeking = false, ended = false))
+        assertEquals(null, tracker.onSample(43_000L, buffering = false, positionMs = 63_000L, paused = false, seeking = false, ended = false))
+
+        assertEquals(null, tracker.onSample(50_000L, buffering = true, positionMs = 65_000L, paused = false, seeking = false, ended = false))
+        assertEquals(null, tracker.onSample(51_600L, buffering = true, positionMs = 65_000L, paused = false, seeking = false, ended = false))
+        assertEquals(null, tracker.onSample(53_000L, buffering = false, positionMs = 66_000L, paused = false, seeking = false, ended = false))
+
+        assertEquals(null, tracker.onSample(60_000L, buffering = true, positionMs = 68_000L, paused = false, seeking = false, ended = false))
+        val reason = tracker.onSample(61_600L, buffering = true, positionMs = 68_000L, paused = false, seeking = false, ended = false)
+        assertTrue(reason != null && reason.contains("Repeated buffering"))
+        assertEquals(PlaybackFailureKind.BufferingStall, classifyPlaybackError(reason))
+    }
+
+    @Test
+    fun bufferingStallTrackerTriggersOnSustainedMidPlaybackAndStartupStalls() {
+        val midTracker = BufferingStallTracker()
+        assertEquals(null, midTracker.onSample(1_000L, buffering = false, positionMs = 5_000L, paused = false, seeking = false, ended = false))
+        assertEquals(null, midTracker.onSample(2_000L, buffering = true, positionMs = 5_000L, paused = false, seeking = false, ended = false))
+        assertEquals(null, midTracker.onSample(13_900L, buffering = true, positionMs = 5_000L, paused = false, seeking = false, ended = false))
+        val midReason = midTracker.onSample(14_000L, buffering = true, positionMs = 5_000L, paused = false, seeking = false, ended = false)
+        assertTrue(midReason != null && midReason.contains("Playback stalled"))
+
+        val startupTracker = BufferingStallTracker()
+        assertEquals(null, startupTracker.onSample(1_000L, buffering = true, positionMs = 0L, paused = false, seeking = false, ended = false))
+        assertEquals(null, startupTracker.onSample(18_900L, buffering = true, positionMs = 0L, paused = false, seeking = false, ended = false))
+        val startReason = startupTracker.onSample(19_000L, buffering = true, positionMs = 0L, paused = false, seeking = false, ended = false)
+        assertTrue(startReason != null && startReason.contains("Stream stalled"))
+    }
 }

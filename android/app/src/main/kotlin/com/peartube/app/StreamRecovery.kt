@@ -4,10 +4,18 @@ import java.util.Locale
 
 const val MAX_STREAM_CONNECTION_RETRIES = 2
 const val MAX_STREAM_FALLBACK_CANDIDATES = 3
+const val BUFFERING_STALL_MIN_EPISODE_MS = 1_500L
+const val BUFFERING_STALL_WINDOW_MS = 60_000L
+const val BUFFERING_STALL_MAX_REBUFFERS = 3
+const val BUFFERING_STALL_SUSTAINED_MS = 12_000L
+const val BUFFERING_STALL_STARTUP_MS = 18_000L
+const val BUFFERING_STALL_SEEK_GRACE_MS = 8_000L
+private const val BUFFERING_STALL_JUMP_DETECT_MS = 4_000L
 
 enum class PlaybackFailureKind {
     Connection,
     MediaFormat,
+    BufferingStall,
     Unknown,
 }
 
@@ -79,9 +87,19 @@ private val FORMAT_ERROR_HINTS = listOf(
     "codec",
 )
 
+private val BUFFERING_STALL_HINTS = listOf(
+    "repeated buffering",
+    "buffering stall",
+    "playback stalled",
+    "stream stalled",
+)
+
 fun classifyPlaybackError(error: String?): PlaybackFailureKind {
     val text = error?.trim()?.lowercase(Locale.ROOT).orEmpty()
     if (text.isEmpty()) return PlaybackFailureKind.Unknown
+    if (BUFFERING_STALL_HINTS.any { text.contains(it) }) {
+        return PlaybackFailureKind.BufferingStall
+    }
     if (CONNECTION_ERROR_HINTS.any { text.contains(it) }) {
         return PlaybackFailureKind.Connection
     }
@@ -94,11 +112,174 @@ fun classifyPlaybackError(error: String?): PlaybackFailureKind {
     return PlaybackFailureKind.Unknown
 }
 
+/**
+ * Tracks continuous and repeated buffering stalls on an active playback session so slow or
+ * throttled debrid edges (which never emit a hard socket error) automatically trigger stream
+ * migration without false-triggering during pause or seeks.
+ */
+class BufferingStallTracker(
+    private val minEpisodeMs: Long = BUFFERING_STALL_MIN_EPISODE_MS,
+    private val rollingWindowMs: Long = BUFFERING_STALL_WINDOW_MS,
+    private val maxRebuffersInWindow: Int = BUFFERING_STALL_MAX_REBUFFERS,
+    private val sustainedStallMs: Long = BUFFERING_STALL_SUSTAINED_MS,
+    private val startupStallMs: Long = BUFFERING_STALL_STARTUP_MS,
+    private val seekGraceMs: Long = BUFFERING_STALL_SEEK_GRACE_MS,
+) {
+    private var hasPlayed = false
+    private var lastPositionMs = 0L
+    private var seekGraceUntilMs = 0L
+    private var bufferingSinceMs = 0L
+    private var currentEpisodeCounted = false
+    private var triggered = false
+    private val recentRebufferTimestamps = ArrayDeque<Long>()
+
+    fun reset() {
+        hasPlayed = false
+        lastPositionMs = 0L
+        seekGraceUntilMs = 0L
+        bufferingSinceMs = 0L
+        currentEpisodeCounted = false
+        triggered = false
+        recentRebufferTimestamps.clear()
+    }
+
+    fun notifySeek(nowMs: Long) {
+        seekGraceUntilMs = maxOf(seekGraceUntilMs, nowMs + seekGraceMs)
+        bufferingSinceMs = 0L
+        currentEpisodeCounted = false
+    }
+
+    fun onSample(
+        nowMs: Long,
+        buffering: Boolean,
+        positionMs: Long,
+        paused: Boolean,
+        seeking: Boolean,
+        ended: Boolean,
+    ): String? {
+        if (triggered || ended) return null
+
+        val safePos = positionMs.coerceAtLeast(0L)
+        if (hasPlayed && kotlin.math.abs(safePos - lastPositionMs) > BUFFERING_STALL_JUMP_DETECT_MS) {
+            notifySeek(nowMs)
+        }
+        lastPositionMs = safePos
+
+        if (seeking) {
+            notifySeek(nowMs)
+            return null
+        }
+        if (paused) {
+            bufferingSinceMs = 0L
+            currentEpisodeCounted = false
+            return null
+        }
+        if (!buffering) {
+            if (safePos > 0L) {
+                hasPlayed = true
+            }
+            bufferingSinceMs = 0L
+            currentEpisodeCounted = false
+            return null
+        }
+
+        if (nowMs < seekGraceUntilMs) {
+            bufferingSinceMs = 0L
+            currentEpisodeCounted = false
+            return null
+        }
+
+        if (bufferingSinceMs == 0L) {
+            bufferingSinceMs = nowMs
+            currentEpisodeCounted = false
+        }
+        val elapsedMs = (nowMs - bufferingSinceMs).coerceAtLeast(0L)
+
+        if (hasPlayed && !currentEpisodeCounted && elapsedMs >= minEpisodeMs) {
+            currentEpisodeCounted = true
+            recentRebufferTimestamps.addLast(nowMs)
+            while (recentRebufferTimestamps.isNotEmpty() && nowMs - recentRebufferTimestamps.first() > rollingWindowMs) {
+                recentRebufferTimestamps.removeFirst()
+            }
+            if (recentRebufferTimestamps.size >= maxRebuffersInWindow) {
+                triggered = true
+                return "Repeated buffering stall (${recentRebufferTimestamps.size} stalls in ${rollingWindowMs / 1_000L}s)"
+            }
+        }
+
+        val thresholdMs = if (hasPlayed) sustainedStallMs else startupStallMs
+        if (elapsedMs >= thresholdMs) {
+            triggered = true
+            return if (hasPlayed) {
+                "Playback stalled while buffering (${elapsedMs / 1_000L}s)"
+            } else {
+                "Stream stalled waiting to start (${elapsedMs / 1_000L}s)"
+            }
+        }
+        return null
+    }
+}
+
+private fun candidateUsesDifferentProvider(
+    cand: ExternalCandidate,
+    avoidProvider: String,
+): Boolean {
+    val avoid = avoidProvider.trim().lowercase(Locale.ROOT)
+    if (avoid.isEmpty()) return false
+    if (cand.kind.equals("nzb", ignoreCase = true) && avoid != "usenet" && avoid != "nntp") {
+        return true
+    }
+    if (cand.isP2pMagnet && avoid != "torrent" && avoid != "peartube") {
+        return true
+    }
+    val cached = cand.cachedProviders
+        .map { it.trim().lowercase(Locale.ROOT) }
+        .filter { it.isNotEmpty() }
+    if (cached.any { it != avoid }) {
+        return true
+    }
+    val pt = cand.providerType.trim().lowercase(Locale.ROOT)
+    return pt.isNotEmpty() && pt != avoid
+}
+
 fun nextUntriedFallbackCandidate(
     candidates: List<ExternalCandidate>,
     triedCandidateIds: Set<String>,
-): ExternalCandidate? = candidates.firstOrNull { cand ->
-    !cand.rejected && cand.id.isNotBlank() && cand.id !in triedCandidateIds
+    preferAvoidProvider: String = "",
+    preferSmallerThanBytes: Long = 0L,
+): ExternalCandidate? {
+    val eligible = candidates.filter { cand ->
+        !cand.rejected && cand.id.isNotBlank() && cand.id !in triedCandidateIds
+    }
+    if (eligible.isEmpty()) return null
+
+    val avoid = preferAvoidProvider.trim().lowercase(Locale.ROOT)
+    if (avoid.isEmpty() && preferSmallerThanBytes <= 0L) {
+        return eligible.first()
+    }
+
+    if (avoid.isNotEmpty()) {
+        val diffProvider = eligible.filter { candidateUsesDifferentProvider(it, avoid) }
+        if (diffProvider.isNotEmpty()) {
+            if (preferSmallerThanBytes > 0L) {
+                diffProvider.firstOrNull { it.sizeBytes in 1L..preferSmallerThanBytes }?.let { return it }
+            }
+            return diffProvider.first()
+        }
+    }
+
+    if (preferSmallerThanBytes > 0L) {
+        val targetMax = (preferSmallerThanBytes * 65L) / 100L
+        if (targetMax > 0L) {
+            eligible.firstOrNull { it.sizeBytes in 1L..targetMax }?.let { return it }
+        }
+        eligible
+            .filter { it.sizeBytes in 1L until preferSmallerThanBytes }
+            .minByOrNull { it.sizeBytes }
+            ?.let { return it }
+    }
+
+    return eligible.first()
 }
 
 fun nextStreamRecoveryAction(
@@ -112,9 +293,12 @@ fun nextStreamRecoveryAction(
     hasSearchTarget: Boolean,
     maxConnectionRetries: Int = MAX_STREAM_CONNECTION_RETRIES,
     maxFallbackStreams: Int = MAX_STREAM_FALLBACK_CANDIDATES,
+    stalledProvider: String = "",
+    stalledSizeBytes: Long = 0L,
 ): StreamRecoveryAction {
     val kind = classifyPlaybackError(error)
-    if (kind != PlaybackFailureKind.MediaFormat && retryAttempt < maxConnectionRetries) {
+    val skipCurrentRetries = kind == PlaybackFailureKind.MediaFormat || kind == PlaybackFailureKind.BufferingStall
+    if (!skipCurrentRetries && retryAttempt < maxConnectionRetries) {
         return StreamRecoveryAction.RetryCurrent(
             attempt = retryAttempt + 1,
             maxAttempts = maxConnectionRetries,
@@ -124,7 +308,14 @@ fun nextStreamRecoveryAction(
     if (!isExternal || fallbackAttempt >= maxFallbackStreams) {
         return StreamRecoveryAction.Exhausted
     }
-    val nextCandidate = nextUntriedFallbackCandidate(fallbackCandidates, triedCandidateIds)
+    val preferAvoid = if (kind == PlaybackFailureKind.BufferingStall) stalledProvider else ""
+    val preferSmaller = if (kind == PlaybackFailureKind.BufferingStall) stalledSizeBytes else 0L
+    val nextCandidate = nextUntriedFallbackCandidate(
+        candidates = fallbackCandidates,
+        triedCandidateIds = triedCandidateIds,
+        preferAvoidProvider = preferAvoid,
+        preferSmallerThanBytes = preferSmaller,
+    )
     if (nextCandidate != null) {
         return StreamRecoveryAction.FallbackCandidate(
             candidate = nextCandidate,

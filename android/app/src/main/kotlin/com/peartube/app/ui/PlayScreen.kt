@@ -109,6 +109,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.peartube.app.AppModel
+import com.peartube.app.BufferingStallTracker
 import com.peartube.app.Entry
 import com.peartube.app.Screen
 import com.peartube.app.SkipPrompt
@@ -416,6 +417,15 @@ fun VideoSessionHost(
             liveEntry.sourceKind == "external" -> "Upstream stream timed out waiting to start."
             else -> "Still waiting for peers to send this video."
         }
+        val stallTracker = BufferingStallTracker()
+        val extSession = model.activeExternalPlayback.value
+        val canAutoMigrateOnStall = playbackId > 0L &&
+            liveEntry.sourceKind == "external" &&
+            !isBitTorrent &&
+            extSession != null &&
+            extSession.discoverUrl.isBlank() &&
+            extSession.hasSearchTarget
+        var stallRecoveryTriggered = false
         while (true) {
             val st = PlayerState.parse(NativePlayer.state(h))
             st.displayAspect?.let { host.fit(it) }
@@ -454,7 +464,34 @@ fun VideoSessionHost(
             if (st.positionMs > 0) model.playStarted = true
             if (resumePending && st.durationMs != null) {
                 resumePending = false
+                stallTracker.notifySeek(nowMs)
                 NativePlayer.seek(h, resumePosition.coerceAtMost(st.durationMs))
+            }
+            if (canAutoMigrateOnStall &&
+                !stallRecoveryTriggered &&
+                st.error == null &&
+                openError == null &&
+                !model.videoRecovery.value.active &&
+                !model.videoRecovery.value.exhausted
+            ) {
+                val stallReason = stallTracker.onSample(
+                    nowMs = nowMs,
+                    buffering = st.buffering,
+                    positionMs = st.positionMs,
+                    paused = !st.playing && !st.buffering,
+                    seeking = scrubbing || target != null || resumePending,
+                    ended = st.ended,
+                )
+                if (stallReason != null) {
+                    stallRecoveryTriggered = true
+                    val resumeAt = maxOf(lastGoodPositionMs, st.positionMs, resumePosition)
+                    model.recoverActiveVideo(
+                        entry = liveEntry,
+                        playbackId = playbackId,
+                        errorText = stallReason,
+                        resumePositionMs = resumeAt,
+                    )
+                }
             }
             if (ticks++ % 16 == 0 || st.ended) model.recordWatchProgress(entry, st.positionMs, st.durationMs, forceSync = st.ended)
             target?.let {

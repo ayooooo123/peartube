@@ -2,6 +2,7 @@ package com.peartube.receiver
 
 import android.app.Activity
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -77,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.peartube.app.BufferingStallTracker
 import com.peartube.app.ERROR_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.NOTICE_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.SkipPrompt
@@ -955,6 +957,10 @@ private fun TvAppRoot(
         if (h == 0L) return@LaunchedEffect
         var ticks = 0
         var lastAppliedPromptKey: String? = null
+        val stallTracker = BufferingStallTracker()
+        val canAutoMigrateOnStall = curPlay.kind == TvPlaybackKind.External &&
+            curPlay.external?.isDiscoverVideo != true &&
+            curPlay.external?.hasSearchTarget == true
         while (handle == h) {
             val uiOpen = hudVisible || overlaySheet != null
             val fast = uiOpen || pendingSeekMs != null || state.buffering
@@ -1011,7 +1017,30 @@ private fun TvAppRoot(
                     val seek = pendingSeekMs
                     if (seek != null && snap.durationMs != null) {
                         pendingSeekMs = null
+                        stallTracker.notifySeek(SystemClock.uptimeMillis())
                         NativePlayer.seek(h, seek)
+                    }
+                    if (canAutoMigrateOnStall &&
+                        snap.error == null &&
+                        !playbackRecovery.active &&
+                        !playbackRecovery.exhausted &&
+                        recoveryTriggeredForSession != curPlay.sessionId
+                    ) {
+                        val isPaused = (activity as? ReceiverActivity)?.userPaused == true
+                        val isSeeking = pendingSeekMs != null || quickSeekTargetMs != null
+                        val stallReason = stallTracker.onSample(
+                            nowMs = SystemClock.uptimeMillis(),
+                            buffering = snap.buffering,
+                            positionMs = snap.positionMs,
+                            paused = isPaused,
+                            seeking = isSeeking,
+                            ended = snap.ended,
+                        )
+                        if (stallReason != null) {
+                            recoveryTriggeredForSession = curPlay.sessionId
+                            val resumePos = snap.positionMs.takeIf { it > 0L } ?: curPlay.startPositionMs
+                            model.recoverFromPlaybackError(curPlay, stallReason, resumePos)
+                        }
                     }
                     if (curPlay.entry != null && curPlay.kind == TvPlaybackKind.Local && ticks % 20 == 0 && snap.positionMs > 0L) {
                         model.recordWatchProgress(curPlay.entry, snap.positionMs, snap.durationMs ?: 0L)

@@ -1214,7 +1214,11 @@ fun CastRemoteBar(model: AppModel) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = if (reconnecting) "Reconnecting to ${session.receiverName}…" else "Playing on ${session.receiverName}",
+                    text = when {
+                        reconnecting -> "Reconnecting to ${session.receiverName}…"
+                        state.playing -> "Casting to ${session.receiverName}"
+                        else -> "Paused on ${session.receiverName}"
+                    },
                     color = if (reconnecting) Warn else Accent,
                     fontSize = 11.5.sp,
                     maxLines = 1,
@@ -1227,6 +1231,13 @@ fun CastRemoteBar(model: AppModel) {
                 tint = Pearl,
             ) {
                 model.sendCastControl(JSONObject().put("action", "togglePlay"))
+            }
+            CinemaIcon(
+                icon = CloseIcon,
+                description = "Stop casting",
+                tint = Dim,
+            ) {
+                model.stopCasting()
             }
         }
     }

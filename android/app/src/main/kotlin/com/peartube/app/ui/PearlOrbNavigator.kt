@@ -492,15 +492,15 @@ private fun OpticalLoupeNavigator(
                                 }
                                 Spacer(Modifier.width(6.dp))
                                 Box(Modifier.width(0.5.dp).height(26.dp).background(Line))
-                                if (hasMusic) {
+                                if (hasCast) {
+                                    FusedIslandCastStrip(
+                                        model = model,
+                                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                                    )
+                                } else if (hasMusic) {
                                     FusedIslandMiniPlayer(
                                         model = model,
                                         onOpenFull = onOpenMusicFull,
-                                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                                    )
-                                } else {
-                                    FusedIslandCastStrip(
-                                        model = model,
                                         modifier = Modifier.weight(1f).fillMaxHeight(),
                                     )
                                 }
@@ -537,7 +537,7 @@ private fun OpticalLoupeNavigator(
                             radius = size.minDimension / 2f - sw,
                             style = Stroke(width = sw),
                         )
-                        val prog = musicProgress
+                        val prog = if (hasCast) null else musicProgress
                         if (!expanded && prog != null && prog > 0f) {
                             drawArc(
                                 color = Brand,
@@ -585,8 +585,21 @@ private fun HiFiMonolithNavigator(
     onHeightChanged: (Int) -> Unit,
 ) {
     val musicState by model.musicState.collectAsState()
+    val castState by model.cast.collectAsState()
+    val ccStatus by model.chromecastStatus.collectAsState()
     val hasMusic = musicState.hasQueue && musicState.currentTrack != null
     val hasLiveCompanion = hasMusic || hasCast
+    val castProgress = remember(castState, ccStatus) {
+        val session = castState.session
+        if (session != null) {
+            val dur = session.state.durationMs ?: 0L
+            if (dur > 0L) (session.state.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+        } else if (ccStatus.active && ccStatus.duration > 0.0) {
+            (ccStatus.currentTime / ccStatus.duration).toFloat().coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+    }
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
 
@@ -604,9 +617,11 @@ private fun HiFiMonolithNavigator(
     var grooveWidthPx by remember { mutableIntStateOf(1) }
     val swipeThresholdPx = remember(density) { with(density) { 28.dp.toPx() } }
 
-    LaunchedEffect(hasLiveCompanion) {
+    LaunchedEffect(hasLiveCompanion, hasCast) {
         if (!hasLiveCompanion) {
             mediaTucked = false
+            scrubbingGroove = false
+        } else if (hasCast) {
             scrubbingGroove = false
         }
     }
@@ -699,6 +714,7 @@ private fun HiFiMonolithNavigator(
                         .background(
                             when {
                                 expanded -> Pearl
+                                hasCast -> Accent
                                 menuBadgeActive -> BrandHover
                                 peerCount > 0 -> Accent.copy(alpha = 0.80f)
                                 else -> Line
@@ -737,99 +753,127 @@ private fun HiFiMonolithNavigator(
                             .height(48.dp)
                             .padding(horizontal = 4.dp),
                     ) {
-                        if (hasMusic) {
+                        if (hasCast) {
+                            FusedIslandCastStrip(
+                                model = model,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else if (hasMusic) {
                             FusedIslandMiniPlayer(
                                 model = model,
                                 onOpenFull = onOpenMusicFull,
                                 showBottomBar = false,
                                 modifier = Modifier.fillMaxSize(),
                             )
-                        } else {
-                            FusedIslandCastStrip(
-                                model = model,
-                                modifier = Modifier.fillMaxSize(),
-                            )
                         }
                     }
 
-                    // SIGNATURE INTERACTION: Illuminated Center Progress Groove
-                    // Comfortable 18dp resting touch strip (visual 2dp groove) swells to 26dp while scrubbing!
-                    val grooveHeight by animateDpAsState(
-                        targetValue = if (scrubbingGroove) 26.dp else 18.dp,
-                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 560f),
-                        label = "monolithGrooveH",
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(grooveHeight)
-                            .padding(horizontal = 12.dp)
-                            .onSizeChanged { if (it.width > 0) grooveWidthPx = it.width }
-                            .pointerInput(durationMs) {
-                                if (!hasMusic || durationMs <= 0L) return@pointerInput
-                                var lastStep = -1
-                                detectHorizontalDragGestures(
-                                    onDragStart = { offset ->
-                                        scrubbingGroove = true
-                                        val w = grooveWidthPx.coerceAtLeast(1)
-                                        scrubFraction = (offset.x / w.toFloat()).coerceIn(0f, 1f)
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    },
-                                    onDragEnd = {
-                                        val targetMs = (durationMs * scrubFraction).toLong().coerceIn(0L, durationMs)
-                                        model.music.seekTo(targetMs)
-                                        scrubbingGroove = false
-                                    },
-                                    onDragCancel = { scrubbingGroove = false },
-                                    onHorizontalDrag = { change, _ ->
-                                        change.consume()
-                                        val w = grooveWidthPx.coerceAtLeast(1)
-                                        scrubFraction = (change.position.x / w.toFloat()).coerceIn(0f, 1f)
-                                        val step = (scrubFraction * 24f).toInt()
-                                        if (step != lastStep) {
-                                            lastStep = step
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        }
-                                    },
-                                )
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        val barH = if (scrubbingGroove) 6.dp else 2.dp
+                    if (hasCast) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(barH)
-                                .clip(PillShape)
-                                .background(CardElevated),
+                                .height(10.dp)
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .fillMaxHeight()
-                                    .fillMaxWidth(displayFraction.coerceIn(0f, 1f))
+                                    .fillMaxWidth()
+                                    .height(2.dp)
                                     .clip(PillShape)
-                                    .background(if (scrubbingGroove) Pearl else BrandHover),
-                            )
-                        }
-                        if (scrubbingGroove && durationMs > 0L) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                    .background(Accent.copy(alpha = 0.22f)),
                             ) {
-                                Text(
-                                    text = clock((durationMs * scrubFraction).toLong()),
-                                    color = Pearl,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    style = TabularNumStyle,
+                                if (castProgress > 0f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .fillMaxWidth(castProgress.coerceIn(0f, 1f))
+                                            .clip(PillShape)
+                                            .background(Accent),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        // SIGNATURE INTERACTION: Illuminated Center Progress Groove
+                        // Comfortable 18dp resting touch strip (visual 2dp groove) swells to 26dp while scrubbing!
+                        val grooveHeight by animateDpAsState(
+                            targetValue = if (scrubbingGroove) 26.dp else 18.dp,
+                            animationSpec = spring(dampingRatio = 0.72f, stiffness = 560f),
+                            label = "monolithGrooveH",
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(grooveHeight)
+                                .padding(horizontal = 12.dp)
+                                .onSizeChanged { if (it.width > 0) grooveWidthPx = it.width }
+                                .pointerInput(durationMs) {
+                                    if (!hasMusic || durationMs <= 0L) return@pointerInput
+                                    var lastStep = -1
+                                    detectHorizontalDragGestures(
+                                        onDragStart = { offset ->
+                                            scrubbingGroove = true
+                                            val w = grooveWidthPx.coerceAtLeast(1)
+                                            scrubFraction = (offset.x / w.toFloat()).coerceIn(0f, 1f)
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        },
+                                        onDragEnd = {
+                                            val targetMs = (durationMs * scrubFraction).toLong().coerceIn(0L, durationMs)
+                                            model.music.seekTo(targetMs)
+                                            scrubbingGroove = false
+                                        },
+                                        onDragCancel = { scrubbingGroove = false },
+                                        onHorizontalDrag = { change, _ ->
+                                            change.consume()
+                                            val w = grooveWidthPx.coerceAtLeast(1)
+                                            scrubFraction = (change.position.x / w.toFloat()).coerceIn(0f, 1f)
+                                            val step = (scrubFraction * 24f).toInt()
+                                            if (step != lastStep) {
+                                                lastStep = step
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                        },
+                                    )
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            val barH = if (scrubbingGroove) 6.dp else 2.dp
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(barH)
+                                    .clip(PillShape)
+                                    .background(CardElevated),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .fillMaxWidth(displayFraction.coerceIn(0f, 1f))
+                                        .clip(PillShape)
+                                        .background(if (scrubbingGroove) Pearl else BrandHover),
                                 )
-                                Text(
-                                    text = clock(durationMs),
-                                    color = Dim,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    style = TabularNumStyle,
-                                )
+                            }
+                            if (scrubbingGroove && durationMs > 0L) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = clock((durationMs * scrubFraction).toLong()),
+                                        color = Pearl,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        style = TabularNumStyle,
+                                    )
+                                    Text(
+                                        text = clock(durationMs),
+                                        color = Dim,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        style = TabularNumStyle,
+                                    )
+                                }
                             }
                         }
                     }
@@ -920,7 +964,9 @@ private fun HiFiMonolithNavigator(
                             .tactilePress { mediaTucked = false },
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (track != null) {
+                        if (hasCast) {
+                            Icon(CastConnectedIcon, null, tint = Accent, modifier = Modifier.size(20.dp))
+                        } else if (track != null) {
                             AlbumSleeve(
                                 hue = track.hue,
                                 seed = track.seed,
@@ -1148,8 +1194,35 @@ private fun KineticPendulumNavigator(
                     )
                 }
             } else {
-                // Playing state: Asymmetric Jewel (360° violet progress ring) + compact Ribbon (~72% max width)
+                // Playing or casting state: Asymmetric Jewel + compact Ribbon (~72% max width)
                 val track = musicState.currentTrack
+                val castState by model.cast.collectAsState()
+                val castReconnecting by model.castReconnecting.collectAsState()
+                val lastCastSession by model.lastCastSession.collectAsState()
+                val ccStatus by model.chromecastStatus.collectAsState()
+                val isCc = castState.session == null && ccStatus.active
+                val castSession = if (isCc) null else (castState.session ?: lastCastSession.takeIf { castReconnecting })
+                val castReceiverName = if (isCc) {
+                    ccStatus.device?.name.orEmpty().ifBlank { "Chromecast" }
+                } else {
+                    castSession?.receiverName.orEmpty().ifBlank { "TV" }
+                }
+                val castTitle = if (isCc) {
+                    ccStatus.title.ifBlank { castReceiverName }
+                } else {
+                    castSession?.state?.entry?.title?.ifBlank { castReceiverName } ?: castReceiverName
+                }
+                val castPlaying = if (isCc) {
+                    ccStatus.playerState.equals("PLAYING", ignoreCase = true) ||
+                        ccStatus.playerState.equals("BUFFERING", ignoreCase = true)
+                } else {
+                    castSession?.state?.playing == true
+                }
+                val castSubtitle = when {
+                    !isCc && castState.session == null && castReconnecting -> "Reconnecting…"
+                    castPlaying -> "Casting to $castReceiverName"
+                    else -> "Paused on $castReceiverName"
+                }
                 Row(
                     modifier = Modifier
                         .widthIn(max = 290.dp)
@@ -1158,7 +1231,11 @@ private fun KineticPendulumNavigator(
                         .shadow(20.dp, anchorShape)
                         .clip(anchorShape)
                         .background(CardBg)
-                        .border(0.75.dp, BrandHover.copy(alpha = 0.35f), anchorShape)
+                        .border(
+                            0.75.dp,
+                            if (hasCast) Accent.copy(alpha = 0.45f) else BrandHover.copy(alpha = 0.35f),
+                            anchorShape,
+                        )
                         .padding(horizontal = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1182,16 +1259,31 @@ private fun KineticPendulumNavigator(
                         )
                     }
 
-                    // Art Jewel with 360-degree violet progress ring (tap to open Now Playing)
+                    // Cast badge or Art Jewel with 360-degree violet progress ring
                     Box(
                         modifier = Modifier
                             .size(42.dp)
                             .tactilePress {
-                                if (hasMusic) onOpenMusicFull() else onOpenCast()
+                                if (hasCast) onOpenCast() else if (hasMusic) onOpenMusicFull() else onOpenCast()
                             },
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (hasMusic && track != null) {
+                        if (hasCast) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Accent.copy(alpha = 0.16f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = if (isCc) CastIcon else TvIcon,
+                                    contentDescription = null,
+                                    tint = Accent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        } else if (hasMusic && track != null) {
                             AlbumSleeve(
                                 hue = track.hue,
                                 seed = track.seed,
@@ -1203,23 +1295,23 @@ private fun KineticPendulumNavigator(
                                 fontSize = 10.sp,
                                 modifier = Modifier.size(34.dp),
                             )
+                            val prog = musicProgress ?: 0f
+                            if (prog > 0f) {
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    val sw = 2.dp.toPx()
+                                    drawArc(
+                                        color = BrandHover,
+                                        startAngle = -90f,
+                                        sweepAngle = 360f * prog.coerceIn(0.03f, 1f),
+                                        useCenter = false,
+                                        topLeft = Offset(sw / 2f, sw / 2f),
+                                        size = Size(size.width - sw, size.height - sw),
+                                        style = Stroke(width = sw, cap = StrokeCap.Round),
+                                    )
+                                }
+                            }
                         } else {
                             Icon(TvIcon, null, tint = Accent, modifier = Modifier.size(20.dp))
-                        }
-                        val prog = musicProgress ?: 0f
-                        if (prog > 0f) {
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                val sw = 2.dp.toPx()
-                                drawArc(
-                                    color = BrandHover,
-                                    startAngle = -90f,
-                                    sweepAngle = 360f * prog.coerceIn(0.03f, 1f),
-                                    useCenter = false,
-                                    topLeft = Offset(sw / 2f, sw / 2f),
-                                    size = Size(size.width - sw, size.height - sw),
-                                    style = Stroke(width = sw, cap = StrokeCap.Round),
-                                )
-                            }
                         }
                     }
 
@@ -1227,10 +1319,10 @@ private fun KineticPendulumNavigator(
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .clickable { if (hasMusic) onOpenMusicFull() else onOpenCast() },
+                            .clickable { if (hasCast) onOpenCast() else if (hasMusic) onOpenMusicFull() else onOpenCast() },
                     ) {
                         Text(
-                            text = track?.title ?: "Casting",
+                            text = if (hasCast) castTitle else (track?.title ?: "Casting"),
                             color = Ink,
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -1238,14 +1330,29 @@ private fun KineticPendulumNavigator(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = track?.artist?.ifBlank { track.album } ?: "Live TV",
-                            color = Dim,
+                            text = if (hasCast) castSubtitle else (track?.artist?.ifBlank { track.album } ?: "Live TV"),
+                            color = if (hasCast) Accent else Dim,
                             fontSize = 10.5.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (hasMusic) {
+                    if (hasCast) {
+                        CompactCinemaIcon(
+                            icon = if (castPlaying) PauseIcon else PlayIcon,
+                            description = if (castPlaying) "Pause" else "Play",
+                            tint = Pearl,
+                            size = 34.dp,
+                            iconSize = 19.dp,
+                            onClick = {
+                                if (isCc) {
+                                    model.controlChromecast(if (castPlaying) "pause" else "play")
+                                } else {
+                                    model.sendCastControl(JSONObject().put("action", "togglePlay"))
+                                }
+                            },
+                        )
+                    } else if (hasMusic) {
                         CompactCinemaIcon(
                             icon = if (musicState.playing) PauseIcon else PlayIcon,
                             description = if (musicState.playing) "Pause" else "Play",
@@ -1549,12 +1656,15 @@ private fun FusedIslandMiniPlayer(
                 )
             }
             CompactCinemaIcon(
-                icon = SkipNextIcon,
-                description = "Next",
-                tint = Ink,
+                icon = CloseIcon,
+                description = "Stop and close music",
+                tint = Dim,
                 size = 30.dp,
                 iconSize = 18.dp,
-                onClick = { model.music.next() },
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    model.music.stopMusic()
+                },
             )
         }
         if (showBottomBar) {
@@ -1580,23 +1690,22 @@ private fun FusedIslandCastStrip(
     val castReconnecting by model.castReconnecting.collectAsState()
     val lastCastSession by model.lastCastSession.collectAsState()
     val ccStatus by model.chromecastStatus.collectAsState()
+    val haptics = LocalHapticFeedback.current
 
     val isCc = cast.session == null && ccStatus.active
     val reconnecting = !isCc && cast.session == null && castReconnecting
     val session = if (isCc) null else (cast.session ?: lastCastSession.takeIf { reconnecting })
     if (!isCc && session == null) return
 
-    val title = if (isCc) {
-        ccStatus.title.ifBlank { ccStatus.device?.name.orEmpty().ifBlank { "Chromecast" } }
-    } else {
-        session?.state?.entry?.title?.ifBlank { session.receiverName } ?: session?.receiverName.orEmpty()
-    }
-    val subtitle = if (isCc) {
+    val receiverName = if (isCc) {
         ccStatus.device?.name.orEmpty().ifBlank { "Chromecast" }
-    } else if (reconnecting) {
-        "Reconnecting…"
     } else {
         session?.receiverName.orEmpty().ifBlank { "TV" }
+    }
+    val title = if (isCc) {
+        ccStatus.title.ifBlank { receiverName }
+    } else {
+        session?.state?.entry?.title?.ifBlank { receiverName } ?: receiverName
     }
     val playing = if (isCc) {
         ccStatus.playerState.equals("PLAYING", ignoreCase = true) ||
@@ -1604,20 +1713,34 @@ private fun FusedIslandCastStrip(
     } else {
         session?.state?.playing == true
     }
+    val subtitle = when {
+        reconnecting -> "Reconnecting…"
+        playing -> "Casting to $receiverName"
+        else -> "Paused on $receiverName"
+    }
+    val badgeTint = if (reconnecting) Warn else Accent
 
     Row(
         modifier = modifier
             .clickable { model.openCastSheet() }
             .padding(start = 10.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Icon(
-            imageVector = if (isCc) CastIcon else TvIcon,
-            contentDescription = null,
-            tint = if (reconnecting) Warn else Accent,
-            modifier = Modifier.size(18.dp),
-        )
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(badgeTint.copy(alpha = 0.16f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (isCc) CastIcon else TvIcon,
+                contentDescription = null,
+                tint = badgeTint,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Spacer(Modifier.width(9.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
@@ -1629,7 +1752,7 @@ private fun FusedIslandCastStrip(
             )
             Text(
                 text = subtitle,
-                color = if (reconnecting) Warn else Accent,
+                color = badgeTint,
                 fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1647,6 +1770,17 @@ private fun FusedIslandCastStrip(
                 } else {
                     model.sendCastControl(JSONObject().put("action", "togglePlay"))
                 }
+            },
+        )
+        CompactCinemaIcon(
+            icon = CloseIcon,
+            description = "Stop casting",
+            tint = Dim,
+            size = 30.dp,
+            iconSize = 18.dp,
+            onClick = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                if (isCc) model.stopChromecast() else model.stopCasting()
             },
         )
     }

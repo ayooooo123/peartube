@@ -7,6 +7,20 @@ struct TvRootView: View {
     @ObservedObject var clock: TvClockTicker
 
     var body: some View {
+        TvRootViewBody(
+            model: model,
+            music: model.musicPlayer,
+            clock: clock
+        )
+    }
+}
+
+private struct TvRootViewBody: View {
+    @ObservedObject var model: TvAppModel
+    @ObservedObject var music: TvMusicPlayerController
+    @ObservedObject var clock: TvClockTicker
+
+    var body: some View {
         ZStack {
             TvColor.bg.ignoresSafeArea()
 
@@ -29,61 +43,69 @@ struct TvRootView: View {
                     }
                 )
                 .id(playback.id)
+            } else if music.state.isActive && music.state.expanded {
+                TvFullMusicPlayerView(music: music, clock: clock)
             } else {
-                Group {
-                    if let route = model.currentRoute {
-                        switch route {
-                        case let .titleDetail(imdbId, type, fallbackTitle, year, posterUrl, backdropUrl, initialSeason, initialEpisode):
-                            TvTitleDetailView(
-                                model: model,
-                                clock: clock,
-                                imdbId: imdbId,
-                                type: type,
-                                fallbackTitle: fallbackTitle,
-                                year: year,
-                                posterUrl: posterUrl,
-                                backdropUrl: backdropUrl,
-                                initialSeason: initialSeason,
-                                initialEpisode: initialEpisode
-                            )
-                            .id("\(imdbId)|\(type)")
-                        case .shelfBrowse:
-                            TvShelfBrowseView(model: model, clock: clock)
-                        case .watchHistory:
-                            TvWatchHistoryView(model: model, clock: clock)
-                        }
-                    } else {
-                        ZStack(alignment: .top) {
-                            Group {
-                                switch model.activeTab {
-                                case .home:
-                                    TvHomeView(model: model, clock: clock)
-                                case .library:
-                                    TvLibraryView(model: model, clock: clock)
-                                case .discover:
-                                    TvDiscoverView(model: model, clock: clock)
-                                case .search:
-                                    TvSearchView(model: model, clock: clock)
-                                case .providers:
-                                    TvProvidersView(model: model)
-                                case .account:
-                                    TvAccountView(model: model)
-                                }
+                ZStack(alignment: .bottom) {
+                    Group {
+                        if let route = model.currentRoute {
+                            switch route {
+                            case let .titleDetail(imdbId, type, fallbackTitle, year, posterUrl, backdropUrl, initialSeason, initialEpisode):
+                                TvTitleDetailView(
+                                    model: model,
+                                    clock: clock,
+                                    imdbId: imdbId,
+                                    type: type,
+                                    fallbackTitle: fallbackTitle,
+                                    year: year,
+                                    posterUrl: posterUrl,
+                                    backdropUrl: backdropUrl,
+                                    initialSeason: initialSeason,
+                                    initialEpisode: initialEpisode
+                                )
+                                .id("\(imdbId)|\(type)")
+                            case .shelfBrowse:
+                                TvShelfBrowseView(model: model, clock: clock)
+                            case .watchHistory:
+                                TvWatchHistoryView(model: model, clock: clock)
                             }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            ZStack(alignment: .top) {
+                                Group {
+                                    switch model.activeTab {
+                                    case .home:
+                                        TvHomeView(model: model, clock: clock)
+                                    case .library:
+                                        TvLibraryView(model: model, clock: clock)
+                                    case .discover:
+                                        TvDiscoverView(model: model, clock: clock)
+                                    case .search:
+                                        TvSearchView(model: model, clock: clock)
+                                    case .providers:
+                                        TvProvidersView(model: model)
+                                    case .account:
+                                        TvAccountView(model: model)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                            TvTopNavBar(
-                                activeTab: model.activeTab,
-                                relayConnected: model.relayStatus.connected,
-                                peerCount: model.relayStatus.peers,
-                                onSelectTab: { model.selectTab($0) },
-                                clock: clock
-                            )
+                                TvTopNavBar(
+                                    activeTab: model.activeTab,
+                                    relayConnected: model.relayStatus.connected,
+                                    peerCount: model.relayStatus.peers,
+                                    onSelectTab: { model.selectTab($0) },
+                                    clock: clock,
+                                    musicState: music.state,
+                                    onOpenMusicPlayer: { music.expand() }
+                                )
+                            }
                         }
                     }
-                }
-                .onExitCommand {
-                    _ = model.navigateBack()
+                    .onExitCommand {
+                        _ = model.navigateBack()
+                    }
+
+                    TvMusicMiniDock(music: music)
                 }
             }
 

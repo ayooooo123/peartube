@@ -1143,6 +1143,8 @@ fun TvTopNavBar(
     onOpenQueue: () -> Unit,
     onOpenCastQr: () -> Unit,
     downTarget: FocusRequester? = null,
+    musicState: TvMusicPlayerState = TvMusicPlayerState(),
+    onOpenMusicPlayer: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val clock = LocalTvClock.current
@@ -1217,11 +1219,18 @@ fun TvTopNavBar(
             }
         }
 
-        // Right ambient cluster: Queue (when active), Cast icon button, live peer dot, Wall Clock
+        // Right ambient cluster: Now Playing music pill (when active), Queue (when active), Cast icon button, Wall Clock
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (musicState.isActive && !musicState.expanded) {
+                TvMusicTopNavPill(
+                    state = musicState,
+                    onClick = onOpenMusicPlayer,
+                    modifier = downMod,
+                )
+            }
             if (queuedCount > 0) {
                 TvTopNavIconPill(
                     glyph = TvGlyph.Queue,

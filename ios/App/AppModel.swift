@@ -232,6 +232,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var catalog = LibraryCatalog.empty
     @Published var history: [String: WatchProgress] = [:]
     @Published var cast: [String: Any] = [:]
+    let lanTvCast = LanTvCastClient()
+    @Published var castDismissCounter: Int = 0
     @Published var selectedReceiver: String?
     @Published var pendingCast: MediaEntry?
     @Published var pendingCastPosition: Double = 0
@@ -556,6 +558,9 @@ final class AppModel: ObservableObject {
             }
 
             if isAutomatedLaunch && args.contains("-peartube-ui-seed-music") {
+                let seedAudioUrl = ProcessInfo.processInfo.environment["PEARTUBE_E2E_AUDIO_URL"]
+                    .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+                    ?? "http://127.0.0.1:1/seed-track-1.flac"
                 let seedEntries = [
                     MediaEntry(
                         key: "seed-track-1",
@@ -563,7 +568,7 @@ final class AppModel: ObservableObject {
                         title: "Lunar Tides · Nocturne",
                         size: 24_000_000,
                         local: true,
-                        streamURL: "http://127.0.0.1:1/seed-track-1.flac",
+                        streamURL: seedAudioUrl,
                         seasonNumber: 1,
                         episodeNumber: 1,
                         seriesKey: "album:seed-nocturne",
@@ -5362,12 +5367,130 @@ final class AppModel: ObservableObject {
     func refreshCast() async {
         do { _ = try await castRequest("castStatus") } catch { self.error = error.localizedDescription }
     }
+    private static let musicCastPrefixes = ["music:", "audio:", "album:", "mb:", "discogs:", "track:", "ytmusic:", "soundcloud:"]
+
+    private static func isAudioCastEntry(_ entry: MediaEntry) -> Bool {
+        if entry.music != nil { return true }
+        let idLower = entry.mediaID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if musicCastPrefixes.contains(where: { idLower.hasPrefix($0) }) { return true }
+        let path = (entry.title + " " + entry.streamURL).lowercased()
+        return [".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac", ".aiff"].contains { path.contains($0) }
+    }
+
+    private static func musicCastId(rawId: String, key: String) -> String {
+        let clean = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = clean.lowercased()
+        if !clean.isEmpty && musicCastPrefixes.contains(where: { lower.hasPrefix($0) }) {
+            return String(clean.prefix(128))
+        }
+        let fallback = clean.isEmpty ? (key.isEmpty ? "track" : key) : clean
+        return String("music:\(fallback)".prefix(128))
+    }
+
+    private static func musicCastTitle(title: String, artist: String) -> String {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = cleanTitle.isEmpty ? "Music" : cleanTitle
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanArtist.isEmpty || base.localizedCaseInsensitiveContains(cleanArtist) {
+            return String(base.prefix(80))
+        }
+        return String("\(base) — \(cleanArtist)".prefix(80))
+    }
+
     func chooseCast(_ entry: MediaEntry? = nil) {
         worker?.refreshDiscovery()
-        pendingCast = entry ?? player.entry
-        pendingCastPosition = player.entry?.key == pendingCast?.key ? player.state.positionMs : pendingCast.map(resumePosition) ?? 0
+        if let entry {
+            pendingCast = entry
+            pendingCastPosition = player.entry?.key == entry.key ? player.state.positionMs : resumePosition(entry)
+        } else if let videoEntry = player.entry {
+            pendingCast = videoEntry
+            pendingCastPosition = player.state.positionMs
+        } else if music.isPlaying, let track = music.currentTrack {
+            pendingCast = musicCastEntry(for: track)
+            pendingCastPosition = music.positionMs
+        } else {
+            pendingCast = nil
+            pendingCastPosition = 0
+        }
         showCast = true
+        lanTvCast.startDiscovery()
         Task { await refreshCast() }
+    }
+
+    func chooseCastMusic(_ track: TrackRow? = nil, presentFromRoot: Bool = true) {
+        worker?.refreshDiscovery()
+        let activeTrack = track ?? music.currentTrack
+        if let activeTrack {
+            pendingCast = musicCastEntry(for: activeTrack)
+            pendingCastPosition = (track == nil || track?.entry.key == music.currentTrack?.entry.key) ? music.positionMs : 0
+        } else {
+            pendingCast = nil
+            pendingCastPosition = 0
+        }
+        if presentFromRoot {
+            showCast = true
+        }
+        lanTvCast.startDiscovery()
+        Task { await refreshCast() }
+    }
+
+    private func musicCastEntry(for track: TrackRow) -> MediaEntry {
+        var entry = track.entry
+        entry.mediaID = Self.musicCastId(rawId: entry.mediaID, key: entry.key)
+        entry.title = Self.musicCastTitle(title: track.title, artist: track.artist)
+        if entry.music == nil {
+            entry.music = MusicMeta(title: track.title, artist: track.artist)
+        }
+        return entry
+    }
+
+    func castToLanTv(_ device: LanTvCastDevice) async {
+        let target: MediaEntry? = pendingCast
+            ?? player.entry
+            ?? (music.currentTrack.map { musicCastEntry(for: $0) })
+        guard let target else { return }
+        let isAudio = Self.isAudioCastEntry(target)
+        let rawStream = target.streamURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawStream.isEmpty else {
+            self.error = "No direct stream URL is available to cast to \(device.name)."
+            return
+        }
+        let posMs = pendingCast != nil ? pendingCastPosition : (isAudio ? music.positionMs : player.state.positionMs)
+        let trackArt = music.currentTrack?.entry.key == target.key ? (music.currentTrack?.artURL ?? "") : ""
+        let trackAlbum = music.currentTrack?.entry.key == target.key ? (music.currentTrack?.albumTitle ?? "") : ""
+        do {
+            try await lanTvCast.load(
+                device: device,
+                streamUrl: rawStream,
+                title: target.music?.title ?? target.title,
+                artist: target.music?.artist ?? "",
+                album: trackAlbum,
+                artUrl: trackArt,
+                entryKey: target.key,
+                entryId: isAudio ? Self.musicCastId(rawId: target.mediaID, key: target.key) : target.mediaID,
+                mediaKind: isAudio ? "music" : "video",
+                startPositionMs: posMs
+            )
+            if isAudio {
+                music.pause()
+            } else {
+                player.close(deactivateAudioSession: !music.isPlaying)
+            }
+            pendingCast = nil
+            showCast = false
+            castDismissCounter += 1
+            notice = "Playing on \(device.name)"
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func controlLanTv(_ action: String, positionMs: Double? = nil, deltaMs: Double? = nil) async {
+        do {
+            try await lanTvCast.command(action: action, positionMs: positionMs, deltaMs: deltaMs)
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
     func selectReceiver(_ receiver: CastReceiver) async {
         guard receiver.paired || receiver.openAuth else { error = "Enter this TV's six-character code or scan its QR code first."; return }
@@ -5402,16 +5525,23 @@ final class AppModel: ObservableObject {
     }
     func castPlay(receiver: String, entry: MediaEntry, position: Double) async {
         do {
+            let isAudio = Self.isAudioCastEntry(entry)
             var payload: [String: Any] = ["receiverId": receiver, "key": entry.key, "preferMode": "auto", "startPositionMs": position]
             let streamURL = entry.streamURL.trimmingCharacters(in: .whitespacesAndNewlines)
             if !streamURL.isEmpty && !entries.contains(where: { $0.key == entry.key }) {
                 payload["streamUrl"] = streamURL
-                payload["title"] = entry.title
-                payload["id"] = entry.mediaID
+                payload["title"] = isAudio ? Self.musicCastTitle(title: entry.music?.title ?? entry.title, artist: entry.music?.artist ?? "") : entry.title
+                payload["id"] = isAudio ? Self.musicCastId(rawId: entry.mediaID, key: entry.key) : entry.mediaID
                 if entry.size > 0 { payload["size"] = entry.size }
             }
             _ = try await castRequest("castPlay", payload)
-            recordProgress(force: true); player.close(deactivateAudioSession: !music.isPlaying); pendingCast = nil; showCast = false; selectedReceiver = receiver
+            recordProgress(force: true)
+            if isAudio {
+                music.pause()
+            } else {
+                player.close(deactivateAudioSession: !music.isPlaying)
+            }
+            pendingCast = nil; showCast = false; castDismissCounter += 1; selectedReceiver = receiver
         } catch { self.error = error.localizedDescription }
     }
     func control(_ action: String, _ params: [String: Any] = [:]) async {
@@ -5423,10 +5553,41 @@ final class AppModel: ObservableObject {
     }
     func transferBack() async {
         let meta = session.object("state").object("entry")
-        guard let entry = entries.first(where: { $0.key == meta.string("key") }) else { error = "This cast entry is not available in your current sources."; return }
         let position = remoteState.positionMs; let paused = !remoteState.playing
+        let castID = meta.string("id").lowercased()
+        let isMusic = Self.musicCastPrefixes.contains(where: { castID.hasPrefix($0) }) ||
+            (music.currentTrack?.entry.key == meta.string("key") && !meta.string("key").isEmpty)
+        if isMusic, music.currentTrack?.entry.key == meta.string("key") {
+            do {
+                _ = try await castRequest("castStop", ["stopPlayback": true]); selectedReceiver = nil; showRemote = false
+                if paused { music.seek(position) } else { music.resume(at: position) }
+            } catch { self.error = error.localizedDescription }
+            return
+        }
+        guard let entry = entries.first(where: { $0.key == meta.string("key") }) else { error = "This cast entry is not available in your current sources."; return }
         do {
             _ = try await castRequest("castStop", ["stopPlayback": true]); selectedReceiver = nil; showRemote = false
+            if Self.isAudioCastEntry(entry) {
+                let row = TrackRow(
+                    entry: entry,
+                    albumKey: "album:\(entry.seriesKey.isEmpty ? entry.mediaID : entry.seriesKey)",
+                    albumTitle: entry.title,
+                    artist: entry.music?.artist ?? "",
+                    title: entry.music?.title ?? entry.title,
+                    number: "",
+                    disc: entry.seasonNumber ?? 1,
+                    track: entry.episodeNumber ?? 1,
+                    hue: 258,
+                    seed: 7,
+                    monogramText: String(entry.title.prefix(2)).uppercased(),
+                    copies: 1,
+                    alts: []
+                )
+                music.playTrackList([row], startIndex: 0, sourceLabel: entry.title)
+                if position > 0 { music.seek(position) }
+                if paused { music.pause() }
+                return
+            }
             music.pauseForVideo()
             player.open(entry, at: position, paused: paused, soundfont: soundfontPresent ? storage?.soundfont.path : nil)
         } catch { self.error = error.localizedDescription }

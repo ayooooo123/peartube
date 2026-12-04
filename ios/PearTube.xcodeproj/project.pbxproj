@@ -64,6 +64,7 @@
 		EFDF1D47197F2397E7C8012A /* HRPC in Frameworks */ = {isa = PBXBuildFile; productRef = 25E9D09C959716A42E18334A /* HRPC */; };
 		F0A7E2AD92A991E21D5FC85B /* LoopbackApi.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0906D5F89734AF206B8A836 /* LoopbackApi.swift */; };
 		F310B67A309312AF626D7E76 /* Bonjour.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CADB987189272EBD0B66D6B /* Bonjour.swift */; };
+		F6D7CCE90AFC3F7C1D2D0321 /* LanTvCastClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37622470725ED9364D3632D5 /* LanTvCastClient.swift */; };
 		FDE6B6F5FFA7D6A0196C948F /* AmbientPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 632961E2B3EB7FC44228EB54 /* AmbientPalette.swift */; };
 /* End PBXBuildFile section */
 
@@ -118,6 +119,7 @@
 		28B60B9D8C6D26F6D6E18D7F /* NetworkScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkScreen.swift; sourceTree = "<group>"; };
 		2C67676E08A74821433F5986 /* ExternalStreamingApiTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalStreamingApiTests.swift; sourceTree = "<group>"; };
 		3716ED4FBC67F1A0D2FFC3B9 /* PearTube-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "PearTube-Bridging-Header.h"; sourceTree = "<group>"; };
+		37622470725ED9364D3632D5 /* LanTvCastClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanTvCastClient.swift; sourceTree = "<group>"; };
 		37825C78A272410FA627CFC9 /* CatalogShelfLogicTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatalogShelfLogicTests.swift; sourceTree = "<group>"; };
 		3A561F148DA5E1A337866E2C /* GeneratedTokens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneratedTokens.swift; sourceTree = "<group>"; };
 		4230C4A66C096F26968EB031 /* Sleeves.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sleeves.swift; sourceTree = "<group>"; };
@@ -227,6 +229,7 @@
 				3A561F148DA5E1A337866E2C /* GeneratedTokens.swift */,
 				653EFE46C4A72034816BE162 /* HardwarePrimitives.swift */,
 				782468D6A3294EC368F8D645 /* HomeScreen.swift */,
+				37622470725ED9364D3632D5 /* LanTvCastClient.swift */,
 				AC1B8B5614C68379B8548F6C /* LibraryCatalog.swift */,
 				4B9A628BC8CD14A5C6927275 /* LibraryScreen.swift */,
 				28491D151A9B11E4FF348F8B /* LikedSongsScreen.swift */,
@@ -548,6 +551,7 @@
 				C80823F68FEFB3999D1E105C /* HardwarePrimitives.swift in Sources */,
 				94A9B43D6D13F3EB75470903 /* HomeScreen.swift in Sources */,
 				78C1EB0B2C42A71745635785 /* IPC.swift in Sources */,
+				F6D7CCE90AFC3F7C1D2D0321 /* LanTvCastClient.swift in Sources */,
 				C5ED418364CD8EC70A2A40DF /* LibraryCatalog.swift in Sources */,
 				7697EF2095410E4EF09D22F5 /* LibraryScreen.swift in Sources */,
 				0CAC7540577FC09072D5B270 /* LikedSongsScreen.swift in Sources */,

@@ -1447,7 +1447,7 @@ fun MusicPlayerFullScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { model.openCastSheet() }
+                                .clickable { model.openCastSheetForMusic() }
                                 .padding(vertical = 8.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(4.dp),

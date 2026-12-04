@@ -14,6 +14,40 @@ struct TvLibraryEntry: Identifiable, Hashable {
     let streamUrl: String
     let sizeBytes: Int64
     let isAudio: Bool
+    let trackTitle: String
+    let artist: String
+    let album: String
+    let artUrl: String
+
+    init(
+        key: String,
+        mediaId: String,
+        title: String,
+        year: String,
+        season: Int?,
+        episode: Int?,
+        streamUrl: String,
+        sizeBytes: Int64,
+        isAudio: Bool,
+        trackTitle: String = "",
+        artist: String = "",
+        album: String = "",
+        artUrl: String = ""
+    ) {
+        self.key = key
+        self.mediaId = mediaId
+        self.title = title
+        self.year = year
+        self.season = season
+        self.episode = episode
+        self.streamUrl = streamUrl
+        self.sizeBytes = sizeBytes
+        self.isAudio = isAudio
+        self.trackTitle = trackTitle
+        self.artist = artist
+        self.album = album
+        self.artUrl = artUrl
+    }
 
     var id: String { key }
     var isSeries: Bool { season != nil || episode != nil }
@@ -253,7 +287,11 @@ actor TvMediaClient {
             let rawStream = (row["streamUrl"] as? String) ?? "/v1/blob?key=\(key)"
             let resolvedStream = TvArtworkURL.resolveLoopbackURL(rawStream, relayUrl: relay)
             let size = (row["size"] as? NSNumber)?.int64Value ?? 0
-            let music = row["music"] != nil
+            let musicObj = row["music"] as? [String: Any]
+            let music = musicObj != nil
+            let trackTitle = (musicObj?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let artist = (musicObj?["artist"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let artUrl = (musicObj?["artUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return TvLibraryEntry(
                 key: key,
                 mediaId: mediaId,
@@ -263,7 +301,11 @@ actor TvMediaClient {
                 episode: episode,
                 streamUrl: resolvedStream,
                 sizeBytes: size,
-                isAudio: music
+                isAudio: music,
+                trackTitle: trackTitle,
+                artist: artist,
+                album: music ? title : "",
+                artUrl: artUrl
             )
         }
     }

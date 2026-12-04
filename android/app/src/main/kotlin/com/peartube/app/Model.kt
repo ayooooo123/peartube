@@ -1299,6 +1299,13 @@ data class PendingCast(
     val externalTarget: ExternalCastTarget? = null,
     val externalCandidate: ExternalCandidate? = null,
     val watchQualities: List<VideoQualityOption> = emptyList(),
+    val isAudio: Boolean = false,
+    val artist: String = "",
+    val album: String = "",
+    val artUrl: String = "",
+    val streamUserAgent: String = "",
+    val externalVideoId: String = "",
+    val musicTrack: TrackItem? = null,
 )
 
 data class WatchProgress(

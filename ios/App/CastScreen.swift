@@ -4,6 +4,7 @@ import UIKit
 @MainActor
 struct CastScreen: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var lanTvCast: LanTvCastClient
     @Environment(\.dismiss) private var dismiss
     @State private var pairTarget = ""
     @State private var code = ""
@@ -13,6 +14,11 @@ struct CastScreen: View {
     @State private var showManualUri = false
     @State private var forgetTarget: CastReceiver?
     @FocusState private var codeFocused: Bool
+
+    init(model: AppModel) {
+        self.model = model
+        self._lanTvCast = ObservedObject(wrappedValue: model.lanTvCast)
+    }
 
     private var activeReceiverID: String { model.session.string("receiverId") }
 
@@ -75,16 +81,53 @@ struct CastScreen: View {
                         activeSessionConsole
                     }
 
+                    // Active Apple TV Remote Console
+                    if let tvSession = lanTvCast.session, tvSession.isActive {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(tvSession.playing ? PTColor.ok : PTColor.warn)
+                                    .frame(width: 8, height: 8)
+                                Text("APPLE TV · \(tvSession.device.name.uppercased())")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(PTColor.dim)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(tvSession.mediaKind == "music" ? "Music Player" : "LAN Direct")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(PTColor.ok)
+                            }
+                            Text(tvSession.title.isEmpty ? tvSession.device.name : tvSession.title)
+                                .font(.headline.weight(.bold))
+                                .foregroundStyle(PTColor.ink)
+                                .lineLimit(2)
+                            HStack(spacing: 12) {
+                                Button("-15s") { Task { await model.controlLanTv("skip", deltaMs: -15_000) } }
+                                    .buttonStyle(PTQuietButtonStyle())
+                                Button(tvSession.playing ? "Pause" : "Play") { Task { await model.controlLanTv("togglePlay") } }
+                                    .buttonStyle(PTPrimaryButtonStyle())
+                                Button("+15s") { Task { await model.controlLanTv("skip", deltaMs: 15_000) } }
+                                    .buttonStyle(PTQuietButtonStyle())
+                                Button("Stop") { Task { await model.controlLanTv("stop") } }
+                                    .buttonStyle(PTQuietButtonStyle())
+                            }
+                        }
+                        .padding(14)
+                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.ok.opacity(0.4), lineWidth: 1))
+                    }
+
                     // 01 · NEARBY TVS
+                    let nearbyCount = model.receivers.count + lanTvCast.devices.count
                     VStack(alignment: .leading, spacing: 10) {
                         PTEngravedSectionHeader(
-                            index: "01",
-                            title: "PearTube TVs",
-                            statusText: model.receivers.isEmpty ? nil : "\(model.receivers.count) NEARBY",
-                            statusColor: PTColor.ok
+                            index = "01",
+                            title = "PearTube TVs",
+                            statusText = nearbyCount == 0 ? nil : "\(nearbyCount) NEARBY",
+                            statusColor = PTColor.ok
                         )
 
-                        if model.receivers.isEmpty {
+                        if nearbyCount == 0 {
                             Text("Looking for PearTube TVs on your Wi-Fi. You can also pair a TV below.")
                                 .font(.system(size: 13))
                                 .foregroundStyle(PTColor.dim)
@@ -94,6 +137,41 @@ struct CastScreen: View {
                                 .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
                         } else {
                             VStack(spacing: 10) {
+                                ForEach(lanTvCast.devices) { tv in
+                                    let isPlayingHere = lanTvCast.session?.isActive == true && lanTvCast.session?.device.id == tv.id
+                                    Button {
+                                        Task { await model.castToLanTv(tv) }
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: "appletv.fill")
+                                                .font(.title3)
+                                                .foregroundStyle(isPlayingHere ? PTColor.ok : PTColor.ink)
+                                                .frame(width: 38, height: 38)
+                                                .background(PTColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(tv.name)
+                                                    .font(.system(size: 15, weight: .semibold))
+                                                    .foregroundStyle(PTColor.ink)
+                                                    .lineLimit(1)
+                                                Text(isPlayingHere ? "Playing on Apple TV" : "Apple TV · PearTube")
+                                                    .font(.caption)
+                                                    .foregroundStyle(isPlayingHere ? PTColor.ok : PTColor.dim)
+                                            }
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(PTColor.dim)
+                                        }
+                                        .padding(12)
+                                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous)
+                                                .strokeBorder(isPlayingHere ? PTColor.ok.opacity(0.55) : PTColor.line.opacity(0.6), lineWidth: 0.75)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("cast.appletv.\(tv.id)")
+                                }
                                 ForEach(model.receivers) { receiver in
                                     receiverCard(receiver)
                                 }

@@ -87,6 +87,8 @@ fun TvsDialog(model: AppModel) {
     val ccBusy by model.chromecastBusy.collectAsState()
     val ccStatusText by model.chromecastStatusText.collectAsState()
     val ccError by model.chromecastError.collectAsState()
+    val lanTvDevices by model.lanTvDevices.collectAsState()
+    val lanTvSession by model.lanTvSession.collectAsState()
     var scanner by remember { mutableStateOf(false) }
     var pairCode by remember { mutableStateOf("") }
     var forgetTarget by remember { mutableStateOf<CastReceiver?>(null) }
@@ -94,9 +96,11 @@ fun TvsDialog(model: AppModel) {
 
     LaunchedEffect(Unit) {
         model.discoverChromecasts(force = false)
+        model.discoverLanTvDevices()
         while (true) {
             model.refreshCast()
             model.refreshChromecastStatus()
+            model.refreshLanTvSession()
             delay(3_000)
         }
     }
@@ -262,6 +266,29 @@ fun TvsDialog(model: AppModel) {
                                     )
                                 }
                             },
+                        )
+                    }
+                }
+
+                // Active Apple TV (PearTube TV) Remote Console
+                lanTvSession?.takeIf { it.active }?.let { tvSession ->
+                    item(key = "cast-active-appletv") {
+                        CastRemoteConsoleCard(
+                            statusDotColor = if (tvSession.playing) Accent else Warn,
+                            statusText = "APPLE TV · ${tvSession.device.name}",
+                            modeBadge = if (tvSession.mediaKind == "music") "Music Player" else "LAN Direct",
+                            modeBadgeColor = Accent,
+                            title = tvSession.title.ifBlank { tvSession.device.name },
+                            errorText = tvSession.error,
+                            positionMs = tvSession.positionMs,
+                            durationMs = tvSession.durationMs,
+                            playing = tvSession.playing,
+                            skipSeconds = 15,
+                            onSeekMs = { targetMs -> model.controlLanTv("seek", positionMs = targetMs) },
+                            onSkipBack = { model.controlLanTv("skip", deltaMs = -15_000L) },
+                            onTogglePlay = { model.controlLanTv("togglePlay") },
+                            onSkipForward = { model.controlLanTv("skip", deltaMs = 15_000L) },
+                            onStop = { model.controlLanTv("stop") },
                         )
                     }
                 }
@@ -463,16 +490,17 @@ fun TvsDialog(model: AppModel) {
                 }
 
                 // 02 · PEARTUBE TV RECEIVERS
+                val totalPearTubeTvs = cast.receivers.size + lanTvDevices.size
                 item(key = "cast-sec-pt") {
                     EngravedSectionHeader(
                         index = "02",
                         title = "PearTube TVs",
-                        statusText = if (cast.receivers.isNotEmpty()) "${cast.receivers.size} NEARBY" else null,
+                        statusText = if (totalPearTubeTvs > 0) "$totalPearTubeTvs NEARBY" else null,
                         statusColor = Accent,
                     )
                 }
 
-                if (cast.receivers.isEmpty()) {
+                if (totalPearTubeTvs == 0) {
                     item(key = "cast-pt-empty") {
                         Text(
                             text = "No PearTube TV receivers found on this network yet.",
@@ -487,6 +515,63 @@ fun TvsDialog(model: AppModel) {
                         )
                     }
                 } else {
+                    if (lanTvDevices.isNotEmpty()) {
+                        items(lanTvDevices, key = { "appletv-${it.id}" }) { tv ->
+                            val isPlayingHere = lanTvSession?.active == true && lanTvSession?.device?.id == tv.id
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(CardShape)
+                                    .background(if (isPlayingHere) CardElevated else CardBg)
+                                    .border(
+                                        width = 0.75.dp,
+                                        color = if (isPlayingHere) Accent.copy(alpha = 0.55f) else GlassBorder,
+                                        shape = CardShape,
+                                    )
+                                    .clickable(enabled = !ccBusy) { model.castToLanTv(tv) }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(if (isPlayingHere) Accent.copy(alpha = 0.16f) else CardElevated),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        CastIcon,
+                                        contentDescription = null,
+                                        tint = if (isPlayingHere) Accent else Ink,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = tv.name,
+                                        color = Ink,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = if (isPlayingHere) "Playing on Apple TV" else "Apple TV · PearTube",
+                                        color = if (isPlayingHere) Accent else Dim,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (isPlayingHere) {
+                                    CastStatusChip(label = "ACTIVE", color = Accent)
+                                } else {
+                                    Icon(ChevronRightIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
                     items(cast.receivers, key = { it.id }) { receiver ->
                         val isPlayingHere = session?.receiverId == receiver.id
                         val statusText = when {

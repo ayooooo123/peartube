@@ -94,6 +94,13 @@ data class TvCommand(
     val positionMs: Long? = null,
     val deltaMs: Long? = null,
     val stream: Int? = null,
+    val entryKey: String = "",
+    val entryId: String = "",
+    val entrySize: Long = 0L,
+    val artist: String = "",
+    val album: String = "",
+    val artUrl: String = "",
+    val mediaKind: String = "",
 ) {
     companion object {
         fun from(json: JSONObject): TvCommand {
@@ -109,6 +116,17 @@ data class TvCommand(
                 positionMs = if (json.isNull("positionMs")) null else json.optLong("positionMs"),
                 deltaMs = if (json.isNull("deltaMs")) null else json.optLong("deltaMs"),
                 stream = if (json.isNull("stream")) null else json.optInt("stream"),
+                entryKey = entry?.optString("key").orEmpty(),
+                entryId = entry?.optString("id").orEmpty(),
+                entrySize = entry?.optLong("size", 0L) ?: 0L,
+                artist = entry?.optString("artist")?.takeIf { it.isNotBlank() }
+                    ?: json.optString("artist").orEmpty(),
+                album = entry?.optString("album")?.takeIf { it.isNotBlank() }
+                    ?: json.optString("album").orEmpty(),
+                artUrl = entry?.optString("artUrl")?.takeIf { it.isNotBlank() }
+                    ?: json.optString("artUrl").orEmpty(),
+                mediaKind = entry?.optString("mediaKind")?.takeIf { it.isNotBlank() }
+                    ?: json.optString("mediaKind").orEmpty(),
             )
         }
     }

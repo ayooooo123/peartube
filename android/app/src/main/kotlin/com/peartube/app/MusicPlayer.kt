@@ -121,6 +121,14 @@ data class TrackItem(
             }
             val streamUserAgent = json.optString("streamUserAgent")
             val externalVideoId = json.optString("externalVideoId")
+            val persistedStreamUrl = json.optString("entryStreamUrl")
+            // Ephemeral loopback blob-server URLs change port across app restarts; clear them for
+            // non-external library entries so resume resolves the live blob server cleanly.
+            val sanitizedStreamUrl = if (externalStreamSource == null && isLoopbackStreamUrl(persistedStreamUrl)) {
+                ""
+            } else {
+                persistedStreamUrl
+            }
             val entry = Entry(
                 key = json.getString("entryKey"),
                 id = json.optString("entryId"),
@@ -129,7 +137,7 @@ data class TrackItem(
                 sha256 = json.optString("entrySha256"),
                 local = json.optBoolean("entryLocal"),
                 cachedBytes = json.optLong("entryCachedBytes"),
-                streamUrl = json.optString("entryStreamUrl"),
+                streamUrl = sanitizedStreamUrl,
                 magnetUrl = json.optString("entryMagnetUrl"),
                 source = json.optString("entrySource"),
                 sourceKind = json.optString("entrySourceKind"),
@@ -514,6 +522,38 @@ object MusicQueue {
         return state.copy(order = state.order.take(state.index + 1), updatedAt = nowMs)
     }
 
+    /**
+     * Returns up to [count] distinct upcoming tracks after the current position, wrapping around
+     * to the start of the queue when [RepeatMode.All] is active.
+     */
+    fun upcomingTracks(state: MusicState, count: Int = 3): List<TrackItem> {
+        if (!state.hasQueue || count <= 0 || state.order.size <= 1) return emptyList()
+        val currentKey = state.currentTrack?.key
+        val out = ArrayList<TrackItem>(count)
+        val seen = HashSet<String>(count + 1)
+        if (currentKey != null) seen.add(currentKey)
+
+        var idx = state.index + 1
+        while (idx < state.order.size && out.size < count) {
+            val item = state.queue.getOrNull(state.order[idx])
+            if (item != null && seen.add(item.key)) {
+                out.add(item)
+            }
+            idx++
+        }
+        if (state.repeat == RepeatMode.All && out.size < count) {
+            var wrap = 0
+            while (wrap < state.index && out.size < count) {
+                val item = state.queue.getOrNull(state.order[wrap])
+                if (item != null && seen.add(item.key)) {
+                    out.add(item)
+                }
+                wrap++
+            }
+        }
+        return out
+    }
+
     fun pauseForVideo(state: MusicState, nowMs: Long = System.currentTimeMillis()): MusicState {
         if (!state.hasQueue) return state
         return state.copy(
@@ -688,19 +728,28 @@ object MusicQueue {
     }
 }
 
+internal fun isLoopbackStreamUrl(url: String): Boolean {
+    val clean = url.trim().lowercase()
+    return clean.startsWith("http://127.0.0.1:") || clean.startsWith("http://localhost:")
+}
+
 /**
  * Manages AAudio-only playback via NativePlayer.openWithOptions (no video Surface needed),
- * 250 ms polling, auto-advance, and AtomicFile persistence in dataDir/music-state.json.
+ * 250 ms polling, auto-advance, lookahead prefetching of the next 3 tracks, and AtomicFile
+ * persistence in dataDir/music-state.json.
  */
 class MusicPlayerController(
     private val context: Context,
     private val scope: CoroutineScope,
     private val dataDir: File,
     private val resolveStreamUrl: suspend (Entry) -> Entry,
+    private val prefetchLibraryTrack: suspend (Entry) -> Unit = {},
     private val fetchAutoplayTracks: suspend (TrackItem, Set<String>) -> List<TrackItem> = { _, _ -> emptyList() },
     private val onStartingMusic: () -> Unit,
     private val onPlaybackActiveChanged: (Boolean) -> Unit,
     private val onStatePersisted: (MusicState) -> Unit = {},
+    private val onTrackFeedback: (TrackItem, TrackFeedbackKind) -> Unit = { _, _ -> },
+    private val audioCache: AudioStreamCache = AudioStreamCache(File(context.cacheDir, "music-queue-cache")),
 ) {
     private val stateFile = AtomicFile(File(dataDir, "music-state.json"))
     private val _state = MutableStateFlow(loadPersisted())
@@ -711,6 +760,9 @@ class MusicPlayerController(
     private var openJob: Job? = null
     private var pollJob: Job? = null
     private var autoplayJob: Job? = null
+    private var prefetchJob: Job? = null
+    private var lastPrefetchSignature: String = ""
+    private var pinnedCacheKeys: Set<String> = emptySet()
     private var lastAutoplaySeedKey: String? = null
     private var pendingSeekMs: Long? = null
     private var pendingRemoteState: AccountMusicState? = null
@@ -791,6 +843,7 @@ class MusicPlayerController(
         _state.value = step.state.copy(autoplayLoading = false)
         persist(step.state)
         step.openTrack?.let { openAndPlay(it, seekMs = 0L) }
+        schedulePrefetchUpcoming()
         maybeRefillAutoplay()
     }
 
@@ -802,6 +855,7 @@ class MusicPlayerController(
         _state.value = step.state
         persist(step.state)
         step.openTrack?.let { openAndPlay(it, seekMs = 0L) }
+        schedulePrefetchUpcoming()
     }
 
     fun playLast(items: List<TrackItem>, sourceLabel: String = "") {
@@ -812,6 +866,7 @@ class MusicPlayerController(
         _state.value = step.state
         persist(step.state)
         step.openTrack?.let { openAndPlay(it, seekMs = 0L) }
+        schedulePrefetchUpcoming()
     }
 
     fun togglePlayPause() {
@@ -844,18 +899,33 @@ class MusicPlayerController(
             runCatching { NativePlayer.play(h) }
             onPlaybackActiveChanged(true)
             ensurePolling(h)
+            schedulePrefetchUpcoming()
         } else {
             openAndPlay(track, seekMs = cur.positionMs)
+            schedulePrefetchUpcoming()
         }
     }
 
     fun next() {
+        val before = _state.value
+        before.currentTrack?.let { curTrack ->
+            val posMs = before.positionMs
+            val durMs = before.durationMs ?: 0L
+            val quickSkip = posMs in 2_000L until 25_000L && (durMs <= 0L || posMs < (durMs * 20L) / 100L)
+            val mostlyHeard = posMs >= 90_000L || (durMs > 0L && posMs >= (durMs * 65L) / 100L)
+            if (quickSkip) {
+                onTrackFeedback(curTrack, TrackFeedbackKind.QuickSkip)
+            } else if (mostlyHeard) {
+                onTrackFeedback(curTrack, TrackFeedbackKind.Completed)
+            }
+        }
         val step = MusicQueue.next(_state.value, userTriggered = true)
         if (step.openTrack != null) {
             _state.value = step.state
             persist(step.state)
             onStartingMusic()
             openAndPlay(step.openTrack, seekMs = 0L)
+            schedulePrefetchUpcoming()
             maybeRefillAutoplay()
         } else if (step.reachedEnd) {
             if (_state.value.autoplay && _state.value.hasQueue) {
@@ -877,6 +947,7 @@ class MusicPlayerController(
             step.openTrack != null -> {
                 onStartingMusic()
                 openAndPlay(step.openTrack, seekMs = 0L)
+                schedulePrefetchUpcoming()
             }
             step.seekToMs != null -> seekTo(step.seekToMs)
         }
@@ -889,6 +960,7 @@ class MusicPlayerController(
         step.openTrack?.let {
             onStartingMusic()
             openAndPlay(it, seekMs = 0L)
+            schedulePrefetchUpcoming()
             maybeRefillAutoplay()
         }
     }
@@ -910,12 +982,14 @@ class MusicPlayerController(
         val next = MusicQueue.toggleShuffle(_state.value)
         _state.value = next
         persist(next)
+        schedulePrefetchUpcoming()
     }
 
     fun cycleRepeat() {
         val next = MusicQueue.cycleRepeat(_state.value)
         _state.value = next
         persist(next)
+        schedulePrefetchUpcoming()
         if (next.repeat != RepeatMode.One) {
             maybeRefillAutoplay()
         }
@@ -959,18 +1033,47 @@ class MusicPlayerController(
             }
             step.openTrack != null -> {
                 openAndPlay(step.openTrack, seekMs = 0L)
+                schedulePrefetchUpcoming()
                 maybeRefillAutoplay()
             }
-            else -> maybeRefillAutoplay()
+            else -> {
+                schedulePrefetchUpcoming()
+                maybeRefillAutoplay()
+            }
         }
     }
 
     fun clearUpNext() {
         autoplayJob?.cancel()
         autoplayJob = null
+        prefetchJob?.cancel()
+        prefetchJob = null
+        lastPrefetchSignature = ""
         val next = MusicQueue.clearUpNext(_state.value).copy(autoplayLoading = false)
         _state.value = next
         persist(next)
+    }
+
+    /**
+     * Removes unplayed upcoming tracks by [normalizedArtist] (used when the user quick-skips or
+     * dislikes an artist during Global Radio) and triggers a background refill when needed.
+     */
+    fun pruneArtistFromUpNext(normalizedArtist: String) {
+        if (normalizedArtist.isEmpty()) return
+        val cur = _state.value
+        if (!cur.hasQueue || cur.upNextCount <= 0) return
+        val head = cur.order.take(cur.index + 1)
+        val tail = cur.order.drop(cur.index + 1).filter { idx ->
+            val item = cur.queue.getOrNull(idx) ?: return@filter false
+            val itemNorm = fold(ExternalDiscoveryApi.extractPrimaryArtist(item.artist).ifBlank { item.artist })
+            itemNorm != normalizedArtist
+        }
+        if (tail.size == cur.upNextCount) return
+        val nextState = cur.copy(order = head + tail, updatedAt = System.currentTimeMillis())
+        _state.value = nextState
+        persist(nextState)
+        schedulePrefetchUpcoming()
+        maybeRefillAutoplay()
     }
 
     /** Rule 3: Music waits for a video. Pauses audio, retains track, position, and queue. */
@@ -1001,6 +1104,10 @@ class MusicPlayerController(
         openJob = null
         autoplayJob?.cancel()
         autoplayJob = null
+        prefetchJob?.cancel()
+        prefetchJob = null
+        lastPrefetchSignature = ""
+        updatePinnedCacheKeys(emptySet())
         lastAutoplaySeedKey = null
         closeHandle()
         val stopped = MusicQueue.stop(_state.value).copy(autoplayLoading = false)
@@ -1022,10 +1129,19 @@ class MusicPlayerController(
         val cur = _state.value
         if (cur.queue.isEmpty() || entries.isEmpty()) return
         val byKey = entries.associateBy { it.key }
+        val byIdHash = entries
+            .filter { it.id.isNotBlank() && it.sha256.isNotBlank() }
+            .associateBy { "${it.id}|${it.sha256}" }
         var changed = false
         val updated = cur.queue.map { item ->
+            if (item.isExternalStream) return@map item
             val fresh = byKey[item.key]
-            if (fresh != null && fresh.streamUrl != item.entry.streamUrl) {
+                ?: if (item.entry.id.isNotBlank() && item.entry.sha256.isNotBlank()) {
+                    byIdHash["${item.entry.id}|${item.entry.sha256}"]
+                } else {
+                    null
+                }
+            if (fresh != null && fresh != item.entry) {
                 changed = true
                 item.copy(entry = fresh)
             } else {
@@ -1097,7 +1213,8 @@ class MusicPlayerController(
         val cur = _state.value
         if (!cur.autoplay || !cur.hasQueue) return
         if (cur.repeat == RepeatMode.One && !advanceWhenReady) return
-        if (!force && cur.upNextCount > 2) return
+        val refillThreshold = if (cur.sourceLabel == GLOBAL_RADIO_SOURCE_LABEL) 4 else 2
+        if (!force && cur.upNextCount > refillThreshold) return
         val seed = cur.currentTrack ?: return
         if (seed.title.isBlank() && seed.artist.isBlank() && seed.externalVideoId.isBlank()) return
         if (!force && autoplayJob?.isActive == true) return
@@ -1123,6 +1240,7 @@ class MusicPlayerController(
                 val appended = MusicQueue.appendAutoplay(latest, fetched).copy(autoplayLoading = false)
                 _state.value = appended
                 persist(appended)
+                schedulePrefetchUpcoming()
                 if (advanceWhenReady) {
                     val step = MusicQueue.next(appended, userTriggered = false)
                     _state.value = step.state
@@ -1130,11 +1248,85 @@ class MusicPlayerController(
                     if (step.openTrack != null) {
                         onStartingMusic()
                         openAndPlay(step.openTrack, seekMs = 0L)
+                        schedulePrefetchUpcoming()
                         maybeRefillAutoplay()
                     } else {
                         closeHandle()
                         onPlaybackActiveChanged(false)
                     }
+                }
+            }
+        }
+    }
+
+    private fun updatePinnedCacheKeys(next: Set<String>) {
+        val toUnpin = pinnedCacheKeys - next
+        val toPin = next - pinnedCacheKeys
+        toUnpin.forEach(audioCache::unpin)
+        toPin.forEach(audioCache::pin)
+        pinnedCacheKeys = next
+    }
+
+    /**
+     * Pre-resolves and caches the next 3 upcoming tracks in the queue (both external HTTPS streams
+     * into [AudioStreamCache] and remote P2P library tracks via [prefetchLibraryTrack]) so manual
+     * skips and auto-advance transitions start immediately — even with the Android screen locked.
+     */
+    private fun schedulePrefetchUpcoming(count: Int = PREFETCH_LOOKAHEAD) {
+        val cur = _state.value
+        if (!cur.hasQueue) return
+        val upcoming = MusicQueue.upcomingTracks(cur, count)
+        val desiredPins = buildSet {
+            cur.currentTrack?.takeIf { it.isExternalStream }?.let { add(AudioStreamCache.cacheKeyFor(it)) }
+            upcoming.filter { it.isExternalStream }.forEach { add(AudioStreamCache.cacheKeyFor(it)) }
+        }
+        updatePinnedCacheKeys(desiredPins)
+        val sig = upcoming.joinToString("|") { it.key }
+        if (sig.isEmpty() || sig == lastPrefetchSignature) return
+        lastPrefetchSignature = sig
+        prefetchJob?.cancel()
+        prefetchJob = scope.launch(Dispatchers.IO) {
+            // Brief yield so the currently opening track claims the network first.
+            delay(350L)
+            for (nextTrack in upcoming) {
+                if (!nextTrack.isExternalStream) {
+                    if (!isSaved(nextTrack.entry)) {
+                        runCatching { prefetchLibraryTrack(nextTrack.entry) }
+                    }
+                    continue
+                }
+                val cacheKey = AudioStreamCache.cacheKeyFor(nextTrack)
+                if (audioCache.isCached(cacheKey)) continue
+                val existingUrl = nextTrack.entry.streamUrl.trim()
+                var resolvedUrl = existingUrl
+                var userAgent = nextTrack.streamUserAgent
+                if (resolvedUrl.isBlank()) {
+                    val fresh = runCatching {
+                        if (nextTrack.externalVideoId.isNotBlank()) {
+                            ExternalDiscoveryApi.resolveYouTubeAudioStream(nextTrack.externalVideoId)
+                        } else {
+                            ExternalDiscoveryApi.resolveFullSongStream(nextTrack.artist, nextTrack.title)
+                        }
+                    }.getOrNull() ?: continue
+                    resolvedUrl = fresh.streamUrl
+                    userAgent = fresh.userAgent
+                    val updatedTrack = nextTrack.copy(
+                        entry = nextTrack.entry.copy(streamUrl = fresh.streamUrl),
+                        streamUserAgent = fresh.userAgent,
+                        externalVideoId = fresh.videoId,
+                        externalSaveUrl = fresh.watchUrl,
+                        externalSaveKind = "youtube",
+                    )
+                    withContext(Dispatchers.Main.immediate) {
+                        val latest = _state.value
+                        val updatedQueue = latest.queue.map { if (it.key == nextTrack.key) updatedTrack else it }
+                        if (updatedQueue != latest.queue) {
+                            _state.value = latest.copy(queue = updatedQueue)
+                        }
+                    }
+                }
+                if (resolvedUrl.isNotBlank()) {
+                    audioCache.prefetch(cacheKey, resolvedUrl, userAgent)
                 }
             }
         }
@@ -1148,67 +1340,80 @@ class MusicPlayerController(
         onPlaybackActiveChanged(true)
         openJob = scope.launch {
             var activeTrack = track
-            val resolved = if (track.isExternalStream) {
-                val existingUrl = track.entry.streamUrl.trim()
-                if (existingUrl.isNotBlank()) {
-                    track.entry
-                } else {
-                    // Lazy resolution for infinite radio tracks: resolve fresh playable audio right on open.
-                    val fresh = if (track.externalVideoId.isNotBlank()) {
-                        ExternalDiscoveryApi.resolveYouTubeAudioStream(track.externalVideoId)
-                    } else {
-                        ExternalDiscoveryApi.resolveFullSongStream(track.artist, track.title)
-                    }
-                    if (fresh != null) {
-                        val updatedEntry = track.entry.copy(streamUrl = fresh.streamUrl)
-                        activeTrack = track.copy(
-                            entry = updatedEntry,
-                            streamUserAgent = fresh.userAgent,
-                            externalVideoId = fresh.videoId,
-                            externalSaveUrl = fresh.watchUrl,
-                            externalSaveKind = "youtube",
-                        )
-                        val cur = _state.value
-                        val updatedQueue = cur.queue.map { if (it.key == track.key) activeTrack else it }
-                        _state.value = cur.copy(
-                            queue = updatedQueue,
-                            durationMs = fresh.durationMs.takeIf { it > 0L } ?: cur.durationMs,
-                        )
-                        updatedEntry
-                    } else {
-                        track.entry
-                    }
-                }
-            } else {
-                runCatching { resolveStreamUrl(track.entry) }.getOrDefault(track.entry)
-            }
-            val rawUrl = resolved.streamUrl.trim()
-            if (rawUrl.isBlank()) {
-                if (activeTrack.isExternalStream && autoSkipDepth < 3 && _state.value.upNextCount > 0) {
-                    val step = MusicQueue.next(_state.value, userTriggered = false)
-                    _state.value = step.state
-                    persist(step.state)
-                    if (step.openTrack != null) {
-                        openAndPlay(step.openTrack, seekMs = 0L, autoSkipDepth = autoSkipDepth + 1)
-                        return@launch
-                    }
-                }
-                _state.value = _state.value.copy(
-                    playing = false,
-                    buffering = false,
-                    error = "Track stream is not available yet.",
-                )
-                onPlaybackActiveChanged(false)
-                return@launch
-            }
-            // Only bridge HTTPS audio streams that need a custom User-Agent (e.g. YouTube audio/mp4).
-            // Plain HTTPS audio opens directly in NativePlayer via oxideav-http/tls.
-            val url = if (rawUrl.startsWith("https://", ignoreCase = true) && activeTrack.streamUserAgent.isNotBlank()) {
+            val cachedLocalFile = if (track.isExternalStream) {
                 withContext(Dispatchers.IO) {
-                    LocalStreamProxy.register(rawUrl, activeTrack.streamUserAgent)
+                    audioCache.getCachedFile(AudioStreamCache.cacheKeyFor(track))
                 }
             } else {
-                rawUrl
+                null
+            }
+            val url = if (cachedLocalFile != null) {
+                withContext(Dispatchers.IO) {
+                    LocalStreamProxy.registerFile(cachedLocalFile)
+                }
+            } else {
+                val resolved = if (track.isExternalStream) {
+                    val existingUrl = track.entry.streamUrl.trim()
+                    if (existingUrl.isNotBlank()) {
+                        track.entry
+                    } else {
+                        // Lazy resolution for infinite radio tracks: resolve fresh playable audio right on open.
+                        val fresh = if (track.externalVideoId.isNotBlank()) {
+                            ExternalDiscoveryApi.resolveYouTubeAudioStream(track.externalVideoId)
+                        } else {
+                            ExternalDiscoveryApi.resolveFullSongStream(track.artist, track.title)
+                        }
+                        if (fresh != null) {
+                            val updatedEntry = track.entry.copy(streamUrl = fresh.streamUrl)
+                            activeTrack = track.copy(
+                                entry = updatedEntry,
+                                streamUserAgent = fresh.userAgent,
+                                externalVideoId = fresh.videoId,
+                                externalSaveUrl = fresh.watchUrl,
+                                externalSaveKind = "youtube",
+                            )
+                            val cur = _state.value
+                            val updatedQueue = cur.queue.map { if (it.key == track.key) activeTrack else it }
+                            _state.value = cur.copy(
+                                queue = updatedQueue,
+                                durationMs = fresh.durationMs.takeIf { it > 0L } ?: cur.durationMs,
+                            )
+                            updatedEntry
+                        } else {
+                            track.entry
+                        }
+                    }
+                } else {
+                    runCatching { resolveStreamUrl(track.entry) }.getOrDefault(track.entry)
+                }
+                val rawUrl = resolved.streamUrl.trim()
+                if (rawUrl.isBlank()) {
+                    if (activeTrack.isExternalStream && autoSkipDepth < 3 && _state.value.upNextCount > 0) {
+                        val step = MusicQueue.next(_state.value, userTriggered = false)
+                        _state.value = step.state
+                        persist(step.state)
+                        if (step.openTrack != null) {
+                            openAndPlay(step.openTrack, seekMs = 0L, autoSkipDepth = autoSkipDepth + 1)
+                            return@launch
+                        }
+                    }
+                    _state.value = _state.value.copy(
+                        playing = false,
+                        buffering = false,
+                        error = "Track stream is not available yet.",
+                    )
+                    onPlaybackActiveChanged(false)
+                    return@launch
+                }
+                // Only bridge HTTPS audio streams that need a custom User-Agent (e.g. YouTube audio/mp4).
+                // Plain HTTPS audio opens directly in NativePlayer via oxideav-http/tls.
+                if (rawUrl.startsWith("https://", ignoreCase = true) && activeTrack.streamUserAgent.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        LocalStreamProxy.register(rawUrl, activeTrack.streamUserAgent)
+                    }
+                } else {
+                    rawUrl
+                }
             }
             val soundfont = SoundFont.file(dataDir).takeIf { it.isFile }?.path
             var failure: String? = null
@@ -1239,6 +1444,7 @@ class MusicPlayerController(
                 handle = opened
                 openedKey = track.key
                 ensurePolling(opened)
+                schedulePrefetchUpcoming()
             }
         }
     }
@@ -1261,25 +1467,20 @@ class MusicPlayerController(
                         ?.takeIf { it.isNotEmpty() }
                     val activeAudioOutput = ps.audioOutput?.trim()?.takeIf { it.isNotEmpty() }
                     val cur = _state.value
-                    val updated = cur.copy(
-                        positionMs = ps.positionMs,
-                        durationMs = ps.durationMs ?: cur.durationMs,
-                        playing = ps.playing && !ps.ended,
-                        buffering = ps.buffering && ps.error == null,
-                        error = ps.error,
-                        audioCodec = activeAudioCodec ?: cur.audioCodec,
-                        audioOutput = activeAudioOutput ?: cur.audioOutput,
-                    )
-                    _state.value = updated
-                    if (++persistCounter % 20 == 0) persist(updated)
                     if (ps.ended) {
-                        val step = MusicQueue.next(updated, userTriggered = false)
+                        cur.currentTrack?.let { onTrackFeedback(it, TrackFeedbackKind.Completed) }
+                        val step = MusicQueue.next(cur, userTriggered = false)
                         if (step.openTrack != null) {
+                            // Transition directly into playing+buffering for the next track so the
+                            // foreground service wake lock and worklet stay continuously held across
+                            // screen-locked track changes.
                             _state.value = step.state
                             persist(step.state)
                             openAndPlay(step.openTrack, seekMs = 0L)
+                            schedulePrefetchUpcoming()
                             maybeRefillAutoplay()
-                        } else if (updated.autoplay && updated.hasQueue) {
+                        } else if (cur.autoplay && cur.hasQueue) {
+                            _state.value = cur.copy(buffering = true, updatedAt = System.currentTimeMillis())
                             maybeRefillAutoplay(advanceWhenReady = true, force = true)
                         } else {
                             _state.value = step.state
@@ -1289,6 +1490,17 @@ class MusicPlayerController(
                         }
                         break
                     }
+                    val updated = cur.copy(
+                        positionMs = ps.positionMs,
+                        durationMs = ps.durationMs ?: cur.durationMs,
+                        playing = ps.playing,
+                        buffering = ps.buffering && ps.error == null,
+                        error = ps.error,
+                        audioCodec = activeAudioCodec ?: cur.audioCodec,
+                        audioOutput = activeAudioOutput ?: cur.audioOutput,
+                    )
+                    _state.value = updated
+                    if (++persistCounter % 20 == 0) persist(updated)
                     if (!ps.playing && !ps.buffering) {
                         // Stay attached while paused so togglePlayPause is instant, just poll slower.
                         delay(500)
@@ -1309,5 +1521,9 @@ class MusicPlayerController(
         if (h != 0L) {
             runCatching { NativePlayer.close(h) }
         }
+    }
+
+    companion object {
+        private const val PREFETCH_LOOKAHEAD = 3
     }
 }

@@ -276,10 +276,17 @@ export async function createBlobs (ctx) {
     for (let i = start; i < end; i++) core.get(i, { wait: false }).catch(() => {})
   }
   const warmAttached = new WeakSet()
+  const warmFull = new Set()
   let playerActive = false
   function setPlayerActive (active) {
     playerActive = Boolean(active)
-    if (playerActive) for (const ranges of warmRanges.values()) for (const r of ranges) r.destroy()
+    if (playerActive) {
+      for (const [tag, ranges] of [...warmRanges]) {
+        if (warmFull.has(tag)) continue
+        for (const r of ranges) r.destroy()
+        warmRanges.delete(tag)
+      }
+    }
   }
 
   function attachUploadWarmth (core) {
@@ -408,30 +415,57 @@ export async function createBlobs (ctx) {
   }
 
   // Bounded head (4 MiB) + tail (1 MiB moov/cues) prefetcher so playback starts immediately.
+  // Music queue lookahead passes `{ full: true }` for tracks <= 64 MiB so the next 2-3 songs are cached whole.
+  const MAX_FULL_WARM_BYTES = 64 * 1024 * 1024
   const warmRanges = new Map()
-  async function warm (entry) {
+  async function warm (entry, { full = false } = {}) {
     if (!entry?.blobs || !entry?.blob) return
+    const owned = isOwnedBlob(entry.blobs)
+    if (owned) return
     ctx.net.wantContent(entry.blobs)
     const core = await blobCore(entry.blobs)
-    if (!isOwnedBlob(entry.blobs) && core.peers.length === 0 && !wholeHere(core)) {
+    if (wholeHere(core)) return
+    if (core.peers.length === 0) {
       const ch = typeof entry.channel === 'string' ? entry.channel.trim().toLowerCase() : ''
       if (!ch || !ctx.net.refreshOverlayTopic(`channel:${ch}`)) ctx.net.refreshAllOverlayTopics()
     }
-    const tag = `${entry.blobs}:${entry.blob.blockOffset}`
-    if (warmRanges.has(tag)) return
+    const { blockOffset, blockLength, byteLength } = entry.blob
+    if (blockLength <= 0) return
+    const wantFull = Boolean(full) && byteLength > 0 && byteLength <= MAX_FULL_WARM_BYTES
+    const tag = `${entry.blobs}:${blockOffset}`
+    if (warmRanges.has(tag)) {
+      if (!wantFull || warmFull.has(tag)) return
+      for (const r of warmRanges.get(tag)) r.destroy()
+      warmRanges.delete(tag)
+      warmFull.delete(tag)
+    }
     if (warmRanges.size >= 8) {
       const oldest = warmRanges.keys().next().value
       for (const r of warmRanges.get(oldest)) r.destroy()
       warmRanges.delete(oldest)
+      warmFull.delete(oldest)
     }
-    const { blockOffset, blockLength, byteLength } = entry.blob
-    const avgBs = Math.max(4096, Math.round((byteLength || BLOB_BLOCK_SIZE) / Math.max(1, blockLength)))
-    const scale = avgBs <= 16384 ? 3 : avgBs <= 131072 ? 2 : 1
     const endBlock = blockOffset + blockLength
-    const headEnd = Math.min(endBlock, blockOffset + 8 * scale)
-    const ranges = [core.download({ start: blockOffset, end: headEnd, linear: true })]
-    if (endBlock > headEnd) ranges.push(core.download({ start: Math.max(headEnd, endBlock - 2 * scale), end: endBlock, linear: true }))
+    let ranges
+    if (wantFull) {
+      ranges = [core.download({ start: blockOffset, end: endBlock, linear: true })]
+      warmFull.add(tag)
+    } else {
+      const avgBs = Math.max(4096, Math.round((byteLength || BLOB_BLOCK_SIZE) / Math.max(1, blockLength)))
+      let scale = 1
+      if (avgBs <= 16384) scale = 3
+      else if (avgBs <= 131072) scale = 2
+      const headEnd = Math.min(endBlock, blockOffset + 8 * scale)
+      ranges = [core.download({ start: blockOffset, end: headEnd, linear: true })]
+      if (endBlock > headEnd) ranges.push(core.download({ start: Math.max(headEnd, endBlock - 2 * scale), end: endBlock, linear: true }))
+    }
     warmRanges.set(tag, ranges)
+    Promise.allSettled(ranges.map(r => r.done())).then(() => {
+      if (warmRanges.get(tag) === ranges) {
+        warmRanges.delete(tag)
+        warmFull.delete(tag)
+      }
+    })
   }
 
   async function entryCachedBytes (core, entry) {
@@ -535,6 +569,7 @@ export async function createBlobs (ctx) {
         if (tag.startsWith(`${entry.blobs}:`)) {
           for (const r of ranges) r.destroy()
           warmRanges.delete(tag)
+          warmFull.delete(tag)
         }
       }
       ctx.net.leaveContent(entry.blobs)
@@ -756,6 +791,7 @@ export async function createBlobs (ctx) {
       if (warmRanges.has(tag)) {
         for (const r of warmRanges.get(tag)) r.destroy()
         warmRanges.delete(tag)
+        warmFull.delete(tag)
       }
       if (!slotSet.has(entry.blobs) && blobCores.has(entry.blobs)) {
         const openCore = blobCores.get(entry.blobs)
@@ -787,6 +823,7 @@ export async function createBlobs (ctx) {
       if (keepBlobsHex && tag.startsWith(`${keepBlobsHex}:`)) continue
       for (const r of ranges) r.destroy()
       warmRanges.delete(tag)
+      warmFull.delete(tag)
     }
     await ctx.catalog?.search?.('').catch(() => {})
     let clearedBytes = 0
@@ -1420,6 +1457,7 @@ export async function createBlobs (ctx) {
       ctx.storage.store.unwatch(onCoreWake)
       for (const ranges of warmRanges.values()) for (const r of ranges) r.destroy()
       warmRanges.clear()
+      warmFull.clear()
       await server?.close().catch(() => {})
       for (const rec of httpOwned.values()) { clearTimeout(rec.timer); await rec.core.close().catch(() => {}) }
       httpOwned.clear()

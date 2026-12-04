@@ -22,7 +22,7 @@ dependencies = [
 [[package]]
 name = "audio-trim"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -65,9 +65,9 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "bytes"
-version = "1.12.1"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cbc"
@@ -80,9 +80,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.5.1"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f360145194ee8e21db5ee7f3fcd4fe52210864c75c985dae33218202c8bbe040"
+checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -113,7 +113,7 @@ dependencies = [
 [[package]]
 name = "codec-als"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -121,7 +121,7 @@ dependencies = [
 [[package]]
 name = "codec-ape"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -129,7 +129,7 @@ dependencies = [
 [[package]]
 name = "codec-apple-audio"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -137,7 +137,7 @@ dependencies = [
 [[package]]
 name = "codec-atrac"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -145,7 +145,7 @@ dependencies = [
 [[package]]
 name = "codec-dca"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -154,7 +154,7 @@ dependencies = [
 [[package]]
 name = "codec-dv"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -162,7 +162,7 @@ dependencies = [
 [[package]]
 name = "codec-gsm"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -170,7 +170,7 @@ dependencies = [
 [[package]]
 name = "codec-lpcm"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -178,7 +178,7 @@ dependencies = [
 [[package]]
 name = "codec-midi"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -186,7 +186,7 @@ dependencies = [
 [[package]]
 name = "codec-mlp"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -195,7 +195,7 @@ dependencies = [
 [[package]]
 name = "codec-mp1"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "mpegaudiodsp",
  "oxideav-core",
@@ -204,7 +204,7 @@ dependencies = [
 [[package]]
 name = "codec-mp2"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
  "oxideav-mp2",
@@ -213,7 +213,7 @@ dependencies = [
 [[package]]
 name = "codec-musepack"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "mpegaudiodsp",
  "oxideav-core",
@@ -222,7 +222,7 @@ dependencies = [
 [[package]]
 name = "codec-ra"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -230,7 +230,7 @@ dependencies = [
 [[package]]
 name = "codec-rv"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -238,7 +238,7 @@ dependencies = [
 [[package]]
 name = "codec-shorten"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -246,7 +246,7 @@ dependencies = [
 [[package]]
 name = "codec-speech"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -254,7 +254,7 @@ dependencies = [
 [[package]]
 name = "codec-speex"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -262,7 +262,7 @@ dependencies = [
 [[package]]
 name = "codec-svq1"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -270,7 +270,7 @@ dependencies = [
 [[package]]
 name = "codec-svq3"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "compcol",
  "oxideav-core",
@@ -279,7 +279,7 @@ dependencies = [
 [[package]]
 name = "codec-tak"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -287,7 +287,7 @@ dependencies = [
 [[package]]
 name = "codec-tracker"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -295,7 +295,7 @@ dependencies = [
 [[package]]
 name = "codec-tta"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -303,7 +303,7 @@ dependencies = [
 [[package]]
 name = "codec-vp3"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -311,7 +311,7 @@ dependencies = [
 [[package]]
 name = "codec-vp56"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -319,7 +319,7 @@ dependencies = [
 [[package]]
 name = "codec-wavpack"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -328,7 +328,7 @@ dependencies = [
 [[package]]
 name = "codec-wma"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -336,7 +336,7 @@ dependencies = [
 [[package]]
 name = "codec-wmv"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -345,7 +345,7 @@ dependencies = [
 [[package]]
 name = "codecs"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "codec-als",
  "codec-ape",
@@ -422,9 +422,9 @@ dependencies = [
 
 [[package]]
 name = "combine"
-version = "4.6.8"
+version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfc320937d09e6de266b31b9afb480f197d7a861be86be7cb2ea7e5d1bfffc5e"
+checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "memchr",
@@ -476,7 +476,7 @@ dependencies = [
 [[package]]
 name = "demux-asf"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -485,7 +485,7 @@ dependencies = [
 [[package]]
 name = "demux-misc"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -494,7 +494,7 @@ dependencies = [
 [[package]]
 name = "demux-mxf"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -502,7 +502,7 @@ dependencies = [
 [[package]]
 name = "demux-rm"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "demux-seek-core",
  "oxideav-core",
@@ -511,7 +511,7 @@ dependencies = [
 [[package]]
 name = "demux-seek-core"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -530,15 +530,15 @@ dependencies = [
 
 [[package]]
 name = "equivalent"
-version = "1.0.2"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.14"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
+checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "generic-array"
@@ -563,15 +563,15 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.17.1"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -605,9 +605,9 @@ dependencies = [
 
 [[package]]
 name = "itoa"
-version = "1.0.18"
+version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jni"
@@ -655,9 +655,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libm"
@@ -685,9 +685,9 @@ dependencies = [
 
 [[package]]
 name = "log"
-version = "0.4.34"
+version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "md5"
@@ -713,7 +713,7 @@ dependencies = [
 [[package]]
 name = "mpegaudiodsp"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 
 [[package]]
 name = "ndk"
@@ -763,9 +763,9 @@ dependencies = [
 
 [[package]]
 name = "objc2"
-version = "0.6.4"
+version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a12a8ed07aefc768292f076dc3ac8c48f3781c8f2d5851dd3d98950e8c5a89f"
+checksum = "08849bbd4767dfae9457696856ae1c84fe4e0281bbe4a7abff2d0e06fb7981f8"
 dependencies = [
  "objc2-encode",
  "objc2-exception-helper",
@@ -1176,7 +1176,7 @@ version = "0.0.13"
 source = "git+https://github.com/OxideAV/oxideav-flac?rev=e85946caedf129ad7db7ed055772f167e84df6af#e85946caedf129ad7db7ed055772f167e84df6af"
 dependencies = [
  "oxideav-core",
- "oxideav-id3",
+ "oxideav-id3 0.0.7",
 ]
 
 [[package]]
@@ -1250,6 +1250,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-id3"
+version = "0.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6718fd422e7dd0221bd6effbc5005f177132e1a284bc3ed89ac01d5f9f8a3950"
+dependencies = [
+ "compcol",
+ "oxideav-core",
+]
+
+[[package]]
 name = "oxideav-iff"
 version = "0.0.12"
 source = "git+https://github.com/ayooooo123/oxideav-iff?rev=fa6119eb5c3478208fdef52821b367e5082192f0#fa6119eb5c3478208fdef52821b367e5082192f0"
@@ -1305,7 +1315,7 @@ version = "0.1.4"
 source = "git+https://github.com/ayooooo123/oxideav-mp3?rev=13a559afa158446acba15fa6740d9c07ca068f43#13a559afa158446acba15fa6740d9c07ca068f43"
 dependencies = [
  "oxideav-core",
- "oxideav-id3",
+ "oxideav-id3 0.0.6",
 ]
 
 [[package]]
@@ -1470,7 +1480,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "player"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "audio-trim",
  "block2",
@@ -1510,11 +1520,10 @@ dependencies = [
 
 [[package]]
 name = "proc-macro-crate"
-version = "1.3.1"
+version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f4c021e1093a56626774e81216a4ce732a735e5bad4868a03f3ed65ca0c3919"
+checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "once_cell",
  "toml_edit",
 ]
 
@@ -1573,9 +1582,9 @@ checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "log",
  "once_cell",
@@ -1671,14 +1680,14 @@ checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.6",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
  "itoa",
  "memchr",
@@ -1695,14 +1704,14 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "smallvec"
-version = "1.16.2"
+version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9395f0f0eee849a9b707b2f06bb92a6a422090e2123bb2ef8e87a0e61892a8e"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "subs-bitmap"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -1710,7 +1719,7 @@ dependencies = [
 [[package]]
 name = "subs-cc"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
 ]
@@ -1718,7 +1727,7 @@ dependencies = [
 [[package]]
 name = "subs-render"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "ab_glyph_rasterizer",
  "oxideav-subtitle",
@@ -1733,7 +1742,7 @@ dependencies = [
 [[package]]
 name = "subs-text"
 version = "0.4.1"
-source = "git+https://github.com/ayooooo123/peartube-media?rev=159fe8f1f7a8f80468f060ea492e7e5366e52c02#159fe8f1f7a8f80468f060ea492e7e5366e52c02"
+source = "git+https://github.com/ayooooo123/peartube-media?rev=2b1dd7f6c01cc02cb6d229f2e81c443ef569930f#2b1dd7f6c01cc02cb6d229f2e81c443ef569930f"
 dependencies = [
  "oxideav-core",
  "roxmltree",
@@ -1758,9 +1767,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.6"
+version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8593e8e72159ed2257d083c7a454a85cbf854f37a0966d8d483aff8c8a3ebcee"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1804,23 +1813,36 @@ checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.6",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "toml_datetime"
-version = "0.6.3"
+version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7cda73e2f1397b1262d6dfdcef8aafae14d1de7748d66822d3bfeeb6d03e5e4b"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "toml_edit"
-version = "0.19.15"
+version = "0.25.21+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b5bb770da30e5cbfde35a2d7b9b8a2c4b8ef89548a7a6aeab5c9a576e3e7421"
+checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
 dependencies = [
  "indexmap",
  "toml_datetime",
+ "toml_parser",
+ "winnow",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
  "winnow",
 ]
 
@@ -1859,9 +1881,9 @@ checksum = "ce61d488bcdc9bc8b5d1772c404828b17fc481c0a582b5581e95fb233aef503e"
 
 [[package]]
 name = "unicode-ident"
-version = "1.0.26"
+version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
+checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unicode-linebreak"
@@ -1871,15 +1893,15 @@ checksum = "3b09c83c3c29d37506a3e260c08c03743a6bb66a9cd432c6934ab501a190571f"
 
 [[package]]
 name = "unicode-properties"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7df058c713841ad818f1dc5d3fd88063241cc61f49f5fbea4b951e8cf5a8d71d"
+checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
 name = "unicode-script"
-version = "0.5.8"
+version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "383ad40bb927465ec0ce7720e033cb4ca06912855fc35db31b5755d0de75b1ee"
+checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
 
 [[package]]
 name = "untrusted"
@@ -1929,9 +1951,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "walkdir"
-version = "2.5.0"
+version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b"
+checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
@@ -1958,7 +1980,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1987,11 +2009,11 @@ dependencies = [
 
 [[package]]
 name = "windows-sys"
-version = "0.59.0"
+version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-targets 0.52.6",
+ "windows-link",
 ]
 
 [[package]]
@@ -2117,9 +2139,9 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "winnow"
-version = "0.5.40"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f593a95398737aeed53e489c785df13f3618e41dbcd6718c6addbf1395aa6876"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
 ]

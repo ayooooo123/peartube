@@ -70,6 +70,7 @@ import com.peartube.app.AppModel
 import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.Entry
 import com.peartube.app.ExternalImageCache
+import com.peartube.app.HomeScope
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
@@ -93,6 +94,7 @@ import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbHeroBackdropUrl
 import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
+import com.peartube.app.isSaved
 import com.peartube.app.plural
 import com.peartube.app.primaryEntryForVideo
 import com.peartube.app.sleeveHash
@@ -101,13 +103,6 @@ import com.peartube.app.tileStateLabel
 import com.peartube.app.toTrackItems
 import com.peartube.shared.formatBytes
 import java.util.Locale
-
-private enum class HomeScope(val label: String) {
-    All("All"),
-    Music("Music"),
-    Liked("Liked"),
-    Watch("Watch"),
-}
 
 private data class QuickGridTile(
     val id: String,
@@ -167,6 +162,8 @@ fun HomeScreen(
     val musicMood by model.musicDiscoverMood.collectAsState()
     val musicDiscover by model.musicDiscoverData.collectAsState()
     val musicDiscoverLoading by model.musicDiscoverLoading.collectAsState()
+    val globalRadioLoading by model.globalRadioLoading.collectAsState()
+    val globalRadioSubtitle by model.globalRadioSubtitle.collectAsState()
     val cinemaData by model.cinemaDiscoverData.collectAsState()
     val cinemaLoading by model.cinemaDiscoverLoading.collectAsState()
     val homeCatalogShelves by model.homeCatalogShelves.collectAsState()
@@ -174,13 +171,17 @@ fun HomeScreen(
     val recentWatches by model.recentWatches.collectAsState()
     val haptics = LocalHapticFeedback.current
 
-    var scope by rememberSaveable { mutableStateOf(HomeScope.All) }
+    val scope by model.homeScope.collectAsState()
     var showAllPorchPeople by rememberSaveable { mutableStateOf(false) }
+    val savedTrackCount = remember(catalog.allTracks) { catalog.allTracks.count { isSaved(it.entry) } }
 
     LaunchedEffect(settings.privateRouting, musicDiscover) {
         if (!settings.privateRouting && musicDiscover == null && !musicDiscoverLoading) {
             model.loadMusicDiscover()
         }
+    }
+    LaunchedEffect(likedSongs.size, recentSongs.size, catalog.allTracks.size) {
+        model.refreshGlobalRadioSubtitle()
     }
     LaunchedEffect(settings.privateRouting, cinemaData) {
         if (!settings.privateRouting && cinemaData == null && !cinemaLoading) {
@@ -310,7 +311,7 @@ fun HomeScreen(
             HomeScopeStrip(
                 selected = scope,
                 likedCount = likedSongs.size,
-                onSelect = { scope = it },
+                onSelect = { model.selectHomeScope(it) },
                 modifier = Modifier.padding(bottom = 8.dp),
             )
             Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -322,7 +323,7 @@ fun HomeScreen(
                     topPadding = 4.dp,
                     bottomPadding = bottomPadding,
                     showHeader = true,
-                    onExploreMusic = { scope = HomeScope.Music },
+                    onExploreMusic = { model.selectHomeScope(HomeScope.Music) },
                 )
             }
         }
@@ -464,11 +465,54 @@ fun HomeScreen(
             HomeScopeStrip(
                 selected = scope,
                 likedCount = likedSongs.size,
-                onSelect = { scope = it },
+                onSelect = { model.selectHomeScope(it) },
             )
         }
 
-        // Band 2: Show Kopuz-inspired Resume Music banner only when music was paused for a video
+        // Band 1.4: Upfront 1-tap Global Radio Play/Shuffle hero
+        if (showMusic) {
+            item(key = "home-global-radio-hero") {
+                GlobalRadioHeroCard(
+                    musicState = musicState,
+                    subtitle = globalRadioSubtitle,
+                    loading = globalRadioLoading,
+                    privateRouting = settings.privateRouting,
+                    onPlayRadio = { model.startGlobalRadio(freshMix = true) },
+                    onShuffleFreshMix = { model.startGlobalRadio(freshMix = true) },
+                    onTogglePlayPause = { model.music.togglePlayPause() },
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            }
+        }
+
+        // Band 1.5: Instant 1-tap Music Launchpad (Search Music, Resume, Shuffle Liked, Saved on Device)
+        if (showMusic) {
+            item(key = "home-fast-music-launch") {
+                MusicFastLaunchStrip(
+                    musicState = musicState,
+                    likedCount = likedSongs.size,
+                    savedTrackCount = savedTrackCount,
+                    recentSongs = recentSongs,
+                    showSearchBar = scope == HomeScope.Music,
+                    onSearchMusic = { model.openMusicSearch() },
+                    onResumeMusic = { model.music.play() },
+                    onShuffleLiked = { model.shuffleLikedMusic() },
+                    onPlaySaved = { model.playSavedLibraryMusic(shuffle = true) },
+                    onReplayRecent = {
+                        if (recentSongs.isNotEmpty()) {
+                            model.playSavedSongsList(
+                                songs = recentSongs.take(12),
+                                startIndex = 0,
+                                sourceLabel = "Listen Again",
+                                shuffleOn = false,
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        // Band 2: Show Kopuz-inspired Resume Music banner when music was paused for a video
         // (avoids duplicating the active track already displayed in the floating MiniPlayerDock).
         val curTrack = musicState.currentTrack
         if (showMusic && curTrack != null && musicState.pausedForVideo) {
@@ -485,13 +529,21 @@ fun HomeScreen(
             }
         }
 
-        // Band 3: Editorial Vinyl Rotation Shelf (1:1 large borderless record sleeves instead of cramped 2x3 boxes)
+        // Band 3: In Music scope show compact 2-column Jump Back In grid (6 targets above the fold,
+        // zero horizontal scrolling); in All scope keep the Editorial Vinyl Rotation Shelf.
         if (showMusic && quickGridTiles.isNotEmpty()) {
             item(key = "home-quick-grid") {
-                EditorialVinylRotationShelf(
-                    tiles = quickGridTiles,
-                    onSeeAll = { model.selectRoom(Room.Listen) },
-                )
+                if (scope == HomeScope.Music) {
+                    QuickAccessTwoColumnGrid(
+                        tiles = quickGridTiles,
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
+                } else {
+                    EditorialVinylRotationShelf(
+                        tiles = quickGridTiles,
+                        onSeeAll = { model.selectRoom(Room.Listen) },
+                    )
+                }
             }
         }
 

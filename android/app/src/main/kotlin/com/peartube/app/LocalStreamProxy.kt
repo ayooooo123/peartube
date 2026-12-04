@@ -2,8 +2,10 @@ package com.peartube.app
 
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -14,26 +16,32 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Lightweight loopback-only (127.0.0.1) HTTP Range proxy that bridges HTTPS audio streams
- * (e.g., YouTube audio/mp4, direct HTTPS audio links) into PearTube's native Rust player
- * (`peartube-media` / AAudio), using chunked Range requests for fast startup and seeking.
+ * (e.g., YouTube audio/mp4, direct HTTPS audio links) and locally cached audio files into
+ * PearTube's native Rust player (`peartube-media` / AAudio), using single-round-trip chunked
+ * Range requests for fast startup and seeking.
  */
 internal object LocalStreamProxy {
     private data class Target(
-        val url: String,
-        val userAgent: String,
+        val url: String = "",
+        val userAgent: String = "",
+        val localFile: File? = null,
         @Volatile var contentLength: Long = -1L,
         @Volatile var contentType: String = "audio/mp4",
+        @Volatile var touchedAt: Long = 0L,
     )
 
     private const val UPSTREAM_CHUNK_BYTES = 1024L * 1024L // 1 MiB chunks avoid upstream throttling
+    private const val MAX_TARGETS = 32
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 15_000
 
     private val started = AtomicBoolean(false)
     private val targets = ConcurrentHashMap<String, Target>()
+    private val touchSeq = AtomicLong(0L)
     private val pool = Executors.newCachedThreadPool()
 
     @Volatile
@@ -46,13 +54,39 @@ internal object LocalStreamProxy {
         ensureStarted()
         val port = serverPort
         if (port <= 0) return httpsUrl
-        // Keep the map bounded to recent streams.
-        if (targets.size > 16) {
-            targets.clear()
-        }
+        evictOldestTargetsIfNeeded()
         val token = UUID.randomUUID().toString().replace("-", "")
-        targets[token] = Target(url = httpsUrl, userAgent = userAgent)
+        targets[token] = Target(
+            url = httpsUrl,
+            userAgent = userAgent,
+            touchedAt = touchSeq.incrementAndGet(),
+        )
         return "http://127.0.0.1:$port/s/$token"
+    }
+
+    fun registerFile(file: File, contentType: String = "audio/mp4"): String {
+        ensureStarted()
+        val port = serverPort
+        if (port <= 0) return file.toURI().toString()
+        evictOldestTargetsIfNeeded()
+        val token = UUID.randomUUID().toString().replace("-", "")
+        targets[token] = Target(
+            localFile = file,
+            contentLength = file.length(),
+            contentType = contentType,
+            touchedAt = touchSeq.incrementAndGet(),
+        )
+        return "http://127.0.0.1:$port/s/$token"
+    }
+
+    private fun evictOldestTargetsIfNeeded() {
+        if (targets.size < MAX_TARGETS) return
+        val overflow = targets.size - (MAX_TARGETS - 4)
+        if (overflow <= 0) return
+        targets.entries
+            .sortedBy { it.value.touchedAt }
+            .take(overflow)
+            .forEach { targets.remove(it.key) }
     }
 
     private fun ensureStarted() {
@@ -118,15 +152,20 @@ internal object LocalStreamProxy {
                 writeSimpleStatus(output, 404, "Not Found")
                 return
             }
+            target.touchedAt = touchSeq.incrementAndGet()
 
-            // Probe total length once if unknown so Range headers and seeking work reliably.
-            if (target.contentLength <= 0L) {
-                probeTarget(target)
+            val localFile = target.localFile
+            if (localFile != null) {
+                serveLocalFile(localFile, target.contentType, method, rangeHeader, output)
+                return
             }
-            val total = target.contentLength
-            val contentType = target.contentType
 
             if (method == "HEAD") {
+                if (target.contentLength <= 0L) {
+                    probeTarget(target)
+                }
+                val total = target.contentLength
+                val contentType = target.contentType
                 val sb = StringBuilder()
                 sb.append("HTTP/1.1 200 OK\r\n")
                 sb.append("Content-Type: $contentType\r\n")
@@ -137,6 +176,19 @@ internal object LocalStreamProxy {
                 output.flush()
                 return
             }
+
+            // Avoid an extra throwaway probe round-trip on the very first GET request:
+            // fetch the initial span (capped at 1 MiB) directly and learn total Content-Length from Content-Range.
+            if (target.contentLength <= 0L) {
+                val hint = parseRangeHint(rangeHeader)
+                if (hint != null) {
+                    serveFirstSpanAndLearnTotal(target, hint.first, hint.second, output)
+                    return
+                }
+                probeTarget(target)
+            }
+            val total = target.contentLength
+            val contentType = target.contentType
 
             val requestedRange = parseRangeHeader(rangeHeader, total)
             if (requestedRange != null && total > 0L) {
@@ -159,6 +211,144 @@ internal object LocalStreamProxy {
         } finally {
             runCatching { socket.close() }
         }
+    }
+
+    private fun serveLocalFile(
+        file: File,
+        contentType: String,
+        method: String,
+        rangeHeader: String?,
+        output: OutputStream,
+    ) {
+        if (!file.isFile) {
+            writeSimpleStatus(output, 404, "Not Found")
+            return
+        }
+        val total = file.length()
+        if (total <= 0L) {
+            writeSimpleStatus(output, 404, "Not Found")
+            return
+        }
+        if (method == "HEAD") {
+            val sb = StringBuilder()
+            sb.append("HTTP/1.1 200 OK\r\n")
+            sb.append("Content-Type: $contentType\r\n")
+            sb.append("Accept-Ranges: bytes\r\n")
+            sb.append("Content-Length: $total\r\n")
+            sb.append("Connection: close\r\n\r\n")
+            output.write(sb.toString().toByteArray(Charsets.US_ASCII))
+            output.flush()
+            return
+        }
+        val range = parseRangeHeader(rangeHeader, total)
+        val start: Long
+        val end: Long
+        val statusCode: Int
+        val statusText: String
+        if (range != null) {
+            start = range.first
+            end = range.second
+            if (start < 0L || start >= total || end < start) {
+                writeSimpleStatus(output, 416, "Range Not Satisfiable")
+                return
+            }
+            statusCode = 206
+            statusText = "Partial Content"
+        } else {
+            start = 0L
+            end = total - 1L
+            statusCode = 200
+            statusText = "OK"
+        }
+        val length = end - start + 1L
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 $statusCode $statusText\r\n")
+        sb.append("Content-Type: $contentType\r\n")
+        sb.append("Accept-Ranges: bytes\r\n")
+        if (statusCode == 206) {
+            sb.append("Content-Range: bytes $start-$end/$total\r\n")
+        }
+        sb.append("Content-Length: $length\r\n")
+        sb.append("Connection: close\r\n\r\n")
+        output.write(sb.toString().toByteArray(Charsets.US_ASCII))
+        output.flush()
+
+        val buf = ByteArray(64 * 1024)
+        var remaining = length
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(start)
+            while (remaining > 0L) {
+                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                val n = raf.read(buf, 0, toRead)
+                if (n < 0) break
+                output.write(buf, 0, n)
+                remaining -= n.toLong()
+            }
+        }
+        output.flush()
+    }
+
+    private fun serveFirstSpanAndLearnTotal(
+        target: Target,
+        start: Long,
+        endHint: Long?,
+        output: OutputStream,
+    ) {
+        var conn: HttpURLConnection? = null
+        try {
+            val cappedEnd = start + UPSTREAM_CHUNK_BYTES - 1L
+            val reqEnd = if (endHint != null && endHint >= start) minOf(endHint, cappedEnd) else cappedEnd
+            conn = openUpstream(target, "bytes=$start-$reqEnd")
+            val code = conn.responseCode
+            if (code != 206 && code != 200) {
+                writeSimpleStatus(output, 502, "Bad Gateway")
+                return
+            }
+            val ct = conn.contentType?.substringBefore(';')?.trim().orEmpty().ifBlank { target.contentType }
+            target.contentType = ct
+            val cr = conn.getHeaderField("Content-Range").orEmpty()
+            val cl = conn.contentLengthLong
+            if (code == 206) {
+                val parsedTotal = AudioStreamCache.parseTotalFromContentRange(cr)
+                if (parsedTotal != null && parsedTotal > 0L) {
+                    target.contentLength = parsedTotal
+                }
+            } else if (cl > 0L) {
+                target.contentLength = cl
+            }
+            val statusText = if (code == 206) "Partial Content" else "OK"
+            val sb = StringBuilder()
+            sb.append("HTTP/1.1 $code $statusText\r\n")
+            sb.append("Content-Type: $ct\r\n")
+            sb.append("Accept-Ranges: bytes\r\n")
+            if (cr.isNotBlank()) sb.append("Content-Range: $cr\r\n")
+            if (cl > 0L) sb.append("Content-Length: $cl\r\n")
+            sb.append("Connection: close\r\n\r\n")
+            output.write(sb.toString().toByteArray(Charsets.US_ASCII))
+            output.flush()
+            val buf = ByteArray(32 * 1024)
+            conn.inputStream.use { inp ->
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n < 0) break
+                    output.write(buf, 0, n)
+                }
+            }
+            output.flush()
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    private fun parseRangeHint(raw: String?): Pair<Long, Long?>? {
+        if (raw.isNullOrBlank()) return 0L to null
+        val spec = raw.trim().removePrefix("bytes=").substringBefore(',').trim()
+        val dash = spec.indexOf('-')
+        if (dash <= 0) return null
+        val start = spec.substring(0, dash).trim().toLongOrNull()?.takeIf { it >= 0L } ?: return null
+        val right = spec.substring(dash + 1).trim()
+        val end = if (right.isEmpty()) null else (right.toLongOrNull()?.takeIf { it >= start } ?: return null)
+        return start to end
     }
 
     private fun probeTarget(target: Target) {

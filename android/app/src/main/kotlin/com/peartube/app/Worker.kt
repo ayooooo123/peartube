@@ -132,8 +132,10 @@ class Worker(context: Context) {
     }
 
     /** Every entry across subscribed trackers and channels. */
-    suspend fun search(id: String? = null): List<Entry> {
-        val list = call("search", JSONObject().put("id", id ?: JSONObject.NULL)) as JSONArray
+    suspend fun search(id: String? = null, source: String? = null): List<Entry> {
+        val params = JSONObject().put("id", id ?: JSONObject.NULL)
+        if (!source.isNullOrBlank()) params.put("source", source)
+        val list = call("search", params) as JSONArray
         return List(list.length()) { Entry.from(list.getJSONObject(it)) }
     }
 
@@ -145,8 +147,10 @@ class Worker(context: Context) {
         call("setPlayerActive", JSONObject().put("active", active))
     }
 
-    suspend fun warm(key: String) {
-        call("warm", JSONObject().put("key", key))
+    suspend fun warm(key: String, full: Boolean = false) {
+        val params = JSONObject().put("key", key)
+        if (full) params.put("full", true)
+        call("warm", params)
     }
 
     suspend fun openUri(uri: String): OpenUriResult =

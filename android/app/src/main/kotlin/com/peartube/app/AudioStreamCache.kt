@@ -1,0 +1,282 @@
+package com.peartube.app
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Bounded on-disk LRU cache for prefetched streaming audio tracks (next 2–3 songs in the queue).
+ * Pure JVM (no Android framework dependencies) so it is directly unit-testable.
+ *
+ * Files are written atomically (`<key>.tmp` -> `<key>.audio`) only when the complete track matches
+ * the upstream length, preventing truncated audio from ever entering the cache.
+ */
+class AudioStreamCache(
+    private val cacheDir: File,
+    private val maxBytes: Long = DEFAULT_MAX_BYTES,
+    private val maxTrackBytes: Long = DEFAULT_MAX_TRACK_BYTES,
+) {
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<File?>>()
+    private val pinnedKeys = ConcurrentHashMap.newKeySet<String>()
+    private val pruneLock = Any()
+
+    fun pin(cacheKey: String) {
+        if (cacheKey.isNotBlank()) pinnedKeys.add(cacheKey)
+    }
+
+    fun unpin(cacheKey: String) {
+        if (cacheKey.isNotBlank()) pinnedKeys.remove(cacheKey)
+    }
+
+    fun getCachedFile(cacheKey: String): File? {
+        if (cacheKey.isBlank()) return null
+        val file = fileFor(cacheKey)
+        if (!file.isFile || file.length() <= 0L) return null
+        runCatching { file.setLastModified(System.currentTimeMillis()) }
+        return file
+    }
+
+    fun isCached(cacheKey: String): Boolean {
+        if (cacheKey.isBlank()) return false
+        val file = fileFor(cacheKey)
+        return file.isFile && file.length() > 0L
+    }
+
+    fun totalCachedBytes(): Long {
+        if (!cacheDir.isDirectory) return 0L
+        return cacheDir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(AUDIO_EXT) }
+            ?.sumOf { it.length() }
+            ?: 0L
+    }
+
+    /**
+     * Downloads and caches the full audio track at [url] under [cacheKey] if not already cached.
+     * Deduplicates concurrent calls for the same [cacheKey].
+     */
+    suspend fun prefetch(
+        cacheKey: String,
+        url: String,
+        userAgent: String = "",
+    ): File? = withContext(Dispatchers.IO) {
+        if (cacheKey.isBlank() || url.isBlank()) return@withContext null
+        getCachedFile(cacheKey)?.let { return@withContext it }
+
+        val mine = CompletableDeferred<File?>()
+        val existing = inFlight.putIfAbsent(cacheKey, mine)
+        if (existing != null) {
+            return@withContext runCatching { existing.await() }.getOrNull()
+        }
+
+        var result: File? = null
+        try {
+            result = downloadToCache(cacheKey, url, userAgent)
+            mine.complete(result)
+            result
+        } catch (ce: CancellationException) {
+            mine.complete(null)
+            throw ce
+        } catch (_: Exception) {
+            mine.complete(null)
+            null
+        } finally {
+            inFlight.remove(cacheKey, mine)
+        }
+    }
+
+    /** Stores already-fetched bytes atomically (primarily for tests and direct local ingestion). */
+    fun putBytes(cacheKey: String, bytes: ByteArray): File? {
+        if (cacheKey.isBlank() || bytes.isEmpty() || bytes.size.toLong() > maxTrackBytes) return null
+        cacheDir.mkdirs()
+        val tmp = tempFileFor(cacheKey)
+        val target = fileFor(cacheKey)
+        return try {
+            FileOutputStream(tmp).use { out ->
+                out.write(bytes)
+                out.flush()
+            }
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.delete()
+                null
+            } else {
+                pruneIfNeeded(keepKey = cacheKey)
+                target
+            }
+        } catch (_: Exception) {
+            runCatching { tmp.delete() }
+            null
+        }
+    }
+
+    internal fun pruneIfNeeded(keepKey: String? = null) {
+        synchronized(pruneLock) {
+            if (!cacheDir.isDirectory) return
+            val files = cacheDir.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(AUDIO_EXT) }
+                ?: return
+            var total = files.sumOf { it.length() }
+            if (total <= maxBytes) return
+
+            val keepName = keepKey?.let { "${sanitizeKey(it)}$AUDIO_EXT" }
+            val pinnedNames = pinnedKeys.map { "${sanitizeKey(it)}$AUDIO_EXT" }.toHashSet()
+            val candidates = files
+                .filter { it.name != keepName && it.name !in pinnedNames }
+                .sortedBy { it.lastModified() }
+
+            for (file in candidates) {
+                if (total <= maxBytes) break
+                val len = file.length()
+                if (file.delete()) {
+                    total -= len
+                }
+            }
+        }
+    }
+
+    private fun downloadToCache(cacheKey: String, url: String, userAgent: String): File? {
+        cacheDir.mkdirs()
+        val tmp = tempFileFor(cacheKey)
+        val target = fileFor(cacheKey)
+        var written = 0L
+        var totalExpected = -1L
+        try {
+            FileOutputStream(tmp).use { out ->
+                val buf = ByteArray(32 * 1024)
+                while (true) {
+                    val rangeEnd = if (totalExpected > 0L) {
+                        minOf(totalExpected - 1L, written + CHUNK_BYTES - 1L)
+                    } else {
+                        written + CHUNK_BYTES - 1L
+                    }
+                    var conn: HttpURLConnection? = null
+                    try {
+                        conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = CONNECT_TIMEOUT_MS
+                            readTimeout = READ_TIMEOUT_MS
+                            instanceFollowRedirects = true
+                            setRequestProperty("Accept-Encoding", "identity")
+                            setRequestProperty("Range", "bytes=$written-$rangeEnd")
+                            if (userAgent.isNotBlank()) {
+                                setRequestProperty("User-Agent", userAgent)
+                            }
+                        }
+                        val code = conn.responseCode
+                        if (code != 206 && code != 200) return null
+
+                        if (code == 206) {
+                            parseTotalFromContentRange(conn.getHeaderField("Content-Range"))?.let { parsed ->
+                                totalExpected = parsed
+                            }
+                        } else {
+                            val cl = conn.contentLengthLong
+                            if (cl > 0L) totalExpected = cl
+                        }
+
+                        if (totalExpected > maxTrackBytes) return null
+
+                        var chunkBytes = 0L
+                        conn.inputStream.use { inp ->
+                            while (true) {
+                                val n = inp.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                written += n.toLong()
+                                chunkBytes += n.toLong()
+                                if (written > maxTrackBytes) return null
+                            }
+                        }
+
+                        if (code == 200) {
+                            // Server ignored Range and streamed the entire body in one response.
+                            if (totalExpected > 0L && written < totalExpected) return null
+                            break
+                        }
+                        if (chunkBytes == 0L) return null
+                        if (totalExpected > 0L && written >= totalExpected) break
+                        if (totalExpected <= 0L && chunkBytes < CHUNK_BYTES) break
+                    } finally {
+                        runCatching { conn?.disconnect() }
+                    }
+                }
+                out.flush()
+            }
+
+            if (written <= 0L) {
+                runCatching { tmp.delete() }
+                return null
+            }
+            if (totalExpected > 0L && written != totalExpected) {
+                runCatching { tmp.delete() }
+                return null
+            }
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                runCatching { tmp.delete() }
+                return null
+            }
+            pruneIfNeeded(keepKey = cacheKey)
+            return target
+        } catch (ce: CancellationException) {
+            runCatching { tmp.delete() }
+            throw ce
+        } catch (_: Exception) {
+            runCatching { tmp.delete() }
+            return null
+        }
+    }
+
+    private fun fileFor(cacheKey: String): File = File(cacheDir, "${sanitizeKey(cacheKey)}$AUDIO_EXT")
+
+    private fun tempFileFor(cacheKey: String): File = File(cacheDir, "${sanitizeKey(cacheKey)}$TMP_EXT")
+
+    companion object {
+        const val DEFAULT_MAX_BYTES: Long = 128L * 1024L * 1024L
+        const val DEFAULT_MAX_TRACK_BYTES: Long = 48L * 1024L * 1024L
+        private const val CHUNK_BYTES: Long = 1024L * 1024L
+        private const val CONNECT_TIMEOUT_MS = 8_000
+        private const val READ_TIMEOUT_MS = 15_000
+        private const val AUDIO_EXT = ".audio"
+        private const val TMP_EXT = ".tmp"
+
+        fun cacheKeyFor(track: TrackItem): String {
+            val vid = track.externalVideoId.trim()
+            if (vid.isNotEmpty()) return "yt_$vid"
+            val url = track.entry.streamUrl.trim()
+            if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+                return "url_${sha256Short(url)}"
+            }
+            val sig = "${track.artist.trim().lowercase(Locale.ROOT)}|${track.title.trim().lowercase(Locale.ROOT)}"
+            if (sig != "|") return "sig_${sha256Short(sig)}"
+            return "key_${sha256Short(track.key)}"
+        }
+
+        internal fun parseTotalFromContentRange(header: String?): Long? {
+            if (header.isNullOrBlank()) return null
+            val slash = header.lastIndexOf('/')
+            if (slash < 0 || slash + 1 >= header.length) return null
+            return header.substring(slash + 1).trim().toLongOrNull()?.takeIf { it > 0L }
+        }
+
+        private fun sanitizeKey(raw: String): String =
+            raw.replace(Regex("[^A-Za-z0-9_\\-]"), "_").take(64).ifEmpty { "track" }
+
+        private fun sha256Short(text: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(24)
+            for (i in 0 until 12) {
+                sb.append(String.format(Locale.ROOT, "%02x", digest[i].toInt() and 0xFF))
+            }
+            return sb.toString()
+        }
+    }
+}

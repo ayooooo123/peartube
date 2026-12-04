@@ -117,9 +117,63 @@ struct TvCatalogShelf: Identifiable, Hashable {
     var nextSkip: Int = 0
 }
 
+// MARK: - Deterministic Session PRNG (FNV-1a 64-bit + SplitMix64)
+
+struct TvSeededSplitMix64: RandomNumberGenerator {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        self.state = seed == 0 ? 0x9e3779b97f4a7c15 : seed
+    }
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9e3779b97f4a7c15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
+        z = (z ^ (z >> 27)) &* 0x94d049bb133111eb
+        return z ^ (z >> 31)
+    }
+}
+
 // MARK: - Curated Shelf Rules & Zero-Duplicate Pagination (Parity with Android TV)
 
 enum TvShelfLogic {
+    static func stableHash64(_ text: String) -> UInt64 {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return hash
+    }
+
+    private static func mixSeed(sessionSeed: UInt64, scopeKey: String) -> UInt64 {
+        let scopeHash = stableHash64(scopeKey)
+        var z = sessionSeed ^ (scopeHash &+ 0x9e3779b97f4a7c15 &+ (sessionSeed << 6) &+ (sessionSeed >> 2))
+        z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
+        z = (z ^ (z >> 27)) &* 0x94d049bb133111eb
+        return z ^ (z >> 31)
+    }
+
+    static func deterministicUnitDouble(sessionSeed: UInt64, scopeKey: String) -> Double {
+        var rng = TvSeededSplitMix64(seed: mixSeed(sessionSeed: sessionSeed, scopeKey: scopeKey))
+        let top53 = rng.next() >> 11
+        return Double(top53) / Double(UInt64(1) << 53)
+    }
+
+    static func shuffleForSession<T>(_ items: [T], sessionSeed: UInt64, scopeKey: String) -> [T] {
+        guard items.count > 1 else { return items }
+        var rng = TvSeededSplitMix64(seed: mixSeed(sessionSeed: sessionSeed, scopeKey: scopeKey))
+        var result = items
+        for i in stride(from: result.count - 1, through: 1, by: -1) {
+            let j = Int.random(in: 0...i, using: &rng)
+            if i != j {
+                result.swapAt(i, j)
+            }
+        }
+        return result
+    }
+
     static let homeShelfSpecs: [TvShelfSpec] = [
         TvShelfSpec(id: "home_trending_movies", title: "Trending Movies", type: "movie", list: "top"),
         TvShelfSpec(id: "home_trending_series", title: "Trending TV Shows", type: "series", list: "top"),
@@ -239,6 +293,217 @@ enum TvShelfLogic {
             }
         }
         return out
+    }
+}
+
+// MARK: - Similar Shows / Movies ("More Like This")
+
+enum TvSimilarTitlesLogic {
+    struct SimilarQuerySpec: Hashable {
+        let type: String
+        let list: String
+        let genre: String
+    }
+
+    private static let canonicalGenreMap: [String: String] = {
+        var map: [String: String] = [:]
+        for entry in TvShelfLogic.discoverGenres where !entry.id.isEmpty {
+            map[entry.id.lowercased()] = entry.id
+        }
+        map["science fiction"] = "Sci-Fi"
+        map["sci-fi & fantasy"] = "Sci-Fi"
+        map["scifi"] = "Sci-Fi"
+        map["sci fi"] = "Sci-Fi"
+        map["action & adventure"] = "Action"
+        map["war"] = "History"
+        map["war & politics"] = "History"
+        map["docs"] = "Documentary"
+        map["docuseries"] = "Documentary"
+        map["family"] = "Animation"
+        map["kids"] = "Animation"
+        map["noir"] = "Crime"
+        map["film-noir"] = "Crime"
+        map["romance"] = "Romance"
+        map["romantic"] = "Romance"
+        map["western"] = "Western"
+        map["music"] = "Music"
+        map["musical"] = "Music"
+        map["sport"] = "Sport"
+        map["sports"] = "Sport"
+        map["reality-tv"] = "Reality-TV"
+        map["reality"] = "Reality-TV"
+        map["talk-show"] = "Talk-Show"
+        map["game-show"] = "Game-Show"
+        map["news"] = "News"
+        return map
+    }()
+
+    private static let sortedGenrePairs: [(key: String, canonical: String)] = canonicalGenreMap
+        .map { ($0.key, $0.value) }
+        .sorted { lhs, rhs in
+            if lhs.key.count != rhs.key.count { return lhs.key.count > rhs.key.count }
+            return lhs.key < rhs.key
+        }
+
+    static func canonicalGenre(for raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if let mapped = canonicalGenreMap[lower] {
+            return mapped
+        }
+        for pair in sortedGenrePairs where lower.contains(pair.key) {
+            return pair.canonical
+        }
+        return nil
+    }
+
+    static func buildQuerySpecs(mediaType: String, genres: [String]) -> [SimilarQuerySpec] {
+        let normalizedType = mediaType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series"
+            ? "series"
+            : "movie"
+        var seen = Set<String>()
+        var picked: [String] = []
+        for raw in genres {
+            guard let canonical = canonicalGenre(for: raw) else { continue }
+            if seen.insert(canonical.lowercased()).inserted {
+                picked.append(canonical)
+                if picked.count == 2 { break }
+            }
+        }
+        if picked.count >= 2 {
+            return [
+                SimilarQuerySpec(type: normalizedType, list: "top", genre: picked[0]),
+                SimilarQuerySpec(type: normalizedType, list: "imdbRating", genre: picked[0]),
+                SimilarQuerySpec(type: normalizedType, list: "top", genre: picked[1])
+            ]
+        }
+        if let primary = picked.first {
+            return [
+                SimilarQuerySpec(type: normalizedType, list: "top", genre: primary),
+                SimilarQuerySpec(type: normalizedType, list: "imdbRating", genre: primary)
+            ]
+        }
+        return [
+            SimilarQuerySpec(type: normalizedType, list: "top", genre: ""),
+            SimilarQuerySpec(type: normalizedType, list: "imdbRating", genre: "")
+        ]
+    }
+
+    private static func parseRating(_ raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let numberPart = trimmed.split(separator: "/").first.map(String.init) ?? trimmed
+        guard let value = Double(numberPart.trimmingCharacters(in: .whitespacesAndNewlines)),
+              value.isFinite,
+              value > 0 else {
+            return nil
+        }
+        return value
+    }
+
+    static func rankSimilar(
+        targetImdbId: String,
+        targetTitle: String,
+        targetType: String,
+        targetGenres: [String],
+        targetYear: Int?,
+        candidates: [TvCatalogItem],
+        sessionSeed: UInt64,
+        limit: Int = 18
+    ) -> [TvCatalogItem] {
+        guard limit > 0 else { return [] }
+        let cleanTargetImdb = TvRecentWatchLogic.normalizeImdbId(targetImdbId)
+        let cleanTargetTitle = targetTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanTargetType = targetType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series"
+            ? "series"
+            : "movie"
+
+        var orderedTargetGenres: [String] = []
+        var targetGenreSet = Set<String>()
+        for raw in targetGenres {
+            let mapped = canonicalGenre(for: raw) ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowered = mapped.lowercased()
+            if !lowered.isEmpty && targetGenreSet.insert(lowered).inserted {
+                orderedTargetGenres.append(lowered)
+            }
+        }
+        let primaryGenre = orderedTargetGenres.first
+        let jitterAnchor = cleanTargetImdb.isEmpty ? "\(cleanTargetType):\(cleanTargetTitle)" : cleanTargetImdb
+
+        var seenKeys = Set<String>()
+        var scored: [(item: TvCatalogItem, key: String, score: Double)] = []
+        scored.reserveCapacity(candidates.count)
+
+        for candidate in candidates {
+            let candImdb = TvRecentWatchLogic.normalizeImdbId(candidate.imdbId)
+            if !cleanTargetImdb.isEmpty && candImdb == cleanTargetImdb {
+                continue
+            }
+            let candTitle = candidate.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let candType = candidate.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series"
+                ? "series"
+                : "movie"
+            if !cleanTargetTitle.isEmpty && candType == cleanTargetType && candTitle == cleanTargetTitle {
+                continue
+            }
+
+            let key = !candImdb.isEmpty ? candImdb : TvShelfLogic.normalizedKey(candidate)
+            guard seenKeys.insert(key).inserted else { continue }
+
+            var candGenreSet = Set<String>()
+            for raw in candidate.genres {
+                let mapped = canonicalGenre(for: raw) ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lowered = mapped.lowercased()
+                if !lowered.isEmpty {
+                    candGenreSet.insert(lowered)
+                }
+            }
+
+            let sharedCount = targetGenreSet.intersection(candGenreSet).count
+            let unionCount = targetGenreSet.union(candGenreSet).count
+            let jaccard = unionCount > 0 ? Double(sharedCount) / Double(unionCount) : 0.0
+            var score = jaccard * 5.0
+
+            if let primaryGenre, candGenreSet.contains(primaryGenre) {
+                score += 1.5
+            }
+            if sharedCount >= 2 {
+                score += 1.2
+            }
+
+            if let ty = targetYear, let cy = candidate.year {
+                let diff = abs(ty - cy)
+                if diff <= 3 {
+                    score += 1.0
+                } else if diff <= 8 {
+                    score += 0.6
+                } else if diff <= 15 {
+                    score += 0.25
+                }
+            }
+
+            if let rating = parseRating(candidate.rating) {
+                let clamped = min(4.5, max(0.0, rating - 5.5))
+                score += clamped * 0.35
+            }
+
+            let jitter = TvShelfLogic.deterministicUnitDouble(
+                sessionSeed: sessionSeed,
+                scopeKey: "similar:\(jitterAnchor):\(key)"
+            ) * 0.45
+            score += jitter
+
+            scored.append((item: candidate, key: key, score: score))
+        }
+
+        scored.sort { lhs, rhs in
+            if lhs.score != rhs.score {
+                return lhs.score > rhs.score
+            }
+            return lhs.key < rhs.key
+        }
+        return Array(scored.prefix(limit).map(\.item))
     }
 }
 

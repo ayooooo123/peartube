@@ -1194,6 +1194,9 @@ impl PearTube {
                 pin(&format!("poster:{imdb}"));
                 pin(&format!("backdrop:{imdb}"));
                 pin(&format!("logo:{imdb}"));
+                for it in &self.external_catalog.detail_similar {
+                    pin(&format!("poster:{}", it.imdb_id));
+                }
             }
             Some(DetailView::Title(t_key)) => {
                 if let Some(tile) = self
@@ -1207,6 +1210,9 @@ impl PearTube {
                     pin(&format!("poster:{imdb}"));
                     pin(&format!("backdrop:{imdb}"));
                     pin(&format!("logo:{imdb}"));
+                }
+                for it in &self.external_catalog.detail_similar {
+                    pin(&format!("poster:{}", it.imdb_id));
                 }
             }
             Some(DetailView::Album(a_key)) => {
@@ -1655,10 +1661,51 @@ impl PearTube {
     }
 
     pub fn open_detail(&mut self, detail: DetailView, cx: &mut Context<Self>) {
+        self.main_scroll_handle.set_offset(point(px(0.), px(0.)));
+        let title_key = match &detail {
+            DetailView::Title(key) => Some(key.clone()),
+            _ => None,
+        };
         self.detail = Some(detail);
         self.provenance_popover_open = false;
         self.revealed_spoiler_keys.clear();
         self.screen = Screen::List;
+
+        if let Some(key) = title_key {
+            if let Some(tile) = self.catalog.video_by_key(&key).cloned()
+                && tile.kind != crate::catalog::VideoKind::Clip
+            {
+                let imdb = tile
+                    .imdb
+                    .as_deref()
+                    .and_then(normalize_imdb_code)
+                    .unwrap_or_default();
+                let mt = if tile.kind == crate::catalog::VideoKind::Series {
+                    "series".to_string()
+                } else {
+                    "movie".to_string()
+                };
+                let cached_item = (!imdb.is_empty())
+                    .then(|| self.external_catalog.find_item_by_imdb(&imdb).cloned())
+                    .flatten();
+                let genres = cached_item
+                    .as_ref()
+                    .map(|it| it.genres.clone())
+                    .unwrap_or_default();
+                let year = tile
+                    .year
+                    .as_deref()
+                    .and_then(|y| y.parse::<u32>().ok())
+                    .or_else(|| cached_item.and_then(|it| it.year));
+                self.load_similar_titles(imdb, tile.title, mt, genres, year, cx);
+            } else {
+                self.external_catalog.detail_similar_key.clear();
+                self.external_catalog.detail_similar.clear();
+                self.external_catalog.detail_similar_loading = false;
+                self.external_catalog.detail_similar_seq =
+                    self.external_catalog.detail_similar_seq.wrapping_add(1);
+            }
+        }
         cx.notify();
     }
 

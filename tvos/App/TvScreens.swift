@@ -46,6 +46,7 @@ struct TvRootView: View {
                                 initialSeason: initialSeason,
                                 initialEpisode: initialEpisode
                             )
+                            .id("\(imdbId)|\(type)")
                         case .shelfBrowse:
                             TvShelfBrowseView(model: model, clock: clock)
                         case .watchHistory:
@@ -1445,6 +1446,31 @@ struct TvTitleDetailView: View {
                                 }
                             }
                         }
+
+                        if !model.similarItems.isEmpty {
+                            VStack(alignment: .leading, spacing: 14) {
+                                Text(isSeries ? "Similar Shows" : "Similar Movies")
+                                    .font(.system(size: 26, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 80)
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    LazyHStack(spacing: 26) {
+                                        ForEach(model.similarItems) { item in
+                                            TvPosterCard(
+                                                item: item,
+                                                showLabels: true,
+                                                onFocus: {},
+                                                onSelect: { model.openTitleDetail(item: item) }
+                                            )
+                                        }
+                                    }
+                                    .padding(.horizontal, 80)
+                                    .padding(.vertical, 16)
+                                }
+                                .focusSection()
+                            }
+                        }
                     }
                     .padding(.bottom, 50)
                 }
@@ -1472,6 +1498,14 @@ struct TvTitleDetailView: View {
                     onDismiss: { model.showSourcesSheet = false }
                 )
             }
+        }
+        .task(id: "\(imdbId)|\(type)") {
+            model.ensureTitleDetailLoaded(
+                imdbId: imdbId,
+                type: type,
+                fallbackTitle: fallbackTitle,
+                year: year
+            )
         }
         .onAppear {
             applyInitialSeasonIfNeeded()

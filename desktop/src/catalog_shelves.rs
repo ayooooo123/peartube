@@ -545,6 +545,275 @@ pub fn build_recommendation_shelves(
     out
 }
 
+fn fnv1a_64(input: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in input.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Deterministically shuffles `items` in place for a single app session using
+/// FNV-1a(`scope_key`) mixed with `session_seed` through SplitMix64 + Fisher-Yates.
+pub fn shuffle_for_session<T>(items: &mut [T], session_seed: u64, scope_key: &str) {
+    if items.len() <= 1 {
+        return;
+    }
+    let scope_hash = fnv1a_64(scope_key);
+    let mut state = splitmix64(session_seed ^ scope_hash.rotate_left(13));
+    for i in (1..items.len()).rev() {
+        state = splitmix64(state);
+        let j = (state as usize) % (i + 1);
+        items.swap(i, j);
+    }
+}
+
+/// Specification for one Cinemeta catalog query used to collect "More Like This"
+/// similar title candidates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimilarQuerySpec {
+    pub media_type: String,
+    pub list: String,
+    pub genre: String,
+}
+
+const CINEMETA_SIMILAR_GENRES: &[&str] = &[
+    "Action",
+    "Adventure",
+    "Animation",
+    "Biography",
+    "Comedy",
+    "Crime",
+    "Documentary",
+    "Drama",
+    "Fantasy",
+    "History",
+    "Horror",
+    "Mystery",
+    "Romance",
+    "Sci-Fi",
+    "Thriller",
+    "Family",
+    "War",
+    "Western",
+    "Music",
+];
+
+fn normalize_similar_media_type(media_type: &str) -> &'static str {
+    let trimmed = media_type.trim();
+    if trimmed.eq_ignore_ascii_case("series") || trimmed.eq_ignore_ascii_case("tv") {
+        "series"
+    } else {
+        "movie"
+    }
+}
+
+fn canonical_similar_genre(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("science fiction")
+        || trimmed.eq_ignore_ascii_case("sci-fi & fantasy")
+        || trimmed.eq_ignore_ascii_case("scifi")
+        || trimmed.eq_ignore_ascii_case("sci fi")
+    {
+        return Some("Sci-Fi");
+    }
+    if trimmed.eq_ignore_ascii_case("action & adventure") {
+        return Some("Action");
+    }
+    if trimmed.eq_ignore_ascii_case("war & politics") {
+        return Some("War");
+    }
+    CINEMETA_SIMILAR_GENRES
+        .iter()
+        .copied()
+        .find(|g| g.eq_ignore_ascii_case(trimmed))
+}
+
+fn normalized_genre_key(raw: &str) -> Option<String> {
+    if let Some(canon) = canonical_similar_genre(raw) {
+        return Some(canon.to_ascii_lowercase());
+    }
+    let trimmed = raw.trim().to_ascii_lowercase();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Plans 2–3 Cinemeta catalog queries (`top` and `imdbRating`) for finding
+/// similar movies or TV shows based on up to two canonical genres.
+pub fn similar_query_specs(media_type: &str, genres: &[String]) -> Vec<SimilarQuerySpec> {
+    let mt = normalize_similar_media_type(media_type);
+    let mut picked: Vec<&'static str> = Vec::with_capacity(2);
+    for g in genres {
+        if let Some(canon) = canonical_similar_genre(g)
+            && !picked.contains(&canon)
+        {
+            picked.push(canon);
+            if picked.len() >= 2 {
+                break;
+            }
+        }
+    }
+    let make = |list: &str, genre: &str| SimilarQuerySpec {
+        media_type: mt.to_string(),
+        list: list.to_string(),
+        genre: genre.to_string(),
+    };
+    match picked.as_slice() {
+        [g1, g2, ..] => vec![
+            make("top", g1),
+            make("imdbRating", g1),
+            make("top", g2),
+        ],
+        [g1] => vec![make("top", g1), make("imdbRating", g1)],
+        [] => vec![make("top", ""), make("imdbRating", "")],
+    }
+}
+
+fn similar_session_jitter(session_seed: u64, norm_target: &str, cand_key: &str) -> f64 {
+    let scope = format!("sim:{norm_target}:{cand_key}");
+    let h = splitmix64(session_seed ^ fnv1a_64(&scope).rotate_left(13));
+    let unit = ((h >> 11) as f64) / ((1u64 << 53) as f64);
+    unit * 0.45
+}
+
+fn score_similar_candidate(
+    target_genres: &HashSet<String>,
+    primary_genre: Option<&str>,
+    target_year: Option<u32>,
+    item: &CatalogBrowseItem,
+    jitter: f64,
+) -> f64 {
+    let mut score = jitter;
+
+    let cand_genres: HashSet<String> = item
+        .genres
+        .iter()
+        .filter_map(|g| normalized_genre_key(g))
+        .collect();
+    if !target_genres.is_empty() && !cand_genres.is_empty() {
+        let shared = target_genres.intersection(&cand_genres).count();
+        let union = target_genres.union(&cand_genres).count();
+        if union > 0 {
+            score += (shared as f64 / union as f64) * 5.0;
+        }
+        if let Some(primary) = primary_genre
+            && cand_genres.contains(primary)
+        {
+            score += 1.5;
+        }
+        if shared >= 2 {
+            score += 1.2;
+        }
+    }
+
+    if let (Some(ty), Some(cy)) = (target_year, item.year) {
+        let diff = ty.abs_diff(cy);
+        if diff <= 3 {
+            score += 1.0;
+        } else if diff <= 8 {
+            score += 0.6;
+        } else if diff <= 15 {
+            score += 0.25;
+        }
+    }
+
+    if let Some(rating) = item
+        .rating
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|r| r.is_finite())
+    {
+        score += (rating - 5.5).clamp(0.0, 4.5) * 0.35;
+    }
+
+    score
+}
+
+/// Filters, deduplicates, and ranks similar title candidates against a target
+/// movie or series using genre overlap, year proximity, IMDb rating, and a
+/// gentle deterministic per-session tie-break jitter.
+#[allow(clippy::too_many_arguments)]
+pub fn rank_similar_titles(
+    target_imdb: &str,
+    target_title: &str,
+    target_type: &str,
+    target_genres: &[String],
+    target_year: Option<u32>,
+    candidates: &[CatalogBrowseItem],
+    session_seed: u64,
+    limit: usize,
+) -> Vec<CatalogBrowseItem> {
+    if limit == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let norm_target_imdb = normalize_imdb_code(target_imdb);
+    let norm_target_type = normalize_similar_media_type(target_type);
+    let norm_target_title = target_title.trim().to_ascii_lowercase();
+    let norm_target_scope = norm_target_imdb
+        .as_deref()
+        .unwrap_or(norm_target_title.as_str());
+
+    let mut ordered_target_genres: Vec<String> = Vec::new();
+    for g in target_genres {
+        if let Some(norm) = normalized_genre_key(g)
+            && !ordered_target_genres.contains(&norm)
+        {
+            ordered_target_genres.push(norm);
+        }
+    }
+    let primary_genre = ordered_target_genres.first().map(String::as_str);
+    let target_genre_set: HashSet<String> = ordered_target_genres.iter().cloned().collect();
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut scored: Vec<(f64, String, CatalogBrowseItem)> = Vec::new();
+
+    for item in candidates {
+        let cand_imdb =
+            normalize_imdb_code(&item.imdb_id).or_else(|| normalize_imdb_code(&item.id));
+        if norm_target_imdb.is_some() && cand_imdb == norm_target_imdb {
+            continue;
+        }
+        if !norm_target_title.is_empty()
+            && normalize_similar_media_type(&item.media_type) == norm_target_type
+            && item.title.trim().to_ascii_lowercase() == norm_target_title
+        {
+            continue;
+        }
+        let cand_key = normalize_imdb_key(item);
+        if cand_key.is_empty() || !seen.insert(cand_key.clone()) {
+            continue;
+        }
+        let jitter = similar_session_jitter(session_seed, norm_target_scope, &cand_key);
+        let score = score_similar_candidate(
+            &target_genre_set,
+            primary_genre,
+            target_year,
+            item,
+            jitter,
+        );
+        scored.push((score, cand_key, item.clone()));
+    }
+
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, item)| item)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,5 +1077,205 @@ mod tests {
             .collect();
         assert_eq!(ids1, vec!["tt0000101", "tt0000102", "tt0000105"]);
         assert_eq!(ids2, vec!["tt0000103", "tt0000104"]);
+    }
+
+    fn rich_browse_item(
+        imdb: &str,
+        media_type: &str,
+        title: &str,
+        year: Option<u32>,
+        rating: &str,
+        genres: &[&str],
+    ) -> CatalogBrowseItem {
+        CatalogBrowseItem {
+            imdb_id: imdb.to_string(),
+            id: if imdb.is_empty() {
+                String::new()
+            } else {
+                format!("imdb:{imdb}")
+            },
+            media_type: media_type.to_string(),
+            title: title.to_string(),
+            year,
+            rating: rating.to_string(),
+            genres: genres.iter().map(|g| (*g).to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shuffle_for_session_is_deterministic_and_varies_across_seeds_and_scopes() {
+        let base: Vec<u32> = (0..24).collect();
+
+        let mut run_a = base.clone();
+        let mut run_b = base.clone();
+        shuffle_for_session(&mut run_a, 0x1234_5678_9abc_def0, "home_trending_movies:p0");
+        shuffle_for_session(&mut run_b, 0x1234_5678_9abc_def0, "home_trending_movies:p0");
+        assert_eq!(run_a, run_b);
+        assert_ne!(run_a, base);
+
+        let mut diff_seed = base.clone();
+        shuffle_for_session(&mut diff_seed, 0xfedc_ba98_7654_3210, "home_trending_movies:p0");
+        assert_ne!(run_a, diff_seed);
+
+        let mut diff_scope = base.clone();
+        shuffle_for_session(&mut diff_scope, 0x1234_5678_9abc_def0, "home_scifi_movies:p0");
+        assert_ne!(run_a, diff_scope);
+
+        // Preserves exact multiset of elements
+        let mut sorted = run_a.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, base);
+
+        // Edge cases: empty and single element
+        let mut empty: Vec<u32> = vec![];
+        shuffle_for_session(&mut empty, 42, "empty");
+        assert!(empty.is_empty());
+        let mut single = vec![7u32];
+        shuffle_for_session(&mut single, 42, "single");
+        assert_eq!(single, vec![7]);
+    }
+
+    #[test]
+    fn shuffled_page_merge_preserves_existing_prefix_stability() {
+        let mut page0: Vec<CatalogBrowseItem> = (1..=10)
+            .map(|i| browse_item(&format!("tt0000{i:03}"), "movie", &format!("Movie {i}"), Some(2020)))
+            .collect();
+        shuffle_for_session(&mut page0, 99, "shelf_a:p0");
+        let prefix_before: Vec<String> = page0.iter().map(|i| i.imdb_id.clone()).collect();
+
+        let mut page1: Vec<CatalogBrowseItem> = (11..=20)
+            .map(|i| browse_item(&format!("tt0000{i:03}"), "movie", &format!("Movie {i}"), Some(2021)))
+            .collect();
+        shuffle_for_session(&mut page1, 99, "shelf_a:skip:10");
+
+        let merged = merge_page_items(&page0, &page1, &HashSet::new());
+        let prefix_after: Vec<String> = merged.iter().take(10).map(|i| i.imdb_id.clone()).collect();
+        assert_eq!(prefix_before, prefix_after);
+        assert_eq!(merged.len(), 20);
+    }
+
+    #[test]
+    fn similar_query_specs_normalizes_genres_and_handles_zero_one_two_plus() {
+        let two = similar_query_specs(
+            "movie",
+            &[
+                "Science Fiction".into(),
+                "Action & Adventure".into(),
+                "Thriller".into(),
+            ],
+        );
+        assert_eq!(
+            two,
+            vec![
+                SimilarQuerySpec {
+                    media_type: "movie".into(),
+                    list: "top".into(),
+                    genre: "Sci-Fi".into(),
+                },
+                SimilarQuerySpec {
+                    media_type: "movie".into(),
+                    list: "imdbRating".into(),
+                    genre: "Sci-Fi".into(),
+                },
+                SimilarQuerySpec {
+                    media_type: "movie".into(),
+                    list: "top".into(),
+                    genre: "Action".into(),
+                },
+            ]
+        );
+
+        let dedup_one = similar_query_specs(
+            "SERIES",
+            &["Sci-Fi & Fantasy".into(), "Science Fiction".into()],
+        );
+        assert_eq!(
+            dedup_one,
+            vec![
+                SimilarQuerySpec {
+                    media_type: "series".into(),
+                    list: "top".into(),
+                    genre: "Sci-Fi".into(),
+                },
+                SimilarQuerySpec {
+                    media_type: "series".into(),
+                    list: "imdbRating".into(),
+                    genre: "Sci-Fi".into(),
+                },
+            ]
+        );
+
+        let empty = similar_query_specs("series", &["UnknownGenre".into()]);
+        assert_eq!(
+            empty,
+            vec![
+                SimilarQuerySpec {
+                    media_type: "series".into(),
+                    list: "top".into(),
+                    genre: "".into(),
+                },
+                SimilarQuerySpec {
+                    media_type: "series".into(),
+                    list: "imdbRating".into(),
+                    genre: "".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rank_similar_titles_excludes_self_dedups_and_ranks_by_genres_year_and_rating() {
+        let candidates = vec![
+            // Self by IMDb ID (different case & prefix)
+            rich_browse_item("IMDB:TT0133093", "movie", "Matrix Alias", Some(1999), "8.7", &["Sci-Fi", "Action"]),
+            // Self by lowercase (type, title) even with different IMDb ID
+            rich_browse_item("tt9999991", "movie", "  the matrix ", Some(1999), "8.7", &["Sci-Fi", "Action"]),
+            // Best match: exact two genres (including primary Sci-Fi), close year (1998), high rating
+            rich_browse_item("tt0118929", "movie", "Dark City", Some(1998), "7.6", &["Science Fiction", "Action"]),
+            // Duplicate of Dark City (uppercase IMDb)
+            rich_browse_item("TT0118929", "movie", "Dark City Dup", Some(1998), "7.6", &["Sci-Fi", "Action"]),
+            // Strong match: two shared genres, slightly farther year, lower rating
+            rich_browse_item("tt0238380", "movie", "Equilibrium", Some(2002), "7.3", &["Action", "Sci-Fi", "Drama"]),
+            // Partial match: only secondary genre Action, distant year, modest rating
+            rich_browse_item("tt0095016", "movie", "Die Hard", Some(1988), "8.2", &["Action", "Thriller"]),
+            // Weak match: unrelated genres, distant year, low rating
+            rich_browse_item("tt0000888", "movie", "Unrelated Comedy", Some(1960), "5.0", &["Comedy"]),
+        ];
+
+        let ranked = rank_similar_titles(
+            "tt0133093",
+            "The Matrix",
+            "movie",
+            &["Sci-Fi".into(), "Action".into()],
+            Some(1999),
+            &candidates,
+            42,
+            10,
+        );
+
+        let ids: Vec<&str> = ranked.iter().map(|i| i.imdb_id.as_str()).collect();
+        assert_eq!(ids.len(), 4);
+        assert!(!ids.contains(&"IMDB:TT0133093"));
+        assert!(!ids.contains(&"tt9999991"));
+        assert_eq!(ids[0], "tt0118929");
+        assert_eq!(ids[1], "tt0238380");
+        assert_eq!(ids[2], "tt0095016");
+        assert_eq!(ids[3], "tt0000888");
+
+        // Respects limit and deterministic output for same seed
+        let top2 = rank_similar_titles(
+            "tt0133093",
+            "The Matrix",
+            "movie",
+            &["Sci-Fi".into(), "Action".into()],
+            Some(1999),
+            &candidates,
+            42,
+            2,
+        );
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].imdb_id, "tt0118929");
+        assert_eq!(top2[1].imdb_id, "tt0238380");
     }
 }

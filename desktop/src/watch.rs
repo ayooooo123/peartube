@@ -1112,6 +1112,16 @@ impl PearTube {
                             ),
                     ),
             )
+            .when(tile.kind != VideoKind::Clip, |root| {
+                let mt = if tile.kind == VideoKind::Series {
+                    "series"
+                } else {
+                    "movie"
+                };
+                root.when_some(self.render_similar_titles_section(mt, cx), |r, section| {
+                    r.child(detail_column().child(section))
+                })
+            })
             .into_any_element()
     }
 

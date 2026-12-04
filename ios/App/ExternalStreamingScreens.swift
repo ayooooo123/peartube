@@ -160,6 +160,56 @@ struct CatalogPosterCard: View {
     }
 }
 
+// MARK: - Similar Titles Shelf ("More Like This")
+
+@MainActor
+struct SimilarTitlesShelfView: View {
+    let isSeries: Bool
+    let items: [CatalogItem]
+    let loading: Bool
+    @ObservedObject var model: AppModel
+    var horizontalPadding: CGFloat = 20
+    let onNavigate: (AppRoute) -> Void
+
+    var body: some View {
+        if loading && items.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                PTSectionHeader(title: isSeries ? "Similar Shows" : "Similar Movies")
+                    .padding(.horizontal, horizontalPadding)
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small).tint(PTColor.brand)
+                    Text("Finding similar titles…")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                }
+                .padding(.horizontal, horizontalPadding)
+            }
+            .padding(.top, 22)
+        } else if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                PTSectionHeader(title: isSeries ? "Similar Shows" : "Similar Movies")
+                    .padding(.horizontal, horizontalPadding)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 12) {
+                        ForEach(items) { item in
+                            CatalogPosterCard(
+                                item: item,
+                                model: model,
+                                width: 120,
+                                onNavigate: onNavigate
+                            )
+                        }
+                    }
+                    .padding(.horizontal, horizontalPadding)
+                }
+            }
+            .padding(.top, 22)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("similar.shelf")
+        }
+    }
+}
+
 // MARK: - Catalog Title Detail Screen
 
 @MainActor
@@ -167,6 +217,7 @@ struct CatalogTitleDetailScreen: View {
     let imdbId: String
     let mediaType: String
     @ObservedObject var model: AppModel
+    var onNavigate: (AppRoute) -> Void = { _ in }
 
     @State private var detail: CatalogTitleDetail?
     @State private var loading = true
@@ -176,6 +227,8 @@ struct CatalogTitleDetailScreen: View {
     @State private var showSeasonSheet = false
     @State private var expandSynopsis = false
     @State private var atmosphere: PTShowAtmosphere = .defaultValue
+    @State private var similarItems: [CatalogItem] = []
+    @State private var similarLoading = false
 
     private var seasons: [Int] {
         guard let detail else { return [] }
@@ -235,6 +288,16 @@ struct CatalogTitleDetailScreen: View {
                     editorialMetaSection(detail)
                     if detail.isSeries && !detail.episodes.isEmpty {
                         episodesSection(detail)
+                    }
+                    if !model.settings.privateRouting {
+                        SimilarTitlesShelfView(
+                            isSeries: detail.isSeries,
+                            items: similarItems,
+                            loading: similarLoading,
+                            model: model,
+                            horizontalPadding: 20,
+                            onNavigate: onNavigate
+                        )
                     }
                 }
             }
@@ -758,9 +821,13 @@ struct CatalogTitleDetailScreen: View {
     private func loadDetail() async {
         loading = true
         loadError = nil
+        similarItems = []
+        similarLoading = false
+        var loadedDetail: CatalogTitleDetail?
         do {
             let loaded = try await model.loadCatalogTitleDetail(imdbId: imdbId, type: mediaType)
             detail = loaded
+            loadedDetail = loaded
             if selectedSeason == nil {
                 selectedSeason = loaded.episodes.first(where: { $0.season > 0 })?.season ?? loaded.episodes.first?.season
             }
@@ -768,6 +835,20 @@ struct CatalogTitleDetailScreen: View {
             loadError = error.localizedDescription
         }
         loading = false
+
+        guard let loaded = loadedDetail, !model.settings.privateRouting, !Task.isCancelled else { return }
+        similarLoading = true
+        let similar = await model.loadSimilarTitles(
+            imdbId: loaded.imdbId.isEmpty ? imdbId : loaded.imdbId,
+            mediaType: loaded.isSeries ? "series" : "movie",
+            title: loaded.title,
+            genres: loaded.genres,
+            year: loaded.year
+        )
+        if !Task.isCancelled {
+            similarItems = similar
+            similarLoading = false
+        }
     }
 }
 

@@ -240,16 +240,17 @@ fun App(model: AppModel, player: PlayerHost) {
         }
     }
 
+    val showCinemaDetailOverlay = cinemaDetailItem != null && screen !is Screen.Play && screen != Screen.Settings
     BackHandler(
         enabled = !videoFullscreen && !videoPip && !showMusicPlayer &&
-            (showAddDevice || showLinkDevice || externalSearchState.target != null || trackMenuTarget != null || (cinemaDetailItem != null && screen == Screen.Main) || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || navExpanded || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
+            (showAddDevice || showLinkDevice || externalSearchState.target != null || trackMenuTarget != null || showCinemaDetailOverlay || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || navExpanded || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
     ) {
         when {
             showAddDevice -> model.closeAddDeviceSheet()
             showLinkDevice -> model.closeLinkDeviceSheet()
             externalSearchState.target != null -> model.closeSourcesPicker()
             trackMenuTarget != null -> model.closeTrackMenu()
-            cinemaDetailItem != null && screen == Screen.Main -> model.closeCinemaDetail()
+            showCinemaDetailOverlay -> model.closeCinemaDetail()
             peekTarget != null -> model.closePeek()
             showTonightsPick -> model.showTonightsPick.value = false
             showTvs -> model.cancelCast()
@@ -617,34 +618,36 @@ fun App(model: AppModel, player: PlayerHost) {
                     }
                 }
                 val activeCinema = cinemaDetailItem
-                if (activeCinema != null && screen == Screen.Main) {
+                if (activeCinema != null && screen !is Screen.Play && screen != Screen.Settings) {
                     val inLibTile = catalog.videos.firstOrNull {
                         it.imdb.equals(activeCinema.imdbId, ignoreCase = true)
                     }
-                    ShowDetailScreen(
-                        model = model,
-                        item = activeCinema,
-                        inLibraryTile = inLibTile,
-                        onDismiss = { model.closeCinemaDetail() },
-                        onOpenInLibrary = { tile ->
-                            model.closeCinemaDetail()
-                            model.pushScreen(Screen.TitleDetail(tile.key))
-                        },
-                        onFindOnPearTube = {
-                            model.closeCinemaDetail()
-                            model.openSearchFor(activeCinema.title, askRelays = true)
-                        },
-                        onSelectGenre = { genre ->
-                            model.closeCinemaDetail()
-                            model.selectRoom(Room.Discover)
-                            model.setDiscoverTab(DiscoverTab.Cinema)
-                            model.loadCinemaDiscover(genre)
-                        },
-                        onSearchCast = { actor ->
-                            model.closeCinemaDetail()
-                            model.openSearchFor(actor, askRelays = false)
-                        },
-                    )
+                    key(activeCinema.imdbId) {
+                        ShowDetailScreen(
+                            model = model,
+                            item = activeCinema,
+                            inLibraryTile = inLibTile,
+                            onDismiss = { model.closeCinemaDetail() },
+                            onOpenInLibrary = { tile ->
+                                model.clearCinemaDetailStack()
+                                model.pushScreen(Screen.TitleDetail(tile.key))
+                            },
+                            onFindOnPearTube = {
+                                model.clearCinemaDetailStack()
+                                model.openSearchFor(activeCinema.title, askRelays = true)
+                            },
+                            onSelectGenre = { genre ->
+                                model.clearCinemaDetailStack()
+                                model.selectRoom(Room.Discover)
+                                model.setDiscoverTab(DiscoverTab.Cinema)
+                                model.loadCinemaDiscover(genre)
+                            },
+                            onSearchCast = { actor ->
+                                model.clearCinemaDetailStack()
+                                model.openSearchFor(actor, askRelays = false)
+                            },
+                        )
+                    }
                 }
 
                 SnackbarHost(

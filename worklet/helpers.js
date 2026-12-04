@@ -36,3 +36,18 @@ export function defaultLegacyDirs (lastTrackersDir, lastDefaultFolder, extra = [
   }
   return dirs
 }
+
+export function createQueue () {
+  let turn = Promise.resolve()
+  const run = fn => { const next = turn.then(fn); turn = next.catch(() => {}); return next }
+  run.idle = () => turn
+  return run
+}
+
+export function withTimeout (promise, ms, message) {
+  let timer
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms) })
+  ]).finally(() => clearTimeout(timer))
+}

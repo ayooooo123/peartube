@@ -5,8 +5,10 @@ import com.peartube.shared.CatalogShelf
 import com.peartube.shared.CatalogShelfLogic
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
+import com.peartube.shared.SimilarTitlesLogic
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -305,5 +307,180 @@ class CatalogShelfLogicTest {
         )
         val filtered = CatalogShelfLogic.deduplicateShelves(listOf(recShelf), excludedIds = watchedIds)
         assertEquals(listOf("tt2543164"), filtered.single().items.map { it.imdbId })
+    }
+
+    @Test
+    fun shuffleForSessionIsDeterministicPerSeedVariesAcrossSeedsAndPreservesPaginationPrefix() {
+        val items = (1..20).map { i ->
+            CatalogBrowseItem(id = "imdb:tt00000%02d".format(i), imdbId = "tt00000%02d".format(i), type = "movie", title = "Movie $i")
+        }
+
+        // Single-element and empty lists stay unchanged
+        assertEquals(emptyList<CatalogBrowseItem>(), CatalogShelfLogic.shuffleForSession(emptyList<CatalogBrowseItem>(), 123L, "scope"))
+        assertEquals(listOf(items.first()), CatalogShelfLogic.shuffleForSession(listOf(items.first()), 123L, "scope"))
+
+        // Same seed + scope -> identical permutation
+        val run1 = CatalogShelfLogic.shuffleForSession(items, sessionSeed = 42L, scopeKey = "home_trending_movies:p0")
+        val run2 = CatalogShelfLogic.shuffleForSession(items, sessionSeed = 42L, scopeKey = "home_trending_movies:p0")
+        assertEquals(run1, run2)
+        assertEquals(items.toSet(), run1.toSet())
+        assertNotEquals(items, run1)
+
+        // Different seed -> different order; different scope -> different order
+        val otherSeed = CatalogShelfLogic.shuffleForSession(items, sessionSeed = 9999L, scopeKey = "home_trending_movies:p0")
+        val otherScope = CatalogShelfLogic.shuffleForSession(items, sessionSeed = 42L, scopeKey = "home_action_movies:p0")
+        assertNotEquals(run1, otherSeed)
+        assertNotEquals(run1, otherScope)
+
+        // Pagination prefix stability: page 0 prefix stays intact when page 1 is shuffled and merged
+        val page0 = CatalogShelfLogic.shuffleForSession(items.take(10), sessionSeed = 42L, scopeKey = "home_trending_movies:p0")
+        val page1 = CatalogShelfLogic.shuffleForSession(items.drop(8), sessionSeed = 42L, scopeKey = "home_trending_movies:skip:10")
+        val merged = CatalogShelfLogic.mergePageItems(page0, page1)
+        assertEquals(page0, merged.take(page0.size))
+        assertEquals(items.size, merged.size)
+        assertEquals(items.toSet(), merged.toSet())
+    }
+
+    @Test
+    fun similarTitlesBuildQuerySpecsNormalizesGenresAndHandlesFallbacks() {
+        val multi = SimilarTitlesLogic.buildQuerySpecs(
+            mediaType = "Series",
+            genres = listOf("Science Fiction", "Action & Adventure", "Drama"),
+        )
+        assertEquals(
+            listOf(
+                SimilarTitlesLogic.SimilarQuerySpec("series", "top", "Sci-Fi"),
+                SimilarTitlesLogic.SimilarQuerySpec("series", "imdbRating", "Sci-Fi"),
+                SimilarTitlesLogic.SimilarQuerySpec("series", "top", "Action"),
+            ),
+            multi,
+        )
+
+        val single = SimilarTitlesLogic.buildQuerySpecs(
+            mediaType = "movie",
+            genres = listOf("Sci-Fi & Fantasy", "Sci-Fi"),
+        )
+        assertEquals(
+            listOf(
+                SimilarTitlesLogic.SimilarQuerySpec("movie", "top", "Sci-Fi"),
+                SimilarTitlesLogic.SimilarQuerySpec("movie", "imdbRating", "Sci-Fi"),
+            ),
+            single,
+        )
+
+        val fallback = SimilarTitlesLogic.buildQuerySpecs(
+            mediaType = "movie",
+            genres = listOf("UnknownGenre"),
+        )
+        assertEquals(
+            listOf(
+                SimilarTitlesLogic.SimilarQuerySpec("movie", "top", ""),
+                SimilarTitlesLogic.SimilarQuerySpec("movie", "imdbRating", ""),
+            ),
+            fallback,
+        )
+    }
+
+    @Test
+    fun similarTitlesRankExcludesSelfDeduplicatesRicherMetadataAndRanksByRelevance() {
+        val selfByImdb = CatalogBrowseItem(
+            id = "imdb:TT1160419",
+            imdbId = "imdb:TT1160419:s01e01",
+            type = "movie",
+            title = "Dune: Part One",
+            year = 2021,
+            rating = "8.5",
+            genres = listOf("Sci-Fi", "Adventure"),
+        )
+        val selfByTitle = CatalogBrowseItem(
+            id = "custom:dune",
+            imdbId = "",
+            type = "movie",
+            title = "  dune ",
+            year = 2021,
+            rating = "8.5",
+            genres = listOf("Sci-Fi", "Adventure"),
+        )
+        val strongSparse = CatalogBrowseItem(
+            id = "imdb:tt2543164",
+            imdbId = "tt2543164",
+            type = "movie",
+            title = "Arrival",
+            year = 2016,
+            genres = listOf("Sci-Fi"),
+        )
+        val strongRich = CatalogBrowseItem(
+            id = "imdb:tt2543164",
+            imdbId = "TT2543164",
+            type = "movie",
+            title = "Arrival",
+            year = 2020,
+            rating = "8.9",
+            poster = "https://img/arrival.jpg",
+            backdrop = "https://img/arrival-bg.jpg",
+            description = "Linguist communicates with visitors.",
+            genres = listOf("Science Fiction", "Adventure"),
+        )
+        val mediumMatch = CatalogBrowseItem(
+            id = "imdb:tt1856101",
+            imdbId = "tt1856101",
+            type = "movie",
+            title = "Blade Runner 2049",
+            year = 2017,
+            rating = "8.0",
+            genres = listOf("Sci-Fi", "Drama"),
+        )
+        val weakMatch = CatalogBrowseItem(
+            id = "imdb:tt0107048",
+            imdbId = "tt0107048",
+            type = "movie",
+            title = "Groundhog Day",
+            year = 1993,
+            rating = "6.0",
+            genres = listOf("Comedy"),
+        )
+
+        val ranked = SimilarTitlesLogic.rankSimilar(
+            targetImdbId = "tt1160419",
+            targetTitle = "Dune",
+            targetType = "movie",
+            targetGenres = listOf("Sci-Fi", "Adventure"),
+            targetYear = 2021,
+            candidates = listOf(selfByImdb, selfByTitle, weakMatch, strongSparse, mediumMatch, strongRich),
+            sessionSeed = 77L,
+            limit = 10,
+        )
+
+        // Excludes both self variants and deduplicates Arrival keeping richer metadata
+        assertEquals(3, ranked.size)
+        assertEquals(listOf("TT2543164", "tt1856101", "tt0107048"), ranked.map { it.imdbId })
+        assertEquals("https://img/arrival.jpg", ranked.first().poster)
+        assertEquals("8.9", ranked.first().rating)
+
+        // Deterministic for identical seed
+        val rankedAgain = SimilarTitlesLogic.rankSimilar(
+            targetImdbId = "tt1160419",
+            targetTitle = "Dune",
+            targetType = "movie",
+            targetGenres = listOf("Sci-Fi", "Adventure"),
+            targetYear = 2021,
+            candidates = listOf(weakMatch, strongSparse, mediumMatch, strongRich),
+            sessionSeed = 77L,
+            limit = 10,
+        )
+        assertEquals(ranked, rankedAgain)
+
+        // Respects limit
+        val limited = SimilarTitlesLogic.rankSimilar(
+            targetImdbId = "tt1160419",
+            targetTitle = "Dune",
+            targetType = "movie",
+            targetGenres = listOf("Sci-Fi", "Adventure"),
+            targetYear = 2021,
+            candidates = listOf(weakMatch, strongRich, mediumMatch),
+            sessionSeed = 77L,
+            limit = 2,
+        )
+        assertEquals(2, limited.size)
     }
 }

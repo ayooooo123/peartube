@@ -110,10 +110,17 @@ data class SavedSongRecord(
         }
         val resolvedSeed = if (seed != 0L) seed else sleeveHash("$artist|$album|$title|$id")
         val resolvedHue = if (seed != 0L) hue else (((resolvedSeed % 360L).toInt()) + 360) % 360
+        // Preserve library-backed tracks when catalog hasn't hydrated yet instead of misrouting them
+        // to an external YouTube search.
+        val isLibraryRecord = entryKey.isNotBlank() &&
+            !entryKey.startsWith("ext:", ignoreCase = true) &&
+            !entryKey.startsWith("discover:", ignoreCase = true) &&
+            externalVideoId.isBlank() &&
+            externalStreamSource.isNullOrBlank()
         val entry = Entry(
             key = resolvedKey,
-            id = resolvedKey,
-            title = title,
+            id = if (isLibraryRecord) "" else resolvedKey,
+            title = if (isLibraryRecord && album.isNotBlank()) album else title,
             size = 0L,
             sha256 = "",
             local = false,
@@ -133,9 +140,9 @@ data class SavedSongRecord(
             seed = resolvedSeed,
             artUrl = artUrl,
             albumBrowseId = albumBrowseId,
-            externalStreamSource = externalStreamSource?.ifBlank { null } ?: "Streaming",
+            externalStreamSource = if (isLibraryRecord) null else (externalStreamSource?.ifBlank { null } ?: "Streaming"),
             externalSaveUrl = externalVideoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
-            externalSaveKind = "youtube",
+            externalSaveKind = if (isLibraryRecord) null else "youtube",
             externalVideoId = externalVideoId,
         )
     }

@@ -100,6 +100,28 @@ jobs:
           node-version: 22.x
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+      - id: native-meta
+        if: needs.plan.outputs.desktop == 'rust' || needs.plan.outputs.desktop == 'both'
+        run: |
+          commit=$(node -p 'JSON.parse(fs.readFileSync("./native.lock", "utf8")).commit')
+          echo "native_commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Install nightly toolchain with rust-src for slim static builds
+        if: needs.plan.outputs.desktop == 'rust' || needs.plan.outputs.desktop == 'both'
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+      - name: Checkout peartube-native and STACK.lock siblings
+        if: needs.plan.outputs.desktop == 'rust' || needs.plan.outputs.desktop == 'both'
+        run: |
+          stack="$RUNNER_TEMP/peartube-native-stack"
+          rm -rf "$stack"
+          mkdir -p "$stack"
+          git clone --quiet "https://github.com/${{ github.repository_owner }}/peartube-native.git" "$stack/peartube-native"
+          git -C "$stack/peartube-native" checkout --quiet "${{ steps.native-meta.outputs.native_commit }}"
+          while read -r repo sha; do
+            git clone --quiet "https://github.com/${{ github.repository_owner }}/$repo.git" "$stack/$repo"
+            git -C "$stack/$repo" checkout --quiet "$sha"
+          done < "$stack/peartube-native/STACK.lock"
+          echo "PEARTUBE_NATIVE_STACK=$stack" >> "$GITHUB_ENV"
+          echo "PEARTUBE_NIGHTLY_SIZE=1" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "desktop\nweb"

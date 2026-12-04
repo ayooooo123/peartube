@@ -527,6 +527,12 @@ object TvShelfLogic {
         }
         return out
     }
+
+    fun <T> shuffleForSession(
+        items: List<T>,
+        sessionSeed: Long,
+        scopeKey: String,
+    ): List<T> = com.peartube.shared.CatalogShelfLogic.shuffleForSession(items, sessionSeed, scopeKey)
 }
 
 /**

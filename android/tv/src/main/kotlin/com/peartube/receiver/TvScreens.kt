@@ -35,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,6 +74,7 @@ import com.peartube.app.primaryEntryForVideo
 import com.peartube.app.tileFactsLine
 import com.peartube.app.trackName
 import com.peartube.app.trackNo
+import com.peartube.shared.CatalogShelfLogic
 import com.peartube.shared.QrCodeView
 import com.peartube.shared.clock
 import com.peartube.shared.formatBytes
@@ -248,11 +250,13 @@ fun TvRootScreen(model: TvModel) {
                                 model = model,
                                 onQuickMenu = { quickMenu = it },
                             )
-                            is TvRoute.TitleDetail -> TvTitleDetailScreen(
-                                model = model,
-                                route = route,
-                                onQuickMenu = { quickMenu = it },
-                            )
+                            is TvRoute.TitleDetail -> key(route.imdbId, route.type) {
+                                TvTitleDetailScreen(
+                                    model = model,
+                                    route = route,
+                                    onQuickMenu = { quickMenu = it },
+                                )
+                            }
                             is TvRoute.LibraryShowDetail -> TvLibraryShowDetailScreen(
                                 model = model,
                                 tileKey = route.tileKey,
@@ -2855,7 +2859,20 @@ private fun TvTitleDetailScreen(
     val settings by model.settings.collectAsState()
     val failClosed = settings.privateRouting || settings.p2pOnlyMetadata
 
-    val detail = detailState.detail
+    val routeImdb = remember(route.imdbId) { TvRecentWatchLogic.normalizeImdbId(route.imdbId) }
+    val detailMatchesRoute = routeImdb.isNotEmpty() &&
+        TvRecentWatchLogic.normalizeImdbId(detailState.imdbId) == routeImdb
+    val detail = if (detailMatchesRoute) detailState.detail else null
+    val similarItems = if (detailMatchesRoute) detailState.similar else emptyList()
+    val detailBusy = if (detailMatchesRoute) detailState.busy else routeImdb.startsWith("tt")
+    val detailError = if (detailMatchesRoute) detailState.error else null
+    LaunchedEffect(route.imdbId, route.type) {
+        if (routeImdb.startsWith("tt") &&
+            TvRecentWatchLogic.normalizeImdbId(model.titleDetailState.value.imdbId) != routeImdb
+        ) {
+            model.loadTitleDetail(routeImdb, route.type)
+        }
+    }
     val title = detail?.title ?: route.fallbackTitle.ifBlank { "Loading title…" }
     val year = detail?.year ?: route.year
     val type = detail?.type ?: route.type
@@ -3236,7 +3253,7 @@ private fun TvTitleDetailScreen(
                 }
             }
 
-            if (detailState.busy) {
+            if (detailBusy) {
                 item {
                     Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = TvAccent)
@@ -3244,7 +3261,7 @@ private fun TvTitleDetailScreen(
                 }
             }
 
-            detailState.error?.let { err ->
+            detailError?.let { err ->
                 item {
                     Box(Modifier.padding(horizontal = 44.dp)) {
                         TvBanner(text = err, isError = true)
@@ -3405,6 +3422,52 @@ private fun TvTitleDetailScreen(
             if (!detail?.cast.isNullOrEmpty()) {
                 item {
                     TvCastStrip(cast = detail?.cast.orEmpty())
+                }
+            }
+
+            if (similarItems.isNotEmpty()) {
+                item(key = "similar_titles") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TvShelfHeader(
+                            title = if (isSeries) "Similar Shows" else "Similar Movies",
+                            modifier = Modifier.padding(horizontal = 44.dp),
+                        )
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            contentPadding = PaddingValues(horizontal = 44.dp, vertical = 6.dp),
+                        ) {
+                            items(
+                                items = similarItems,
+                                key = { sim -> "sim_${CatalogShelfLogic.normalizedKey(sim)}" },
+                            ) { sim ->
+                                val simPosterUrl = remember(sim.poster, sim.imdbId, apiUrl, failClosed) {
+                                    TvImageCache.resolvePosterUrl(sim.poster, sim.imdbId, apiUrl, failClosed)
+                                }
+                                TvCinemaPosterCard(
+                                    title = sim.title,
+                                    subtitle = sim.year?.toString().orEmpty(),
+                                    posterUrl = simPosterUrl,
+                                    monogram = sim.title.take(2).uppercase(Locale.ROOT),
+                                    seed = sim.imdbId.hashCode().toLong(),
+                                    thumbLookupKey = sim.imdbId,
+                                    versionCount = sim.libraryCopies,
+                                    showLabels = true,
+                                    modifier = Modifier.width(134.dp),
+                                    onClick = {
+                                        model.openTitleDetail(
+                                            imdbId = sim.imdbId,
+                                            type = sim.type,
+                                            fallbackTitle = sim.title,
+                                            year = sim.year,
+                                            posterUrl = sim.poster,
+                                            backdropUrl = sim.backdrop,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
             }

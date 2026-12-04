@@ -210,7 +210,11 @@ class MainActivity : FragmentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?, model: AppModel) {
         if (intent == null) return
-        if (intent.action == Intent.ACTION_SEND) {
+        val action = intent.action.orEmpty()
+        if (action.isNotEmpty() && model.handleAppShortcutAction(action)) {
+            return
+        }
+        if (action == Intent.ACTION_SEND) {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
             val sharedSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty()
             val candidate = when {

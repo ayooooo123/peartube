@@ -1028,6 +1028,9 @@ export const page = `<!doctype html>
   .cat-desc { font-size: 14px; line-height: 1.55; color: var(--dim); margin: 0 0 14px; }
   .cat-cast { font-size: 12.5px; color: var(--dim); margin: 0 0 16px; }
   .cat-cast strong { color: var(--text); font-weight: 600; }
+  .cat-similar { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line); }
+  .cat-similar h4 { margin: 0 0 10px; font-size: 14px; font-weight: 700; letter-spacing: -.01em; color: var(--text); }
+  .cat-similar .cinema-card, .cat-similar .cinema-skel { flex: 0 0 132px; width: 132px; min-width: 132px; max-width: 132px; }
   .shelf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 18px 14px; margin-top: 12px; }
   .shelf-grid .cinema-card { flex: none; width: 100%; min-width: 0; max-width: none; }
   @media (max-width: 700px) {
@@ -3357,8 +3360,180 @@ const CURATED_SHELVES = [
   { id: 'home_animation_movies', title: 'Animation & Family', type: 'movie', list: 'top', genre: 'Animation' }
 ]
 const curatedCache = new Map()
+const similarTitlesCache = new Map()
+const shelfSessionSeed = ((Math.floor(Math.random() * 0x7fffffff) ^ (Date.now() & 0x7fffffff)) >>> 0) || 1
 let curatedStageItem = null
 let curatedObserver = null
+let catSheetSeq = 0
+
+function hashScope32 (text) {
+  let hVal = 0x811c9dc5
+  const s = String(text || '')
+  for (let i = 0; i < s.length; i++) {
+    hVal ^= s.charCodeAt(i)
+    hVal = Math.imul(hVal, 0x01000193) >>> 0
+  }
+  return hVal >>> 0
+}
+function nextSeededUnit (state) {
+  state.v = (state.v + 0x6d2b79f5) >>> 0
+  let t = state.v
+  t = Math.imul(t ^ (t >>> 15), t | 1)
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+}
+function shuffleForSession (items, scopeKey) {
+  if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? items.slice() : []
+  const out = items.slice()
+  const rng = { v: ((shelfSessionSeed ^ hashScope32(scopeKey)) >>> 0) || 1 }
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(nextSeededUnit(rng) * (i + 1))
+    const tmp = out[i]
+    out[i] = out[j]
+    out[j] = tmp
+  }
+  return out
+}
+const CANONICAL_SIMILAR_GENRES = {
+  action: 'Action',
+  'action & adventure': 'Action',
+  adventure: 'Adventure',
+  animation: 'Animation',
+  biography: 'Biography',
+  comedy: 'Comedy',
+  crime: 'Crime',
+  documentary: 'Documentary',
+  drama: 'Drama',
+  family: 'Family',
+  fantasy: 'Fantasy',
+  history: 'History',
+  horror: 'Horror',
+  music: 'Music',
+  mystery: 'Mystery',
+  romance: 'Romance',
+  'sci-fi': 'Sci-Fi',
+  'science fiction': 'Sci-Fi',
+  'sci-fi & fantasy': 'Sci-Fi',
+  thriller: 'Thriller',
+  war: 'War',
+  western: 'Western'
+}
+function canonicalSimilarGenre (raw) {
+  const key = String(raw || '').trim().toLowerCase()
+  return CANONICAL_SIMILAR_GENRES[key] || ''
+}
+function similarQuerySpecs (mediaType, genres) {
+  const mt = mediaType === 'series' ? 'series' : 'movie'
+  const picked = []
+  for (const g of Array.isArray(genres) ? genres : []) {
+    const canon = canonicalSimilarGenre(g)
+    if (canon && !picked.includes(canon)) picked.push(canon)
+    if (picked.length >= 2) break
+  }
+  if (picked.length >= 2) {
+    return [
+      { type: mt, list: 'top', genre: picked[0] },
+      { type: mt, list: 'imdbRating', genre: picked[0] },
+      { type: mt, list: 'top', genre: picked[1] }
+    ]
+  }
+  if (picked.length === 1) {
+    return [
+      { type: mt, list: 'top', genre: picked[0] },
+      { type: mt, list: 'imdbRating', genre: picked[0] }
+    ]
+  }
+  return [
+    { type: mt, list: 'top', genre: '' },
+    { type: mt, list: 'imdbRating', genre: '' }
+  ]
+}
+function rankSimilarTitles (target, candidates, limit) {
+  const maxItems = limit || 18
+  const targetImdb = normCatalogId(target)
+  const targetType = target && target.type === 'series' ? 'series' : 'movie'
+  const targetTitleNorm = String((target && target.title) || '').trim().toLowerCase()
+  const targetYear = Number(target && target.year) || 0
+  const targetGenres = []
+  for (const g of Array.isArray(target && target.genres) ? target.genres : []) {
+    const canon = canonicalSimilarGenre(g)
+    if (canon && !targetGenres.includes(canon)) targetGenres.push(canon)
+  }
+  const targetGenreSet = new Set(targetGenres)
+  const primaryGenre = targetGenres[0] || ''
+  const dedup = new Map()
+  for (const it of Array.isArray(candidates) ? candidates : []) {
+    const id = normCatalogId(it)
+    if (!id) continue
+    if (targetImdb && id === targetImdb) continue
+    const candTitleNorm = String(it.title || '').trim().toLowerCase()
+    const candType = it.type === 'series' ? 'series' : 'movie'
+    if (targetTitleNorm && candTitleNorm === targetTitleNorm && candType === targetType) continue
+    const prev = dedup.get(id)
+    const prevRich = prev ? ((Array.isArray(prev.genres) ? prev.genres.length : 0) + (prev.rating ? 1 : 0)) : -1
+    const nextRich = (Array.isArray(it.genres) ? it.genres.length : 0) + (it.rating ? 1 : 0)
+    if (!prev || nextRich > prevRich) dedup.set(id, it)
+  }
+  const scored = []
+  for (const [id, it] of dedup.entries()) {
+    const candGenres = new Set()
+    for (const g of Array.isArray(it.genres) ? it.genres : []) {
+      const canon = canonicalSimilarGenre(g)
+      if (canon) candGenres.add(canon)
+    }
+    let shared = 0
+    for (const g of candGenres) {
+      if (targetGenreSet.has(g)) shared += 1
+    }
+    const unionSize = targetGenreSet.size + candGenres.size - shared
+    let score = unionSize > 0 ? (shared / unionSize) * 5.0 : 0
+    if (primaryGenre && candGenres.has(primaryGenre)) score += 1.5
+    if (shared >= 2) score += 1.2
+    const candYear = Number(it.year) || 0
+    if (targetYear > 0 && candYear > 0) {
+      const diff = Math.abs(targetYear - candYear)
+      if (diff <= 3) score += 1.0
+      else if (diff <= 8) score += 0.6
+      else if (diff <= 15) score += 0.25
+    }
+    const ratingVal = parseFloat(String(it.rating || ''))
+    if (Number.isFinite(ratingVal) && ratingVal > 0) {
+      score += Math.max(0, Math.min(4.5, ratingVal - 5.5)) * 0.35
+    }
+    const jitterRng = { v: ((shelfSessionSeed ^ hashScope32('sim:' + (targetImdb || targetTitleNorm) + ':' + id)) >>> 0) || 1 }
+    score += nextSeededUnit(jitterRng) * 0.45
+    scored.push({ id, item: it, score })
+  }
+  scored.sort((a, b) => (b.score - a.score) || a.id.localeCompare(b.id))
+  return scored.slice(0, maxItems).map(x => x.item)
+}
+async function loadSimilarTitles (target) {
+  if (S.status && S.status.privateRouting) return []
+  const mt = target && target.type === 'series' ? 'series' : 'movie'
+  const imdb = normCatalogId(target)
+  const cacheKey = mt + ':' + (imdb || String((target && target.title) || '').trim().toLowerCase())
+  if (similarTitlesCache.has(cacheKey)) return similarTitlesCache.get(cacheKey)
+  const specs = similarQuerySpecs(mt, target && target.genres)
+  const results = await Promise.all(specs.map(spec => {
+    const url = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '')
+    return api(url).then(r => (r && Array.isArray(r.items)) ? r.items : [], () => [])
+  }))
+  const flat = []
+  for (const list of results) {
+    for (const item of list) flat.push(item)
+  }
+  const ranked = rankSimilarTitles(target, flat, 18)
+  if (similarTitlesCache.size > 48) similarTitlesCache.clear()
+  similarTitlesCache.set(cacheKey, ranked)
+  return ranked
+}
+function renderSimilarSection (items, mediaType, headingTag) {
+  if (!Array.isArray(items) || !items.length) return null
+  const label = mediaType === 'series' ? 'Similar Shows' : 'Similar Movies'
+  return h('section', { class: 'cat-similar' },
+    h(headingTag || 'h4', null, label),
+    h('div', { class: 'cinema-rail' }, ...items.map(it => catalogPosterCard(it, null))))
+}
 
 function normCatalogId (item) {
   const raw = String((item && (item.imdbId || item.id)) || '').trim().toLowerCase()
@@ -3452,8 +3627,10 @@ async function openCatalogTitleSheet (item, opener) {
   const dlg = $('catTitleDlg')
   const body = $('catTitleBody')
   if (!dlg || !body) return
+  const seq = ++catSheetSeq
   const imdb = normCatalogId(item)
   const libTile = findLibraryTileByImdb(imdb)
+  let currentSimilar = []
   const paint = det => {
     const d = det || item
     const title = d.title || item.title || imdb
@@ -3472,19 +3649,35 @@ async function openCatalogTitleSheet (item, opener) {
       acts.push(h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'external', item: d, title, sub: d.year ? String(d.year) : 'Movie', id: d.id }) }, 'Queue'))
     }
     const castLine = Array.isArray(d.cast) && d.cast.length ? d.cast.slice(0, 6).join(', ') : ''
+    const similarEl = renderSimilarSection(currentSimilar, d.type || item.type, 'h4')
     body.replaceChildren(
       h('div', { class: 'cat-hero' }, bg, h('h3', { id: 'catTitleHead', tabindex: '-1' }, title), facts ? h('div', { class: 'cat-meta' }, facts) : null),
       d.description ? h('p', { class: 'cat-desc' }, d.description) : null,
       castLine ? h('p', { class: 'cat-cast' }, h('strong', null, 'Cast: '), castLine) : null,
-      h('div', { class: 'row' }, ...acts))
+      h('div', { class: 'row' }, ...acts),
+      similarEl)
   }
   paint(item)
-  openOverlay(dlg, { opener })
+  if (!dlg.open) openOverlay(dlg, { opener })
+  dlg.scrollTop = 0
+  let resolved = item
   if (imdb) {
     try {
       const det = await api('/v1/catalog/title/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(item.type || 'movie'))
-      if (det && dlg.open) paint({ ...item, ...det })
-    } catch {}
+      if (det && dlg.open && seq === catSheetSeq) {
+        resolved = { ...item, ...det }
+        paint(resolved)
+      }
+    } catch (err) {
+      console.warn('catalog title detail failed', err)
+    }
+  }
+  if (dlg.open && seq === catSheetSeq) {
+    const sim = await loadSimilarTitles(resolved).catch(() => [])
+    if (dlg.open && seq === catSheetSeq && sim.length) {
+      currentSimilar = sim
+      paint(resolved)
+    }
   }
 }
 function catalogPosterCard (item, onHover) {
@@ -3524,8 +3717,9 @@ async function openShelfBrowseDialog (spec, opener) {
       const q = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '') + '&skip=' + entry.skip
       const r = await api(q)
       const got = (r && Array.isArray(r.items)) ? r.items : []
+      const shuffledGot = shuffleForSession(got, spec.id + ':skip:' + entry.skip)
       const seen = new Set(entry.items.map(normCatalogId))
-      for (const it of got) {
+      for (const it of shuffledGot) {
         const id = normCatalogId(it)
         if (id && !seen.has(id)) { seen.add(id); entry.items.push(it) }
       }
@@ -3550,7 +3744,7 @@ function fetchCuratedShelf (spec, onDone) {
   const url = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '')
   api(url).then(r => {
     const got = (r && Array.isArray(r.items)) ? r.items : []
-    state.items = got
+    state.items = shuffleForSession(got, spec.id + ':p0')
     state.skip = got.length
     state.loading = false
     if (!got.length) state.done = true
@@ -7968,6 +8162,23 @@ function renderTitlePage (box, t) {
       moreMenu('More actions', [copyBtn('Copy link', e.magnetUrl), deleteBtn(e, false)])),
     provenanceBlock(t),
     h('div', { class: 'page-body' }, titleBody(t)))
+  if ((t.kind === 'movie' || t.kind === 'show') && !(S.status && S.status.privateRouting)) {
+    const simHost = h('div', { class: 'page-similar' })
+    pageEl.append(simHost)
+    const mediaType = t.kind === 'show' ? 'series' : 'movie'
+    const baseTarget = { imdbId: t.imdb || '', title: t.title, type: mediaType, year: t.year || null, genres: [] }
+    ;(async () => {
+      let target = baseTarget
+      if (t.imdb) {
+        const det = await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?type=' + encodeURIComponent(mediaType)).catch(() => null)
+        if (det) target = { ...baseTarget, ...det, type: mediaType }
+      }
+      const sim = await loadSimilarTitles(target).catch(() => [])
+      if (!simHost.isConnected || !sim.length) return
+      const sec = renderSimilarSection(sim, mediaType, 'h3')
+      if (sec) simHost.replaceChildren(sec)
+    })()
+  }
   box.replaceChildren(pageEl)
 }
 function titleBody (t) {
@@ -10137,7 +10348,7 @@ async function loadExtBrowse (type, btn) {
   $('extBrowseList').replaceChildren()
   try {
     const r = await api('/v1/catalog/browse?type=' + encodeURIComponent(type) + '&list=top')
-    const items = (r && r.items) || []
+    const items = shuffleForSession((r && r.items) || [], 'ext_browse:' + type)
     if (!items.length) { say('extBrowseMsg', r && r.note ? r.note : 'No catalog titles returned.'); return }
     say('extBrowseMsg', '')
     $('extBrowseList').replaceChildren(...items.slice(0, 24).map(renderCatalogItemRow))

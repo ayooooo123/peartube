@@ -13,6 +13,10 @@ engine-js = ["dep:bare-kit", "dep:bare-stow-host"]
 # (sync-native.py fetches it) instead of the Bare worklet and bare-kit.
 # desktop/bundle.sh --engine rust turns this on.
 engine-rust = []
+# Statically links peartube-native-ffi (rlib) directly into the macOS binary under
+# one fat LTO pass; desktop/bundle.sh generates a temporary overlay manifest in
+# target/static-manifest/ when PEARTUBE_NATIVE_STACK is set.
+engine-rust-static = ["engine-rust"]
 
 [[bin]]
 name = "PearTube"
@@ -38,8 +42,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The video player: peartube-media's engine, OxideAV codecs and the
 # platform video decoders. See [patch.crates-io] below.
-player = { git = "https://github.com/ayooooo123/peartube-media", rev = "159fe8f1f7a8f80468f060ea492e7e5366e52c02", features = ["https"] }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "159fe8f1f7a8f80468f060ea492e7e5366e52c02" }
+player = { git = "https://github.com/ayooooo123/peartube-media", rev = "2b1dd7f6c01cc02cb6d229f2e81c443ef569930f", features = ["https"] }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "2b1dd7f6c01cc02cb6d229f2e81c443ef569930f" }
 oxideav-core = "*"
 
 [dev-dependencies]
@@ -55,14 +59,16 @@ todo = "deny"
 dbg_macro = "deny"
 await_holding_lock = "deny"
 
-# Stripped, fat LTO, one codegen unit. Cold dependencies build for size ("z");
-# the hot media decoders and player engine keep opt-level = 3 (matching
-# android/native/Cargo.toml and peartube-media/Cargo.toml). Unwinding stays on:
-# the player catches decoder panics.
+# Stripped, fat LTO, one codegen unit, panic=abort (drops ~6 MB of unwind
+# tables + landing pads alongside -C force-unwind-tables=no). Cold code and
+# dependencies build for size ("z"); all hot media decoders, player engine,
+# GPUI renderer, and crypto keep opt-level = 3.
 [profile.release]
+opt-level = "z"
 strip = true
 lto = "fat"
 codegen-units = 1
+panic = "abort"
 
 [profile.release.package."*"]
 opt-level = "z"
@@ -207,3 +213,6 @@ oxideav-vp8 = { git = "https://github.com/ayooooo123/oxideav-vp8", rev = "7ce916
 oxideav-vp9 = { git = "https://github.com/ayooooo123/oxideav-vp9", rev = "297a778660a053e14bb8ae5d79938e55e87995a5" }
 oxideav-wma = { git = "https://github.com/OxideAV/oxideav-wma", rev = "080c9198121b7b61fda84854ad323e5d2e0db9ad" }
 # END pin-oxideav
+gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
+gpui-pre-macos = { path = "vendor/gpui-pre-macos" }

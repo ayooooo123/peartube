@@ -1,6 +1,9 @@
 package com.peartube.app.ui
 
 import android.app.Activity
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.IpcByteSource
+import com.peartube.shared.isP2PMediaTarget
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
@@ -242,7 +245,21 @@ fun VideoSessionHost(
         val opening = openingScope.launch(Dispatchers.IO) {
             var failure: String? = null
             val opened = try {
-                NativePlayer.openWithOptions(liveEntry.streamUrl, soundfont, "auto", if (isTv) "exact" else "seamless", false)
+                val frameRateMode = if (isTv) "exact" else "seamless"
+                val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+                if (bridge != null && isP2PMediaTarget(liveEntry.key, liveEntry.streamUrl, liveEntry.locked, liveEntry.sourceKind)) {
+                    NativePlayer.openWithSource(
+                        liveEntry.size.takeIf { it > 0L } ?: -1L,
+                        null,
+                        soundfont,
+                        "auto",
+                        frameRateMode,
+                        false,
+                        IpcByteSource(bridge, liveEntry.key),
+                    )
+                } else {
+                    NativePlayer.openWithOptions(liveEntry.streamUrl, soundfont, "auto", frameRateMode, false)
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 failure = "The player did not start: ${e.message ?: e}"

@@ -6,15 +6,19 @@
 //! `AndroidBackend` and outlive single playbacks: the activity re-creates them
 //! on stop/start, whichever player is open.
 
-use jni::JNIEnv;
-use jni::objects::{JClass, JObject, JString};
+use jni::objects::{GlobalRef, JClass, JMethodID, JObject, JString, JValue};
+use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::{JNIEnv, JavaVM};
 use oxideav_core::RuntimeContext;
 use player::android::surface::{SurfaceBinding, SurfaceRegistry, SurfaceRetirement};
-use player::{AndroidBackend, AudioOutputMode, FrameRateMode, Player, PlayerOptions, State, TrackKind};
+use player::{
+    AndroidBackend, AudioOutputMode, ByteSource, FrameRateMode, Player, PlayerOptions, State,
+    TrackKind,
+};
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -38,6 +42,165 @@ fn player<'a>(handle: jlong) -> &'a Player {
     unsafe { &*(handle as *const Player) }
 }
 
+fn parse_player_options(
+    env: &mut JNIEnv,
+    soundfont: &JString,
+    audio_mode: &JString,
+    frame_rate_mode: &JString,
+    prefer_fel_12bit: jboolean,
+) -> PlayerOptions {
+    let soundfont = if soundfont.is_null() {
+        None
+    } else {
+        env.get_string(soundfont).ok().map(|path| PathBuf::from(String::from(path)))
+    };
+    let am_str = (!audio_mode.is_null())
+        .then(|| env.get_string(audio_mode).ok().map(String::from))
+        .flatten()
+        .unwrap_or_default();
+    let fr_str = (!frame_rate_mode.is_null())
+        .then(|| env.get_string(frame_rate_mode).ok().map(String::from))
+        .flatten()
+        .unwrap_or_default();
+    let audio_mode = match am_str.to_ascii_lowercase().as_str() {
+        "passthrough" => AudioOutputMode::Passthrough,
+        "bitperfect" | "bit_perfect" => AudioOutputMode::BitPerfectPcm,
+        "stereo" => AudioOutputMode::Stereo,
+        _ => AudioOutputMode::Auto,
+    };
+    let frame_rate_mode = match fr_str.to_ascii_lowercase().as_str() {
+        "exact" => FrameRateMode::Exact,
+        "off" => FrameRateMode::Off,
+        _ => FrameRateMode::Seamless,
+    };
+    PlayerOptions {
+        soundfont,
+        audio_mode,
+        frame_rate_mode,
+        prefer_fel_12bit: prefer_fel_12bit != 0,
+        steep_dsd_filter: true,
+        ..PlayerOptions::default()
+    }
+}
+
+struct JniByteSource {
+    vm: JavaVM,
+    source: GlobalRef,
+    read_at_mid: JMethodID,
+    cancel_mid: JMethodID,
+    release_mid: JMethodID,
+    known_size: Option<u64>,
+    ext_hint: Option<String>,
+    cancelled: AtomicBool,
+    released: AtomicBool,
+}
+
+// SAFETY: `GlobalRef` and `JavaVM` are Send+Sync; `JMethodID` is a process-wide
+// immutable method identifier for the pinned `ByteSourceCallback` interface.
+unsafe impl Send for JniByteSource {}
+unsafe impl Sync for JniByteSource {}
+
+impl ByteSource for JniByteSource {
+    fn size(&self) -> Option<u64> {
+        self.known_size
+    }
+
+    fn extension_hint(&self) -> Option<&str> {
+        self.ext_hint.as_deref()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut env = self
+            .vm
+            .attach_current_thread_as_daemon()
+            .map_err(|e| std::io::Error::other(format!("JNI attach failed: {e}")))?;
+        let len = buf.len().min(i32::MAX as usize);
+        let res = env.with_local_frame(8, |env| -> jni::errors::Result<i32> {
+            // SAFETY: `buf` stays pinned and valid for the synchronous duration of `readAt`.
+            let jbuf = unsafe { env.new_direct_byte_buffer(buf.as_mut_ptr(), len)? };
+            let args = [
+                JValue::Long(offset as jlong).as_jni(),
+                JValue::Object(&jbuf).as_jni(),
+                JValue::Int(len as jint).as_jni(),
+            ];
+            let ret = unsafe {
+                env.call_method_unchecked(
+                    self.source.as_obj(),
+                    self.read_at_mid,
+                    ReturnType::Primitive(Primitive::Int),
+                    &args,
+                )
+            };
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+                return Ok(-1);
+            }
+            ret?.i()
+        });
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+        }
+        match res {
+            Ok(n) if n >= 0 => Ok((n as usize).min(len)),
+            Ok(-2) => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")),
+            Ok(_) => Err(std::io::Error::other("IPC media read failed")),
+            Err(e) => Err(std::io::Error::other(format!("JNI readAt failed: {e}"))),
+        }
+    }
+
+    fn cancel(&self) {
+        if self.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(mut env) = self.vm.attach_current_thread_as_daemon() {
+            let _ = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+                let _ = unsafe {
+                    env.call_method_unchecked(
+                        self.source.as_obj(),
+                        self.cancel_mid,
+                        ReturnType::Primitive(Primitive::Void),
+                        &[],
+                    )
+                };
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+impl Drop for JniByteSource {
+    fn drop(&mut self) {
+        self.cancel();
+        if !self.released.swap(true, Ordering::AcqRel)
+            && let Ok(mut env) = self.vm.attach_current_thread_as_daemon()
+        {
+            let _ = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+                let _ = unsafe {
+                    env.call_method_unchecked(
+                        self.source.as_obj(),
+                        self.release_mid,
+                        ReturnType::Primitive(Primitive::Void),
+                        &[],
+                    )
+                };
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
 /// Opens `url` with explicit audio routing (`"auto"`, `"passthrough"`, `"bitperfect"`, `"stereo"`),
 /// display frame-rate matching (`"seamless"`, `"exact"`, `"off"`), and optional 12-bit DV FEL mode.
 #[unsafe(no_mangle)]
@@ -57,40 +220,89 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithOptions
             return 0;
         }
     };
-    let soundfont = if soundfont.is_null() {
-        None
-    } else {
-        env.get_string(&soundfont).ok().map(|path| PathBuf::from(String::from(path)))
-    };
-    let am_str = (!audio_mode.is_null())
-        .then(|| env.get_string(&audio_mode).ok().map(String::from))
-        .flatten()
-        .unwrap_or_default();
-    let fr_str = (!frame_rate_mode.is_null())
-        .then(|| env.get_string(&frame_rate_mode).ok().map(String::from))
-        .flatten()
-        .unwrap_or_default();
-    let audio_mode = match am_str.to_ascii_lowercase().as_str() {
-        "passthrough" => AudioOutputMode::Passthrough,
-        "bitperfect" | "bit_perfect" => AudioOutputMode::BitPerfectPcm,
-        "stereo" => AudioOutputMode::Stereo,
-        _ => AudioOutputMode::Auto,
-    };
-    let frame_rate_mode = match fr_str.to_ascii_lowercase().as_str() {
-        "exact" => FrameRateMode::Exact,
-        "off" => FrameRateMode::Off,
-        _ => FrameRateMode::Seamless,
-    };
-    let options = PlayerOptions {
-        soundfont,
-        audio_mode,
-        frame_rate_mode,
-        prefer_fel_12bit: prefer_fel_12bit != 0,
-        steep_dsd_filter: true,
-        ..PlayerOptions::default()
-    };
+    let options = parse_player_options(&mut env, &soundfont, &audio_mode, &frame_rate_mode, prefer_fel_12bit);
     let backend = BACKEND.clone();
     let player = Player::open(&url, backend, CODECS.clone(), options, |_| {});
+    Box::into_raw(Box::new(player)) as jlong
+}
+
+/// Opens a custom host-supplied `ByteSourceCallback` directly without loopback HTTP.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithSource(
+    mut env: JNIEnv,
+    _class: JClass,
+    known_size: jlong,
+    extension_hint: JString,
+    soundfont: JString,
+    audio_mode: JString,
+    frame_rate_mode: JString,
+    prefer_fel_12bit: jboolean,
+    source: JObject,
+) -> jlong {
+    if source.is_null() {
+        let _ = env.throw_new("java/lang/IllegalArgumentException", "ByteSourceCallback is null");
+        return 0;
+    }
+    let vm = match env.get_java_vm() {
+        Ok(vm) => vm,
+        Err(err) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", err.to_string());
+            return 0;
+        }
+    };
+    let cls = match env.get_object_class(&source) {
+        Ok(cls) => cls,
+        Err(err) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", err.to_string());
+            return 0;
+        }
+    };
+    let read_at_mid = match env.get_method_id(&cls, "readAt", "(JLjava/nio/ByteBuffer;I)I") {
+        Ok(mid) => mid,
+        Err(err) => {
+            let _ = env.throw_new("java/lang/NoSuchMethodError", err.to_string());
+            return 0;
+        }
+    };
+    let cancel_mid = match env.get_method_id(&cls, "cancel", "()V") {
+        Ok(mid) => mid,
+        Err(err) => {
+            let _ = env.throw_new("java/lang/NoSuchMethodError", err.to_string());
+            return 0;
+        }
+    };
+    let release_mid = match env.get_method_id(&cls, "release", "()V") {
+        Ok(mid) => mid,
+        Err(err) => {
+            let _ = env.throw_new("java/lang/NoSuchMethodError", err.to_string());
+            return 0;
+        }
+    };
+    let global = match env.new_global_ref(&source) {
+        Ok(g) => g,
+        Err(err) => {
+            let _ = env.throw_new("java/lang/OutOfMemoryError", err.to_string());
+            return 0;
+        }
+    };
+    let ext_hint = (!extension_hint.is_null())
+        .then(|| env.get_string(&extension_hint).ok().map(String::from))
+        .flatten()
+        .filter(|s| !s.is_empty());
+    let options = parse_player_options(&mut env, &soundfont, &audio_mode, &frame_rate_mode, prefer_fel_12bit);
+    let byte_source = Arc::new(JniByteSource {
+        vm,
+        source: global,
+        read_at_mid,
+        cancel_mid,
+        release_mid,
+        known_size: (known_size >= 0).then_some(known_size as u64),
+        ext_hint,
+        cancelled: AtomicBool::new(false),
+        released: AtomicBool::new(false),
+    });
+    let backend = BACKEND.clone();
+    let player = Player::open_source(byte_source, backend, CODECS.clone(), options, |_| {});
     Box::into_raw(Box::new(player)) as jlong
 }
 

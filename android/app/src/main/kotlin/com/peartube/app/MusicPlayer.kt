@@ -4,6 +4,9 @@ import android.content.Context
 import android.util.AtomicFile
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.IpcByteSource
+import com.peartube.shared.isP2PMediaTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1183,7 +1186,11 @@ class MusicPlayerController(
                 runCatching { resolveStreamUrl(track.entry) }.getOrDefault(track.entry)
             }
             val rawUrl = resolved.streamUrl.trim()
-            if (rawUrl.isBlank()) {
+            val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+            val useIpcSource = !activeTrack.isExternalStream &&
+                bridge != null &&
+                isP2PMediaTarget(resolved.key, rawUrl, resolved.locked, resolved.sourceKind)
+            if (!useIpcSource && rawUrl.isBlank()) {
                 if (activeTrack.isExternalStream && autoSkipDepth < 3 && _state.value.upNextCount > 0) {
                     val step = MusicQueue.next(_state.value, userTriggered = false)
                     _state.value = step.state
@@ -1203,7 +1210,7 @@ class MusicPlayerController(
             }
             // Only bridge HTTPS audio streams that need a custom User-Agent (e.g. YouTube audio/mp4).
             // Plain HTTPS audio opens directly in NativePlayer via oxideav-http/tls.
-            val url = if (rawUrl.startsWith("https://", ignoreCase = true) && activeTrack.streamUserAgent.isNotBlank()) {
+            val url = if (!useIpcSource && rawUrl.startsWith("https://", ignoreCase = true) && activeTrack.streamUserAgent.isNotBlank()) {
                 withContext(Dispatchers.IO) {
                     LocalStreamProxy.register(rawUrl, activeTrack.streamUserAgent)
                 }
@@ -1212,9 +1219,22 @@ class MusicPlayerController(
             }
             val soundfont = SoundFont.file(dataDir).takeIf { it.isFile }?.path
             var failure: String? = null
+            val ipcBridge = if (useIpcSource) bridge else null
             val opened = withContext(Dispatchers.IO) {
                 try {
-                    NativePlayer.openWithOptions(url, soundfont, "auto", "off", false)
+                    if (ipcBridge != null) {
+                        NativePlayer.openWithSource(
+                            resolved.size.takeIf { it > 0L } ?: -1L,
+                            null,
+                            soundfont,
+                            "auto",
+                            "off",
+                            false,
+                            IpcByteSource(ipcBridge, resolved.key),
+                        )
+                    } else {
+                        NativePlayer.openWithOptions(url, soundfont, "auto", "off", false)
+                    }
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     failure = "The player did not start: ${e.message ?: e}"

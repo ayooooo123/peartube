@@ -43,6 +43,9 @@ import com.peartube.app.VaultStatus
 import com.peartube.app.VideoChapter
 import com.peartube.app.VideoQualityOption
 import com.peartube.app.WatchProgress
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.IpcByteSource
+import com.peartube.shared.isP2PMediaTarget
 import com.peartube.app.browseCatalog
 import com.peartube.app.buildRelatedDiscoverQueueItems
 import com.peartube.app.findIn
@@ -4748,9 +4751,26 @@ class TvModel(
     private fun openMusicTrackAt(albumTitle: String, artist: String, queue: List<TrackRow>, index: Int) {
         val row = queue.getOrNull(index) ?: return
         val url = row.entry.streamUrl
-        if (url.isBlank()) return
+        val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+        val useIpc = bridge != null && isP2PMediaTarget(row.entry.key, url, row.entry.locked, row.entry.sourceKind)
+        if (!useIpc && url.isBlank()) return
         stopMusicInternal()
-        val opened = runCatching { NativePlayer.openWithOptions(url, null, "auto", "off", false) }.getOrDefault(0L)
+        val ipcBridge = if (useIpc) bridge else null
+        val opened = runCatching {
+            if (ipcBridge != null) {
+                NativePlayer.openWithSource(
+                    row.entry.size.takeIf { it > 0L } ?: -1L,
+                    null,
+                    null,
+                    "auto",
+                    "off",
+                    false,
+                    IpcByteSource(ipcBridge, row.entry.key),
+                )
+            } else {
+                NativePlayer.openWithOptions(url, null, "auto", "off", false)
+            }
+        }.getOrDefault(0L)
         if (opened == 0L) {
             syncStreamingFlag()
             _musicState.value = TvMusicPlayerState(error = "Could not play ${row.name}")

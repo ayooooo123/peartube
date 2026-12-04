@@ -1,6 +1,9 @@
 package com.peartube.app
 
 import com.peartube.shared.formatBytes
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.mapLoopbackRouteToHrpc
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -2211,6 +2214,62 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         body: JSONObject? = null,
         readTimeoutMs: Int = 15_000,
     ): Result<JSONObject> = withContext(Dispatchers.IO) {
+        val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+        if (bridge != null) {
+            val cleanPath = path.substringBefore('?').let { if (it.startsWith("/")) it else "/$it" }
+            if (method.equals("POST", ignoreCase = true) && cleanPath == "/v1/search/sources") {
+                val stream = try {
+                    bridge.controlStream("search.sources", body ?: JSONObject())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return@withContext Result.failure(
+                        LoopbackApiException(e.message ?: "Source search failed."),
+                    )
+                }
+                try {
+                    var doneObj: JSONObject? = null
+                    while (true) {
+                        val chunk = stream.next() ?: break
+                        val frame = runCatching { JSONObject(String(chunk, Charsets.UTF_8)) }.getOrNull()
+                        if (frame?.optString("event") == "done") {
+                            doneObj = frame.optJSONObject("data")
+                        }
+                    }
+                    return@withContext if (doneObj != null) {
+                        Result.success(doneObj)
+                    } else {
+                        Result.failure(LoopbackApiException("Source search ended without summary."))
+                    }
+                } catch (e: CancellationException) {
+                    stream.cancel()
+                    throw e
+                } catch (e: Exception) {
+                    stream.cancel()
+                    return@withContext Result.failure(
+                        LoopbackApiException(e.message ?: "Source search failed."),
+                    )
+                }
+            }
+            val mapped = mapLoopbackRouteToHrpc(method, path, body)
+            if (mapped != null) {
+                return@withContext try {
+                    val raw = bridge.controlCallRaw(mapped.first, mapped.second)
+                    val trimmed = raw.trim()
+                    val parsed = when {
+                        trimmed.isEmpty() || trimmed == "null" -> JSONObject()
+                        trimmed.startsWith("[") -> JSONObject().put("items", JSONArray(trimmed))
+                        else -> JSONObject(trimmed)
+                    }
+                    Result.success(parsed)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val msg = e.message?.takeIf { it.isNotBlank() } ?: "Could not reach the local peer engine."
+                    Result.failure(LoopbackApiException(msg))
+                }
+            }
+        }
         val base = baseUrlProvider()?.trim()?.trimEnd('/')
         if (base.isNullOrEmpty()) {
             return@withContext Result.failure(

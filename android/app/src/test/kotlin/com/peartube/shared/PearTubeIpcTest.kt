@@ -1,0 +1,322 @@
+package com.peartube.shared
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import to.holepunch.bare.stow.host.Frame
+import to.holepunch.bare.stow.host.FrameDecoder
+import java.nio.ByteBuffer
+import java.util.concurrent.CopyOnWriteArrayList
+
+class PearTubeIpcTest {
+    private fun toHex(bytes: ByteArray): String =
+        bytes.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    private fun fromHex(hex: String): ByteArray {
+        val out = ByteArray(hex.length / 2)
+        for (i in out.indices) {
+            out[i] = hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        return out
+    }
+
+    @Test
+    fun codecsMatchAll11CanonicalCrossLanguageWireFixtures() {
+        val openReqHex =
+            "037032700e696d64623a7474303133333039334061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161040102030404706c6179"
+        val openReq = MediaOpenReq(
+            kind = "p2p",
+            key = "imdb:tt0133093",
+            blobs = "a".repeat(64),
+            blobSpec = byteArrayOf(1, 2, 3, 4),
+            purpose = "play",
+        )
+        assertEquals(openReqHex, toHex(openReq.encode()))
+        val decOpenReq = MediaOpenReq.decode(fromHex(openReqHex))
+        assertEquals("imdb:tt0133093", decOpenReq.key)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), decOpenReq.blobSpec)
+
+        val openResHex = "0107fe000020000a617564696f2f666c616304666c61630b3031202d20582e666c6163"
+        val openRes = MediaOpenRes(
+            handle = 7L,
+            size = 1_048_576L,
+            seekable = true,
+            mime = "audio/flac",
+            ext = "flac",
+            suggestedFilename = "01 - X.flac",
+        )
+        assertEquals(openResHex, toHex(openRes.encode()))
+        assertEquals(openRes, MediaOpenRes.decode(fromHex(openResHex)))
+
+        val liveResHex = "0008010a766964656f2f6d70327402747300"
+        val liveRes = MediaOpenRes(
+            handle = 8L,
+            size = -1L,
+            seekable = false,
+            mime = "video/mp2t",
+            ext = "ts",
+            suggestedFilename = "",
+        )
+        assertEquals(liveResHex, toHex(liveRes.encode()))
+        assertEquals(liveRes, MediaOpenRes.decode(fromHex(liveResHex)))
+
+        val readReqHex = "07fe00000800fe00000800"
+        val readReq = MediaReadReq(handle = 7L, offset = 524_288L, length = 524_288L)
+        assertEquals(readReqHex, toHex(readReq.encode()))
+        assertEquals(readReq, MediaReadReq.decode(fromHex(readReqHex)))
+
+        assertEquals("07", toHex(MediaCloseReq(7L).encode()))
+        assertEquals(7L, MediaCloseReq.decode(fromHex("07")).handle)
+
+        assertEquals("01", toHex(OkRes(true).encode()))
+        assertTrue(OkRes.decode(fromHex("01")).ok)
+
+        val artReqHex =
+            "03703270406262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626200"
+        val artReq = ArtGetReq(kind = "p2p", id = "b".repeat(64), provider = "")
+        assertEquals(artReqHex, toHex(artReq.encode()))
+        assertEquals(artReq, ArtGetReq.decode(fromHex(artReqHex)))
+
+        val artResHex = "010a696d6167652f7765627005226162632204deadbeef"
+        val artRes = ArtGetRes(found = true, mime = "image/webp", etag = "\"abc\"", bytes = fromHex("deadbeef"))
+        assertEquals(artResHex, toHex(artRes.encode()))
+        val decArtRes = ArtGetRes.decode(fromHex(artResHex))
+        assertTrue(decArtRes.found)
+        assertEquals("image/webp", decArtRes.mime)
+        assertEquals("\"abc\"", decArtRes.etag)
+        assertArrayEquals(fromHex("deadbeef"), decArtRes.bytes)
+
+        val controlReqHex = "06737461747573027b7d"
+        assertEquals(controlReqHex, toHex(ControlReq("status", "{}").encode()))
+        assertEquals(ControlReq("status", "{}"), ControlReq.decode(fromHex(controlReqHex)))
+
+        val controlResHex = "0b7b227065657273223a347d"
+        assertEquals(controlResHex, toHex(ControlRes("{\"peers\":4}").encode()))
+        assertEquals(ControlRes("{\"peers\":4}"), ControlRes.decode(fromHex(controlResHex)))
+
+        val eventMsgHex = "06757064617465027b7d"
+        assertEquals(eventMsgHex, toHex(EventMsg("update", "{}").encode()))
+        assertEquals(EventMsg("update", "{}"), EventMsg.decode(fromHex(eventMsgHex)))
+    }
+
+    @Test
+    fun frameDecoderHandlesSplitLargeFramesWithoutCorruption() {
+        val decoder = FrameDecoder()
+        val payload = ByteArray(512 * 1024) { ((it * 31 + 7) and 0xff).toByte() }
+        val wire = Frame.encode(Frame.USER, payload)
+        val out = mutableListOf<Pair<Byte, ByteArray>>()
+        var offset = 0
+        val step = 4096
+        while (offset < wire.size) {
+            val end = minOf(wire.size, offset + step)
+            out += decoder.feed(wire.copyOfRange(offset, end))
+            offset = end
+        }
+        assertEquals(1, out.size)
+        assertEquals(Frame.USER, out[0].first)
+        assertArrayEquals(payload, out[0].second)
+    }
+
+    @Test
+    fun engineBridgeBinaryHrpcHandlesControlMediaStreamCancelAndEvents() = runBlocking {
+        val payload = ByteArray(150_000) { ((it * 17 + 3) and 0xff).toByte() }
+        val cancelledIds = CopyOnWriteArrayList<Long>()
+        val closedHandles = CopyOnWriteArrayList<Long>()
+        val receivedEvents = CopyOnWriteArrayList<Pair<String, JSONObject>>()
+
+        val stopSignal = CompletableDeferred<Unit>()
+        lateinit var deliverToClient: (ByteArray) -> Unit
+
+        fun encodeResponse(id: Long, data: ByteArray): ByteArray {
+            val enc = CompactEncoder(16 + data.size)
+            enc.uint(BareRpcWire.TYPE_RESPONSE)
+            enc.uint(id)
+            enc.bool(false)
+            enc.uint(0L)
+            enc.buffer(data)
+            return BareRpcWire.frame(enc.toByteArray())
+        }
+
+        fun encodeStreamOpen(id: Long): ByteArray {
+            val enc = CompactEncoder(16)
+            enc.uint(BareRpcWire.TYPE_RESPONSE)
+            enc.uint(id)
+            enc.bool(false)
+            enc.uint(BareRpcWire.STREAM_OPEN)
+            return BareRpcWire.frame(enc.toByteArray())
+        }
+
+        fun encodeStreamChunk(id: Long, chunk: ByteArray): ByteArray {
+            val enc = CompactEncoder(16 + chunk.size)
+            enc.uint(BareRpcWire.TYPE_STREAM)
+            enc.uint(id)
+            enc.uint(BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_DATA)
+            enc.buffer(chunk)
+            return BareRpcWire.frame(enc.toByteArray())
+        }
+
+        fun encodeStreamEnd(id: Long): ByteArray {
+            val enc = CompactEncoder(16)
+            enc.uint(BareRpcWire.TYPE_STREAM)
+            enc.uint(id)
+            enc.uint(BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_END)
+            return BareRpcWire.frame(enc.toByteArray())
+        }
+
+        val fakeTransport = object : EngineTransport {
+            override val supportsBinaryRpc: Boolean = true
+
+            override suspend fun sendBytes(data: ByteArray) {
+                val dec = CompactDecoder(data, 4, data.size)
+                val msgType = dec.uint()
+                val id = dec.uint()
+                when (msgType) {
+                    BareRpcWire.TYPE_REQUEST -> {
+                        val cmd = dec.uint()
+                        dec.uint() // stream
+                        val body = dec.buffer()
+                        when (cmd) {
+                            PearTubeIpcCommands.CONTROL_CALL -> {
+                                val req = ControlReq.decode(body)
+                                val res = ControlRes(JSONObject().put("echo", req.method).toString())
+                                deliverToClient(encodeResponse(id, res.encode()))
+                            }
+                            PearTubeIpcCommands.MEDIA_OPEN -> {
+                                val res = MediaOpenRes(
+                                    handle = 42L,
+                                    size = payload.size.toLong(),
+                                    seekable = true,
+                                    mime = "audio/flac",
+                                    ext = "flac",
+                                    suggestedFilename = "track.flac",
+                                )
+                                deliverToClient(encodeResponse(id, res.encode()))
+                            }
+                            PearTubeIpcCommands.MEDIA_READ -> {
+                                val req = MediaReadReq.decode(body)
+                                deliverToClient(encodeStreamOpen(id))
+                                val start = req.offset.toInt()
+                                val end = minOf(payload.size, start + req.length.toInt())
+                                var cur = start
+                                while (cur < end) {
+                                    val next = minOf(end, cur + 60 * 1024)
+                                    deliverToClient(encodeStreamChunk(id, payload.copyOfRange(cur, next)))
+                                    cur = next
+                                }
+                                deliverToClient(encodeStreamEnd(id))
+                            }
+                            PearTubeIpcCommands.MEDIA_CLOSE -> {
+                                val req = MediaCloseReq.decode(body)
+                                closedHandles += req.handle
+                                deliverToClient(encodeResponse(id, OkRes(true).encode()))
+                            }
+                            PearTubeIpcCommands.ART_GET -> {
+                                val res = ArtGetRes(true, "image/webp", "\"aa\"", byteArrayOf(1, 2, 3))
+                                deliverToClient(encodeResponse(id, res.encode()))
+                            }
+                        }
+                    }
+                    BareRpcWire.TYPE_CANCEL -> {
+                        cancelledIds += id
+                    }
+                }
+            }
+
+            override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
+                deliverToClient = onBytes
+                // Emit a worker-event push
+                val evFrame = BareRpcWire.encodeRequest(
+                    0L,
+                    PearTubeIpcCommands.WORKER_EVENT,
+                    EventMsg("update", JSONObject().put("peers", 3).toString()).encode(),
+                )
+                onBytes(evFrame)
+                stopSignal.await()
+            }
+        }
+
+        val bridge = EngineBridge(
+            transport = fakeTransport,
+            onEvent = { ev, msg -> receivedEvents += ev to msg },
+        )
+        val reader = launch(Dispatchers.IO) { bridge.read() }
+
+        // 1. Control call
+        val reply = bridge.call("status") as JSONObject
+        assertEquals("status", reply.getString("echo"))
+
+        // 2. Art fetch
+        val art = bridge.artGet(ArtGetReq("p2p", "a".repeat(64)))
+        assertTrue(art.found)
+        assertArrayEquals(byteArrayOf(1, 2, 3), art.bytes)
+
+        // 3. DirectByteBuffer ByteSource streaming read + release
+        val source = IpcByteSource(bridge, "album:test:s01e01")
+        val direct = ByteBuffer.allocateDirect(100_000)
+        val n = source.readAt(12_345L, direct, 100_000)
+        assertEquals(100_000, n)
+        val got = ByteArray(100_000)
+        direct.flip()
+        direct.get(got)
+        assertArrayEquals(payload.copyOfRange(12_345, 112_345), got)
+        source.release()
+
+        // Wait briefly for detached mediaClose + worker event delivery
+        Thread.sleep(50)
+        assertTrue(closedHandles.contains(42L))
+        assertTrue(receivedEvents.any { it.first == "update" && it.second.optInt("peers") == 3 })
+
+        stopSignal.complete(Unit)
+        reader.join()
+    }
+
+    @Test
+    fun routeMappingAndMediaClassificationRules() {
+        assertTrue(isP2PMediaTarget("album:1:s01e01", "http://127.0.0.1:49343/?key=aaa"))
+        assertTrue(isP2PMediaTarget("imdb:tt0133093", ""))
+        assertFalse(isP2PMediaTarget("imdb:tt0133093", "http://127.0.0.1:8175/?key=aaa", locked = true))
+        assertFalse(isP2PMediaTarget("ext:tok1", "http://127.0.0.1:8174/v1/external/stream/tok1"))
+        assertFalse(isP2PMediaTarget("disc:yt:1", "http://127.0.0.1:8174/v1/discover/stream/1"))
+        assertFalse(isP2PMediaTarget("clip:remote", "https://cdn.example.com/a.mp4"))
+
+        val p2pArt = parseIpcArtUrl("http://127.0.0.1:8174/v1/art/${"a".repeat(64)}")
+        assertNotNull(p2pArt)
+        assertEquals("p2p", p2pArt!!.kind)
+        assertEquals("a".repeat(64), p2pArt.id)
+
+        val provThumb = parseIpcArtUrl("http://127.0.0.1:8174/v1/providers/youtube/thumb/abc123")
+        assertNotNull(provThumb)
+        assertEquals("provider-thumb", provThumb!!.kind)
+        assertEquals("youtube", provThumb.provider)
+        assertEquals("abc123", provThumb.id)
+
+        assertNull(parseIpcArtUrl("https://images.metahub.space/poster/medium/tt0133093/img"))
+
+        val feed = mapLoopbackRouteToHrpc("GET", "/v1/discover/feed?limit=25&refresh=1&source=youtube")
+        assertNotNull(feed)
+        assertEquals("discover.feed", feed!!.first)
+        assertEquals(25L, feed.second.getLong("limit"))
+        assertTrue(feed.second.getBoolean("refresh"))
+        assertEquals("youtube", feed.second.getString("source"))
+
+        val browse = mapLoopbackRouteToHrpc("POST", "/v1/providers/soulseek/browse", JSONObject().put("peer", "alice"))
+        assertNotNull(browse)
+        assertEquals("providers.browse", browse!!.first)
+        assertEquals("soulseek", browse.second.getString("name"))
+        assertEquals("alice", browse.second.getString("peer"))
+
+        val delCreator = mapLoopbackRouteToHrpc("DELETE", "/v1/discover/creators/youtube%3AUC123")
+        assertNotNull(delCreator)
+        assertEquals("discover.creators.delete", delCreator!!.first)
+        assertEquals("youtube:UC123", delCreator.second.getString("id"))
+    }
+}

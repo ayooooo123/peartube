@@ -10,6 +10,8 @@ import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.parseIpcArtUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -737,6 +739,33 @@ object ExternalImageCache {
                 return@withContext fromDisk
             } else {
                 runCatching { diskFile.delete() }
+            }
+        }
+
+        // Tier 2.5: Direct HRPC binary artwork fetch for local peer URLs (zero loopback HTTP).
+        val ipcArtReq = parseIpcArtUrl(url)
+        val activeBridge = if (ipcArtReq != null) ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc } else null
+        if (ipcArtReq != null && activeBridge != null) {
+            return@withContext try {
+                val res = activeBridge.artGet(ipcArtReq)
+                if (!res.found || res.bytes.isEmpty() || res.bytes.size > 5 * 1024 * 1024) {
+                    failedUrls[url] = System.currentTimeMillis()
+                    null
+                } else {
+                    val decoded = decodeSampledBitmap(res.bytes, maxWidthPx, maxHeightPx, opaque)
+                    if (decoded != null) {
+                        failedUrls.remove(url)
+                        writeDiskAtomic(diskFile, res.bytes)
+                    } else {
+                        failedUrls[url] = System.currentTimeMillis()
+                    }
+                    decoded
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                failedUrls[url] = System.currentTimeMillis()
+                null
             }
         }
 

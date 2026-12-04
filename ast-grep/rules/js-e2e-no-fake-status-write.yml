@@ -5,7 +5,6 @@ message: Do not mutate S.status directly in browser E2E tests; serve status payl
 note: |
   Writing S.status = ... inside page.evaluate bypasses the real status fetch, polling, and parsing pipeline.
   Drive status transitions through the test relay's /v1/status response and wait for the real UI redraw.
-  See docs/code-rules.md#js-e2e-no-fake-status-write.
 files:
   - test/**/*.e2e.js
 rule:

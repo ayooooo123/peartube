@@ -1,0 +1,23 @@
+id: js-no-bee-replicate
+language: javascript
+severity: error
+message: Never call bee.replicate(...) or channel.replicate(...); replicate the Corestore once per connection instead.
+note: |
+  Per-channel Autobee replication stacks duplicate Protomux wakeup pairings and close listeners.
+  Replicate the root store (or isolated accountStore) once per connection and share one ProtomuxWakeup.
+files:
+  - src/**/*.js
+  - bin/**/*.js
+  - worklet/**/*.js
+rule:
+  kind: call_expression
+  has:
+    field: function
+    kind: member_expression
+    all:
+      - has:
+          field: object
+          regex: (^|\.)(bee|channel|autobee)$
+      - has:
+          field: property
+          regex: ^replicate$

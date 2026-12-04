@@ -1,0 +1,13 @@
+id: js-ssrf-lookup-requires-agent
+valid:
+  - |
+    const req = fn(u, { method, headers, agent: false, lookup: guardedLookup(allowPrivate) }, cb)
+  - |
+    const req = fn(u, { method, headers, agent: useAgent, lookup: guardedLookup(allowPrivate) }, cb)
+  - |
+    const a = new HttpsAgent({ keepAlive: true, lookup: guardedLookup(allowPrivate) })
+invalid:
+  - |
+    const req = fn(u, { method, headers, lookup: guardedLookup(allowPrivate) }, cb)
+  - |
+    http.request(u, { lookup: guardedLookup(false) }, cb)

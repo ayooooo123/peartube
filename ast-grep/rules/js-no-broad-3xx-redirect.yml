@@ -1,0 +1,34 @@
+id: js-no-broad-3xx-redirect
+language: javascript
+severity: error
+message: Do not check `status >= 300 && status < 400` for HTTP redirects; check explicit redirect codes (301, 302, 303, 307, 308) so 304 Not Modified is never treated as a redirect.
+note: |
+  Use an explicit set or helper such as `REDIRECT_STATUSES.has(code)` with 301, 302, 303, 307, 308.
+files:
+  - src/**/*.js
+  - bin/**/*.js
+  - worklet/**/*.js
+rule:
+  kind: binary_expression
+  all:
+    - has:
+        field: operator
+        regex: ^&&$
+    - has:
+        kind: binary_expression
+        all:
+          - has:
+              field: operator
+              regex: ^>=$
+          - has:
+              field: right
+              regex: ^300$
+    - has:
+        kind: binary_expression
+        all:
+          - has:
+              field: operator
+              regex: ^<$
+          - has:
+              field: right
+              regex: ^400$

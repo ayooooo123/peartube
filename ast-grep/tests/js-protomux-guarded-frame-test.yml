@@ -1,0 +1,11 @@
+id: js-protomux-guarded-frame
+valid:
+  - |
+    channel.addMessage({ encoding: guardedFrame(c.uint, 9), onmessage (v) {} })
+  - |
+    ch.addMessage({ encoding: guardedFrame(c.buffer, MAX_BYTES), onmessage: fn })
+invalid:
+  - |
+    channel.addMessage({ encoding: c.uint, onmessage (v) {} })
+  - |
+    ch.addMessage({ encoding: myEncoding, onmessage: fn })

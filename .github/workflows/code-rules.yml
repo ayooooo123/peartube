@@ -1,4 +1,4 @@
-# Checks the rules in docs/code-rules.md. A step whose files are not in the checked-out commit is
+# Machine-checked structural rules (`ast-grep/rules/`) and test-weakening guard (`scripts/ci/test_guard.py`). A step whose files are not in the checked-out commit is
 # skipped, so a pull request from a branch that is older than the rules does not fail.
 name: Code rules
 

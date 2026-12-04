@@ -5,7 +5,6 @@ message: openUpstreamStream returns { req, res, status, headers, url }, never { 
 note: |
   Destructure { res, status, headers, url, req } from openUpstreamStream(...).
   Destructuring stream or body yields undefined and silently breaks upstream streaming (e.g. Rumble HLS).
-  See docs/code-rules.md#js-open-upstream-stream-shape.
 files:
   - src/**/*.js
   - bin/**/*.js

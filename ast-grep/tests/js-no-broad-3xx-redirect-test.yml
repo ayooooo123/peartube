@@ -1,0 +1,10 @@
+id: js-no-broad-3xx-redirect
+valid:
+  - |
+    const REDIRECTS = new Set([301, 302, 303, 307, 308])
+    if (REDIRECTS.has(code) && res.headers.location) follow()
+invalid:
+  - |
+    if (code >= 300 && code < 400 && res.headers.location) follow()
+  - |
+    if (res.statusCode >= 300 && res.statusCode < 400) follow()

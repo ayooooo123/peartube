@@ -1,0 +1,14 @@
+id: no-stale-hyperdht-bootstrap
+language: javascript
+severity: error
+message: Do not hardcode stale bootstrap1..3.hyperdht.org hosts; omit bootstrap so hyperdht uses its current built-in table.
+note: |
+  Hardcoding bootstrap1..3.hyperdht.org breaks public swarm joins when upstream bootstrap IPs rotate.
+  Pass no bootstrap option unless the user explicitly configured custom bootstrap nodes.
+files:
+  - src/**/*.js
+  - bin/**/*.js
+  - worklet/**/*.js
+rule:
+  kind: string_fragment
+  regex: bootstrap[1-3]\.hyperdht\.org

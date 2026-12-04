@@ -1,0 +1,42 @@
+id: js-ssrf-lookup-requires-agent
+language: javascript
+severity: error
+message: "Every SSRF-guarded HTTP(S) request using lookup: guardedLookup(...) must explicitly pass agent (e.g. agent: false)."
+note: |
+  Node's and Bare's global keep-alive agents reuse sockets by host and port without invoking lookup,
+  which allows a socket left by an unguarded request to bypass SSRF checks.
+files:
+  - src/**/*.js
+  - bin/**/*.js
+  - worklet/**/*.js
+rule:
+  kind: object
+  all:
+    - has:
+        kind: pair
+        all:
+          - has:
+              field: key
+              regex: ^lookup$
+          - has:
+              field: value
+              kind: call_expression
+              has:
+                field: function
+                regex: ^guardedLookup$
+    - not:
+        has:
+          any:
+            - kind: pair
+              has:
+                field: key
+                regex: ^agent$
+            - kind: shorthand_property_identifier
+              regex: ^agent$
+    - not:
+        inside:
+          stopBy: end
+          kind: new_expression
+          has:
+            field: constructor
+            regex: Agent$

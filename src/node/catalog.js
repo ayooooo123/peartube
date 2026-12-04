@@ -1,13 +1,23 @@
 import b4a from 'b4a'
-import { HEX64, cleanMusic, cleanText, decodeOp, describeEntry, formatWatchUri, isSystemViewKey, parseUri, str } from '../protocol.js'
+import {
+  HEX64,
+  cleanMusic,
+  cleanText,
+  decodeOp,
+  describeEntry,
+  formatWatchUri,
+  isSystemViewKey,
+  parseUri,
+  str
+} from '../protocol.js'
 import { applied } from './channel.js'
 
-export function createCatalog (ctx) {
+export function createCatalog(ctx) {
   const ephemeralWatches = new Map()
   const MAX_WATCHES = 32
 
   // Every catalog record the node knows, one per file (id + hash), with its raw announce as `entry`.
-  async function collect (id = null, { source: filterSource = null } = {}) {
+  async function collect(id = null, { source: filterSource = null } = {}) {
     if (filterSource && ctx.sources.extraSources.has(filterSource)) {
       await ctx.sources.wakeSource(filterSource, { touch: true })
     }
@@ -22,7 +32,10 @@ export function createCatalog (ctx) {
         if (s.bee) await applied(s.bee)
       }
     } else {
-      if ((ctx.channel.usePrimary() || ctx.channel.hasEntries()) && (!filterSource || filterSource === ctx.channel.primaryKey)) {
+      if (
+        (ctx.channel.usePrimary() || ctx.channel.hasEntries()) &&
+        (!filterSource || filterSource === ctx.channel.primaryKey)
+      ) {
         activeRefresh.push(ctx.channel.refreshPrimaryCache())
       }
       for (const s of ctx.sources.extraSources.values()) {
@@ -37,7 +50,9 @@ export function createCatalog (ctx) {
     // populated by `refreshPrimaryCache()` / `refreshSourceCache()` without walking views twice.
     const raw = []
     const pushRaw = new Map()
-    const addRaw = rec => { if (!pushRaw.has(rec.key)) pushRaw.set(rec.key, rec) }
+    const addRaw = (rec) => {
+      if (!pushRaw.has(rec.key)) pushRaw.set(rec.key, rec)
+    }
     const readViewRange = async (view, viaKey, prefix) => {
       const range = { gte: b4a.from(`${id}/`), lt: b4a.from(`${id}/\xff`) }
       for await (const node of view.createReadStream(range)) {
@@ -46,11 +61,19 @@ export function createCatalog (ctx) {
         const op = decodeOp(node.value)
         if (op?.type === 'announce') {
           ctx.replication.registerKey(op.blobs, `channel:${viaKey}`)
-          addRaw({ key: prefix ? `${prefix}${sub}` : sub, entry: op, source: viaKey, sourceKind: 'channel' })
+          addRaw({
+            key: prefix ? `${prefix}${sub}` : sub,
+            entry: op,
+            source: viaKey,
+            sourceKind: 'channel'
+          })
         }
       }
     }
-    if ((ctx.channel.usePrimary() || ctx.channel.hasEntries()) && (!filterSource || filterSource === ctx.channel.primaryKey)) {
+    if (
+      (ctx.channel.usePrimary() || ctx.channel.hasEntries()) &&
+      (!filterSource || filterSource === ctx.channel.primaryKey)
+    ) {
       if (id) {
         await readViewRange(ctx.channel.channel.view, ctx.channel.primaryKey, null)
       } else {
@@ -65,14 +88,15 @@ export function createCatalog (ctx) {
         await readViewRange(s.bee.view, s.key, `channel:${s.key}/`)
         continue
       }
-      const list = id ? (s.byId.get(id) || []) : s.entries
+      const list = id ? s.byId.get(id) || [] : s.entries
       for (const { sub, entry } of list) {
         addRaw({ key: `channel:${s.key}/${sub}`, entry, source: s.key, sourceKind: 'channel' })
       }
     }
     raw.push(...pushRaw.values())
     for (const [key, item] of ephemeralWatches) {
-      if ((!id || item.entry.id === id) && (!filterSource || filterSource === 'direct')) raw.push({ key, ...item })
+      if ((!id || item.entry.id === id) && (!filterSource || filterSource === 'direct'))
+        raw.push({ key, ...item })
     }
 
     // Batch-probe unindexed candidate discovery keys straight out of RocksDB in one `getInfos` pass,
@@ -84,21 +108,26 @@ export function createCatalog (ctx) {
       const h = r.entry.blobs
       if (seenBlobs.has(h) || ctx.blobs.ownedBlobs.has(h)) continue
       seenBlobs.add(h)
-      if (ctx.blobs.slotSet.has(h) || ctx.blobs.blobCores.has(h)) { openToProbe.push(h); continue }
+      if (ctx.blobs.slotSet.has(h) || ctx.blobs.blobCores.has(h)) {
+        openToProbe.push(h)
+        continue
+      }
       if (ctx.blobs.cachedBlobs.has(h)) continue
       const d = ctx.blobs.blobDisc(h)
       if (ctx.blobs.absentDisc.has(d.hex)) continue
       diskToProbe.push(h)
     }
     for (let i = 0; i < openToProbe.length; i += 16) {
-      await Promise.all(openToProbe.slice(i, i + 16).map(h => ctx.blobs.blobCore(h)))
+      await Promise.all(openToProbe.slice(i, i + 16).map((h) => ctx.blobs.blobCore(h)))
     }
     for (let i = 0; i < diskToProbe.length; i += 256) {
       const batch = diskToProbe.slice(i, i + 256)
-      const infos = await ctx.storage.coreStorage.getInfos(
-        batch.map(h => ctx.blobs.blobDisc(h).buf),
-        { auth: false, head: true, hints: false }
-      ).catch(() => null)
+      const infos = await ctx.storage.coreStorage
+        .getInfos(
+          batch.map((h) => ctx.blobs.blobDisc(h).buf),
+          { auth: false, head: true, hints: false }
+        )
+        .catch(() => null)
       // A failed probe says nothing about its batch: skipping it leaves those keys uncached for the next search,
       // where an empty answer would have recorded every one of them as absent.
       if (!infos) continue
@@ -115,17 +144,19 @@ export function createCatalog (ctx) {
         }
       }
       for (let k = 0; k < withData.length; k += 16) {
-        await Promise.all(withData.slice(k, k + 16).map(async h => {
-          if (ctx.blobs.cachedBlobs.has(h)) return
-          const tmp = ctx.storage.store.get({ key: b4a.from(h, 'hex'), active: false })
-          try {
-            await tmp.ready()
-            const blocks = tmp.length > 0 ? await tmp.count(0, tmp.length) : 0
-            ctx.blobs.recordCached(h, tmp.length, tmp.byteLength, blocks)
-          } finally {
-            await tmp.close().catch(() => {})
-          }
-        }))
+        await Promise.all(
+          withData.slice(k, k + 16).map(async (h) => {
+            if (ctx.blobs.cachedBlobs.has(h)) return
+            const tmp = ctx.storage.store.get({ key: b4a.from(h, 'hex'), active: false })
+            try {
+              await tmp.ready()
+              const blocks = tmp.length > 0 ? await tmp.count(0, tmp.length) : 0
+              ctx.blobs.recordCached(h, tmp.length, tmp.byteLength, blocks)
+            } finally {
+              await tmp.close().catch(() => {})
+            }
+          })
+        )
       }
     }
 
@@ -135,9 +166,15 @@ export function createCatalog (ctx) {
     // The same bytes in separate cores (two uploads of one file), public ones only: the blob server can read any of
     // them for the others (`setAlternates`).
     const copies = new Map() // `sha256:size` -> Map<blobsHex, { blobs, blob }>
-    const rank = r => {
+    const rank = (r) => {
       const p = r.key.split('/')
-      return [!r.locked ? 1 : 0, r.local ? 1 : 0, r.cachedBytes, r.key.endsWith(':0') ? 1 : 0, p[p.length - 2] === r.source ? 1 : 0]
+      return [
+        !r.locked ? 1 : 0,
+        r.local ? 1 : 0,
+        r.cachedBytes,
+        r.key.endsWith(':0') ? 1 : 0,
+        p[p.length - 2] === r.source ? 1 : 0
+      ]
     }
     const better = (a, b) => {
       const x = rank(a)
@@ -168,7 +205,10 @@ export function createCatalog (ctx) {
         title: cleanText(entry.title, entry.id),
         size: entry.size,
         sha256: entry.sha256,
-        local: Boolean(owned) || ((ctx.blobs.slotSet.has(entry.blobs) || ctx.blobs.isKept(entry.blobs)) && cached >= entry.size),
+        local:
+          Boolean(owned) ||
+          ((ctx.blobs.slotSet.has(entry.blobs) || ctx.blobs.isKept(entry.blobs)) &&
+            cached >= entry.size),
         cachedBytes: cached,
         private: isPrivateEntry,
         epoch: entry.epoch || 0,
@@ -182,7 +222,8 @@ export function createCatalog (ctx) {
         const ck = `${entry.sha256}:${entry.size}`
         if (!copies.has(ck)) copies.set(ck, new Map())
         const group = copies.get(ck)
-        if (group.size < 8 || group.has(entry.blobs)) group.set(entry.blobs, { blobs: entry.blobs, blob: entry.blob })
+        if (group.size < 8 || group.has(entry.blobs))
+          group.set(entry.blobs, { blobs: entry.blobs, blob: entry.blob })
       }
     }
     for (const group of copies.values()) {
@@ -192,11 +233,11 @@ export function createCatalog (ctx) {
     return [...files.values()]
   }
 
-  async function search (id = null, { source = null, query = null, limit = 0, offset = 0 } = {}) {
+  async function search(id = null, { source = null, query = null, limit = 0, offset = 0 } = {}) {
     let list = await collect(id, { source })
     const q = typeof query === 'string' ? query.trim().toLowerCase() : ''
     if (q) {
-      list = list.filter(r => r.title.toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
+      list = list.filter((r) => r.title.toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
     }
     const off = Math.max(0, Number(offset) || 0)
     const lim = Math.max(0, Number(limit) || 0)
@@ -209,11 +250,18 @@ export function createCatalog (ctx) {
   // The announces global search may offer (src/search.js): public, from a channel, and held whole by this node, so
   // whoever finds one can read it from this node over the connection the search came on. Whether a file is media is
   // the relay's `media-check` plugin's call, not the catalog's.
-  async function publicEntries () {
+  async function publicEntries() {
     const list = await collect()
     return list
-      .filter(r => r.sourceKind === 'channel' && !r.entry.wrappedKey && !r.entry.epoch && r.size > 0 && r.cachedBytes >= r.size)
-      .map(r => r.entry)
+      .filter(
+        (r) =>
+          r.sourceKind === 'channel' &&
+          !r.entry.wrappedKey &&
+          !r.entry.epoch &&
+          r.size > 0 &&
+          r.cachedBytes >= r.size
+      )
+      .map((r) => r.entry)
   }
 
   // A catalog record as every view shows it: its fields, what the title/id say it is, and how to play or share it.
@@ -221,7 +269,7 @@ export function createCatalog (ctx) {
   // that cached the video serve it, since only its publisher and relays announce the video itself.
   // `music` arrives from any peer, so it is clamped again on the way out (`cleanMusic`), never trusted from the log;
   // an announce written by a build without it simply has none.
-  function entryView ({ entry, ...rest }) {
+  function entryView({ entry, ...rest }) {
     const music = cleanMusic(entry.music)
     return {
       ...rest,
@@ -234,19 +282,25 @@ export function createCatalog (ctx) {
 
   let discoveredCache = null
   let discoveredAtEpoch = 0
-  async function discoveredSources () {
+  async function discoveredSources() {
     if (discoveredCache && discoveredAtEpoch === ctx.channel.viewEpoch()) return discoveredCache
     const epochSnap = ctx.channel.viewEpoch()
-    if (ctx.channel.usePrimary() || ctx.channel.hasEntries()) await ctx.channel.refreshPrimaryCache()
-    await Promise.all([...ctx.sources.extraSources.values()].filter(s => s.bee).map(s => ctx.sources.refreshSourceCache(s)))
-    const active = new Set(ctx.sources.listSources().map(s => s.key))
+    if (ctx.channel.usePrimary() || ctx.channel.hasEntries())
+      await ctx.channel.refreshPrimaryCache()
+    await Promise.all(
+      [...ctx.sources.extraSources.values()]
+        .filter((s) => s.bee)
+        .map((s) => ctx.sources.refreshSourceCache(s))
+    )
+    const active = new Set(ctx.sources.listSources().map((s) => s.key))
     const found = new Map()
-    const collect = list => {
+    const collect = (list) => {
       for (const item of list) {
         if (!active.has(item.key) && !found.has(item.key)) found.set(item.key, item)
       }
     }
-    if (ctx.channel.usePrimary() || ctx.channel.hasEntries()) collect(ctx.channel.primaryCache.discovered)
+    if (ctx.channel.usePrimary() || ctx.channel.hasEntries())
+      collect(ctx.channel.primaryCache.discovered)
     for (const s of ctx.sources.extraSources.values()) collect(s.discovered)
     const list = [...found.values()]
     discoveredCache = list
@@ -254,11 +308,25 @@ export function createCatalog (ctx) {
     return list
   }
 
-  async function findEntry (key) {
+  function primaryCachedEntry(sub) {
+    const list = ctx.channel.primaryCache?.entries
+    if (!Array.isArray(list) || list.length === 0) return null
+    for (const item of list) {
+      if (item.sub === sub) return item.entry
+    }
+    return null
+  }
+
+  async function findEntry(key) {
     if (ephemeralWatches.has(key)) return ephemeralWatches.get(key).entry
     const subMatch = key.match(/^(?:channel|tracker):([0-9a-f]{64})\/(.+)$/)
     if (subMatch) {
       if (subMatch[1] === ctx.channel.primaryKey) {
+        const cached = primaryCachedEntry(subMatch[2])
+        if (cached) {
+          if (cached.wrappedKey) ctx.blobs.resolveVideoKey(cached, ctx.channel.primaryKey)
+          return cached
+        }
         await applied(ctx.channel.channel)
         const n = await ctx.channel.channel.view.get(b4a.from(subMatch[2]))
         const op = n ? decodeOp(n.value) : null
@@ -267,7 +335,7 @@ export function createCatalog (ctx) {
       }
       const src = ctx.sources.extraSources.get(subMatch[1])
       if (!src) return null
-      if (!src.bee && src.hydrated && src.bySub.has(subMatch[2])) {
+      if (src.hydrated && src.bySub.has(subMatch[2])) {
         const cachedOp = src.bySub.get(subMatch[2])
         if (cachedOp?.wrappedKey) ctx.blobs.resolveVideoKey(cachedOp, src.key)
         return cachedOp
@@ -277,11 +345,21 @@ export function createCatalog (ctx) {
       await applied(bee)
       const n = await bee.view.get(b4a.from(subMatch[2]))
       let op = n ? decodeOp(n.value) : null
-      if (!op && (bee.view.head()?.length || 0) === 0 && src.hydrated && src.bySub.has(subMatch[2])) {
+      if (
+        !op &&
+        (bee.view.head()?.length || 0) === 0 &&
+        src.hydrated &&
+        src.bySub.has(subMatch[2])
+      ) {
         op = src.bySub.get(subMatch[2])
       }
       if (op?.wrappedKey) ctx.blobs.resolveVideoKey(op, src.key)
       return op
+    }
+    const cached = primaryCachedEntry(key)
+    if (cached) {
+      if (cached.wrappedKey) ctx.blobs.resolveVideoKey(cached, ctx.channel.primaryKey)
+      return cached
     }
     await applied(ctx.channel.channel)
     const n = await ctx.channel.channel.view.get(b4a.from(key))
@@ -290,18 +368,26 @@ export function createCatalog (ctx) {
     return op
   }
 
-  async function openUri (uri) {
+  async function openUri(uri) {
     const parsed = parseUri(uri)
-    if (parsed.action === 'receiver') throw new Error('A TV receiver link pairs through casting, not the catalog')
+    if (parsed.action === 'receiver')
+      throw new Error('A TV receiver link pairs through casting, not the catalog')
     if (parsed.action === 'access') {
       const source = await ctx.sources.addSource(uri)
-      return { action: 'access', channel: parsed.channel, epoch: parsed.epoch, key: parsed.epochKey, source }
+      return {
+        action: 'access',
+        channel: parsed.channel,
+        epoch: parsed.epoch,
+        key: parsed.epochKey,
+        source
+      }
     }
     if (parsed.action === 'meta') {
       const source = await ctx.meta.addSource(uri)
       return { action: 'meta', source }
     }
-    if (parsed.action === 'source') return { action: 'source', source: await ctx.sources.addSource(parsed) }
+    if (parsed.action === 'source')
+      return { action: 'source', source: await ctx.sources.addSource(parsed) }
     // A watch link's channel is where the video's peers are. Both public and private routing join an
     // ephemeral `source-swarm:` topic (LRU-capped at 4 inside network.js) without following the channel.
     if (parsed.sourceKey) {

@@ -287,7 +287,14 @@ export function createMediaSessionManager(opts = {}) {
     if (length <= 0) return
 
     const chunkBytes = Math.max(4096, Number(range.chunkBytes) || MEDIA_CHUNK_BYTES)
-    const needPrefetch = windowBytes > 0 && !core.writable && active && blob.blockLength > 0
+    const blobEnd = blob.blockOffset + blob.blockLength
+    const localBlob =
+      core.writable ||
+      !active ||
+      (blob.blockLength > 0 &&
+        core.length >= blobEnd &&
+        (await core.has(blob.blockOffset, blobEnd).catch(() => false)))
+    const needPrefetch = windowBytes > 0 && !localBlob && blob.blockLength > 0
     const span = computeBlockSpan(core, blob, start, length)
     let { startBlock, endBlock } = span
     if (needPrefetch && !span.uniform512) {

@@ -900,7 +900,7 @@ internal fun PearlOrb(
             lineTo(w * (12f / 32f), h * (23f / 32f))
             close()
         }
-        drawPath(path = tri, color = Color.White)
+        drawPath(path = tri, color = BrandOn)
     }
 }
 

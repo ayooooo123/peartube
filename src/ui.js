@@ -26,7 +26,7 @@ export const page = `<!doctype html>
      and checked in CI by npm run tokens:check. */
   :root { color-scheme: dark; --bg:#06070a; --surface:#0e1017; --raised:#161923; --line:#222634; --text:#f4f5f7; --dim:#959cb0;
     --pearl:#eae6dd; --pearl-ink:#0b0c10;
-    --brand:#9b7bff; --brand-hover:#b096ff; --brand-soft:rgba(155,123,255,.16); --ring:#c2adff; --on-brand:#fff;
+    --brand:#9b7bff; --brand-hover:#b096ff; --brand-soft:rgba(155,123,255,.16); --ring:#c2adff; --on-brand:#0b0c10;
     --ok:#45d08a; --warn:#e8b45c; --bad:#ff7d7d; --focus:var(--ring);
     --on-media:#f7f8fb; --on-media-dim:rgba(247,248,251,.74); --on-media-line:rgba(255,255,255,.3);
     --hairline: color-mix(in srgb, var(--text) 8%, transparent);

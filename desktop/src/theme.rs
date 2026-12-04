@@ -74,11 +74,11 @@ pub fn apply(cx: &mut App) {
         theme.popover = color(CARD_ELEVATED);
         let brand = color(BRAND);
         theme.primary = brand;
-        theme.primary_foreground = color(0xffffff);
+        theme.primary_foreground = color(BRAND_ON);
         theme.button_primary = brand;
         theme.button_primary_hover = color(BRAND_HOVER);
         theme.button_primary_active = brand;
-        theme.button_primary_foreground = color(0xffffff);
+        theme.button_primary_foreground = color(BRAND_ON);
         theme.ring = color(RING);
         theme.caret = brand;
         theme.selection = brand.opacity(0.35);

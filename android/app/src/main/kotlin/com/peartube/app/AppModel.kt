@@ -1066,6 +1066,8 @@ class AppModel(private val app: Application) {
     private var castReconnectJob: Job? = null
     private var castReconnectUntilMs: Long = 0L
     private val castReconnectWindowMs = 5 * 60_000L
+    private var pauseOnLoadUntilMs: Long = 0L
+    private var pauseOnLoadSent: Boolean = false
     private var workerSuspended: Boolean = false
     val showTvsDialog = MutableStateFlow(false)
     val showAddSheet = MutableStateFlow(false)
@@ -1724,6 +1726,7 @@ class AppModel(private val app: Application) {
         }
         currentRoom.value = resolvedRoom
         showMusicPlayer.value = false
+        cinemaDetailItem.value = null
         saveUiPrefs(room = resolvedRoom)
         if (focusSearch || resolvedRoom == Room.Search) searchAutoFocus.value = true
         navStack.value = listOf(Screen.Main)
@@ -1772,6 +1775,7 @@ class AppModel(private val app: Application) {
         searchScope.value = if (term.trim().startsWith("@")) SearchScope.Creators else SearchScope.Top
         currentRoom.value = Room.Search
         showMusicPlayer.value = false
+        cinemaDetailItem.value = null
         saveUiPrefs(room = Room.Search)
         navStack.value = listOf(Screen.Main)
         if (askRelays && term.trim().length >= 2) {
@@ -1790,6 +1794,7 @@ class AppModel(private val app: Application) {
         }
         previewPlayer.stop()
         showMusicPlayer.value = false
+        cinemaDetailItem.value = null
         val stack = navStack.value
         if (stack.lastOrNull() == next) return
         navStack.value = stack + next
@@ -1805,6 +1810,7 @@ class AppModel(private val app: Application) {
             return
         }
         showMusicPlayer.value = false
+        cinemaDetailItem.value = null
         val stack = navStack.value
         navStack.value = if (stack.size <= 1) listOf(Screen.Main, next) else stack.dropLast(1) + next
     }
@@ -1822,6 +1828,7 @@ class AppModel(private val app: Application) {
     fun goHome() {
         previewPlayer.stop()
         showMusicPlayer.value = false
+        cinemaDetailItem.value = null
         navStack.value = listOf(Screen.Main)
     }
 
@@ -3912,8 +3919,9 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun castToChromecast(device: ChromecastDevice) {
-        val target = pendingCast.value ?: activeVideo.value?.let { v ->
+    private fun activePlaybackCastTarget(): PendingCast? {
+        val vid = activeVideo.value
+        if (vid != null && videoMode.value != VideoDisplayMode.Closed) {
             val ext = activeExternalPlayback.value
             val inferredTarget = ext?.takeIf { it.hasSearchTarget }?.let {
                 ExternalCastTarget(
@@ -3926,11 +3934,24 @@ class AppModel(private val app: Application) {
                     episode = it.episode,
                 )
             }
-            pendingCastForEntry(v.entry, v.startPositionMs ?: 0L).copy(
+            val livePosMs = videoPositionMs.value.takeIf { it > 0L } ?: (vid.startPositionMs ?: 0L)
+            return pendingCastForEntry(vid.entry, livePosMs).copy(
                 externalTarget = inferredTarget,
                 watchQualities = ext?.qualityVariants?.map { it.first }.orEmpty(),
             )
         }
+        val ms = musicState.value
+        val track = ms.currentTrack
+        if (track != null && (ms.playing || ms.buffering || showMusicPlayer.value)) {
+            val base = pendingCastForEntry(track.entry, ms.positionMs.coerceAtLeast(0L))
+            val label = track.title.ifBlank { base.title }
+            return base.copy(title = label)
+        }
+        return null
+    }
+
+    fun castToChromecast(device: ChromecastDevice) {
+        val target = pendingCast.value ?: activePlaybackCastTarget()
         if (target == null) {
             chromecastError.value = "Open a video or movie first, then pick a TV to cast it."
             return
@@ -3962,7 +3983,7 @@ class AppModel(private val app: Application) {
                         .put("name", device.name)
                         .put("title", title.ifBlank { "PearTube" })
                         .put("currentTime", startMs.coerceAtLeast(0L) / 1000.0)
-                        .put("autoplay", true)
+                        .put("autoplay", false)
                         .put("autoTranscode", false)
                     if (mediaUrl.isNotBlank()) {
                         payload.put("url", toAbs(mediaUrl))
@@ -3979,7 +4000,10 @@ class AppModel(private val app: Application) {
                 fun onCastSuccess(st: ChromecastStatus, labelSuffix: String = "") {
                     chromecastStatus.value = st
                     pendingCast.value = null
-                    showTvsDialog.value = false
+                    showMusicPlayer.value = false
+                    showTvsDialog.value = true
+                    if (activeVideo.value != null || screen.value is Screen.Play) closeVideo()
+                    if (musicState.value.playing || musicState.value.buffering) music.pause()
                     val baseMsg = if (st.passthrough) {
                         "Casting directly to ${device.name}"
                     } else {
@@ -4236,7 +4260,7 @@ class AppModel(private val app: Application) {
 
     fun selectCastReceiver(receiver: CastReceiver) {
         selectedCastReceiver.value = receiver
-        val pending = pendingCast.value
+        val pending = pendingCast.value ?: activePlaybackCastTarget()
         if (pending != null) {
             if (pending.streamUrl.isBlank() && pending.entryKey.isBlank() &&
                 (pending.externalCandidate != null || pending.externalTarget != null)
@@ -4831,6 +4855,20 @@ class AppModel(private val app: Application) {
                 scheduleCastReconnect(targetId)
             }
         }
+        if (pauseOnLoadUntilMs > 0L) {
+            val now = System.currentTimeMillis()
+            if (now > pauseOnLoadUntilMs || session == null) {
+                pauseOnLoadUntilMs = 0L
+            } else if (session.state.playing && !pauseOnLoadSent) {
+                pauseOnLoadSent = true
+                pauseOnLoadUntilMs = 0L
+                scope.launch {
+                    runCatching { worker.castControl(JSONObject().put("action", "pause")) }
+                        .getOrNull()
+                        ?.let { handleCastStatusUpdate(it) }
+                }
+            }
+        }
         applyBackgroundPolicy()
     }
 
@@ -5204,11 +5242,20 @@ class AppModel(private val app: Application) {
                     id = id,
                     size = size,
                 )
+                pauseOnLoadUntilMs = System.currentTimeMillis() + 6_000L
+                pauseOnLoadSent = false
                 result.receivers.firstOrNull { it.id == receiverId }?.let { selectedCastReceiver.value = it }
                 handleCastStatusUpdate(result)
                 pendingCast.value = null
-                showTvsDialog.value = false
+                showMusicPlayer.value = false
+                showTvsDialog.value = true
                 if (activeVideo.value != null || screen.value is Screen.Play) closeVideo()
+                if (musicState.value.playing || musicState.value.buffering) music.pause()
+                if (!pauseOnLoadSent) {
+                    runCatching { worker.castControl(JSONObject().put("action", "pause")) }
+                        .getOrNull()
+                        ?.let { handleCastStatusUpdate(it) }
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -5222,6 +5269,11 @@ class AppModel(private val app: Application) {
     }
 
     fun sendCastControl(params: JSONObject) {
+        val action = params.optString("action")
+        if (action == "play" || action == "togglePlay") {
+            pauseOnLoadUntilMs = 0L
+            pauseOnLoadSent = false
+        }
         scope.launch {
             val first = runCatching { worker.castControl(params) }
             if (first.isSuccess) {
@@ -5246,6 +5298,8 @@ class AppModel(private val app: Application) {
     }
 
     fun stopCasting() {
+        pauseOnLoadUntilMs = 0L
+        pauseOnLoadSent = false
         selectedCastReceiver.value = null
         clearStickyCast()
         applyBackgroundPolicy()
@@ -5258,6 +5312,8 @@ class AppModel(private val app: Application) {
     }
 
     fun detachCasting() {
+        pauseOnLoadUntilMs = 0L
+        pauseOnLoadSent = false
         selectedCastReceiver.value = null
         clearStickyCast()
         applyBackgroundPolicy()

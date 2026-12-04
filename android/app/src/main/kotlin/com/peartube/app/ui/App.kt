@@ -234,14 +234,14 @@ fun App(model: AppModel, player: PlayerHost) {
 
     BackHandler(
         enabled = !videoFullscreen && !videoPip && !showMusicPlayer &&
-            (showAddDevice || showLinkDevice || externalSearchState.target != null || trackMenuTarget != null || (cinemaDetailItem != null && screen == Screen.Main) || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || navExpanded || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
+            (showAddDevice || showLinkDevice || externalSearchState.target != null || trackMenuTarget != null || cinemaDetailItem != null || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || navExpanded || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
     ) {
         when {
             showAddDevice -> model.closeAddDeviceSheet()
             showLinkDevice -> model.closeLinkDeviceSheet()
             externalSearchState.target != null -> model.closeSourcesPicker()
             trackMenuTarget != null -> model.closeTrackMenu()
-            cinemaDetailItem != null && screen == Screen.Main -> model.closeCinemaDetail()
+            cinemaDetailItem != null -> model.closeCinemaDetail()
             peekTarget != null -> model.closePeek()
             showTonightsPick -> model.showTonightsPick.value = false
             showTvs -> model.cancelCast()
@@ -609,7 +609,7 @@ fun App(model: AppModel, player: PlayerHost) {
                     }
                 }
                 val activeCinema = cinemaDetailItem
-                if (activeCinema != null && screen == Screen.Main) {
+                if (activeCinema != null) {
                     val inLibTile = catalog.videos.firstOrNull {
                         it.imdb.equals(activeCinema.imdbId, ignoreCase = true)
                     }
@@ -1101,10 +1101,17 @@ private fun FloatingStatusStack(
     hasMusicQueue: Boolean,
     onOpenFull: () -> Unit,
 ) {
+    val cast by model.cast.collectAsState()
+    val castReconnecting by model.castReconnecting.collectAsState()
+    val lastCastSession by model.lastCastSession.collectAsState()
+    val ccStatus by model.chromecastStatus.collectAsState()
+    val hasCastRemote = cast.session != null || (castReconnecting && lastCastSession != null) || ccStatus.active
+
     Column(Modifier.fillMaxWidth()) {
         AutoAcquireToastBar(model)
-        CastRemoteBar(model)
-        if (hasMusicQueue) {
+        if (hasCastRemote) {
+            CastRemoteBar(model)
+        } else if (hasMusicQueue) {
             MiniPlayerDock(model, onOpenFull = onOpenFull)
         }
     }

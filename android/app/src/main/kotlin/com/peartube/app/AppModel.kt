@@ -25,6 +25,7 @@ import com.peartube.shared.CatalogShelfLogic
 import com.peartube.shared.CatalogShelfSpec
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
+import com.peartube.shared.SimilarTitlesLogic
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -1081,6 +1082,19 @@ class AppModel(private val app: Application) {
     val peekTarget = MutableStateFlow<PeekTarget?>(null)
     val trackMenuTarget = MutableStateFlow<TrackMenuTarget?>(null)
     val cinemaDetailItem = MutableStateFlow<CinemaDiscoverItem?>(null)
+    private val cinemaDetailStack = ArrayDeque<CinemaDiscoverItem>()
+    val catalogSessionSeed: Long = Random.nextLong()
+    private data class SimilarCacheEntry(
+        val genreKey: String,
+        val items: List<CatalogBrowseItem>,
+    )
+    private val similarCacheLock = Any()
+    private val similarTitlesCache = object : LinkedHashMap<String, SimilarCacheEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SimilarCacheEntry>?): Boolean = size > 64
+    }
+    private val similarBrowseCache = object : LinkedHashMap<SimilarTitlesLogic.SimilarQuerySpec, List<CatalogBrowseItem>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SimilarTitlesLogic.SimilarQuerySpec, List<CatalogBrowseItem>>?): Boolean = size > 64
+    }
     val showTonightsPick = MutableStateFlow(false)
     val addSheet = MutableStateFlow(AddSheetState())
 
@@ -8087,7 +8101,19 @@ class AppModel(private val app: Application) {
         cinemaDiscoverError.value = null
         cinemaDiscoverJob = scope.launch {
             try {
-                val data = ExternalDiscoveryApi.discoverCinema(normGenre)
+                val rawData = ExternalDiscoveryApi.discoverCinema(normGenre)
+                val data = rawData.copy(
+                    movies = CatalogShelfLogic.shuffleForSession(
+                        rawData.movies,
+                        catalogSessionSeed,
+                        "cinema_discover:movie:$normGenre",
+                    ),
+                    series = CatalogShelfLogic.shuffleForSession(
+                        rawData.series,
+                        catalogSessionSeed,
+                        "cinema_discover:series:$normGenre",
+                    ),
+                )
                 if (data.movies.isNotEmpty() || data.series.isNotEmpty()) {
                     cinemaDiscoverCache[normGenre] = data
                 }
@@ -9175,11 +9201,108 @@ class AppModel(private val app: Application) {
 
     fun openCinemaDetail(item: CinemaDiscoverItem) {
         peekTarget.value = null
-        cinemaDetailItem.value = item
+        val cleanImdb = BecauseYouWatchedLogic.normalizeImdbId(item.imdbId)
+        synchronized(cinemaDetailStack) {
+            val top = cinemaDetailStack.lastOrNull()
+            val topImdb = top?.let { BecauseYouWatchedLogic.normalizeImdbId(it.imdbId) }.orEmpty()
+            val isDuplicate = top != null && (
+                (cleanImdb.isNotEmpty() && topImdb == cleanImdb) ||
+                    (cleanImdb.isEmpty() && top.imdbId == item.imdbId && top.title == item.title)
+                )
+            if (isDuplicate) {
+                cinemaDetailStack[cinemaDetailStack.lastIndex] = item
+            } else {
+                cinemaDetailStack.addLast(item)
+                while (cinemaDetailStack.size > 24) {
+                    cinemaDetailStack.removeFirst()
+                }
+            }
+            cinemaDetailItem.value = cinemaDetailStack.lastOrNull()
+        }
     }
 
     fun closeCinemaDetail() {
-        cinemaDetailItem.value = null
+        synchronized(cinemaDetailStack) {
+            if (cinemaDetailStack.isNotEmpty()) {
+                cinemaDetailStack.removeLast()
+            }
+            cinemaDetailItem.value = cinemaDetailStack.lastOrNull()
+        }
+    }
+
+    fun clearCinemaDetailStack() {
+        synchronized(cinemaDetailStack) {
+            cinemaDetailStack.clear()
+            cinemaDetailItem.value = null
+        }
+    }
+
+    suspend fun loadSimilarTitles(
+        imdbId: String,
+        mediaType: String,
+        title: String,
+        genres: List<String>,
+        year: Int?,
+    ): List<CatalogBrowseItem> {
+        if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) return emptyList()
+        val normType = if (mediaType.trim().equals("series", ignoreCase = true)) "series" else "movie"
+        val normImdb = BecauseYouWatchedLogic.normalizeImdbId(imdbId)
+        val normTitle = title.trim().lowercase(Locale.ROOT)
+        if (normImdb.isEmpty() && normTitle.isEmpty()) return emptyList()
+        val cacheKey = "$normType:${normImdb.ifEmpty { "title:$normTitle" }}"
+        val genreKey = genres.mapNotNull { SimilarTitlesLogic.normalizeGenre(it) }
+            .distinct()
+            .take(2)
+            .joinToString("|")
+        synchronized(similarCacheLock) {
+            val cached = similarTitlesCache[cacheKey]
+            if (cached != null && (cached.genreKey == genreKey || (genreKey.isEmpty() && cached.items.isNotEmpty()))) {
+                return cached.items
+            }
+        }
+        val specs = SimilarTitlesLogic.buildQuerySpecs(normType, genres)
+        return try {
+            val candidates = coroutineScope {
+                specs.map { spec ->
+                    async {
+                        val cachedPage = synchronized(similarCacheLock) { similarBrowseCache[spec] }
+                        if (cachedPage != null) {
+                            cachedPage
+                        } else {
+                            val items = loopbackApi.browseCatalog(
+                                type = spec.type,
+                                list = spec.list,
+                                genre = spec.genre,
+                            ).getOrNull()?.items.orEmpty()
+                            if (items.isNotEmpty()) {
+                                synchronized(similarCacheLock) { similarBrowseCache[spec] = items }
+                            }
+                            items
+                        }
+                    }
+                }.flatMap { it.await() }
+            }
+            val ranked = withContext(Dispatchers.Default) {
+                SimilarTitlesLogic.rankSimilar(
+                    targetImdbId = normImdb.ifEmpty { imdbId },
+                    targetTitle = title,
+                    targetType = normType,
+                    targetGenres = genres,
+                    targetYear = year,
+                    candidates = candidates,
+                    sessionSeed = catalogSessionSeed,
+                )
+            }
+            if (ranked.isNotEmpty()) {
+                synchronized(similarCacheLock) {
+                    similarTitlesCache[cacheKey] = SimilarCacheEntry(genreKey = genreKey, items = ranked)
+                }
+            }
+            ranked
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            emptyList()
+        }
     }
 
     fun castAnyTitle(
@@ -10408,13 +10531,14 @@ class AppModel(private val app: Application) {
                 }.map { it.await() }
                 for ((spec, items) in fetched) {
                     if (items.isNotEmpty()) {
+                        val shuffled = CatalogShelfLogic.shuffleForSession(items, catalogSessionSeed, "${spec.id}:p0")
                         rawById[spec.id] = CatalogShelf(
                             id = spec.id,
                             title = spec.title,
                             type = spec.type,
                             list = spec.list,
                             genre = spec.genre,
-                            items = items,
+                            items = shuffled,
                             hasMore = items.size >= 15,
                             nextSkip = items.size,
                         )
@@ -10492,13 +10616,14 @@ class AppModel(private val app: Application) {
                 }.map { it.await() }
                 for ((spec, items) in fetched) {
                     if (items.isNotEmpty()) {
+                        val shuffled = CatalogShelfLogic.shuffleForSession(items, catalogSessionSeed, "${spec.id}:p0")
                         rawById[spec.id] = CatalogShelf(
                             id = spec.id,
                             title = spec.title,
                             type = spec.type,
                             list = spec.list,
                             genre = spec.genre,
-                            items = items,
+                            items = shuffled,
                             hasMore = items.size >= 15,
                             nextSkip = items.size,
                         )
@@ -10569,7 +10694,12 @@ class AppModel(private val app: Application) {
             }
             res.onSuccess { page ->
                 val merged = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(latestShelf.items, page.items, globalExcludedIds = siblingIds)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "${shelf.id}:skip:${latestShelf.nextSkip}",
+                    )
+                    CatalogShelfLogic.mergePageItems(latestShelf.items, incoming, globalExcludedIds = siblingIds)
                 }
                 val gained = merged.size > latestShelf.items.size
                 flow.value = latestList.toMutableList().also {
@@ -10634,7 +10764,12 @@ class AppModel(private val app: Application) {
             if (_watchCatalogGenre.value != cleanGenre || watchCatalogGridType != normType) return@launch
             res.onSuccess { page ->
                 val deduped = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(emptyList(), page.items)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "genre:$normType:$cleanGenre:skip:0",
+                    )
+                    CatalogShelfLogic.mergePageItems(emptyList(), incoming)
                 }
                 _watchCatalogGridItems.value = deduped
                 watchCatalogGridNextSkip = page.items.size
@@ -10673,7 +10808,12 @@ class AppModel(private val app: Application) {
             res.onSuccess { page ->
                 val latest = _watchCatalogGridItems.value
                 val merged = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(latest, page.items)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "genre:$normType:$curGenre:skip:$skip",
+                    )
+                    CatalogShelfLogic.mergePageItems(latest, incoming)
                 }
                 val gained = merged.size > latest.size
                 _watchCatalogGridItems.value = merged
@@ -10776,7 +10916,12 @@ class AppModel(private val app: Application) {
             if (latest.shelfId != shelfId || latest.list != list) return@launch
             res.onSuccess { page ->
                 val merged = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(seeded, page.items, globalExcludedIds = excluded)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "browse:$shelfId:$list:skip:0",
+                    )
+                    CatalogShelfLogic.mergePageItems(seeded, incoming, globalExcludedIds = excluded)
                 }
                 _catalogShelfBrowse.value = latest.copy(
                     items = merged,
@@ -10822,7 +10967,12 @@ class AppModel(private val app: Application) {
             if (latest.shelfId != cur.shelfId || latest.list != cur.list) return@launch
             res.onSuccess { page ->
                 val merged = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(latest.items, page.items, globalExcludedIds = excluded)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "browse:${cur.shelfId}:${cur.list}:skip:${cur.nextSkip}",
+                    )
+                    CatalogShelfLogic.mergePageItems(latest.items, incoming, globalExcludedIds = excluded)
                 }
                 val gained = merged.size > latest.items.size
                 _catalogShelfBrowse.value = latest.copy(

@@ -33,7 +33,9 @@ const MIRROR_LIVE_KEYS = new Set([
   'slskServer'
 ])
 
-function listenLoopback (srv, preferredPort) {
+export const VIRTUAL_IPC_API_URL = 'http://peartube.ipc'
+
+function listenHost (srv, preferredPort, host = '127.0.0.1') {
   return new Promise(resolve => {
     const tryBind = port => {
       const onError = () => {
@@ -44,11 +46,12 @@ function listenLoopback (srv, preferredPort) {
       const onListen = () => {
         srv.removeListener('error', onError)
         const addr = srv.address()
-        resolve(addr?.port ? `http://127.0.0.1:${addr.port}` : null)
+        const urlHost = host === '0.0.0.0' ? '127.0.0.1' : host
+        resolve(addr?.port ? `http://${urlHost}:${addr.port}` : null)
       }
       srv.once('error', onError)
       srv.once('listening', onListen)
-      srv.listen(port, '127.0.0.1')
+      srv.listen(port, host)
     }
     tryBind(preferredPort)
   })
@@ -58,6 +61,7 @@ export async function openPeerApi ({
   node,
   storage,
   preferredPort = API_PORT,
+  listen = true,
   getCast = () => null,
   extraStatus = null,
   onSourcesChanged = null,
@@ -69,6 +73,8 @@ export async function openPeerApi ({
   const settings = createSettings(storage, {})
   const cfg = key => settings.get(key)
   let server = null
+  let serverBoundAll = false
+  let bridgeInit = null
   let url = null
   let mirrorHost = null
 
@@ -232,7 +238,9 @@ export async function openPeerApi ({
     onchange: () => notify('chromecast')
   })
 
-  server = createApi(state)
+  if (listen) {
+    server = createApi(state)
+  }
 
   const mirrorStarting = createMirrorHost({
     node,
@@ -266,10 +274,49 @@ export async function openPeerApi ({
     return null
   })
 
-  url = await listenLoopback(server, preferredPort)
-  if (!url) {
-    server.closeAllConnections()
-    server = null
+  if (listen) {
+    url = await listenHost(server, preferredPort, '127.0.0.1')
+    if (!url) {
+      server.closeAllConnections()
+      server = null
+    }
+  } else {
+    url = VIRTUAL_IPC_API_URL
+  }
+
+  async function ensureHttpBridge ({ bindAll = false, needBlobServer = false } = {}) {
+    if (needBlobServer) {
+      await node.ensureStreamServer?.()
+    }
+    if (server && (!bindAll || serverBoundAll)) {
+      return { url, port: server.address()?.port || 0 }
+    }
+    if (bridgeInit) {
+      await bridgeInit
+      if (server && (!bindAll || serverBoundAll)) {
+        return { url, port: server.address()?.port || 0 }
+      }
+    }
+    bridgeInit = (async () => {
+      const next = createApi(state)
+      const bound = await listenHost(next, 0, bindAll ? '0.0.0.0' : '127.0.0.1')
+      if (!bound) {
+        next.closeAllConnections()
+        throw new Error('Failed to bind local HTTP bridge')
+      }
+      const prev = server
+      server = next
+      serverBoundAll = Boolean(bindAll)
+      url = bound
+      if (prev) {
+        await new Promise(resolve => {
+          prev.close(() => resolve())
+          prev.closeAllConnections()
+        })
+      }
+      return { url: bound, port: next.address()?.port || 0 }
+    })().finally(() => { bridgeInit = null })
+    return await bridgeInit
   }
 
   async function close () {
@@ -307,14 +354,15 @@ export async function openPeerApi ({
   }
 
   return {
-    url,
-    server,
+    get url () { return url },
+    get server () { return server },
     state,
     settings,
     acquirer,
     discover: state.discover,
     external: state.external,
     ready: mirrorStarting,
+    ensureHttpBridge,
     notify,
     close
   }

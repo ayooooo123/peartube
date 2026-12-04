@@ -1,13 +1,15 @@
 // The app's P2P worker: a Bare worklet running the same core as the relay.
-// Every app (Mac, Android phone and TV, iOS) talks to it over Bare.IPC in newline-delimited JSON:
-//   app -> worker  {id, method, params}   a key of `methods` below
-//   worker -> app  {id, result} | {id, error} | {event: 'update' | 'sources' | 'cast' | 'receiverCommand' | 'fatal', ...}
+// Every app (Mac, Android phone and TV, iOS) talks to it over Bare.IPC using
+// multiplexed binary HRPC (`worklet/hrpc-server.js` + `spec/ipc-hrpc/`) with direct
+// MediaSession byte streaming (`mediaOpen`/`mediaRead`/`mediaClose`) and PeerCommands
+// (`controlCall`/`controlStream`/`artGet`) — binding zero loopback TCP ports at startup.
+// An ephemeral HTTP bridge is bound lazily only when an external/Discover proxy stream
+// or Google Cast (Chromecast) session requires an HTTP URL.
 // Host events {event, ...} are dispatched on Bare's 'appEvent' channel; iOS
 // uses this for the system Bonjour adapter without raw multicast sockets.
 // 'update' means the tracker, the peer set or LAN discovery changed. 'sources' carries the followed channels as
 // settings.json stores them ({key, kind, alias}; the node's own channel excluded). start and
-// status return the core's status plus `lan` (see lanNote). Stream URLs point
-// at the core's blob server on 127.0.0.1, which the app plays.
+// status return the core's status plus `lan` (see lanNote).
 // Some of LAN discovery's dependencies use the global `process`, which Bare
 // only has once bare-process/global has run. Imports load in order.
 import 'bare-process/global'
@@ -162,7 +164,9 @@ function attachNode (next, owner) {
     windowBytes: next.blobWindowBytes
   })
   next.registerMediaSessions?.(mediaSessions)
-  peerCommands = createPeerCommands(() => peerApi?.state || null)
+  peerCommands = createPeerCommands(() => peerApi?.state || null, {
+    ensureHttpBridge: opts => peerApi?.ensureHttpBridge?.(opts)
+  })
   node.swarm.on('update', update)
   node.onAccountChange?.(() => send({ event: 'account' }))
   node.onPairChange?.(pair => send({ event: 'pair', pair }))
@@ -175,6 +179,7 @@ async function openNodePeerApi (storage) {
     node,
     storage,
     preferredPort: API_PORT,
+    listen: false,
     getCast: () => cast,
     extraStatus: url => ({ lan: lanNote, apiUrl: url, lanStats: node?.lanStats?.() ?? null }),
     onSourcesChanged: list => send({ event: 'sources', sources: followedSources(list) }),
@@ -225,6 +230,7 @@ async function openReceiverNode (receiverOpts = null) {
     vaultKey: vaultKey || null,
     onchange: update,
     worklet: true,
+    streamServer: false,
     keyPair: receiverKeyPair(castStorage),
     ...extra
   }), 'receiver')
@@ -314,6 +320,7 @@ const methods = {
       seedFullMetadata: opts.seedFullMetadata,
       keyPair: useReceiverKey && castStorage ? receiverKeyPair(castStorage) : null,
       worklet: true,
+      streamServer: false,
       onchange: update
     }), 'app')
     send({ event: 'vault', vault: node.vaultStatus() })

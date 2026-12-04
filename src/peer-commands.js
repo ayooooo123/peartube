@@ -8,7 +8,59 @@ function requireFeature(obj, label) {
   return obj
 }
 
-function buildHandlers(getState) {
+const VIRTUAL_IPC_ORIGIN = 'http://peartube.ipc'
+
+function hasProxyStreamPath(value) {
+  if (typeof value === 'string') {
+    return value.startsWith('/v1/external/stream/') || value.startsWith('/v1/discover/stream/')
+  }
+  if (Array.isArray(value)) return value.some(hasProxyStreamPath)
+  if (value && typeof value === 'object') {
+    return Object.values(value).some(hasProxyStreamPath)
+  }
+  return false
+}
+
+function qualifyProxyStreamUrls(value, base) {
+  const cleanBase = String(base || '').replace(/\/+$/, '')
+  if (!cleanBase) return value
+  if (typeof value === 'string') {
+    if (value.startsWith('/v1/external/stream/') || value.startsWith('/v1/discover/stream/')) {
+      return `${cleanBase}${value}`
+    }
+    return value
+  }
+  if (Array.isArray(value)) return value.map((item) => qualifyProxyStreamUrls(item, cleanBase))
+  if (value && typeof value === 'object') {
+    const out = {}
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = qualifyProxyStreamUrls(v, cleanBase)
+    }
+    return out
+  }
+  return value
+}
+
+function rewriteVirtualIpcUrls(value, base) {
+  const cleanBase = String(base || '').replace(/\/+$/, '')
+  if (!cleanBase) return value
+  if (typeof value === 'string') {
+    return value.startsWith(VIRTUAL_IPC_ORIGIN)
+      ? `${cleanBase}${value.slice(VIRTUAL_IPC_ORIGIN.length)}`
+      : value
+  }
+  if (Array.isArray(value)) return value.map((item) => rewriteVirtualIpcUrls(item, cleanBase))
+  if (value && typeof value === 'object') {
+    const out = {}
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = rewriteVirtualIpcUrls(v, cleanBase)
+    }
+    return out
+  }
+  return value
+}
+
+function buildHandlers(getState, { ensureHttpBridge = null } = {}) {
   const S = () => {
     const st = getState()
     if (!st) throw new Error('Peer state not started')
@@ -95,7 +147,14 @@ function buildHandlers(getState) {
     'discover.feed': async (params = {}) => requireFeature(S().discover, 'Discover').feed(params),
     'discover.browse': async (params = {}) =>
       requireFeature(S().discover, 'Discover').browse(params),
-    'discover.watch': async (params = {}) => requireFeature(S().discover, 'Discover').watch(params),
+    'discover.watch': async (params = {}) => {
+      const res = await requireFeature(S().discover, 'Discover').watch(params)
+      if (ensureHttpBridge && hasProxyStreamPath(res)) {
+        const bridge = await ensureHttpBridge({ bindAll: false, needBlobServer: false })
+        if (bridge?.url) return qualifyProxyStreamUrls(res, bridge.url)
+      }
+      return res
+    },
     'discover.channel': async (params = {}) =>
       requireFeature(S().discover, 'Discover').channel(params),
 
@@ -108,12 +167,26 @@ function buildHandlers(getState) {
       requireFeature(S().external, 'External streaming').testTarget(params),
     'external.search': async (params = {}) =>
       requireFeature(S().external, 'External streaming').searchStreams(params),
-    'external.resolve': async ({ candidateId } = {}) =>
-      requireFeature(S().external, 'External streaming').resolveCandidate(candidateId),
+    'external.resolve': async ({ candidateId } = {}) => {
+      const res = await requireFeature(S().external, 'External streaming').resolveCandidate(
+        candidateId
+      )
+      if (ensureHttpBridge && hasProxyStreamPath(res)) {
+        const bridge = await ensureHttpBridge({ bindAll: false, needBlobServer: false })
+        if (bridge?.url) return qualifyProxyStreamUrls(res, bridge.url)
+      }
+      return res
+    },
     'external.refresh': async ({ token } = {}) =>
       requireFeature(S().external, 'External streaming').refreshStream(token),
-    'external.play': async (params = {}) =>
-      requireFeature(S().external, 'External streaming').resolvePlay(params),
+    'external.play': async (params = {}) => {
+      const res = await requireFeature(S().external, 'External streaming').resolvePlay(params)
+      if (ensureHttpBridge && hasProxyStreamPath(res)) {
+        const bridge = await ensureHttpBridge({ bindAll: false, needBlobServer: false })
+        if (bridge?.url) return qualifyProxyStreamUrls(res, bridge.url)
+      }
+      return res
+    },
     'external.prewarm': async (params = {}) =>
       requireFeature(S().external, 'External streaming').prewarmPlay(params),
     'external.save': async (params = {}) =>
@@ -174,16 +247,28 @@ function buildHandlers(getState) {
       devices: await requireFeature(S().chromecast, 'Chromecast').discover(params)
     }),
     'chromecast.status': async () => S().chromecast?.status?.() || { state: 'idle' },
-    'chromecast.play': async (params = {}) =>
-      requireFeature(S().chromecast, 'Chromecast').play(params),
+    'chromecast.play': async (params = {}) => {
+      let next = params
+      if (ensureHttpBridge) {
+        const needBlobServer = Boolean(
+          params?.key || String(params?.url || '').includes('/v1/blob')
+        )
+        const bridge = await ensureHttpBridge({ bindAll: true, needBlobServer })
+        if (bridge?.url) {
+          next = rewriteVirtualIpcUrls(params, bridge.url)
+          if (bridge.port && !next.apiPort) next = { ...next, apiPort: bridge.port }
+        }
+      }
+      return requireFeature(S().chromecast, 'Chromecast').play(next)
+    },
     'chromecast.control': async (params = {}) =>
       requireFeature(S().chromecast, 'Chromecast').control(params),
     'chromecast.stop': async () => requireFeature(S().chromecast, 'Chromecast').stop()
   }
 }
 
-export function createPeerCommands(getState) {
-  const handlers = buildHandlers(getState)
+export function createPeerCommands(getState, opts = {}) {
+  const handlers = buildHandlers(getState, opts)
 
   function has(method) {
     return Object.prototype.hasOwnProperty.call(handlers, method)

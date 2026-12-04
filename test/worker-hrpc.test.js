@@ -9,6 +9,8 @@ import Corestore from 'corestore'
 import Hyperblobs from 'hyperblobs'
 import { Duplex } from 'streamx'
 import HRPC from '../spec/ipc-hrpc/index.js'
+import { createNode } from '../src/index.js'
+import { openPeerApi, VIRTUAL_IPC_API_URL } from '../src/peer-api.js'
 import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
 import { blobSpecEncoding, createMediaSessionManager } from '../src/media-session.js'
 import { createPeerCommands } from '../src/peer-commands.js'
@@ -237,4 +239,87 @@ test('protocol bridge preserves legacy NDJSON mode for unmigrated hosts', async 
   assert.ok(lines.some((m) => m.event === 'update' && m.queued === true))
   assert.ok(lines.some((m) => m.id === 7 && m.result?.echoed === 'ok'))
   assert.deepEqual(hostEvents, [{ event: 'bonjour', host: 'tv.local' }])
+})
+
+test('peerCommands lazily invokes ensureHttpBridge only for proxy stream paths and chromecast.play', async () => {
+  let bridgeCalls = []
+  const peerState = {
+    settings: { view: () => ({ cacheMaxGb: 4 }) },
+    discover: {
+      watch: async () => ({
+        title: 'Demo',
+        streamUrl: '/v1/discover/stream/tok123',
+        qualities: [{ label: '1080p', streamUrl: '/v1/discover/stream/tok123-1080' }]
+      })
+    },
+    external: {
+      resolveCandidate: async () => ({
+        streamUrl: '/v1/external/stream/ext456',
+        filename: 'movie.mkv'
+      })
+    },
+    chromecast: {
+      play: async (params) => ({ ok: true, receivedPort: params.apiPort, receivedUrl: params.url })
+    }
+  }
+  const commands = createPeerCommands(() => peerState, {
+    ensureHttpBridge: async (opts) => {
+      bridgeCalls.push(opts)
+      return { url: 'http://127.0.0.1:49999', port: 49999 }
+    }
+  })
+
+  // Plain control call does not bind an HTTP bridge.
+  await commands.dispatchControl('settings.get', {})
+  assert.equal(bridgeCalls.length, 0)
+
+  // discover.watch returning relative /v1/discover/stream/* qualifies URLs via lazy bridge.
+  const watched = await commands.dispatchControl('discover.watch', { url: 'https://example.com' })
+  assert.equal(bridgeCalls.length, 1)
+  assert.deepEqual(bridgeCalls[0], { bindAll: false, needBlobServer: false })
+  assert.equal(watched.streamUrl, 'http://127.0.0.1:49999/v1/discover/stream/tok123')
+  assert.equal(watched.qualities[0].streamUrl, 'http://127.0.0.1:49999/v1/discover/stream/tok123-1080')
+
+  // external.resolve qualifies /v1/external/stream/*.
+  const resolved = await commands.dispatchControl('external.resolve', { candidateId: 'c1' })
+  assert.equal(resolved.streamUrl, 'http://127.0.0.1:49999/v1/external/stream/ext456')
+
+  // chromecast.play requests bindAll + blob server and rewrites virtual IPC URLs.
+  const castRes = await commands.dispatchControl('chromecast.play', {
+    key: 'imdb:tt123',
+    url: 'http://peartube.ipc/v1/blob?key=abc'
+  })
+  assert.deepEqual(bridgeCalls.at(-1), { bindAll: true, needBlobServer: true })
+  assert.equal(castRes.receivedPort, 49999)
+  assert.equal(castRes.receivedUrl, 'http://127.0.0.1:49999/v1/blob?key=abc')
+})
+
+test('createNode(streamServer: false) + openPeerApi(listen: false) binds zero TCP ports until ensureHttpBridge', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-zero-ports-'))
+  const node = await createNode({
+    storage: dir,
+    bootstrap: ['127.0.0.1:9'],
+    worklet: true,
+    streamServer: false
+  })
+  const peerApi = await openPeerApi({
+    node,
+    storage: dir,
+    listen: false
+  })
+  t.after(async () => {
+    await peerApi.close()
+    await node.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  assert.equal(node.blobServer, null)
+  assert.equal(peerApi.server, null)
+  assert.equal(peerApi.url, VIRTUAL_IPC_API_URL)
+
+  const bridge = await peerApi.ensureHttpBridge({ bindAll: false, needBlobServer: true })
+  assert.ok(bridge.port > 0)
+  assert.equal(bridge.url, `http://127.0.0.1:${bridge.port}`)
+  assert.ok(node.blobServer && node.blobServer.port > 0)
+  assert.ok(peerApi.server && peerApi.server.address()?.port === bridge.port)
 })

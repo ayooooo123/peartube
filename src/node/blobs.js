@@ -251,8 +251,9 @@ export async function createBlobs (ctx) {
   }
 
   let server = null
+  let serverInit = null
   function streamUrl (entry) {
-    return server.getLink(b4a.from(entry.blobs, 'hex'), { blob: entry.blob })
+    return server ? server.getLink(b4a.from(entry.blobs, 'hex'), { blob: entry.blob }) : ''
   }
 
   // Local block counts per core, kept beside Hypercore from its public count() and download/append events.
@@ -1252,16 +1253,29 @@ export async function createBlobs (ctx) {
     return encryptionKey ? { key, encryptionKey, active } : { key, active }
   }
 
+  async function ensureStreamServer () {
+    if (server) return server
+    if (!serverInit) {
+      serverInit = (async () => {
+        const next = createBlobRangeServer(ctx.storage.store.session(), {
+          host: ctx.opts.streamHost,
+          port: ctx.opts.streamPort,
+          token: null,
+          windowBytes: blobWindowBytes,
+          resolve: resolveBlob
+        })
+        await next.listen()
+        server = next
+        return next
+      })().finally(() => { serverInit = null })
+    }
+    return await serverInit
+  }
+
   async function startServer () {
-    server = createBlobRangeServer(ctx.storage.store.session(), {
-      host: ctx.opts.streamHost,
-      port: ctx.opts.streamPort,
-      token: null,
-      windowBytes: blobWindowBytes,
-      resolve: resolveBlob
-    })
-    ctx.undo.push(() => server.close())
-    await server.listen()
+    if (ctx.opts.streamServer !== false) {
+      await ensureStreamServer()
+    }
 
     ctx.storage.store.watch(onCoreWake)
     ctx.undo.push(() => ctx.storage.store.unwatch(onCoreWake))
@@ -1509,6 +1523,7 @@ export async function createBlobs (ctx) {
     resolveBlob,
     registerMediaSessions,
     openStoreSession: () => ctx.storage.store.session(),
+    ensureStreamServer,
     startServer,
     close,
     weakOwned,

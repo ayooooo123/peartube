@@ -2459,7 +2459,7 @@ impl TvReceiverApp {
                         {
                             let p2p_only = next.p2p_only_metadata;
                             p2p_meta_applied_live = run_blocking(move || {
-                                ApiClient::new(api_url).set_meta_toggles(Some(p2p_only), None)
+                                ApiClient::local_ipc(api_url).set_meta_toggles(Some(p2p_only), None)
                             })
                             .await
                             .is_ok_and(|res| res.is_ok());

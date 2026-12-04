@@ -15,7 +15,7 @@ export function ipv4s (interfaces) {
 }
 
 export function withDownload (apiUrl, entry) {
-  return apiUrl && entry.streamUrl
+  return apiUrl && apiUrl !== 'http://peartube.ipc' && entry.streamUrl
     ? { ...entry, downloadUrl: `${apiUrl}/v1/blob${new URL(entry.streamUrl).search}&download=${encodeURIComponent(entry.title)}` }
     : entry
 }

@@ -898,6 +898,9 @@ fn log_worker_error(detail: &str) {
 
 // The Rust engine: the six pt_* functions of peartube_native.h, ABI 1.
 
+#[cfg(feature = "engine-rust-static")]
+extern crate peartube_native_ffi;
+
 #[cfg(feature = "engine-rust")]
 const ABI_VERSION: u32 = 1;
 #[cfg(feature = "engine-rust")]

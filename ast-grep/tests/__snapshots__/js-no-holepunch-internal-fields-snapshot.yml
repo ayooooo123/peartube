@@ -1,0 +1,47 @@
+id: js-no-holepunch-internal-fields
+snapshots:
+  ? |
+    const inner = blobCore.core
+  : labels:
+    - source: blobCore.core
+      style: primary
+      start: 14
+      end: 27
+    - source: blobCore
+      style: secondary
+      start: 14
+      end: 22
+    - source: core
+      style: secondary
+      start: 23
+      end: 27
+  ? |
+    const map = store.cores
+  : labels:
+    - source: store.cores
+      style: primary
+      start: 12
+      end: 23
+    - source: store
+      style: secondary
+      start: 12
+      end: 17
+    - source: cores
+      style: secondary
+      start: 18
+      end: 23
+  ? |
+    const raw = core.core
+  : labels:
+    - source: core.core
+      style: primary
+      start: 12
+      end: 21
+    - source: core
+      style: secondary
+      start: 12
+      end: 16
+    - source: core
+      style: secondary
+      start: 17
+      end: 21

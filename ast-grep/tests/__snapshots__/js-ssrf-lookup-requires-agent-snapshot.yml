@@ -1,0 +1,48 @@
+id: js-ssrf-lookup-requires-agent
+snapshots:
+  ? |
+    const req = fn(u, { method, headers, lookup: guardedLookup(allowPrivate) }, cb)
+  : labels:
+    - source: '{ method, headers, lookup: guardedLookup(allowPrivate) }'
+      style: primary
+      start: 18
+      end: 74
+    - source: lookup
+      style: secondary
+      start: 37
+      end: 43
+    - source: guardedLookup
+      style: secondary
+      start: 45
+      end: 58
+    - source: guardedLookup(allowPrivate)
+      style: secondary
+      start: 45
+      end: 72
+    - source: 'lookup: guardedLookup(allowPrivate)'
+      style: secondary
+      start: 37
+      end: 72
+  ? |
+    http.request(u, { lookup: guardedLookup(false) }, cb)
+  : labels:
+    - source: '{ lookup: guardedLookup(false) }'
+      style: primary
+      start: 16
+      end: 48
+    - source: lookup
+      style: secondary
+      start: 18
+      end: 24
+    - source: guardedLookup
+      style: secondary
+      start: 26
+      end: 39
+    - source: guardedLookup(false)
+      style: secondary
+      start: 26
+      end: 46
+    - source: 'lookup: guardedLookup(false)'
+      style: secondary
+      start: 18
+      end: 46

@@ -1,0 +1,23 @@
+id: no-stale-hyperdht-bootstrap
+snapshots:
+  ? |
+    const bootstrap = ['bootstrap1.hyperdht.org:49737']
+  : labels:
+    - source: bootstrap1.hyperdht.org:49737
+      style: primary
+      start: 20
+      end: 49
+  ? |
+    const host = 'bootstrap2.hyperdht.org:49737'
+  : labels:
+    - source: bootstrap2.hyperdht.org:49737
+      style: primary
+      start: 14
+      end: 43
+  ? |
+    const host = 'bootstrap3.hyperdht.org:49737'
+  : labels:
+    - source: bootstrap3.hyperdht.org:49737
+      style: primary
+      start: 14
+      end: 43

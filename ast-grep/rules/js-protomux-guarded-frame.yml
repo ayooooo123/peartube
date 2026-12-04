@@ -1,0 +1,39 @@
+id: js-protomux-guarded-frame
+language: javascript
+severity: error
+message: Wrap every Protomux addMessage encoding in guardedFrame(...) so a hostile peer cannot close the connection.
+note: |
+  Protomux tears down the whole connection when a message decoder throws.
+  Pass encoding: guardedFrame(codec, maxBytes) or route the protocol through src/control-channel.js.
+files:
+  - src/**/*.js
+  - bin/**/*.js
+  - worklet/**/*.js
+ignores:
+  - src/control-channel.js
+rule:
+  kind: call_expression
+  all:
+    - has:
+        field: function
+        kind: member_expression
+        has:
+          field: property
+          regex: ^addMessage$
+    - has:
+        field: arguments
+        has:
+          kind: object
+          has:
+            kind: pair
+            all:
+              - has:
+                  field: key
+                  regex: ^encoding$
+              - has:
+                  field: value
+                  not:
+                    kind: call_expression
+                    has:
+                      field: function
+                      regex: ^guardedFrame$

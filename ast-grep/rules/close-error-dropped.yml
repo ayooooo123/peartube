@@ -5,7 +5,6 @@ message: This stop path drops the error of a close, so the process can exit 0 wh
 note: |
   Catch the error of each close, and keep it. Go on to close the rest.
   Then make the stop fail with the kept error, so that the process exits 1, or log the error with its reason.
-  See docs/code-rules.md#close-error-dropped.
 # The relay and guard processes: their stop paths decide the exit status.
 files:
   - bin/**/*.js

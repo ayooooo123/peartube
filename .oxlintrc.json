@@ -88,7 +88,46 @@
           { "property": "_swarm", "message": "Use documented public Holepunch APIs instead of private ._swarm." },
           { "property": "_bee", "message": "Use documented public Holepunch APIs instead of private ._bee." },
           { "property": "_store", "message": "Use documented public Holepunch APIs instead of private ._store." },
-          { "property": "_mux", "message": "Use documented public Holepunch APIs instead of private ._mux." }
+          { "property": "_mux", "message": "Use documented public Holepunch APIs instead of private ._mux." },
+          { "property": "_needsUnannounce", "message": "Use documented public Holepunch APIs instead of private ._needsUnannounce." },
+          { "property": "replicator", "message": "Use documented public Hypercore APIs instead of private .replicator." },
+          { "property": "bitfield", "message": "Use core.count() / core.has() instead of private .bitfield." }
+        ]
+      }
+    },
+    {
+      // Worklet runs on QuickJS (except TV V8): Intl is unavailable there.
+      "files": [
+        "src/index.js",
+        "src/node/**/*.js",
+        "src/protocol.js",
+        "src/apply.js",
+        "src/account-apply.js",
+        "src/mnemonic.js",
+        "src/app-settings.js",
+        "worklet/**/*.js"
+      ],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          { "name": "Intl", "message": "QuickJS worklets have no Intl global." }
+        ]
+      }
+    },
+    {
+      // Channel apply() must stay strictly deterministic across peers (no clock, randomness, timers, or I/O).
+      "files": ["src/apply.js"],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          { "name": "Date", "message": "src/apply.js must stay deterministic: no wall-clock access." },
+          { "name": "fetch", "message": "src/apply.js must stay deterministic: no network I/O." },
+          { "name": "setTimeout", "message": "src/apply.js must stay deterministic: no timers." },
+          { "name": "setInterval", "message": "src/apply.js must stay deterministic: no timers." }
+        ],
+        "no-restricted-properties": [
+          "error",
+          { "object": "Math", "property": "random", "message": "src/apply.js must stay deterministic: no Math.random()." }
         ]
       }
     },

@@ -1,0 +1,13 @@
+id: no-stale-hyperdht-bootstrap
+valid:
+  - |
+    const node = new HyperDHT()
+  - |
+    const host = 'node1.hyperdht.org:49737'
+invalid:
+  - |
+    const bootstrap = ['bootstrap1.hyperdht.org:49737']
+  - |
+    const host = 'bootstrap2.hyperdht.org:49737'
+  - |
+    const host = 'bootstrap3.hyperdht.org:49737'

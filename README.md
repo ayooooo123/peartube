@@ -9,12 +9,12 @@ PearTube is a small, self-hosted media library and CDN on the
 [Holepunch](https://holepunch.to) stack. A relay imports links, stores each video in its own
 Hypercore, and shares the pieces with phones, desktops, TVs and other relays over the DHT — or
 with the relay next door over LAN discovery. The core (`src/index.js`, `src/node/`, `src/protocol.js`,
-`src/apply.js`, `src/mnemonic.js`) is about 3,900 lines; the Holepunch modules do the heavy lifting.
+`src/apply.js`, `src/mnemonic.js`) stays compact by delegating networking and storage to the Holepunch modules.
 
 Each identity has one **Channel**. Its owner (and the devices and writers the owner grants)
 publishes; followers have read-only copies and still help seed the catalog and the pieces.
 
-> **Status:** 0.4.44 is a working release, not a polished product. Browser playback, the relay
+> **Status:** 0.5.0 is a working release, not a polished product. Browser playback, the relay
 > UI, LAN discovery and both apps have been exercised on real hardware; everything else is
 > described honestly under [Known limitations](#known-limitations). Read that before trusting it
 > with anything you cannot lose.
@@ -266,7 +266,7 @@ node test/ui.e2e.js           # web UI E2E in headless Brave
 ```
 
 The apps need Rust and more; the commands that build them are under
-[Testing](#testing) and in `AGENTS.md`.
+[Testing](#testing).
 
 ## Settings and environment
 

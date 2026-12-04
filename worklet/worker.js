@@ -11,7 +11,6 @@
 // Some of LAN discovery's dependencies use the global `process`, which Bare
 // only has once bare-process/global has run. Imports load in order.
 import 'bare-process/global'
-import b4a from 'b4a'
 import os from 'bare-os'
 import runtime from 'bare-stow-runtime'
 import Suspendify from 'suspendify'
@@ -23,13 +22,18 @@ import { generateRecoveryPhrase } from '../src/mnemonic.js'
 import { API_PORT, parseUri } from '../src/protocol.js'
 import { nodeOptions, normalizeAppSettings } from '../src/app-settings.js'
 import { openPeerApi } from '../src/peer-api.js'
+import { createMediaSessionManager } from '../src/media-session.js'
+import { createPeerCommands } from '../src/peer-commands.js'
 import { createLan, interfaceAdapter, lanAddress } from '../src/lan.js'
 import { createCastController, receiverKeyPair, reclaimLowDiskReceiverStorage, resolvePeerStorage } from '../src/cast.js'
 import { defaultLegacyDirs, ipv4s, noteFor, resolveSingleStore, withDownload as formatDownload } from './helpers.js'
+import { createProtocolBridge } from './hrpc-server.js'
 import './addons.js'
 
-let ipc = null
+let bridge = null
 let node = null
+let mediaSessions = null
+let peerCommands = null
 // The settings the last start was given: a form saved while no node runs still keeps channel names.
 let lastSettings = null
 let lastTrackersDir = null
@@ -44,8 +48,7 @@ let nodeOwner = null
 let lifecycle = Promise.resolve()
 
 // Any peer can publish a title with a lone surrogate, which serde_json rejects.
-const wellFormed = (key, value) => typeof value === 'string' ? value.toWellFormed() : value
-const send = msg => ipc?.write(JSON.stringify(msg, wellFormed) + '\n')
+const send = msg => bridge?.send(msg)
 let updateTimer = null
 let lastUpdateAt = 0
 const update = () => {
@@ -77,9 +80,12 @@ function serial (fn) {
 async function close () {
   if (updateTimer) { clearTimeout(updateTimer); updateTimer = null }
   const open = node
+  const openMedia = mediaSessions
   const openApi = peerApi
   const openCast = cast
   node = null
+  mediaSessions = null
+  peerCommands = null
   peerApi = null
   apiUrl = null
   cast = null
@@ -87,6 +93,7 @@ async function close () {
   lanHost = null
   lanError = null
   lanNote = null
+  if (openMedia) await openMedia.abortAll().catch(err => { void err })
   if (openCast) await openCast.close().catch(() => {})
   if (openApi) await openApi.close().catch(err => console.error('worker peerApi close failed:', err?.message || String(err)))
   if (!open) return
@@ -148,6 +155,14 @@ async function moveLan () {
 function attachNode (next, owner) {
   node = next
   nodeOwner = owner
+  mediaSessions = createMediaSessionManager({
+    getStore: () => next.openStoreSession(),
+    resolveBlob: next.resolveBlob,
+    findEntry: key => next.findEntry(key),
+    windowBytes: next.blobWindowBytes
+  })
+  next.registerMediaSessions?.(mediaSessions)
+  peerCommands = createPeerCommands(() => peerApi?.state || null)
   node.swarm.on('update', update)
   node.onAccountChange?.(() => send({ event: 'account' }))
   node.onPairChange?.(pair => send({ event: 'pair', pair }))
@@ -489,22 +504,6 @@ const methods = {
   receiverReportState: async params => (await ensureCast()).reportLocalReceiverState(params.state || params)
 }
 
-async function handle (line) {
-  let msg
-  try { msg = JSON.parse(line) } catch { return send({ event: 'fatal', error: 'Malformed message from app' }) }
-  try {
-    if (typeof msg.event === 'string') {
-      Bare.emit('appEvent', msg)
-      return
-    }
-    const method = methods[msg.method]
-    if (!method) throw new Error(`Unknown method ${msg.method}`)
-    send({ id: msg.id, result: (await method(msg.params || {})) ?? null })
-  } catch (err) {
-    send({ id: msg.id, error: err?.message || String(err) })
-  }
-}
-
 // Non-fatal background warnings log to native system log and notify the host; keep the
 // P2P node alive across transient peer/socket/mDNS errors instead of letting
 // bare-stow-runtime tear down RocksDB and exit the worklet.
@@ -530,15 +529,11 @@ Bare.on('suspend', () => { suspendState.suspend(0).catch(fatal) })
 Bare.on('resume', () => { suspendState.resume().catch(fatal) })
 
 function start ({ ipc: channel }, ready) {
-  ipc = channel
-  let pending = b4a.alloc(0)
-  ipc.on('data', chunk => {
-    pending = b4a.concat([pending, chunk])
-    for (let i = b4a.indexOf(pending, 10); i !== -1; i = b4a.indexOf(pending, 10)) {
-      const line = b4a.toString(pending.subarray(0, i))
-      pending = pending.subarray(i + 1)
-      if (line) handle(line)
-    }
+  bridge = createProtocolBridge(channel, {
+    workerMethods: methods,
+    getPeerCommands: () => peerCommands,
+    getMediaSessions: () => mediaSessions,
+    onHostEvent: msg => Bare.emit('appEvent', msg)
   })
   const lanTimer = setInterval(() => serial(moveLan).catch(fatal), 10_000)
   let wasTransferring = false

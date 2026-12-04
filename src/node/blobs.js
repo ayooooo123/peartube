@@ -88,10 +88,32 @@ export async function createBlobs (ctx) {
   const cachedByDiscovery = new Map() // discoveryKeyHex -> blobsHex
   const encryptedBlobs = new Map() // blobsHex -> { source, epoch, wrappedKey }
   const unlockedVideoKeys = new Map() // blobsHex -> Buffer(32)
+  let mediaSessions = null
+  const registerMediaSessions = mgr => { mediaSessions = mgr }
+  const allStreamingHexes = () => {
+    const out = new Set()
+    for (const h of server?.streamingHexes?.() || []) out.add(h)
+    for (const h of mediaSessions?.streamingHexes?.() || []) out.add(h)
+    return out
+  }
+  const allStreamProgress = () => {
+    const out = new Map(server?.streamProgress?.() || [])
+    for (const [hex, pos] of mediaSessions?.streamProgress?.() || []) {
+      out.set(hex, Math.max(out.get(hex) || 0, pos))
+    }
+    return out
+  }
+  const abortAllStreams = async (filterHex = null, opts = {}) => {
+    const tasks = []
+    if (server?.abortStreams) tasks.push(async () => server.abortStreams(filterHex, opts))
+    if (mediaSessions?.abortAll) tasks.push(async () => mediaSessions.abortAll(filterHex, opts))
+    await Promise.allSettled(tasks.map(fn => fn()))
+  }
+
   const unsubVaultLock = ctx.identity.onVaultLock(() => {
     for (const vk of unlockedVideoKeys.values()) b4a.fill(vk, 0)
     unlockedVideoKeys.clear()
-    for (const hex of encryptedBlobs.keys()) server?.abortStreams?.(hex).catch(() => {})
+    for (const hex of encryptedBlobs.keys()) abortAllStreams(hex).catch(err => { void err })
   })
   const registerOwned = (hex, meta) => {
     ownedBlobs.set(hex, meta)
@@ -671,8 +693,8 @@ export async function createBlobs (ctx) {
       // Evict to 90 % of the budget: without hysteresis one film's trickle
       // would trigger a pass every couple of seconds.
       const target = Math.floor(limit * 0.9)
-      const progress = server?.streamProgress?.() || new Map()
-      const streaming = server?.streamingHexes?.() || new Set()
+      const progress = allStreamProgress()
+      const streaming = allStreamingHexes()
       // The film being watched is the freshest one we served. If the caller did
       // not name it, recency is the only honest signal, and a film that has
       // actually been read must never be cleared from the head mid-playback.
@@ -751,7 +773,7 @@ export async function createBlobs (ctx) {
     if (key) {
       const entry = await ctx.catalog.findEntry(key)
       if (!entry?.blobs || !entry?.blob || isOwnedBlob(entry.blobs)) return { clearedBytes: 0, reclaimedBytes: 0 }
-      await server.abortStreams(entry.blobs)
+      await abortAllStreams(entry.blobs)
       const tag = `${entry.blobs}:${entry.blob.blockOffset}`
       if (warmRanges.has(tag)) {
         for (const r of warmRanges.get(tag)) r.destroy()
@@ -782,7 +804,7 @@ export async function createBlobs (ctx) {
       }
       return { clearedBytes, reclaimedBytes }
     }
-    await server.abortStreams(null, { exceptHex: keepBlobsHex })
+    await abortAllStreams(null, { exceptHex: keepBlobsHex })
     for (const [tag, ranges] of warmRanges) {
       if (keepBlobsHex && tag.startsWith(`${keepBlobsHex}:`)) continue
       for (const r of ranges) r.destroy()
@@ -1186,53 +1208,57 @@ export async function createBlobs (ctx) {
     return { total: queue.length, migrated, deduped, remaining: Math.max(0, queue.length - migrated), migratedBytes }
   }
 
+  const blobWindowBytes = ctx.storage.isMobileWorklet ? 96 * 1024 * 1024 : 256 * 1024 * 1024
+
+  async function resolveBlob (key, info) {
+    const hex = b4a.toString(key, 'hex')
+    const encryptionKey = resolveBlobEncryptionKey(hex)
+    if (encryptedBlobs.has(hex) && !encryptionKey) return null
+    ctx.net.wantContent(hex)
+    if (!isWorklet && !info?.head) lastHttpViewAt = Date.now()
+    if (!isOwnedBlob(hex)) {
+      const core = await blobCore(hex).catch(() => null)
+      if (core && core.peers.length === 0 && !wholeHere(core)) ctx.net.refreshAllOverlayTopics()
+      const copy = !info?.head && !encryptionKey && info?.blob ? await pickCopy(hex, info.blob).catch(() => null) : null
+      if (copy) return { key: b4a.from(copy.blobs, 'hex'), blob: copy.blob, active: true }
+    } else if (!ctx.life.closing && ownedBlobs.has(hex) && !info?.head) {
+      let rec = httpOwned.get(hex)
+      if (!rec) {
+        if (httpOwned.size >= 4) {
+          const oldest = httpOwned.keys().next().value
+          const ev = httpOwned.get(oldest)
+          clearTimeout(ev.timer)
+          httpOwned.delete(oldest)
+          ev.core.close().catch(err => { void err })
+        }
+        const core = ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
+        rec = { core, timer: null }
+        httpOwned.set(hex, rec)
+        await core.ready().catch(err => { void err })
+        attachUploadWarmth(core)
+      }
+      clearTimeout(rec.timer)
+      rec.timer = setTimeout(() => {
+        if (httpOwned.get(hex) !== rec) return
+        httpOwned.delete(hex)
+        rec.core.close().catch(err => { void err })
+      }, 30_000)
+      rec.timer.unref?.()
+      if (rec.core.opened && info?.blob?.blockOffset === 0) {
+        warmAhead(rec.core, Math.floor((info?.range?.start || 0) / BLOB_BLOCK_SIZE) - 1, 32)
+      }
+    }
+    const active = !isOwnedBlob(hex)
+    return encryptionKey ? { key, encryptionKey, active } : { key, active }
+  }
+
   async function startServer () {
     server = createBlobRangeServer(ctx.storage.store.session(), {
       host: ctx.opts.streamHost,
       port: ctx.opts.streamPort,
       token: null,
-      windowBytes: ctx.storage.isMobileWorklet ? 96 * 1024 * 1024 : 256 * 1024 * 1024,
-      resolve: async (key, info) => {
-        const hex = b4a.toString(key, 'hex')
-        const encryptionKey = resolveBlobEncryptionKey(hex)
-        if (encryptedBlobs.has(hex) && !encryptionKey) return null
-        ctx.net.wantContent(hex)
-        if (!isWorklet && !info?.head) lastHttpViewAt = Date.now()
-        if (!isOwnedBlob(hex)) {
-          const core = await blobCore(hex).catch(() => null)
-          if (core && core.peers.length === 0 && !wholeHere(core)) ctx.net.refreshAllOverlayTopics()
-          const copy = !info?.head && !encryptionKey && info?.blob ? await pickCopy(hex, info.blob).catch(() => null) : null
-          if (copy) return { key: b4a.from(copy.blobs, 'hex'), blob: copy.blob, active: true }
-        } else if (!ctx.life.closing && ownedBlobs.has(hex) && !info?.head) {
-          let rec = httpOwned.get(hex)
-          if (!rec) {
-            if (httpOwned.size >= 4) {
-              const oldest = httpOwned.keys().next().value
-              const ev = httpOwned.get(oldest)
-              clearTimeout(ev.timer)
-              httpOwned.delete(oldest)
-              ev.core.close().catch(() => {})
-            }
-            const core = ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
-            rec = { core, timer: null }
-            httpOwned.set(hex, rec)
-            await core.ready().catch(() => {})
-            attachUploadWarmth(core)
-          }
-          clearTimeout(rec.timer)
-          rec.timer = setTimeout(() => {
-            if (httpOwned.get(hex) !== rec) return
-            httpOwned.delete(hex)
-            rec.core.close().catch(() => {})
-          }, 30_000)
-          rec.timer.unref?.()
-          if (rec.core.opened && info?.blob?.blockOffset === 0) {
-            warmAhead(rec.core, Math.floor((info?.range?.start || 0) / BLOB_BLOCK_SIZE) - 1, 32)
-          }
-        }
-        const active = !isOwnedBlob(hex)
-        return encryptionKey ? { key, encryptionKey, active } : { key, active }
-      }
+      windowBytes: blobWindowBytes,
+      resolve: resolveBlob
     })
     ctx.undo.push(() => server.close())
     await server.listen()
@@ -1420,7 +1446,8 @@ export async function createBlobs (ctx) {
       ctx.storage.store.unwatch(onCoreWake)
       for (const ranges of warmRanges.values()) for (const r of ranges) r.destroy()
       warmRanges.clear()
-      await server?.close().catch(() => {})
+      await mediaSessions?.abortAll().catch(err => { void err })
+      await server?.close().catch(err => { void err })
       for (const rec of httpOwned.values()) { clearTimeout(rec.timer); await rec.core.close().catch(() => {}) }
       httpOwned.clear()
       for (const s of weakOwned.values()) await s.close().catch(() => {})
@@ -1478,6 +1505,10 @@ export async function createBlobs (ctx) {
     syncLocalChannel,
     rechunkLegacyBlobs,
     setPlayerActive,
+    blobWindowBytes,
+    resolveBlob,
+    registerMediaSessions,
+    openStoreSession: () => ctx.storage.store.session(),
     startServer,
     close,
     weakOwned,

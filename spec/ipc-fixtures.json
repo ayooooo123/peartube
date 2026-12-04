@@ -1,0 +1,115 @@
+{
+  "version": 1,
+  "commands": {
+    "@peartube-ipc/media-open": 0,
+    "@peartube-ipc/media-read": 1,
+    "@peartube-ipc/media-close": 2,
+    "@peartube-ipc/art-get": 3,
+    "@peartube-ipc/control-call": 4,
+    "@peartube-ipc/control-stream": 5,
+    "@peartube-ipc/worker-event": 6,
+    "@peartube-ipc/host-event": 7
+  },
+  "vectors": [
+    {
+      "type": "@peartube-ipc/media-open-req",
+      "value": {
+        "kind": "p2p",
+        "key": "imdb:tt0133093",
+        "blobs": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "blobSpecHex": "01020304",
+        "purpose": "play"
+      },
+      "hex": "037032700e696d64623a7474303133333039334061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161040102030404706c6179"
+    },
+    {
+      "type": "@peartube-ipc/media-open-res",
+      "value": {
+        "handle": 7,
+        "size": 1048576,
+        "seekable": true,
+        "mime": "audio/flac",
+        "ext": "flac",
+        "suggestedFilename": "01 - X.flac"
+      },
+      "hex": "0107fe000020000a617564696f2f666c616304666c61630b3031202d20582e666c6163"
+    },
+    {
+      "type": "@peartube-ipc/media-open-res",
+      "value": {
+        "handle": 8,
+        "size": -1,
+        "seekable": false,
+        "mime": "video/mp2t",
+        "ext": "ts",
+        "suggestedFilename": ""
+      },
+      "hex": "0008010a766964656f2f6d70327402747300"
+    },
+    {
+      "type": "@peartube-ipc/media-read-req",
+      "value": {
+        "handle": 7,
+        "offset": 524288,
+        "length": 524288
+      },
+      "hex": "07fe00000800fe00000800"
+    },
+    {
+      "type": "@peartube-ipc/media-close-req",
+      "value": {
+        "handle": 7
+      },
+      "hex": "07"
+    },
+    {
+      "type": "@peartube-ipc/ok-res",
+      "value": {
+        "ok": true
+      },
+      "hex": "01"
+    },
+    {
+      "type": "@peartube-ipc/art-get-req",
+      "value": {
+        "kind": "p2p",
+        "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "provider": ""
+      },
+      "hex": "03703270406262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626200"
+    },
+    {
+      "type": "@peartube-ipc/art-get-res",
+      "value": {
+        "found": true,
+        "mime": "image/webp",
+        "etag": "\"abc\"",
+        "bytesHex": "deadbeef"
+      },
+      "hex": "010a696d6167652f7765627005226162632204deadbeef"
+    },
+    {
+      "type": "@peartube-ipc/control-req",
+      "value": {
+        "method": "status",
+        "paramsJson": "{}"
+      },
+      "hex": "06737461747573027b7d"
+    },
+    {
+      "type": "@peartube-ipc/control-res",
+      "value": {
+        "resultJson": "{\"peers\":4}"
+      },
+      "hex": "0b7b227065657273223a347d"
+    },
+    {
+      "type": "@peartube-ipc/event-msg",
+      "value": {
+        "name": "update",
+        "payloadJson": "{}"
+      },
+      "hex": "06757064617465027b7d"
+    }
+  ]
+}

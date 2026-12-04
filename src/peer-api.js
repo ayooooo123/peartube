@@ -309,6 +309,7 @@ export async function openPeerApi ({
   return {
     url,
     server,
+    state,
     settings,
     acquirer,
     discover: state.discover,

@@ -1152,11 +1152,13 @@ impl PearTube {
     }
 
     pub fn api_client(&self) -> Option<ApiClient> {
-        self.status
+        let base = self
+            .status
             .as_ref()
             .and_then(|s| s.api_url.as_ref())
-            .filter(|u| !u.is_empty())
-            .map(|u| ApiClient::new(u.clone()))
+            .cloned()
+            .unwrap_or_default();
+        self.status.as_ref().map(|_| ApiClient::local_ipc(base))
     }
 
     pub fn is_p2p_only_metadata(&self) -> bool {
@@ -5448,7 +5450,13 @@ impl PearTube {
                 .or_else(|| primary_key.as_ref().and_then(|pk| self.synced_album_art.get(pk)))
                 .cloned();
             let local_stream_url = alb.items.iter().find_map(|t| {
-                if !is_saved(&t.entry) || t.entry.stream_url.is_empty() {
+                if !is_saved(&t.entry) {
+                    return None;
+                }
+                if peartube::media_source::is_p2p_entry(&t.entry) {
+                    return Some(format!("ipc-p2p:{}", t.entry.key));
+                }
+                if t.entry.stream_url.is_empty() {
                     return None;
                 }
                 let u = t.entry.stream_url.trim();
@@ -9599,12 +9607,17 @@ impl PearTube {
 
         let warm_key = entry.key.clone();
         let dl_key = entry.key.clone();
+        let dl_entry = entry.clone();
         let download_url = entry.download_url.as_deref().unwrap_or(&entry.stream_url).to_string();
         let expected_size = entry.size;
         let (done_tx, mut done_rx) = futures_channel::mpsc::unbounded::<Result<PathBuf, String>>();
 
         std::thread::spawn(move || {
-            let res = stream_entry_to_downloads(&download_url, &title, expected_size, &downloaded, &cancel);
+            let res = if peartube::media_source::is_p2p_entry(&dl_entry) {
+                peartube::media_source::download_p2p_entry(&dl_entry, &downloaded, &cancel)
+            } else {
+                stream_entry_to_downloads(&download_url, &title, expected_size, &downloaded, &cancel)
+            };
             let _ = done_tx.unbounded_send(res);
         });
 

@@ -572,8 +572,10 @@ impl TvReceiverApp {
             .api_url
             .as_deref()
             .or_else(|| self.info.as_ref().and_then(|i| i.api_url.as_deref()))
-            .or_else(|| self.status.as_ref().and_then(|s| s.api_url.as_deref()))?;
-        (!url.trim().is_empty()).then(|| ApiClient::new(url))
+            .or_else(|| self.status.as_ref().and_then(|s| s.api_url.as_deref()))
+            .unwrap_or("");
+        (self.status.is_some() || self.info.is_some() || !url.trim().is_empty())
+            .then(|| ApiClient::local_ipc(url))
     }
 
     pub(crate) fn catalog_poster(&self, imdb_id: &str, poster_path: &str) -> Option<Arc<RenderImage>> {
@@ -1482,9 +1484,24 @@ impl TvReceiverApp {
                     steep_dsd_filter: true,
                     ..PlayerOptions::default()
                 };
-                let player = Player::open(&args.url, video.backend(), CODECS.clone(), options, move |event| {
-                    let _ = tx.unbounded_send(event);
-                });
+                let player = if let Some(entry) = self
+                    .active_entry
+                    .as_ref()
+                    .filter(|e| peartube::media_source::is_p2p_entry(e))
+                {
+                    peartube::media_source::open_player_for_entry(
+                        entry,
+                        video.backend(),
+                        options,
+                        move |event| {
+                            let _ = tx.unbounded_send(event);
+                        },
+                    )
+                } else {
+                    Player::open(&args.url, video.backend(), CODECS.clone(), options, move |event| {
+                        let _ = tx.unbounded_send(event);
+                    })
+                };
                 self.player = Some(Arc::new(player));
                 self.video = Some(video);
                 cx.spawn_in(window, async move |this, cx| {

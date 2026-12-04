@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_channel::mpsc::{UnboundedReceiver, unbounded};
-use peartube::playback::CODECS;
 use peartube::soundfont;
 use peartube::worker::{AccountMusicStatePlan, DATA_DIR, Entry};
 use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State};
@@ -787,9 +786,14 @@ impl MusicAudio {
             ..PlayerOptions::default()
         };
         let backend = AppleBackend::new();
-        let player = Player::open(&track.entry.stream_url, backend, CODECS.clone(), options, move |event| {
-            let _ = tx.unbounded_send(event);
-        });
+        let player = peartube::media_source::open_player_for_entry(
+            &track.entry,
+            backend,
+            options,
+            move |event| {
+                let _ = tx.unbounded_send(event);
+            },
+        );
         self.player = Some(Arc::new(player));
         self.current_key = Some(track.entry.key.clone());
         self.pending_seek_ms = (start_pos_ms > 0).then_some(start_pos_ms);

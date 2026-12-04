@@ -20,7 +20,7 @@ use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 pub(crate) use peartube::playback::clock;
-use peartube::playback::{track_label, CODECS, FULLSCREEN_COOLDOWN, SKIP};
+use peartube::playback::{track_label, FULLSCREEN_COOLDOWN, SKIP};
 use peartube::soundfont;
 use peartube::worker::Entry;
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
@@ -400,9 +400,14 @@ impl PlayScreen {
                     steep_dsd_filter: true,
                     ..PlayerOptions::default()
                 };
-                let player = Player::open(&entry.stream_url, video.backend(), CODECS.clone(), options, move |event| {
-                    let _ = tx.unbounded_send(event);
-                });
+                let player = peartube::media_source::open_player_for_entry(
+                    &entry,
+                    video.backend(),
+                    options,
+                    move |event| {
+                        let _ = tx.unbounded_send(event);
+                    },
+                );
                 (Some(Arc::new(player)), Some(video), None)
             }
             Err(err) => (None, None, Some(err)),
@@ -554,9 +559,14 @@ impl PlayScreen {
             steep_dsd_filter: true,
             ..PlayerOptions::default()
         };
-        let player = Player::open(&self.entry.stream_url, video.backend(), CODECS.clone(), options, move |event| {
-            let _ = tx.unbounded_send(event);
-        });
+        let player = peartube::media_source::open_player_for_entry(
+            &self.entry,
+            video.backend(),
+            options,
+            move |event| {
+                let _ = tx.unbounded_send(event);
+            },
+        );
         self.player = Some(Arc::new(player));
         self.pending_seek_ms = (pos_ms > 0).then_some(pos_ms);
         self.ended_emitted = false;

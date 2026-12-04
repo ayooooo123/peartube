@@ -14,18 +14,20 @@ self="./$(basename "$0")"
 cd "$(dirname "$0")"
 engine="${PEARTUBE_ENGINE:-}"
 native_local=""
+native_prebuilt=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --engine) shift; [ $# -gt 0 ] || { echo "--engine needs js, rust or both" >&2; exit 2; }; engine="$1" ;;
     --native-local) shift; [ $# -gt 0 ] || { echo "--native-local needs a path" >&2; exit 2; }; native_local="$1" ;;
+    --native-prebuilt) shift; [ $# -gt 0 ] || { echo "--native-prebuilt needs a path" >&2; exit 2; }; native_prebuilt="$1" ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
 done
 [ -n "$engine" ] || engine=$(node -p 'JSON.parse(fs.readFileSync("../native.lock", "utf8")).engine["android-app"]')
 if [ "$engine" = "both" ]; then
-  sh "$self" --engine js ${native_local:+--native-local "$native_local"}
-  sh "$self" --engine rust ${native_local:+--native-local "$native_local"}
+  sh "$self" --engine js ${native_local:+--native-local "$native_local"} ${native_prebuilt:+--native-prebuilt "$native_prebuilt"}
+  sh "$self" --engine rust ${native_local:+--native-local "$native_local"} ${native_prebuilt:+--native-prebuilt "$native_prebuilt"}
   exit 0
 fi
 case "$engine" in js|rust) ;; *) echo "--engine must be js, rust or both, not $engine" >&2; exit 2 ;; esac
@@ -42,7 +44,7 @@ if [ -x /usr/libexec/java_home ]; then JAVA_HOME=$(/usr/libexec/java_home -v 17)
 export ANDROID_HOME
 version=$(node -p 'require("../package.json").version')
 
-./gradlew --console=plain :app:assembleRelease -Ppeartube.signRelease "-Ppeartube.engine=$engine" ${native_local:+"-Ppeartube.nativeLocal=$native_local"}
+./gradlew --console=plain :app:assembleRelease -Ppeartube.signRelease "-Ppeartube.engine=$engine" ${native_local:+"-Ppeartube.nativeLocal=$native_local"} ${native_prebuilt:+"-Ppeartube.nativePrebuilt=$native_prebuilt"}
 mkdir -p build/release-apk
 suffix=""
 [ "$engine" = "rust" ] && suffix="-rust"

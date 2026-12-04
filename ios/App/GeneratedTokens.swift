@@ -14,6 +14,7 @@ enum PTGeneratedTokens {
     static let brandHex: UInt32 = 0x9B7BFF
     static let brandHoverHex: UInt32 = 0xB096FF
     static let brandRingHex: UInt32 = 0xC2ADFF
+    static let brandOnHex: UInt32 = 0x0B0C10
     static let okHex: UInt32 = 0x45D08A
     static let warnHex: UInt32 = 0xE8B45C
     static let badHex: UInt32 = 0xFF7D7D

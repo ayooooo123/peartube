@@ -1635,7 +1635,7 @@ private fun VideoQueueSheet(
                             .background(Brand),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(PlayIcon, null, tint = Color.White, modifier = Modifier.size(17.dp))
+                        Icon(PlayIcon, null, tint = BrandOn, modifier = Modifier.size(17.dp))
                     }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(

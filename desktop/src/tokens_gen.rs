@@ -12,6 +12,7 @@ pub const PEARL_INK: u32 = 0x0b0c10;
 pub const BRAND: u32 = 0x9b7bff;
 pub const BRAND_HOVER: u32 = 0xb096ff;
 pub const RING: u32 = 0xc2adff;
+pub const BRAND_ON: u32 = 0x0b0c10;
 pub const ACCENT: u32 = 0x45d08a;
 #[allow(dead_code)]
 pub const WARN: u32 = 0xe8b45c;

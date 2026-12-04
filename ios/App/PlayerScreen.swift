@@ -142,7 +142,7 @@ struct PlayerScreen: View {
                     } label: {
                         HStack(spacing: 5) {
                             if model.activeExternalSaveBusy {
-                                ProgressView().controlSize(.mini).tint(.white)
+                                ProgressView().controlSize(.mini).tint(PTColor.brandOn)
                             } else {
                                 Image(systemName: model.activeExternalSaved ? "checkmark.circle.fill" : "arrow.down.to.line")
                                     .font(.caption.weight(.bold))
@@ -153,7 +153,7 @@ struct PlayerScreen: View {
                                 .font(.caption.weight(.semibold))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(model.activeExternalSaved ? PTColor.ok : .white)
+                        .foregroundStyle(model.activeExternalSaved ? PTColor.ok : PTColor.brandOn)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
                         .background(

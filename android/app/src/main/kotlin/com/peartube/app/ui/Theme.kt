@@ -54,6 +54,7 @@ val Dim = Color(0xFF959CB0)
 val Brand = Color(0xFF9B7BFF)
 val BrandHover = Color(0xFFB096FF)
 val BrandRing = Color(0xFFC2ADFF)
+val BrandOn = Color(0xFF0B0C10)
 val Accent = Color(0xFF45D08A)
 val Warn = Color(0xFFE8B45C)
 val Danger = Color(0xFFFF7D7D)
@@ -187,7 +188,7 @@ fun PearTubeTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = darkColorScheme(
             primary = Brand,
-            onPrimary = Color.White,
+            onPrimary = BrandOn,
             background = Bg,
             onBackground = Ink,
             surface = Bg,
@@ -270,7 +271,7 @@ fun PrimaryBrandButton(
         shape = ControlShape,
         colors = ButtonDefaults.buttonColors(
             containerColor = Brand,
-            contentColor = Color.White,
+            contentColor = BrandOn,
             disabledContainerColor = CardElevated,
             disabledContentColor = Dim,
         ),

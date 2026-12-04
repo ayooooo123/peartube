@@ -214,6 +214,16 @@ fun HardwareSwitch(
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 580f),
         label = "hwSwitchThumb",
     )
+    // The checked knob is content on the active track: Pearl is 2.53:1 on Brand, BrandOn 6.21:1.
+    val thumbColor by animateColorAsState(
+        targetValue = when {
+            !enabled -> Dim.copy(alpha = 0.5f)
+            checked -> BrandOn
+            else -> Pearl
+        },
+        animationSpec = tween(150),
+        label = "hwSwitchThumbColor",
+    )
     Box(
         modifier = modifier
             .width(42.dp)
@@ -239,7 +249,7 @@ fun HardwareSwitch(
                 .offset(x = thumbOffset)
                 .size(18.dp)
                 .clip(CircleShape)
-                .background(if (enabled) Pearl else Dim.copy(alpha = 0.5f)),
+                .background(thumbColor),
         )
     }
 }

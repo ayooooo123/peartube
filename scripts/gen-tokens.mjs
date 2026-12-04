@@ -12,33 +12,43 @@ import process from 'node:process'
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const CHECK = process.argv.includes('--check')
 
-const BEGIN_MARK = '// BEGIN GENERATED TOKENS — do not edit by hand; run `node scripts/gen-tokens.mjs`'
+const BEGIN_MARK =
+  '// BEGIN GENERATED TOKENS — do not edit by hand; run `node scripts/gen-tokens.mjs`'
 const END_MARK = '// END GENERATED TOKENS'
 
-function readJson (rel) {
+function readJson(rel) {
   return JSON.parse(readFileSync(join(ROOT, rel), 'utf8'))
 }
 
-function hex6 (raw) {
-  const s = String(raw || '').trim().replace(/^#/, '').toUpperCase()
+function hex6(raw) {
+  const s = String(raw || '')
+    .trim()
+    .replace(/^#/, '')
+    .toUpperCase()
   if (!/^[0-9A-F]{6}$/.test(s)) throw new Error(`Expected 6-digit hex color, got: ${raw}`)
   return s
 }
 
-function swiftHex (raw) { return `0x${hex6(raw)}` }
-function ktColor (raw) { return `Color(0xFF${hex6(raw)})` }
-function rustHex (raw) { return `0x${hex6(raw).toLowerCase()}` }
+function swiftHex(raw) {
+  return `0x${hex6(raw)}`
+}
+function ktColor(raw) {
+  return `Color(0xFF${hex6(raw)})`
+}
+function rustHex(raw) {
+  return `0x${hex6(raw).toLowerCase()}`
+}
 
-function toSnakeUpper (key) {
+function toSnakeUpper(key) {
   return key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase()
 }
 
-function renderSwift (tokens, contract) {
+function renderSwift(tokens, contract) {
   const d = tokens.color.dark
   const b = tokens.brand[tokens.brand.decision]
   const src = tokens.source
   const r = tokens.radius
-  const scrimStops = tokens.scrim.heroBottom.map(p => `(${p.stop}, ${p.alpha})`).join(', ')
+  const scrimStops = tokens.scrim.heroBottom.map((p) => `(${p.stop}, ${p.alpha})`).join(', ')
   const idLines = Object.entries(contract.testIds)
     .map(([k, v]) => `    static let ${k} = "${v}"`)
     .join('\n')
@@ -60,6 +70,7 @@ function renderSwift (tokens, contract) {
     `    static let brandHex: UInt32 = ${swiftHex(b.base)}`,
     `    static let brandHoverHex: UInt32 = ${swiftHex(b.hover)}`,
     `    static let brandRingHex: UInt32 = ${swiftHex(b.ring)}`,
+    `    static let brandOnHex: UInt32 = ${swiftHex(b.on)}`,
     `    static let okHex: UInt32 = ${swiftHex(d.ok)}`,
     `    static let warnHex: UInt32 = ${swiftHex(d.warn)}`,
     `    static let badHex: UInt32 = ${swiftHex(d.bad)}`,
@@ -85,12 +96,12 @@ function renderSwift (tokens, contract) {
   ].join('\n')
 }
 
-function renderAndroidMobileBlock (tokens, contract) {
+function renderAndroidMobileBlock(tokens, contract) {
   const d = tokens.color.dark
   const b = tokens.brand[tokens.brand.decision]
   const src = tokens.source
-  const scrimStops = tokens.scrim.heroBottom.map(p => `${p.stop}f`).join(', ')
-  const scrimAlphas = tokens.scrim.heroBottom.map(p => `${p.alpha}f`).join(', ')
+  const scrimStops = tokens.scrim.heroBottom.map((p) => `${p.stop}f`).join(', ')
+  const scrimAlphas = tokens.scrim.heroBottom.map((p) => `${p.alpha}f`).join(', ')
   const idLines = Object.entries(contract.testIds)
     .map(([k, v]) => `    const val ${k} = "${v}"`)
     .join('\n')
@@ -108,6 +119,7 @@ function renderAndroidMobileBlock (tokens, contract) {
     `val Brand = ${ktColor(b.base)}`,
     `val BrandHover = ${ktColor(b.hover)}`,
     `val BrandRing = ${ktColor(b.ring)}`,
+    `val BrandOn = ${ktColor(b.on)}`,
     `val Accent = ${ktColor(d.ok)}`,
     `val Warn = ${ktColor(d.warn)}`,
     `val Danger = ${ktColor(d.bad)}`,
@@ -127,12 +139,12 @@ function renderAndroidMobileBlock (tokens, contract) {
   ].join('\n')
 }
 
-function renderAndroidTvBlock (tokens, contract) {
+function renderAndroidTvBlock(tokens, contract) {
   const d = tokens.color.dark
   const b = tokens.brand[tokens.brand.decision]
   const src = tokens.source
-  const scrimStops = tokens.scrim.heroBottom.map(p => `${p.stop}f`).join(', ')
-  const scrimAlphas = tokens.scrim.heroBottom.map(p => `${p.alpha}f`).join(', ')
+  const scrimStops = tokens.scrim.heroBottom.map((p) => `${p.stop}f`).join(', ')
+  const scrimAlphas = tokens.scrim.heroBottom.map((p) => `${p.alpha}f`).join(', ')
   const idLines = Object.entries(contract.testIds)
     .map(([k, v]) => `    const val ${k} = "${v}"`)
     .join('\n')
@@ -151,6 +163,7 @@ function renderAndroidTvBlock (tokens, contract) {
     `val TvBrand = ${ktColor(b.base)}`,
     `val TvBrandHover = ${ktColor(b.hover)}`,
     `val TvBrandRing = ${ktColor(b.ring)}`,
+    `val TvBrandOn = ${ktColor(b.on)}`,
     `val TvAccent = ${ktColor(d.ok)}`,
     `val TvWarn = ${ktColor(d.warn)}`,
     `val TvDanger = ${ktColor(d.bad)}`,
@@ -169,11 +182,11 @@ function renderAndroidTvBlock (tokens, contract) {
   ].join('\n')
 }
 
-function renderRust (tokens, contract) {
+function renderRust(tokens, contract) {
   const d = tokens.color.dark
   const b = tokens.brand[tokens.brand.decision]
   const src = tokens.source
-  const scrim = tokens.scrim.heroBottom.map(p => `(${p.stop}f32, ${p.alpha}f32)`).join(', ')
+  const scrim = tokens.scrim.heroBottom.map((p) => `(${p.stop}f32, ${p.alpha}f32)`).join(', ')
   const idLines = Object.entries(contract.testIds)
     .map(([k, v]) => `    pub const ${toSnakeUpper(k)}: &str = "${v}";`)
     .join('\n')
@@ -193,6 +206,7 @@ function renderRust (tokens, contract) {
     `pub const BRAND: u32 = ${rustHex(b.base)};`,
     `pub const BRAND_HOVER: u32 = ${rustHex(b.hover)};`,
     `pub const RING: u32 = ${rustHex(b.ring)};`,
+    `pub const BRAND_ON: u32 = ${rustHex(b.on)};`,
     `pub const ACCENT: u32 = ${rustHex(d.ok)};`,
     `#[allow(dead_code)]`,
     `pub const WARN: u32 = ${rustHex(d.warn)};`,
@@ -219,7 +233,7 @@ function renderRust (tokens, contract) {
   ].join('\n')
 }
 
-function replaceBlock (content, block, relPath) {
+function replaceBlock(content, block, relPath) {
   const start = content.indexOf(BEGIN_MARK)
   const end = content.indexOf(END_MARK)
   if (start === -1 || end === -1 || end < start) {
@@ -228,7 +242,7 @@ function replaceBlock (content, block, relPath) {
   return content.slice(0, start) + block + content.slice(end + END_MARK.length)
 }
 
-function syncFile (relPath, nextContent, diffs) {
+function syncFile(relPath, nextContent, diffs) {
   const abs = join(ROOT, relPath)
   let current = ''
   try {
@@ -244,18 +258,13 @@ function syncFile (relPath, nextContent, diffs) {
   writeFileSync(abs, nextContent)
 }
 
-function checkWebTokens (tokens, diffs) {
+function checkWebTokens(tokens, diffs) {
   const relPath = 'src/ui.js'
   const text = readFileSync(join(ROOT, relPath), 'utf8')
   const d = tokens.color.dark
+  const l = tokens.color.light
   const b = tokens.brand[tokens.brand.decision]
-  const rootMatch = text.match(/:root\s*\{([^}]*)\}/)
-  if (!rootMatch) {
-    diffs.push(`${relPath} (missing :root token block)`)
-    return
-  }
-  const block = rootMatch[1]
-  const expected = {
+  const dark = {
     '--bg': d.bg,
     '--surface': d.surface,
     '--raised': d.raised,
@@ -267,15 +276,55 @@ function checkWebTokens (tokens, diffs) {
     '--brand': b.base,
     '--brand-hover': b.hover,
     '--ring': b.ring,
+    '--on-brand': b.on,
     '--ok': d.ok,
     '--warn': d.warn,
     '--bad': d.bad
   }
-  for (const [cssVar, want] of Object.entries(expected)) {
-    const re = new RegExp(`${cssVar}\\s*:\\s*(#[0-9a-fA-F]{3,6})\\b`)
-    const m = block.match(re)
-    if (!m || m[1].toLowerCase() !== want.toLowerCase()) {
-      diffs.push(`${relPath} (${cssVar}: expected ${want}, got ${m ? m[1] : 'missing'})`)
+  // The light blocks do not set --pearl or --pearl-ink, so light mode keeps the dark pearl and only :root checks it.
+  const light = {
+    '--bg': l.bg,
+    '--surface': l.surface,
+    '--raised': l.raised,
+    '--line': l.line,
+    '--text': l.text,
+    '--dim': l.dim,
+    '--brand': b.light.base,
+    '--brand-hover': b.light.hover,
+    '--ring': b.light.ring,
+    '--on-brand': b.light.on,
+    '--ok': l.ok,
+    '--warn': l.warn,
+    '--bad': l.bad
+  }
+  // An explicit light theme and a system light theme each have their own block; both must match the light tokens.
+  const blocks = [
+    [':root', /:root\s*\{([^}]*)\}/g, dark],
+    ["html[data-theme='light']", /html\[data-theme='light'\]\s*\{([^}]*)\}/g, light],
+    [
+      'prefers-color-scheme: light',
+      /@media \(prefers-color-scheme: light\)\s*\{\s*html\[data-theme='system'\], html:not\(\[data-theme\]\)\s*\{([^}]*)\}/g,
+      light
+    ]
+  ]
+  const fullHex = (hex) =>
+    (hex.length === 4 ? '#' + [...hex.slice(1)].map((c) => c + c).join('') : hex).toLowerCase()
+  for (const [name, blockRe, expected] of blocks) {
+    // CSS uses the last declaration, so a variable declared twice, in one block or in two blocks with
+    // this selector, is drift even when the first value matches.
+    const body = [...text.matchAll(blockRe)].map((m) => m[1]).join(';')
+    if (!body) {
+      diffs.push(`${relPath} (missing ${name} token block)`)
+      continue
+    }
+    for (const [cssVar, want] of Object.entries(expected)) {
+      const declRe = new RegExp(`(?<![\\w-])${cssVar}\\s*:\\s*([^;]+)`, 'g')
+      const got = [...body.matchAll(declRe)].map((m) => m[1].trim())
+      if (got.length > 1) {
+        diffs.push(`${relPath} ${name} (${cssVar}: declared ${got.length} times)`)
+      } else if (got.length === 0 || fullHex(got[0]) !== want.toLowerCase()) {
+        diffs.push(`${relPath} ${name} (${cssVar}: expected ${want}, got ${got[0] ?? 'missing'})`)
+      }
     }
   }
 }
@@ -306,11 +355,15 @@ syncFile(tvRel, tvNext, diffs)
 checkWebTokens(tokens, diffs)
 
 if (CHECK && diffs.length > 0) {
-  process.stderr.write(`Token drift detected:\n${diffs.map(d => `  - ${d}`).join('\n')}\nRun \`node scripts/gen-tokens.mjs\` to sync.\n`)
+  process.stderr.write(
+    `Token drift detected:\n${diffs.map((d) => `  - ${d}`).join('\n')}\nRun \`node scripts/gen-tokens.mjs\` to sync.\n`
+  )
   process.exit(1)
 }
 if (!CHECK && diffs.length > 0) {
-  process.stderr.write(`Generated files updated, but manual web token sync still needed:\n${diffs.map(d => `  - ${d}`).join('\n')}\n`)
+  process.stderr.write(
+    `Generated files updated, but manual web token sync still needed:\n${diffs.map((d) => `  - ${d}`).join('\n')}\n`
+  )
   process.exit(1)
 }
 process.stdout.write(CHECK ? 'tokens:check ok\n' : 'tokens:gen ok\n')

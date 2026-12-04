@@ -13,6 +13,7 @@ enum PTColor {
     static let brand = Color(hex: PTGeneratedTokens.brandHex)
     static let brandHover = Color(hex: PTGeneratedTokens.brandHoverHex)
     static let brandRing = Color(hex: PTGeneratedTokens.brandRingHex)
+    static let brandOn = Color(hex: PTGeneratedTokens.brandOnHex)
     static let ok = Color(hex: PTGeneratedTokens.okHex)
     static let warn = Color(hex: PTGeneratedTokens.warnHex)
     static let bad = Color(hex: PTGeneratedTokens.badHex)

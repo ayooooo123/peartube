@@ -171,8 +171,9 @@ struct PTHardwareSwitch: View {
                         Capsule()
                             .strokeBorder(isOn && !disabled ? activeColor : PTColor.line, lineWidth: 0.75)
                     )
+                // The checked knob is content on the active track: pearl is 2.53:1 on brand, brandOn 6.21:1.
                 Circle()
-                    .fill(disabled ? PTColor.dim.opacity(0.5) : PTColor.pearl)
+                    .fill(disabled ? PTColor.dim.opacity(0.5) : (isOn ? PTColor.brandOn : PTColor.pearl))
                     .frame(width: 19, height: 19)
                     .padding(3)
             }

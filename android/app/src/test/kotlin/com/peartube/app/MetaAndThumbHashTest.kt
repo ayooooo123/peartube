@@ -1,5 +1,7 @@
 package com.peartube.app
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -635,6 +637,72 @@ class MetaAndThumbHashTest {
             assertEquals("Expected loopback-to-loopback redirect to follow hop1 -> target", 3, loopbackHits.get())
         } finally {
             server.stop()
+        }
+    }
+
+    @Test
+    fun resolveAlbumArtUrlHitsDiskCacheBeforeMetaSearchAndDeduplicatesConcurrentCalls() = runBlocking {
+        val tempDir = java.nio.file.Files.createTempDirectory("pt-album-art-test").toFile()
+        val prevDir = ExternalImageCache.diskDirectory()
+        val metaHits = AtomicInteger(0)
+        val clearnetHits = AtomicInteger(0)
+        val p2pHash = "b".repeat(64)
+        val server = LoopbackStubServer { path, _ ->
+            if (path.startsWith("/v1/meta/search")) {
+                metaHits.incrementAndGet()
+                Thread.sleep(60)
+                StubResponse(
+                    code = 200,
+                    body = """{"hits":[{"id":"alb:1","title":"Toxicity","subtitle":"System of a Down","posterHash":"$p2pHash"}]}""",
+                )
+            } else {
+                StubResponse(code = 404)
+            }
+        }
+        try {
+            val baseUrl = "http://127.0.0.1:${server.port}"
+            ExternalImageCache.setDiskDirectoryForTesting(tempDir)
+            ExternalDiscoveryApi.clearAlbumArtMemoryCacheForTesting()
+            ExternalDiscoveryApi.clearnetRequestHook = { clearnetHits.incrementAndGet() }
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = baseUrl, failClosed = false)
+
+            // 1. Disk URL cache hit bypasses local meta.search and clearnet completely.
+            val cachedUrl = "https://is1-ssl.mzstatic.com/image/thumb/hypnotize/600x600bb.jpg"
+            ExternalDiscoveryApi.rememberAlbumArtUrl("System of a Down", "Hypnotize", cachedUrl, notifySync = false)
+            ExternalDiscoveryApi.clearAlbumArtMemoryCacheForTesting()
+            val fromDisk = ExternalDiscoveryApi.resolveAlbumArtUrl("System of a Down", "Hypnotize")
+            assertEquals(cachedUrl, fromDisk)
+            assertEquals("Disk hit must not call local meta.search", 0, metaHits.get())
+            assertEquals("Disk hit must not make clearnet requests", 0, clearnetHits.get())
+
+            // 2. Fail-closed mode refuses disk-cached clearnet URLs while accepting peartube.ipc local art.
+            ExternalDiscoveryApi.clearAlbumArtMemoryCacheForTesting()
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = baseUrl, failClosed = true)
+            val ipcUrl = "http://peartube.ipc/v1/art/$p2pHash"
+            assertTrue(ExternalImageCache.isLoopbackUrl(ipcUrl))
+            assertTrue(ExternalImageCache.isAllowedUrl(ipcUrl))
+            ExternalDiscoveryApi.rememberAlbumArtUrl("System of a Down", "Mezmerize", ipcUrl, notifySync = false)
+            ExternalDiscoveryApi.clearAlbumArtMemoryCacheForTesting()
+            assertEquals(ipcUrl, ExternalDiscoveryApi.resolveAlbumArtUrl("System of a Down", "Mezmerize"))
+            assertEquals("Local IPC art disk hit must not call meta.search", 0, metaHits.get())
+
+            // 3. Concurrent lookups for an uncached album coalesce into a single meta.search call.
+            ExternalDiscoveryApi.clearAlbumArtMemoryCacheForTesting()
+            val results = coroutineScope {
+                (1..8).map {
+                    async {
+                        ExternalDiscoveryApi.resolveAlbumArtUrl("System of a Down", "Toxicity")
+                    }
+                }.map { it.await() }
+            }
+            assertEquals(List(8) { "$baseUrl/v1/art/$p2pHash" }, results)
+            assertEquals("8 concurrent lookups must coalesce into 1 meta.search", 1, metaHits.get())
+            assertEquals(0, clearnetHits.get())
+        } finally {
+            server.stop()
+            ExternalDiscoveryApi.clearAlbumArtMemoryCacheForTesting()
+            ExternalImageCache.setDiskDirectoryForTesting(prevDir)
+            tempDir.deleteRecursively()
         }
     }
 }

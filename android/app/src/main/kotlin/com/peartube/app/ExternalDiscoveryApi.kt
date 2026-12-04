@@ -548,13 +548,17 @@ object ExternalImageCache {
 
     internal fun diskDirectory(): File? = diskCacheDir
 
+    internal fun setDiskDirectoryForTesting(dir: File?) {
+        diskCacheDir = dir
+    }
+
     fun isLoopbackUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
         if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
             return false
         }
         val host = runCatching { URI(trimmed).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return false
-        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]" || host == "peartube.ipc"
     }
 
     fun isAllowedUrl(rawUrl: String): Boolean {
@@ -926,6 +930,7 @@ object ExternalDiscoveryApi {
     private val TITLE_STRIP_PAREN_YEAR_RE = Regex("\\s+\\((19|20)[0-9]{2}\\)$")
     private val albumArtUrlCache = ConcurrentHashMap<String, String>()
     private val albumArtNegativeCache = ConcurrentHashMap<String, Long>()
+    private val albumArtInFlight = ConcurrentHashMap<String, CompletableDeferred<String?>>()
     private val trackAlbumMetaCache = ConcurrentHashMap<String, Pair<Long, ResolvedTrackAlbumMeta>>()
     private val titleImdbCache = ConcurrentHashMap<String, String>()
     private val titleMetaCache = ConcurrentHashMap<String, CinemaTitleMeta>()
@@ -3805,6 +3810,12 @@ object ExternalDiscoveryApi {
         }
     }
 
+    internal fun clearAlbumArtMemoryCacheForTesting() {
+        albumArtUrlCache.clear()
+        albumArtNegativeCache.clear()
+        albumArtInFlight.clear()
+    }
+
     fun cachedAlbumArtUrl(artist: String, album: String): String? {
         val key = albumArtCacheKey(artist, album) ?: return null
         albumArtUrlCache[key]?.takeIf { it.isNotEmpty() }?.let { return it }
@@ -3812,6 +3823,29 @@ object ExternalDiscoveryApi {
         if (primary.isNotBlank() && !primary.equals(artist.trim(), ignoreCase = true)) {
             albumArtCacheKey(primary, album)?.let { pk ->
                 albumArtUrlCache[pk]?.takeIf { it.isNotEmpty() }?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun readDiskCachedAlbumArtUrl(artist: String, album: String, key: String): String? {
+        val diskDir = ExternalImageCache.diskDirectory() ?: return null
+        val candidateKeys = buildList {
+            add(key)
+            val primary = extractPrimaryArtist(artist)
+            if (primary.isNotBlank() && !primary.equals(artist.trim(), ignoreCase = true)) {
+                albumArtCacheKey(primary, album)?.let { add(it) }
+            }
+        }
+        for (ck in candidateKeys) {
+            val metaFile = File(diskDir, "alb_${ExternalImageCache.sha256Hex(ck)}.url")
+            if (metaFile.isFile) {
+                val saved = runCatching { metaFile.readText(Charsets.UTF_8).trim() }.getOrNull().orEmpty()
+                if (saved.isNotEmpty() && ExternalImageCache.isAllowedUrl(saved)) {
+                    if (!failClosedMeta || ExternalImageCache.isLoopbackUrl(saved)) {
+                        return saved
+                    }
+                }
             }
         }
         return null
@@ -3825,142 +3859,158 @@ object ExternalDiscoveryApi {
             }
         }
 
+        // Step 0: Instant disk URL cache hit BEFORE any P2P meta.search IPC or network call.
+        readDiskCachedAlbumArtUrl(artist, album, key)?.let { saved ->
+            albumArtUrlCache[key] = saved
+            val primary = extractPrimaryArtist(artist)
+            if (primary.isNotBlank() && !primary.equals(artist.trim(), ignoreCase = true)) {
+                albumArtCacheKey(primary, album)?.let { pk -> albumArtUrlCache[pk] = saved }
+            }
+            return@withContext saved
+        }
+
         val failedAt = albumArtNegativeCache[key]
         if (failedAt != null && System.currentTimeMillis() - failedAt < 30_000L) {
             return@withContext null
         }
 
-        val cleanArtist = extractPrimaryArtist(artist)
-        val cleanAlbum = stripAlbumEditionTags(album).ifBlank { album.trim() }
-        val term = listOf(cleanArtist, cleanAlbum).filter { it.isNotBlank() }.joinToString(" ")
-        if (term.length < 2) return@withContext null
-
-        // Step 1: Check local P2P metadata search for album artwork first
-        if (localApiBaseUrl != null || ActiveEngineBridge.current()?.isBinaryRpc == true) {
-            val hits = localMetaClient.searchMeta(kind = "album", query = term, limit = 6)
-            val targetAlbum = fold(cleanAlbum)
-            val targetArtist = fold(cleanArtist)
-            val matched = hits.firstOrNull { hit ->
-                val fTitle = fold(hit.title)
-                val fSub = fold(hit.subtitle)
-                (targetAlbum.isEmpty() || fTitle == targetAlbum || fTitle.contains(targetAlbum) || targetAlbum.contains(fTitle)) &&
-                    (targetArtist.isEmpty() || fSub.isEmpty() || fSub.contains(targetArtist) || targetArtist.contains(fSub)) &&
-                    (!hit.posterUrl.isNullOrBlank() || hit.posterHash.length == 64 || hit.thumbHash.isNotBlank())
-            }
-            if (matched != null) {
-                val p2pUrl = resolveLocalArtUrl(matched.posterUrl, matched.posterHash)
-                if (matched.thumbHash.isNotBlank()) {
-                    ThumbHash.rememberThumbHash("alb:$key", matched.thumbHash)
-                    if (p2pUrl.isNotBlank()) ThumbHash.rememberThumbHash(p2pUrl, matched.thumbHash)
-                }
-                if (p2pUrl.isNotBlank()) {
-                    rememberAlbumArtUrl(artist, album, p2pUrl)
-                    return@withContext p2pUrl
-                }
-            }
+        // Deduplicate concurrent lookups for the same album (e.g. 14 track rows rendering at once).
+        val deferred = CompletableDeferred<String?>()
+        val existing = albumArtInFlight.putIfAbsent(key, deferred)
+        if (existing != null) {
+            val awaited = existing.await()
+            return@withContext awaited?.takeIf { !failClosedMeta || ExternalImageCache.isLoopbackUrl(it) }
         }
 
-        // Step 2: Fail closed when Private Routing or P2P-only metadata is active
-        if (failClosedMeta) return@withContext null
+        var result: String? = null
+        try {
+            val cleanArtist = extractPrimaryArtist(artist)
+            val cleanAlbum = stripAlbumEditionTags(album).ifBlank { album.trim() }
+            val term = listOf(cleanArtist, cleanAlbum).filter { it.isNotBlank() }.joinToString(" ")
+            if (term.length < 2) return@withContext null
 
-        val diskDir = ExternalImageCache.diskDirectory()
-        val candidateKeys = buildList {
-            add(key)
-            val primary = extractPrimaryArtist(artist)
-            if (primary.isNotBlank() && !primary.equals(artist.trim(), ignoreCase = true)) {
-                albumArtCacheKey(primary, album)?.let { add(it) }
-            }
-        }
-        for (ck in candidateKeys) {
-            val metaFile = diskDir?.let { File(it, "alb_${ExternalImageCache.sha256Hex(ck)}.url") }
-            if (metaFile != null && metaFile.isFile) {
-                val saved = runCatching { metaFile.readText(Charsets.UTF_8).trim() }.getOrNull().orEmpty()
-                if (saved.isNotEmpty() && ExternalImageCache.isAllowedUrl(saved)) {
-                    albumArtUrlCache[key] = saved
-                    return@withContext saved
+            // Step 1: Check local P2P metadata search for album artwork on disk miss
+            if (localApiBaseUrl != null || ActiveEngineBridge.current()?.isBinaryRpc == true) {
+                val hits = localMetaClient.searchMeta(kind = "album", query = term, limit = 6)
+                val targetAlbum = fold(cleanAlbum)
+                val targetArtist = fold(cleanArtist)
+                val matched = hits.firstOrNull { hit ->
+                    val fTitle = fold(hit.title)
+                    val fSub = fold(hit.subtitle)
+                    (targetAlbum.isEmpty() || fTitle == targetAlbum || fTitle.contains(targetAlbum) || targetAlbum.contains(fTitle)) &&
+                        (targetArtist.isEmpty() || fSub.isEmpty() || fSub.contains(targetArtist) || targetArtist.contains(fSub)) &&
+                        (!hit.posterUrl.isNullOrBlank() || hit.posterHash.length == 64 || hit.thumbHash.isNotBlank())
+                }
+                if (matched != null) {
+                    val p2pUrl = resolveLocalArtUrl(matched.posterUrl, matched.posterHash)
+                    if (matched.thumbHash.isNotBlank()) {
+                        ThumbHash.rememberThumbHash("alb:$key", matched.thumbHash)
+                        if (p2pUrl.isNotBlank()) ThumbHash.rememberThumbHash(p2pUrl, matched.thumbHash)
+                    }
+                    if (p2pUrl.isNotBlank()) {
+                        rememberAlbumArtUrl(artist, album, p2pUrl)
+                        result = p2pUrl
+                        return@withContext p2pUrl
+                    }
                 }
             }
-        }
 
-        val encoded = URLEncoder.encode(term, "UTF-8")
-        val body = httpGetText(
-            url = "https://itunes.apple.com/search?term=$encoded&media=music&entity=album&limit=8",
-            headers = mapOf("Accept" to "application/json"),
-        )
-        var resolved = body?.let { pickBestItunesAlbumArt(it, cleanArtist, cleanAlbum) }.orEmpty()
+            // Step 2: Fail closed when Private Routing or P2P-only metadata is active
+            if (failClosedMeta) return@withContext null
 
-        // Fall back to Deezer public catalog when iTunes misses studio albums (e.g. Mezmerize, Toxicity).
-        if (resolved.isEmpty()) {
-            val dzBody = httpGetText(
-                url = "https://api.deezer.com/search/album?q=$encoded&limit=6",
-                headers = mapOf("Accept" to "application/json"),
-            )
-            resolved = dzBody?.let { pickBestDeezerAlbumArt(it, cleanArtist, cleanAlbum) }.orEmpty()
-        }
-
-        // Fall back to Deezer track search for singles / EPs / SoundCloud-sourced tracks.
-        if (resolved.isEmpty()) {
-            val dzTrackBody = httpGetText(
-                url = "https://api.deezer.com/search/track?q=$encoded&limit=6",
-                headers = mapOf("Accept" to "application/json"),
-            )
-            resolved = dzTrackBody?.let { parseDeezerTrackAlbumMeta(it, cleanArtist, cleanAlbum)?.artUrl }.orEmpty()
-        }
-
-        // Fall back to MusicBrainz release-group -> Cover Art Archive for indie/archive releases.
-        if (resolved.isEmpty() && cleanAlbum.isNotEmpty()) {
-            val mbQ = if (cleanArtist.isEmpty()) {
-                "releasegroup:\"$cleanAlbum\""
-            } else {
-                "releasegroup:\"$cleanAlbum\" AND artist:\"$cleanArtist\""
-            }
-            val mbBody = httpGetText(
-                url = "https://musicbrainz.org/ws/2/release-group/?query=${URLEncoder.encode(mbQ, "UTF-8")}&fmt=json&limit=5",
-                headers = mapOf(
-                    "Accept" to "application/json",
-                    "User-Agent" to "PearTube/0.5 (https://github.com/ayooooo123/peartube)",
-                ),
-            )
-            resolved = mbBody?.let { pickBestMusicBrainzReleaseGroupCover(it, cleanArtist, cleanAlbum) }.orEmpty()
-        }
-
-        // Fall back to YouTube Music album/song search when iTunes & Deezer miss.
-        if (resolved.isEmpty()) {
-            val ytm = searchYouTubeMusic(term)
-            val targetAlbum = fold(cleanAlbum)
-            val targetArtist = fold(cleanArtist)
-            val matchedAlbum = ytm.albums.firstOrNull { alb ->
-                val fTitle = fold(alb.title)
-                val fArt = fold(alb.artist)
-                (targetAlbum.isEmpty() || fTitle == targetAlbum || fTitle.contains(targetAlbum) || targetAlbum.contains(fTitle)) &&
-                    (targetArtist.isEmpty() || fArt.isEmpty() || fArt.contains(targetArtist) || targetArtist.contains(fArt)) &&
-                    alb.artUrl.isNotBlank()
-            } ?: ytm.albums.firstOrNull { alb ->
-                val fTitle = fold(alb.title)
-                targetAlbum.isNotEmpty() && (fTitle == targetAlbum || fTitle.contains(targetAlbum)) && alb.artUrl.isNotBlank()
-            }
-            val matchedSong = if (matchedAlbum == null) {
-                ytm.songs.firstOrNull { s ->
-                    val fArt = fold(s.artist)
-                    val fTitle = fold(s.title)
-                    s.artUrl.isNotBlank() &&
-                        (targetArtist.isEmpty() || fArt.contains(targetArtist) || targetArtist.contains(fArt)) &&
-                        (targetAlbum.isEmpty() || fold(s.album).contains(targetAlbum) || fTitle.contains(targetAlbum))
+            val encoded = URLEncoder.encode(term, "UTF-8")
+            // Query iTunes and Deezer album catalogs concurrently so albums missed by iTunes
+            // (e.g. Mezmerize, Toxicity) resolve in one round-trip instead of two sequential waits.
+            var resolved = coroutineScope {
+                val itunesJob = async {
+                    httpGetText(
+                        url = "https://itunes.apple.com/search?term=$encoded&media=music&entity=album&limit=8",
+                        headers = mapOf("Accept" to "application/json"),
+                    )?.let { pickBestItunesAlbumArt(it, cleanArtist, cleanAlbum) }.orEmpty()
                 }
-            } else {
-                null
+                val deezerJob = async {
+                    httpGetText(
+                        url = "https://api.deezer.com/search/album?q=$encoded&limit=6",
+                        headers = mapOf("Accept" to "application/json"),
+                    )?.let { pickBestDeezerAlbumArt(it, cleanArtist, cleanAlbum) }.orEmpty()
+                }
+                val itunesArt = itunesJob.await()
+                if (itunesArt.isNotEmpty()) {
+                    deezerJob.cancel()
+                    itunesArt
+                } else {
+                    deezerJob.await()
+                }
             }
-            resolved = (matchedAlbum?.artUrl ?: matchedSong?.artUrl).orEmpty()
-                .takeIf { ExternalImageCache.isAllowedUrl(it) }
-                .orEmpty()
-        }
 
-        if (resolved.isNotEmpty()) {
-            rememberAlbumArtUrl(artist, album, resolved)
-            return@withContext resolved
+            // Fall back to Deezer track search for singles / EPs / SoundCloud-sourced tracks.
+            if (resolved.isEmpty()) {
+                val dzTrackBody = httpGetText(
+                    url = "https://api.deezer.com/search/track?q=$encoded&limit=6",
+                    headers = mapOf("Accept" to "application/json"),
+                )
+                resolved = dzTrackBody?.let { parseDeezerTrackAlbumMeta(it, cleanArtist, cleanAlbum)?.artUrl }.orEmpty()
+            }
+
+            // Fall back to MusicBrainz release-group -> Cover Art Archive for indie/archive releases.
+            if (resolved.isEmpty() && cleanAlbum.isNotEmpty()) {
+                val mbQ = if (cleanArtist.isEmpty()) {
+                    "releasegroup:\"$cleanAlbum\""
+                } else {
+                    "releasegroup:\"$cleanAlbum\" AND artist:\"$cleanArtist\""
+                }
+                val mbBody = httpGetText(
+                    url = "https://musicbrainz.org/ws/2/release-group/?query=${URLEncoder.encode(mbQ, "UTF-8")}&fmt=json&limit=5",
+                    headers = mapOf(
+                        "Accept" to "application/json",
+                        "User-Agent" to "PearTube/0.5 (https://github.com/ayooooo123/peartube)",
+                    ),
+                )
+                resolved = mbBody?.let { pickBestMusicBrainzReleaseGroupCover(it, cleanArtist, cleanAlbum) }.orEmpty()
+            }
+
+            // Fall back to YouTube Music album/song search when iTunes & Deezer miss.
+            if (resolved.isEmpty()) {
+                val ytm = searchYouTubeMusic(term)
+                val targetAlbum = fold(cleanAlbum)
+                val targetArtist = fold(cleanArtist)
+                val matchedAlbum = ytm.albums.firstOrNull { alb ->
+                    val fTitle = fold(alb.title)
+                    val fArt = fold(alb.artist)
+                    (targetAlbum.isEmpty() || fTitle == targetAlbum || fTitle.contains(targetAlbum) || targetAlbum.contains(fTitle)) &&
+                        (targetArtist.isEmpty() || fArt.isEmpty() || fArt.contains(targetArtist) || targetArtist.contains(fArt)) &&
+                        alb.artUrl.isNotBlank()
+                } ?: ytm.albums.firstOrNull { alb ->
+                    val fTitle = fold(alb.title)
+                    targetAlbum.isNotEmpty() && (fTitle == targetAlbum || fTitle.contains(targetAlbum)) && alb.artUrl.isNotBlank()
+                }
+                val matchedSong = if (matchedAlbum == null) {
+                    ytm.songs.firstOrNull { s ->
+                        val fArt = fold(s.artist)
+                        val fTitle = fold(s.title)
+                        s.artUrl.isNotBlank() &&
+                            (targetArtist.isEmpty() || fArt.contains(targetArtist) || targetArtist.contains(fArt)) &&
+                            (targetAlbum.isEmpty() || fold(s.album).contains(targetAlbum) || fTitle.contains(targetAlbum))
+                    }
+                } else {
+                    null
+                }
+                resolved = (matchedAlbum?.artUrl ?: matchedSong?.artUrl).orEmpty()
+                    .takeIf { ExternalImageCache.isAllowedUrl(it) }
+                    .orEmpty()
+            }
+
+            if (resolved.isNotEmpty()) {
+                rememberAlbumArtUrl(artist, album, resolved)
+                result = resolved
+                return@withContext resolved
+            }
+            albumArtNegativeCache[key] = System.currentTimeMillis()
+            null
+        } finally {
+            albumArtInFlight.remove(key, deferred)
+            deferred.complete(result)
         }
-        albumArtNegativeCache[key] = System.currentTimeMillis()
-        null
     }
 
     internal fun stripAlbumEditionTags(raw: String): String {

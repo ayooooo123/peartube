@@ -1,0 +1,283 @@
+// HRPC server adapter binding generated `spec/ipc-hrpc/index.js` onto a duplex IPC
+// stream (such as `bare-stow-runtime`). Keeps media reads zero-JSON (60 KiB binary
+// chunks with immediate AbortController cancellation on bare-rpc CANCEL = 4) and
+// routes control commands across worker lifecycle methods and `src/peer-commands.js`.
+import b4a from 'b4a'
+import { Duplex } from 'streamx'
+import HRPC from '../spec/ipc-hrpc/index.js'
+
+const wellFormed = (_key, value) => (typeof value === 'string' ? value.toWellFormed() : value)
+
+// Any valid bare-rpc frame is <= 16 MiB, so byte 3 of its uint32le length prefix is 0x00.
+// Any valid NDJSON line starts with '{' and printable ASCII in bytes 0..3 (byte 3 >= 0x20).
+export function isBinaryRpcHeader(buf) {
+  if (!buf || buf.byteLength < 4) return false
+  return buf[3] === 0
+}
+
+function writeStreamChunk(stream, chunk) {
+  if (stream.destroyed) return Promise.resolve(false)
+  if (stream.write(chunk)) return Promise.resolve(true)
+  return new Promise((resolve) => {
+    const onDrain = () => {
+      stream.removeListener('close', onClose)
+      stream.removeListener('error', onClose)
+      resolve(!stream.destroyed)
+    }
+    const onClose = () => {
+      stream.removeListener('drain', onDrain)
+      resolve(false)
+    }
+    stream.once('drain', onDrain)
+    stream.once('close', onClose)
+    stream.once('error', onClose)
+  })
+}
+
+export function attachHrpcServer(stream, handlers) {
+  const { workerMethods, getPeerCommands, getMediaSessions, onHostEvent } = handlers
+
+  const hrpc = new HRPC(stream)
+
+  hrpc.onMediaOpen(async (req) => {
+    const media = getMediaSessions()
+    if (!media) throw new Error('Media sessions not started')
+    return await media.open(req)
+  })
+
+  hrpc.onMediaRead(async (outStream) => {
+    const req = outStream.data
+    const media = getMediaSessions()
+    if (!media) {
+      outStream.destroy(new Error('Media sessions not started'))
+      return
+    }
+    const ac = new AbortController()
+    const abort = () => ac.abort()
+    outStream.once('close', abort)
+    outStream.once('error', abort)
+    try {
+      await media.readStream(
+        req,
+        async (chunk) => {
+          const ok = await writeStreamChunk(outStream, chunk)
+          if (!ok) ac.abort()
+        },
+        ac.signal
+      )
+      if (!outStream.destroyed) outStream.end()
+    } catch (err) {
+      if (!outStream.destroyed) outStream.destroy(err)
+    } finally {
+      outStream.removeListener('close', abort)
+      outStream.removeListener('error', abort)
+    }
+  })
+
+  hrpc.onMediaClose(async (req) => {
+    const media = getMediaSessions()
+    if (!media) return { ok: false }
+    return await media.close(req.handle)
+  })
+
+  hrpc.onArtGet(async (req) => {
+    const peer = getPeerCommands()
+    if (!peer) return { found: false, mime: '', etag: '', bytes: b4a.alloc(0) }
+    return await peer.getArt(req)
+  })
+
+  hrpc.onControlCall(async (req) => {
+    const method = req?.method || ''
+    const params = req?.paramsJson ? JSON.parse(req.paramsJson) : {}
+    let result
+    if (Object.prototype.hasOwnProperty.call(workerMethods, method)) {
+      result = (await workerMethods[method](params)) ?? null
+    } else {
+      const peer = getPeerCommands()
+      if (!peer || !peer.has(method)) throw new Error(`Unknown method ${method}`)
+      result = (await peer.dispatchControl(method, params)) ?? null
+    }
+    return { resultJson: JSON.stringify(result, wellFormed) }
+  })
+
+  hrpc.onControlStream(async (outStream) => {
+    const req = outStream.data
+    const peer = getPeerCommands()
+    if (!peer) {
+      outStream.destroy(new Error('Peer commands unavailable'))
+      return
+    }
+    const method = req?.method || ''
+    const params = req?.paramsJson ? JSON.parse(req.paramsJson) : {}
+    const ac = new AbortController()
+    const abort = () => ac.abort()
+    outStream.once('close', abort)
+    outStream.once('error', abort)
+    try {
+      await peer.dispatchStream(
+        method,
+        params,
+        async (item) => {
+          const encoded = b4a.from(JSON.stringify(item, wellFormed))
+          const ok = await writeStreamChunk(outStream, encoded)
+          if (!ok) ac.abort()
+        },
+        ac.signal
+      )
+      if (!outStream.destroyed) outStream.end()
+    } catch (err) {
+      if (!outStream.destroyed) outStream.destroy(err)
+    } finally {
+      outStream.removeListener('close', abort)
+      outStream.removeListener('error', abort)
+    }
+  })
+
+  hrpc.onHostEvent((msg) => {
+    let payload = {}
+    if (msg?.payloadJson) {
+      try {
+        payload = JSON.parse(msg.payloadJson)
+      } catch (err) {
+        void err
+      }
+    }
+    onHostEvent?.({ event: msg?.name || '', ...payload })
+  })
+
+  function sendEvent(name, payload = {}) {
+    try {
+      hrpc.workerEvent({
+        name,
+        payloadJson: JSON.stringify(payload, wellFormed)
+      })
+    } catch (err) {
+      void err
+    }
+  }
+
+  return { hrpc, sendEvent }
+}
+
+// Automatically routes an IPC channel to HRPC (when the first 4 bytes are a valid
+// bare-rpc <= 16 MiB uint32le length prefix) or legacy NDJSON (when ASCII JSON).
+export function createProtocolBridge(channel, handlers) {
+  const { workerMethods = {}, onHostEvent = null } = handlers
+  let mode = null // 'hrpc' | 'ndjson'
+  let pending = b4a.alloc(0)
+  const pendingEvents = []
+  let hrpcServer = null
+  let hrpcPipe = null
+
+  function emitMessage(msg) {
+    if (mode === 'hrpc' && hrpcServer) {
+      if (typeof msg?.event === 'string') {
+        const { event, ...rest } = msg
+        hrpcServer.sendEvent(event, rest)
+      }
+      return
+    }
+    if (mode === 'ndjson') {
+      channel?.write(b4a.from(JSON.stringify(msg, wellFormed) + '\n'))
+    }
+  }
+
+  function flushPendingEvents() {
+    while (pendingEvents.length > 0) emitMessage(pendingEvents.shift())
+  }
+
+  async function handleJsonLine(line) {
+    let msg
+    try {
+      msg = JSON.parse(line)
+    } catch (err) {
+      void err
+      emitMessage({ event: 'fatal', error: 'Malformed message from app' })
+      return
+    }
+    try {
+      if (typeof msg.event === 'string') {
+        onHostEvent?.(msg)
+        return
+      }
+      const method = workerMethods[msg.method]
+      if (!method) throw new Error(`Unknown method ${msg.method}`)
+      emitMessage({ id: msg.id, result: (await method(msg.params || {})) ?? null })
+    } catch (err) {
+      emitMessage({ id: msg.id, error: err?.message || String(err) })
+    }
+  }
+
+  function drainLines() {
+    for (let i = b4a.indexOf(pending, 10); i !== -1; i = b4a.indexOf(pending, 10)) {
+      const line = b4a.toString(pending.subarray(0, i))
+      pending = pending.subarray(i + 1)
+      if (line) handleJsonLine(line)
+    }
+  }
+
+  function startHrpc(initialBytes) {
+    mode = 'hrpc'
+    hrpcPipe = new Duplex({
+      write(chunk, cb) {
+        if (channel.destroyed) return cb(null)
+        if (channel.write(chunk)) return cb(null)
+        const done = () => {
+          channel.removeListener('drain', done)
+          channel.removeListener('close', done)
+          channel.removeListener('error', done)
+          cb(null)
+        }
+        channel.once('drain', done)
+        channel.once('close', done)
+        channel.once('error', done)
+      },
+      final(cb) {
+        channel.end()
+        cb(null)
+      }
+    })
+    hrpcServer = attachHrpcServer(hrpcPipe, handlers)
+    flushPendingEvents()
+    if (initialBytes.byteLength > 0) hrpcPipe.push(initialBytes)
+  }
+
+  channel.on('data', (chunk) => {
+    const buf = typeof chunk === 'string' ? b4a.from(chunk) : chunk
+    if (mode === 'hrpc') {
+      hrpcPipe.push(buf)
+      return
+    }
+    pending = b4a.concat([pending, buf])
+    if (mode === null) {
+      if (pending.byteLength < 4) return
+      if (isBinaryRpcHeader(pending)) {
+        const initial = pending
+        pending = b4a.alloc(0)
+        startHrpc(initial)
+        return
+      }
+      mode = 'ndjson'
+      flushPendingEvents()
+    }
+    drainLines()
+  })
+
+  channel.on('end', () => {
+    if (hrpcPipe) hrpcPipe.push(null)
+  })
+
+  channel.on('close', () => {
+    if (hrpcPipe && !hrpcPipe.destroyed) hrpcPipe.destroy()
+  })
+
+  function send(msg) {
+    if (mode === null) {
+      if (pendingEvents.length < 64) pendingEvents.push(msg)
+      return
+    }
+    emitMessage(msg)
+  }
+
+  return { send, getMode: () => mode }
+}

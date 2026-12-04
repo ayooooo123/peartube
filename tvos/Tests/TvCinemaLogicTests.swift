@@ -220,4 +220,105 @@ final class TvCinemaLogicTests: XCTestCase {
         XCTAssertEqual(nextEp.first?.positionMs, 0)
         XCTAssertEqual(nextEp.first?.durationMs, 0)
     }
+
+    func testSessionShuffleDeterminismSeedVarianceAndPaginationStability() {
+        let empty: [TvCatalogItem] = []
+        XCTAssertEqual(TvShelfLogic.shuffleForSession(empty, sessionSeed: 99, scopeKey: "home:p0"), [])
+
+        let single = [TvCatalogItem(id: "tt1", imdbId: "tt0000001", type: "movie", title: "Single")]
+        XCTAssertEqual(TvShelfLogic.shuffleForSession(single, sessionSeed: 99, scopeKey: "home:p0"), single)
+
+        let items = (1...20).map { i in
+            TvCatalogItem(id: "id\(i)", imdbId: String(format: "tt%07d", i), type: "movie", title: "Film \(i)")
+        }
+
+        let run1 = TvShelfLogic.shuffleForSession(items, sessionSeed: 0x1122_3344_5566_7788, scopeKey: "home_trending_movies:p0")
+        let run2 = TvShelfLogic.shuffleForSession(items, sessionSeed: 0x1122_3344_5566_7788, scopeKey: "home_trending_movies:p0")
+        XCTAssertEqual(run1, run2)
+        XCTAssertEqual(Set(run1.map(\.imdbId)), Set(items.map(\.imdbId)))
+        XCTAssertNotEqual(run1.map(\.imdbId), items.map(\.imdbId))
+
+        let otherSeed = TvShelfLogic.shuffleForSession(items, sessionSeed: 0x8877_6655_4433_2211, scopeKey: "home_trending_movies:p0")
+        XCTAssertNotEqual(run1.map(\.imdbId), otherSeed.map(\.imdbId))
+
+        let otherScope = TvShelfLogic.shuffleForSession(items, sessionSeed: 0x1122_3344_5566_7788, scopeKey: "home_scifi_movies:p0")
+        XCTAssertNotEqual(run1.map(\.imdbId), otherScope.map(\.imdbId))
+
+        let page1 = Array(run1.prefix(10))
+        let page2 = (11...25).map { i in
+            TvCatalogItem(id: "id\(i)", imdbId: String(format: "tt%07d", i), type: "movie", title: "Film \(i)")
+        }
+        let shuffledPage2 = TvShelfLogic.shuffleForSession(page2, sessionSeed: 0x1122_3344_5566_7788, scopeKey: "home_trending_movies:skip:20")
+        let merged = TvShelfLogic.mergePageItems(existing: page1, incoming: shuffledPage2)
+        XCTAssertEqual(Array(merged.prefix(page1.count)), page1)
+        XCTAssertEqual(merged.count, Set(merged.map(TvShelfLogic.normalizedKey)).count)
+    }
+
+    func testTvSimilarTitlesQuerySpecsAndRanking() {
+        XCTAssertEqual(TvSimilarTitlesLogic.canonicalGenre(for: "Science Fiction"), "Sci-Fi")
+        XCTAssertEqual(TvSimilarTitlesLogic.canonicalGenre(for: "Romance"), "Romance")
+        XCTAssertEqual(TvSimilarTitlesLogic.canonicalGenre(for: "Western"), "Western")
+
+        let twoGenres = TvSimilarTitlesLogic.buildQuerySpecs(mediaType: "series", genres: ["Crime", "Drama", "Thriller"])
+        XCTAssertEqual(twoGenres, [
+            TvSimilarTitlesLogic.SimilarQuerySpec(type: "series", list: "top", genre: "Crime"),
+            TvSimilarTitlesLogic.SimilarQuerySpec(type: "series", list: "imdbRating", genre: "Crime"),
+            TvSimilarTitlesLogic.SimilarQuerySpec(type: "series", list: "top", genre: "Drama")
+        ])
+
+        let oneGenre = TvSimilarTitlesLogic.buildQuerySpecs(mediaType: "movie", genres: ["Horror"])
+        XCTAssertEqual(oneGenre, [
+            TvSimilarTitlesLogic.SimilarQuerySpec(type: "movie", list: "top", genre: "Horror"),
+            TvSimilarTitlesLogic.SimilarQuerySpec(type: "movie", list: "imdbRating", genre: "Horror")
+        ])
+
+        let noGenres = TvSimilarTitlesLogic.buildQuerySpecs(mediaType: "movie", genres: [])
+        XCTAssertEqual(noGenres, [
+            TvSimilarTitlesLogic.SimilarQuerySpec(type: "movie", list: "top", genre: ""),
+            TvSimilarTitlesLogic.SimilarQuerySpec(type: "movie", list: "imdbRating", genre: "")
+        ])
+
+        let selfByImdb = TvCatalogItem(id: "1", imdbId: "TT0903747", type: "series", title: "Breaking Bad Copy", year: 2008, rating: "9.5", genres: ["Crime", "Drama"])
+        let selfByTitle = TvCatalogItem(id: "2", imdbId: "tt9999998", type: "series", title: " breaking bad ", year: 2008, rating: "9.5", genres: ["Crime", "Drama"])
+        let bestMatch = TvCatalogItem(id: "3", imdbId: "tt3032476", type: "series", title: "Better Call Saul", year: 2015, rating: "9.0", genres: ["Crime", "Drama"])
+        let bestMatchDup = TvCatalogItem(id: "4", imdbId: "imdb:tt3032476", type: "series", title: "Better Call Saul Dup", year: 2015, rating: "9.0", genres: ["Crime", "Drama"])
+        let mediumMatch = TvCatalogItem(id: "5", imdbId: "tt0306414", type: "series", title: "The Wire", year: 2002, rating: "9.3", genres: ["Crime", "Thriller"])
+        let weakMatch = TvCatalogItem(id: "6", imdbId: "tt0098904", type: "series", title: "Sitcom", year: 1989, rating: "6.0", genres: ["Comedy"])
+
+        let ranked1 = TvSimilarTitlesLogic.rankSimilar(
+            targetImdbId: "imdb:tt0903747",
+            targetTitle: "Breaking Bad",
+            targetType: "series",
+            targetGenres: ["Crime", "Drama"],
+            targetYear: 2008,
+            candidates: [weakMatch, selfByImdb, selfByTitle, mediumMatch, bestMatch, bestMatchDup],
+            sessionSeed: 0x0bad_f00d_cafe_babe,
+            limit: 18
+        )
+        let ranked2 = TvSimilarTitlesLogic.rankSimilar(
+            targetImdbId: "imdb:tt0903747",
+            targetTitle: "Breaking Bad",
+            targetType: "series",
+            targetGenres: ["Crime", "Drama"],
+            targetYear: 2008,
+            candidates: [weakMatch, selfByImdb, selfByTitle, mediumMatch, bestMatch, bestMatchDup],
+            sessionSeed: 0x0bad_f00d_cafe_babe,
+            limit: 18
+        )
+
+        XCTAssertEqual(ranked1, ranked2)
+        XCTAssertEqual(ranked1.map(\.imdbId), ["tt3032476", "tt0306414", "tt0098904"])
+
+        let limited = TvSimilarTitlesLogic.rankSimilar(
+            targetImdbId: "tt0903747",
+            targetTitle: "Breaking Bad",
+            targetType: "series",
+            targetGenres: ["Crime", "Drama"],
+            targetYear: 2008,
+            candidates: [weakMatch, mediumMatch, bestMatch],
+            sessionSeed: 0x0bad_f00d_cafe_babe,
+            limit: 2
+        )
+        XCTAssertEqual(limited.map(\.imdbId), ["tt3032476", "tt0306414"])
+    }
 }

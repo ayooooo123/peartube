@@ -19,13 +19,17 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.AtomicFile
 import androidx.fragment.app.FragmentActivity
+import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.BecauseYouWatchedLogic
 import com.peartube.shared.CatalogShelf
 import com.peartube.shared.CatalogShelfLogic
 import com.peartube.shared.CatalogShelfSpec
+import com.peartube.shared.MediaOpenReq
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
+import com.peartube.shared.SimilarTitlesLogic
 import com.peartube.shared.formatBytes
+import com.peartube.shared.isP2PMediaTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -1075,6 +1079,8 @@ class AppModel(private val app: Application) {
     private var castReconnectJob: Job? = null
     private var castReconnectUntilMs: Long = 0L
     private val castReconnectWindowMs = 5 * 60_000L
+    private var pauseOnLoadUntilMs: Long = 0L
+    private var pauseOnLoadSent: Boolean = false
     private var workerSuspended: Boolean = false
     val showTvsDialog = MutableStateFlow(false)
     val showAddSheet = MutableStateFlow(false)
@@ -1082,6 +1088,19 @@ class AppModel(private val app: Application) {
     val peekTarget = MutableStateFlow<PeekTarget?>(null)
     val trackMenuTarget = MutableStateFlow<TrackMenuTarget?>(null)
     val cinemaDetailItem = MutableStateFlow<CinemaDiscoverItem?>(null)
+    private val cinemaDetailStack = ArrayDeque<CinemaDiscoverItem>()
+    val catalogSessionSeed: Long = Random.nextLong()
+    private data class SimilarCacheEntry(
+        val genreKey: String,
+        val items: List<CatalogBrowseItem>,
+    )
+    private val similarCacheLock = Any()
+    private val similarTitlesCache = object : LinkedHashMap<String, SimilarCacheEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SimilarCacheEntry>?): Boolean = size > 64
+    }
+    private val similarBrowseCache = object : LinkedHashMap<SimilarTitlesLogic.SimilarQuerySpec, List<CatalogBrowseItem>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SimilarTitlesLogic.SimilarQuerySpec, List<CatalogBrowseItem>>?): Boolean = size > 64
+    }
     val showTonightsPick = MutableStateFlow(false)
     val addSheet = MutableStateFlow(AddSheetState())
 
@@ -1834,6 +1853,7 @@ class AppModel(private val app: Application) {
         }
         currentRoom.value = resolvedRoom
         showMusicPlayer.value = false
+        cinemaDetailItem.value = null
         saveUiPrefs(room = resolvedRoom)
         if (focusSearch || resolvedRoom == Room.Search) searchAutoFocus.value = true
         navStack.value = listOf(Screen.Main)
@@ -1882,6 +1902,7 @@ class AppModel(private val app: Application) {
         searchScope.value = if (term.trim().startsWith("@")) SearchScope.Creators else SearchScope.Top
         currentRoom.value = Room.Search
         showMusicPlayer.value = false
+        cinemaDetailItem.value = null
         saveUiPrefs(room = Room.Search)
         navStack.value = listOf(Screen.Main)
         if (askRelays && term.trim().length >= 2) {
@@ -1900,6 +1921,7 @@ class AppModel(private val app: Application) {
         }
         previewPlayer.stop()
         showMusicPlayer.value = false
+        cinemaDetailItem.value = null
         val stack = navStack.value
         if (stack.lastOrNull() == next) return
         navStack.value = stack + next
@@ -1915,6 +1937,7 @@ class AppModel(private val app: Application) {
             return
         }
         showMusicPlayer.value = false
+        cinemaDetailItem.value = null
         val stack = navStack.value
         navStack.value = if (stack.size <= 1) listOf(Screen.Main, next) else stack.dropLast(1) + next
     }
@@ -1932,6 +1955,7 @@ class AppModel(private val app: Application) {
     fun goHome() {
         previewPlayer.stop()
         showMusicPlayer.value = false
+        cinemaDetailItem.value = null
         navStack.value = listOf(Screen.Main)
     }
 
@@ -2242,7 +2266,10 @@ class AppModel(private val app: Application) {
             }
             liveMatch = findLiveCatalogEntry(entry)
         }
-        if (liveMatch != null && liveMatch.streamUrl.isNotBlank()) {
+        val canStreamViaIpc = liveMatch != null &&
+            ActiveEngineBridge.current()?.isBinaryRpc == true &&
+            isP2PMediaTarget(liveMatch.key, liveMatch.streamUrl, liveMatch.locked, liveMatch.sourceKind)
+        if (liveMatch != null && (liveMatch.streamUrl.isNotBlank() || canStreamViaIpc)) {
             if (!isSaved(liveMatch)) {
                 val target = liveMatch
                 scope.launch {
@@ -4393,8 +4420,9 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun castToChromecast(device: ChromecastDevice) {
-        val target = pendingCast.value ?: activeVideo.value?.let { v ->
+    private fun activePlaybackCastTarget(): PendingCast? {
+        val vid = activeVideo.value
+        if (vid != null && videoMode.value != VideoDisplayMode.Closed) {
             val ext = activeExternalPlayback.value
             val inferredTarget = ext?.takeIf { it.hasSearchTarget }?.let {
                 ExternalCastTarget(
@@ -4407,11 +4435,24 @@ class AppModel(private val app: Application) {
                     episode = it.episode,
                 )
             }
-            pendingCastForEntry(v.entry, v.startPositionMs ?: 0L).copy(
+            val livePosMs = videoPositionMs.value.takeIf { it > 0L } ?: (vid.startPositionMs ?: 0L)
+            return pendingCastForEntry(vid.entry, livePosMs).copy(
                 externalTarget = inferredTarget,
                 watchQualities = ext?.qualityVariants?.map { it.first }.orEmpty(),
             )
         }
+        val ms = musicState.value
+        val track = ms.currentTrack
+        if (track != null && (ms.playing || ms.buffering || showMusicPlayer.value)) {
+            val base = pendingCastForEntry(track.entry, ms.positionMs.coerceAtLeast(0L))
+            val label = track.title.ifBlank { base.title }
+            return base.copy(title = label)
+        }
+        return null
+    }
+
+    fun castToChromecast(device: ChromecastDevice) {
+        val target = pendingCast.value ?: activePlaybackCastTarget()
         if (target == null) {
             chromecastError.value = "Open a video or movie first, then pick a TV to cast it."
             return
@@ -4443,7 +4484,7 @@ class AppModel(private val app: Application) {
                         .put("name", device.name)
                         .put("title", title.ifBlank { "PearTube" })
                         .put("currentTime", startMs.coerceAtLeast(0L) / 1000.0)
-                        .put("autoplay", true)
+                        .put("autoplay", false)
                         .put("autoTranscode", false)
                     if (mediaUrl.isNotBlank()) {
                         payload.put("url", toAbs(mediaUrl))
@@ -4460,7 +4501,10 @@ class AppModel(private val app: Application) {
                 fun onCastSuccess(st: ChromecastStatus, labelSuffix: String = "") {
                     chromecastStatus.value = st
                     pendingCast.value = null
-                    showTvsDialog.value = false
+                    showMusicPlayer.value = false
+                    showTvsDialog.value = true
+                    if (activeVideo.value != null || screen.value is Screen.Play) closeVideo()
+                    if (musicState.value.playing || musicState.value.buffering) music.pause()
                     val baseMsg = if (st.passthrough) {
                         "Casting directly to ${device.name}"
                     } else {
@@ -4717,7 +4761,7 @@ class AppModel(private val app: Application) {
 
     fun selectCastReceiver(receiver: CastReceiver) {
         selectedCastReceiver.value = receiver
-        val pending = pendingCast.value
+        val pending = pendingCast.value ?: activePlaybackCastTarget()
         if (pending != null) {
             if (pending.streamUrl.isBlank() && pending.entryKey.isBlank() &&
                 (pending.externalCandidate != null || pending.externalTarget != null)
@@ -5331,6 +5375,20 @@ class AppModel(private val app: Application) {
                 scheduleCastReconnect(targetId)
             }
         }
+        if (pauseOnLoadUntilMs > 0L) {
+            val now = System.currentTimeMillis()
+            if (now > pauseOnLoadUntilMs || session == null) {
+                pauseOnLoadUntilMs = 0L
+            } else if (session.state.playing && !pauseOnLoadSent) {
+                pauseOnLoadSent = true
+                pauseOnLoadUntilMs = 0L
+                scope.launch {
+                    runCatching { worker.castControl(JSONObject().put("action", "pause")) }
+                        .getOrNull()
+                        ?.let { handleCastStatusUpdate(it) }
+                }
+            }
+        }
         applyBackgroundPolicy()
     }
 
@@ -5704,11 +5762,20 @@ class AppModel(private val app: Application) {
                     id = id,
                     size = size,
                 )
+                pauseOnLoadUntilMs = System.currentTimeMillis() + 6_000L
+                pauseOnLoadSent = false
                 result.receivers.firstOrNull { it.id == receiverId }?.let { selectedCastReceiver.value = it }
                 handleCastStatusUpdate(result)
                 pendingCast.value = null
-                showTvsDialog.value = false
+                showMusicPlayer.value = false
+                showTvsDialog.value = true
                 if (activeVideo.value != null || screen.value is Screen.Play) closeVideo()
+                if (musicState.value.playing || musicState.value.buffering) music.pause()
+                if (!pauseOnLoadSent) {
+                    runCatching { worker.castControl(JSONObject().put("action", "pause")) }
+                        .getOrNull()
+                        ?.let { handleCastStatusUpdate(it) }
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -5722,6 +5789,11 @@ class AppModel(private val app: Application) {
     }
 
     fun sendCastControl(params: JSONObject) {
+        val action = params.optString("action")
+        if (action == "play" || action == "togglePlay") {
+            pauseOnLoadUntilMs = 0L
+            pauseOnLoadSent = false
+        }
         scope.launch {
             val first = runCatching { worker.castControl(params) }
             if (first.isSuccess) {
@@ -5746,6 +5818,8 @@ class AppModel(private val app: Application) {
     }
 
     fun stopCasting() {
+        pauseOnLoadUntilMs = 0L
+        pauseOnLoadSent = false
         selectedCastReceiver.value = null
         clearStickyCast()
         applyBackgroundPolicy()
@@ -5758,6 +5832,8 @@ class AppModel(private val app: Application) {
     }
 
     fun detachCasting() {
+        pauseOnLoadUntilMs = 0L
+        pauseOnLoadSent = false
         selectedCastReceiver.value = null
         clearStickyCast()
         applyBackgroundPolicy()
@@ -5827,7 +5903,9 @@ class AppModel(private val app: Application) {
     fun downloadEntry(entry: Entry, nameOverride: String? = null) {
         if (downloadJobs.containsKey(entry.key)) return
         val url = entry.downloadUrl ?: entry.streamUrl
-        if (url.isBlank()) {
+        val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+        val useIpc = bridge != null && isP2PMediaTarget(entry.key, url, entry.locked, entry.sourceKind)
+        if (!useIpc && url.isBlank()) {
             error.value = "This file has no local stream URL yet"
             return
         }
@@ -5837,8 +5915,66 @@ class AppModel(private val app: Application) {
         val job = scope.launch(Dispatchers.IO) {
             var itemUri: Uri? = null
             var conn: HttpURLConnection? = null
+            var mediaHandle: Long? = null
             try {
                 runCatching { worker.warm(entry.key) }
+                val ipcBridge = if (useIpc) bridge else null
+                if (ipcBridge != null) {
+                    val opened = ipcBridge.mediaOpen(MediaOpenReq(kind = "p2p", key = entry.key, purpose = "download"))
+                    mediaHandle = opened.handle
+                    val expectedTotal = if (opened.size > 0L) opened.size else entry.size
+                    val ext = opened.ext.takeIf { it.isNotBlank() }?.let { if (it.startsWith(".")) it else ".$it" } ?: ".mkv"
+                    val mime = opened.mime.ifBlank { "application/octet-stream" }
+                    val cleanBase = (if (nameOverride.isNullOrBlank() && opened.suggestedFilename.isNotBlank()) opened.suggestedFilename else rawTitle)
+                        .replace(Regex("[/\\\\:*?\"<>|\\x00-\\x1f]+"), " ")
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                        .take(160)
+                        .ifEmpty { "PearTube File" }
+                    val fileName = if (cleanBase.contains('.')) cleanBase else "$cleanBase$ext"
+
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val resolver = app.contentResolver
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: error("Cannot create file in Downloads")
+                    itemUri = uri
+                    var written = 0L
+                    var lastTick = 0L
+                    val readLen = if (expectedTotal > 0L) expectedTotal else 0L
+                    val stream = ipcBridge.mediaRead(opened.handle, 0L, readLen)
+                    try {
+                        resolver.openOutputStream(uri)?.use { out ->
+                            while (true) {
+                                ensureActive()
+                                val chunk = stream.next() ?: break
+                                if (chunk.isEmpty()) continue
+                                out.write(chunk)
+                                written += chunk.size
+                                val now = System.currentTimeMillis()
+                                if (now - lastTick >= 200L) {
+                                    lastTick = now
+                                    downloads.value = downloads.value + (entry.key to DownloadProgress(written, expectedTotal))
+                                }
+                            }
+                            out.flush()
+                        } ?: error("Cannot open Downloads output stream")
+                    } catch (e: Exception) {
+                        stream.cancel()
+                        throw e
+                    }
+                    if (expectedTotal > 0L && written != expectedTotal) {
+                        error("Incomplete download ($written of $expectedTotal bytes)")
+                    }
+                    resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                    itemUri = null
+                    notice.value = "Saved $fileName to Downloads"
+                    return@launch
+                }
                 conn = (URL(url).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 15_000
                     readTimeout = 45_000
@@ -5894,6 +6030,11 @@ class AppModel(private val app: Application) {
                 itemUri?.let { runCatching { app.contentResolver.delete(it, null, null) } }
                 error.value = "Download failed: ${e.message ?: e}"
             } finally {
+                mediaHandle?.let { h ->
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        runCatching { bridge?.mediaClose(h) }
+                    }
+                }
                 runCatching { conn?.disconnect() }
                 downloadJobs.remove(entry.key)
                 downloads.value = downloads.value - entry.key
@@ -8088,7 +8229,19 @@ class AppModel(private val app: Application) {
         cinemaDiscoverError.value = null
         cinemaDiscoverJob = scope.launch {
             try {
-                val data = ExternalDiscoveryApi.discoverCinema(normGenre)
+                val rawData = ExternalDiscoveryApi.discoverCinema(normGenre)
+                val data = rawData.copy(
+                    movies = CatalogShelfLogic.shuffleForSession(
+                        rawData.movies,
+                        catalogSessionSeed,
+                        "cinema_discover:movie:$normGenre",
+                    ),
+                    series = CatalogShelfLogic.shuffleForSession(
+                        rawData.series,
+                        catalogSessionSeed,
+                        "cinema_discover:series:$normGenre",
+                    ),
+                )
                 if (data.movies.isNotEmpty() || data.series.isNotEmpty()) {
                     cinemaDiscoverCache[normGenre] = data
                 }
@@ -9176,11 +9329,108 @@ class AppModel(private val app: Application) {
 
     fun openCinemaDetail(item: CinemaDiscoverItem) {
         peekTarget.value = null
-        cinemaDetailItem.value = item
+        val cleanImdb = BecauseYouWatchedLogic.normalizeImdbId(item.imdbId)
+        synchronized(cinemaDetailStack) {
+            val top = cinemaDetailStack.lastOrNull()
+            val topImdb = top?.let { BecauseYouWatchedLogic.normalizeImdbId(it.imdbId) }.orEmpty()
+            val isDuplicate = top != null && (
+                (cleanImdb.isNotEmpty() && topImdb == cleanImdb) ||
+                    (cleanImdb.isEmpty() && top.imdbId == item.imdbId && top.title == item.title)
+                )
+            if (isDuplicate) {
+                cinemaDetailStack[cinemaDetailStack.lastIndex] = item
+            } else {
+                cinemaDetailStack.addLast(item)
+                while (cinemaDetailStack.size > 24) {
+                    cinemaDetailStack.removeFirst()
+                }
+            }
+            cinemaDetailItem.value = cinemaDetailStack.lastOrNull()
+        }
     }
 
     fun closeCinemaDetail() {
-        cinemaDetailItem.value = null
+        synchronized(cinemaDetailStack) {
+            if (cinemaDetailStack.isNotEmpty()) {
+                cinemaDetailStack.removeLast()
+            }
+            cinemaDetailItem.value = cinemaDetailStack.lastOrNull()
+        }
+    }
+
+    fun clearCinemaDetailStack() {
+        synchronized(cinemaDetailStack) {
+            cinemaDetailStack.clear()
+            cinemaDetailItem.value = null
+        }
+    }
+
+    suspend fun loadSimilarTitles(
+        imdbId: String,
+        mediaType: String,
+        title: String,
+        genres: List<String>,
+        year: Int?,
+    ): List<CatalogBrowseItem> {
+        if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) return emptyList()
+        val normType = if (mediaType.trim().equals("series", ignoreCase = true)) "series" else "movie"
+        val normImdb = BecauseYouWatchedLogic.normalizeImdbId(imdbId)
+        val normTitle = title.trim().lowercase(Locale.ROOT)
+        if (normImdb.isEmpty() && normTitle.isEmpty()) return emptyList()
+        val cacheKey = "$normType:${normImdb.ifEmpty { "title:$normTitle" }}"
+        val genreKey = genres.mapNotNull { SimilarTitlesLogic.normalizeGenre(it) }
+            .distinct()
+            .take(2)
+            .joinToString("|")
+        synchronized(similarCacheLock) {
+            val cached = similarTitlesCache[cacheKey]
+            if (cached != null && (cached.genreKey == genreKey || (genreKey.isEmpty() && cached.items.isNotEmpty()))) {
+                return cached.items
+            }
+        }
+        val specs = SimilarTitlesLogic.buildQuerySpecs(normType, genres)
+        return try {
+            val candidates = coroutineScope {
+                specs.map { spec ->
+                    async {
+                        val cachedPage = synchronized(similarCacheLock) { similarBrowseCache[spec] }
+                        if (cachedPage != null) {
+                            cachedPage
+                        } else {
+                            val items = loopbackApi.browseCatalog(
+                                type = spec.type,
+                                list = spec.list,
+                                genre = spec.genre,
+                            ).getOrNull()?.items.orEmpty()
+                            if (items.isNotEmpty()) {
+                                synchronized(similarCacheLock) { similarBrowseCache[spec] = items }
+                            }
+                            items
+                        }
+                    }
+                }.flatMap { it.await() }
+            }
+            val ranked = withContext(Dispatchers.Default) {
+                SimilarTitlesLogic.rankSimilar(
+                    targetImdbId = normImdb.ifEmpty { imdbId },
+                    targetTitle = title,
+                    targetType = normType,
+                    targetGenres = genres,
+                    targetYear = year,
+                    candidates = candidates,
+                    sessionSeed = catalogSessionSeed,
+                )
+            }
+            if (ranked.isNotEmpty()) {
+                synchronized(similarCacheLock) {
+                    similarTitlesCache[cacheKey] = SimilarCacheEntry(genreKey = genreKey, items = ranked)
+                }
+            }
+            ranked
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            emptyList()
+        }
     }
 
     fun castAnyTitle(
@@ -10430,13 +10680,14 @@ class AppModel(private val app: Application) {
                 }.map { it.await() }
                 for ((spec, items) in fetched) {
                     if (items.isNotEmpty()) {
+                        val shuffled = CatalogShelfLogic.shuffleForSession(items, catalogSessionSeed, "${spec.id}:p0")
                         rawById[spec.id] = CatalogShelf(
                             id = spec.id,
                             title = spec.title,
                             type = spec.type,
                             list = spec.list,
                             genre = spec.genre,
-                            items = items,
+                            items = shuffled,
                             hasMore = items.size >= 15,
                             nextSkip = items.size,
                         )
@@ -10514,13 +10765,14 @@ class AppModel(private val app: Application) {
                 }.map { it.await() }
                 for ((spec, items) in fetched) {
                     if (items.isNotEmpty()) {
+                        val shuffled = CatalogShelfLogic.shuffleForSession(items, catalogSessionSeed, "${spec.id}:p0")
                         rawById[spec.id] = CatalogShelf(
                             id = spec.id,
                             title = spec.title,
                             type = spec.type,
                             list = spec.list,
                             genre = spec.genre,
-                            items = items,
+                            items = shuffled,
                             hasMore = items.size >= 15,
                             nextSkip = items.size,
                         )
@@ -10591,7 +10843,12 @@ class AppModel(private val app: Application) {
             }
             res.onSuccess { page ->
                 val merged = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(latestShelf.items, page.items, globalExcludedIds = siblingIds)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "${shelf.id}:skip:${latestShelf.nextSkip}",
+                    )
+                    CatalogShelfLogic.mergePageItems(latestShelf.items, incoming, globalExcludedIds = siblingIds)
                 }
                 val gained = merged.size > latestShelf.items.size
                 flow.value = latestList.toMutableList().also {
@@ -10656,7 +10913,12 @@ class AppModel(private val app: Application) {
             if (_watchCatalogGenre.value != cleanGenre || watchCatalogGridType != normType) return@launch
             res.onSuccess { page ->
                 val deduped = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(emptyList(), page.items)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "genre:$normType:$cleanGenre:skip:0",
+                    )
+                    CatalogShelfLogic.mergePageItems(emptyList(), incoming)
                 }
                 _watchCatalogGridItems.value = deduped
                 watchCatalogGridNextSkip = page.items.size
@@ -10695,7 +10957,12 @@ class AppModel(private val app: Application) {
             res.onSuccess { page ->
                 val latest = _watchCatalogGridItems.value
                 val merged = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(latest, page.items)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "genre:$normType:$curGenre:skip:$skip",
+                    )
+                    CatalogShelfLogic.mergePageItems(latest, incoming)
                 }
                 val gained = merged.size > latest.size
                 _watchCatalogGridItems.value = merged
@@ -10798,7 +11065,12 @@ class AppModel(private val app: Application) {
             if (latest.shelfId != shelfId || latest.list != list) return@launch
             res.onSuccess { page ->
                 val merged = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(seeded, page.items, globalExcludedIds = excluded)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "browse:$shelfId:$list:skip:0",
+                    )
+                    CatalogShelfLogic.mergePageItems(seeded, incoming, globalExcludedIds = excluded)
                 }
                 _catalogShelfBrowse.value = latest.copy(
                     items = merged,
@@ -10844,7 +11116,12 @@ class AppModel(private val app: Application) {
             if (latest.shelfId != cur.shelfId || latest.list != cur.list) return@launch
             res.onSuccess { page ->
                 val merged = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(latest.items, page.items, globalExcludedIds = excluded)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "browse:${cur.shelfId}:${cur.list}:skip:${cur.nextSkip}",
+                    )
+                    CatalogShelfLogic.mergePageItems(latest.items, incoming, globalExcludedIds = excluded)
                 }
                 val gained = merged.size > latest.items.size
                 _catalogShelfBrowse.value = latest.copy(

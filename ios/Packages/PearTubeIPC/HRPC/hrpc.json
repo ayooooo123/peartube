@@ -1,0 +1,101 @@
+{
+  "version": 1,
+  "schema": [
+    {
+      "id": 0,
+      "name": "@peartube-ipc/media-open",
+      "request": {
+        "name": "@peartube-ipc/media-open-req",
+        "stream": false
+      },
+      "response": {
+        "name": "@peartube-ipc/media-open-res",
+        "stream": false
+      },
+      "version": 1
+    },
+    {
+      "id": 1,
+      "name": "@peartube-ipc/media-read",
+      "request": {
+        "name": "@peartube-ipc/media-read-req",
+        "stream": false
+      },
+      "response": {
+        "name": "raw",
+        "stream": true
+      },
+      "version": 1
+    },
+    {
+      "id": 2,
+      "name": "@peartube-ipc/media-close",
+      "request": {
+        "name": "@peartube-ipc/media-close-req",
+        "stream": false
+      },
+      "response": {
+        "name": "@peartube-ipc/ok-res",
+        "stream": false
+      },
+      "version": 1
+    },
+    {
+      "id": 3,
+      "name": "@peartube-ipc/art-get",
+      "request": {
+        "name": "@peartube-ipc/art-get-req",
+        "stream": false
+      },
+      "response": {
+        "name": "@peartube-ipc/art-get-res",
+        "stream": false
+      },
+      "version": 1
+    },
+    {
+      "id": 4,
+      "name": "@peartube-ipc/control-call",
+      "request": {
+        "name": "@peartube-ipc/control-req",
+        "stream": false
+      },
+      "response": {
+        "name": "@peartube-ipc/control-res",
+        "stream": false
+      },
+      "version": 1
+    },
+    {
+      "id": 5,
+      "name": "@peartube-ipc/control-stream",
+      "request": {
+        "name": "@peartube-ipc/control-req",
+        "stream": false
+      },
+      "response": {
+        "name": "raw",
+        "stream": true
+      },
+      "version": 1
+    },
+    {
+      "id": 6,
+      "name": "@peartube-ipc/worker-event",
+      "request": {
+        "name": "@peartube-ipc/event-msg",
+        "send": true
+      },
+      "version": 1
+    },
+    {
+      "id": 7,
+      "name": "@peartube-ipc/host-event",
+      "request": {
+        "name": "@peartube-ipc/event-msg",
+        "send": true
+      },
+      "version": 1
+    }
+  ]
+}

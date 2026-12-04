@@ -1169,10 +1169,13 @@ struct ClipWideCard: View {
 struct TitleScreen: View {
     let tileKey: String
     @ObservedObject var model: AppModel
+    var onNavigate: (AppRoute) -> Void = { _ in }
     @State private var selectedSeason: Int?
     @State private var showProvenanceSheet = false
     @State private var blurUnwatchedSpoilers = false
     @State private var revealedEpisodeKeys: Set<String> = []
+    @State private var similarItems: [CatalogItem] = []
+    @State private var similarLoading = false
 
     private var tile: LibraryTile? { model.catalog.tile(forKey: tileKey) }
 
@@ -1201,7 +1204,19 @@ struct TitleScreen: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 28)
+                    .padding(.bottom, (tile.kind == .movie || tile.kind == .show) && !model.settings.privateRouting ? 8 : 28)
+
+                    if (tile.kind == .movie || tile.kind == .show) && !model.settings.privateRouting {
+                        SimilarTitlesShelfView(
+                            isSeries: tile.kind == .show,
+                            items: similarItems,
+                            loading: similarLoading,
+                            model: model,
+                            horizontalPadding: 16,
+                            onNavigate: onNavigate
+                        )
+                        .padding(.bottom, 28)
+                    }
                 }
             } else {
                 Text("This title is no longer in your library.")
@@ -1214,10 +1229,51 @@ struct TitleScreen: View {
         .navigationTitle(tile?.title ?? "Title")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
+        .task(id: "\(tileKey)|\(model.settings.privateRouting)") {
+            await loadSimilarIfNeeded()
+        }
         .sheet(isPresented: $showProvenanceSheet) {
             if let tile {
                 ProvenanceDetailSheet(title: "Source & Availability", rows: provenanceRows(for: tile))
             }
+        }
+    }
+
+    private func loadSimilarIfNeeded() async {
+        guard !model.settings.privateRouting,
+              let tile,
+              tile.kind == .movie || tile.kind == .show else {
+            similarItems = []
+            similarLoading = false
+            return
+        }
+        guard let imdbId = resolvedIMDbID(for: tile), !imdbId.isEmpty else {
+            similarItems = []
+            similarLoading = false
+            return
+        }
+        let mediaType = tile.kind == .show ? "series" : "movie"
+        similarLoading = true
+        var genres: [String] = []
+        var year: Int? = tile.year.flatMap { Int($0.prefix(4)) }
+        if let cached = model.cachedCatalogItem(forImdbId: imdbId) {
+            genres = cached.genres
+            if year == nil { year = cached.year }
+        }
+        if genres.isEmpty, let detail = try? await model.loadCatalogTitleDetail(imdbId: imdbId, type: mediaType) {
+            genres = detail.genres
+            if year == nil { year = detail.year }
+        }
+        let loaded = await model.loadSimilarTitles(
+            imdbId: imdbId,
+            mediaType: mediaType,
+            title: tile.title,
+            genres: genres,
+            year: year
+        )
+        if !Task.isCancelled {
+            similarItems = loaded
+            similarLoading = false
         }
     }
 

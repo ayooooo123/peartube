@@ -74,10 +74,12 @@ pub async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'sta
     rx.await.map_err(|_| "Local API request cancelled".to_string())
 }
 
-/// Minimal HTTP/1.1 JSON client talking to the peer's loopback server (`http://127.0.0.1:<port>`).
+/// Client talking to the local peer engine over HRPC (`local_ipc`) or an explicit
+/// HTTP base URL (`new`, used by mock-server tests and remote relays).
 #[derive(Clone, Debug)]
 pub struct ApiClient {
     base_url: String,
+    use_ipc: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -90,7 +92,21 @@ pub struct HttpResponse {
 impl ApiClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         let trimmed = base_url.into().trim_end_matches('/').to_string();
-        ApiClient { base_url: trimmed }
+        ApiClient {
+            base_url: trimmed,
+            use_ipc: false,
+        }
+    }
+
+    /// Creates a local peer API client that routes `/v1/*` JSON commands, streaming
+    /// source search, and binary artwork/thumbnails directly over `Worker` HRPC
+    /// instead of opening loopback TCP sockets.
+    pub fn local_ipc(base_url: impl Into<String>) -> Self {
+        let trimmed = base_url.into().trim_end_matches('/').to_string();
+        ApiClient {
+            base_url: trimmed,
+            use_ipc: true,
+        }
     }
 
     /// Resolves a relative API path (such as `/v1/external/stream/<token>`) against `base_url`.
@@ -127,6 +143,11 @@ impl ApiClient {
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, String> {
+        if self.use_ipc
+            && let Some(res) = try_dispatch_hrpc(method, path, body)
+        {
+            return res;
+        }
         let resp = self.request_raw(method, path, body, timeout, "application/json")?;
         parse_json_response(&resp)
     }
@@ -200,6 +221,11 @@ impl ApiClient {
     }
 
     pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        if self.use_ipc
+            && let Some(res) = try_fetch_art_hrpc(path)
+        {
+            return res;
+        }
         let resp = self.request_raw("GET", path, None, DEFAULT_TIMEOUT, "*/*")?;
         if (200..300).contains(&resp.status) {
             Ok(resp.body)
@@ -262,6 +288,18 @@ impl ApiClient {
         label: &str,
         timeout: Duration,
     ) -> Result<Option<T>, String> {
+        if self.use_ipc
+            && let Some(res) = try_dispatch_hrpc("GET", path, None)
+        {
+            return match res {
+                Ok(val) if val.is_null() => Ok(None),
+                Ok(val) => serde_json::from_value(val)
+                    .map(Some)
+                    .map_err(|e| format!("Parse {label}: {e}")),
+                Err(msg) if msg.contains("not found") || msg.contains("Not found") => Ok(None),
+                Err(msg) => Err(msg),
+            };
+        }
         let resp = self.request_raw("GET", path, None, timeout, "application/json")?;
         if resp.status == 404 || resp.status == 204 {
             return Ok(None);
@@ -824,7 +862,7 @@ pub fn fetch_discover_watch(
     quality: Option<&str>,
     audio_only: bool,
 ) -> Result<DiscoverWatchResult, String> {
-    ApiClient::new(api_url).watch_discover_video(url, source, quality, audio_only)
+    ApiClient::local_ipc(api_url).watch_discover_video(url, source, quality, audio_only)
 }
 
 pub fn fetch_discover_channel(
@@ -833,7 +871,7 @@ pub fn fetch_discover_channel(
     source: Option<&str>,
     creator_id: Option<&str>,
 ) -> Result<DiscoverChannelResult, String> {
-    ApiClient::new(api_url).get_discover_channel(url, source, creator_id)
+    ApiClient::local_ipc(api_url).get_discover_channel(url, source, creator_id)
 }
 
 pub fn fetch_discover_channel_page(
@@ -844,7 +882,196 @@ pub fn fetch_discover_channel_page(
     tab: Option<&str>,
     cursor: Option<&str>,
 ) -> Result<DiscoverChannelResult, String> {
-    ApiClient::new(api_url).get_discover_channel_page(url, source, creator_id, tab, cursor)
+    ApiClient::local_ipc(api_url).get_discover_channel_page(url, source, creator_id, tab, cursor)
+}
+
+fn parse_query_params(raw_query: &str) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(k);
+        let val = percent_decode(v);
+        if key == "refresh" {
+            map.insert(key, Value::Bool(val == "1" || val.eq_ignore_ascii_case("true")));
+        } else if matches!(key.as_str(), "limit" | "skip")
+            && let Ok(n) = val.parse::<u64>()
+        {
+            map.insert(key, Value::Number(n.into()));
+        } else {
+            map.insert(key, Value::String(val));
+        }
+    }
+    map
+}
+
+fn map_route_to_hrpc(method: &str, raw_path: &str, body: Option<&Value>) -> Option<(&'static str, Value)> {
+    let (path, query_str) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+    let payload = body.cloned().unwrap_or_else(|| json!({}));
+
+    match (method, path) {
+        ("GET", "/v1/settings") => return Some(("settings.get", json!({}))),
+        ("PUT", "/v1/settings") => return Some(("settings.update", payload)),
+        ("POST", "/v1/identify") => return Some(("identify", payload)),
+        ("POST", "/v1/acquire") => return Some(("acquire", payload)),
+        ("GET", "/v1/jobs") => return Some(("jobs.list", json!({}))),
+        ("POST", "/v1/jobs/resume") => return Some(("jobs.resume", json!({}))),
+        ("GET", "/v1/plugins") => return Some(("plugins.list", json!({}))),
+        ("POST", "/v1/mirror") => return Some(("mirror.run", payload)),
+        ("GET", "/v1/discover/creators") => return Some(("discover.creators.list", json!({}))),
+        ("POST", "/v1/discover/creators") => return Some(("discover.creators.add", payload)),
+        ("GET", "/v1/discover/feed") => {
+            return Some(("discover.feed", Value::Object(parse_query_params(query_str))));
+        }
+        ("POST", "/v1/discover/browse") => return Some(("discover.browse", payload)),
+        ("POST", "/v1/discover/watch") => return Some(("discover.watch", payload)),
+        ("POST", "/v1/discover/channel") => return Some(("discover.channel", payload)),
+        ("GET", "/v1/external/config") => return Some(("external.config.get", json!({}))),
+        ("PUT", "/v1/external/config") => return Some(("external.config.put", payload)),
+        ("POST", "/v1/external/test") => return Some(("external.test", payload)),
+        ("POST", "/v1/external/search") => return Some(("external.search", payload)),
+        ("POST", "/v1/external/resolve") => return Some(("external.resolve", payload)),
+        ("POST", "/v1/external/refresh") => return Some(("external.refresh", payload)),
+        ("POST", "/v1/external/play") => return Some(("external.play", payload)),
+        ("POST", "/v1/external/prewarm") => return Some(("external.prewarm", payload)),
+        ("POST", "/v1/external/save") => return Some(("external.save", payload)),
+        ("GET", "/v1/catalog/browse") => {
+            return Some(("catalog.browse", Value::Object(parse_query_params(query_str))));
+        }
+        ("GET", "/v1/meta/sources") => return Some(("meta.sources.list", json!({}))),
+        ("POST", "/v1/meta/sources") => return Some(("meta.sources.add", payload)),
+        ("GET", "/v1/meta/search") => {
+            return Some(("meta.search", Value::Object(parse_query_params(query_str))));
+        }
+        ("POST", "/v1/meta/cache") => return Some(("meta.cache", payload)),
+        ("GET", "/v1/chromecast/devices") => return Some(("chromecast.devices", json!({}))),
+        ("POST", "/v1/chromecast/discover") => return Some(("chromecast.discover", payload)),
+        ("GET", "/v1/chromecast/status") => return Some(("chromecast.status", json!({}))),
+        ("POST", "/v1/chromecast/play") => return Some(("chromecast.play", payload)),
+        ("POST", "/v1/chromecast/control") => return Some(("chromecast.control", payload)),
+        ("POST", "/v1/chromecast/stop") => return Some(("chromecast.stop", payload)),
+        _ => {}
+    }
+
+    if method == "DELETE"
+        && let Some(id) = path.strip_prefix("/v1/jobs/")
+        && !id.is_empty()
+    {
+        return Some(("jobs.delete", json!({ "id": percent_decode(id) })));
+    }
+    if method == "POST"
+        && let Some(rest) = path.strip_prefix("/v1/jobs/")
+        && let Some(id) = rest.strip_suffix("/retry")
+    {
+        return Some(("jobs.retry", json!({ "id": percent_decode(id) })));
+    }
+    if method == "POST"
+        && let Some(rest) = path.strip_prefix("/v1/plugins/")
+        && let Some(name) = rest.strip_suffix("/run")
+    {
+        return Some(("plugins.run", json!({ "name": percent_decode(name), "params": payload })));
+    }
+    if method == "POST"
+        && let Some(rest) = path.strip_prefix("/v1/providers/")
+        && let Some((name, op)) = rest.split_once('/')
+    {
+        let rpc_name = match op {
+            "search" => "providers.search",
+            "browse" => "providers.browse",
+            "mirror" => "providers.mirror",
+            _ => return None,
+        };
+        let mut map = match payload {
+            Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        map.insert("name".into(), Value::String(percent_decode(name)));
+        return Some((rpc_name, Value::Object(map)));
+    }
+    if method == "DELETE"
+        && let Some(id) = path.strip_prefix("/v1/discover/creators/")
+        && !id.is_empty()
+    {
+        return Some(("discover.creators.delete", json!({ "id": percent_decode(id) })));
+    }
+    if method == "GET"
+        && let Some(id) = path.strip_prefix("/v1/catalog/title/")
+        && !id.is_empty()
+    {
+        let mut map = parse_query_params(query_str);
+        map.insert("id".into(), Value::String(percent_decode(id)));
+        return Some(("catalog.title", Value::Object(map)));
+    }
+    if method == "DELETE"
+        && let Some(key) = path.strip_prefix("/v1/meta/sources/")
+        && !key.is_empty()
+    {
+        return Some(("meta.sources.delete", json!({ "key": percent_decode(key) })));
+    }
+    if method == "GET"
+        && let Some(id) = path.strip_prefix("/v1/meta/card/")
+        && !id.is_empty()
+    {
+        return Some(("meta.card", json!({ "id": percent_decode(id) })));
+    }
+    if method == "GET"
+        && let Some(id) = path.strip_prefix("/v1/meta/detail/")
+        && !id.is_empty()
+    {
+        return Some(("meta.detail", json!({ "id": percent_decode(id) })));
+    }
+    if method == "GET"
+        && let Some(rest) = path.strip_prefix("/v1/meta/list/")
+        && let Some((kind, slug)) = rest.split_once('/')
+    {
+        return Some((
+            "meta.list",
+            json!({ "kind": percent_decode(kind), "slug": percent_decode(slug) }),
+        ));
+    }
+    None
+}
+
+fn try_dispatch_hrpc(method: &str, raw_path: &str, body: Option<&Value>) -> Option<Result<Value, String>> {
+    let w = crate::worker::worker().ok()?;
+    let path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
+    if method == "POST" && path == "/v1/search/sources" {
+        let params = body.cloned().unwrap_or_else(|| json!({}));
+        let mut done_summary: Option<Value> = None;
+        let res = w.control_stream_blocking("search.sources", params, |frame| {
+            if frame.get("event").and_then(Value::as_str) == Some("done")
+                && let Some(data) = frame.get("data")
+            {
+                done_summary = Some(data.clone());
+            }
+        });
+        return Some(match res {
+            Ok(()) => done_summary.ok_or_else(|| "Source search ended without summary".to_owned()),
+            Err(e) => Err(e),
+        });
+    }
+    let (rpc_method, params) = map_route_to_hrpc(method, raw_path, body)?;
+    Some(w.control_call_blocking(rpc_method, params))
+}
+
+fn try_fetch_art_hrpc(raw_path: &str) -> Option<Result<Vec<u8>, String>> {
+    let w = crate::worker::worker().ok()?;
+    let path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
+    let (kind, id, provider) = if let Some(hex) = path.strip_prefix("/v1/art/") {
+        ("p2p", percent_decode(hex), String::new())
+    } else if let Some(tok) = path.strip_prefix("/v1/discover/thumb/") {
+        ("discover-thumb", percent_decode(tok), String::new())
+    } else if let Some(rest) = path.strip_prefix("/v1/providers/")
+        && let Some((prov, tail)) = rest.split_once("/thumb/")
+    {
+        ("provider-thumb", percent_decode(tail), percent_decode(prov))
+    } else {
+        return None;
+    };
+    Some(match w.art_get_blocking(kind, &id, &provider) {
+        Ok(res) if res.found && !res.bytes.is_empty() => Ok(res.bytes.to_vec()),
+        Ok(_) => Err("Artwork not found".into()),
+        Err(e) => Err(e),
+    })
 }
 
 // ---- HTTP/1.1 wire parser (pure, unit-tested) ----
@@ -3338,6 +3565,10 @@ pub fn parse_embedded_cover_bytes(buf: &[u8]) -> Result<Option<Vec<u8>>, usize> 
 
 fn fetch_loopback_range(url: &str, start: usize, end_inclusive: usize) -> Option<Vec<u8>> {
     let trimmed = url.trim();
+    if let Some(entry_key) = trimmed.strip_prefix("ipc-p2p:") {
+        let len = (end_inclusive.saturating_sub(start) + 1).min(4 * 1024 * 1024) as u64;
+        return crate::media_source::read_p2p_range(entry_key, start as u64, len);
+    }
     if !(trimmed.starts_with("http://127.0.0.1:") || trimmed.starts_with("http://localhost:")) {
         return None;
     }

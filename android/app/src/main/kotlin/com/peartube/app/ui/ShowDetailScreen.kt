@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -68,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.CatalogBrowseItem
 import com.peartube.app.CatalogEpisode
 import com.peartube.app.CatalogTitleDetail
 import com.peartube.app.CinemaDiscoverItem
@@ -189,6 +191,23 @@ internal fun ShowDetailScreen(
         ?: fullMeta?.cast?.takeIf { it.isNotEmpty() }
         ?: item.cast
 
+    val similarState by produceState(
+        initialValue = emptyList<CatalogBrowseItem>() to true,
+        key1 = "${item.imdbId}:$isSeries",
+        key2 = genres,
+        key3 = yearInt,
+    ) {
+        value = value.first to true
+        val loaded = model.loadSimilarTitles(
+            imdbId = item.imdbId,
+            mediaType = if (isSeries) "series" else "movie",
+            title = item.title,
+            genres = genres,
+            year = yearInt,
+        )
+        value = loaded to false
+    }
+
     val allEpisodes = remember(catalogDetail, fullMeta, item.imdbId) {
         val fromApi = catalogDetail?.episodes.orEmpty()
         val metaEps = fullMeta?.episodes.orEmpty()
@@ -300,7 +319,12 @@ internal fun ShowDetailScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(canvasColor),
+            .background(canvasColor)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {},
+            ),
     ) {
         LazyColumn(
             state = listState,
@@ -694,6 +718,18 @@ internal fun ShowDetailScreen(
                             },
                         )
                     }
+                }
+            }
+
+            if (similarState.second || similarState.first.isNotEmpty()) {
+                item(key = "show-similar-titles") {
+                    SimilarTitlesShelf(
+                        items = similarState.first,
+                        loading = similarState.second,
+                        mediaType = if (isSeries) "series" else "movie",
+                        onOpenItem = { sim -> model.openCinemaDetail(sim.toCinemaDiscoverItem()) },
+                        modifier = Modifier.padding(top = 18.dp),
+                    )
                 }
             }
         }

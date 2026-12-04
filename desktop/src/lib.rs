@@ -7,8 +7,15 @@ pub mod api;
 pub mod catalog;
 pub mod catalog_shelves;
 pub mod external_api;
+pub mod ipc_schema {
+    include!(concat!(env!("OUT_DIR"), "/peartube_ipc_schema.rs"));
+}
+pub mod ipc_hrpc {
+    include!(concat!(env!("OUT_DIR"), "/peartube_ipc_hrpc.rs"));
+}
 pub mod keychain;
 pub mod liked_songs;
+pub mod media_source;
 pub mod mini_drag;
 pub mod playback;
 pub mod playback_continuity;

@@ -1,6 +1,9 @@
 package com.peartube.receiver
 
 import android.app.Activity
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.IpcByteSource
+import com.peartube.shared.isP2PMediaTarget
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -744,7 +747,23 @@ private fun TvAppRoot(
         host.open()
         (activity as? ReceiverActivity)?.ensureComposeFocus()
         var openFailureMsg: String? = null
-        val opened = runCatching { NativePlayer.openWithOptions(play.streamUrl, null, "auto", "exact", false) }
+        val opened = runCatching {
+            val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+            val entry = play.entry
+            if (bridge != null && entry != null && isP2PMediaTarget(entry.key, play.streamUrl, entry.locked, entry.sourceKind)) {
+                NativePlayer.openWithSource(
+                    entry.size.takeIf { it > 0L } ?: -1L,
+                    null,
+                    null,
+                    "auto",
+                    "exact",
+                    false,
+                    IpcByteSource(bridge, entry.key),
+                )
+            } else {
+                NativePlayer.openWithOptions(play.streamUrl, null, "auto", "exact", false)
+            }
+        }
             .onFailure {
                 host.close()
                 openFailureMsg = "Player could not start: ${it.message}"

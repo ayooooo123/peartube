@@ -7,18 +7,25 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 #[cfg(not(feature = "engine-rust"))]
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
-#[cfg(not(feature = "engine-rust"))]
 use std::time::Duration;
 
+use bare_rpc::{BoxFuture, CancelSignal, Options as RpcOptions, OutgoingStream, RemoteError, Rpc};
+use bytes::Bytes;
 use futures_channel::{mpsc, oneshot};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::ipc_hrpc::{HrpcClient, HrpcHandler, into_router};
+use crate::ipc_schema::peartube_ipc::{
+    ArtGetReq, ArtGetRes, ControlReq, ControlRes, EventMsg, MediaCloseReq, MediaOpenReq,
+    MediaOpenRes, MediaReadReq, OkRes,
+};
 use crate::settings::{Settings, SourceSpec};
 
 // worklet/worker.js packed by build.rs with bare-pack.
@@ -736,29 +743,57 @@ unsafe extern "C" {
 
 type Reply = Result<Value, String>;
 
-/// State shared with the engine's output thread.
+/// State shared with the HRPC event handler and engine I/O threads.
 #[derive(Default)]
 struct Shared {
-    pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
     subscribers: Mutex<Vec<mpsc::UnboundedSender<Event>>>,
 }
 
-/// Why a line did not reach the engine.
-enum TransportError {
-    /// The engine is gone; no more replies will come.
-    Stopped,
-    /// The engine rejected this line but still runs. Only the Rust engine reports one.
-    #[cfg_attr(not(feature = "engine-rust"), allow(dead_code))]
-    Rejected(String),
+/// Handles server-pushed `workerEvent` notifications from the engine.
+struct WorkerEventHandler {
+    shared: Arc<Shared>,
 }
 
-// The JS engine: Holepunch's bare-kit-rust + bare-stow-host crates.
+impl HrpcHandler for WorkerEventHandler {
+    fn on_media_open(&self, _req: MediaOpenReq, _cancel: CancelSignal) -> BoxFuture<'static, Result<MediaOpenRes, RemoteError>> {
+        Box::pin(async { Err(RemoteError::new("unsupported on host")) })
+    }
+    fn on_media_read(&self, _req: MediaReadReq, stream: OutgoingStream, _cancel: CancelSignal) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let _ = stream.abort(RemoteError::new("unsupported on host")).await;
+        })
+    }
+    fn on_media_close(&self, _req: MediaCloseReq, _cancel: CancelSignal) -> BoxFuture<'static, Result<OkRes, RemoteError>> {
+        Box::pin(async { Err(RemoteError::new("unsupported on host")) })
+    }
+    fn on_art_get(&self, _req: ArtGetReq, _cancel: CancelSignal) -> BoxFuture<'static, Result<ArtGetRes, RemoteError>> {
+        Box::pin(async { Err(RemoteError::new("unsupported on host")) })
+    }
+    fn on_control_call(&self, _req: ControlReq, _cancel: CancelSignal) -> BoxFuture<'static, Result<ControlRes, RemoteError>> {
+        Box::pin(async { Err(RemoteError::new("unsupported on host")) })
+    }
+    fn on_control_stream(&self, _req: ControlReq, stream: OutgoingStream, _cancel: CancelSignal) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let _ = stream.abort(RemoteError::new("unsupported on host")).await;
+        })
+    }
+    fn on_worker_event(&self, req: EventMsg) -> BoxFuture<'static, ()> {
+        let shared = Arc::clone(&self.shared);
+        Box::pin(async move {
+            shared.dispatch_worker_event(&req.name, &req.payload_json);
+        })
+    }
+    fn on_host_event(&self, _req: EventMsg) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+}
+
+// The JS engine: Holepunch's bare-kit-rust + bare-stow-host crates (raw HRPC binary stream).
 
 #[cfg(not(feature = "engine-rust"))]
 struct Transport {
     worklet: Arc<bare_kit::Worklet>,
     ipc: Arc<bare_stow_host::Ipc>,
-    write_lock: Mutex<()>,
 }
 
 #[cfg(not(feature = "engine-rust"))]
@@ -770,7 +805,11 @@ impl Drop for Transport {
 
 #[cfg(not(feature = "engine-rust"))]
 impl Transport {
-    fn start(shared: &Arc<Shared>) -> Result<Transport, String> {
+    fn start(
+        shared: &Arc<Shared>,
+        in_tx: tokio_mpsc::UnboundedSender<Bytes>,
+        mut out_rx: tokio_mpsc::UnboundedReceiver<Bytes>,
+    ) -> Result<Transport, String> {
         unsafe {
             // A write to a closed socket or pipe must fail with EPIPE, not kill the app.
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
@@ -800,23 +839,32 @@ impl Transport {
         ipc.ready().map_err(|err| format!("bare-kit worker not ready: {err}"))?;
 
         std::thread::Builder::new()
+            .name("peartube-worklet-write".into())
+            .spawn({
+                let ipc = Arc::clone(&ipc);
+                move || {
+                    while let Some(chunk) = out_rx.blocking_recv() {
+                        if (&*ipc).write_all(&chunk).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|err| format!("bare-kit writer thread failed: {err}"))?;
+
+        std::thread::Builder::new()
             .name("peartube-worklet-read".into())
             .spawn({
                 let ipc = Arc::clone(&ipc);
                 let shared = Arc::clone(shared);
                 move || {
-                    let mut reader = BufReader::with_capacity(64 * 1024, &*ipc);
-                    let mut line = Vec::with_capacity(4096);
+                    let mut buf = vec![0u8; 64 * 1024];
                     loop {
-                        line.clear();
-                        match reader.read_until(b'\n', &mut line) {
+                        match (&*ipc).read(&mut buf) {
                             Ok(0) => break,
-                            Ok(_) => {
-                                if line.ends_with(b"\n") {
-                                    line.pop();
-                                }
-                                if !line.is_empty() {
-                                    shared.dispatch(&line);
+                            Ok(n) => {
+                                if in_tx.send(Bytes::copy_from_slice(&buf[..n])).is_err() {
+                                    break;
                                 }
                             }
                             Err(err) => {
@@ -828,22 +876,13 @@ impl Transport {
                             }
                         }
                     }
-                    shared.pending.lock().clear();
+                    drop(in_tx);
                     shared.broadcast(Event::Exited);
                 }
             })
             .map_err(|err| format!("bare-kit reader thread failed: {err}"))?;
 
-        Ok(Transport {
-            worklet,
-            ipc,
-            write_lock: Mutex::new(()),
-        })
-    }
-
-    fn send(&self, line: &[u8]) -> Result<(), TransportError> {
-        let _guard = self.write_lock.lock();
-        (&*self.ipc).write_all(line).map_err(|_| TransportError::Stopped)
+        Ok(Transport { worklet, ipc })
     }
 
     fn suspend(&self, linger_ms: u64) {
@@ -896,52 +935,56 @@ fn log_worker_error(detail: &str) {
     }
 }
 
-// The Rust engine: the six pt_* functions of peartube_native.h, ABI 1.
+// The Rust engine: peartube_native.h, ABI 2 (raw binary byte stream).
 
 #[cfg(feature = "engine-rust-static")]
 extern crate peartube_native_ffi;
 
 #[cfg(feature = "engine-rust")]
-const ABI_VERSION: u32 = 1;
+const ABI_VERSION: u32 = 2;
 #[cfg(feature = "engine-rust")]
 const PT_OK: i32 = 0;
-#[cfg(feature = "engine-rust")]
-const PT_ERR_UNKNOWN_HANDLE: i32 = 4;
-#[cfg(feature = "engine-rust")]
-const PT_ERR_BACKEND: i32 = 5;
 
 #[cfg(feature = "engine-rust")]
-type LineCallback = extern "C" fn(*mut c_void, *const u8, usize);
+type BytesCallback = extern "C" fn(*mut c_void, *const u8, usize);
 
 #[cfg(feature = "engine-rust")]
 unsafe extern "C" {
     fn pt_abi_version() -> u32;
-    fn pt_init(config: *const u8, config_len: usize, on_line: LineCallback, user_data: *mut c_void, out_handle: *mut *mut c_void) -> i32;
-    fn pt_send_line(handle: *mut c_void, line: *const u8, len: usize) -> i32;
+    fn pt_init_bytes(
+        config: *const u8,
+        config_len: usize,
+        on_bytes: BytesCallback,
+        user_data: *mut c_void,
+        out_handle: *mut *mut c_void,
+    ) -> i32;
+    fn pt_send_bytes(handle: *mut c_void, ptr: *const u8, len: usize) -> i32;
     fn pt_suspend(handle: *mut c_void, linger_ms: u64);
     fn pt_resume(handle: *mut c_void);
     fn pt_shutdown(handle: *mut c_void);
 }
 
-/// The line callback runs on the engine's output thread, with bytes borrowed
-/// only for the call: copy them out before dispatching.
 #[cfg(feature = "engine-rust")]
-extern "C" fn engine_line(user_data: *mut c_void, line: *const u8, len: usize) {
-    if user_data.is_null() || (line.is_null() && len > 0) {
-        return;
-    }
-    let shared = unsafe { &*(user_data as *const Shared) };
-    let bytes = unsafe { std::slice::from_raw_parts(line, len) };
-    for line in bytes.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
-        shared.dispatch(line);
-    }
+struct RustEngineSink {
+    in_tx: tokio_mpsc::UnboundedSender<Bytes>,
 }
 
-/// The engine handle, shut down when the worker goes away. Its line callback
-/// only dispatches, so this never runs on the engine's own output thread.
+/// The bytes callback runs on the engine's output thread, with bytes borrowed
+/// only for the call: copy them into an owned `Bytes` and push into `bare-rpc`.
+#[cfg(feature = "engine-rust")]
+extern "C" fn engine_bytes(user_data: *mut c_void, ptr: *const u8, len: usize) {
+    if user_data.is_null() || (ptr.is_null() && len > 0) || len == 0 {
+        return;
+    }
+    let sink = unsafe { &*(user_data as *const RustEngineSink) };
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let _ = sink.in_tx.send(Bytes::copy_from_slice(bytes));
+}
+
 #[cfg(feature = "engine-rust")]
 struct Transport {
     handle: *mut c_void,
+    _sink: Box<RustEngineSink>,
 }
 
 #[cfg(feature = "engine-rust")]
@@ -952,43 +995,57 @@ unsafe impl Sync for Transport {}
 #[cfg(feature = "engine-rust")]
 impl Drop for Transport {
     fn drop(&mut self) {
-        // Delivers every line already queued, then stops; no callback after it.
+        // Delivers every chunk already queued, then stops; no callback after it.
         unsafe { pt_shutdown(self.handle) }
     }
 }
 
 #[cfg(feature = "engine-rust")]
 impl Transport {
-    fn start(shared: &Arc<Shared>) -> Result<Transport, String> {
-        // A write to a closed socket must fail with EPIPE, not kill the app.
+    fn start(
+        _shared: &Arc<Shared>,
+        in_tx: tokio_mpsc::UnboundedSender<Bytes>,
+        mut out_rx: tokio_mpsc::UnboundedReceiver<Bytes>,
+    ) -> Result<Transport, String> {
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }
         let version = unsafe { pt_abi_version() };
         if version != ABI_VERSION {
-            return Err(format!("The pinned Rust engine speaks ABI {version}, but this app needs ABI {ABI_VERSION}: re-pin native.lock"));
+            return Err(format!(
+                "The pinned Rust engine speaks ABI {version}, but this app needs ABI {ABI_VERSION}: re-pin native.lock"
+            ));
         }
-        // Defaults: the loopback API on the app's port. The init line sets where
-        // casting keeps its identity.
+        let sink = Box::new(RustEngineSink { in_tx });
         let config = b"{}";
         let mut handle = std::ptr::null_mut();
-        let user_data = Arc::as_ptr(shared) as *mut c_void;
-        let status = unsafe { pt_init(config.as_ptr(), config.len(), engine_line, user_data, &mut handle) };
+        let user_data = (&*sink as *const RustEngineSink) as *mut c_void;
+        let status = unsafe {
+            pt_init_bytes(
+                config.as_ptr(),
+                config.len(),
+                engine_bytes,
+                user_data,
+                &mut handle,
+            )
+        };
         if status != PT_OK {
             return Err(format!("The Rust engine could not start ({status})"));
         }
-        eprintln!("PearTube: peartube-native engine ABI {version}");
-        Ok(Transport { handle })
-    }
-
-    fn send(&self, line: &[u8]) -> Result<(), TransportError> {
-        let status = unsafe { pt_send_line(self.handle, line.as_ptr(), line.len()) };
-        match status {
-            PT_OK => Ok(()),
-            // The engine has gone: fail every waiting call, like a closed IPC.
-            PT_ERR_UNKNOWN_HANDLE | PT_ERR_BACKEND => Err(TransportError::Stopped),
-            code => Err(TransportError::Rejected(format!("The Rust engine rejected a line ({code})"))),
-        }
+        let raw_handle = handle as usize;
+        std::thread::Builder::new()
+            .name("peartube-native-write".into())
+            .spawn(move || {
+                while let Some(chunk) = out_rx.blocking_recv() {
+                    let st = unsafe { pt_send_bytes(raw_handle as *mut c_void, chunk.as_ptr(), chunk.len()) };
+                    if st != PT_OK {
+                        break;
+                    }
+                }
+            })
+            .map_err(|err| format!("peartube-native writer thread failed: {err}"))?;
+        eprintln!("PearTube: peartube-native engine ABI {version} (HRPC binary)");
+        Ok(Transport { handle, _sink: sink })
     }
 
     fn suspend(&self, linger_ms: u64) {
@@ -1002,7 +1059,8 @@ impl Transport {
 
 pub struct Worker {
     transport: Transport,
-    next_id: AtomicU64,
+    rt: tokio::runtime::Runtime,
+    hrpc: HrpcClient,
     shared: Arc<Shared>,
 }
 
@@ -1048,14 +1106,36 @@ pub struct CastPlayTarget {
 
 impl Worker {
     fn spawn() -> Result<Worker, String> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("peartube-ipc-rt")
+            .enable_all()
+            .build()
+            .map_err(|err| format!("IPC Tokio runtime failed: {err}"))?;
         let shared = Arc::new(Shared::default());
-        let transport = Transport::start(&shared)?;
-        let worker = Worker { transport, next_id: AtomicU64::new(1), shared };
-        // First line, ahead of any call: casting works before (and between) node starts.
-        let mut init = serde_json::to_vec(&json!({ "id": 0, "method": "init", "params": { "castStorage": STORE_DIR.join("cast").to_string_lossy() } }))
-            .map_err(|err| err.to_string())?;
-        init.push(b'\n');
-        worker.send_line(&init)?;
+        let (in_tx, in_rx) = tokio_mpsc::unbounded_channel::<Bytes>();
+        let (out_tx, out_rx) = tokio_mpsc::unbounded_channel::<Bytes>();
+        let transport = Transport::start(&shared, in_tx, out_rx)?;
+        let handler = Arc::new(WorkerEventHandler {
+            shared: Arc::clone(&shared),
+        });
+        let hrpc = rt.block_on(async {
+            let router = Arc::new(into_router(handler));
+            let rpc = Rpc::from_channels(out_tx, in_rx, router, RpcOptions::default());
+            HrpcClient::new(rpc)
+        });
+        let worker = Worker {
+            transport,
+            rt,
+            hrpc,
+            shared,
+        };
+        // First HRPC call, ahead of any other call: locks the engine into binary HRPC mode
+        // and registers where casting keeps its identity.
+        worker.control_call_blocking(
+            "init",
+            json!({ "castStorage": STORE_DIR.join("cast").to_string_lossy() }),
+        )?;
         Ok(worker)
     }
 
@@ -1239,11 +1319,15 @@ impl Worker {
     }
     /// Fire-and-forget synchronous `vaultLock` dispatch for app shutdown paths.
     pub fn lock_vault_now(&self) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut line) = serde_json::to_vec(&json!({ "id": id, "method": "vaultLock", "params": {} })) {
-            line.push(b'\n');
-            let _ = self.send_line(&line);
-        }
+        let hrpc = self.hrpc.clone();
+        self.rt.spawn(async move {
+            let _ = hrpc
+                .control_call(&ControlReq {
+                    method: "vaultLock".into(),
+                    params_json: "{}".into(),
+                })
+                .await;
+        });
     }
     pub async fn revoke_writer(&self, writer: &str, purge_entries: bool) -> Result<(), String> {
         self.call("revokeWriter", json!({ "writer": writer, "purgeEntries": purge_entries })).await.map(drop)
@@ -1356,89 +1440,197 @@ impl Worker {
         rx
     }
 
-    async fn call(&self, method: &str, params: Value) -> Reply {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    /// Executes an HRPC `controlCall` asynchronously (safe to await on GPUI's executor).
+    pub async fn call(&self, method: &str, params: Value) -> Reply {
         let (tx, rx) = oneshot::channel();
-        self.shared.pending.lock().insert(id, tx);
-        let mut line = serde_json::to_vec(&json!({ "id": id, "method": method, "params": params })).map_err(|err| err.to_string())?;
-        line.push(b'\n');
-        if let Err(err) = self.send_line(&line) {
-            self.shared.pending.lock().remove(&id);
-            return Err(err);
-        }
+        let hrpc = self.hrpc.clone();
+        let req = ControlReq {
+            method: method.to_owned(),
+            params_json: params.to_string(),
+        };
+        self.rt.spawn(async move {
+            let res = hrpc
+                .control_call(&req)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| {
+                    serde_json::from_str::<Value>(&r.result_json)
+                        .map_err(|e| format!("Invalid worker JSON reply: {e}"))
+                });
+            let _ = tx.send(res);
+        });
         rx.await.map_err(|_| "The P2P worker stopped".to_string())?
     }
 
-    fn send_line(&self, line: &[u8]) -> Result<(), String> {
-        match self.transport.send(line) {
-            Ok(()) => Ok(()),
-            Err(TransportError::Stopped) => {
-                // The engine is gone: fail every waiting call rather than hang one.
-                self.shared.pending.lock().clear();
-                self.shared.broadcast(Event::Exited);
-                Err("The P2P worker stopped".to_string())
+    /// Blocking HRPC `controlCall` for background worker threads (`ApiClient`, downloads, etc.).
+    pub fn control_call_blocking(&self, method: &str, params: Value) -> Result<Value, String> {
+        let hrpc = self.hrpc.clone();
+        let req = ControlReq {
+            method: method.to_owned(),
+            params_json: params.to_string(),
+        };
+        self.rt.block_on(async move {
+            let res = hrpc.control_call(&req).await.map_err(|e| e.to_string())?;
+            serde_json::from_str::<Value>(&res.result_json)
+                .map_err(|e| format!("Invalid worker JSON reply: {e}"))
+        })
+    }
+
+    /// Blocking HRPC `controlStream` (e.g. `search.sources`), invoking `on_frame` per JSON frame.
+    pub fn control_stream_blocking<F>(&self, method: &str, params: Value, mut on_frame: F) -> Result<(), String>
+    where
+        F: FnMut(Value),
+    {
+        let hrpc = self.hrpc.clone();
+        let req = ControlReq {
+            method: method.to_owned(),
+            params_json: params.to_string(),
+        };
+        self.rt.block_on(async move {
+            let mut stream = hrpc.control_stream(&req).await.map_err(|e| e.to_string())?;
+            while let Some(chunk) = stream.next().await {
+                let bytes = chunk.map_err(|e| e.to_string())?;
+                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                    on_frame(val);
+                }
             }
-            Err(TransportError::Rejected(err)) => Err(err),
+            Ok(())
+        })
+    }
+
+    /// Blocking HRPC `artGet` for raw binary P2P artwork and thumbnails.
+    pub fn art_get_blocking(&self, kind: &str, id: &str, provider: &str) -> Result<ArtGetRes, String> {
+        let hrpc = self.hrpc.clone();
+        let req = ArtGetReq {
+            kind: kind.to_owned(),
+            id: id.to_owned(),
+            provider: provider.to_owned(),
+        };
+        self.rt
+            .block_on(async move { hrpc.art_get(&req).await.map_err(|e| e.to_string()) })
+    }
+
+    /// Blocking HRPC `mediaOpen` returning a session handle and sniffed metadata.
+    pub fn media_open_blocking(&self, req: MediaOpenReq) -> Result<MediaOpenRes, String> {
+        let hrpc = self.hrpc.clone();
+        self.rt
+            .block_on(async move { hrpc.media_open(&req).await.map_err(|e| e.to_string()) })
+    }
+
+    /// Blocking HRPC `mediaRead` streaming 60 KiB binary chunks into `on_chunk`.
+    /// Dropping or cancelling flips `cancel_notify` and sends `bare-rpc` `CANCEL = 4` immediately.
+    pub fn media_read_stream_blocking<F>(
+        &self,
+        req: MediaReadReq,
+        cancel_flag: &Arc<AtomicBool>,
+        cancel_notify: &Arc<tokio::sync::Notify>,
+        mut on_chunk: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&[u8]) -> Result<bool, String>,
+    {
+        let hrpc = self.hrpc.clone();
+        let flag = Arc::clone(cancel_flag);
+        let notify = Arc::clone(cancel_notify);
+        self.rt.block_on(async move {
+            if flag.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            let mut stream = tokio::select! {
+                biased;
+                () = wait_cancelled(&flag, &notify) => return Err("cancelled".into()),
+                res = hrpc.media_read(&req) => res.map_err(|e| e.to_string())?,
+            };
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    () = wait_cancelled(&flag, &notify) => {
+                        stream.cancel(RemoteError::cancelled("reader cancelled"));
+                        return Err("cancelled".into());
+                    }
+                    item = stream.next() => item,
+                };
+                match next {
+                    Some(Ok(chunk)) => {
+                        if !on_chunk(&chunk)? {
+                            stream.cancel(RemoteError::cancelled("reader stopped"));
+                            return Ok(());
+                        }
+                    }
+                    Some(Err(err)) => return Err(err.to_string()),
+                    None => return Ok(()),
+                }
+            }
+        })
+    }
+
+    /// Fires a non-blocking `mediaClose` so the worker frees the Hypercore session.
+    pub fn media_close_async(&self, handle: u64) {
+        let hrpc = self.hrpc.clone();
+        self.rt.spawn(async move {
+            let _ = hrpc.media_close(&MediaCloseReq { handle }).await;
+        });
+    }
+}
+
+async fn wait_cancelled(flag: &AtomicBool, notify: &tokio::sync::Notify) {
+    loop {
+        let notified = notify.notified();
+        if flag.load(Ordering::Acquire) {
+            return;
         }
+        notified.await;
     }
 }
 
 impl Shared {
-
-    fn dispatch(&self, line: &[u8]) {
-        let msg = match serde_json::from_slice::<Value>(line) {
-            Ok(msg) => msg,
-            Err(err) => {
-                // The reply's id is unreadable too: fail every waiting call rather than hang one.
-                let error = format!("Unreadable message from the P2P worker: {err}");
-                for (_, reply) in self.pending.lock().drain() {
-                    let _ = reply.send(Err(error.clone()));
+    fn dispatch_worker_event(&self, name: &str, payload_json: &str) {
+        let msg = serde_json::from_str::<Value>(payload_json).unwrap_or_else(|_| json!({}));
+        match name {
+            "update" => self.broadcast(Event::Update),
+            "sources" => {
+                if let Ok(list) = serde_json::from_value::<Vec<SourceSpec>>(
+                    msg.get("sources").cloned().unwrap_or(Value::Null),
+                ) {
+                    self.broadcast(Event::Sources(list));
                 }
-                return self.broadcast(Event::Fatal(error));
+                self.broadcast(Event::Update);
             }
-        };
-        if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-            let Some(reply) = self.pending.lock().remove(&id) else { return };
-            let result = match msg.get("error") {
-                Some(error) => Err(error.as_str().unwrap_or("Unknown worker error").to_string()),
-                None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
-            };
-            let _ = reply.send(result);
-        } else {
-            match msg.get("event").and_then(Value::as_str) {
-                Some("update") => self.broadcast(Event::Update),
-                Some("sources") => {
-                    if let Ok(list) = serde_json::from_value::<Vec<SourceSpec>>(msg.get("sources").cloned().unwrap_or(Value::Null)) {
-                        self.broadcast(Event::Sources(list));
-                    }
-                    self.broadcast(Event::Update);
+            "cast" => {
+                if let Ok(st) = serde_json::from_value::<CastStatus>(
+                    msg.get("cast").cloned().unwrap_or(Value::Null),
+                ) {
+                    self.broadcast(Event::Cast(st));
                 }
-                Some("cast") => {
-                    if let Ok(st) = serde_json::from_value::<CastStatus>(msg.get("cast").cloned().unwrap_or(Value::Null)) {
-                        self.broadcast(Event::Cast(st));
-                    }
-                }
-                Some("vault") => {
-                    if let Ok(st) = serde_json::from_value::<VaultStatus>(msg.get("vault").cloned().unwrap_or(Value::Null)) {
-                        self.broadcast(Event::Vault(st));
-                    }
-                }
-                Some("account") => {
-                    self.broadcast(Event::Account);
-                }
-                Some("pair") => {
-                    if let Ok(st) = serde_json::from_value::<PairStatus>(msg.get("pair").cloned().unwrap_or(Value::Null)) {
-                        self.broadcast(Event::Pair(st));
-                    }
-                }
-                Some("receiverCommand") => {
-                    if let Ok(cmd) = serde_json::from_value::<ReceiverCommand>(msg.get("command").cloned().unwrap_or(Value::Null)) {
-                        self.broadcast(Event::ReceiverCommand(cmd));
-                    }
-                }
-                Some("fatal") => self.broadcast(Event::Fatal(msg["error"].as_str().unwrap_or("").to_string())),
-                _ => {}
             }
+            "vault" => {
+                if let Ok(st) = serde_json::from_value::<VaultStatus>(
+                    msg.get("vault").cloned().unwrap_or(Value::Null),
+                ) {
+                    self.broadcast(Event::Vault(st));
+                }
+            }
+            "account" => self.broadcast(Event::Account),
+            "pair" => {
+                if let Ok(st) = serde_json::from_value::<PairStatus>(
+                    msg.get("pair").cloned().unwrap_or(Value::Null),
+                ) {
+                    self.broadcast(Event::Pair(st));
+                }
+            }
+            "receiverCommand" => {
+                if let Ok(cmd) = serde_json::from_value::<ReceiverCommand>(
+                    msg.get("command").cloned().unwrap_or(Value::Null),
+                ) {
+                    self.broadcast(Event::ReceiverCommand(cmd));
+                }
+            }
+            "fatal" => {
+                self.broadcast(Event::Fatal(
+                    msg.get("error").and_then(Value::as_str).unwrap_or("").to_string(),
+                ));
+            }
+            _ => {}
         }
     }
 

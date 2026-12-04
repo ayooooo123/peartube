@@ -1156,11 +1156,13 @@ impl PearTube {
     }
 
     pub fn api_client(&self) -> Option<ApiClient> {
-        self.status
+        let base = self
+            .status
             .as_ref()
             .and_then(|s| s.api_url.as_ref())
-            .filter(|u| !u.is_empty())
-            .map(|u| ApiClient::new(u.clone()))
+            .cloned()
+            .unwrap_or_default();
+        self.status.as_ref().map(|_| ApiClient::local_ipc(base))
     }
 
     pub fn is_p2p_only_metadata(&self) -> bool {
@@ -1194,6 +1196,9 @@ impl PearTube {
                 pin(&format!("poster:{imdb}"));
                 pin(&format!("backdrop:{imdb}"));
                 pin(&format!("logo:{imdb}"));
+                for it in &self.external_catalog.detail_similar {
+                    pin(&format!("poster:{}", it.imdb_id));
+                }
             }
             Some(DetailView::Title(t_key)) => {
                 if let Some(tile) = self
@@ -1207,6 +1212,9 @@ impl PearTube {
                     pin(&format!("poster:{imdb}"));
                     pin(&format!("backdrop:{imdb}"));
                     pin(&format!("logo:{imdb}"));
+                }
+                for it in &self.external_catalog.detail_similar {
+                    pin(&format!("poster:{}", it.imdb_id));
                 }
             }
             Some(DetailView::Album(a_key)) => {
@@ -1655,10 +1663,51 @@ impl PearTube {
     }
 
     pub fn open_detail(&mut self, detail: DetailView, cx: &mut Context<Self>) {
+        self.main_scroll_handle.set_offset(point(px(0.), px(0.)));
+        let title_key = match &detail {
+            DetailView::Title(key) => Some(key.clone()),
+            _ => None,
+        };
         self.detail = Some(detail);
         self.provenance_popover_open = false;
         self.revealed_spoiler_keys.clear();
         self.screen = Screen::List;
+
+        if let Some(key) = title_key {
+            if let Some(tile) = self.catalog.video_by_key(&key).cloned()
+                && tile.kind != crate::catalog::VideoKind::Clip
+            {
+                let imdb = tile
+                    .imdb
+                    .as_deref()
+                    .and_then(normalize_imdb_code)
+                    .unwrap_or_default();
+                let mt = if tile.kind == crate::catalog::VideoKind::Series {
+                    "series".to_string()
+                } else {
+                    "movie".to_string()
+                };
+                let cached_item = (!imdb.is_empty())
+                    .then(|| self.external_catalog.find_item_by_imdb(&imdb).cloned())
+                    .flatten();
+                let genres = cached_item
+                    .as_ref()
+                    .map(|it| it.genres.clone())
+                    .unwrap_or_default();
+                let year = tile
+                    .year
+                    .as_deref()
+                    .and_then(|y| y.parse::<u32>().ok())
+                    .or_else(|| cached_item.and_then(|it| it.year));
+                self.load_similar_titles(imdb, tile.title, mt, genres, year, cx);
+            } else {
+                self.external_catalog.detail_similar_key.clear();
+                self.external_catalog.detail_similar.clear();
+                self.external_catalog.detail_similar_loading = false;
+                self.external_catalog.detail_similar_seq =
+                    self.external_catalog.detail_similar_seq.wrapping_add(1);
+            }
+        }
         cx.notify();
     }
 
@@ -5452,7 +5501,13 @@ impl PearTube {
                 .or_else(|| primary_key.as_ref().and_then(|pk| self.synced_album_art.get(pk)))
                 .cloned();
             let local_stream_url = alb.items.iter().find_map(|t| {
-                if !is_saved(&t.entry) || t.entry.stream_url.is_empty() {
+                if !is_saved(&t.entry) {
+                    return None;
+                }
+                if peartube::media_source::is_p2p_entry(&t.entry) {
+                    return Some(format!("ipc-p2p:{}", t.entry.key));
+                }
+                if t.entry.stream_url.is_empty() {
                     return None;
                 }
                 let u = t.entry.stream_url.trim();
@@ -9612,12 +9667,17 @@ impl PearTube {
 
         let warm_key = entry.key.clone();
         let dl_key = entry.key.clone();
+        let dl_entry = entry.clone();
         let download_url = entry.download_url.as_deref().unwrap_or(&entry.stream_url).to_string();
         let expected_size = entry.size;
         let (done_tx, mut done_rx) = futures_channel::mpsc::unbounded::<Result<PathBuf, String>>();
 
         std::thread::spawn(move || {
-            let res = stream_entry_to_downloads(&download_url, &title, expected_size, &downloaded, &cancel);
+            let res = if peartube::media_source::is_p2p_entry(&dl_entry) {
+                peartube::media_source::download_p2p_entry(&dl_entry, &downloaded, &cancel)
+            } else {
+                stream_entry_to_downloads(&download_url, &title, expected_size, &downloaded, &cancel)
+            };
             let _ = done_tx.unbounded_send(res);
         });
 

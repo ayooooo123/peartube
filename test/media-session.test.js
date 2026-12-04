@@ -1,0 +1,206 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import b4a from 'b4a'
+import c from 'compact-encoding'
+import Corestore from 'corestore'
+import Hyperblobs from 'hyperblobs'
+import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url))
+
+async function loadMediaSession() {
+  const modPath = join(ROOT, 'src/media-session.js')
+  assert.ok(existsSync(modPath), 'expected src/media-session.js to exist')
+  return import(pathToFileURL(modPath).href)
+}
+
+function makeMkvPayload(size) {
+  const buf = b4a.alloc(size)
+  // EBML header magic bytes (Matroska)
+  buf[0] = 0x1a
+  buf[1] = 0x45
+  buf[2] = 0xdf
+  buf[3] = 0xa3
+  for (let i = 4; i < size; i++) buf[i] = (i * 31 + 17) & 0xff
+  return buf
+}
+
+async function createSeededBlob(t, blobSpecEncoding, size = 1_400_000) {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-media-session-'))
+  const store = new Corestore(dir)
+  t.after(async () => {
+    await store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const core = store.get({ name: 'test-video' })
+  await core.ready()
+  const blobs = new Hyperblobs(core, { blockSize: BLOB_BLOCK_SIZE })
+  const payload = makeMkvPayload(size)
+  const blob = await blobs.put(payload)
+  const hex = b4a.toString(core.key, 'hex')
+  const blobSpec = c.encode(blobSpecEncoding, blob)
+  return { store, core, hex, blob, blobSpec, payload }
+}
+
+test('sniffMediaFormat detects Matroska and builds clean suggested filenames', async () => {
+  const { sniffMediaFormat } = await loadMediaSession()
+  const mkv = makeMkvPayload(256)
+  const res = sniffMediaFormat(mkv, 'Movie: Part 1 / Cut')
+  assert.equal(res.ext, 'mkv')
+  assert.equal(res.mime, 'video/x-matroska')
+  assert.equal(res.suggestedFilename, 'Movie Part 1 Cut.mkv')
+})
+
+test('media session opens P2P blob, tracks streamingHexes, streams 60 KiB chunks, and cleans up on close', async (t) => {
+  const { MEDIA_CHUNK_BYTES, blobSpecEncoding, createMediaSessionManager } =
+    await loadMediaSession()
+  const { store, hex, blobSpec, payload } = await createSeededBlob(t, blobSpecEncoding, 1_200_000)
+
+  const mgr = createMediaSessionManager({
+    getStore: () => store.session(),
+    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: false })
+  })
+  t.after(async () => {
+    await mgr.abortAll()
+  })
+
+  const opened = await mgr.open({
+    kind: 'p2p',
+    key: 'Sample Film',
+    blobs: hex,
+    blobSpec,
+    purpose: 'play'
+  })
+
+  assert.equal(opened.handle, 1)
+  assert.equal(opened.size, payload.byteLength)
+  assert.equal(opened.seekable, true)
+  assert.equal(opened.ext, 'mkv')
+  assert.equal(opened.mime, 'video/x-matroska')
+  assert.equal(opened.suggestedFilename, 'Sample Film.mkv')
+  assert.equal(mgr.activeCount, 1)
+  assert.ok(mgr.streamingHexes().has(hex), 'open session must keep core hex protected from GC')
+
+  const offset = 17
+  const length = 200_000
+  const chunks = []
+  await mgr.readStream({ handle: opened.handle, offset, length }, async (chunk) => {
+    chunks.push(b4a.from(chunk))
+  })
+
+  assert.ok(chunks.length >= 4, '200 KiB range should split into multiple <= 60 KiB chunks')
+  for (const ch of chunks) {
+    assert.ok(
+      ch.byteLength <= MEDIA_CHUNK_BYTES,
+      `chunk ${ch.byteLength} exceeded ${MEDIA_CHUNK_BYTES}`
+    )
+  }
+  const got = b4a.concat(chunks)
+  assert.equal(got.byteLength, length)
+  assert.ok(b4a.equals(got, payload.subarray(offset, offset + length)))
+  assert.ok((mgr.streamProgress().get(hex) || 0) >= offset + length)
+
+  const closed = await mgr.close(opened.handle)
+  assert.deepEqual(closed, { ok: true })
+  assert.equal(mgr.activeCount, 0)
+  assert.ok(!mgr.streamingHexes().has(hex), 'closed session must release core hex')
+  assert.deepEqual(await mgr.close(opened.handle), { ok: false })
+})
+
+test('media session honors AbortSignal mid-stream and supports findEntry + probe + abortAll filters', async (t) => {
+  const { MEDIA_CHUNK_BYTES, blobSpecEncoding, createMediaSessionManager } =
+    await loadMediaSession()
+  const { store, hex, blob, payload } = await createSeededBlob(t, blobSpecEncoding, 1_500_000)
+
+  const mgr = createMediaSessionManager({
+    getStore: () => store.session(),
+    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: false }),
+    findEntry: async (key) =>
+      key === 'imdb:tt0133093' ? { title: 'The Matrix', blobs: hex, blob } : null
+  })
+  t.after(async () => {
+    await mgr.abortAll()
+  })
+
+  // Probe via findEntry fallback skips 256-byte header sniff.
+  const probed = await mgr.open({
+    kind: 'p2p',
+    key: 'imdb:tt0133093',
+    blobs: '',
+    blobSpec: b4a.alloc(0),
+    purpose: 'probe'
+  })
+  assert.equal(probed.size, payload.byteLength)
+  assert.equal(probed.ext, '')
+
+  // Mid-stream abort stops emission immediately after first chunk.
+  const ac = new AbortController()
+  let received = 0
+  await mgr.readStream(
+    { handle: probed.handle, offset: 0, length: payload.byteLength },
+    async (chunk) => {
+      received += chunk.byteLength
+      ac.abort()
+    },
+    ac.signal
+  )
+  assert.ok(
+    received > 0 && received <= MEDIA_CHUNK_BYTES,
+    `expected early abort, got ${received} bytes`
+  )
+
+  // External adapter session works through the same interface and survives filtered abortAll.
+  const extMgr = createMediaSessionManager({
+    getStore: () => store.session(),
+    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: false }),
+    openExternal: async (req) => ({
+      size: 1024,
+      seekable: true,
+      mime: 'audio/flac',
+      ext: 'flac',
+      suggestedFilename: `${req.key}.flac`,
+      readRange: async (off, len, emit) => {
+        const data = b4a.alloc(len, 0x5a)
+        await emit(data)
+      },
+      close: async () => {}
+    })
+  })
+  t.after(async () => {
+    await extMgr.abortAll()
+  })
+
+  const p2pSess = await extMgr.open({
+    kind: 'p2p',
+    key: 'film',
+    blobs: hex,
+    blobSpec: c.encode(blobSpecEncoding, blob),
+    purpose: 'play'
+  })
+  const extSess = await extMgr.open({
+    kind: 'external',
+    key: 'track-1',
+    blobs: '',
+    blobSpec: b4a.alloc(0),
+    purpose: 'play'
+  })
+  assert.equal(extMgr.activeCount, 2)
+
+  const extChunks = []
+  await extMgr.readStream({ handle: extSess.handle, offset: 0, length: 64 }, async (ch) => {
+    extChunks.push(ch)
+  })
+  assert.equal(b4a.concat(extChunks).byteLength, 64)
+
+  // Filtered abortAll for the P2P hex keeps the external session alive.
+  await extMgr.abortAll(hex)
+  assert.equal(extMgr.activeCount, 1)
+  assert.deepEqual(await extMgr.close(p2pSess.handle), { ok: false })
+  assert.deepEqual(await extMgr.close(extSess.handle), { ok: true })
+  assert.equal(extMgr.activeCount, 0)
+})

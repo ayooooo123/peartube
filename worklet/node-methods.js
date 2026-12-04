@@ -1,0 +1,179 @@
+import { generateRecoveryPhrase } from '../src/mnemonic.js'
+import { defaultLegacyDirs } from './helpers.js'
+
+export function createNodeMethods({
+  current,
+  send,
+  update,
+  withDownload,
+  getPeerApi,
+  getTrackersContext,
+  ensureCast,
+  castOnLan
+}) {
+  return {
+    // `downloadUrl` saves a film through the loopback API, which names it by sniffing its container
+    // (Content-Disposition), so the apps save with the right extension without sniffing bytes themselves.
+    search: async ({ id = null, source = null, query = null, limit = 0, offset = 0 } = {}) =>
+      (await (await current()).search(id, { source, query, limit, offset })).map(withDownload),
+    // Relays this device does not follow, searched by words in any order and/or a media id (src/search.js). Rows carry
+    // `magnetUrl`: play one with openUri. The same query again within 10 s returns the answers that arrived since;
+    // after that it asks the relays again.
+    searchGlobal: async ({ query = '', id = null, limit = 0 } = {}) =>
+      (await current()).searchGlobal({ query, id, limit }),
+    focusSource: async ({ key }) => ({ ok: await (await current()).focusSource(key) }),
+    setPlayerActive: async ({ active }) => (await current()).setPlayerActive(active),
+    warm: async ({ key, full = false }) => {
+      const n = await current()
+      const entry = await n.findEntry(key)
+      if (entry) await n.warm(entry, { full: Boolean(full) })
+      return { ok: Boolean(entry) }
+    },
+    addSource: async (params) => {
+      const n = await current()
+      const source = await n.addSource(params)
+      return { source, sources: n.listSources(), discovered: await n.discoveredSources() }
+    },
+    removeSource: async ({ key }) => {
+      const n = await current()
+      const res = await n.removeSource(key)
+      return { ...res, sources: n.listSources(), discovered: await n.discoveredSources() }
+    },
+    remove: async ({ key }) => {
+      await (await current()).remove(key)
+      update()
+      return { removed: true, key }
+    },
+    identity: async ({ revealMnemonic = false } = {}) =>
+      (await current()).identity({ revealMnemonic }),
+    vaultStatus: async () => (await current()).vaultStatus(),
+    vaultSetup: async (params) => {
+      const n = await current()
+      const res = n.setupVault(params)
+      send({ event: 'vault', vault: res.status })
+      update()
+      return res
+    },
+    vaultUnlock: async (params) => {
+      const n = await current()
+      const res = n.unlockVault(params)
+      send({ event: 'vault', vault: res.status })
+      update()
+      return res
+    },
+    vaultLock: async () => {
+      const n = await current()
+      const st = n.lockVault()
+      send({ event: 'vault', vault: st })
+      update()
+      return st
+    },
+    vaultAddSlot: async (params) => {
+      const n = await current()
+      const slot = n.addVaultSlot(params)
+      send({ event: 'vault', vault: n.vaultStatus() })
+      update()
+      return slot
+    },
+    vaultRemoveSlot: async ({ id, force = false } = {}) => {
+      const n = await current()
+      const res = n.removeVaultSlot(id, { force })
+      send({ event: 'vault', vault: n.vaultStatus() })
+      update()
+      return res
+    },
+    vaultSealPending: async ({ record } = {}) => (await current()).sealPending(record),
+    accountSyncStatus: async () => (await current()).accountSyncStatus(),
+    accountState: async () => (await current()).accountState(),
+    accountGet: async ({ key } = {}) => (await current()).accountGet(key),
+    accountMergePlan: async ({ localSnapshot, local } = {}) =>
+      (await current()).accountMergePlan(localSnapshot ?? local ?? {}),
+    accountPut: async ({ key, value } = {}) => {
+      const n = await current()
+      const res = await n.accountPut(key, value)
+      if (res?.queued) send({ event: 'vault', vault: n.vaultStatus() })
+      else send({ event: 'account' })
+      return res
+    },
+    accountDelete: async ({ key } = {}) => {
+      const n = await current()
+      const res = await n.accountDelete(key)
+      if (res?.queued) send({ event: 'vault', vault: n.vaultStatus() })
+      else send({ event: 'account' })
+      return res
+    },
+    pairStart: async (params) => (await current()).pairStart(params),
+    pairCancel: async () => (await current()).pairCancel(),
+    pairStatus: async () => (await current()).pairStatus(),
+    pairApprove: async ({ requestId = '' } = {}) => (await current()).pairApprove(requestId),
+    pairDeny: async ({ requestId = '' } = {}) => (await current()).pairDeny(requestId),
+    pairJoin: async (params) => (await current()).pairJoin(params),
+    generateRecoveryPhrase: async ({ wordCount = 12 } = {}) => generateRecoveryPhrase(wordCount),
+    claimDevice: async ({ masterSeed = '', mnemonic = '', alias = '' } = {}) => {
+      const n = await current()
+      const res = masterSeed
+        ? await n.claimWithSeed(masterSeed, { alias })
+        : await n.claimWithMnemonic(mnemonic, { alias })
+      if (!res.reopenNeeded) await n.accountClaimDevice(alias).catch(() => {})
+      update()
+      return res
+    },
+    migrateLocalLibrary: async ({ legacyDirs = [], cleanupGhosts = true, force = false } = {}) => {
+      const n = await current()
+      const { trackersDir, defaultFolder } = getTrackersContext()
+      const res = await n.migrateLocalLibrary({
+        legacyDirs: defaultLegacyDirs(trackersDir, defaultFolder, legacyDirs),
+        cleanupGhosts,
+        force
+      })
+      if (res.migrated > 0 || res.cleanedSources.length > 0) update()
+      return res
+    },
+    renameWriter: async ({ writer, name = '', alias = '' }) => {
+      const res = await (await current()).renameWriter(writer, name || alias)
+      update()
+      return res
+    },
+    revokeWriter: async ({ writer, purgeEntries = false }) => {
+      const res = await (await current()).revokeWriter(writer, { purgeEntries })
+      update()
+      return res
+    },
+    rotateEpoch: async () => {
+      const res = await (await current()).rotateEpoch()
+      update()
+      return res
+    },
+    clearCache: async ({ key = null } = {}) => {
+      const res = await (await current()).clearCache(key)
+      update()
+      return res
+    },
+    setCacheMax: async ({ maxBytes = 0 } = {}) => {
+      const cacheMaxBytes = (await current()).setCacheMaxBytes(maxBytes)
+      getPeerApi()
+        ?.external?.applyNodeState?.()
+        .catch(() => {})
+      update()
+      return { cacheMaxBytes }
+    },
+    castStatus: async () => (await ensureCast()).status(),
+    // The cast status plus `pairedId`, the saved receiver the pairing produced.
+    castPair: async (params) => {
+      const c = await castOnLan()
+      const rec = await c.pairReceiver(params)
+      return { ...c.status(), pairedId: rec?.id || '' }
+    },
+    castRemove: async ({ id }) => {
+      const c = await ensureCast()
+      c.removeReceiver(id)
+      return c.status()
+    },
+    castPlay: async (params) => (await castOnLan()).castPlay(params),
+    castAttach: async (params) => (await castOnLan()).castAttach(params),
+    castControl: async (params) => (await ensureCast()).castControl(params),
+    castStop: async (params) => (await ensureCast()).castStop(params),
+    receiverReportState: async (params) =>
+      (await ensureCast()).reportLocalReceiverState(params.state || params)
+  }
+}

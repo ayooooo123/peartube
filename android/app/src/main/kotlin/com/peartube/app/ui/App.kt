@@ -1112,10 +1112,17 @@ private fun FloatingStatusStack(
     hasMusicQueue: Boolean,
     onOpenFull: () -> Unit,
 ) {
+    val cast by model.cast.collectAsState()
+    val castReconnecting by model.castReconnecting.collectAsState()
+    val lastCastSession by model.lastCastSession.collectAsState()
+    val ccStatus by model.chromecastStatus.collectAsState()
+    val hasCastRemote = cast.session != null || (castReconnecting && lastCastSession != null) || ccStatus.active
+
     Column(Modifier.fillMaxWidth()) {
         AutoAcquireToastBar(model)
-        CastRemoteBar(model)
-        if (hasMusicQueue) {
+        if (hasCastRemote) {
+            CastRemoteBar(model)
+        } else if (hasMusicQueue) {
             MiniPlayerDock(model, onOpenFull = onOpenFull)
         }
     }

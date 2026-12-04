@@ -298,7 +298,7 @@ private fun SaveRecoveryPhraseView(
                 colors = CheckboxDefaults.colors(
                     checkedColor = Brand,
                     uncheckedColor = Dim,
-                    checkmarkColor = Ink,
+                    checkmarkColor = BrandOn,
                 ),
             )
             Text(

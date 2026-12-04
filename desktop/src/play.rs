@@ -32,7 +32,7 @@ use crate::playback_continuity::{
     NormalizedChapter, SkipPrompt, detect_skip_credits_or_next_prompt, detect_skip_intro_prompt,
     normalize_chapters,
 };
-use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, BRAND_ON, CARD, CARD_ELEVATED, DANGER, DIM, INK, LINE};
+use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, LINE};
 use crate::video::VideoView;
 use crate::video_queue::{VideoQueueRow, VideoQueueSnapshot};
 
@@ -1372,7 +1372,7 @@ impl PlayScreen {
                             ),
                     )
                     .child(div().h(px(20.)).flex().items_center().children(self.seek.as_ref().map(|(seek, _)| {
-                        Slider::new(seek).bg(rgb(BRAND)).text_color(rgb(BRAND_ON))
+                        Slider::new(seek).bg(rgb(BRAND)).text_color(white())
                     }))),
             )
     }

@@ -30,7 +30,8 @@ use crate::list::column;
 use crate::playback_continuity::filter_unseen_related;
 use crate::sleeves::video_art;
 use crate::theme::{
-    ACCENT, BG, BRAND, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BORDER, INK, LINE, PEARL,
+    ACCENT, BG, BRAND, BRAND_ON, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BORDER, INK, LINE, PEARL,
+    PEARL_INK,
 };
 use crate::video_queue::VideoQueueItem;
 
@@ -1151,7 +1152,7 @@ impl PearTube {
                             .border_color(if is_selected { rgb(BRAND) } else { rgb(LINE) })
                             .text_xs()
                             .font_weight(if is_selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                            .text_color(if is_selected { rgb(0xffffff) } else { rgb(INK) })
+                            .text_color(if is_selected { rgb(BRAND_ON) } else { rgb(INK) })
                             .cursor_pointer()
                             .hover(|s| if is_selected { s } else { s.bg(rgb(CARD_ELEVATED)) })
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1803,7 +1804,7 @@ impl PearTube {
                                         .border_color(if active { rgb(BRAND) } else { rgb(LINE) })
                                         .text_xs()
                                         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                        .text_color(if active { rgb(0xffffff) } else { rgb(INK) })
+                                        .text_color(if active { rgb(BRAND_ON) } else { rgb(INK) })
                                         .cursor_pointer()
                                         .hover(|s| if active { s } else { s.bg(rgb(CARD_ELEVATED)) })
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2080,7 +2081,7 @@ impl PearTube {
                                 .bg(rgb(DANGER))
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0xffffff))
+                                .text_color(rgb(PEARL_INK))
                                 .child("LIVE"),
                         )
                     })

@@ -91,7 +91,7 @@ struct PTPearTubeLogoMark: View {
                 )
             Image(systemName: "play.fill")
                 .font(.system(size: size * 0.44, weight: .bold))
-                .foregroundStyle(PTColor.brandOn)
+                .foregroundStyle(Color.white)
                 .offset(x: size * 0.04)
         }
         .frame(width: size, height: size)

@@ -36,10 +36,10 @@ export const page = `<!doctype html>
     --r-control:10px; --r-card:14px; --r-panel:18px; --r-pill:999px;
     --t-fast:120ms; --t-base:160ms; --ease:cubic-bezier(.2,.8,.2,1); }
   html[data-theme='light'] { color-scheme: light; --bg:#f7f8fa; --surface:#fff; --raised:#eef1f6; --line:#e3e7ee; --text:#0d1016; --dim:#5b6475;
-    --brand:#7c3aed; --brand-hover:#6d28d9; --brand-soft:rgba(124,58,237,.12); --ring:#7c3aed;
+    --brand:#7c3aed; --brand-hover:#6d28d9; --brand-soft:rgba(124,58,237,.12); --ring:#7c3aed; --on-brand:#fff;
     --ok:#127a48; --warn:#8a5200; --bad:#b3261e; }
   @media (prefers-color-scheme: light) { html[data-theme='system'], html:not([data-theme]) { color-scheme: light; --bg:#f7f8fa; --surface:#fff; --raised:#eef1f6; --line:#e3e7ee; --text:#0d1016; --dim:#5b6475;
-    --brand:#7c3aed; --brand-hover:#6d28d9; --brand-soft:rgba(124,58,237,.12); --ring:#7c3aed;
+    --brand:#7c3aed; --brand-hover:#6d28d9; --brand-soft:rgba(124,58,237,.12); --ring:#7c3aed; --on-brand:#fff;
     --ok:#127a48; --warn:#8a5200; --bad:#b3261e; } }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
@@ -677,6 +677,9 @@ export const page = `<!doctype html>
   .rooms a:hover { color: var(--text); background: var(--raised); }
   .row-item.now .label { color: var(--ring); }
   .tag.now { color: var(--ring); background: transparent; border: 1px solid currentColor; margin-left: 8px; vertical-align: 1px; }
+  /* Light --ring (the brand violet) on the brand-soft row over the page renders at 4.49:1, below 4.5, so the light theme uses the darker violet. */
+  html[data-theme='light'] .row-item.now .label, html[data-theme='light'] .tag.now { color: var(--brand-hover); }
+  @media (prefers-color-scheme: light) { html[data-theme='system'] .row-item.now .label, html[data-theme='system'] .tag.now, html:not([data-theme]) .row-item.now .label, html:not([data-theme]) .tag.now { color: var(--brand-hover); } }
   .track-play { flex: none; width: 36px; height: 36px; padding: 0; border-radius: 50%; border: 1px solid var(--line); background: transparent; color: var(--text); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
   .track-play svg { width: 14px; height: 14px; }
   .track-play:hover { border-color: var(--brand); }
@@ -1246,8 +1249,10 @@ export const page = `<!doctype html>
   .fp-title-row .heart-btn { width: 40px; height: 40px; margin-top: 2px; }
   /* Non-blocking Undo toast */
   #toast.has-act { display: inline-flex; align-items: center; gap: 12px; }
-  .toast-act { border: 0; background: transparent; color: var(--brand-hover); font: inherit; font-weight: 700; padding: 2px 6px; border-radius: 6px; cursor: pointer; }
+  /* The toast inverts the theme (its background is var(--text)), so its action needs a violet that reads on that background. */
+  .toast-act { border: 0; background: transparent; color: #6d28d9; font: inherit; font-weight: 700; padding: 2px 6px; border-radius: 6px; cursor: pointer; }
   html[data-theme='light'] .toast-act { color: #c4b5fd; }
+  @media (prefers-color-scheme: light) { html[data-theme='system'] .toast-act, html:not([data-theme]) .toast-act { color: #c4b5fd; } }
   .toast-act:hover { text-decoration: underline; }
   /* Pinned Liked Songs tile on Home */
   .home-pinned { margin-bottom: 32px; }
@@ -1297,6 +1302,7 @@ export const page = `<!doctype html>
   .np-progress { --played: 0; --buffered: 0; }
   .np-progress .scrub-buf, .fp-progress .scrub-buf { position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: rgba(234, 230, 221, 0.28); transform: scaleX(var(--buffered, 0)); transform-origin: left; border-radius: 2px; }
   html[data-theme='light'] .np-progress .scrub-buf, html[data-theme='light'] .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.16); }
+  @media (prefers-color-scheme: light) { html[data-theme='system'] .np-progress .scrub-buf, html[data-theme='system'] .fp-progress .scrub-buf, html:not([data-theme]) .np-progress .scrub-buf, html:not([data-theme]) .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.16); } }
   .fp-progress { position: relative; height: 44px; display: flex; align-items: center; margin: 4px 0 -8px; --played: 0; --buffered: 0; }
   .fp-progress::before, .fp-progress::after { content: ''; position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: var(--line); border-radius: 2px; }
   .fp-progress::after { background: var(--brand); transform: scaleX(var(--played, 0)); transform-origin: left; }

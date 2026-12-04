@@ -1002,7 +1002,8 @@ fun AddToLibrarySheet(
                             Switch(
                                 checked = sheet.audioOnly,
                                 onCheckedChange = null,
-                                colors = SwitchDefaults.colors(checkedTrackColor = Brand),
+                                // onPrimary (BrandOn) is for content on the brand; the thumb stays light like HardwareSwitch.
+                                colors = SwitchDefaults.colors(checkedTrackColor = Brand, checkedThumbColor = Color.White),
                             )
                         }
 

@@ -34,8 +34,8 @@ use crate::sleeves::{
     video_art_with_poster,
 };
 use crate::theme::{
-    ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BG, GLASS_BORDER, INK,
-    LINE, PEARL, PEARL_INK, WARN,
+    ACCENT, BG, BRAND, BRAND_HOVER, BRAND_ON, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BG,
+    GLASS_BORDER, INK, LINE, PEARL, PEARL_INK, WARN,
 };
 
 const CINEMA_TOPICS: &[&str] = &["Documentary", "Cinema", "Science", "History", "Tech"];
@@ -519,7 +519,7 @@ impl PearTube {
                             .border_color(if is_active { Hsla::from(rgb(BRAND)) } else { GLASS_BORDER })
                             .text_xs()
                             .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                            .text_color(if is_active { rgb(0xffffff) } else { rgb(INK) })
+                            .text_color(if is_active { rgb(BRAND_ON) } else { rgb(INK) })
                             .cursor_pointer()
                             .hover(|s| if is_active { s } else { s.bg(rgb(CARD_ELEVATED)) })
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1483,7 +1483,7 @@ impl PearTube {
                                     .border_color(if all_active { rgb(BRAND) } else { rgb(LINE) })
                                     .text_xs()
                                     .font_weight(if all_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                    .text_color(if all_active { rgb(0xffffff) } else { rgb(DIM) })
+                                    .text_color(if all_active { rgb(BRAND_ON) } else { rgb(DIM) })
                                     .cursor_pointer()
                                     .hover(|s| if all_active { s } else { s.text_color(rgb(INK)) })
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2608,7 +2608,7 @@ impl PearTube {
                     .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                     .cursor_pointer()
                     .bg(rgb(if active { BRAND } else { CARD_ELEVATED }))
-                    .text_color(rgb(if active { BG } else { INK }))
+                    .text_color(rgb(if active { BRAND_ON } else { INK }))
                     .border_1()
                     .border_color(if active { Hsla::from(rgb(BRAND)) } else { GLASS_BORDER })
                     .hover(move |s| {

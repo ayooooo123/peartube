@@ -6792,20 +6792,20 @@ private fun YouTubeResultCard(
             ) {
                 when {
                     isLoading -> CircularProgressIndicator(
-                        color = Color.White,
+                        color = BrandOn,
                         strokeWidth = 2.dp,
                         modifier = Modifier.size(16.dp),
                     )
                     isPlaying -> Icon(
                         imageVector = PauseIcon,
                         contentDescription = "Pause stream",
-                        tint = Color.White,
+                        tint = BrandOn,
                         modifier = Modifier.size(18.dp),
                     )
                     else -> Icon(
                         imageVector = PlayIcon,
                         contentDescription = "Stream audio",
-                        tint = if (isThis) Color.White else PearlInk,
+                        tint = if (isThis) BrandOn else PearlInk,
                         modifier = Modifier.size(18.dp),
                     )
                 }

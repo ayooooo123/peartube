@@ -252,14 +252,9 @@ function checkWebTokens (tokens, diffs) {
   const relPath = 'src/ui.js'
   const text = readFileSync(join(ROOT, relPath), 'utf8')
   const d = tokens.color.dark
+  const l = tokens.color.light
   const b = tokens.brand[tokens.brand.decision]
-  const rootMatch = text.match(/:root\s*\{([^}]*)\}/)
-  if (!rootMatch) {
-    diffs.push(`${relPath} (missing :root token block)`)
-    return
-  }
-  const block = rootMatch[1]
-  const expected = {
+  const dark = {
     '--bg': d.bg,
     '--surface': d.surface,
     '--raised': d.raised,
@@ -276,11 +271,44 @@ function checkWebTokens (tokens, diffs) {
     '--warn': d.warn,
     '--bad': d.bad
   }
-  for (const [cssVar, want] of Object.entries(expected)) {
-    const re = new RegExp(`${cssVar}\\s*:\\s*(#[0-9a-fA-F]{3,6})\\b`)
-    const m = block.match(re)
-    if (!m || m[1].toLowerCase() !== want.toLowerCase()) {
-      diffs.push(`${relPath} (${cssVar}: expected ${want}, got ${m ? m[1] : 'missing'})`)
+  // The light blocks do not set --pearl or --pearl-ink, so light mode keeps the dark pearl and only :root checks it.
+  const light = {
+    '--bg': l.bg,
+    '--surface': l.surface,
+    '--raised': l.raised,
+    '--line': l.line,
+    '--text': l.text,
+    '--dim': l.dim,
+    '--brand': b.light.base,
+    '--brand-hover': b.light.hover,
+    '--ring': b.light.ring,
+    '--on-brand': b.light.on,
+    '--ok': l.ok,
+    '--warn': l.warn,
+    '--bad': l.bad
+  }
+  // An explicit light theme and a system light theme each have their own block; both must match the light tokens.
+  const blocks = [
+    [':root', /:root\s*\{([^}]*)\}/, dark],
+    ["html[data-theme='light']", /html\[data-theme='light'\]\s*\{([^}]*)\}/, light],
+    [
+      'prefers-color-scheme: light',
+      /@media \(prefers-color-scheme: light\)\s*\{\s*html\[data-theme='system'\], html:not\(\[data-theme\]\)\s*\{([^}]*)\}/,
+      light
+    ]
+  ]
+  const fullHex = hex => (hex.length === 4 ? '#' + [...hex.slice(1)].map(c => c + c).join('') : hex).toLowerCase()
+  for (const [name, blockRe, expected] of blocks) {
+    const blockMatch = text.match(blockRe)
+    if (!blockMatch) {
+      diffs.push(`${relPath} (missing ${name} token block)`)
+      continue
+    }
+    for (const [cssVar, want] of Object.entries(expected)) {
+      const m = blockMatch[1].match(new RegExp(`${cssVar}\\s*:\\s*(#[0-9a-fA-F]{3,6})\\b`))
+      if (!m || fullHex(m[1]) !== want.toLowerCase()) {
+        diffs.push(`${relPath} ${name} (${cssVar}: expected ${want}, got ${m ? m[1] : 'missing'})`)
+      }
     }
   }
 }

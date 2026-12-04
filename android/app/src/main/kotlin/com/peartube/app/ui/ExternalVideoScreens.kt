@@ -317,7 +317,7 @@ fun ExternalVideoWatchScreen(
                                 ) {
                                     Text(
                                         text = lbl,
-                                        color = if (data.isLive) Color.White else Ink,
+                                        color = if (data.isLive) PearlInk else Ink,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
                                     )
@@ -1580,7 +1580,7 @@ private fun ChannelVideoCard(
                 ) {
                     Text(
                         text = "LIVE",
-                        color = Color.White,
+                        color = PearlInk,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                     )

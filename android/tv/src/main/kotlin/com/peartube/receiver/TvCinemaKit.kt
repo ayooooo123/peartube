@@ -1980,7 +1980,7 @@ fun TvAlphabetScrubber(
                 Text(
                     text = ch.toString(),
                     color = when {
-                        focused -> TvWhite
+                        focused -> TvBrandOn
                         isActive -> TvBrandHover
                         enabled -> TvDim
                         else -> TvMuted.copy(alpha = 0.35f)

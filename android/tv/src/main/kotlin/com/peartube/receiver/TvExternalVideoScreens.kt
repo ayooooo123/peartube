@@ -606,7 +606,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                 durText?.let { lbl ->
                                     TvBadge(
                                         text = lbl,
-                                        color = if (data.isLive) TvWhite else TvInk,
+                                        color = if (data.isLive) TvPearlInk else TvInk,
                                         background = if (data.isLive) TvDanger else TvBlack.copy(alpha = 0.84f),
                                         modifier = Modifier
                                             .align(Alignment.BottomEnd)

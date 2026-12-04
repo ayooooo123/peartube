@@ -188,7 +188,7 @@ fun PearTubeTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = darkColorScheme(
             primary = Brand,
-            onPrimary = Color.White,
+            onPrimary = BrandOn,
             background = Bg,
             onBackground = Ink,
             surface = Bg,

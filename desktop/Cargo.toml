@@ -13,6 +13,10 @@ engine-js = ["dep:bare-kit", "dep:bare-stow-host"]
 # (sync-native.py fetches it) instead of the Bare worklet and bare-kit.
 # desktop/bundle.sh --engine rust turns this on.
 engine-rust = []
+# Statically links peartube-native-ffi (rlib) directly into the macOS binary under
+# one fat LTO pass; desktop/bundle.sh generates a temporary overlay manifest in
+# target/static-manifest/ when PEARTUBE_NATIVE_STACK is set.
+engine-rust-static = ["engine-rust"]
 
 [[bin]]
 name = "PearTube"

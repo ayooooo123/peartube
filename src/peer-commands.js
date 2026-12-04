@@ -34,52 +34,64 @@ function buildHandlers(getState) {
     acquire: async (params = {}) => {
       const st = S()
       const acq = requireFeature(st.acquirer, 'Acquirer')
-      return acq.enqueue(params)
+      return acq.add(params)
     },
     'jobs.list': async () => {
       const st = S()
-      const jobs = st.acquirer ? st.acquirer.list() : []
-      const providerJobs = st.mirror?.listJobs ? st.mirror.listJobs() : []
-      return { jobs, providerJobs }
+      const base = st.acquirer ? st.acquirer.list() : st.fallbackJobs?.() || []
+      const extra = st.mirror?.listProviderJobs?.() || []
+      return { jobs: extra.length ? [...base, ...extra] : base }
     },
     'jobs.get': async ({ id } = {}) => {
       const st = S()
-      const job = st.acquirer?.get?.(id) || st.mirror?.getJob?.(id) || null
+      const job =
+        (st.acquirer
+          ? st.acquirer.get(id)
+          : st.fallbackJobs?.().find((j) => j.jobId === id) || null) ||
+        st.mirror?.getProviderJob?.(id) ||
+        null
       if (!job) throw new Error('Job not found')
       return job
     },
     'jobs.delete': async ({ id } = {}) => {
       const st = S()
-      if (st.acquirer?.cancel?.(id)) return { removed: true, id }
-      if (st.mirror?.cancelJob?.(id)) return { removed: true, id }
-      throw new Error('Job not found')
+      const removed =
+        (st.acquirer ? st.acquirer.cancel(id) : null) || st.mirror?.cancelProviderJob?.(id) || null
+      if (!removed) throw new Error('Job not found')
+      return removed
     },
-    'jobs.retry': async ({ id } = {}) => requireFeature(S().acquirer, 'Acquirer').retry(id),
+    'jobs.retry': async ({ id } = {}) => {
+      const st = S()
+      return st.mirror?.retryProviderJob?.(id) || st.acquirer?.retry?.(id) || null
+    },
     'jobs.resume': async () => {
-      const acq = requireFeature(S().acquirer, 'Acquirer')
-      acq.kick?.()
-      return { ok: true }
+      const st = S()
+      st.acquirer?.kick?.()
+      const resumed = st.mirror?.wakeProviderJobs?.() || 0
+      return { resumed }
     },
 
     // Plugins, Mirror & Providers
-    'plugins.list': async () => ({ plugins: S().mirror?.status?.() || [] }),
+    'plugins.list': async () => ({ plugins: S().mirror ? S().mirror.list() : [] }),
     'plugins.run': async ({ name, params = {} } = {}) =>
       requireFeature(S().mirror, 'Mirror host').run(name, params),
-    'mirror.run': async (params = {}) =>
-      requireFeature(S().mirror, 'Mirror host').run('feed-mirror', params),
+    'mirror.run': async (params = {}) => {
+      const { plugin = 'http-acquire', ...payload } = params || {}
+      return requireFeature(S().mirror, 'Mirror host').run(plugin, payload)
+    },
     'providers.search': async ({ name, ...params } = {}) =>
-      requireFeature(S().mirror, 'Mirror host').providerSearch(name, params),
+      requireFeature(S().mirror, 'Mirror host').searchProvider(name, params),
     'providers.browse': async ({ name, ...params } = {}) =>
-      requireFeature(S().mirror, 'Mirror host').providerBrowse(name, params),
+      requireFeature(S().mirror, 'Mirror host').browseProvider(name, params),
     'providers.mirror': async ({ name, ...params } = {}) =>
-      requireFeature(S().mirror, 'Mirror host').providerMirror(name, params),
+      requireFeature(S().mirror, 'Mirror host').mirrorProvider(name, params),
 
     // Discover v2
     'discover.creators.list': async () => requireFeature(S().discover, 'Discover').listCreators(),
     'discover.creators.add': async (params = {}) =>
-      requireFeature(S().discover, 'Discover').addCreator(params),
+      requireFeature(S().discover, 'Discover').followCreator(params),
     'discover.creators.delete': async ({ id } = {}) =>
-      requireFeature(S().discover, 'Discover').removeCreator(id),
+      requireFeature(S().discover, 'Discover').unfollowCreator(id),
     'discover.feed': async (params = {}) => requireFeature(S().discover, 'Discover').feed(params),
     'discover.browse': async (params = {}) =>
       requireFeature(S().discover, 'Discover').browse(params),
@@ -93,44 +105,62 @@ function buildHandlers(getState) {
     'external.config.put': async (params = {}) =>
       requireFeature(S().external, 'External streaming').updateConfig(params),
     'external.test': async (params = {}) =>
-      requireFeature(S().external, 'External streaming').testProvider(params),
+      requireFeature(S().external, 'External streaming').testTarget(params),
     'external.search': async (params = {}) =>
-      requireFeature(S().external, 'External streaming').search(params),
-    'external.resolve': async (params = {}) =>
-      requireFeature(S().external, 'External streaming').resolve(params),
-    'external.refresh': async (params = {}) =>
-      requireFeature(S().external, 'External streaming').refresh(params),
+      requireFeature(S().external, 'External streaming').searchStreams(params),
+    'external.resolve': async ({ candidateId } = {}) =>
+      requireFeature(S().external, 'External streaming').resolveCandidate(candidateId),
+    'external.refresh': async ({ token } = {}) =>
+      requireFeature(S().external, 'External streaming').refreshStream(token),
     'external.play': async (params = {}) =>
-      requireFeature(S().external, 'External streaming').play(params),
+      requireFeature(S().external, 'External streaming').resolvePlay(params),
     'external.prewarm': async (params = {}) =>
-      requireFeature(S().external, 'External streaming').prewarm(params),
+      requireFeature(S().external, 'External streaming').prewarmPlay(params),
     'external.save': async (params = {}) =>
-      requireFeature(S().external, 'External streaming').save(params),
+      requireFeature(S().external, 'External streaming').saveToPearTube(params),
     'catalog.browse': async (params = {}) =>
-      requireFeature(S().external, 'Catalog').browseCatalog(params),
+      requireFeature(S().external, 'Catalog').browseCatalog({
+        type: params.type || 'movie',
+        list: params.list || 'top',
+        genre: params.genre || '',
+        query: params.query ?? params.q ?? '',
+        skip: Number(params.skip) || 0
+      }),
     'catalog.title': async ({ id, type = '' } = {}) =>
-      requireFeature(S().external, 'Catalog').getTitle(id, type),
+      requireFeature(S().external, 'Catalog').titleDetail(id, { type }),
 
     // P2P Metadata
     'meta.sources.list': async () => {
       const meta = requireFeature(S().node?.meta, 'Metadata')
-      return { sources: meta.listSources(), peerMesh: meta.peerMesh?.() || null }
+      return { sources: meta.listSources(), peerMesh: meta.peerStats?.() || null }
     },
     'meta.sources.add': async ({ key } = {}) => {
       const st = S()
       const meta = requireFeature(st.node?.meta, 'Metadata')
       const source = await meta.addSource(key)
-      st.onMetaSourcesChanged?.(meta.listSources())
+      await st.onMetaSourcesChanged?.(meta.listSources())
       return { source, sources: meta.listSources() }
     },
     'meta.sources.delete': async ({ key } = {}) => {
       const st = S()
       const meta = requireFeature(st.node?.meta, 'Metadata')
       await meta.removeSource(key)
-      st.onMetaSourcesChanged?.(meta.listSources())
+      await st.onMetaSourcesChanged?.(meta.listSources())
       return { removed: true, sources: meta.listSources() }
     },
-    'meta.search': async (params = {}) => requireFeature(S().node?.meta, 'Metadata').search(params),
+    'meta.search': async ({ kind = '', q = '', limit = 20 } = {}) => {
+      const meta = requireFeature(S().node?.meta, 'Metadata')
+      const raw = meta.searchIndex ? await meta.searchIndex(kind, q, { limit }) : []
+      const list = Array.isArray(raw) ? raw : raw?.hits || []
+      return {
+        hits: list.map((h) => ({
+          ...h,
+          thumbHash: h.thumbHash?.byteLength ? b4a.toString(h.thumbHash, 'base64') : '',
+          posterUrl: h.posterHash ? `/v1/art/${h.posterHash}` : null
+        })),
+        source: list[0]?.source ?? raw?.source ?? null
+      }
+    },
     'meta.card': async ({ id } = {}) => requireFeature(S().node?.meta, 'Metadata').getCard(id),
     'meta.detail': async ({ id } = {}) => requireFeature(S().node?.meta, 'Metadata').getDetail(id),
     'meta.list': async ({ kind, slug } = {}) =>
@@ -139,8 +169,10 @@ function buildHandlers(getState) {
       requireFeature(S().node?.meta, 'Metadata').cacheRecord(params),
 
     // Chromecast
-    'chromecast.devices': async () => ({ devices: S().chromecast?.listDevices?.() || [] }),
-    'chromecast.discover': async () => requireFeature(S().chromecast, 'Chromecast').discover(),
+    'chromecast.devices': async () => ({ devices: S().chromecast?.devices?.() || [] }),
+    'chromecast.discover': async (params = {}) => ({
+      devices: await requireFeature(S().chromecast, 'Chromecast').discover(params)
+    }),
     'chromecast.status': async () => S().chromecast?.status?.() || { state: 'idle' },
     'chromecast.play': async (params = {}) =>
       requireFeature(S().chromecast, 'Chromecast').play(params),
@@ -212,12 +244,12 @@ export function createPeerCommands(getState) {
     }
 
     if (kind === 'discover-thumb') {
-      if (!st.discover?.fetchThumbnail) return empty
-      const thumb = await st.discover.fetchThumbnail(id)
+      if (!st.discover?.thumb) return empty
+      const thumb = await st.discover.thumb(id)
       if (!thumb?.bytes) return empty
       return {
         found: true,
-        mime: thumb.mime || 'image/jpeg',
+        mime: thumb.type || thumb.mime || 'image/jpeg',
         etag: '',
         bytes: thumb.bytes
       }
@@ -229,7 +261,7 @@ export function createPeerCommands(getState) {
       if (!thumb?.bytes) return empty
       return {
         found: true,
-        mime: thumb.mime || 'image/jpeg',
+        mime: thumb.type || thumb.mime || 'image/jpeg',
         etag: '',
         bytes: thumb.bytes
       }

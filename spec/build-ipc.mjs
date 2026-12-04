@@ -6,7 +6,8 @@
 //   - ios/Packages/PearTubeIPC/{Schema,HRPC}            (Swift SPM packages via hyperschema-swift + hrpc-swift)
 //   - spec/ipc-fixtures.json                            (canonical hex vectors for Rust and Kotlin parity tests)
 // Append only: never reorder, retype, or remove fields or command IDs.
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import b4a from 'b4a'
 import c from 'compact-encoding'
@@ -172,9 +173,15 @@ const swiftHrpc = SwiftHRPC.from(swiftSchema, swiftHrpcDir)
 registerCommands(swiftHrpc)
 SwiftHRPC.toDisk(swiftHrpc, swiftHrpcDir, {
   schemaPackagePath: '../Schema',
-  schemaPackageName: 'PearTubeIPCSchema',
-  schemaPackageId: 'schema'
+  schemaPackageName: 'Schema',
+  schemaPackageId: 'Schema'
 })
+// Match Schema/Package.swift and bare-rpc-swift minimum platforms (.macOS(.v13), .iOS(.v15)).
+const hrpcPkgPath = join(swiftHrpcDir, 'Package.swift')
+const hrpcPkg = readFileSync(hrpcPkgPath, 'utf8')
+  .replace('platforms: [.macOS(.v11), .iOS(.v14)]', 'platforms: [.macOS(.v13), .iOS(.v15)]')
+  .replace('package: "schema"', 'package: "Schema"')
+writeFileSync(hrpcPkgPath, hrpcPkg)
 
 // 3. Emit cross-language canonical byte fixtures (verified by Rust & Kotlin tests)
 const { getEncoding } = await import(new URL('./ipc-schema/index.js', import.meta.url))

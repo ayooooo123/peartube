@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "HRPC",
-  platforms: [.macOS(.v11), .iOS(.v14)],
+  platforms: [.macOS(.v13), .iOS(.v15)],
   products: [
     .library(name: "HRPC", targets: ["HRPC"])
   ],
@@ -16,7 +16,7 @@ let package = Package(
       name: "HRPC",
       dependencies: [
         .product(name: "BareRPC", package: "bare-rpc-swift"),
-        .product(name: "PearTubeIPCSchema", package: "schema")
+        .product(name: "Schema", package: "Schema")
       ],
       path: "Sources"
     )

@@ -782,7 +782,11 @@ final class AppModel: ObservableObject {
     }
     var apiBaseURL: URL? {
         let raw = status.string("apiUrl")
-        return raw.isEmpty ? nil : URL(string: raw)
+        if !raw.isEmpty, let url = URL(string: raw) { return url }
+        if running && WorkerRPCTransport.current != nil {
+            return URL(string: "http://peartube.ipc")
+        }
+        return nil
     }
     var loopback: LoopbackApi? { apiBaseURL.map { LoopbackApi(baseURL: $0) } }
     var activeJobs: [AcquireJob] { jobs.filter(\.isActive) }
@@ -5440,17 +5444,34 @@ final class AppModel: ObservableObject {
         }
     }
     func download(_ entry: MediaEntry) {
-        guard downloadTasks[entry.key] == nil, let url = URL(string: entry.downloadURL.isEmpty ? entry.streamURL : entry.downloadURL) else { return }
+        let useIpc = isP2PEntry(entry) && WorkerRPCTransport.current != nil
+        let httpURL = URL(string: entry.downloadURL.isEmpty ? entry.streamURL : entry.downloadURL)
+        guard downloadTasks[entry.key] == nil, useIpc || httpURL != nil else { return }
         downloads[entry.key] = 0
         notice = "Downloading \(entry.title) to Files…"
         let key = entry.key
         let rawTitle = entry.episode.map { entry.title.localizedCaseInsensitiveContains($0) ? entry.title : "\(entry.title) \($0)" } ?? entry.title
+        let transport = useIpc ? WorkerRPCTransport.current : nil
         downloadTasks[key] = Task { [weak self] in
             guard let self else { return }
             _ = try? await self.worker?.request("warm", ["key": key])
             do {
-                let savedName = try await Self.streamToDocuments(url: url, fallbackTitle: rawTitle, expectedSize: Int64(entry.size)) { written in
-                    await MainActor.run { self.downloads[key] = Double(written) }
+                let savedName: String
+                if let transport {
+                    savedName = try await Self.streamIpcToDocuments(
+                        transport: transport,
+                        entryKey: key,
+                        fallbackTitle: rawTitle,
+                        expectedSize: Int64(entry.size)
+                    ) { written in
+                        await MainActor.run { self.downloads[key] = Double(written) }
+                    }
+                } else if let url = httpURL {
+                    savedName = try await Self.streamToDocuments(url: url, fallbackTitle: rawTitle, expectedSize: Int64(entry.size)) { written in
+                        await MainActor.run { self.downloads[key] = Double(written) }
+                    }
+                } else {
+                    throw AppFailure("No downloadable stream for \(entry.title)")
                 }
                 self.notice = "Saved \(savedName) to Files"
             } catch is CancellationError {
@@ -5546,6 +5567,71 @@ final class AppModel: ObservableObject {
             try FileManager.default.moveItem(at: partURL, to: finalURL)
             return fileName
         } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: partURL)
+            throw error
+        }
+    }
+    nonisolated private static func streamIpcToDocuments(
+        transport: WorkerRPCTransport,
+        entryKey: String,
+        fallbackTitle: String,
+        expectedSize: Int64,
+        onProgress: @Sendable @escaping (Int64) async -> Void
+    ) async throws -> String {
+        let opened = try await transport.mediaOpen(kind: "p2p", key: entryKey, purpose: "download")
+        defer {
+            Task.detached(priority: .utility) {
+                try? await transport.mediaClose(handle: opened.handle)
+            }
+        }
+        let targetSize = opened.size > 0 ? Int64(opened.size) : expectedSize
+        let cleanFallback = fallbackTitle.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let ext = opened.ext.isEmpty ? "mkv" : opened.ext
+        let fallback = cleanFallback.isEmpty ? "PearTube Video.\(ext)" : (cleanFallback.contains(".") ? cleanFallback : "\(cleanFallback).\(ext)")
+        let rawName = opened.suggestedFilename.isEmpty ? fallback : opened.suggestedFilename
+        let fileName = rawName.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard let docDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            throw AppFailure("Documents directory unavailable")
+        }
+        let docs = docDir.appendingPathComponent("Downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let finalURL = docs.appendingPathComponent(fileName)
+        let partURL = docs.appendingPathComponent(".\(fileName).part")
+        try? FileManager.default.removeItem(at: partURL)
+        FileManager.default.createFile(atPath: partURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: partURL)
+        var written: Int64 = 0
+        let readLen: UInt = targetSize > 0 ? UInt(targetSize) : UInt.max
+        let stream = try await transport.mediaRead(handle: opened.handle, offset: 0, length: readLen)
+        do {
+            var lastUpdate = Date.distantPast
+            for try await chunk in stream {
+                if Task.isCancelled {
+                    await stream.destroy()
+                    throw CancellationError()
+                }
+                if !chunk.isEmpty {
+                    try handle.write(contentsOf: chunk)
+                    written += Int64(chunk.count)
+                    if Date().timeIntervalSince(lastUpdate) >= 0.2 {
+                        lastUpdate = Date()
+                        await onProgress(written)
+                    }
+                }
+            }
+            try handle.synchronize()
+            try handle.close()
+            if targetSize > 0 && written != targetSize {
+                throw AppFailure("Incomplete download (\(written) of \(targetSize) bytes)")
+            }
+            if FileManager.default.fileExists(atPath: finalURL.path) { try FileManager.default.removeItem(at: finalURL) }
+            try FileManager.default.moveItem(at: partURL, to: finalURL)
+            return fileName
+        } catch {
+            await stream.destroy()
             try? handle.close()
             try? FileManager.default.removeItem(at: partURL)
             throw error

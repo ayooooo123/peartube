@@ -63,6 +63,7 @@ import com.peartube.app.saveExternalStream
 import com.peartube.app.searchExternalStreams
 import com.peartube.app.testExternalTarget
 import com.peartube.app.updateExternalConfig
+import com.peartube.shared.SimilarTitlesLogic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -264,6 +265,8 @@ data class TvTitleDetailState(
     val type: String = "movie",
     val busy: Boolean = false,
     val detail: CatalogTitleDetail? = null,
+    val similar: List<CatalogBrowseItem> = emptyList(),
+    val similarBusy: Boolean = false,
     val error: String? = null,
 )
 
@@ -1700,6 +1703,18 @@ class TvModel(
     private var creatorChannelJob: Job? = null
     private var creatorChannelRequestKey: String = ""
     private var titleDetailJob: Job? = null
+    private var similarTitlesJob: Job? = null
+    internal val sessionShuffleSeed: Long = kotlin.random.Random.nextLong()
+    private val detailCacheLock = Any()
+    private val titleDetailCache = object : LinkedHashMap<String, CatalogTitleDetail>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CatalogTitleDetail>?): Boolean = size > 32
+    }
+    private val similarTitlesCache = object : LinkedHashMap<String, List<CatalogBrowseItem>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<CatalogBrowseItem>>?): Boolean = size > 32
+    }
+    private val similarBrowseCache = object : LinkedHashMap<SimilarTitlesLogic.SimilarQuerySpec, List<CatalogBrowseItem>>(48, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SimilarTitlesLogic.SimilarQuerySpec, List<CatalogBrowseItem>>?): Boolean = size > 48
+    }
     private var searchJob: Job? = null
     private var externalPlayJob: Job? = null
     private var playbackRecoveryJob: Job? = null
@@ -1847,13 +1862,25 @@ class TvModel(
     }
 
     fun navigateBack(): Boolean {
-        val next = TvStateLogic.navigateBack(_navState.value) ?: return false
-        if (_navState.value.overlay == TvOverlay.SourcesPicker && next.overlay != TvOverlay.SourcesPicker) {
+        val prev = _navState.value
+        val next = TvStateLogic.navigateBack(prev) ?: return false
+        if (prev.overlay == TvOverlay.SourcesPicker && next.overlay != TvOverlay.SourcesPicker) {
             externalSourcesJob?.cancel()
             externalSourcesJob = null
             _externalSearchState.value = TvExternalSearchState()
         }
         _navState.value = next
+        val nextRoute = next.currentRoute
+        if (nextRoute is TvRoute.TitleDetail && nextRoute != prev.currentRoute) {
+            val cleanImdb = TvRecentWatchLogic.normalizeImdbId(nextRoute.imdbId)
+            if (cleanImdb.startsWith("tt")) {
+                loadTitleDetail(cleanImdb, nextRoute.type)
+            } else {
+                titleDetailJob?.cancel()
+                similarTitlesJob?.cancel()
+                _titleDetailState.value = TvTitleDetailState(imdbId = nextRoute.imdbId, type = nextRoute.type)
+            }
+        }
         return true
     }
 
@@ -1889,7 +1916,12 @@ class TvModel(
             val res = loopbackApi.browseCatalog(type = type, list = list, genre = genre, skip = 0)
             if (_shelfBrowseState.value.route != route) return@launch
             res.onSuccess { page ->
-                val merged = TvShelfLogic.mergePageItems(seeded, page.items)
+                val shuffledIncoming = TvShelfLogic.shuffleForSession(
+                    page.items,
+                    sessionShuffleSeed,
+                    "${route.shelfId}:skip:0",
+                )
+                val merged = TvShelfLogic.mergePageItems(seeded, shuffledIncoming)
                 _shelfBrowseState.value = _shelfBrowseState.value.copy(
                     items = merged,
                     busy = false,
@@ -1921,7 +1953,12 @@ class TvModel(
             val latest = _shelfBrowseState.value
             if (latest.route != route) return@launch
             res.onSuccess { page ->
-                val merged = TvShelfLogic.mergePageItems(latest.items, page.items)
+                val shuffledIncoming = TvShelfLogic.shuffleForSession(
+                    page.items,
+                    sessionShuffleSeed,
+                    "${route.shelfId}:skip:${cur.nextSkip}",
+                )
+                val merged = TvShelfLogic.mergePageItems(latest.items, shuffledIncoming)
                 val gained = merged.size > latest.items.size
                 _shelfBrowseState.value = latest.copy(
                     items = merged,
@@ -2135,20 +2172,21 @@ class TvModel(
                     }.map { it.await() }
                     for ((spec, items) in fetched) {
                         if (items.isNotEmpty()) {
+                            val shuffled = TvShelfLogic.shuffleForSession(items, sessionShuffleSeed, spec.id)
                             rawById[spec.id] = TvCatalogShelf(
                                 id = spec.id,
                                 title = spec.title,
                                 type = spec.type,
                                 list = spec.list,
                                 genre = spec.genre,
-                                items = items,
+                                items = shuffled,
                                 hasMore = items.size >= 15,
                                 nextSkip = items.size,
                             )
                             if (spec.id == "home_trending_movies" && _discoverItems.value.isEmpty()) {
-                                _discoverItems.value = items
+                                _discoverItems.value = shuffled
                             } else if (spec.id == "home_trending_series" && _discoverTrendingSeries.value.isEmpty()) {
-                                _discoverTrendingSeries.value = items
+                                _discoverTrendingSeries.value = shuffled
                             }
                         }
                     }
@@ -2196,13 +2234,14 @@ class TvModel(
                     }.map { it.await() }
                     for ((spec, items) in fetched) {
                         if (items.isNotEmpty()) {
+                            val shuffled = TvShelfLogic.shuffleForSession(items, sessionShuffleSeed, spec.id)
                             rawById[spec.id] = TvCatalogShelf(
                                 id = spec.id,
                                 title = spec.title,
                                 type = spec.type,
                                 list = spec.list,
                                 genre = spec.genre,
-                                items = items,
+                                items = shuffled,
                                 hasMore = items.size >= 15,
                                 nextSkip = items.size,
                             )
@@ -2254,7 +2293,12 @@ class TvModel(
                 .map { it.imdbId.trim().lowercase(Locale.ROOT) }
                 .toSet()
             res.onSuccess { page ->
-                val merged = TvShelfLogic.mergePageItems(latestShelf.items, page.items, globalExcludedIds = siblingIds)
+                val shuffledIncoming = TvShelfLogic.shuffleForSession(
+                    page.items,
+                    sessionShuffleSeed,
+                    "${shelf.id}:skip:${latestShelf.nextSkip}",
+                )
+                val merged = TvShelfLogic.mergePageItems(latestShelf.items, shuffledIncoming, globalExcludedIds = siblingIds)
                 val gained = merged.size > latestShelf.items.size
                 flow.value = latestList.toMutableList().also {
                     it[latestIdx] = latestShelf.copy(
@@ -2278,22 +2322,28 @@ class TvModel(
         val curList = _discoverList.value
         val curGenre = _discoverGenre.value
         _discoverLoadingMore.value = true
+        val requestSkip = discoverGridNextSkip
         scope.launch {
             val res = loopbackApi.browseCatalog(
                 type = browseType,
                 list = curList,
                 genre = curGenre,
-                skip = discoverGridNextSkip,
+                skip = requestSkip,
             )
             if (_discoverType.value != browseType || _discoverList.value != curList || _discoverGenre.value != curGenre) {
                 _discoverLoadingMore.value = false
                 return@launch
             }
             res.onSuccess { page ->
-                val merged = TvShelfLogic.mergePageItems(_discoverItems.value, page.items)
+                val shuffledIncoming = TvShelfLogic.shuffleForSession(
+                    page.items,
+                    sessionShuffleSeed,
+                    "grid:$browseType:$curList:$curGenre:skip:$requestSkip",
+                )
+                val merged = TvShelfLogic.mergePageItems(_discoverItems.value, shuffledIncoming)
                 val gained = merged.size > _discoverItems.value.size
                 _discoverItems.value = merged
-                discoverGridNextSkip += page.items.size.coerceAtLeast(20)
+                discoverGridNextSkip = requestSkip + page.items.size.coerceAtLeast(20)
                 _discoverHasMore.value = page.items.isNotEmpty() && gained
             }
             _discoverLoadingMore.value = false
@@ -2312,14 +2362,16 @@ class TvModel(
         if (_navState.value.activeTab == TvTab.Discover && _discoverGenre.value.isEmpty() && _discoverList.value == "top") {
             refreshDiscoverShelves(browseType, force = false)
         }
+        val curList = _discoverList.value
+        val curGenre = _discoverGenre.value
         catalogBrowseJob = scope.launch {
             try {
                 coroutineScope {
                     val primaryDef = async {
                         loopbackApi.browseCatalog(
                             type = browseType,
-                            list = _discoverList.value,
-                            genre = _discoverGenre.value,
+                            list = curList,
+                            genre = curGenre,
                         )
                     }
                     val seriesDef = async {
@@ -2329,7 +2381,13 @@ class TvModel(
                     }
                     val primaryRes = primaryDef.await()
                     primaryRes.onSuccess { res ->
-                        val deduped = TvShelfLogic.mergePageItems(emptyList(), res.items)
+                        val primaryScope = if (browseType == "movie" && curList == "top" && curGenre.isEmpty()) {
+                            "home_trending_movies"
+                        } else {
+                            "grid:$browseType:$curList:$curGenre:skip:0"
+                        }
+                        val shuffled = TvShelfLogic.shuffleForSession(res.items, sessionShuffleSeed, primaryScope)
+                        val deduped = TvShelfLogic.mergePageItems(emptyList(), shuffled)
                         _discoverItems.value = deduped
                         discoverGridNextSkip = res.items.size
                         _discoverHasMore.value = res.items.isNotEmpty()
@@ -2338,7 +2396,12 @@ class TvModel(
                         _discoverError.value = err.message ?: "Could not load catalog."
                     }
                     seriesDef.await()?.onSuccess { res ->
-                        _discoverTrendingSeries.value = TvShelfLogic.mergePageItems(emptyList(), res.items)
+                        val shuffledSeries = TvShelfLogic.shuffleForSession(
+                            res.items,
+                            sessionShuffleSeed,
+                            "home_trending_series",
+                        )
+                        _discoverTrendingSeries.value = TvShelfLogic.mergePageItems(emptyList(), shuffledSeries)
                     }
                 }
             } finally {
@@ -2912,26 +2975,147 @@ class TvModel(
         _searchExternalCreators.value = TvStateLogic.syncCreatorListFollowState(_searchExternalCreators.value, creators)
     }
 
+    private fun tvCatalogBlockedByPrivacy(): Boolean =
+        _settings.value.privateRouting || _settings.value.p2pOnlyMetadata
+
     fun loadTitleDetail(imdbId: String, type: String = "movie") {
-        if (_apiUrl.value.isNullOrBlank()) return
+        val cleanImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
+        val normType = if (type.trim().equals("series", ignoreCase = true)) "series" else "movie"
+        val cacheKey = "$normType:$cleanImdb"
         titleDetailJob?.cancel()
-        _titleDetailState.value = TvTitleDetailState(imdbId = imdbId, type = type, busy = true)
+        similarTitlesJob?.cancel()
+
+        val cachedDetail = synchronized(detailCacheLock) { titleDetailCache[cacheKey] }
+        val cachedSimilar = synchronized(detailCacheLock) {
+            similarTitlesCache[cacheKey]
+                ?: cachedDetail?.let { similarTitlesCache["${it.type}:$cleanImdb"] }
+        }
+        if (cachedDetail != null) {
+            val needSimilar = cachedSimilar == null && !tvCatalogBlockedByPrivacy() && !_apiUrl.value.isNullOrBlank()
+            _titleDetailState.value = TvTitleDetailState(
+                imdbId = cleanImdb,
+                type = cachedDetail.type,
+                busy = false,
+                detail = cachedDetail,
+                similar = cachedSimilar.orEmpty(),
+                similarBusy = needSimilar,
+            )
+            if (needSimilar) {
+                loadSimilarTitlesForDetail(cleanImdb, cachedDetail)
+            }
+            return
+        }
+
+        if (_apiUrl.value.isNullOrBlank()) {
+            _titleDetailState.value = TvTitleDetailState(
+                imdbId = cleanImdb.ifEmpty { imdbId },
+                type = normType,
+                busy = false,
+                similar = cachedSimilar.orEmpty(),
+            )
+            return
+        }
+
+        _titleDetailState.value = TvTitleDetailState(
+            imdbId = cleanImdb.ifEmpty { imdbId },
+            type = normType,
+            busy = true,
+            similar = cachedSimilar.orEmpty(),
+        )
         titleDetailJob = scope.launch {
-            val res = loopbackApi.getCatalogTitle(imdbId = imdbId, type = type)
+            val res = loopbackApi.getCatalogTitle(imdbId = cleanImdb.ifEmpty { imdbId }, type = normType)
+            if (TvRecentWatchLogic.normalizeImdbId(_titleDetailState.value.imdbId) != cleanImdb) return@launch
             res.onSuccess { detail ->
+                val detailType = if (detail.type.trim().equals("series", ignoreCase = true)) "series" else "movie"
+                val detailKey = "$detailType:$cleanImdb"
+                val simCached = synchronized(detailCacheLock) {
+                    titleDetailCache[cacheKey] = detail
+                    if (detailKey != cacheKey) titleDetailCache[detailKey] = detail
+                    similarTitlesCache[detailKey] ?: similarTitlesCache[cacheKey]
+                }
+                val needSimilar = simCached == null && !tvCatalogBlockedByPrivacy()
                 _titleDetailState.value = TvTitleDetailState(
-                    imdbId = imdbId,
+                    imdbId = cleanImdb,
                     type = detail.type,
                     busy = false,
                     detail = detail,
+                    similar = simCached.orEmpty(),
+                    similarBusy = needSimilar,
                 )
+                if (needSimilar) {
+                    loadSimilarTitlesForDetail(cleanImdb, detail)
+                }
             }.onFailure { err ->
                 _titleDetailState.value = TvTitleDetailState(
-                    imdbId = imdbId,
-                    type = type,
+                    imdbId = cleanImdb.ifEmpty { imdbId },
+                    type = normType,
                     busy = false,
                     error = err.message ?: "Could not load title details.",
                 )
+            }
+        }
+    }
+
+    private fun loadSimilarTitlesForDetail(cleanImdb: String, detail: CatalogTitleDetail) {
+        if (cleanImdb.isEmpty() || tvCatalogBlockedByPrivacy() || _apiUrl.value.isNullOrBlank()) {
+            if (TvRecentWatchLogic.normalizeImdbId(_titleDetailState.value.imdbId) == cleanImdb) {
+                _titleDetailState.value = _titleDetailState.value.copy(similarBusy = false)
+            }
+            return
+        }
+        val normType = if (detail.type.trim().equals("series", ignoreCase = true)) "series" else "movie"
+        val cacheKey = "$normType:$cleanImdb"
+        similarTitlesJob?.cancel()
+        similarTitlesJob = scope.launch {
+            try {
+                val specs = SimilarTitlesLogic.buildQuerySpecs(normType, detail.genres)
+                val candidates = coroutineScope {
+                    specs.map { spec ->
+                        async {
+                            val cachedPage = synchronized(detailCacheLock) { similarBrowseCache[spec] }
+                            if (cachedPage != null) {
+                                cachedPage
+                            } else {
+                                val items = loopbackApi.browseCatalog(
+                                    type = spec.type,
+                                    list = spec.list,
+                                    genre = spec.genre,
+                                ).getOrNull()?.items.orEmpty()
+                                if (items.isNotEmpty()) {
+                                    synchronized(detailCacheLock) { similarBrowseCache[spec] = items }
+                                }
+                                items
+                            }
+                        }
+                    }.flatMap { it.await() }
+                }
+                val ranked = withContext(Dispatchers.Default) {
+                    SimilarTitlesLogic.rankSimilar(
+                        targetImdbId = cleanImdb,
+                        targetTitle = detail.title,
+                        targetType = normType,
+                        targetGenres = detail.genres,
+                        targetYear = detail.year,
+                        candidates = candidates,
+                        sessionSeed = sessionShuffleSeed,
+                    )
+                }
+                if (ranked.isNotEmpty()) {
+                    synchronized(detailCacheLock) {
+                        similarTitlesCache[cacheKey] = ranked
+                    }
+                }
+                if (TvRecentWatchLogic.normalizeImdbId(_titleDetailState.value.imdbId) == cleanImdb) {
+                    _titleDetailState.value = _titleDetailState.value.copy(
+                        similar = ranked,
+                        similarBusy = false,
+                    )
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (TvRecentWatchLogic.normalizeImdbId(_titleDetailState.value.imdbId) == cleanImdb) {
+                    _titleDetailState.value = _titleDetailState.value.copy(similarBusy = false)
+                }
             }
         }
     }

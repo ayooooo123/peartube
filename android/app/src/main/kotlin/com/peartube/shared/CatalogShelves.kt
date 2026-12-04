@@ -4,6 +4,8 @@ import com.peartube.app.CatalogBrowseItem
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.random.Random
 
 /**
  * Specification for a curated discovery shelf backed by `/v1/catalog/browse`.
@@ -172,6 +174,42 @@ object CatalogShelfLogic {
             val key = normalizedKey(item)
             if (seen.add(key)) {
                 out.add(item)
+            }
+        }
+        return out
+    }
+
+    private fun fnv1a64(input: String): Long {
+        var hash = 0xcbf29ce484222325uL.toLong()
+        val prime = 0x100000001b3L
+        for (byte in input.toByteArray(Charsets.UTF_8)) {
+            hash = (hash xor (byte.toLong() and 0xffL)) * prime
+        }
+        return hash
+    }
+
+    internal fun mixSessionSeed(sessionSeed: Long, scopeKey: String): Long {
+        var z = sessionSeed xor fnv1a64(scopeKey)
+        z += 0x9e3779b97f4a7c15uL.toLong()
+        z = (z xor (z ushr 30)) * 0xbf58476d1ce4e5b9uL.toLong()
+        z = (z xor (z ushr 27)) * 0x94d049bb133111ebuL.toLong()
+        return z xor (z ushr 31)
+    }
+
+    fun <T> shuffleForSession(
+        items: List<T>,
+        sessionSeed: Long,
+        scopeKey: String,
+    ): List<T> {
+        if (items.size <= 1) return items
+        val out = ArrayList(items)
+        val rng = Random(mixSessionSeed(sessionSeed, scopeKey))
+        for (i in out.lastIndex downTo 1) {
+            val j = rng.nextInt(i + 1)
+            if (j != i) {
+                val tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
             }
         }
         return out
@@ -444,5 +482,182 @@ object BecauseYouWatchedLogic {
             if (norm.isNotEmpty()) out.add(norm)
         }
         return out
+    }
+}
+
+/**
+ * Pure query-plan and ranking logic for "Similar Movies" / "Similar Shows" shelves.
+ */
+object SimilarTitlesLogic {
+    data class SimilarQuerySpec(
+        val type: String,
+        val list: String,
+        val genre: String,
+    )
+    private val CANONICAL_GENRES: List<String> = listOf(
+        "Action",
+        "Adventure",
+        "Animation",
+        "Biography",
+        "Comedy",
+        "Crime",
+        "Documentary",
+        "Drama",
+        "Fantasy",
+        "History",
+        "Horror",
+        "Mystery",
+        "Romance",
+        "Sci-Fi",
+        "Thriller",
+        "Family",
+        "War",
+        "Western",
+        "Music",
+    )
+
+    private val CANONICAL_BY_LOWER: Map<String, String> = buildMap {
+        for (g in CANONICAL_GENRES) {
+            put(g.lowercase(Locale.ROOT), g)
+        }
+        put("science fiction", "Sci-Fi")
+        put("sci-fi & fantasy", "Sci-Fi")
+        put("sci-fi and fantasy", "Sci-Fi")
+        put("scifi", "Sci-Fi")
+        put("action & adventure", "Action")
+        put("action and adventure", "Action")
+    }
+
+    fun normalizeGenre(raw: String): String? {
+        val clean = raw.trim().lowercase(Locale.ROOT)
+        if (clean.isEmpty()) return null
+        return CANONICAL_BY_LOWER[clean]
+    }
+
+    private fun canonicalGenreKey(raw: String): String =
+        normalizeGenre(raw)?.lowercase(Locale.ROOT) ?: raw.trim().lowercase(Locale.ROOT)
+
+    fun buildQuerySpecs(
+        mediaType: String,
+        genres: List<String>,
+    ): List<SimilarQuerySpec> {
+        val normType = if (mediaType.trim().equals("series", ignoreCase = true)) "series" else "movie"
+        val canonical = genres.mapNotNull(::normalizeGenre).distinct().take(2)
+        return when {
+            canonical.size >= 2 -> listOf(
+                SimilarQuerySpec(type = normType, list = "top", genre = canonical[0]),
+                SimilarQuerySpec(type = normType, list = "imdbRating", genre = canonical[0]),
+                SimilarQuerySpec(type = normType, list = "top", genre = canonical[1]),
+            )
+            canonical.size == 1 -> listOf(
+                SimilarQuerySpec(type = normType, list = "top", genre = canonical[0]),
+                SimilarQuerySpec(type = normType, list = "imdbRating", genre = canonical[0]),
+            )
+            else -> listOf(
+                SimilarQuerySpec(type = normType, list = "top", genre = ""),
+                SimilarQuerySpec(type = normType, list = "imdbRating", genre = ""),
+            )
+        }
+    }
+
+    private fun metadataRichness(item: CatalogBrowseItem): Int {
+        var score = item.genres.size * 2
+        if (item.poster.isNotBlank()) score += 2
+        if (item.backdrop.isNotBlank()) score += 2
+        if (item.rating.isNotBlank()) score += 2
+        if (item.description.isNotBlank()) score += 1
+        if (item.runtime.isNotBlank()) score += 1
+        if (item.year != null && item.year > 0) score += 1
+        if (item.inLibrary) score += 1
+        return score
+    }
+
+    private data class ScoredSimilar(
+        val key: String,
+        val item: CatalogBrowseItem,
+        val score: Double,
+    )
+
+    fun rankSimilar(
+        targetImdbId: String,
+        targetTitle: String,
+        targetType: String,
+        targetGenres: List<String>,
+        targetYear: Int?,
+        candidates: List<CatalogBrowseItem>,
+        sessionSeed: Long,
+        limit: Int = 18,
+    ): List<CatalogBrowseItem> {
+        if (limit <= 0 || candidates.isEmpty()) return emptyList()
+
+        val normTargetImdb = BecauseYouWatchedLogic.normalizeImdbId(targetImdbId)
+        val normTargetType = if (targetType.trim().equals("series", ignoreCase = true)) "series" else "movie"
+        val normTargetTitle = targetTitle.trim().lowercase(Locale.ROOT)
+        val normTargetScope = normTargetImdb.ifEmpty { "$normTargetType:$normTargetTitle" }
+
+        val targetGenreList = targetGenres.map(::canonicalGenreKey).filter { it.isNotEmpty() }.distinct()
+        val targetGenreSet = targetGenreList.toSet()
+        val primaryTargetGenre = targetGenreList.firstOrNull()
+
+        val deduped = LinkedHashMap<String, CatalogBrowseItem>(candidates.size)
+        for (cand in candidates) {
+            val candImdb = BecauseYouWatchedLogic.normalizeImdbId(cand.imdbId)
+            val candType = if (cand.type.trim().equals("series", ignoreCase = true)) "series" else "movie"
+            val candTitle = cand.title.trim().lowercase(Locale.ROOT)
+            if (normTargetImdb.isNotEmpty() && candImdb == normTargetImdb) continue
+            if (normTargetTitle.isNotEmpty() && candType == normTargetType && candTitle == normTargetTitle) continue
+
+            val key = CatalogShelfLogic.normalizedKey(cand)
+            val prev = deduped[key]
+            if (prev == null || metadataRichness(cand) > metadataRichness(prev)) {
+                deduped[key] = cand
+            }
+        }
+
+        if (deduped.isEmpty()) return emptyList()
+
+        val scored = ArrayList<ScoredSimilar>(deduped.size)
+        for ((candKey, cand) in deduped) {
+            var score = 0.0
+
+            val candGenres = cand.genres.map(::canonicalGenreKey).filter { it.isNotEmpty() }.toSet()
+            if (targetGenreSet.isNotEmpty() && candGenres.isNotEmpty()) {
+                val shared = targetGenreSet.count { it in candGenres }
+                val union = targetGenreSet.size + candGenres.size - shared
+                if (union > 0) {
+                    score += (shared.toDouble() / union.toDouble()) * 5.0
+                }
+                if (primaryTargetGenre != null && primaryTargetGenre in candGenres) {
+                    score += 1.5
+                }
+                if (shared >= 2) {
+                    score += 1.2
+                }
+            }
+
+            val candYear = cand.year
+            if (targetYear != null && targetYear > 0 && candYear != null && candYear > 0) {
+                val diff = abs(targetYear - candYear)
+                score += when {
+                    diff <= 3 -> 1.0
+                    diff <= 8 -> 0.6
+                    diff <= 15 -> 0.25
+                    else -> 0.0
+                }
+            }
+
+            val parsedRating = cand.rating.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+            if (parsedRating != null) {
+                score += ((parsedRating - 5.5).coerceIn(0.0, 4.5)) * 0.35
+            }
+
+            val jitter = Random(CatalogShelfLogic.mixSessionSeed(sessionSeed, "sim:$normTargetScope:$candKey")).nextDouble() * 0.45
+            score += jitter
+
+            scored.add(ScoredSimilar(key = candKey, item = cand, score = score))
+        }
+
+        scored.sortWith(compareByDescending<ScoredSimilar> { it.score }.thenBy { it.key })
+        return scored.take(limit).map { it.item }
     }
 }

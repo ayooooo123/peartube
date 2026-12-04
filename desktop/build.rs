@@ -22,7 +22,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    println!("cargo:rerun-if-env-changed=PEARTUBE_DESKTOP_DIR");
+    let manifest = env::var_os("PEARTUBE_DESKTOP_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()));
     let root = manifest.parent().unwrap();
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
 
@@ -35,6 +39,10 @@ fn main() {
     build_macos_auth(&manifest, &out);
     build_ipc_codegen(root);
 
+    if env::var_os("CARGO_FEATURE_ENGINE_RUST_STATIC").is_some() {
+        // Static linking: peartube-native-ffi is linked as an rlib directly into the binary.
+        return;
+    }
     if env::var_os("CARGO_FEATURE_ENGINE_RUST").is_some() {
         rust_engine(&manifest, root, &out, host);
         return;
@@ -66,7 +74,7 @@ fn build_macos_auth(manifest: &Path, out: &Path) {
     let obj = out.join("macos_auth.o");
     let lib = out.join("libpt_macos_auth.a");
     run(Command::new("clang")
-        .args(["-fobjc-arc", "-O2", "-c"])
+        .args(["-fobjc-arc", "-O2", "-mmacosx-version-min=13.0", "-c"])
         .arg(&src)
         .arg("-o")
         .arg(&obj));

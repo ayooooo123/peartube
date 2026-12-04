@@ -290,4 +290,111 @@ final class CatalogShelfLogicTests: XCTestCase {
         let dedupedByw = CatalogShelfLogic.deduplicateShelves([rawBywShelf], excludedIds: watchedIds)
         XCTAssertEqual(dedupedByw[0].items.map(\.imdbId), ["tt0816692"])
     }
+
+    func testSessionShuffleDeterminismSeedVarianceAndPaginationStability() {
+        let empty: [CatalogItem] = []
+        XCTAssertEqual(CatalogShelfLogic.shuffleForSession(empty, sessionSeed: 42, scopeKey: "s:p0"), [])
+
+        let single = [makeItem(imdbId: "tt0000001", title: "Only One")]
+        XCTAssertEqual(CatalogShelfLogic.shuffleForSession(single, sessionSeed: 42, scopeKey: "s:p0"), single)
+
+        let items = (1...20).map { i in
+            makeItem(imdbId: String(format: "tt%07d", i), title: "Movie \(i)")
+        }
+
+        let run1 = CatalogShelfLogic.shuffleForSession(items, sessionSeed: 0x1234_5678_9abc_def0, scopeKey: "home_trending_movies:p0")
+        let run2 = CatalogShelfLogic.shuffleForSession(items, sessionSeed: 0x1234_5678_9abc_def0, scopeKey: "home_trending_movies:p0")
+        XCTAssertEqual(run1, run2)
+        XCTAssertEqual(Set(run1.map(\.imdbId)), Set(items.map(\.imdbId)))
+        XCTAssertNotEqual(run1.map(\.imdbId), items.map(\.imdbId))
+
+        let otherSeed = CatalogShelfLogic.shuffleForSession(items, sessionSeed: 0xfedc_ba98_7654_3210, scopeKey: "home_trending_movies:p0")
+        XCTAssertNotEqual(run1.map(\.imdbId), otherSeed.map(\.imdbId))
+
+        let otherScope = CatalogShelfLogic.shuffleForSession(items, sessionSeed: 0x1234_5678_9abc_def0, scopeKey: "home_action_movies:p0")
+        XCTAssertNotEqual(run1.map(\.imdbId), otherScope.map(\.imdbId))
+
+        // Pagination stability: shuffling only incoming page 2 preserves existing page 1 prefix intact.
+        let page1 = Array(run1.prefix(10))
+        let rawPage2 = (11...25).map { i in
+            makeItem(imdbId: String(format: "tt%07d", i), title: "Movie \(i)")
+        }
+        let shuffledPage2 = CatalogShelfLogic.shuffleForSession(rawPage2, sessionSeed: 0x1234_5678_9abc_def0, scopeKey: "home_trending_movies:skip:20")
+        let merged = CatalogShelfLogic.mergePageItems(existing: page1, incoming: shuffledPage2)
+        XCTAssertEqual(Array(merged.prefix(page1.count)), page1)
+        XCTAssertEqual(merged.count, Set(merged.map(CatalogShelfLogic.normalizedKey)).count)
+    }
+
+    func testSimilarTitlesQuerySpecsCanonicalGenresAndRanking() {
+        XCTAssertEqual(SimilarTitlesLogic.canonicalGenre(for: "Science Fiction"), "Sci-Fi")
+        XCTAssertEqual(SimilarTitlesLogic.canonicalGenre(for: "Romance"), "Romance")
+        XCTAssertEqual(SimilarTitlesLogic.canonicalGenre(for: "Western"), "Western")
+        XCTAssertEqual(SimilarTitlesLogic.canonicalGenre(for: "Music"), "Music")
+        XCTAssertNil(SimilarTitlesLogic.canonicalGenre(for: "   "))
+
+        let twoGenreSpecs = SimilarTitlesLogic.buildQuerySpecs(
+            mediaType: "series",
+            genres: ["Sci-Fi", "Science Fiction", "Mystery", "Drama"]
+        )
+        XCTAssertEqual(twoGenreSpecs, [
+            SimilarTitlesLogic.SimilarQuerySpec(type: "series", list: "top", genre: "Sci-Fi"),
+            SimilarTitlesLogic.SimilarQuerySpec(type: "series", list: "imdbRating", genre: "Sci-Fi"),
+            SimilarTitlesLogic.SimilarQuerySpec(type: "series", list: "top", genre: "Mystery")
+        ])
+
+        let oneGenreSpecs = SimilarTitlesLogic.buildQuerySpecs(mediaType: "movie", genres: ["Thriller"])
+        XCTAssertEqual(oneGenreSpecs, [
+            SimilarTitlesLogic.SimilarQuerySpec(type: "movie", list: "top", genre: "Thriller"),
+            SimilarTitlesLogic.SimilarQuerySpec(type: "movie", list: "imdbRating", genre: "Thriller")
+        ])
+
+        let emptyGenreSpecs = SimilarTitlesLogic.buildQuerySpecs(mediaType: "film", genres: [])
+        XCTAssertEqual(emptyGenreSpecs, [
+            SimilarTitlesLogic.SimilarQuerySpec(type: "movie", list: "top", genre: ""),
+            SimilarTitlesLogic.SimilarQuerySpec(type: "movie", list: "imdbRating", genre: "")
+        ])
+
+        let selfByImdb = CatalogItem(imdbId: "TT1160419", type: "movie", title: "Dune (Alt)", year: 2021, rating: "8.0", genres: ["Sci-Fi", "Adventure"])
+        let selfByTitle = CatalogItem(imdbId: "tt9999991", type: "movie", title: "  dune ", year: 2021, rating: "8.0", genres: ["Sci-Fi", "Adventure"])
+        let bestMatch = CatalogItem(imdbId: "tt15239678", type: "movie", title: "Dune: Part Two", year: 2024, rating: "8.6", genres: ["Sci-Fi", "Adventure"])
+        let bestMatchDup = CatalogItem(imdbId: "imdb:tt15239678", type: "movie", title: "Dune: Part Two Dup", year: 2024, rating: "8.6", genres: ["Sci-Fi", "Adventure"])
+        let mediumMatch = CatalogItem(imdbId: "tt0816692", type: "movie", title: "Interstellar", year: 2014, rating: "8.7", genres: ["Sci-Fi", "Drama"])
+        let weakMatch = CatalogItem(imdbId: "tt0050083", type: "movie", title: "Old Comedy", year: 1965, rating: "5.8", genres: ["Comedy"])
+
+        let ranked1 = SimilarTitlesLogic.rankSimilar(
+            targetImdbId: "imdb:tt1160419",
+            targetTitle: "Dune",
+            targetType: "movie",
+            targetGenres: ["Sci-Fi", "Adventure"],
+            targetYear: 2021,
+            candidates: [weakMatch, selfByImdb, selfByTitle, mediumMatch, bestMatch, bestMatchDup],
+            sessionSeed: 0x00ab_cdef_1234_5678,
+            limit: 18
+        )
+        let ranked2 = SimilarTitlesLogic.rankSimilar(
+            targetImdbId: "imdb:tt1160419",
+            targetTitle: "Dune",
+            targetType: "movie",
+            targetGenres: ["Sci-Fi", "Adventure"],
+            targetYear: 2021,
+            candidates: [weakMatch, selfByImdb, selfByTitle, mediumMatch, bestMatch, bestMatchDup],
+            sessionSeed: 0x00ab_cdef_1234_5678,
+            limit: 18
+        )
+
+        XCTAssertEqual(ranked1, ranked2)
+        XCTAssertEqual(ranked1.map(\.imdbId), ["tt15239678", "tt0816692", "tt0050083"])
+
+        let limited = SimilarTitlesLogic.rankSimilar(
+            targetImdbId: "tt1160419",
+            targetTitle: "Dune",
+            targetType: "movie",
+            targetGenres: ["Sci-Fi", "Adventure"],
+            targetYear: 2021,
+            candidates: [weakMatch, mediumMatch, bestMatch],
+            sessionSeed: 0x00ab_cdef_1234_5678,
+            limit: 2
+        )
+        XCTAssertEqual(limited.map(\.imdbId), ["tt15239678", "tt0816692"])
+    }
 }

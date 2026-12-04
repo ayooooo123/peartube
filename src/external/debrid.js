@@ -1,67 +1,47 @@
 // Unified debrid client for Real-Debrid, TorBox, AllDebrid, Premiumize, Debrid-Link, and Torrin.
 // Pure HTTP over src/external/http-client.js (SSRF-guarded, Bare + Node compatible).
+import { pickBestVideoFile } from './debrid-pick.js'
 import { httpJson } from './http-client.js'
 import { buildMagnet, extractInfoHash } from './release-parser.js'
 
-const VIDEO_EXT = /\.(?:mkv|mp4|m4v|mov|avi|webm|ts|m2ts|wmv|flv|mpg|mpeg)$/i
-const SAMPLE_RE = /\b(?:sample|trailer|extras?|featurette)\b/i
+export { pickBestVideoFile }
 
-function pickBestVideoFile (files, opts = {}) {
-  const list = (files || []).map((f, index) => ({
-    id: f.id ?? index + 1,
-    index,
-    name: String(f.name || f.path || f.short_name || ''),
-    size: Number(f.size || f.bytes || 0),
-    link: f.link || f.downloadUrl || ''
-  }))
-  if (!list.length) return null
-  if (Number.isInteger(opts.fileIdx) && list[opts.fileIdx] && VIDEO_EXT.test(list[opts.fileIdx].name)) {
-    return list[opts.fileIdx]
-  }
-  const videos = list.filter(f => VIDEO_EXT.test(f.name) && !SAMPLE_RE.test(f.name))
-  const pool = videos.length ? videos : list.filter(f => VIDEO_EXT.test(f.name))
-  const candidates = pool.length ? pool : list
-
-  if (Number.isInteger(opts.season) && Number.isInteger(opts.episode)) {
-    const s = String(opts.season).padStart(2, '0')
-    const e = String(opts.episode).padStart(2, '0')
-    const epRe = new RegExp(`(?:s0?${opts.season}e0?${opts.episode}|s${s}e${e}|${opts.season}x0?${opts.episode})\\b`, 'i')
-    const matched = candidates.filter(f => epRe.test(f.name))
-    if (matched.length) return matched.sort((a, b) => b.size - a.size)[0]
-  }
-  return candidates.sort((a, b) => b.size - a.size)[0]
-}
-
-function bearer (apiKey) {
+function bearer(apiKey) {
   return { authorization: `Bearer ${apiKey}` }
 }
 
-function realDebridClient (cfg, opts) {
+function realDebridClient(cfg, opts) {
   const base = (cfg.baseUrl || 'https://api.real-debrid.com/rest/1.0').replace(/\/+$/, '')
-  const req = (path, init = {}) => httpJson(`${base}${path}`, {
-    ...init,
-    headers: { ...bearer(cfg.apiKey), ...init.headers },
-    timeoutMs: opts.timeoutMs || 15_000,
-    allowPrivate: opts.allowPrivate
-  })
+  const req = (path, init = {}) =>
+    httpJson(`${base}${path}`, {
+      ...init,
+      headers: { ...bearer(cfg.apiKey), ...init.headers },
+      timeoutMs: opts.timeoutMs || 15_000,
+      allowPrivate: opts.allowPrivate
+    })
 
   return {
-    async testAccount () {
+    async testAccount() {
       const res = await req('/user')
-      if (res.status !== 200 || !res.data?.username) throw new Error(`Real-Debrid HTTP ${res.status}`)
+      if (res.status !== 200 || !res.data?.username)
+        throw new Error(`Real-Debrid HTTP ${res.status}`)
       return { ok: true, detail: `${res.data.username} (${res.data.type || 'account'})` }
     },
-    async checkCached () {
+    async checkCached() {
       return {}
     },
-    async resolveMagnet (magnet, sel = {}) {
-      const add = await req('/torrents/addMagnet', { method: 'POST', body: new URLSearchParams({ magnet }) })
+    async resolveMagnet(magnet, sel = {}) {
+      const add = await req('/torrents/addMagnet', {
+        method: 'POST',
+        body: new URLSearchParams({ magnet })
+      })
       if (add.status < 200 || add.status >= 300 || !add.data?.id) {
         throw new Error(add.data?.error || `Real-Debrid addMagnet failed (${add.status})`)
       }
       const tid = String(add.data.id)
       const info = await req(`/torrents/info/${encodeURIComponent(tid)}`)
-      if (info.status !== 200 || !info.data) throw new Error(`Real-Debrid info failed (${info.status})`)
+      if (info.status !== 200 || !info.data)
+        throw new Error(`Real-Debrid info failed (${info.status})`)
       const picked = pickBestVideoFile(info.data.files, sel)
       const fileId = picked ? String(picked.id) : 'all'
       await req(`/torrents/selectFiles/${encodeURIComponent(tid)}`, {
@@ -71,10 +51,19 @@ function realDebridClient (cfg, opts) {
       const after = await req(`/torrents/info/${encodeURIComponent(tid)}`)
       const links = Array.isArray(after.data?.links) ? after.data.links : []
       if (!links.length) {
-        throw Object.assign(new Error(`Real-Debrid torrent not cached yet (status: ${after.data?.status || 'queued'})`), { code: 'NOT_CACHED' })
+        throw Object.assign(
+          new Error(
+            `Real-Debrid torrent not cached yet (status: ${after.data?.status || 'queued'})`
+          ),
+          { code: 'NOT_CACHED' }
+        )
       }
-      const un = await req('/unrestrict/link', { method: 'POST', body: new URLSearchParams({ link: links[0] }) })
-      if (un.status !== 200 || !un.data?.download) throw new Error(`Real-Debrid unrestrict failed (${un.status})`)
+      const un = await req('/unrestrict/link', {
+        method: 'POST',
+        body: new URLSearchParams({ link: links[0] })
+      })
+      if (un.status !== 200 || !un.data?.download)
+        throw new Error(`Real-Debrid unrestrict failed (${un.status})`)
       return {
         url: un.data.download,
         filename: un.data.filename || picked?.name || '',
@@ -85,22 +74,24 @@ function realDebridClient (cfg, opts) {
   }
 }
 
-function torBoxClient (cfg, opts) {
+function torBoxClient(cfg, opts) {
   const base = (cfg.baseUrl || 'https://api.torbox.app/v1/api').replace(/\/+$/, '')
-  const req = (path, init = {}) => httpJson(`${base}${path}`, {
-    ...init,
-    headers: { ...bearer(cfg.apiKey), ...init.headers },
-    timeoutMs: opts.timeoutMs || 15_000,
-    allowPrivate: opts.allowPrivate
-  })
+  const req = (path, init = {}) =>
+    httpJson(`${base}${path}`, {
+      ...init,
+      headers: { ...bearer(cfg.apiKey), ...init.headers },
+      timeoutMs: opts.timeoutMs || 15_000,
+      allowPrivate: opts.allowPrivate
+    })
 
   return {
-    async testAccount () {
+    async testAccount() {
       const res = await req('/user/me')
-      if (res.status !== 200 || !res.data?.success) throw new Error(res.data?.detail || `TorBox HTTP ${res.status}`)
+      if (res.status !== 200 || !res.data?.success)
+        throw new Error(res.data?.detail || `TorBox HTTP ${res.status}`)
       return { ok: true, detail: res.data.data?.email || 'TorBox ready' }
     },
-    async checkCached (hashes) {
+    async checkCached(hashes) {
       if (!hashes.length) return {}
       const params = new URLSearchParams({ hash: hashes.slice(0, 50).join(','), format: 'object' })
       const res = await req(`/torrents/checkcached?${params.toString()}`)
@@ -111,34 +102,55 @@ function torBoxClient (cfg, opts) {
       }
       return out
     },
-    async resolveMagnet (magnet, sel = {}) {
-      const form = new URLSearchParams({ magnet, seed: '1', allow_zip: 'false', add_only_if_cached: 'true' })
+    async resolveMagnet(magnet, sel = {}) {
+      const form = new URLSearchParams({
+        magnet,
+        seed: '1',
+        allow_zip: 'false',
+        add_only_if_cached: 'true'
+      })
       const add = await req('/torrents/createtorrent', { method: 'POST', body: form })
       const tid = add.data?.data?.torrent_id
       if (add.status < 200 || add.status >= 300 || !tid) {
         const msg = add.data?.detail || `TorBox add failed (${add.status})`
-        if (add.status === 404 || String(add.data?.error || '').toUpperCase() === 'DOWNLOAD_NOT_CACHED') {
+        if (
+          add.status === 404 ||
+          String(add.data?.error || '').toUpperCase() === 'DOWNLOAD_NOT_CACHED'
+        ) {
           throw Object.assign(new Error(msg), { code: 'NOT_CACHED' })
         }
         throw new Error(msg)
       }
       const listPath = `/torrents/mylist?id=${encodeURIComponent(String(tid))}&bypass_cache=true`
-      const isReady = it => Boolean(it && (it.download_present || it.download_finished || it.cached || it.download_state === 'cached'))
-      const pickItem = res => (Array.isArray(res.data?.data) ? res.data.data[0] : res.data?.data)
+      const isReady = (it) =>
+        Boolean(
+          it &&
+          (it.download_present ||
+            it.download_finished ||
+            it.cached ||
+            it.download_state === 'cached')
+        )
+      const pickItem = (res) => (Array.isArray(res.data?.data) ? res.data.data[0] : res.data?.data)
       let list = await req(listPath)
       let item = pickItem(list)
       if (!isReady(item)) {
-        await new Promise(resolve => setTimeout(resolve, 350))
+        await new Promise((resolve) => setTimeout(resolve, 350))
         list = await req(listPath).catch(() => list)
         item = pickItem(list)
       }
       if (!isReady(item)) {
-        throw Object.assign(new Error(`TorBox torrent not cached yet (${item?.download_state || 'queued'})`), { code: 'NOT_CACHED' })
+        throw Object.assign(
+          new Error(`TorBox torrent not cached yet (${item?.download_state || 'queued'})`),
+          { code: 'NOT_CACHED' }
+        )
       }
       const picked = pickBestVideoFile(item.files, sel)
       const fid = picked ? String(picked.id) : '0'
-      const dl = await req(`/torrents/requestdl?token=${encodeURIComponent(cfg.apiKey)}&torrent_id=${encodeURIComponent(String(tid))}&file_id=${encodeURIComponent(fid)}`)
-      if (dl.status !== 200 || !dl.data?.data) throw new Error(dl.data?.detail || `TorBox requestdl failed (${dl.status})`)
+      const dl = await req(
+        `/torrents/requestdl?token=${encodeURIComponent(cfg.apiKey)}&torrent_id=${encodeURIComponent(String(tid))}&file_id=${encodeURIComponent(fid)}`
+      )
+      if (dl.status !== 200 || !dl.data?.data)
+        throw new Error(dl.data?.detail || `TorBox requestdl failed (${dl.status})`)
       return {
         url: String(dl.data.data),
         filename: picked?.name || item.name || '',
@@ -149,62 +161,83 @@ function torBoxClient (cfg, opts) {
   }
 }
 
-function allDebridClient (cfg, opts) {
+function allDebridClient(cfg, opts) {
   const base = (cfg.baseUrl || 'https://api.alldebrid.com/v4').replace(/\/+$/, '')
-  const req = (path, init = {}) => httpJson(`${base}${path}`, {
-    ...init,
-    headers: { ...bearer(cfg.apiKey), ...init.headers },
-    timeoutMs: opts.timeoutMs || 15_000,
-    allowPrivate: opts.allowPrivate
-  })
+  const req = (path, init = {}) =>
+    httpJson(`${base}${path}`, {
+      ...init,
+      headers: { ...bearer(cfg.apiKey), ...init.headers },
+      timeoutMs: opts.timeoutMs || 15_000,
+      allowPrivate: opts.allowPrivate
+    })
 
   return {
-    async testAccount () {
+    async testAccount() {
       const res = await req('/user?agent=PearTube')
-      if (res.status !== 200 || res.data?.status !== 'success') throw new Error(res.data?.error?.message || `AllDebrid HTTP ${res.status}`)
+      if (res.status !== 200 || res.data?.status !== 'success')
+        throw new Error(res.data?.error?.message || `AllDebrid HTTP ${res.status}`)
       return { ok: true, detail: res.data.data?.user?.username || 'AllDebrid ready' }
     },
-    async checkCached () {
+    async checkCached() {
       return {}
     },
-    async resolveMagnet (magnet, sel = {}) {
+    async resolveMagnet(magnet, sel = {}) {
       const up = await req('/magnet/upload', {
         method: 'POST',
         body: new URLSearchParams({ agent: 'PearTube', 'magnets[]': magnet })
       })
       const m = up.data?.data?.magnets?.[0]
-      if (!m || m.error) throw new Error(m?.error?.message || `AllDebrid upload failed (${up.status})`)
+      if (!m || m.error)
+        throw new Error(m?.error?.message || `AllDebrid upload failed (${up.status})`)
       const st = await req(`/magnet/status?agent=PearTube&id=${encodeURIComponent(String(m.id))}`)
-      const mag = Array.isArray(st.data?.data?.magnets) ? st.data.data.magnets[0] : st.data?.data?.magnets
+      const mag = Array.isArray(st.data?.data?.magnets)
+        ? st.data.data.magnets[0]
+        : st.data?.data?.magnets
       const rawLinks = Array.isArray(mag?.links) ? mag.links : []
-      if (!rawLinks.length) throw Object.assign(new Error('AllDebrid magnet not ready yet'), { code: 'NOT_CACHED' })
-      const files = rawLinks.map((l, idx) => ({ id: idx, name: l.filename || '', size: Number(l.size) || 0, link: l.link || '' }))
+      if (!rawLinks.length)
+        throw Object.assign(new Error('AllDebrid magnet not ready yet'), { code: 'NOT_CACHED' })
+      const files = rawLinks.map((l, idx) => ({
+        id: idx,
+        name: l.filename || '',
+        size: Number(l.size) || 0,
+        link: l.link || ''
+      }))
       const picked = pickBestVideoFile(files, sel)
       if (!picked?.link) throw new Error('AllDebrid returned no playable file link')
-      const un = await req('/link/unlock', { method: 'POST', body: new URLSearchParams({ agent: 'PearTube', link: picked.link }) })
+      const un = await req('/link/unlock', {
+        method: 'POST',
+        body: new URLSearchParams({ agent: 'PearTube', link: picked.link })
+      })
       const url = un.data?.data?.link
       if (!url) throw new Error(un.data?.error?.message || 'AllDebrid unlock failed')
-      return { url, filename: un.data.data.filename || picked.name, sizeBytes: Number(un.data.data.filesize) || picked.size, provider: 'alldebrid' }
+      return {
+        url,
+        filename: un.data.data.filename || picked.name,
+        sizeBytes: Number(un.data.data.filesize) || picked.size,
+        provider: 'alldebrid'
+      }
     }
   }
 }
 
-function premiumizeClient (cfg, opts) {
+function premiumizeClient(cfg, opts) {
   const base = (cfg.baseUrl || 'https://www.premiumize.me/api').replace(/\/+$/, '')
-  const req = (path, init = {}) => httpJson(`${base}${path}`, {
-    ...init,
-    headers: { ...bearer(cfg.apiKey), ...init.headers },
-    timeoutMs: opts.timeoutMs || 15_000,
-    allowPrivate: opts.allowPrivate
-  })
+  const req = (path, init = {}) =>
+    httpJson(`${base}${path}`, {
+      ...init,
+      headers: { ...bearer(cfg.apiKey), ...init.headers },
+      timeoutMs: opts.timeoutMs || 15_000,
+      allowPrivate: opts.allowPrivate
+    })
 
   return {
-    async testAccount () {
+    async testAccount() {
       const res = await req('/account/info')
-      if (res.status !== 200 || res.data?.status !== 'success') throw new Error(res.data?.message || `Premiumize HTTP ${res.status}`)
+      if (res.status !== 200 || res.data?.status !== 'success')
+        throw new Error(res.data?.message || `Premiumize HTTP ${res.status}`)
       return { ok: true, detail: `Customer ${res.data.customer_id || 'ready'}` }
     },
-    async checkCached (hashes) {
+    async checkCached(hashes) {
       if (!hashes.length) return {}
       const params = new URLSearchParams()
       for (const h of hashes.slice(0, 50)) params.append('items[]', h)
@@ -216,10 +249,15 @@ function premiumizeClient (cfg, opts) {
       }
       return out
     },
-    async resolveMagnet (magnet, sel = {}) {
-      const res = await req('/transfer/directdl', { method: 'POST', body: new URLSearchParams({ src: magnet }) })
+    async resolveMagnet(magnet, sel = {}) {
+      const res = await req('/transfer/directdl', {
+        method: 'POST',
+        body: new URLSearchParams({ src: magnet })
+      })
       if (res.status !== 200 || res.data?.status !== 'success') {
-        throw Object.assign(new Error(res.data?.message || 'Premiumize directdl unavailable'), { code: 'NOT_CACHED' })
+        throw Object.assign(new Error(res.data?.message || 'Premiumize directdl unavailable'), {
+          code: 'NOT_CACHED'
+        })
       }
       const files = (res.data.content || []).map((f, idx) => ({
         id: idx,
@@ -229,29 +267,38 @@ function premiumizeClient (cfg, opts) {
       }))
       const picked = pickBestVideoFile(files, sel)
       if (!picked?.link) throw new Error('Premiumize returned no playable stream link')
-      return { url: picked.link, filename: picked.name, sizeBytes: picked.size, provider: 'premiumize' }
+      return {
+        url: picked.link,
+        filename: picked.name,
+        sizeBytes: picked.size,
+        provider: 'premiumize'
+      }
     }
   }
 }
 
-function debridLinkClient (cfg, opts) {
+function debridLinkClient(cfg, opts) {
   const base = (cfg.baseUrl || 'https://debrid-link.com/api/v2').replace(/\/+$/, '')
-  const req = (path, init = {}) => httpJson(`${base}${path}`, {
-    ...init,
-    headers: { ...bearer(cfg.apiKey), ...init.headers },
-    timeoutMs: opts.timeoutMs || 15_000,
-    allowPrivate: opts.allowPrivate
-  })
+  const req = (path, init = {}) =>
+    httpJson(`${base}${path}`, {
+      ...init,
+      headers: { ...bearer(cfg.apiKey), ...init.headers },
+      timeoutMs: opts.timeoutMs || 15_000,
+      allowPrivate: opts.allowPrivate
+    })
 
   return {
-    async testAccount () {
+    async testAccount() {
       const res = await req('/account/infos')
-      if (res.status !== 200 || !res.data?.success) throw new Error(`Debrid-Link HTTP ${res.status}`)
+      if (res.status !== 200 || !res.data?.success)
+        throw new Error(`Debrid-Link HTTP ${res.status}`)
       return { ok: true, detail: res.data.value?.username || 'Debrid-Link ready' }
     },
-    async checkCached (hashes) {
+    async checkCached(hashes) {
       if (!hashes.length) return {}
-      const res = await req(`/seedbox/cached?url=${encodeURIComponent(hashes.slice(0, 50).join(','))}`)
+      const res = await req(
+        `/seedbox/cached?url=${encodeURIComponent(hashes.slice(0, 50).join(','))}`
+      )
       const val = res.data?.value || {}
       const out = {}
       for (const h of hashes) {
@@ -259,10 +306,11 @@ function debridLinkClient (cfg, opts) {
       }
       return out
     },
-    async resolveMagnet (magnet, sel = {}) {
+    async resolveMagnet(magnet, sel = {}) {
       const add = await req('/seedbox/add', { method: 'POST', body: { url: magnet, async: true } })
       const val = add.data?.value
-      if (!add.data?.success || !val?.id) throw new Error(add.data?.error || 'Debrid-Link add failed')
+      if (!add.data?.success || !val?.id)
+        throw new Error(add.data?.error || 'Debrid-Link add failed')
       const files = (val.files || []).map((f, idx) => ({
         id: f.id || idx,
         name: f.name || '',
@@ -270,30 +318,40 @@ function debridLinkClient (cfg, opts) {
         link: f.downloadUrl || ''
       }))
       const picked = pickBestVideoFile(files, sel)
-      if (!picked?.link) throw Object.assign(new Error('Debrid-Link torrent not cached yet'), { code: 'NOT_CACHED' })
-      return { url: picked.link, filename: picked.name, sizeBytes: picked.size, provider: 'debridlink' }
+      if (!picked?.link)
+        throw Object.assign(new Error('Debrid-Link torrent not cached yet'), { code: 'NOT_CACHED' })
+      return {
+        url: picked.link,
+        filename: picked.name,
+        sizeBytes: picked.size,
+        provider: 'debridlink'
+      }
     }
   }
 }
 
-function torrinClient (cfg, opts) {
+function torrinClient(cfg, opts) {
   const base = (cfg.baseUrl || 'https://api.torrin.app').replace(/\/+$/, '')
-  const req = (path, init = {}) => httpJson(`${base}${path}`, {
-    ...init,
-    headers: { ...bearer(cfg.apiKey), ...init.headers },
-    timeoutMs: opts.timeoutMs || 15_000,
-    allowPrivate: opts.allowPrivate
-  })
+  const req = (path, init = {}) =>
+    httpJson(`${base}${path}`, {
+      ...init,
+      headers: { ...bearer(cfg.apiKey), ...init.headers },
+      timeoutMs: opts.timeoutMs || 15_000,
+      allowPrivate: opts.allowPrivate
+    })
 
   return {
-    async testAccount () {
+    async testAccount() {
       const res = await req('/api/account')
       if (res.status < 200 || res.status >= 300) throw new Error(`Torrin HTTP ${res.status}`)
       return { ok: true, detail: res.data?.email || 'Torrin ready' }
     },
-    async checkCached (hashes) {
+    async checkCached(hashes) {
       if (!hashes.length) return {}
-      const res = await req('/api/availability', { method: 'POST', body: { info_hashes: hashes.slice(0, 50) } })
+      const res = await req('/api/availability', {
+        method: 'POST',
+        body: { info_hashes: hashes.slice(0, 50) }
+      })
       const out = {}
       const items = res.data?.results || res.data || {}
       for (const h of hashes) {
@@ -302,10 +360,11 @@ function torrinClient (cfg, opts) {
       }
       return out
     },
-    async resolveMagnet (magnet, sel = {}) {
+    async resolveMagnet(magnet, sel = {}) {
       const add = await req('/api/jobs', { method: 'POST', body: { magnet } })
       const job = add.data
-      if (add.status < 200 || add.status >= 300 || !job?.id) throw new Error(`Torrin job failed (${add.status})`)
+      if (add.status < 200 || add.status >= 300 || !job?.id)
+        throw new Error(`Torrin job failed (${add.status})`)
       const files = (job.files || []).map((f, idx) => ({
         id: f.id || idx,
         name: f.name || f.path || '',
@@ -313,7 +372,8 @@ function torrinClient (cfg, opts) {
         link: f.download_url || f.url || ''
       }))
       const picked = pickBestVideoFile(files, sel)
-      if (!picked?.link) throw Object.assign(new Error('Torrin job not cached yet'), { code: 'NOT_CACHED' })
+      if (!picked?.link)
+        throw Object.assign(new Error('Torrin job not cached yet'), { code: 'NOT_CACHED' })
       return { url: picked.link, filename: picked.name, sizeBytes: picked.size, provider: 'torrin' }
     }
   }
@@ -328,26 +388,33 @@ const FACTORIES = {
   torrin: torrinClient
 }
 
-export function createDebridClient (cfg, opts = {}) {
+export function createDebridClient(cfg, opts = {}) {
   const factory = FACTORIES[cfg?.type]
   if (!factory) throw new Error(`Unsupported debrid provider: ${cfg?.type || 'unknown'}`)
   if (!cfg.apiKey) throw new Error(`${cfg.name || cfg.type} requires an API key`)
   return factory(cfg, opts)
 }
 
-export async function checkDebridCache (providers, candidates, opts = {}) {
-  const active = (providers || []).filter(p => p && p.enabled !== false && p.apiKey && FACTORIES[p.type])
-  const hashes = [...new Set(candidates.map(c => c.infoHash).filter(Boolean))]
+export async function checkDebridCache(providers, candidates, opts = {}) {
+  const active = (providers || []).filter(
+    (p) => p && p.enabled !== false && p.apiKey && FACTORIES[p.type]
+  )
+  const hashes = [...new Set(candidates.map((c) => c.infoHash).filter(Boolean))]
   if (!active.length || !hashes.length) return candidates
 
   const cachedByProvider = new Map()
-  await Promise.allSettled(active.map(async p => {
-    const client = createDebridClient(p, { timeoutMs: opts.timeoutMs || 4_000, allowPrivate: opts.allowPrivate })
-    const map = await client.checkCached(hashes)
-    cachedByProvider.set(p.id, { provider: p, map: map || {} })
-  }))
+  await Promise.allSettled(
+    active.map(async (p) => {
+      const client = createDebridClient(p, {
+        timeoutMs: opts.timeoutMs || 4_000,
+        allowPrivate: opts.allowPrivate
+      })
+      const map = await client.checkCached(hashes)
+      cachedByProvider.set(p.id, { provider: p, map: map || {} })
+    })
+  )
 
-  return candidates.map(c => {
+  return candidates.map((c) => {
     if (!c.infoHash) return c
     const h = c.infoHash.toLowerCase()
     const cachedProviders = []
@@ -359,28 +426,44 @@ export async function checkDebridCache (providers, candidates, opts = {}) {
   })
 }
 
-export async function resolveWithDebrid (providers, candidate, sel = {}, opts = {}) {
+export async function resolveWithDebrid(providers, candidate, sel = {}, opts = {}) {
   const active = (providers || [])
-    .filter(p => p && p.enabled !== false && p.apiKey && FACTORIES[p.type])
+    .filter((p) => p && p.enabled !== false && p.apiKey && FACTORIES[p.type])
     .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0))
-  if (!active.length) throw Object.assign(new Error('No debrid provider configured'), { status: 400 })
-  const magnet = candidate.magnet || buildMagnet(candidate.infoHash || extractInfoHash(candidate.magnet), candidate.title)
+  if (!active.length)
+    throw Object.assign(new Error('No debrid provider configured'), { status: 400 })
+  const magnet =
+    candidate.magnet ||
+    buildMagnet(candidate.infoHash || extractInfoHash(candidate.magnet), candidate.title)
   if (!magnet) throw Object.assign(new Error('Candidate has no magnet link'), { status: 400 })
 
   const ordered = [...active]
   if (candidate.providerHint) {
-    ordered.sort((a, b) => (a.type === candidate.providerHint ? -1 : 0) - (b.type === candidate.providerHint ? -1 : 0))
+    ordered.sort(
+      (a, b) =>
+        (a.type === candidate.providerHint ? -1 : 0) - (b.type === candidate.providerHint ? -1 : 0)
+    )
   }
 
   const errors = []
   for (const p of ordered) {
     try {
-      const client = createDebridClient(p, { timeoutMs: opts.timeoutMs || 15_000, allowPrivate: opts.allowPrivate })
-      const resolved = await client.resolveMagnet(magnet, { ...sel, fileIdx: candidate.fileIdx })
+      const client = createDebridClient(p, {
+        timeoutMs: opts.timeoutMs || 15_000,
+        allowPrivate: opts.allowPrivate
+      })
+      const resolved = await client.resolveMagnet(magnet, {
+        ...sel,
+        fileIdx: candidate.fileIdx,
+        filename: candidate.filename || sel.filename || '',
+        expectedSize: candidate.sizeBytes || sel.expectedSize || 0
+      })
       return { ...resolved, providerId: p.id, providerName: p.name || p.type }
     } catch (err) {
       errors.push(`${p.name || p.type}: ${err.message}`)
     }
   }
-  throw Object.assign(new Error(`All debrid providers failed: ${errors.join('; ')}`), { status: 502 })
+  throw Object.assign(new Error(`All debrid providers failed: ${errors.join('; ')}`), {
+    status: 502
+  })
 }

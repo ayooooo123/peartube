@@ -935,9 +935,10 @@ fn log_worker_error(detail: &str) {
     }
 }
 
-// The Rust engine: the six pt_* functions of peartube_native.h, ABI 1.
-
 // The Rust engine: peartube_native.h, ABI 2 (raw binary byte stream).
+
+#[cfg(feature = "engine-rust-static")]
+extern crate peartube_native_ffi;
 
 #[cfg(feature = "engine-rust")]
 const ABI_VERSION: u32 = 2;

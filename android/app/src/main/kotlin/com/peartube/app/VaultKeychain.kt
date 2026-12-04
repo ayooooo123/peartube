@@ -11,11 +11,14 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.KeyStore
 import java.util.Arrays
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -166,6 +169,33 @@ class VaultKeychain(private val context: Context) {
             return
         }
 
+        val settled = AtomicBoolean(false)
+        var lifecycleObserver: DefaultLifecycleObserver? = null
+        fun detachObserver() {
+            lifecycleObserver?.let { obs ->
+                runCatching { activity.lifecycle.removeObserver(obs) }
+                lifecycleObserver = null
+            }
+        }
+        fun finishSuccess(plain: ByteArray) {
+            if (!settled.compareAndSet(false, true)) {
+                zeroize(plain)
+                return
+            }
+            detachObserver()
+            onSuccess(plain)
+        }
+        fun finishError(msg: String) {
+            if (!settled.compareAndSet(false, true)) return
+            detachObserver()
+            onError(msg)
+        }
+
+        if (activity.isFinishing || activity.isDestroyed) {
+            finishError("Activity is unavailable for biometric unlock.")
+            return
+        }
+
         val executor = ContextCompat.getMainExecutor(activity)
         val prompt = BiometricPrompt(
             activity,
@@ -180,22 +210,30 @@ class VaultKeychain(private val context: Context) {
                         unwrapped = plain
                         if (plain.size != VMK_BYTES) {
                             zeroize(plain)
-                            onError("Unwrapped vault key has invalid length.")
+                            finishError("Unwrapped vault key has invalid length.")
                             return
                         }
                         unwrapped = null
-                        onSuccess(plain)
+                        finishSuccess(plain)
                     } catch (e: Exception) {
                         unwrapped?.let(::zeroize)
-                        onError(e.message ?: "Could not decrypt vault key.")
+                        finishError(e.message ?: "Could not decrypt vault key.")
                     }
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    onError(errString.toString().ifBlank { "Authentication cancelled." })
+                    finishError(errString.toString().ifBlank { "Authentication cancelled." })
                 }
             },
         )
+
+        val observer = object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                finishError("Authentication interrupted. Tap Unlock to try again.")
+            }
+        }
+        lifecycleObserver = observer
+        activity.lifecycle.addObserver(observer)
 
         val promptInfo = buildPromptInfo(
             title = "Unlock PearTube Vault",
@@ -204,7 +242,7 @@ class VaultKeychain(private val context: Context) {
         try {
             prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
         } catch (e: Exception) {
-            onError(e.message ?: "Could not show biometric prompt.")
+            finishError(e.message ?: "Could not show biometric prompt.")
         }
     }
 

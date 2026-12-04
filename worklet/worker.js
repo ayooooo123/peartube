@@ -28,7 +28,7 @@ import { createMediaSessionManager } from '../src/media-session.js'
 import { createPeerCommands } from '../src/peer-commands.js'
 import { createLan, interfaceAdapter, lanAddress } from '../src/lan.js'
 import { createCastController, receiverKeyPair, reclaimLowDiskReceiverStorage, resolvePeerStorage } from '../src/cast.js'
-import { defaultLegacyDirs, ipv4s, noteFor, resolveSingleStore, withDownload as formatDownload } from './helpers.js'
+import { createQueue, defaultLegacyDirs, ipv4s, noteFor, resolveSingleStore, withDownload as formatDownload, withTimeout } from './helpers.js'
 import { createProtocolBridge } from './hrpc-server.js'
 import './addons.js'
 
@@ -47,7 +47,8 @@ let castStorage = null
 let castPeerStorage = null
 // Who opened `node`: 'app' (start) or 'receiver' (a cast call before any start, as on a TV box).
 let nodeOwner = null
-let lifecycle = Promise.resolve()
+const serial = createQueue()
+const serialLan = createQueue()
 
 // Any peer can publish a title with a lone surrogate, which serde_json rejects.
 const send = msg => bridge?.send(msg)
@@ -68,13 +69,6 @@ const update = () => {
 const sendCast = () => {
   peerApi?.notify('cast')
   if (cast) send({ event: 'cast', cast: cast.status() })
-}
-// start, stop and LAN moves run one at a time, so a quick settings change
-// cannot leave two nodes open on the same storage.
-function serial (fn) {
-  const next = lifecycle.then(fn)
-  lifecycle = next.catch(() => {})
-  return next
 }
 
 // The old swarm's listener goes first: closing it fires 'update' per connection.
@@ -135,12 +129,13 @@ async function moveLan () {
     }
   }
   // Compared with what is bound, not with the last attempt: a failed bind is retried on the next tick.
-  const bound = node?.hasLan() ? lanHost : null
-  if (host !== bound) {
+  const target = node
+  const bound = target?.hasLan() ? lanHost : null
+  if (target && host !== bound) {
     lanHost = host
     lanError = null
     try {
-      await node.setLan(host && (keyPair => createLan({ host, keyPair, adapter: interfaceAdapter(host) })))
+      await withTimeout(target.setLan(host && (keyPair => createLan({ host, keyPair, adapter: interfaceAdapter(host) }))), 5_000, 'LAN rebind timed out')
     } catch (err) {
       lanError = err.message
     }
@@ -268,7 +263,7 @@ async function castOnLan () {
   const c = await ensureCast()
   if (node && !node.privateRouting && !lanWanted) {
     lanWanted = true
-    await serial(moveLan).catch(() => {})
+    await serialLan(moveLan).catch(() => {})
   } else {
     await c.setLanHost(currentDeviceIp()).catch(() => {})
   }
@@ -281,7 +276,7 @@ const report = () => ({ ...(node ? node.status() : idleStatus()), lan: lanNote, 
 
 // Reads wait for a queued start or stop, so they never see the node being replaced.
 async function current () {
-  await lifecycle
+  await serial.idle()
   if (!node) throw new Error('Not started')
   return node
 }
@@ -354,7 +349,7 @@ const methods = {
   // The app asks for status the moment Settings opens, which can be before a queued start has
   // finished: answer with an empty node rather than throwing into the UI.
   status: async () => {
-    await lifecycle
+    await serial.idle()
     if (!node) return { ...report(), discoveredSources: [] }
     return { ...report(), discoveredSources: await node.discoveredSources() }
   },
@@ -368,10 +363,10 @@ const methods = {
   searchGlobal: async ({ query = '', id = null, limit = 0 } = {}) => (await current()).searchGlobal({ query, id, limit }),
   focusSource: async ({ key }) => ({ ok: await (await current()).focusSource(key) }),
   setPlayerActive: async ({ active }) => (await current()).setPlayerActive(active),
-  warm: async ({ key }) => {
+  warm: async ({ key, full = false }) => {
     const n = await current()
     const entry = await n.findEntry(key)
-    if (entry) await n.warm(entry)
+    if (entry) await n.warm(entry, { full: Boolean(full) })
     return { ok: Boolean(entry) }
   },
   addSource: async params => {
@@ -391,7 +386,7 @@ const methods = {
       const receiver = await (await ensureCast()).pairReceiver({ uri: uri.trim() })
       return { action: 'receiver', receiver }
     }
-    await lifecycle
+    await serial.idle()
     if (!node && parsed.action === 'source') return { action: 'source', source: { key: parsed.key, kind: parsed.kind, alias: parsed.alias } }
     const res = await (await current()).openUri(uri)
     return res.entry ? { ...res, entry: withDownload(res.entry) } : res
@@ -523,11 +518,13 @@ const fatal = err => {
 const suspendState = new Suspendify({
   suspend: async () => {
     suspended = true
-    await serial(async () => { await moveLan(); await node?.suspend() })
+    await serialLan(moveLan).catch(() => {})
+    await serial(async () => { await node?.suspend() })
   },
   resume: async () => {
     suspended = false
-    await serial(async () => { await node?.resume(); await moveLan() })
+    await serial(async () => { await node?.resume() })
+    serialLan(moveLan).catch(fatal)
   }
 })
 // Start suspending immediately so swarm + RocksDB flock close well inside Bare's linger deadline;
@@ -542,7 +539,7 @@ function start ({ ipc: channel }, ready) {
     getMediaSessions: () => mediaSessions,
     onHostEvent: msg => Bare.emit('appEvent', msg)
   })
-  const lanTimer = setInterval(() => serial(moveLan).catch(fatal), 10_000)
+  const lanTimer = setInterval(() => serialLan(moveLan).catch(fatal), 10_000)
   let wasTransferring = false
   const transferTimer = setInterval(() => {
     if (!node || suspended) return

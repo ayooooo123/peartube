@@ -104,6 +104,7 @@ import com.peartube.app.AppModel
 import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
+import com.peartube.app.GLOBAL_RADIO_SOURCE_LABEL
 import com.peartube.app.RepeatMode
 import com.peartube.app.StreamSaveState
 import com.peartube.app.ThumbHash
@@ -1370,12 +1371,37 @@ fun MusicPlayerFullScreen(
                         )
                     }
 
-                    // Bare monochrome thumb-zone utility row (Autoplay, Queue, Cast, Stop)
+                    // Bare monochrome thumb-zone utility row (Not for me [Global Radio], Autoplay, Queue, Cast, Stop)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        if (state.sourceLabel == GLOBAL_RADIO_SOURCE_LABEL) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { model.dislikeCurrentRadioTrack() }
+                                    .padding(vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = CloseIcon,
+                                    contentDescription = "Not for me",
+                                    tint = Dim,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                                Text(
+                                    text = "Not for me",
+                                    color = Dim,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                         Column(
                             modifier = Modifier
                                 .weight(1f)

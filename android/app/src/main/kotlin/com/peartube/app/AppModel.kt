@@ -27,6 +27,7 @@ import com.peartube.shared.CatalogShelfSpec
 import com.peartube.shared.MediaOpenReq
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
+import com.peartube.shared.SimilarTitlesLogic
 import com.peartube.shared.formatBytes
 import com.peartube.shared.isP2PMediaTarget
 import kotlinx.coroutines.CancellationException
@@ -73,6 +74,13 @@ enum class Room(val label: String) {
     Discover("Discover"),
     Library("Library"),
     Search("Search"),
+}
+
+enum class HomeScope(val label: String) {
+    All("All"),
+    Music("Music"),
+    Liked("Liked"),
+    Watch("Watch"),
 }
 
 enum class LibrarySubTab(val label: String) {
@@ -1033,6 +1041,7 @@ class AppModel(private val app: Application) {
 
     private val prefsFile = AtomicFile(File(dataDir, "ui-prefs.json"))
     val currentRoom = MutableStateFlow(loadLastRoom())
+    val homeScope = MutableStateFlow(loadHomeScope())
     val shareImportMode = MutableStateFlow(loadShareImportMode())
     val podcastImportFormat = MutableStateFlow(loadPodcastImportFormat())
     val navbarStyleName = MutableStateFlow(loadNavbarStyleName())
@@ -1076,6 +1085,19 @@ class AppModel(private val app: Application) {
     val peekTarget = MutableStateFlow<PeekTarget?>(null)
     val trackMenuTarget = MutableStateFlow<TrackMenuTarget?>(null)
     val cinemaDetailItem = MutableStateFlow<CinemaDiscoverItem?>(null)
+    private val cinemaDetailStack = ArrayDeque<CinemaDiscoverItem>()
+    val catalogSessionSeed: Long = Random.nextLong()
+    private data class SimilarCacheEntry(
+        val genreKey: String,
+        val items: List<CatalogBrowseItem>,
+    )
+    private val similarCacheLock = Any()
+    private val similarTitlesCache = object : LinkedHashMap<String, SimilarCacheEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SimilarCacheEntry>?): Boolean = size > 64
+    }
+    private val similarBrowseCache = object : LinkedHashMap<SimilarTitlesLogic.SimilarQuerySpec, List<CatalogBrowseItem>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SimilarTitlesLogic.SimilarQuerySpec, List<CatalogBrowseItem>>?): Boolean = size > 64
+    }
     val showTonightsPick = MutableStateFlow(false)
     val addSheet = MutableStateFlow(AddSheetState())
 
@@ -1306,6 +1328,12 @@ class AppModel(private val app: Application) {
     private var searchExternalVideosQuery: String = ""
     private var externalStreamResolveJob: Job? = null
     private var radioStartJob: Job? = null
+    val tasteFeedbackStore = TasteFeedbackStore(dataDir)
+    val globalRadioLoading = MutableStateFlow(false)
+    val globalRadioSubtitle = MutableStateFlow("Endless new songs matched to your taste")
+    private val recentGlobalRadioSeeds = ArrayDeque<String>()
+    private val globalRadioSessionVideoIds = LinkedHashSet<String>()
+    private val globalRadioSessionSignatures = LinkedHashSet<String>()
     private var externalPlayJob: Job? = null
     private var externalSourcesJob: Job? = null
     private var unifiedExternalSearchJob: Job? = null
@@ -1329,7 +1357,8 @@ class AppModel(private val app: Application) {
         context = app,
         scope = scope,
         dataDir = dataDir,
-        resolveStreamUrl = { entry -> resolveEntry(entry) },
+        resolveStreamUrl = { entry -> resolveEntry(entry, forMusic = true) },
+        prefetchLibraryTrack = { entry -> prefetchLibraryMusicEntry(entry) },
         fetchAutoplayTracks = { seed, excludeVideoIds ->
             buildAutoplayRadioBatch(seed, excludeVideoIds)
         },
@@ -1354,17 +1383,24 @@ class AppModel(private val app: Application) {
             recordRecentFromSnapshot(snapshot)
             syncMusicStateToAccount(snapshot)
         },
+        onTrackFeedback = { track, kind ->
+            handleMusicTrackFeedback(track, kind)
+        },
     )
     val musicState: StateFlow<MusicState> = music.state
 
     private fun recordRecentFromSnapshot(snapshot: MusicState) {
         val track = snapshot.currentTrack ?: return
         if (!snapshot.playing && snapshot.positionMs <= 0L) return
+        if (snapshot.sourceLabel == GLOBAL_RADIO_SOURCE_LABEL) {
+            recordGlobalRadioPlayed(track)
+        }
         val record = SavedSongRecord.fromTrackItem(track) ?: return
         if (record.id == lastRecordedRecentTrackId) return
         lastRecordedRecentTrackId = record.id
         val updated = SongCollectionReducer.recordRecent(recentSongs.value, record)
         recentSongs.value = updated
+        refreshGlobalRadioSubtitle()
         scope.launch(Dispatchers.IO) {
             recentSongsStore.save(updated)
         }
@@ -1392,7 +1428,14 @@ class AppModel(private val app: Application) {
 
     fun toggleLikeTrack(track: TrackItem): Boolean {
         val record = SavedSongRecord.fromTrackItem(track) ?: return false
-        return toggleLikeSong(record)
+        val likedNow = toggleLikeSong(record)
+        if (likedNow) {
+            scope.launch(Dispatchers.IO) {
+                tasteFeedbackStore.recordFeedback(track, TrackFeedbackKind.Liked)
+                refreshGlobalRadioSubtitle()
+            }
+        }
+        return likedNow
     }
 
     fun toggleLikeTrackRow(row: TrackRow): Boolean {
@@ -1534,6 +1577,84 @@ class AppModel(private val app: Application) {
         }
     }
 
+    private fun loadHomeScope(): HomeScope {
+        val savedName = readUiPrefsJson()?.optString("homeScope").orEmpty()
+        return HomeScope.entries.firstOrNull { it.name.equals(savedName, ignoreCase = true) } ?: HomeScope.All
+    }
+
+    fun selectHomeScope(next: HomeScope) {
+        if (homeScope.value == next) return
+        homeScope.value = next
+        saveUiPrefs(scopeMode = next)
+    }
+
+    /** Jumps directly to Search pre-scoped to Music with keyboard auto-focus. */
+    fun openMusicSearch() {
+        searchScope.value = SearchScope.Music
+        selectRoom(Room.Search, focusSearch = true)
+    }
+
+    /** Starts playing cached/saved library music tracks immediately (falling back to all library tracks). */
+    fun playSavedLibraryMusic(shuffle: Boolean = true): Boolean {
+        val allTracks = catalog.value.allTracks
+        if (allTracks.isEmpty()) return false
+        val saved = allTracks.filter { isSaved(it.entry) }
+        val pool = saved.ifEmpty { allTracks }
+        val label = if (saved.isNotEmpty()) "Saved on Device" else "Library Music"
+        music.playTrackList(
+            items = pool.map { it.toTrackItem() },
+            startIndex = if (shuffle) -1 else 0,
+            sourceLabel = label,
+            shuffleOn = shuffle,
+        )
+        return true
+    }
+
+    /** Shuffles Liked Songs (including followed artists when enabled), falling back to library music. */
+    fun shuffleLikedMusic(): Boolean {
+        val merged = FavoriteArtistReducer.mergeLikedWithFollowedArtists(
+            likedSongs = likedSongs.value,
+            favoriteArtists = favoriteArtists.value,
+            includeFollowed = includeFollowedArtistsInLiked.value,
+        )
+        if (merged.isNotEmpty()) {
+            playSavedSongsList(
+                songs = merged,
+                startIndex = -1,
+                sourceLabel = "Liked Songs",
+                shuffleOn = true,
+            )
+            return true
+        }
+        return playSavedLibraryMusic(shuffle = true)
+    }
+
+    fun handleAppShortcutAction(action: String): Boolean {
+        return when (action) {
+            SHORTCUT_ACTION_GLOBAL_RADIO -> {
+                selectRoom(Room.Listen)
+                startGlobalRadio(freshMix = true)
+                true
+            }
+            SHORTCUT_ACTION_LISTEN -> {
+                selectRoom(Room.Listen)
+                true
+            }
+            SHORTCUT_ACTION_SHUFFLE_LIKED -> {
+                selectRoom(Room.Listen)
+                if (!shuffleLikedMusic() && musicState.value.hasQueue) {
+                    music.play()
+                }
+                true
+            }
+            SHORTCUT_ACTION_SEARCH_MUSIC -> {
+                openMusicSearch()
+                true
+            }
+            else -> false
+        }
+    }
+
     private fun loadShareImportMode(): ShareImportMode =
         ShareImportMode.fromId(readUiPrefsJson()?.optString("shareImportMode"))
 
@@ -1554,6 +1675,7 @@ class AppModel(private val app: Application) {
 
     private fun saveUiPrefs(
         room: Room = currentRoom.value,
+        scopeMode: HomeScope = homeScope.value,
         shareMode: ShareImportMode = shareImportMode.value,
         podcastFormat: PodcastImportFormat = podcastImportFormat.value,
         onboarding: Boolean = onboardingCompleted.value,
@@ -1567,6 +1689,7 @@ class AppModel(private val app: Application) {
                 dataDir.mkdirs()
                 val json = JSONObject()
                     .put("room", room.name)
+                    .put("homeScope", scopeMode.name)
                     .put("shareImportMode", shareMode.id)
                     .put("podcastImportFormat", podcastFormat.id)
                     .put("onboardingCompleted", onboarding)
@@ -2105,36 +2228,87 @@ class AppModel(private val app: Application) {
         pushAccountPut("watch:${entry.key}", payload)
     }
 
-    private suspend fun resolveEntry(entry: Entry): Entry {
-        val liveMatch = entries.value.firstOrNull { it.key == entry.key }
+    private fun findLiveCatalogEntry(entry: Entry): Entry? {
+        val live = entries.value
+        if (live.isEmpty()) return null
+        return live.firstOrNull { it.key == entry.key }
+            ?: entry.sha256.takeIf { it.isNotBlank() }?.let { hash ->
+                live.firstOrNull { it.id == entry.id && it.sha256 == hash && it.source == entry.source }
+                    ?: live.firstOrNull { it.id == entry.id && it.sha256 == hash }
+            }
+    }
+
+    private suspend fun prefetchLibraryMusicEntry(entry: Entry) {
+        val live = findLiveCatalogEntry(entry) ?: entry
+        if (isSaved(live)) return
+        if (live.sourceKind == "channel" && live.source.isNotEmpty()) {
+            runCatching { withTimeoutOrNull(4_000L) { worker.focusSource(live.source) } }
+        }
+        runCatching { withTimeoutOrNull(5_000L) { worker.warm(live.key, full = true) } }
+    }
+
+    private suspend fun resolveEntry(entry: Entry, forMusic: Boolean = false): Entry {
+        // Fast path: if the live catalog already holds this entry with an active streamUrl,
+        // return it immediately with zero blocking worker IPC (and warm/focus asynchronously
+        // only when not already fully cached on device).
+        var liveMatch = findLiveCatalogEntry(entry)
+        if (liveMatch == null && entries.value.isEmpty() && status.value == null) {
+            withTimeoutOrNull(8_000L) {
+                entries.first { it.isNotEmpty() }
+            }
+            liveMatch = findLiveCatalogEntry(entry)
+        }
         val canStreamViaIpc = liveMatch != null &&
             ActiveEngineBridge.current()?.isBinaryRpc == true &&
             isP2PMediaTarget(liveMatch.key, liveMatch.streamUrl, liveMatch.locked, liveMatch.sourceKind)
         if (liveMatch != null && (liveMatch.streamUrl.isNotBlank() || canStreamViaIpc)) {
             if (!isSaved(liveMatch)) {
+                val target = liveMatch
                 scope.launch {
-                    if (liveMatch.sourceKind == "channel" && liveMatch.source.isNotEmpty()) {
-                        runCatching { worker.focusSource(liveMatch.source) }
+                    if (target.sourceKind == "channel" && target.source.isNotEmpty()) {
+                        runCatching { worker.focusSource(target.source) }
                     }
-                    runCatching { worker.warm(liveMatch.key) }
+                    runCatching { worker.warm(target.key, full = forMusic) }
                 }
             }
             return liveMatch
         }
+
         val current = runCatching {
-            if (entry.sourceKind == "channel" && entry.source.isNotEmpty()) worker.focusSource(entry.source)
-            runCatching { worker.warm(entry.key) }
-            val options = worker.search(entry.id)
-            options.firstOrNull { it.sha256 == entry.sha256 && it.source == entry.source }
-                ?: options.firstOrNull { it.sha256 == entry.sha256 }
-                ?: options.firstOrNull()
-        }.getOrNull() ?: entry
-        if (current.key != entry.key) {
-            entries.value = entries.value.map {
-                if (it.id == current.id && it.sha256 == current.sha256) current else it
+            if (entry.sourceKind == "channel" && entry.source.isNotEmpty()) {
+                withTimeoutOrNull(4_000L) { worker.focusSource(entry.source) }
             }
+            runCatching { withTimeoutOrNull(4_000L) { worker.warm(entry.key, full = forMusic) } }
+            val queryId = entry.id.takeIf { it.isNotBlank() }
+            val querySource = entry.source.takeIf { it.isNotBlank() }
+            val options = withTimeoutOrNull(8_000L) {
+                worker.search(id = queryId, source = querySource)
+            }.orEmpty().ifEmpty {
+                if (querySource != null) {
+                    withTimeoutOrNull(8_000L) { worker.search(id = queryId) }.orEmpty()
+                } else {
+                    emptyList()
+                }
+            }
+            options.firstOrNull { it.key == entry.key }
+                ?: options.firstOrNull { entry.sha256.isNotBlank() && it.sha256 == entry.sha256 && it.source == entry.source }
+                ?: options.firstOrNull { entry.sha256.isNotBlank() && it.sha256 == entry.sha256 }
+                ?: options.firstOrNull()
+        }.getOrNull()
+        if (current != null) {
+            if (current.key != entry.key) {
+                entries.value = entries.value.map {
+                    if (it.id == current.id && it.sha256 == current.sha256) current else it
+                }
+            }
+            return current
         }
-        return current
+        // Never hand a stale loopback URL from a previous app session to NativePlayer.
+        return if (isLoopbackStreamUrl(entry.streamUrl) && status.value == null) {
+            entry.copy(streamUrl = "")
+        } else {
+            entry
+        }
     }
 
     fun playEntry(
@@ -2743,10 +2917,318 @@ class AppModel(private val app: Application) {
         music.playTrackList(listOf(item), 0, cleanSource, shuffleOn = false)
     }
 
+    private fun currentTasteProfile(): TasteProfile = GlobalRadioEngine.buildTasteProfile(
+        likedSongs = likedSongs.value,
+        recentSongs = recentSongs.value,
+        favoriteArtists = favoriteArtists.value,
+        libraryTracks = catalog.value.allTracks,
+        feedback = tasteFeedbackStore.snapshot(),
+    )
+
+    fun refreshGlobalRadioSubtitle() {
+        val subtitle = GlobalRadioEngine.buildTasteSubtitle(currentTasteProfile())
+        if (globalRadioSubtitle.value != subtitle) {
+            globalRadioSubtitle.value = subtitle
+        }
+    }
+
+    private fun recordGlobalRadioPlayed(track: TrackItem) {
+        val vid = track.externalVideoId.trim()
+        if (vid.length == 11) {
+            globalRadioSessionVideoIds.add(vid)
+            while (globalRadioSessionVideoIds.size > 200) {
+                globalRadioSessionVideoIds.remove(globalRadioSessionVideoIds.first())
+            }
+        }
+        val sig = canonicalRadioTrackSignature(track.artist, track.title)
+        if (sig.isNotEmpty()) {
+            globalRadioSessionSignatures.add(sig)
+            while (globalRadioSessionSignatures.size > 200) {
+                globalRadioSessionSignatures.remove(globalRadioSessionSignatures.first())
+            }
+        }
+    }
+
+    private fun handleMusicTrackFeedback(track: TrackItem, kind: TrackFeedbackKind) {
+        scope.launch(Dispatchers.IO) {
+            tasteFeedbackStore.recordFeedback(track, kind)
+            refreshGlobalRadioSubtitle()
+        }
+        if ((kind == TrackFeedbackKind.QuickSkip || kind == TrackFeedbackKind.Disliked) &&
+            musicState.value.sourceLabel == GLOBAL_RADIO_SOURCE_LABEL
+        ) {
+            val normArtist = fold(ExternalDiscoveryApi.extractPrimaryArtist(track.artist).ifBlank { track.artist })
+            music.pruneArtistFromUpNext(normArtist)
+        }
+    }
+
+    /** Marks the active radio track as not-for-me, prunes that artist from Up Next, and skips. */
+    fun dislikeCurrentRadioTrack() {
+        val track = musicState.value.currentTrack ?: return
+        handleMusicTrackFeedback(track, TrackFeedbackKind.Disliked)
+        notice.value = if (track.artist.isNotBlank()) {
+            "Got it — playing less like ${track.artist}"
+        } else {
+            "Got it — skipping similar tracks"
+        }
+        music.next()
+    }
+
+    /**
+     * Launches (or refreshes) Global Radio: an endless, novelty-first personalized station built
+     * from multi-seed collaborative filtering + related-artist discovery + real-time taste learning.
+     */
+    fun startGlobalRadio(freshMix: Boolean = true) {
+        if (settings.value.privateRouting) {
+            notice.value = "Global Radio needs external discovery (Private routing is on)."
+            playSavedLibraryMusic(shuffle = true)
+            return
+        }
+        radioStartJob?.cancel()
+        globalRadioLoading.value = true
+        notice.value = if (freshMix) "Tuning Global Radio to your taste…" else "Refreshing Global Radio…"
+        radioStartJob = scope.launch {
+            try {
+                val batch = buildGlobalRadioBatch(
+                    excludeVideoIds = emptySet(),
+                    desiredCount = 22,
+                )
+                if (batch.isNotEmpty()) {
+                    externalStreamResolveJob?.cancel()
+                    recordGlobalRadioPlayed(batch.first())
+                    music.playTrackList(
+                        items = batch,
+                        startIndex = 0,
+                        sourceLabel = GLOBAL_RADIO_SOURCE_LABEL,
+                        shuffleOn = false,
+                    )
+                    music.ensureAutoplayEnabled(refillNow = false)
+                    refreshGlobalRadioSubtitle()
+                    notice.value = "Global Radio · ${batch.first().title}"
+                } else {
+                    notice.value = "Could not reach Global Radio right now."
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                notice.value = "Could not start Global Radio right now."
+            } finally {
+                globalRadioLoading.value = false
+            }
+        }
+    }
+
+    private suspend fun buildGlobalRadioBatch(
+        excludeVideoIds: Set<String>,
+        desiredCount: Int = 18,
+    ): List<TrackItem> = withContext(Dispatchers.IO) {
+        val profile = currentTasteProfile()
+        val feedback = tasteFeedbackStore.snapshot()
+        var seeds = GlobalRadioEngine.selectDiverseSeeds(
+            profile = profile,
+            targetCount = 5,
+            recentSeedKeys = recentGlobalRadioSeeds.toSet(),
+        )
+        // Cold-start fallback for brand-new users with no likes, history, or library yet.
+        if (seeds.isEmpty()) {
+            val discoverPool = musicDiscoverData.value?.songs?.takeIf { it.isNotEmpty() }
+                ?: runCatching { ExternalDiscoveryApi.discoverMusic(mood = "featured", seedArtists = emptyList()).songs }
+                    .getOrDefault(emptyList())
+            seeds = discoverPool.shuffled().take(4).map { song ->
+                RadioSeed(
+                    kind = RadioSeedKind.DiscoveryFallback,
+                    artist = song.artist,
+                    title = song.title,
+                    weight = 1.5,
+                )
+            }
+        }
+        if (seeds.isEmpty()) return@withContext emptyList()
+
+        for (seed in seeds) {
+            recentGlobalRadioSeeds.addLast(seed.stableKey)
+            while (recentGlobalRadioSeeds.size > 14) recentGlobalRadioSeeds.removeFirst()
+        }
+
+        val allExcludedVids = excludeVideoIds + globalRadioSessionVideoIds
+        val candidates = ArrayList<RadioCandidate>(140)
+        val libraryArtists = profile.artistAffinities
+            .filterValues { it.libraryTrackCount > 0 || it.likedTrackCount > 0 }
+            .keys
+
+        coroutineScope {
+            val jobs = seeds.map { seed ->
+                async {
+                    val perSeed = ArrayList<RadioCandidate>(40)
+                    when {
+                        seed.title.isNotBlank() || seed.videoId.length == 11 -> {
+                            val picks = withTimeoutOrNull(3_800L) {
+                                ExternalDiscoveryApi.fetchRadioNext(
+                                    seedVideoId = seed.videoId.takeIf { it.length == 11 },
+                                    artist = seed.artist,
+                                    title = seed.title,
+                                    excludeVideoIds = allExcludedVids,
+                                    limit = 26,
+                                )
+                            }.orEmpty()
+                            picks.forEachIndexed { idx, pick ->
+                                perSeed.add(RadioCandidate(pick, seed, rankInPool = idx, fromRelatedArtist = false))
+                            }
+                        }
+                        else -> {
+                            val page = withTimeoutOrNull(3_500L) {
+                                ExternalDiscoveryApi.loadYtmArtist(
+                                    browseId = seed.browseId.takeIf { it.isNotBlank() },
+                                    artistName = seed.artist,
+                                )
+                            }
+                            if (page != null) {
+                                val pid = page.radioPlaylistId.ifBlank { seed.radioPlaylistId }
+                                val picks = if (pid.isNotBlank()) {
+                                    withTimeoutOrNull(3_500L) {
+                                        ExternalDiscoveryApi.fetchPlaylistRadio(
+                                            playlistId = pid,
+                                            params = page.radioParams.ifBlank { seed.radioParams },
+                                            seedVideoId = page.radioVideoId,
+                                            excludeVideoIds = allExcludedVids,
+                                            limit = 28,
+                                        )
+                                    }.orEmpty()
+                                } else {
+                                    val topSong = page.topSongs.firstOrNull { it.videoId.length == 11 }
+                                    if (topSong != null) {
+                                        withTimeoutOrNull(3_500L) {
+                                            ExternalDiscoveryApi.fetchRadioNext(
+                                                seedVideoId = topSong.videoId,
+                                                artist = seed.artist,
+                                                title = topSong.title,
+                                                excludeVideoIds = allExcludedVids,
+                                                limit = 24,
+                                            )
+                                        }.orEmpty()
+                                    } else {
+                                        emptyList()
+                                    }
+                                }
+                                picks.forEachIndexed { idx, pick ->
+                                    perSeed.add(RadioCandidate(pick, seed, rankInPool = idx, fromRelatedArtist = false))
+                                }
+
+                                // Hop 1 step into an unfamiliar related artist to guarantee genuine new-artist discovery.
+                                val novelRelated = page.relatedArtists
+                                    .filter { rel ->
+                                        val norm = fold(rel.name)
+                                        norm.isNotEmpty() && norm !in libraryArtists &&
+                                            (feedback.artistAdjustments[norm] ?: 0.0) > -2.0
+                                    }
+                                    .shuffled()
+                                    .firstOrNull()
+                                if (novelRelated != null) {
+                                    val relPage = withTimeoutOrNull(3_000L) {
+                                        ExternalDiscoveryApi.loadYtmArtist(
+                                            browseId = novelRelated.browseId.takeIf { it.isNotBlank() },
+                                            artistName = novelRelated.name,
+                                        )
+                                    }
+                                    if (relPage != null) {
+                                        val bridgeSeed = RadioSeed(
+                                            kind = RadioSeedKind.RelatedBridge,
+                                            artist = seed.artist,
+                                            weight = (seed.weight * 0.92).coerceAtLeast(1.4),
+                                        )
+                                        val relPicks = if (relPage.radioPlaylistId.isNotBlank()) {
+                                            withTimeoutOrNull(3_000L) {
+                                                ExternalDiscoveryApi.fetchPlaylistRadio(
+                                                    playlistId = relPage.radioPlaylistId,
+                                                    params = relPage.radioParams,
+                                                    seedVideoId = relPage.radioVideoId,
+                                                    excludeVideoIds = allExcludedVids,
+                                                    limit = 16,
+                                                )
+                                            }.orEmpty()
+                                        } else {
+                                            relPage.topSongs.take(8).mapNotNull { song ->
+                                                if (song.videoId.length != 11) return@mapNotNull null
+                                                RadioTrackSuggestion(
+                                                    videoId = song.videoId,
+                                                    title = song.title,
+                                                    artist = song.artist.ifBlank { relPage.name },
+                                                    album = song.album,
+                                                    durationSecs = 210,
+                                                    artUrl = song.artUrl,
+                                                )
+                                            }
+                                        }
+                                        relPicks.forEachIndexed { idx, pick ->
+                                            perSeed.add(
+                                                RadioCandidate(pick, bridgeSeed, rankInPool = idx, fromRelatedArtist = true),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    perSeed
+                }
+            }
+            for (job in jobs) {
+                candidates.addAll(job.await())
+            }
+        }
+
+        val ranked = GlobalRadioEngine.rankAndSequence(
+            candidates = candidates,
+            profile = profile,
+            feedback = feedback,
+            sessionPlayedVideoIds = allExcludedVids,
+            sessionPlayedSignatures = globalRadioSessionSignatures,
+            desiredCount = desiredCount,
+        )
+        ranked.map { pick ->
+            val s = pick.suggestion
+            val itemSeed = sleeveHash("${s.artist}|${s.album}|${s.title}|${s.videoId}")
+            val hue = ((itemSeed % 360L).toInt() + 360) % 360
+            val key = "ext:global-radio:${s.videoId}"
+            if (s.album.isNotBlank() && s.artUrl.isNotBlank()) {
+                ExternalDiscoveryApi.rememberAlbumArtUrl(s.artist, s.album, s.artUrl)
+            }
+            TrackItem(
+                entry = Entry(
+                    key = key,
+                    id = key,
+                    title = s.title,
+                    size = 0L,
+                    sha256 = "",
+                    local = false,
+                    streamUrl = "",
+                    music = MusicMeta(
+                        title = s.title,
+                        artist = s.artist.takeIf { it.isNotBlank() },
+                    ),
+                ),
+                title = s.title,
+                artist = s.artist,
+                album = s.album,
+                albumKey = "",
+                hue = hue,
+                seed = itemSeed,
+                artUrl = s.artUrl,
+                externalStreamSource = pick.reason,
+                externalSaveUrl = "https://www.youtube.com/watch?v=${s.videoId}",
+                externalSaveKind = "youtube",
+                externalVideoId = s.videoId,
+            )
+        }
+    }
+
     private suspend fun buildAutoplayRadioBatch(
         seed: TrackItem,
         excludeVideoIds: Set<String>,
     ): List<TrackItem> {
+        if (musicState.value.sourceLabel == GLOBAL_RADIO_SOURCE_LABEL) {
+            val globalBatch = buildGlobalRadioBatch(excludeVideoIds = excludeVideoIds, desiredCount = 18)
+            if (globalBatch.isNotEmpty()) return globalBatch
+        }
         val radioPicks = ExternalDiscoveryApi.fetchRadioNext(
             seedVideoId = seed.externalVideoId.takeIf { it.isNotBlank() },
             artist = seed.artist,
@@ -4585,6 +5067,8 @@ class AppModel(private val app: Application) {
         backgroundLockJob = null
         vaultGraceJob?.cancel()
         vaultGraceJob = null
+        foregroundVaultLockJob?.cancel()
+        foregroundVaultLockJob = null
         val now = System.currentTimeMillis()
         val shouldLock = shouldLockVaultOnForeground(
             vaultConfigured = vaultStatus.value.configured,
@@ -4596,8 +5080,10 @@ class AppModel(private val app: Application) {
             graceMs = vaultAutoLockGraceMs,
         )
         backgroundedAtMs = 0L
+        var lockEpoch = -1L
         if (shouldLock) {
             pendingVaultLock = true
+            lockEpoch = vaultEpoch.incrementAndGet()
             vaultStatus.value = vaultStatus.value.copy(locked = true)
         } else {
             pendingVaultLock = false
@@ -4607,13 +5093,18 @@ class AppModel(private val app: Application) {
             promptedForCurrentLock = true
             autoUnlockRequested.value = true
         }
-        scope.launch {
-            if (shouldLock) {
-                runCatching { worker.vaultLock() }.onSuccess {
-                    vaultStatus.value = it
-                    if (it.locked) pendingVaultLock = false
+        if (shouldLock) {
+            foregroundVaultLockJob = scope.launch {
+                val lockedStatus = runCatching {
+                    withTimeoutOrNull(8_000L) { worker.vaultLock() }
+                }.getOrNull()
+                if (lockedStatus != null && vaultEpoch.get() == lockEpoch && !vaultBusy.value) {
+                    updateVaultStatus(lockedStatus, fromRefresh = true, expectedEpoch = lockEpoch)
+                    if (lockedStatus.locked) pendingVaultLock = false
                 }
             }
+        }
+        scope.launch {
             refresh()
             if (!shouldLock && !vaultStatus.value.locked && !pendingVaultLock) {
                 syncFromAccount()
@@ -4671,6 +5162,7 @@ class AppModel(private val app: Application) {
     private var backgroundedAtMs = 0L
     @Volatile private var pendingVaultLock = false
     private var vaultGraceJob: Job? = null
+    private var foregroundVaultLockJob: Job? = null
     private var screenOffReceiverRegistered = false
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -4712,12 +5204,16 @@ class AppModel(private val app: Application) {
         val curVault = vaultStatus.value
         if (!curVault.configured) return
         pendingVaultLock = true
+        val lockEpoch = vaultEpoch.incrementAndGet()
         vaultStatus.value = curVault.copy(locked = true)
         if (!workerSuspended) {
             scope.launch {
-                runCatching { worker.vaultLock() }.onSuccess {
-                    vaultStatus.value = it
-                    if (it.locked) pendingVaultLock = false
+                val lockedStatus = runCatching {
+                    withTimeoutOrNull(8_000L) { worker.vaultLock() }
+                }.getOrNull()
+                if (lockedStatus != null && vaultEpoch.get() == lockEpoch) {
+                    updateVaultStatus(lockedStatus, fromRefresh = true, expectedEpoch = lockEpoch)
+                    if (lockedStatus.locked) pendingVaultLock = false
                 }
             }
         }
@@ -4741,11 +5237,15 @@ class AppModel(private val app: Application) {
             val latestVault = vaultStatus.value
             if (!latestVault.configured) return@launch
             pendingVaultLock = true
+            val lockEpoch = vaultEpoch.incrementAndGet()
             vaultStatus.value = latestVault.copy(locked = true)
             if (!workerSuspended) {
-                runCatching { worker.vaultLock() }.onSuccess {
-                    vaultStatus.value = it
-                    if (it.locked) pendingVaultLock = false
+                val lockedStatus = runCatching {
+                    withTimeoutOrNull(8_000L) { worker.vaultLock() }
+                }.getOrNull()
+                if (lockedStatus != null && vaultEpoch.get() == lockEpoch) {
+                    updateVaultStatus(lockedStatus, fromRefresh = true, expectedEpoch = lockEpoch)
+                    if (lockedStatus.locked) pendingVaultLock = false
                 }
             }
         }
@@ -4783,6 +5283,7 @@ class AppModel(private val app: Application) {
         isCastSessionLive(cast.value.session) ||
             (castReconnecting.value && System.currentTimeMillis() < castReconnectUntilMs) ||
             musicState.value.playing ||
+            musicState.value.buffering ||
             (activeVideo.value != null && videoMode.value != VideoDisplayMode.Closed) ||
             downloads.value.isNotEmpty() ||
             acquireJobs.value.any { it.isActive } ||
@@ -5568,10 +6069,16 @@ class AppModel(private val app: Application) {
 
     fun unlockVaultWithBiometrics(activity: FragmentActivity) {
         if (vaultBusy.value) return
+        if (activity.isFinishing || activity.isDestroyed) return
         if (!vaultKeychain.hasStoredKey()) {
             vaultError.value = "No biometric vault key is stored on this device."
             return
         }
+        foregroundVaultLockJob?.cancel()
+        foregroundVaultLockJob = null
+        vaultGraceJob?.cancel()
+        vaultGraceJob = null
+        vaultEpoch.incrementAndGet()
         vaultBusy.value = true
         vaultError.value = null
         autoUnlockRequested.value = false
@@ -5585,16 +6092,31 @@ class AppModel(private val app: Application) {
                 }
                 scope.launch {
                     try {
+                        applyBackgroundPolicy(forceResume = true)
+                        val unlockParams = JSONObject().put("vmkHex", vmkHex)
                         val unlocked = try {
-                            worker.vaultUnlock(JSONObject().put("vmkHex", vmkHex))
+                            withTimeoutOrNull(15_000L) {
+                                worker.vaultUnlock(unlockParams)
+                            } ?: run {
+                                android.util.Log.w("PearTube", "vaultUnlock timed out; forcing worker resume and retrying once")
+                                worker.resume()
+                                withTimeoutOrNull(10_000L) {
+                                    worker.vaultUnlock(unlockParams)
+                                } ?: throw IllegalStateException("Vault unlock timed out. Tap Unlock to try again.")
+                            }
                         } catch (firstErr: Exception) {
                             if (firstErr is CancellationException) throw firstErr
                             if (firstErr.message?.contains("Not started", ignoreCase = true) == true) {
                                 android.util.Log.w("PearTube", "vaultUnlock hit Not started; starting engine with vaultKey")
-                                worker.start(settings.value, vaultKey = vmkHex)
-                                val st = worker.vaultStatus()
+                                withTimeoutOrNull(20_000L) {
+                                    worker.start(settings.value, vaultKey = vmkHex)
+                                } ?: throw IllegalStateException("Engine startup timed out. Tap Unlock to try again.")
+                                val st = withTimeoutOrNull(10_000L) { worker.vaultStatus() }
+                                    ?: throw IllegalStateException("Vault status timed out. Tap Unlock to try again.")
                                 if (st.locked) {
-                                    worker.vaultUnlock(JSONObject().put("vmkHex", vmkHex))
+                                    withTimeoutOrNull(10_000L) {
+                                        worker.vaultUnlock(unlockParams)
+                                    } ?: throw IllegalStateException("Vault unlock timed out. Tap Unlock to try again.")
                                 } else {
                                     VaultUnlockResult(status = st, pending = emptyList())
                                 }
@@ -5613,8 +6135,12 @@ class AppModel(private val app: Application) {
                         } else {
                             "Vault unlocked"
                         }
-                        refresh()
-                        syncFromAccount(unlockVaultKey = vmkHex)
+                        // Unblock the UI immediately; refresh catalog and account sync in the background.
+                        vaultBusy.value = false
+                        scope.launch {
+                            refresh()
+                            syncFromAccount(unlockVaultKey = vmkHex)
+                        }
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
                         android.util.Log.e("PearTube", "unlockVaultWithBiometrics failed: ${e.message}", e)
@@ -7646,7 +8172,19 @@ class AppModel(private val app: Application) {
         cinemaDiscoverError.value = null
         cinemaDiscoverJob = scope.launch {
             try {
-                val data = ExternalDiscoveryApi.discoverCinema(normGenre)
+                val rawData = ExternalDiscoveryApi.discoverCinema(normGenre)
+                val data = rawData.copy(
+                    movies = CatalogShelfLogic.shuffleForSession(
+                        rawData.movies,
+                        catalogSessionSeed,
+                        "cinema_discover:movie:$normGenre",
+                    ),
+                    series = CatalogShelfLogic.shuffleForSession(
+                        rawData.series,
+                        catalogSessionSeed,
+                        "cinema_discover:series:$normGenre",
+                    ),
+                )
                 if (data.movies.isNotEmpty() || data.series.isNotEmpty()) {
                     cinemaDiscoverCache[normGenre] = data
                 }
@@ -8734,11 +9272,108 @@ class AppModel(private val app: Application) {
 
     fun openCinemaDetail(item: CinemaDiscoverItem) {
         peekTarget.value = null
-        cinemaDetailItem.value = item
+        val cleanImdb = BecauseYouWatchedLogic.normalizeImdbId(item.imdbId)
+        synchronized(cinemaDetailStack) {
+            val top = cinemaDetailStack.lastOrNull()
+            val topImdb = top?.let { BecauseYouWatchedLogic.normalizeImdbId(it.imdbId) }.orEmpty()
+            val isDuplicate = top != null && (
+                (cleanImdb.isNotEmpty() && topImdb == cleanImdb) ||
+                    (cleanImdb.isEmpty() && top.imdbId == item.imdbId && top.title == item.title)
+                )
+            if (isDuplicate) {
+                cinemaDetailStack[cinemaDetailStack.lastIndex] = item
+            } else {
+                cinemaDetailStack.addLast(item)
+                while (cinemaDetailStack.size > 24) {
+                    cinemaDetailStack.removeFirst()
+                }
+            }
+            cinemaDetailItem.value = cinemaDetailStack.lastOrNull()
+        }
     }
 
     fun closeCinemaDetail() {
-        cinemaDetailItem.value = null
+        synchronized(cinemaDetailStack) {
+            if (cinemaDetailStack.isNotEmpty()) {
+                cinemaDetailStack.removeLast()
+            }
+            cinemaDetailItem.value = cinemaDetailStack.lastOrNull()
+        }
+    }
+
+    fun clearCinemaDetailStack() {
+        synchronized(cinemaDetailStack) {
+            cinemaDetailStack.clear()
+            cinemaDetailItem.value = null
+        }
+    }
+
+    suspend fun loadSimilarTitles(
+        imdbId: String,
+        mediaType: String,
+        title: String,
+        genres: List<String>,
+        year: Int?,
+    ): List<CatalogBrowseItem> {
+        if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) return emptyList()
+        val normType = if (mediaType.trim().equals("series", ignoreCase = true)) "series" else "movie"
+        val normImdb = BecauseYouWatchedLogic.normalizeImdbId(imdbId)
+        val normTitle = title.trim().lowercase(Locale.ROOT)
+        if (normImdb.isEmpty() && normTitle.isEmpty()) return emptyList()
+        val cacheKey = "$normType:${normImdb.ifEmpty { "title:$normTitle" }}"
+        val genreKey = genres.mapNotNull { SimilarTitlesLogic.normalizeGenre(it) }
+            .distinct()
+            .take(2)
+            .joinToString("|")
+        synchronized(similarCacheLock) {
+            val cached = similarTitlesCache[cacheKey]
+            if (cached != null && (cached.genreKey == genreKey || (genreKey.isEmpty() && cached.items.isNotEmpty()))) {
+                return cached.items
+            }
+        }
+        val specs = SimilarTitlesLogic.buildQuerySpecs(normType, genres)
+        return try {
+            val candidates = coroutineScope {
+                specs.map { spec ->
+                    async {
+                        val cachedPage = synchronized(similarCacheLock) { similarBrowseCache[spec] }
+                        if (cachedPage != null) {
+                            cachedPage
+                        } else {
+                            val items = loopbackApi.browseCatalog(
+                                type = spec.type,
+                                list = spec.list,
+                                genre = spec.genre,
+                            ).getOrNull()?.items.orEmpty()
+                            if (items.isNotEmpty()) {
+                                synchronized(similarCacheLock) { similarBrowseCache[spec] = items }
+                            }
+                            items
+                        }
+                    }
+                }.flatMap { it.await() }
+            }
+            val ranked = withContext(Dispatchers.Default) {
+                SimilarTitlesLogic.rankSimilar(
+                    targetImdbId = normImdb.ifEmpty { imdbId },
+                    targetTitle = title,
+                    targetType = normType,
+                    targetGenres = genres,
+                    targetYear = year,
+                    candidates = candidates,
+                    sessionSeed = catalogSessionSeed,
+                )
+            }
+            if (ranked.isNotEmpty()) {
+                synchronized(similarCacheLock) {
+                    similarTitlesCache[cacheKey] = SimilarCacheEntry(genreKey = genreKey, items = ranked)
+                }
+            }
+            ranked
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            emptyList()
+        }
     }
 
     fun castAnyTitle(
@@ -9967,13 +10602,14 @@ class AppModel(private val app: Application) {
                 }.map { it.await() }
                 for ((spec, items) in fetched) {
                     if (items.isNotEmpty()) {
+                        val shuffled = CatalogShelfLogic.shuffleForSession(items, catalogSessionSeed, "${spec.id}:p0")
                         rawById[spec.id] = CatalogShelf(
                             id = spec.id,
                             title = spec.title,
                             type = spec.type,
                             list = spec.list,
                             genre = spec.genre,
-                            items = items,
+                            items = shuffled,
                             hasMore = items.size >= 15,
                             nextSkip = items.size,
                         )
@@ -10051,13 +10687,14 @@ class AppModel(private val app: Application) {
                 }.map { it.await() }
                 for ((spec, items) in fetched) {
                     if (items.isNotEmpty()) {
+                        val shuffled = CatalogShelfLogic.shuffleForSession(items, catalogSessionSeed, "${spec.id}:p0")
                         rawById[spec.id] = CatalogShelf(
                             id = spec.id,
                             title = spec.title,
                             type = spec.type,
                             list = spec.list,
                             genre = spec.genre,
-                            items = items,
+                            items = shuffled,
                             hasMore = items.size >= 15,
                             nextSkip = items.size,
                         )
@@ -10128,7 +10765,12 @@ class AppModel(private val app: Application) {
             }
             res.onSuccess { page ->
                 val merged = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(latestShelf.items, page.items, globalExcludedIds = siblingIds)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "${shelf.id}:skip:${latestShelf.nextSkip}",
+                    )
+                    CatalogShelfLogic.mergePageItems(latestShelf.items, incoming, globalExcludedIds = siblingIds)
                 }
                 val gained = merged.size > latestShelf.items.size
                 flow.value = latestList.toMutableList().also {
@@ -10193,7 +10835,12 @@ class AppModel(private val app: Application) {
             if (_watchCatalogGenre.value != cleanGenre || watchCatalogGridType != normType) return@launch
             res.onSuccess { page ->
                 val deduped = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(emptyList(), page.items)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "genre:$normType:$cleanGenre:skip:0",
+                    )
+                    CatalogShelfLogic.mergePageItems(emptyList(), incoming)
                 }
                 _watchCatalogGridItems.value = deduped
                 watchCatalogGridNextSkip = page.items.size
@@ -10232,7 +10879,12 @@ class AppModel(private val app: Application) {
             res.onSuccess { page ->
                 val latest = _watchCatalogGridItems.value
                 val merged = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(latest, page.items)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "genre:$normType:$curGenre:skip:$skip",
+                    )
+                    CatalogShelfLogic.mergePageItems(latest, incoming)
                 }
                 val gained = merged.size > latest.size
                 _watchCatalogGridItems.value = merged
@@ -10335,7 +10987,12 @@ class AppModel(private val app: Application) {
             if (latest.shelfId != shelfId || latest.list != list) return@launch
             res.onSuccess { page ->
                 val merged = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(seeded, page.items, globalExcludedIds = excluded)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "browse:$shelfId:$list:skip:0",
+                    )
+                    CatalogShelfLogic.mergePageItems(seeded, incoming, globalExcludedIds = excluded)
                 }
                 _catalogShelfBrowse.value = latest.copy(
                     items = merged,
@@ -10381,7 +11038,12 @@ class AppModel(private val app: Application) {
             if (latest.shelfId != cur.shelfId || latest.list != cur.list) return@launch
             res.onSuccess { page ->
                 val merged = withContext(Dispatchers.Default) {
-                    CatalogShelfLogic.mergePageItems(latest.items, page.items, globalExcludedIds = excluded)
+                    val incoming = CatalogShelfLogic.shuffleForSession(
+                        page.items,
+                        catalogSessionSeed,
+                        "browse:${cur.shelfId}:${cur.list}:skip:${cur.nextSkip}",
+                    )
+                    CatalogShelfLogic.mergePageItems(latest.items, incoming, globalExcludedIds = excluded)
                 }
                 val gained = merged.size > latest.items.size
                 _catalogShelfBrowse.value = latest.copy(

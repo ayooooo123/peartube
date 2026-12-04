@@ -7,10 +7,14 @@
 #   sh desktop/bundle.sh --zip    and zip it for a release, beside the app:
 #                                 PearTube-<version>-macos-<arch>.zip
 #   sh desktop/bundle.sh --engine rust   build it with the Rust engine
+#   sh desktop/bundle.sh --engine rust --static <stack-dir>
+#                                 statically link peartube-native-ffi under one Fat LTO pass
 #   sh desktop/bundle.sh --engine both --zip   build both JS and Rust release zips
 # --engine picks the P2P engine: js (the Bare worklet: BareKit and its addon
-# frameworks) or rust (the pinned peartube-native dylib). The default is
-# native.lock's engine.desktop.
+# frameworks) or rust (the pinned peartube-native dylib, or static rlib when
+# --static / PEARTUBE_NATIVE_STACK is set). The default is native.lock's
+# engine.desktop. Set PEARTUBE_NIGHTLY_SIZE=1 (or --nightly-size) with the rust
+# engine to rebuild std with panic=immediate-abort and -Z location-detail=none.
 #
 # The js engine needs `npm ci` at the repo root and `sh worklet/bare-kit.sh
 # darwin` once; the rust engine needs sync-native.py's fetch, which cargo runs
@@ -21,6 +25,8 @@ version=$(node -p 'require("../package.json").version')
 host=darwin-$(uname -m | sed 's/x86_64/x64/')
 
 engine="${PEARTUBE_ENGINE:-}"
+static_stack="${PEARTUBE_NATIVE_STACK:-}"
+nightly_size="${PEARTUBE_NIGHTLY_SIZE:-0}"
 receiver=0
 action=""
 self="./$(basename "$0")"
@@ -28,6 +34,11 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --receiver) receiver=1 ;;
     --open|--zip) action="$1" ;;
+    --nightly-size) nightly_size=1 ;;
+    --static)
+      shift
+      [ $# -gt 0 ] || { echo "--static needs a peartube-native stack directory" >&2; exit 2; }
+      static_stack="$1" ;;
     --engine)
       shift
       [ $# -gt 0 ] || { echo "--engine needs js, rust or both" >&2; exit 2; }
@@ -41,8 +52,8 @@ if [ "$engine" = "both" ]; then
   [ "$action" != "--open" ] || { echo "--open cannot open both engines at once" >&2; exit 2; }
   rec_arg=""
   [ "$receiver" = "1" ] && rec_arg="--receiver"
-  sh "$self" $rec_arg --engine js ${action:+"$action"}
-  sh "$self" $rec_arg --engine rust ${action:+"$action"}
+  PEARTUBE_NATIVE_STACK="" PEARTUBE_NIGHTLY_SIZE=0 sh "$self" $rec_arg --engine js ${action:+"$action"}
+  PEARTUBE_NATIVE_STACK="$static_stack" PEARTUBE_NIGHTLY_SIZE="$nightly_size" sh "$self" $rec_arg --engine rust ${action:+"$action"}
   exit 0
 fi
 case "$engine" in
@@ -61,23 +72,72 @@ else
 fi
 
 # Panic messages name source files; write this machine's home directory as ~.
-rustflags="--remap-path-prefix=$HOME=~"
+# Pass --target (normalizing macOS arm64 -> Rust aarch64) so CARGO_ENCODED_RUSTFLAGS
+# applies only to the target binary and never strips symbols from host proc-macro
+# dylibs. Set the macOS 13.0 floor via -mmacosx-version-min on the target link instead
+# of exporting MACOSX_DEPLOYMENT_TARGET, which causes Xcode's strip on host proc-macro
+# dylibs with chained fixups to emit a misaligned LINKEDIT string pool.
+arch=$(uname -m | sed 's/^arm64$/aarch64/')
+triple="$arch-apple-darwin"
+us=$(printf '\037')
+rustflags="-C${us}llvm-args=-vectorize-loops${us}-C${us}llvm-args=-vectorize-slp${us}-C${us}force-unwind-tables=no${us}-C${us}link-arg=-Wl,-dead_strip,-x${us}-C${us}link-arg=-mmacosx-version-min=13.0${us}--remap-path-prefix=$HOME/.cargo/git/checkouts/=${us}--remap-path-prefix=$HOME/.cargo/registry/src/=${us}--remap-path-prefix=$HOME=~"
+rust_static=0
+[ "$engine" = "rust" ] && [ -n "$static_stack" ] && rust_static=1
+
+built_bin="target/$triple/release/$exe"
 if [ "$engine" = "rust" ]; then
-  CARGO_ENCODED_RUSTFLAGS="$rustflags" cargo build --release --bin "$exe" --no-default-features --features engine-rust
+  if [ "$rust_static" = "1" ]; then
+    manifest=$(python3 static-manifest.py --desktop "$PWD" --stack "$static_stack" --out "$PWD/target/static-manifest")
+    rustflags="$rustflags${us}--remap-path-prefix=$static_stack=~/src"
+    built_bin="target/static/$triple/release/$exe"
+  fi
+  if [ "$nightly_size" = "1" ]; then
+    rustflags="$rustflags${us}-Z${us}unstable-options${us}-C${us}panic=immediate-abort${us}-Z${us}location-detail=none"
+    if [ "$rust_static" = "1" ]; then
+      env -u MACOSX_DEPLOYMENT_TARGET PEARTUBE_DESKTOP_DIR="$PWD" CARGO_ENCODED_RUSTFLAGS="$rustflags" \
+        cargo +nightly build --release --manifest-path "$manifest" --target-dir "$PWD/target/static" \
+        --target "$triple" --bin "$exe" --no-default-features --features engine-rust-static \
+        -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size \
+        --config 'profile.release.build-override.opt-level=0' \
+        --config 'profile.release.build-override.strip="none"'
+    else
+      env -u MACOSX_DEPLOYMENT_TARGET CARGO_ENCODED_RUSTFLAGS="$rustflags" \
+        cargo +nightly build --release --target "$triple" --bin "$exe" --no-default-features --features engine-rust \
+        -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size \
+        --config 'profile.release.build-override.opt-level=0' \
+        --config 'profile.release.build-override.strip="none"'
+    fi
+  elif [ "$rust_static" = "1" ]; then
+    env -u MACOSX_DEPLOYMENT_TARGET PEARTUBE_DESKTOP_DIR="$PWD" CARGO_ENCODED_RUSTFLAGS="$rustflags" \
+      cargo build --release --manifest-path "$manifest" --target-dir "$PWD/target/static" \
+      --target "$triple" --bin "$exe" --no-default-features --features engine-rust-static \
+      --config 'profile.release.build-override.opt-level=0' \
+      --config 'profile.release.build-override.strip="none"'
+  else
+    env -u MACOSX_DEPLOYMENT_TARGET CARGO_ENCODED_RUSTFLAGS="$rustflags" \
+      cargo build --release --target "$triple" --bin "$exe" --no-default-features --features engine-rust \
+      --config 'profile.release.build-override.opt-level=0' \
+      --config 'profile.release.build-override.strip="none"'
+  fi
 else
-  CARGO_ENCODED_RUSTFLAGS="$rustflags" cargo build --release --bin "$exe"
+  env -u MACOSX_DEPLOYMENT_TARGET CARGO_ENCODED_RUSTFLAGS="$rustflags" \
+    cargo build --release --target "$triple" --bin "$exe" \
+    --config 'profile.release.build-override.opt-level=0' \
+    --config 'profile.release.build-override.strip="none"'
 fi
 
 stage="target/release/bundle-$engine"
 app="$stage/$exe.app"
 rm -rf "$stage"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks"
-cp "target/release/$exe" "$app/Contents/MacOS/"
+cp "$built_bin" "$app/Contents/MacOS/"
 if [ "$engine" = "rust" ]; then
-  # build.rs staged the library the build linked (pinned, or the local checkout).
-  lib="target/native/$host/libpeartube_native_ffi.dylib"
-  [ -f "$lib" ] || { echo "$lib is missing: the rust build staged no library" >&2; exit 1; }
-  cp "$lib" "$app/Contents/Frameworks/"
+  if [ "$rust_static" = "0" ]; then
+    # build.rs staged the library the build linked (pinned, or the local checkout).
+    lib="target/native/$host/libpeartube_native_ffi.dylib"
+    [ -f "$lib" ] || { echo "$lib is missing: the rust build staged no library" >&2; exit 1; }
+    cp "$lib" "$app/Contents/Frameworks/"
+  fi
 else
   # bare-kit-rust links libbare_kit.a statically; only linked addon frameworks sit in Contents/Frameworks.
   cp -R "target/bare-addons/$host/"*.framework "$app/Contents/Frameworks/"
@@ -119,7 +179,9 @@ $url_types
 </plist>
 EOF
 if [ "$engine" = "rust" ]; then
-  codesign --force --sign - --timestamp=none "$app/Contents/Frameworks/libpeartube_native_ffi.dylib"
+  if [ "$rust_static" = "0" ]; then
+    codesign --force --sign - --timestamp=none "$app/Contents/Frameworks/libpeartube_native_ffi.dylib"
+  fi
 else
   codesign --force --sign - --timestamp=none "$app/Contents/Frameworks/"*.framework
 fi

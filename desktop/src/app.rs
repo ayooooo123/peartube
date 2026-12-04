@@ -373,6 +373,7 @@ pub struct PearTube {
     pub net_up_hist: VecDeque<u64>,
     pub net_phase: f32,
     _net_poll: Task<()>,
+    status_poll_wake: futures_channel::mpsc::UnboundedSender<()>,
     pub artist_show_all: HashSet<String>,
     pub add_modal: Option<AddModalForm>,
     pub cast_modal: Option<CastSheetForm>,
@@ -923,6 +924,8 @@ impl PearTube {
             }
         });
 
+        let (status_poll_wake, status_poll_wake_rx) = futures_channel::mpsc::unbounded();
+
         PearTube {
             settings,
             status: None,
@@ -972,7 +975,8 @@ impl PearTube {
             net_down_hist: VecDeque::with_capacity(40),
             net_up_hist: VecDeque::with_capacity(40),
             net_phase: 0.6,
-            _net_poll: cx.spawn(async move |this, cx| poll_network_status(this, cx).await),
+            _net_poll: cx.spawn(async move |this, cx| poll_network_status(this, status_poll_wake_rx, cx).await),
+            status_poll_wake,
             artist_show_all: HashSet::new(),
             add_modal: None,
             cast_modal: None,
@@ -1192,6 +1196,9 @@ impl PearTube {
                 pin(&format!("poster:{imdb}"));
                 pin(&format!("backdrop:{imdb}"));
                 pin(&format!("logo:{imdb}"));
+                for it in &self.external_catalog.detail_similar {
+                    pin(&format!("poster:{}", it.imdb_id));
+                }
             }
             Some(DetailView::Title(t_key)) => {
                 if let Some(tile) = self
@@ -1205,6 +1212,9 @@ impl PearTube {
                     pin(&format!("poster:{imdb}"));
                     pin(&format!("backdrop:{imdb}"));
                     pin(&format!("logo:{imdb}"));
+                }
+                for it in &self.external_catalog.detail_similar {
+                    pin(&format!("poster:{}", it.imdb_id));
                 }
             }
             Some(DetailView::Album(a_key)) => {
@@ -1239,24 +1249,19 @@ impl PearTube {
                         pin(&format!("logo:{hero_imdb}"));
                         pin(&format!("poster:{hero_imdb}"));
                     }
-                    let off_y: f32 = self.main_scroll_handle.offset().y.into();
-                    let approx_shelf = ((-off_y).max(0.0) / 330.0) as usize;
-                    let start = approx_shelf.saturating_sub(1);
                     for shelf in self
                         .external_catalog
                         .because_you_watched_shelves
                         .iter()
                         .chain(self.external_catalog.home_shelves.iter())
                         .filter(|s| !s.visible_items.is_empty())
-                        .skip(start)
-                        .take(3)
                     {
-                        for it in shelf.visible_items.iter().take(14) {
+                        for it in shelf.visible_items.iter().take(12) {
                             pin(&format!("poster:{}", it.imdb_id));
                         }
                     }
                     if let Some(dm) = self.discover_music.as_ref() {
-                        for s in dm.songs.iter().take(6) {
+                        for s in dm.songs.iter().take(12) {
                             pin(&s.art_url);
                         }
                     }
@@ -1410,8 +1415,8 @@ impl PearTube {
                     return;
                 }
                 // Gently trim only off-screen unpinned art when hidden/minimized for > 60s
-                // so returning to the app never flashes visible posters blank.
-                this.trim_thumb_cache(260, 56 * 1024 * 1024, false, cx);
+                // while keeping all Home posters warm so returning never flashes blank cards.
+                this.trim_thumb_cache(480, 120 * 1024 * 1024, false, cx);
                 cx.notify();
             });
             std::thread::spawn(peartube::worker::release_unused_memory);
@@ -1431,16 +1436,12 @@ impl PearTube {
                         .and_then(|it| (!it.backdrop.trim().is_empty()).then_some(it.backdrop.clone()));
                     self.prefetch_hero_art(hero_imdb, hint, cx);
                 }
-                let off_y: f32 = self.main_scroll_handle.offset().y.into();
-                let start = ((-off_y).max(0.0) / 330.0) as usize;
                 let pairs: Vec<(String, String)> = self
                     .external_catalog
                     .because_you_watched_shelves
                     .iter()
                     .chain(self.external_catalog.home_shelves.iter())
                     .filter(|s| !s.visible_items.is_empty())
-                    .skip(start.saturating_sub(1))
-                    .take(6)
                     .flat_map(|s| s.visible_items.iter().take(16))
                     .map(|it| (it.imdb_id.clone(), it.poster.clone()))
                     .collect();
@@ -1519,8 +1520,8 @@ impl PearTube {
     }
 
     pub(crate) fn store_thumb(&mut self, key: String, img: Arc<RenderImage>, cx: &mut Context<Self>) {
-        const MAX_THUMBS_ITEMS: usize = 500;
-        const MAX_THUMBS_BYTES: usize = 96 * 1024 * 1024;
+        const MAX_THUMBS_ITEMS: usize = 800;
+        const MAX_THUMBS_BYTES: usize = 160 * 1024 * 1024;
         self.discover_thumbs_failed.remove(&key);
         let already_present = self.discover_thumbs.values().any(|other| other.id == img.id);
         let incoming_bytes = if already_present { 0 } else { render_image_bytes(&img) };
@@ -1534,6 +1535,9 @@ impl PearTube {
                 self.discover_thumbs_bytes.saturating_sub(render_image_bytes(&prev));
             dropped.push(prev);
         }
+        // Pre-upload straight into the Metal SpriteAtlas and free the duplicate CPU BGRA buffer
+        // immediately (~100+ MB saved in Malloc Small while keeping every poster instant on GPU).
+        cx.preupload_image(&img);
         self.discover_thumbs_seq = self.discover_thumbs_seq.wrapping_add(1);
         self.discover_thumbs_touched.insert(key.clone(), self.discover_thumbs_seq);
         self.discover_thumbs.insert(key, img);
@@ -1577,6 +1581,9 @@ impl PearTube {
         let room_changed = self.room != room;
         self.room = room.clone();
         self.screen = Screen::List;
+        if matches!(room, Room::Network(_)) {
+            let _ = self.status_poll_wake.unbounded_send(());
+        }
         if room_changed {
             self.prefetch_visible_room_art(cx);
         }
@@ -1656,10 +1663,51 @@ impl PearTube {
     }
 
     pub fn open_detail(&mut self, detail: DetailView, cx: &mut Context<Self>) {
+        self.main_scroll_handle.set_offset(point(px(0.), px(0.)));
+        let title_key = match &detail {
+            DetailView::Title(key) => Some(key.clone()),
+            _ => None,
+        };
         self.detail = Some(detail);
         self.provenance_popover_open = false;
         self.revealed_spoiler_keys.clear();
         self.screen = Screen::List;
+
+        if let Some(key) = title_key {
+            if let Some(tile) = self.catalog.video_by_key(&key).cloned()
+                && tile.kind != crate::catalog::VideoKind::Clip
+            {
+                let imdb = tile
+                    .imdb
+                    .as_deref()
+                    .and_then(normalize_imdb_code)
+                    .unwrap_or_default();
+                let mt = if tile.kind == crate::catalog::VideoKind::Series {
+                    "series".to_string()
+                } else {
+                    "movie".to_string()
+                };
+                let cached_item = (!imdb.is_empty())
+                    .then(|| self.external_catalog.find_item_by_imdb(&imdb).cloned())
+                    .flatten();
+                let genres = cached_item
+                    .as_ref()
+                    .map(|it| it.genres.clone())
+                    .unwrap_or_default();
+                let year = tile
+                    .year
+                    .as_deref()
+                    .and_then(|y| y.parse::<u32>().ok())
+                    .or_else(|| cached_item.and_then(|it| it.year));
+                self.load_similar_titles(imdb, tile.title, mt, genres, year, cx);
+            } else {
+                self.external_catalog.detail_similar_key.clear();
+                self.external_catalog.detail_similar.clear();
+                self.external_catalog.detail_similar_loading = false;
+                self.external_catalog.detail_similar_seq =
+                    self.external_catalog.detail_similar_seq.wrapping_add(1);
+            }
+        }
         cx.notify();
     }
 
@@ -2062,6 +2110,7 @@ impl PearTube {
     }
 
     pub fn ensure_jobs_poller(&mut self, cx: &mut Context<Self>) {
+        let _ = self.status_poll_wake.unbounded_send(());
         if self.jobs_poll.is_some() {
             return;
         }
@@ -2634,6 +2683,8 @@ impl PearTube {
 
     fn open_current_music_track(&mut self, start_pos_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.close_video_for_music(window, cx);
+        let api_base = self.status.as_ref().and_then(|s| s.api_url.as_deref());
+        self.music_queue.refresh_entries(&self.entries, api_base);
         let Some(track) = self.music_queue.current().cloned() else {
             return;
         };
@@ -3215,7 +3266,7 @@ impl PearTube {
         if !self.music_queue.has_list() {
             return;
         }
-        if self.music_audio.is_open() {
+        if self.music_audio.is_open() && self.music_state.error.is_none() {
             if self.music_state.playing {
                 self.music_audio.pause();
                 self.music_state.playing = false;
@@ -3267,7 +3318,7 @@ impl PearTube {
         let pos = self.music_position_ms();
         match self.music_queue.previous(pos) {
             PreviousAction::Restart => {
-                if self.music_audio.is_open() {
+                if self.music_audio.is_open() && self.music_state.error.is_none() {
                     self.music_audio.seek(Duration::ZERO);
                     self.music_queue.saved_position_ms = 0;
                     self.music_queue.save();
@@ -7747,6 +7798,7 @@ impl PearTube {
         self.cmdk_open = false;
         self.add_modal = None;
         self.cast_modal = Some(CastSheetForm::new(pending_entry, window, cx));
+        let _ = self.status_poll_wake.unbounded_send(());
         if let Screen::Play(play) = &self.screen {
             play.update(cx, |s, cx| s.set_cast_open(true, cx));
         }
@@ -9581,6 +9633,14 @@ impl PearTube {
             })
             .detach();
         self.show_list(cx);
+        // Reclaim large decoder/ring-buffer malloc pages once the dropped PlayScreen finishes freeing.
+        let reclaim_delay = cx.background_executor().timer(Duration::from_millis(300));
+        cx.background_executor()
+            .spawn(async move {
+                reclaim_delay.await;
+                peartube::worker::release_unused_memory();
+            })
+            .detach();
         cx.spawn(async move |this, cx| refresh(&this, cx).await).detach();
     }
 
@@ -9842,10 +9902,14 @@ async fn follow_urls(this: WeakEntity<PearTube>, mut rx: UnboundedReceiver<Strin
     }
 }
 
-async fn poll_network_status(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
+async fn poll_network_status(
+    this: WeakEntity<PearTube>,
+    mut wake_rx: UnboundedReceiver<()>,
+    cx: &mut AsyncApp,
+) {
     let mut tick_count: u64 = 0;
     loop {
-        let (alive, on_net_room, animating, has_live_activity) = this
+        let (alive, on_net_room, animating, has_live_activity, has_status) = this
             .read_with(cx, |this, _| {
                 let on_net_room = matches!(this.screen, Screen::List)
                     && this.detail.is_none()
@@ -9855,22 +9919,27 @@ async fn poll_network_status(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 let has_live_activity = this.active_job_count() > 0
                     || this.chromecast_status.active
                     || this.cast_modal.is_some();
-                (true, on_net_room, on_net_canvas, has_live_activity)
+                (true, on_net_room, on_net_canvas, has_live_activity, this.status.is_some())
             })
-            .unwrap_or((false, false, false, false));
+            .unwrap_or((false, false, false, false, false));
         if !alive {
             break;
         }
         let occluded = peartube::keychain::is_main_window_occluded();
         let animate_now = animating && !occluded;
-        // Event-driven at idle: only poll frequently when viewing Network or running active
-        // transfers/cast; otherwise sleep 10s (real peer/channel updates arrive via pushed events).
+        // Pure push-only at idle: zero timers and zero HTTP/FFI polls until the user enters
+        // Network, starts a transfer/cast, or the engine pushes an event.
+        if !animate_now && !on_net_room && !has_live_activity && has_status {
+            if wake_rx.next().await.is_none() {
+                break;
+            }
+            while wake_rx.try_recv().is_ok() {}
+            continue;
+        }
         let step_ms = if animate_now {
             120
-        } else if on_net_room || has_live_activity {
-            2_000
         } else {
-            10_000
+            2_000
         };
         cx.background_executor().timer(Duration::from_millis(step_ms)).await;
         if animate_now {
@@ -10007,6 +10076,12 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                     count_changed = this.entries.len() != entries.len();
                     this.catalog = build_catalog(&entries);
                     this.entries = entries;
+                    let api_base = this.status.as_ref().and_then(|s| s.api_url.as_deref());
+                    if this.music_queue.refresh_entries(&this.entries, api_base)
+                        && !this.vault.configured
+                    {
+                        this.music_queue.save();
+                    }
                     if !this.music_is_playing()
                         && this.music_queue.apply_pending_remote_music_state(&this.entries)
                     {
@@ -10223,18 +10298,19 @@ fn collect_discover_thumbs(creators: &[DiscoverCreator], items: &[DiscoverItem])
     paths
 }
 
-pub(crate) const ART_MAX_POSTER_PX: u32 = 400;
-pub(crate) const ART_MAX_COVER_PX: u32 = 360;
-pub(crate) const ART_MAX_THUMB_PX: u32 = 400;
+pub(crate) const ART_MAX_POSTER_PX: u32 = 320;
+pub(crate) const ART_MAX_COVER_PX: u32 = 280;
+pub(crate) const ART_MAX_THUMB_PX: u32 = 360;
 pub(crate) const ART_MAX_BACKDROP_PX: u32 = 1280;
 pub(crate) const ART_MAX_LOGO_PX: u32 = 560;
 
 pub(crate) fn render_image_bytes(img: &RenderImage) -> usize {
     let mut total = 0usize;
     for idx in 0..img.frame_count() {
-        if let Some(buf) = img.as_bytes(idx) {
-            total = total.saturating_add(buf.len());
-        }
+        let sz = img.size(idx);
+        let w = sz.width.0.max(0) as usize;
+        let h = sz.height.0.max(0) as usize;
+        total = total.saturating_add(w.saturating_mul(h).saturating_mul(4));
     }
     total
 }

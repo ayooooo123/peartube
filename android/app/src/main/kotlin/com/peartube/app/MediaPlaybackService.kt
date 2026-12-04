@@ -264,7 +264,7 @@ class MediaPlaybackService : Service() {
             } else {
                 releaseWakeLock()
             }
-        } else if (snapshot.playing) {
+        } else if (snapshot.playing || snapshot.buffering) {
             requestAudioFocus(snapshot.isVideo)
             acquireWakeLock()
         } else {

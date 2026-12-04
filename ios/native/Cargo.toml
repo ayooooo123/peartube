@@ -12,8 +12,8 @@ crate-type = ["staticlib"]
 libc = "0.2"
 serde_json = "1"
 oxideav-core = "*"
-player = { git = "https://github.com/ayooooo123/peartube-media", rev = "05861c60a39ce08f3eadb1676e71279fa2338f5a", features = ["https"] }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "05861c60a39ce08f3eadb1676e71279fa2338f5a" }
+player = { git = "https://github.com/ayooooo123/peartube-media", rev = "8841403e96563be41198b16e73ce0e1886f19df0", features = ["https"] }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "8841403e96563be41198b16e73ce0e1886f19df0" }
 
 # Stripped, fat LTO, one codegen unit. Cold dependencies build for size ("z");
 # the hot media decoders and player engine keep opt-level = 3 (matching

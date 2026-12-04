@@ -13,6 +13,10 @@ engine-js = ["dep:bare-kit", "dep:bare-stow-host"]
 # (sync-native.py fetches it) instead of the Bare worklet and bare-kit.
 # desktop/bundle.sh --engine rust turns this on.
 engine-rust = []
+# Statically links peartube-native-ffi (rlib) directly into the macOS binary under
+# one fat LTO pass; desktop/bundle.sh generates a temporary overlay manifest in
+# target/static-manifest/ when PEARTUBE_NATIVE_STACK is set.
+engine-rust-static = ["engine-rust"]
 
 [[bin]]
 name = "PearTube"
@@ -37,13 +41,13 @@ parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bytes = "1"
+tokio = { version = "1", features = ["io-util", "rt", "rt-multi-thread", "sync"] }
 bare-rpc-rs = { git = "https://github.com/ayooooo123/bare-rpc-rs", rev = "75d723ff22bec4b97741875aa9d0584823b664be" }
 compact-encoding-rs = { git = "https://github.com/ayooooo123/compact-encoding-rs", rev = "4569c81973fce378d6b214939b341cf9ec46ce0d" }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 # The video player: peartube-media's engine, OxideAV codecs and the
 # platform video decoders. See [patch.crates-io] below.
-player = { git = "https://github.com/ayooooo123/peartube-media", rev = "05861c60a39ce08f3eadb1676e71279fa2338f5a", features = ["https"] }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "05861c60a39ce08f3eadb1676e71279fa2338f5a" }
+player = { git = "https://github.com/ayooooo123/peartube-media", rev = "8841403e96563be41198b16e73ce0e1886f19df0", features = ["https"] }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "8841403e96563be41198b16e73ce0e1886f19df0" }
 oxideav-core = "*"
 
 [dev-dependencies]
@@ -52,23 +56,25 @@ sha2 = "0.10"
 ureq = { version = "3", default-features = false }
 
 [build-dependencies]
+serde_json = "1"
 hyperschema-rs = { git = "https://github.com/ayooooo123/hyperschema-rs", rev = "489b147c575378629a1a29bf5f43faf057e9d256" }
 hrpc-rs = { git = "https://github.com/ayooooo123/hrpc-rs", rev = "ef7acdd6a78ef2b0fe87aff7eed5106f158c722a" }
-serde_json = "1"
 
 [lints.clippy]
 todo = "deny"
 dbg_macro = "deny"
 await_holding_lock = "deny"
 
-# Stripped, fat LTO, one codegen unit. Cold dependencies build for size ("z");
-# the hot media decoders and player engine keep opt-level = 3 (matching
-# android/native/Cargo.toml and peartube-media/Cargo.toml). Unwinding stays on:
-# the player catches decoder panics.
+# Stripped, fat LTO, one codegen unit, panic=abort (drops ~6 MB of unwind
+# tables + landing pads alongside -C force-unwind-tables=no). Cold code and
+# dependencies build for size ("z"); all hot media decoders, player engine,
+# GPUI renderer, and crypto keep opt-level = 3.
 [profile.release]
+opt-level = "z"
 strip = true
 lto = "fat"
 codegen-units = 1
+panic = "abort"
 
 [profile.release.package."*"]
 opt-level = "z"
@@ -213,3 +219,6 @@ oxideav-vp8 = { git = "https://github.com/ayooooo123/oxideav-vp8", rev = "7ce916
 oxideav-vp9 = { git = "https://github.com/ayooooo123/oxideav-vp9", rev = "297a778660a053e14bb8ae5d79938e55e87995a5" }
 oxideav-wma = { git = "https://github.com/OxideAV/oxideav-wma", rev = "080c9198121b7b61fda84854ad323e5d2e0db9ad" }
 # END pin-oxideav
+gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
+gpui-pre-macos = { path = "vendor/gpui-pre-macos" }

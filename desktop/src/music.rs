@@ -315,6 +315,9 @@ impl MusicQueue {
             loaded.index = 0;
             loaded.saved_position_ms = 0;
         }
+        // Rewrite any persisted ephemeral blob-server port to the stable /v1/blob origin
+        // carried on downloadUrl so Play works immediately even before the first catalog poll.
+        loaded.refresh_entries(&[], None);
         loaded.sanitize();
         loaded
     }
@@ -749,6 +752,106 @@ impl MusicQueue {
         };
         self.apply_remote_music_state(&pending, entries)
     }
+
+    /// Rebinds persisted queue entries against live catalog entries so ephemeral
+    /// loopback blob-server ports from an earlier process never fail with
+    /// `Connection refused` after a restart. Falls back to rewriting stale
+    /// loopback blob URLs to `{api_base}/v1/blob?...` when `entries` has not
+    /// loaded yet. Returns `true` if any queued entry changed.
+    pub fn refresh_entries(&mut self, entries: &[Entry], api_base: Option<&str>) -> bool {
+        let by_key: HashMap<&str, &Entry> = entries
+            .iter()
+            .filter(|e| !e.key.is_empty())
+            .map(|e| (e.key.as_str(), e))
+            .collect();
+        let fallback_base = api_base.map(str::trim).filter(|s| !s.is_empty());
+        let mut changed = false;
+        for track in &mut self.queue {
+            if let Some(live) = by_key.get(track.entry.key.as_str()) {
+                if !live.stream_url.is_empty()
+                    && (track.entry.stream_url != live.stream_url
+                        || track.entry.download_url != live.download_url
+                        || track.entry.locked != live.locked
+                        || track.entry.local != live.local
+                        || track.entry.cached_bytes != live.cached_bytes)
+                {
+                    track.entry.stream_url = live.stream_url.clone();
+                    track.entry.download_url = live.download_url.clone();
+                    track.entry.locked = live.locked;
+                    track.entry.local = live.local;
+                    track.entry.cached_bytes = live.cached_bytes;
+                    changed = true;
+                }
+            } else {
+                let derived_base = fallback_base.or_else(|| {
+                    track
+                        .entry
+                        .download_url
+                        .as_deref()
+                        .and_then(loopback_blob_origin)
+                });
+                if let Some(base) = derived_base
+                    && let Some(rewritten) =
+                        rewrite_stale_loopback_blob_url(&track.entry.stream_url, base)
+                {
+                    track.entry.stream_url = rewritten;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+fn parse_loopback_http(url: &str) -> Option<(&str, &str)> {
+    let rest = url.trim().strip_prefix("http://")?;
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (h, p) = after_open.split_once("]:")?;
+        (h, p)
+    } else {
+        authority.rsplit_once(':')?
+    };
+    let is_loopback = host == "127.0.0.1"
+        || host == "::1"
+        || host.eq_ignore_ascii_case("localhost");
+    if !is_loopback || port_str.parse::<u16>().is_err() {
+        return None;
+    }
+    let origin = &url.trim()[.."http://".len() + authority.len()];
+    Some((origin, path_and_query))
+}
+
+fn loopback_blob_origin(url: &str) -> Option<&str> {
+    let (origin, path_and_query) = parse_loopback_http(url)?;
+    path_and_query.starts_with("/v1/blob?").then_some(origin)
+}
+
+/// Rewrites an ephemeral loopback blob-server URL (`http://127.0.0.1:<port>/?key=...`)
+/// or a loopback `/v1/blob?...` URL pointing at a different port to `{api_base}/v1/blob?...`.
+pub fn rewrite_stale_loopback_blob_url(url: &str, api_base: &str) -> Option<String> {
+    let base = api_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    let (origin, path_and_query) = parse_loopback_http(url)?;
+    let query = if let Some(q) = path_and_query.strip_prefix("/?") {
+        q
+    } else if let Some(q) = path_and_query.strip_prefix("/v1/blob?") {
+        if origin.eq_ignore_ascii_case(base) {
+            return None;
+        }
+        q
+    } else {
+        return None;
+    };
+    if !query.contains("key=") && !query.contains("blob=") {
+        return None;
+    }
+    Some(format!("{base}/v1/blob?{query}"))
 }
 
 /// Live audio player handle backed by `player::AppleBackend::new()` with no
@@ -1065,5 +1168,54 @@ mod tests {
         assert_eq!(q.current().unwrap().entry.key, "k2");
         assert_eq!(q.repeat, RepeatMode::All);
         assert_eq!(q.saved_position_ms, 8_000);
+    }
+
+    #[test]
+    fn refresh_entries_rebinds_stale_ephemeral_blob_port_from_live_entries_and_api_fallback() {
+        let mut stale = track(1);
+        stale.entry.stream_url =
+            "http://127.0.0.1:49343/?key=abc&blob=def&type=application%2Foctet-stream".to_string();
+        stale.entry.download_url = Some(
+            "http://127.0.0.1:8174/v1/blob?key=abc&blob=def&type=application%2Foctet-stream&download=X"
+                .to_string(),
+        );
+        let mut external = track(2);
+        external.entry.stream_url = "https://cdn.example.com/audio.flac".to_string();
+
+        let mut q = MusicQueue::default();
+        q.play_list_with_seed(vec![stale, external], 0, "Toxicity", Some(false), 1);
+
+        // Before live entries arrive, stale ephemeral loopback URL falls back to downloadUrl's /v1/blob origin
+        assert!(q.refresh_entries(&[], None));
+        assert_eq!(
+            q.queue[0].entry.stream_url,
+            "http://127.0.0.1:8174/v1/blob?key=abc&blob=def&type=application%2Foctet-stream"
+        );
+        // External URL untouched
+        assert_eq!(q.queue[1].entry.stream_url, "https://cdn.example.com/audio.flac");
+        // Idempotent when already rewritten
+        assert!(!q.refresh_entries(&[], Some("http://127.0.0.1:8174")));
+
+        // Once live entries load, rebinds to the current process's fresh blob-server port
+        let mut live = track(1).entry;
+        live.stream_url =
+            "http://127.0.0.1:51234/?key=abc&blob=def&type=application%2Foctet-stream".to_string();
+        assert!(q.refresh_entries(&[live], Some("http://127.0.0.1:8174")));
+        assert_eq!(
+            q.queue[0].entry.stream_url,
+            "http://127.0.0.1:51234/?key=abc&blob=def&type=application%2Foctet-stream"
+        );
+        assert!(
+            rewrite_stale_loopback_blob_url("https://example.com/?key=abc", "http://127.0.0.1:8174")
+                .is_none()
+        );
+        assert_eq!(
+            rewrite_stale_loopback_blob_url(
+                "http://127.0.0.1:8174/v1/blob?key=abc",
+                "http://127.0.0.1:9000"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:9000/v1/blob?key=abc")
+        );
     }
 }

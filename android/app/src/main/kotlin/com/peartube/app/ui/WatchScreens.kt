@@ -1471,6 +1471,58 @@ internal fun CatalogPosterCard(
 }
 
 @Composable
+internal fun SimilarTitlesShelf(
+    items: List<CatalogBrowseItem>,
+    loading: Boolean,
+    mediaType: String,
+    onOpenItem: (CatalogBrowseItem) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!loading && items.isEmpty()) return
+    val heading = if (mediaType.equals("series", ignoreCase = true)) "Similar Shows" else "Similar Movies"
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        SectionHeader(title = heading)
+        if (items.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                items(
+                    items = items,
+                    key = { "sim_${CatalogShelfLogic.normalizedKey(it)}" },
+                ) { sim ->
+                    CatalogPosterCard(
+                        item = sim,
+                        onClick = { onOpenItem(sim) },
+                        modifier = Modifier.width(122.dp),
+                    )
+                }
+            }
+        } else {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                items(4, key = { "sim_placeholder_$it" }) {
+                    Box(
+                        modifier = Modifier
+                            .width(122.dp)
+                            .aspectRatio(2f / 3f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CardBg),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 internal fun CatalogDiscoveryShelfRow(
     shelf: CatalogShelf,
     onSelectItem: (CatalogBrowseItem) -> Unit,
@@ -2506,6 +2558,29 @@ fun TitleDetailScreen(
         ?: catalogDetail?.year?.toString()?.takeIf { it.isNotBlank() }
         ?: tile.year
     val displayYearInt = remember(displayYear) { displayYear?.take(4)?.toIntOrNull() }
+    val isSimilarEligible = tile.kind == LibraryKind.Movie || tile.kind == LibraryKind.Series
+    val similarGenres = catalogDetail?.genres?.takeIf { it.isNotEmpty() } ?: titleMeta?.genres.orEmpty()
+    val similarState by produceState(
+        initialValue = emptyList<CatalogBrowseItem>() to false,
+        key1 = "${tile.key}:${effectiveImdb.orEmpty()}:$isSeries",
+        key2 = similarGenres,
+        key3 = displayYearInt,
+    ) {
+        val imdb = effectiveImdb?.takeIf { it.isNotBlank() }
+        if (!isSimilarEligible || (imdb == null && similarGenres.isEmpty())) {
+            value = emptyList<CatalogBrowseItem>() to false
+            return@produceState
+        }
+        value = value.first to true
+        val loaded = model.loadSimilarTitles(
+            imdbId = imdb.orEmpty(),
+            mediaType = if (isSeries) "series" else "movie",
+            title = tile.title,
+            genres = similarGenres,
+            year = displayYearInt,
+        )
+        value = loaded to false
+    }
     val libBySeasonEp = remember(episodes) {
         episodes.mapNotNull { ep ->
             val s = ep.season ?: return@mapNotNull null
@@ -3230,6 +3305,18 @@ fun TitleDetailScreen(
                             }
                         }
                     }
+                }
+            }
+
+            if (isSimilarEligible && (similarState.second || similarState.first.isNotEmpty())) {
+                item(key = "title-similar-titles") {
+                    SimilarTitlesShelf(
+                        items = similarState.first,
+                        loading = similarState.second,
+                        mediaType = if (isSeries) "series" else "movie",
+                        onOpenItem = { sim -> model.openCinemaDetail(sim.toCinemaDiscoverItem()) },
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
                 }
             }
         }

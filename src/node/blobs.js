@@ -605,12 +605,10 @@ export async function createBlobs(ctx) {
     if (!meta || meta.blocks <= 0 || meta.length <= blockOffset) return 0
     const len = Math.min(blockLength, meta.length - blockOffset)
     const tag = `${blockOffset}:${len}`
-    let blocks =
-      meta.blocks >= meta.length
-        ? len
-        : blockOffset === 0 && len >= meta.length
-          ? meta.blocks
-          : meta.slices.get(tag)
+    let blocks
+    if (meta.blocks >= meta.length) blocks = len
+    else if (blockOffset === 0 && len >= meta.length) blocks = meta.blocks
+    else blocks = meta.slices.get(tag)
     if (blocks === undefined) {
       const tmp = ctx.storage.store.get({ key: b4a.from(entry.blobs, 'hex'), active: false })
       try {
@@ -1832,7 +1830,9 @@ export async function createBlobs(ctx) {
           writeFileSync(cacheLruPath, JSON.stringify(Object.fromEntries(lastUsedAt)), {
             mode: 0o600
           })
-        } catch {}
+        } catch (err) {
+          void err
+        }
       }
       clearTimeout(ceilingTimer)
       ceilingTimer = null

@@ -68,7 +68,9 @@ export async function createNode(opts) {
     for (const fn of undo.reverse()) {
       try {
         await fn()
-      } catch {}
+      } catch (err) {
+        void err
+      }
     }
     throw err
   }

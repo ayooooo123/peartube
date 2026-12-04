@@ -4,23 +4,27 @@ import { BLOB_BLOCK_SIZE, HEX64, str } from '../protocol.js'
 export function createNodeRuntime(ctx) {
   // Tit-for-tat reciprocity: seeders holding cached/published blocks earn wider inflight windows than empty leechers.
   function applyReciprocity(seededBytes, txBytes, rxBytes, contributingPeers) {
-    const tier =
+    let tier = 'leecher'
+    if (
       seededBytes > 0 &&
       (txBytes > 0 ||
         ctx.blobs.ownedBlobs.size > 0 ||
         ctx.blobs.blobSlots.some((s) => s.core.byteLength > 0) ||
         seededBytes >= BLOB_BLOCK_SIZE)
-        ? 'seeder'
-        : seededBytes > 0 || contributingPeers > 0
-          ? 'peer'
-          : 'leecher'
+    ) {
+      tier = 'seeder'
+    } else if (seededBytes > 0 || contributingPeers > 0) {
+      tier = 'peer'
+    }
     // Mobile/TV BareKit worklets share Android's 256 KiB rmem_max UDP socket; never let background cores blast [16,48] retransmits over Wi-Fi.
     // Measured 2026-10-29: widening this to [24,64] made a 5 GHz phone worse (erratic 0.9-15.9 MB/s,
     // decoded fps 15.7 -> 11.5). Keep the small window until the socket buffers are tuned with evidence.
     const next = ctx.net.recommendedInflightRange(tier)
     const cur = ctx.net.inflightRange()
     if (cur[0] !== next[0] || cur[1] !== next[1]) ctx.net.setInflightRange(next)
-    const ratio = rxBytes > 0 ? Math.round((txBytes / rxBytes) * 100) / 100 : txBytes > 0 ? 1 : 0
+    let ratio = 0
+    if (rxBytes > 0) ratio = Math.round((txBytes / rxBytes) * 100) / 100
+    else if (txBytes > 0) ratio = 1
     return { tier, seededBytes, contributingPeers, ratio, inflightMax: next[1] }
   }
 

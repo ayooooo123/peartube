@@ -409,6 +409,14 @@ fun mapLoopbackRouteToHrpc(
             return "catalog.title" to params
         }
     }
+    if (verb == "GET" && path.startsWith("/v1/catalog/similar/")) {
+        val id = decodeUrlPart(path.removePrefix("/v1/catalog/similar/"))
+        if (id.isNotEmpty()) {
+            val params = parseQueryParams(queryStr)
+            params.put("id", id)
+            return "catalog.similar" to params
+        }
+    }
     if (verb == "DELETE" && path.startsWith("/v1/meta/sources/")) {
         val key = decodeUrlPart(path.removePrefix("/v1/meta/sources/"))
         if (key.isNotEmpty()) return "meta.sources.delete" to JSONObject().put("key", key)

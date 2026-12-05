@@ -1296,6 +1296,42 @@ suspend fun LoopbackApi.browseCatalog(
     }
 }
 
+suspend fun LoopbackApi.getSimilarCatalog(
+    imdbId: String,
+    type: String = "",
+    skip: Int = 0,
+    limit: Int = 24,
+): Result<CatalogBrowseResult> {
+    val cleanImdb = imdbId.trim().removePrefix("imdb:").substringBefore(':').trim()
+    if (cleanImdb.isEmpty()) {
+        return Result.failure(LoopbackApiException("IMDb id is required."))
+    }
+    val encodedId = URLEncoder.encode(cleanImdb, "UTF-8").replace("+", "%20")
+    val params = buildList {
+        val cleanType = type.trim().lowercase(Locale.ROOT)
+        if (cleanType == "series" || cleanType == "movie") {
+            add("type=$cleanType")
+        }
+        if (skip > 0) add("skip=$skip")
+        if (limit > 0 && limit != 24) add("limit=$limit")
+    }
+    val querySuffix = if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
+    val base = baseUrl()
+    val json = requestJson(
+        method = "GET",
+        path = "/v1/catalog/similar/$encodedId$querySuffix",
+        readTimeoutMs = 20_000,
+    ).getOrElse { return Result.failure(it) }
+    return withContext(Dispatchers.Default) {
+        try {
+            Result.success(CatalogBrowseResult.from(json, base))
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Result.failure(e)
+        }
+    }
+}
+
 suspend fun LoopbackApi.getCatalogTitle(
     imdbId: String,
     type: String = "",

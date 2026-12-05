@@ -230,6 +230,17 @@ actor TvMediaClient {
         return await fetchCinemetaDetail(imdbId: cleanImdb, type: type)
     }
 
+    func fetchSimilarCatalog(
+        relayUrl: String?,
+        imdbId: String,
+        type: String,
+        limit: Int = 18
+    ) async -> [TvCatalogItem]? {
+        let cleanImdb = TvArtworkURL.extractImdbId(imdbId) ?? imdbId
+        guard !cleanImdb.isEmpty, let relay = cleanBase(relayUrl) else { return nil }
+        return await fetchRelaySimilar(relay: relay, imdbId: cleanImdb, type: type, limit: limit)
+    }
+
     // MARK: Relay Endpoints
 
     func fetchRelayStatus(relayUrl: String?) async -> TvRelayStatus {
@@ -410,6 +421,19 @@ actor TvMediaClient {
         guard let url = comps.url,
               let json = await getJSONDict(url: url, timeout: 10),
               let rows = (json["items"] as? [[String: Any]]) ?? (json["metas"] as? [[String: Any]]) else {
+            return nil
+        }
+        return rows.compactMap { parseCatalogItem($0, fallbackType: type, relayUrl: relay) }
+    }
+
+    private func fetchRelaySimilar(relay: String, imdbId: String, type: String, limit: Int) async -> [TvCatalogItem]? {
+        guard var comps = URLComponents(string: "\(relay)/v1/catalog/similar/\(imdbId)") else { return nil }
+        var items = [URLQueryItem(name: "type", value: type)]
+        if limit > 0 { items.append(URLQueryItem(name: "limit", value: String(limit))) }
+        comps.queryItems = items
+        guard let url = comps.url,
+              let json = await getJSONDict(url: url, timeout: 15),
+              let rows = json["items"] as? [[String: Any]] else {
             return nil
         }
         return rows.compactMap { parseCatalogItem($0, fallbackType: type, relayUrl: relay) }

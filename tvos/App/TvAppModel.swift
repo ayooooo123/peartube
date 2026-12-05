@@ -1011,6 +1011,16 @@ final class TvAppModel: ObservableObject {
 
         activeSimilarTask = Task { [weak self, client] in
             guard let self else { return }
+            if let engineItems = await client.fetchSimilarCatalog(relayUrl: relay, imdbId: imdbId, type: normType, limit: 18),
+               !engineItems.isEmpty {
+                guard !Task.isCancelled,
+                      self.activeDetailRouteKey == routeKey,
+                      self.isCurrentDetailRoute(key: routeKey) else { return }
+                self.storeSimilarInCache(engineItems, forKey: routeKey)
+                self.similarItems = engineItems
+                self.similarLoading = false
+                return
+            }
             let batches: [(Int, [TvCatalogItem])] = await withTaskGroup(of: (Int, [TvCatalogItem]).self) { group in
                 for (idx, spec) in specs.enumerated() {
                     group.addTask {

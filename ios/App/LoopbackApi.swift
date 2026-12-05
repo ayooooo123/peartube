@@ -2040,6 +2040,14 @@ func mapLoopbackRouteToHRPC(
             return ("catalog.title", params)
         }
     }
+    if verb == "GET", fullPath.hasPrefix("/v1/catalog/similar/") {
+        let rawId = String(fullPath.dropFirst("/v1/catalog/similar/".count))
+        if !rawId.isEmpty {
+            var params = queryItemsToParams(queryItems)
+            params["id"] = rawId.removingPercentEncoding ?? rawId
+            return ("catalog.similar", params)
+        }
+    }
     if verb == "DELETE", fullPath.hasPrefix("/v1/meta/sources/") {
         let rawKey = String(fullPath.dropFirst("/v1/meta/sources/".count))
         if !rawKey.isEmpty {

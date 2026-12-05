@@ -16,6 +16,7 @@ data class CatalogShelfSpec(
     val type: String,
     val list: String = "top",
     val genre: String = "",
+    val seedImdb: String = "",
 )
 
 /**
@@ -28,6 +29,7 @@ data class CatalogShelf(
     val type: String,
     val list: String = "top",
     val genre: String = "",
+    val seedImdb: String = "",
     val items: List<CatalogBrowseItem> = emptyList(),
     val loadingMore: Boolean = false,
     val hasMore: Boolean = true,
@@ -468,6 +470,7 @@ object BecauseYouWatchedLogic {
                     type = mediaType,
                     list = "imdbRating",
                     genre = primaryGenre,
+                    seedImdb = normImdb,
                 ),
             )
             if (specs.size >= maxShelves) break

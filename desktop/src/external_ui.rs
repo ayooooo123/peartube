@@ -680,6 +680,13 @@ fn fetch_and_rank_similar_titles(
     client: &crate::api::ApiClient,
     input: SimilarFetchInput,
 ) -> Vec<CatalogBrowseItem> {
+    if let Some(code) = normalize_imdb_code(&input.imdb_id)
+        && let Ok(reply) = client.catalog_similar(&code, Some(&input.media_type), 0, 18)
+        && !reply.items.is_empty()
+    {
+        return reply.items;
+    }
+
     let mut resolved_genres = input.genres;
     let mut resolved_year = input.year;
     let mut resolved_title = input.title;
@@ -1041,7 +1048,7 @@ impl PearTube {
         }
         let sig = specs
             .iter()
-            .map(|s| format!("{}:{}:{}", s.id, s.title, s.genre))
+            .map(|s| format!("{}:{}:{}:{}", s.id, s.seed_imdb, s.title, s.genre))
             .collect::<Vec<_>>()
             .join("|");
         if self.external_catalog.recommendations_sig == sig {
@@ -1077,13 +1084,14 @@ impl PearTube {
                             let c = client.clone();
                             scope.spawn(move || {
                                 let genre = (!spec.genre.is_empty()).then_some(spec.genre.as_str());
-                                let res = c.catalog_browse_with_genre(
-                                    &spec.media_type,
-                                    &spec.list,
-                                    genre,
-                                    None,
-                                    0,
-                                );
+                                let res = if !spec.seed_imdb.is_empty() {
+                                    match c.catalog_similar(&spec.seed_imdb, Some(&spec.media_type), 0, 24) {
+                                        Ok(reply) if !reply.items.is_empty() || genre.is_none() => Ok(reply),
+                                        _ => c.catalog_browse_with_genre(&spec.media_type, &spec.list, genre, None, 0),
+                                    }
+                                } else {
+                                    c.catalog_browse_with_genre(&spec.media_type, &spec.list, genre, None, 0)
+                                };
                                 (spec.id, res)
                             })
                         })
@@ -1115,8 +1123,10 @@ impl PearTube {
                         shelf.loading = false;
                         match res {
                             Ok(mut reply) => {
-                                let scope = format!("{}:p0", shelf.spec.id);
-                                shuffle_for_session(&mut reply.items, session_seed, &scope);
+                                if shelf.spec.seed_imdb.is_empty() {
+                                    let scope = format!("{}:p0", shelf.spec.id);
+                                    shuffle_for_session(&mut reply.items, session_seed, &scope);
+                                }
                                 let n = reply.items.len() as u32;
                                 shelf.next_skip = n;
                                 shelf.has_more = n > 0;
@@ -1358,13 +1368,14 @@ impl PearTube {
                             let c = c_wave.clone();
                             scope.spawn(move || {
                                 let genre = (!spec.genre.is_empty()).then_some(spec.genre.as_str());
-                                let res = c.catalog_browse_with_genre(
-                                    &spec.media_type,
-                                    &spec.list,
-                                    genre,
-                                    None,
-                                    0,
-                                );
+                                let res = if !spec.seed_imdb.is_empty() {
+                                    match c.catalog_similar(&spec.seed_imdb, Some(&spec.media_type), 0, 24) {
+                                        Ok(reply) if !reply.items.is_empty() || genre.is_none() => Ok(reply),
+                                        _ => c.catalog_browse_with_genre(&spec.media_type, &spec.list, genre, None, 0),
+                                    }
+                                } else {
+                                    c.catalog_browse_with_genre(&spec.media_type, &spec.list, genre, None, 0)
+                                };
                                 (spec.id, res)
                             })
                         })
@@ -1461,7 +1472,14 @@ impl PearTube {
             let spec_req = spec.clone();
             let res = run_blocking(move || {
                 let genre = (!spec_req.genre.is_empty()).then_some(spec_req.genre.as_str());
-                client.catalog_browse_with_genre(&spec_req.media_type, &spec_req.list, genre, None, skip)
+                if !spec_req.seed_imdb.is_empty() {
+                    match client.catalog_similar(&spec_req.seed_imdb, Some(&spec_req.media_type), skip, 24) {
+                        Ok(reply) => Ok(reply),
+                        Err(_) => client.catalog_browse_with_genre(&spec_req.media_type, &spec_req.list, genre, None, skip),
+                    }
+                } else {
+                    client.catalog_browse_with_genre(&spec_req.media_type, &spec_req.list, genre, None, skip)
+                }
             })
             .await;
             let outcome = match res {
@@ -1504,8 +1522,10 @@ impl PearTube {
                             if incoming_len == 0 {
                                 shelf.has_more = false;
                             } else {
-                                let scope = format!("{shelf_id}:skip:{skip}");
-                                shuffle_for_session(&mut reply.items, session_seed, &scope);
+                                if shelf.spec.seed_imdb.is_empty() {
+                                    let scope = format!("{shelf_id}:skip:{skip}");
+                                    shuffle_for_session(&mut reply.items, session_seed, &scope);
+                                }
                                 let before = shelf.raw_items.len();
                                 let merged = merge_page_items(
                                     &shelf.raw_items,
@@ -1796,7 +1816,14 @@ impl PearTube {
             let list_scope = list_mode.clone();
             let res = run_blocking(move || {
                 let genre = (!spec.genre.is_empty()).then_some(spec.genre.as_str());
-                client.catalog_browse_with_genre(&spec.media_type, &list_mode, genre, None, skip)
+                if !spec.seed_imdb.is_empty() {
+                    match client.catalog_similar(&spec.seed_imdb, Some(&spec.media_type), skip, 24) {
+                        Ok(reply) => Ok(reply),
+                        Err(_) => client.catalog_browse_with_genre(&spec.media_type, &list_mode, genre, None, skip),
+                    }
+                } else {
+                    client.catalog_browse_with_genre(&spec.media_type, &list_mode, genre, None, skip)
+                }
             })
             .await;
             let outcome = match res {
@@ -1818,8 +1845,10 @@ impl PearTube {
                             if incoming_len == 0 {
                                 browse.has_more = false;
                             } else {
-                                let scope = format!("browse:{shelf_id_scope}:{list_scope}:skip:{skip}");
-                                shuffle_for_session(&mut reply.items, session_seed, &scope);
+                                if browse.spec.seed_imdb.is_empty() {
+                                    let scope = format!("browse:{shelf_id_scope}:{list_scope}:skip:{skip}");
+                                    shuffle_for_session(&mut reply.items, session_seed, &scope);
+                                }
                                 let before = browse.items.len();
                                 let merged =
                                     merge_page_items(&browse.items, &reply.items, &HashSet::new());

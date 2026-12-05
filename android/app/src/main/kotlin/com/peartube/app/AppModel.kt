@@ -1026,6 +1026,7 @@ data class CatalogShelfBrowseState(
     val type: String = "movie",
     val list: String = "top",
     val genre: String = "",
+    val seedImdb: String = "",
     val items: List<CatalogBrowseItem> = emptyList(),
     val busy: Boolean = false,
     val loadingMore: Boolean = false,
@@ -9739,8 +9740,21 @@ class AppModel(private val app: Application) {
                 return cached.items
             }
         }
-        val specs = SimilarTitlesLogic.buildQuerySpecs(normType, genres)
         return try {
+            if (normImdb.isNotEmpty()) {
+                val engineItems = loopbackApi.getSimilarCatalog(
+                    imdbId = normImdb,
+                    type = normType,
+                    limit = 18,
+                ).getOrNull()?.items.orEmpty()
+                if (engineItems.isNotEmpty()) {
+                    synchronized(similarCacheLock) {
+                        similarTitlesCache[cacheKey] = SimilarCacheEntry(genreKey = genreKey, items = engineItems)
+                    }
+                    return engineItems
+                }
+            }
+            val specs = SimilarTitlesLogic.buildQuerySpecs(normType, genres)
             val candidates = coroutineScope {
                 specs.map { spec ->
                     async {
@@ -11002,6 +11016,32 @@ class AppModel(private val app: Application) {
             .sortedByDescending { recencyById[it.id] ?: 0L }
     }
 
+    private suspend fun fetchShelfCatalogPage(
+        type: String,
+        list: String,
+        genre: String,
+        seedImdb: String,
+        skip: Int = 0,
+    ): Result<CatalogBrowseResult> {
+        if (seedImdb.isNotBlank()) {
+            val sim = loopbackApi.getSimilarCatalog(
+                imdbId = seedImdb,
+                type = type,
+                skip = skip,
+            )
+            val ok = sim.getOrNull()
+            if (ok != null && (ok.items.isNotEmpty() || skip > 0 || genre.isBlank())) {
+                return sim
+            }
+        }
+        return loopbackApi.browseCatalog(
+            type = type,
+            list = list,
+            genre = genre,
+            skip = skip,
+        )
+    }
+
     fun refreshBecauseYouWatchedShelves(force: Boolean = false) {
         if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) {
             if (catalogShelvesBlockedByPrivacy()) _becauseYouWatchedShelves.value = emptyList()
@@ -11022,23 +11062,29 @@ class AppModel(private val app: Application) {
             coroutineScope {
                 val fetched = specs.map { spec ->
                     async {
-                        spec to loopbackApi.browseCatalog(
+                        spec to fetchShelfCatalogPage(
                             type = spec.type,
                             list = spec.list,
                             genre = spec.genre,
+                            seedImdb = spec.seedImdb,
                         ).getOrNull()?.items.orEmpty()
                     }
                 }.map { it.await() }
                 for ((spec, items) in fetched) {
                     if (items.isNotEmpty()) {
-                        val shuffled = CatalogShelfLogic.shuffleForSession(items, catalogSessionSeed, "${spec.id}:p0")
+                        val orderedItems = if (spec.seedImdb.isNotBlank()) {
+                            items
+                        } else {
+                            CatalogShelfLogic.shuffleForSession(items, catalogSessionSeed, "${spec.id}:p0")
+                        }
                         rawById[spec.id] = CatalogShelf(
                             id = spec.id,
                             title = spec.title,
                             type = spec.type,
                             list = spec.list,
                             genre = spec.genre,
-                            items = shuffled,
+                            seedImdb = spec.seedImdb,
+                            items = orderedItems,
                             hasMore = items.size >= 15,
                             nextSkip = items.size,
                         )
@@ -11173,10 +11219,11 @@ class AppModel(private val app: Application) {
         if (shelf.loadingMore || !shelf.hasMore) return
         flow.value = currentList.toMutableList().also { it[idx] = shelf.copy(loadingMore = true) }
         scope.launch {
-            val res = loopbackApi.browseCatalog(
+            val res = fetchShelfCatalogPage(
                 type = shelf.type,
                 list = shelf.list,
                 genre = shelf.genre,
+                seedImdb = shelf.seedImdb,
                 skip = shelf.nextSkip,
             )
             val latestList = flow.value
@@ -11347,6 +11394,7 @@ class AppModel(private val app: Application) {
             type = shelf.type,
             list = shelf.list,
             genre = shelf.genre,
+            seedImdb = shelf.seedImdb,
             items = seeded,
             busy = seeded.isEmpty(),
             loadingMore = false,
@@ -11363,6 +11411,7 @@ class AppModel(private val app: Application) {
             type = shelf.type,
             list = shelf.list,
             genre = shelf.genre,
+            seedImdb = shelf.seedImdb,
             seeded = seeded,
             excluded = excluded,
         )
@@ -11397,6 +11446,7 @@ class AppModel(private val app: Application) {
             type = cur.type,
             list = cleanList,
             genre = cur.genre,
+            seedImdb = cur.seedImdb,
             seeded = emptyList(),
             excluded = excluded,
         )
@@ -11407,20 +11457,31 @@ class AppModel(private val app: Application) {
         type: String,
         list: String,
         genre: String,
+        seedImdb: String = "",
         seeded: List<CatalogBrowseItem>,
         excluded: Set<String>,
     ) {
         catalogShelfBrowseJob = scope.launch {
-            val res = loopbackApi.browseCatalog(type = type, list = list, genre = genre, skip = 0)
+            val res = fetchShelfCatalogPage(
+                type = type,
+                list = list,
+                genre = genre,
+                seedImdb = seedImdb,
+                skip = 0,
+            )
             val latest = _catalogShelfBrowse.value
             if (latest.shelfId != shelfId || latest.list != list) return@launch
             res.onSuccess { page ->
                 val merged = withContext(Dispatchers.Default) {
-                    val incoming = CatalogShelfLogic.shuffleForSession(
-                        page.items,
-                        catalogSessionSeed,
-                        "browse:$shelfId:$list:skip:0",
-                    )
+                    val incoming = if (seedImdb.isNotBlank()) {
+                        page.items
+                    } else {
+                        CatalogShelfLogic.shuffleForSession(
+                            page.items,
+                            catalogSessionSeed,
+                            "browse:$shelfId:$list:skip:0",
+                        )
+                    }
                     CatalogShelfLogic.mergePageItems(seeded, incoming, globalExcludedIds = excluded)
                 }
                 _catalogShelfBrowse.value = latest.copy(
@@ -11457,21 +11518,26 @@ class AppModel(private val app: Application) {
         }
         _catalogShelfBrowse.value = cur.copy(loadingMore = true)
         catalogShelfBrowseMoreJob = scope.launch {
-            val res = loopbackApi.browseCatalog(
+            val res = fetchShelfCatalogPage(
                 type = cur.type,
                 list = cur.list,
                 genre = cur.genre,
+                seedImdb = cur.seedImdb,
                 skip = cur.nextSkip,
             )
             val latest = _catalogShelfBrowse.value
             if (latest.shelfId != cur.shelfId || latest.list != cur.list) return@launch
             res.onSuccess { page ->
                 val merged = withContext(Dispatchers.Default) {
-                    val incoming = CatalogShelfLogic.shuffleForSession(
-                        page.items,
-                        catalogSessionSeed,
-                        "browse:${cur.shelfId}:${cur.list}:skip:${cur.nextSkip}",
-                    )
+                    val incoming = if (cur.seedImdb.isNotBlank()) {
+                        page.items
+                    } else {
+                        CatalogShelfLogic.shuffleForSession(
+                            page.items,
+                            catalogSessionSeed,
+                            "browse:${cur.shelfId}:${cur.list}:skip:${cur.nextSkip}",
+                        )
+                    }
                     CatalogShelfLogic.mergePageItems(latest.items, incoming, globalExcludedIds = excluded)
                 }
                 val gained = merged.size > latest.items.size

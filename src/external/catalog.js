@@ -3,6 +3,7 @@
 // and optional TMDB enrichment, strictly honoring `p2pOnlyMetadata` and `privateRouting`.
 import { CINEMETA_URL } from '../art.js'
 import { httpJson } from './http-client.js'
+import { createSimilarEngine } from './similar.js'
 
 const CATALOG_TTL_MS = 10 * 60_000
 const DETAIL_TTL_MS = 15 * 60_000
@@ -66,11 +67,18 @@ function libraryIndex (entries) {
 export function createCatalogService ({
   getNode,
   getCinemetaUrl = () => CINEMETA_URL,
+  getTmdbApiKey = () => '',
   isClearnetBlocked = () => false,
   allowPrivate = false
 }) {
   const catalogCache = new Map()
   const detailCache = new Map()
+  const similarEngine = createSimilarEngine({
+    getCinemetaUrl,
+    getTmdbApiKey,
+    isClearnetBlocked,
+    allowPrivate
+  })
 
   function clearnetBase () {
     if (isClearnetBlocked()) return ''
@@ -207,5 +215,11 @@ export function createCatalogService ({
     }
   }
 
-  return { browse, titleDetail }
+  async function similar (rawId, opts = {}) {
+    const res = await similarEngine.similar(rawId, opts)
+    const items = Array.isArray(res.items) && res.items.length ? await annotate(res.items) : []
+    return { ...res, items }
+  }
+
+  return { browse, titleDetail, similar }
 }

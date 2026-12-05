@@ -17,6 +17,8 @@ pub struct ShelfSpec {
     pub media_type: String,
     pub list: String,
     pub genre: String,
+    /// Optional anchor IMDb ID (`tt...`) for `/v1/catalog/similar/:id` shelves.
+    pub seed_imdb: String,
 }
 
 impl ShelfSpec {
@@ -34,12 +36,18 @@ impl ShelfSpec {
             media_type: media_type.into(),
             list: list.into(),
             genre: genre.into(),
+            seed_imdb: String::new(),
         }
     }
 
     pub fn with_subtitle(mut self, subtitle: impl Into<String>) -> Self {
         let s = subtitle.into();
         self.subtitle = (!s.trim().is_empty()).then_some(s);
+        self
+    }
+
+    pub fn with_seed_imdb(mut self, imdb: impl Into<String>) -> Self {
+        self.seed_imdb = normalize_raw_key(&imdb.into());
         self
     }
 }
@@ -512,7 +520,7 @@ pub fn build_recommendation_shelves(
         };
 
         let title_key = normalize_raw_key(&meta.imdb_id);
-        if !title_key.is_empty() && !seen_titles.insert(title_key) {
+        if !title_key.is_empty() && !seen_titles.insert(title_key.clone()) {
             continue;
         }
         if !seen_pairs.insert((media_type.clone(), genre.to_ascii_lowercase())) {
@@ -520,14 +528,22 @@ pub fn build_recommendation_shelves(
         }
 
         let slug = slugify_genre(&genre);
-        let subtitle = format!(
-            "Top-rated {genre} {}",
+        let subtitle = if !title_key.is_empty() {
             if media_type == "series" {
-                "series"
+                "Similar series".to_string()
             } else {
-                "movies"
+                "Similar movies".to_string()
             }
-        );
+        } else {
+            format!(
+                "Top-rated {genre} {}",
+                if media_type == "series" {
+                    "series"
+                } else {
+                    "movies"
+                }
+            )
+        };
         out.push(
             ShelfSpec::new(
                 format!("rec_{media_type}_{slug}"),
@@ -536,6 +552,7 @@ pub fn build_recommendation_shelves(
                 "imdbRating",
                 genre,
             )
+            .with_seed_imdb(title_key)
             .with_subtitle(subtitle),
         );
         if out.len() >= max_shelves {
@@ -1020,15 +1037,18 @@ mod tests {
         assert_eq!(all[0].media_type, "series");
         assert_eq!(all[0].genre, "Crime");
         assert_eq!(all[0].list, "imdbRating");
+        assert_eq!(all[0].seed_imdb, "tt0903747");
 
         // The Matrix normalizes "Science Fiction" -> "Sci-Fi", and Interstellar is skipped (duplicate movie+Sci-Fi)
         assert_eq!(all[1].title, "Because you watched The Matrix");
         assert_eq!(all[1].media_type, "movie");
         assert_eq!(all[1].genre, "Sci-Fi");
+        assert_eq!(all[1].seed_imdb, "tt0133093");
 
         assert_eq!(all[2].title, "Because you watched The Shawshank Redemption");
         assert_eq!(all[2].media_type, "movie");
         assert_eq!(all[2].genre, "Drama");
+        assert_eq!(all[2].seed_imdb, "tt0111161");
 
         let series_only = build_recommendation_shelves(&recent, Some("series"), 3);
         assert_eq!(series_only.len(), 1);

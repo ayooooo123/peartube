@@ -118,6 +118,10 @@ impl ApiClient {
         self.request("GET", path, None, DEFAULT_TIMEOUT)
     }
 
+    pub(crate) fn get_with_timeout(&self, path: &str, timeout: Duration) -> Result<Value, String> {
+        self.request("GET", path, None, timeout)
+    }
+
     pub fn post(&self, path: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
         self.request("POST", path, Some(body), timeout)
     }
@@ -1000,6 +1004,14 @@ fn map_route_to_hrpc(method: &str, raw_path: &str, body: Option<&Value>) -> Opti
         let mut map = parse_query_params(query_str);
         map.insert("id".into(), Value::String(percent_decode(id)));
         return Some(("catalog.title", Value::Object(map)));
+    }
+    if method == "GET"
+        && let Some(id) = path.strip_prefix("/v1/catalog/similar/")
+        && !id.is_empty()
+    {
+        let mut map = parse_query_params(query_str);
+        map.insert("id".into(), Value::String(percent_decode(id)));
+        return Some(("catalog.similar", Value::Object(map)));
     }
     if method == "DELETE"
         && let Some(key) = path.strip_prefix("/v1/meta/sources/")

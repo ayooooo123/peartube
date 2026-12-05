@@ -3522,6 +3522,15 @@ async function loadSimilarTitles (target) {
   const imdb = normCatalogId(target)
   const cacheKey = mt + ':' + (imdb || String((target && target.title) || '').trim().toLowerCase())
   if (similarTitlesCache.has(cacheKey)) return similarTitlesCache.get(cacheKey)
+  if (imdb) {
+    const simRes = await api('/v1/catalog/similar/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(mt) + '&limit=18').catch(() => null)
+    const simItems = simRes && Array.isArray(simRes.items) ? simRes.items : []
+    if (simItems.length) {
+      if (similarTitlesCache.size > 48) similarTitlesCache.clear()
+      similarTitlesCache.set(cacheKey, simItems)
+      return simItems
+    }
+  }
   const specs = similarQuerySpecs(mt, target && target.genres)
   const results = await Promise.all(specs.map(spec => {
     const url = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '')

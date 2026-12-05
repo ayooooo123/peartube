@@ -1,24 +1,52 @@
 // Unified debrid client for Real-Debrid, TorBox, AllDebrid, Premiumize, Debrid-Link, and Torrin.
 // Pure HTTP over src/external/http-client.js (SSRF-guarded, Bare + Node compatible).
 import { pickBestVideoFile } from './debrid-pick.js'
-import { httpJson } from './http-client.js'
+import { createGuardedAgentPool, httpJson } from './http-client.js'
 import { buildMagnet, extractInfoHash } from './release-parser.js'
 
 export { pickBestVideoFile }
+
+const DEBRID_AGENT_OPTS = { maxSockets: 6, maxFreeSockets: 4, timeout: 30_000 }
+const debridPools = new Map()
+
+function getDebridAgentPool(allowPrivate) {
+  const key = Boolean(allowPrivate)
+  let pool = debridPools.get(key)
+  if (!pool) {
+    pool = createGuardedAgentPool(key, DEBRID_AGENT_OPTS)
+    debridPools.set(key, pool)
+  }
+  return pool
+}
+
+export function closeDebridAgents() {
+  for (const pool of debridPools.values()) {
+    pool?.destroy?.()
+  }
+  debridPools.clear()
+}
 
 function bearer(apiKey) {
   return { authorization: `Bearer ${apiKey}` }
 }
 
-function realDebridClient(cfg, opts) {
-  const base = (cfg.baseUrl || 'https://api.real-debrid.com/rest/1.0').replace(/\/+$/, '')
-  const req = (path, init = {}) =>
+function createDebridRequester(base, apiKey, opts = {}) {
+  const allowPrivate = Boolean(opts.allowPrivate)
+  const agent = opts.agent === undefined ? getDebridAgentPool(allowPrivate) : opts.agent
+  const timeoutMs = opts.timeoutMs || 15_000
+  return (path, init = {}) =>
     httpJson(`${base}${path}`, {
       ...init,
-      headers: { ...bearer(cfg.apiKey), ...init.headers },
-      timeoutMs: opts.timeoutMs || 15_000,
-      allowPrivate: opts.allowPrivate
+      headers: { ...bearer(apiKey), ...init.headers },
+      timeoutMs,
+      allowPrivate,
+      agent
     })
+}
+
+function realDebridClient(cfg, opts) {
+  const base = (cfg.baseUrl || 'https://api.real-debrid.com/rest/1.0').replace(/\/+$/, '')
+  const req = createDebridRequester(base, cfg.apiKey, opts)
 
   return {
     async testAccount() {
@@ -76,13 +104,7 @@ function realDebridClient(cfg, opts) {
 
 function torBoxClient(cfg, opts) {
   const base = (cfg.baseUrl || 'https://api.torbox.app/v1/api').replace(/\/+$/, '')
-  const req = (path, init = {}) =>
-    httpJson(`${base}${path}`, {
-      ...init,
-      headers: { ...bearer(cfg.apiKey), ...init.headers },
-      timeoutMs: opts.timeoutMs || 15_000,
-      allowPrivate: opts.allowPrivate
-    })
+  const req = createDebridRequester(base, cfg.apiKey, opts)
 
   return {
     async testAccount() {
@@ -165,13 +187,7 @@ function allDebridClient(cfg, opts) {
   const base = (cfg.baseUrl || 'https://api.alldebrid.com/v4').replace(/\/+$/, '')
   // AllDebrid requires an agent parameter on every call; send a browser-style one.
   const agent = 'Mozilla/5.0'
-  const req = (path, init = {}) =>
-    httpJson(`${base}${path}`, {
-      ...init,
-      headers: { ...bearer(cfg.apiKey), ...init.headers },
-      timeoutMs: opts.timeoutMs || 15_000,
-      allowPrivate: opts.allowPrivate
-    })
+  const req = createDebridRequester(base, cfg.apiKey, opts)
 
   return {
     async testAccount() {
@@ -224,13 +240,7 @@ function allDebridClient(cfg, opts) {
 
 function premiumizeClient(cfg, opts) {
   const base = (cfg.baseUrl || 'https://www.premiumize.me/api').replace(/\/+$/, '')
-  const req = (path, init = {}) =>
-    httpJson(`${base}${path}`, {
-      ...init,
-      headers: { ...bearer(cfg.apiKey), ...init.headers },
-      timeoutMs: opts.timeoutMs || 15_000,
-      allowPrivate: opts.allowPrivate
-    })
+  const req = createDebridRequester(base, cfg.apiKey, opts)
 
   return {
     async testAccount() {
@@ -281,13 +291,7 @@ function premiumizeClient(cfg, opts) {
 
 function debridLinkClient(cfg, opts) {
   const base = (cfg.baseUrl || 'https://debrid-link.com/api/v2').replace(/\/+$/, '')
-  const req = (path, init = {}) =>
-    httpJson(`${base}${path}`, {
-      ...init,
-      headers: { ...bearer(cfg.apiKey), ...init.headers },
-      timeoutMs: opts.timeoutMs || 15_000,
-      allowPrivate: opts.allowPrivate
-    })
+  const req = createDebridRequester(base, cfg.apiKey, opts)
 
   return {
     async testAccount() {
@@ -334,13 +338,7 @@ function debridLinkClient(cfg, opts) {
 
 function torrinClient(cfg, opts) {
   const base = (cfg.baseUrl || 'https://api.torrin.app').replace(/\/+$/, '')
-  const req = (path, init = {}) =>
-    httpJson(`${base}${path}`, {
-      ...init,
-      headers: { ...bearer(cfg.apiKey), ...init.headers },
-      timeoutMs: opts.timeoutMs || 15_000,
-      allowPrivate: opts.allowPrivate
-    })
+  const req = createDebridRequester(base, cfg.apiKey, opts)
 
   return {
     async testAccount() {
@@ -409,7 +407,8 @@ export async function checkDebridCache(providers, candidates, opts = {}) {
     active.map(async (p) => {
       const client = createDebridClient(p, {
         timeoutMs: opts.timeoutMs || 4_000,
-        allowPrivate: opts.allowPrivate
+        allowPrivate: opts.allowPrivate,
+        ...(opts.agent !== undefined ? { agent: opts.agent } : {})
       })
       const map = await client.checkCached(hashes)
       cachedByProvider.set(p.id, { provider: p, map: map || {} })
@@ -460,7 +459,8 @@ export async function resolveWithDebrid(providers, candidate, sel = {}, opts = {
     try {
       const client = createDebridClient(p, {
         timeoutMs: opts.timeoutMs || 15_000,
-        allowPrivate: opts.allowPrivate
+        allowPrivate: opts.allowPrivate,
+        ...(opts.agent !== undefined ? { agent: opts.agent } : {})
       })
       const resolved = await client.resolveMagnet(magnet, {
         ...sel,

@@ -7,12 +7,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
-import {
-  checkDebridCache,
-  closeDebridAgents,
-  createDebridClient,
-  resolveWithDebrid
-} from '../src/external/debrid.js'
+import * as debrid from '../src/external/debrid.js'
+
+const { checkDebridCache, createDebridClient, resolveWithDebrid } = debrid
+const closeDebridAgents = () => debrid.closeDebridAgents?.()
 
 const TEST_HASH = 'da4fc99a1204b3e505129668216adb42af37bec3'
 
@@ -219,7 +217,18 @@ test('stale keep-alive socket reset recovers once, while fresh socket errors do 
     await checkDebridCache(providers, [candidate], { allowPrivate: true })
     assert.equal(connections, 1)
 
-    const resolved = await resolveWithDebrid(providers, candidate, {}, { allowPrivate: true })
+    let resolved = null
+    let resolveErr = null
+    try {
+      resolved = await resolveWithDebrid(providers, candidate, {}, { allowPrivate: true })
+    } catch (err) {
+      resolveErr = err
+    }
+    assert.equal(
+      resolveErr,
+      null,
+      `expected stale keep-alive socket reset to recover: ${resolveErr?.message}`
+    )
     assert.equal(droppedStale, true)
     assert.equal(resolved.url, 'https://cdn.example.invalid/torbox/77/3.mkv')
     assert.equal(connections, 2, 'should open 1 fresh socket after stale reset and reuse it')
@@ -278,37 +287,31 @@ test('strict allowPrivate=false pool is isolated from allowPrivate=true pooled s
   }
 })
 
-test('HTTPS TLS pool reuses one secureConnection across sequential TorBox calls and exits cleanly', async (t) => {
+test('HTTPS TLS pool reuses one secureConnection across sequential TorBox calls and exits cleanly', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-debrid-tls-'))
   const keyPath = join(dir, 'key.pem')
   const certPath = join(dir, 'cert.pem')
-  try {
-    execFileSync(
-      'openssl',
-      [
-        'req',
-        '-x509',
-        '-newkey',
-        'rsa:2048',
-        '-keyout',
-        keyPath,
-        '-out',
-        certPath,
-        '-days',
-        '1',
-        '-nodes',
-        '-subj',
-        '/CN=127.0.0.1',
-        '-addext',
-        'subjectAltName=IP:127.0.0.1'
-      ],
-      { stdio: 'ignore' }
-    )
-  } catch {
-    rmSync(dir, { recursive: true, force: true })
-    t.skip('openssl unavailable to generate ephemeral test certificate')
-    return
-  }
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+      '-days',
+      '1',
+      '-nodes',
+      '-subj',
+      '/CN=127.0.0.1',
+      '-addext',
+      'subjectAltName=IP:127.0.0.1'
+    ],
+    { stdio: 'ignore' }
+  )
 
   let tlsConnections = 0
   const seen = []
@@ -334,7 +337,7 @@ test('HTTPS TLS pool reuses one secureConnection across sequential TorBox calls 
   `
 
   try {
-    await new Promise((resolve, reject) => {
+    const runErr = await new Promise((resolve) => {
       execFile(
         process.execPath,
         ['--input-type=module', '-e', childScript],
@@ -343,11 +346,11 @@ test('HTTPS TLS pool reuses one secureConnection across sequential TorBox calls 
           timeout: 10_000
         },
         (err, _stdout, stderr) => {
-          if (err) reject(new Error(stderr || err.message))
-          else resolve()
+          resolve(err ? new Error(stderr || err.message) : null)
         }
       )
     })
+    assert.equal(runErr, null, `HTTPS child script failed: ${runErr?.message}`)
     assert.deepEqual(seen, [
       '/torrents/checkcached',
       '/torrents/createtorrent',

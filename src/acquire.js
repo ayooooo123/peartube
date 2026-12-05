@@ -64,6 +64,9 @@ export function createAcquirer (node, file, {
     if (job.status === 'running' || job.status === 'copying' || (job.status === 'failed' && job.source)) {
       job.status = job.announce ? 'announcing' : 'queued'
     }
+    // retryAt is a backoff timer of the process that wrote it, and that timer died with it. Kept, it hid an
+    // announcing job from next() until a vault unlock called kick().
+    if (job.status === 'announcing') job.retryAt = 0
   }
   const running = new Map()
   // A closed acquirer leaves jobs.json wet as it was at close so the next boot re-queues in-flight work.

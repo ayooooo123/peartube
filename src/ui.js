@@ -3576,12 +3576,13 @@ function paintCinemaStage (box, item, libTile, albumsCount) {
   const imdb = normCatalogId(item)
   const title = item.title || (libTile && libTile.title) || 'PearTube'
   const bg = imdb
-    ? h('img', { class: 'cinema-stage-bg', src: '/v1/backdrop/' + encodeURIComponent(imdb), alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } })
+    ? h('img', { class: 'cinema-stage-bg', src: '/v1/backdrop/' + encodeURIComponent(imdb) + '?optional=1', alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } })
     : null
   const logoEl = imdb
     ? h('img', {
       class: 'cinema-stage-logo',
-      src: '/v1/logo/' + encodeURIComponent(imdb),
+      // Art is optional: optional=1 answers a missing logo with 204, not a 404 that the console reports.
+      src: '/v1/logo/' + encodeURIComponent(imdb) + '?optional=1',
       alt: title,
       onerror: ev => { ev.currentTarget.replaceWith(h('h2', { class: 'cinema-stage-title' }, title)) }
     })
@@ -3602,8 +3603,8 @@ function paintCinemaStage (box, item, libTile, albumsCount) {
   if (albumsCount > 0) acts.push(h('a', { class: 'btn', href: '#listen' }, 'Listen (' + albumsCount + ')'))
   box.hidden = false
   box.className = 'cinema-stage'
-  box.replaceChildren(
-    bg,
+  // replaceChildren prints a null argument as the text "null"; a title with no IMDb id has no backdrop.
+  box.replaceChildren(...(bg ? [bg] : []),
     h('div', { class: 'cinema-stage-body' },
       logoEl,
       facts ? h('div', { class: 'cinema-stage-facts' }, facts) : null,

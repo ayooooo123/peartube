@@ -55,9 +55,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.SnackbarDuration
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -117,7 +114,6 @@ import com.peartube.app.VideoDisplayMode
 import com.peartube.app.findFragmentActivity
 import com.peartube.app.player.PlayerHost
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 @Composable
 fun App(model: AppModel, player: PlayerHost) {
@@ -182,6 +178,17 @@ fun App(model: AppModel, player: PlayerHost) {
         }
     }
 
+    LaunchedEffect(vaultLockedGate) {
+        if (vaultLockedGate) {
+            model.dismissNotice()
+        }
+    }
+    LaunchedEffect(notice) {
+        val msg = notice ?: return@LaunchedEffect
+        delay(NOTICE_BANNER_AUTO_DISMISS_MS)
+        model.dismissNotice(expected = msg)
+    }
+
     if (vaultLockedGate) {
         VaultLockScreen(
             busy = vaultBusy,
@@ -210,21 +217,11 @@ fun App(model: AppModel, player: PlayerHost) {
     val videoMini = activeVideo != null && videoMode == VideoDisplayMode.Mini
     val showBrowsing = !videoFullscreen && !videoPip
 
-    val snackbar = remember { SnackbarHostState() }
-    LaunchedEffect(notice, showBrowsing) {
-        val msg = notice ?: return@LaunchedEffect
-        if (showBrowsing) {
-            val showJob = launch {
-                snackbar.showSnackbar(msg, duration = SnackbarDuration.Indefinite)
-            }
-            delay(NOTICE_BANNER_AUTO_DISMISS_MS)
-            snackbar.currentSnackbarData?.dismiss()
-            showJob.cancel()
-        } else {
-            delay(NOTICE_BANNER_AUTO_DISMISS_MS)
-        }
-        if (model.notice.value == msg) {
-            model.notice.value = null
+    var displayedNotice by remember { mutableStateOf("") }
+    LaunchedEffect(notice) {
+        val msg = notice
+        if (!msg.isNullOrBlank()) {
+            displayedNotice = msg
         }
     }
     LaunchedEffect(error) {
@@ -650,29 +647,43 @@ fun App(model: AppModel, player: PlayerHost) {
                     }
                 }
 
-                SnackbarHost(
-                    hostState = snackbar,
+                AnimatedVisibility(
+                    visible = !notice.isNullOrBlank(),
+                    enter = fadeIn(tween(140)),
+                    exit = fadeOut(tween(180)),
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(bottom = floatingBottomInset, start = 16.dp, end = 16.dp),
-                ) { data ->
+                ) {
+                    val noticeText = notice ?: displayedNotice
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
                             .background(CardElevated)
                             .border(0.5.dp, GlassBorder.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .clickable { model.dismissNotice() }
+                            .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = data.visuals.message,
+                            text = noticeText,
                             color = Ink,
                             fontSize = 13.5.sp,
                             lineHeight = 18.sp,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.weight(1f),
                         )
+                        CompactCinemaIcon(
+                            icon = CloseIcon,
+                            description = "Dismiss notice",
+                            tint = Dim,
+                            size = 28.dp,
+                            iconSize = 16.dp,
+                        ) {
+                            model.dismissNotice()
+                        }
                     }
                 }
             }
@@ -767,7 +778,7 @@ fun App(model: AppModel, player: PlayerHost) {
                         size = 28.dp,
                         iconSize = 16.dp,
                     ) {
-                        if (isErr) model.error.value = null else model.notice.value = null
+                        if (isErr) model.error.value = null else model.dismissNotice()
                     }
                 }
             }

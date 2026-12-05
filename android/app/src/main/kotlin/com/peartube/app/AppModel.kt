@@ -1175,6 +1175,9 @@ class AppModel(private val app: Application) {
     }
     val searchAutoFocus = MutableStateFlow(false)
     val notice = MutableStateFlow<String?>(null)
+
+    fun dismissNotice(expected: String? = null): Boolean =
+        dismissNoticeState(notice, expected)
     val streamingSaveJobs = MutableStateFlow<Map<String, String>>(emptyMap())
     val streamingSubmittingKeys = MutableStateFlow<Set<String>>(emptySet())
     val streamingSavedKeys = MutableStateFlow<Set<String>>(emptySet())
@@ -6651,17 +6654,15 @@ class AppModel(private val app: Application) {
                                 throw firstErr
                             }
                         }
+                        val outcome = resolveRoutineVaultUnlockOutcome(unlocked)
                         pendingVaultLock = false
                         manualVaultLocked = false
                         promptedForCurrentLock = false
-                        updateVaultStatus(unlocked.status)
-                        vaultError.value = null
-                        val count = unlocked.pending.size
-                        notice.value = if (count > 0) {
-                            "Vault unlocked ($count queued update${if (count == 1) "" else "s"} synced)"
-                        } else {
-                            "Vault unlocked"
+                        updateVaultStatus(outcome.status)
+                        if (outcome.clearError) {
+                            vaultError.value = null
                         }
+                        outcome.noticeMessage?.let { notice.value = it }
                         // Unblock the UI immediately; refresh catalog and account sync in the background.
                         vaultBusy.value = false
                         scope.launch {

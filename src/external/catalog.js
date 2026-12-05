@@ -181,14 +181,28 @@ export function createCatalogService({
     }
 
     const base = clearnetBase()
+    // Absence (404, or a reply with no named meta) is "not found". A failed lookup (error, timeout, other status,
+    // unparseable body) is not: when nothing answered, it stays an error (502), so ?optional=1 cannot hide an outage.
+    let failure = null
     if ((!meta || (meta.type === 'series' && !meta.episodes?.length)) && base) {
       const types = type === 'series' ? ['series', 'movie'] : ['movie', 'series']
       for (const t of types) {
-        const res = await httpJson(`${base}/meta/${t}/${imdbId}.json`, {
-          timeoutMs: 10_000,
-          allowPrivate
-        }).catch(() => null)
-        const m = res?.status === 200 ? res.data?.meta : null
+        let res
+        try {
+          res = await httpJson(`${base}/meta/${t}/${imdbId}.json`, {
+            timeoutMs: 10_000,
+            allowPrivate
+          })
+        } catch (err) {
+          failure = err.message || String(err)
+          continue
+        }
+        if (res.status === 404) continue
+        if (res.status !== 200 || !res.data || typeof res.data !== 'object') {
+          failure = `HTTP ${res.status}${res.data ? '' : ', no JSON body'}`
+          continue
+        }
+        const m = res.data.meta
         if (!m || !m.name) continue
         const normalized = normalizeCatalogItem(m, t)
         if (!normalized) continue
@@ -205,6 +219,9 @@ export function createCatalogService({
       }
     }
 
+    if (!meta && failure) {
+      throw Object.assign(new Error('Title metadata source failed: ' + failure), { status: 502 })
+    }
     if (!meta) {
       throw Object.assign(new Error('Title metadata not found'), { status: 404 })
     }

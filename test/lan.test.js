@@ -259,6 +259,7 @@ test('a peer whose topics change back stays visible on the network', async () =>
 // within 20 s ('newly allowlisted peer unbanned and reconnected', 4 of 5), once 'resumed node synced new entry'.
 // Cause not found yet; Hyperswarm retry backoff on b after a's firewall refused its knock is the first suspect.
 // Run on demand: npm run test:quarantine (or the Quarantined tests workflow).
+// Tracking and exit criteria: https://github.com/ayooooo123/peartube/issues/737
 test('roaming from LAN to public DHT, live setAllowedPeers unban, and node suspend/resume recover cleanly', { skip: process.env.PEARTUBE_QUARANTINE !== '1' && 'quarantined: flaky, see the note above the test' }, async t => {
   const testnet = await createTestnet(3)
   const bus = mdnsBus()

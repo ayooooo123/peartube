@@ -107,7 +107,11 @@ async function launchBrowser () {
   // main process keep writing to the profile, and rmSync then fails with ENOTEMPTY (seen on CI, also after retries).
   const stop = async () => {
     const exited = proc.exitCode === null && proc.signalCode === null && new Promise(resolve => proc.once('exit', resolve))
-    try { process.kill(-proc.pid, 'SIGKILL') } catch (err) { void err } // ESRCH: the group has already gone.
+    try {
+      process.kill(-proc.pid, 'SIGKILL')
+    } catch (err) {
+      if (err.code !== 'ESRCH') throw err // ESRCH: the group has already gone.
+    }
     if (exited) await exited
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
@@ -194,6 +198,7 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
   let node = null
   let apiSrv = null
   let browser = null
+  let failure = null
 
   try {
     node = await createNode({
@@ -715,16 +720,29 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
 
     // 8. Zero uncaught page errors or console errors
     assert.deepEqual(issues, [], 'zero uncaught page or console errors')
-  } finally {
-    if (browser) await browser.close()
-    if (apiSrv) {
-      apiSrv.closeAllConnections()
-      await new Promise(resolve => apiSrv.close(resolve))
-    }
-    if (node) await node.close()
-    await testnet.destroy()
-    artStub.srv.closeAllConnections()
-    artStub.srv.close()
-    rmSync(storage, { recursive: true, force: true })
+  } catch (err) {
+    failure = err
   }
+  // Each close runs even when an earlier one throws: a skipped close leaves a handle open, and the process then
+  // hangs to the job timeout. Cleanup errors are not lost: they fail the test next to the body's own error.
+  const cleanupErrors = []
+  const cleanup = async fn => {
+    try { await fn() } catch (err) { cleanupErrors.push(err) }
+  }
+  await cleanup(() => browser?.close())
+  await cleanup(async () => {
+    if (!apiSrv) return
+    apiSrv.closeAllConnections()
+    await new Promise(resolve => apiSrv.close(resolve))
+  })
+  await cleanup(() => node?.close())
+  await cleanup(() => testnet.destroy())
+  await cleanup(() => {
+    artStub.srv.closeAllConnections()
+    return new Promise(resolve => artStub.srv.close(resolve))
+  })
+  await cleanup(() => rmSync(storage, { recursive: true, force: true }))
+  if (failure && cleanupErrors.length) throw new AggregateError([failure, ...cleanupErrors], failure.message)
+  if (failure) throw failure
+  if (cleanupErrors.length) throw new AggregateError(cleanupErrors, 'cleanup failed: ' + cleanupErrors.map(e => e.message).join('; '))
 })

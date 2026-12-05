@@ -105,9 +105,9 @@ jobs:
       - run: node --test --test-name-pattern='one library' test/ui.e2e.js
         env:
           PUPPETEER_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
-      # --test-force-exit, as npm test: the test passed and then hung to the job timeout once in 8 runs
-      # (run 47569407608, attempt 1), because a handle stayed open after cleanup.
-      - run: node --test --test-force-exit test/ui-craft.e2e.js
+      # The test closes every handle itself; a hang is a bug, so it fails the step in minutes, not at the job timeout.
+      - run: node test/ui-craft.e2e.js
+        timeout-minutes: 5
         env:
           PUPPETEER_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
       - uses: actions/upload-artifact@v4

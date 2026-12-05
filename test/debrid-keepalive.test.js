@@ -51,13 +51,15 @@ function handleMockTorboxRequest(req, res, seen) {
   res.end(JSON.stringify({ detail: 'not found' }))
 }
 
-function listenServer(server) {
+function listenServer(server, host = '127.0.0.1') {
   return new Promise((resolve, reject) => {
     server.once('error', reject)
-    server.listen(0, '127.0.0.1', () => {
+    const onListen = () => {
       const { port } = server.address()
       resolve(port)
-    })
+    }
+    if (host) server.listen(0, host, onListen)
+    else server.listen(0, onListen)
   })
 }
 
@@ -184,14 +186,14 @@ test('Real-Debrid sequential resolveMagnet calls reuse one keep-alive connection
   }
 })
 
-test('stale keep-alive socket reset recovers once, while fresh socket errors do not retry', async () => {
+test('stale keep-alive socket reset recovers once for GET, while fresh socket errors do not retry', async () => {
   closeDebridAgents()
   let connections = 0
   let droppedStale = false
   const seen = []
   const server = createHttpServer((req, res) => {
-    if (!droppedStale && req.url === '/torrents/createtorrent') {
-      // Simulate upstream closing a reused idle keep-alive socket before replying.
+    if (!droppedStale && req.method === 'GET' && req.url.startsWith('/torrents/mylist')) {
+      // Simulate upstream closing a reused idle keep-alive socket before replying to GET.
       droppedStale = true
       req.socket.destroy()
       return
@@ -227,11 +229,11 @@ test('stale keep-alive socket reset recovers once, while fresh socket errors do 
     assert.equal(
       resolveErr,
       null,
-      `expected stale keep-alive socket reset to recover: ${resolveErr?.message}`
+      `expected stale keep-alive GET reset to recover: ${resolveErr?.message}`
     )
     assert.equal(droppedStale, true)
     assert.equal(resolved.url, 'https://cdn.example.invalid/torbox/77/3.mkv')
-    assert.equal(connections, 2, 'should open 1 fresh socket after stale reset and reuse it')
+    assert.equal(connections, 2, 'should open 1 fresh socket after stale GET reset and reuse it')
     assert.deepEqual(seen, [
       '/torrents/checkcached',
       '/torrents/createtorrent',
@@ -265,12 +267,59 @@ test('stale keep-alive socket reset recovers once, while fresh socket errors do 
   }
 })
 
-test('strict allowPrivate=false pool is isolated from allowPrivate=true pooled sockets', async () => {
+test('dropped reused POST does not retry or double-submit createtorrent', async () => {
+  closeDebridAgents()
+  let connections = 0
+  let arrivals = 0
+  const seen = []
+  const server = createHttpServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/torrents/createtorrent') {
+      arrivals += 1
+      req.resume()
+      req.once('end', () => req.socket.destroy())
+      return
+    }
+    handleMockTorboxRequest(req, res, seen)
+  })
+  server.on('connection', () => {
+    connections += 1
+  })
+  const port = await listenServer(server)
+  const providers = [
+    {
+      id: 'tb',
+      type: 'torbox',
+      apiKey: 'test-key',
+      baseUrl: `http://127.0.0.1:${port}`,
+      enabled: true
+    }
+  ]
+  const candidate = { infoHash: TEST_HASH, title: 'Feature Film 2025' }
+
+  try {
+    await checkDebridCache(providers, [candidate], { allowPrivate: true })
+    assert.equal(connections, 1)
+
+    await assert.rejects(() => resolveWithDebrid(providers, candidate, {}, { allowPrivate: true }))
+    assert.equal(arrivals, 1, 'dropped POST must arrive exactly once and never auto-retry')
+    assert.equal(connections, 1, 'dropped POST must not open a retry connection')
+  } finally {
+    closeDebridAgents()
+    await closeServer(server)
+  }
+})
+
+test('strict allowPrivate=false pool is isolated from allowPrivate=true pooled sockets at connect lookup', async () => {
   closeDebridAgents()
   const seen = []
   const server = createHttpServer((req, res) => handleMockTorboxRequest(req, res, seen))
-  const port = await listenServer(server)
-  const cfg = { id: 'tb', type: 'torbox', apiKey: 'test-key', baseUrl: `http://127.0.0.1:${port}` }
+  const port = await listenServer(server, null)
+  const cfg = {
+    id: 'tb',
+    type: 'torbox',
+    apiKey: 'test-key',
+    baseUrl: `http://localhost:${port}`
+  }
 
   try {
     const allowedClient = createDebridClient(cfg, { allowPrivate: true })
@@ -280,7 +329,11 @@ test('strict allowPrivate=false pool is isolated from allowPrivate=true pooled s
 
     const strictClient = createDebridClient(cfg, { allowPrivate: false })
     await assert.rejects(() => strictClient.testAccount(), /Refusing to fetch/)
-    assert.equal(seen.length, 1, 'strict SSRF call must not touch loopback or reuse private socket')
+    assert.equal(
+      seen.length,
+      1,
+      'strict SSRF call to localhost must invoke lookup and not reuse allowPrivate=true socket'
+    )
   } finally {
     closeDebridAgents()
     await closeServer(server)

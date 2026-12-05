@@ -32,11 +32,11 @@ function tagReuseTracking(agent) {
   return agent
 }
 
-export function createGuardedHttpAgent(allowPrivate = privateUrlsAllowed(), opts = {}) {
-  if (typeof HttpAgent !== 'function') return false
+function guardedAgent(BaseAgent, allowPrivate = privateUrlsAllowed(), opts = {}) {
+  if (typeof BaseAgent !== 'function') return false
   const { maxSockets = 10, maxFreeSockets, keepAliveMsecs = 15_000, timeout } = opts
   return tagReuseTracking(
-    new HttpAgent({
+    new BaseAgent({
       keepAlive: true,
       maxSockets,
       keepAliveMsecs,
@@ -47,19 +47,12 @@ export function createGuardedHttpAgent(allowPrivate = privateUrlsAllowed(), opts
   )
 }
 
+export function createGuardedHttpAgent(allowPrivate = privateUrlsAllowed(), opts = {}) {
+  return guardedAgent(HttpAgent, allowPrivate, opts)
+}
+
 export function createGuardedHttpsAgent(allowPrivate = privateUrlsAllowed(), opts = {}) {
-  if (typeof HttpsAgent !== 'function') return false
-  const { maxSockets = 10, maxFreeSockets, keepAliveMsecs = 15_000, timeout } = opts
-  return tagReuseTracking(
-    new HttpsAgent({
-      keepAlive: true,
-      maxSockets,
-      keepAliveMsecs,
-      ...(maxFreeSockets !== undefined ? { maxFreeSockets } : {}),
-      ...(timeout !== undefined ? { timeout } : {}),
-      lookup: guardedLookup(allowPrivate)
-    })
-  )
+  return guardedAgent(HttpsAgent, allowPrivate, opts)
 }
 
 export function createGuardedAgentPool(allowPrivate = privateUrlsAllowed(), opts = {}) {
@@ -265,7 +258,9 @@ export function httpFetch(url, opts = {}) {
     }, timeoutMs)
     timer.unref?.()
     req.on('error', (err) => {
+      const upperMethod = String(method || 'GET').toUpperCase()
       const canRetryStale =
+        (upperMethod === 'GET' || upperMethod === 'HEAD') &&
         !gotResponse &&
         !timedOut &&
         Boolean(reqAgent) &&

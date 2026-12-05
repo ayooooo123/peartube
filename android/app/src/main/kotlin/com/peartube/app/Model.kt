@@ -1318,9 +1318,11 @@ data class WatchProgress(
     val furthestMs: Long = positionMs,
 ) {
     val partial: Boolean get() = positionMs > 0 && (durationMs <= 0 || positionMs < durationMs - 10_000)
-    fun json() = JSONObject().put("entryKey", entryKey).put("id", id)
+    /** The local record. [furthestMs] stays on the device: account payloads use [accountJson]. */
+    fun json(): JSONObject = accountJson().put("furthestMs", furthestMs)
+    /** The account sync payload: the resume point only, never the furthest position. */
+    fun accountJson(): JSONObject = JSONObject().put("entryKey", entryKey).put("id", id)
         .put("positionMs", positionMs).put("durationMs", durationMs).put("updatedAt", updatedAt)
-        .put("furthestMs", furthestMs)
     companion object {
         fun from(json: JSONObject): WatchProgress {
             val positionMs = json.optLong("positionMs")
@@ -1601,6 +1603,10 @@ data class DiscoverWatchResult(
     val related: List<DiscoverItem> = emptyList(),
     val storyboard: VideoStoryboard? = null,
 ) {
+    /** A YouTube reply without frames: the player asks for them in the background after playback starts. */
+    val wantsStoryboardFollowUp: Boolean
+        get() = storyboard == null && webpageUrl.isNotBlank() && source.trim().equals("youtube", ignoreCase = true)
+
     companion object {
         fun from(json: JSONObject): DiscoverWatchResult {
             val qualitiesArr = json.optJSONArray("qualities")

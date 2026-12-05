@@ -275,6 +275,18 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             .map(|s| (s.params.width.unwrap_or(0), s.params.height.unwrap_or(0)))
             .unwrap_or((0, 0));
 
+        // Container chapters in seconds. A chapter whose end equals its start has no stored end; the page
+        // infers it from the next start or the duration, the same rule as the native players.
+        let chapters_json: Vec<_> = demuxer
+            .chapters()
+            .iter()
+            .take(512)
+            .map(|c| {
+                let start = c.start.seconds();
+                let end = c.end.seconds();
+                json!({ "title": c.title, "start": start, "end": (end > start).then_some(end) })
+            })
+            .collect();
         let manifest = json!({
             "container": container,
             "duration": duration_secs,
@@ -285,6 +297,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             "videoColor": video_color.map(ResolvedVideoColor::to_manifest_json),
             "rules": controller::PlayerController::rules_json(duration_secs),
             "tracks": tracks_json,
+            "chapters": chapters_json,
             "defaultVideo": first_video,
             "defaultAudio": first_audio,
             "defaultSubtitle": serde_json::Value::Null,

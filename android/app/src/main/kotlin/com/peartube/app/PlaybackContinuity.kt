@@ -64,8 +64,11 @@ fun chapterTag(title: String): String? = when {
     else -> null
 }
 /**
- * Merges container chapters and external discover chapters into a single sorted list
- * with filled [Chapter.endMs] bounds. Prefers [containerChapters] when non-empty.
+ * Merges container chapters and external discover chapters into a single sorted list. Prefers
+ * [containerChapters] when non-empty. The bounds rule is the same on every surface: drop negative and
+ * duplicate starts and starts at or past the end; keep a stored end clamped to the next start and the
+ * duration; else end at the next start, else the duration; a last chapter with neither stays open
+ * (`endMs` null) until the duration is known; zero-length spans go.
  */
 fun normalizePlaybackChapters(
     containerChapters: List<Chapter>,
@@ -77,36 +80,27 @@ fun normalizePlaybackChapters(
         containerChapters.mapIndexed { idx, ch ->
             Chapter(
                 title = ch.title.trim().ifBlank { "Chapter ${idx + 1}" },
-                startMs = ch.startMs.coerceAtLeast(0L),
+                startMs = ch.startMs,
                 endMs = ch.endMs?.takeIf { it > ch.startMs },
             )
         }
     } else {
         discoverChapters.mapIndexed { idx, ch ->
-            val startMs = ch.startSec.coerceAtLeast(0L) * 1_000L
-            val endMs = ch.endSec
-                ?.takeIf { it > ch.startSec }
-                ?.times(1_000L)
             Chapter(
                 title = ch.title.trim().ifBlank { "Chapter ${idx + 1}" },
-                startMs = startMs,
-                endMs = endMs,
+                startMs = ch.startSec * 1_000L,
+                endMs = ch.endSec?.takeIf { it > ch.startSec }?.times(1_000L),
             )
         }
     }
-    if (raw.isEmpty()) return emptyList()
-    val sorted = raw.sortedBy { it.startMs }
-    return sorted.mapIndexed { idx, ch ->
-        val nextStart = sorted.getOrNull(idx + 1)?.startMs?.takeIf { it > ch.startMs }
-        val inferredEnd = ch.endMs
-            ?: nextStart
-            ?: safeDuration?.takeIf { it > ch.startMs }
-        val clampedEnd = if (safeDuration != null && inferredEnd != null) {
-            inferredEnd.coerceAtMost(safeDuration).takeIf { it > ch.startMs }
-        } else {
-            inferredEnd
-        }
-        ch.copy(endMs = clampedEnd)
+    val sorted = raw
+        .filter { it.startMs >= 0L && (safeDuration == null || it.startMs < safeDuration) }
+        .sortedBy { it.startMs }
+        .distinctBy { it.startMs }
+    return sorted.mapIndexedNotNull { idx, ch ->
+        val limit = listOfNotNull(sorted.getOrNull(idx + 1)?.startMs, safeDuration).minOrNull()
+        val end = ch.endMs?.let { stored -> limit?.let { minOf(stored, it) } ?: stored } ?: limit
+        if (end != null && end <= ch.startMs) null else ch.copy(endMs = end)
     }
 }
 

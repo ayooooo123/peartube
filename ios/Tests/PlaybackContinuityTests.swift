@@ -306,12 +306,51 @@ final class PlaybackContinuityTests: XCTestCase {
         XCTAssertTrue(ChapterNav.segments(Array(navChapters.prefix(1)), durationMs: 1_000_000).isEmpty)
         XCTAssertEqual(ChapterNav.currentIndex(navChapters, positionMs: 59_999), 0)
         XCTAssertEqual(ChapterNav.currentIndex(navChapters, positionMs: 60_000), 1)
+        XCTAssertEqual(ChapterNav.currentIndex(navChapters, positionMs: 1_000_000), 2, "the last chapter keeps its final instant")
         XCTAssertEqual(ChapterNav.currentIndex([PlayerChapter(title: "A", startMs: 5_000, endMs: 9_000)], positionMs: 1_000), -1)
     }
 
-    func testChapterWatchedUsesFurthestWithOneSecondSlack() {
-        XCTAssertTrue(ChapterNav.isWatched(navChapters[1], furthestMs: 599_000, durationMs: 1_000_000))
-        XCTAssertFalse(ChapterNav.isWatched(navChapters[1], furthestMs: 598_999, durationMs: 1_000_000))
+    private let spacedChapters = [
+        PlayerChapter(title: "A", startMs: 0, endMs: 10_000),
+        PlayerChapter(title: "B", startMs: 20_000, endMs: 30_000)
+    ]
+
+    func testUncoveredTimeHasNoCurrentChapterAndStaysOnTheBar() {
+        XCTAssertEqual(ChapterNav.currentIndex(spacedChapters, positionMs: 15_000), -1)
+        XCTAssertEqual(ChapterNav.currentIndex(spacedChapters, positionMs: 45_000), -1)
+        let segs = ChapterNav.segments(spacedChapters, durationMs: 60_000)
+        XCTAssertEqual(segs.map(\.chapter), [0, -1, 1, -1])
+        XCTAssertEqual(segs.map(\.to).last, 1)
+        XCTAssertEqual(ChapterNav.shownIndex(spacedChapters, positionMs: 15_000), 1)
+        XCTAssertEqual(ChapterNav.nowMode(spacedChapters, positionMs: 15_000), .upNext)
+        XCTAssertEqual(ChapterNav.nowMode(spacedChapters, positionMs: 25_000), .now)
+        XCTAssertEqual(ChapterNav.nowMode(spacedChapters, positionMs: 45_000), .ended)
+        XCTAssertEqual(ChapterNav.snapTarget(spacedChapters, fromMs: 15_000, forward: false), 0)
+    }
+
+    func testNormalizeKeepsStoredEndsAndDropsDuplicatesAndStartsPastTheEnd() {
+        let out = PlaybackContinuity.normalizeChapters(
+            containerChapters: [
+                PlayerChapter(title: "B", startMs: 20_000, endMs: 30_000),
+                PlayerChapter(title: "A", startMs: 0, endMs: 10_000),
+                PlayerChapter(title: "A again", startMs: 0, endMs: nil),
+                PlayerChapter(title: "Overlong", startMs: 40_000, endMs: 90_000),
+                PlayerChapter(title: "At the end", startMs: 60_000, endMs: nil)
+            ],
+            discoverChapters: [],
+            durationMs: 60_000
+        )
+        XCTAssertEqual(out.map(\.title), ["A", "B", "Overlong"])
+        XCTAssertEqual(out.map(\.endMs), [10_000, 30_000, 60_000])
+    }
+
+    func testChapterWatchedNeedsTheFurthestPositionAtTheEnd() {
+        XCTAssertTrue(ChapterNav.isWatched(navChapters[1], furthestMs: 600_000, durationMs: 1_000_000))
+        XCTAssertFalse(ChapterNav.isWatched(navChapters[1], furthestMs: 599_500, durationMs: 1_000_000))
+        XCTAssertFalse(
+            ChapterNav.isWatched(PlayerChapter(title: "Cold open", startMs: 0, endMs: 500), furthestMs: 0, durationMs: 60_000),
+            "a 0.5 s chapter is not watched at position 0"
+        )
     }
 
     func testFurthestPositionOnlyRisesAndKeepsNewestKeys() {

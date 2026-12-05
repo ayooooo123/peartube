@@ -239,7 +239,7 @@ struct PlayerScreen: View {
                         .accessibilityValue("\(Int(player.state.positionMs)) milliseconds of \(Int(player.state.durationMs)) milliseconds")
                     Spacer(minLength: 4)
                     if !chapters.isEmpty {
-                        let idx = ChapterNav.currentIndex(chapters, positionMs: player.state.positionMs)
+                        let idx = ChapterNav.shownIndex(chapters, positionMs: player.state.positionMs)
                         Button {
                             showChapters = true
                             reveal()
@@ -725,7 +725,7 @@ struct PlayerInfoScreen: View {
 
 /// Gaps cut into the seek track between chapters. The slider keeps its own drag and accessibility.
 private struct ChapterGaps: View {
-    let segments: [(from: Double, to: Double)]
+    let segments: [(from: Double, to: Double, chapter: Int)]
     /// The slider thumb center never reaches the track ends; this matches its inset.
     private let thumbInset: CGFloat = 14
 
@@ -750,6 +750,7 @@ private struct ChapterFrameTile: View {
     let number: Int
     let baseURL: URL?
     var width: CGFloat = 112
+    @State private var cell: UIImage?
 
     private var height: CGFloat {
         guard let frame, frame.width > 0 else { return width * 9 / 16 }
@@ -763,24 +764,48 @@ private struct ChapterFrameTile: View {
                 .font(.title3.weight(.bold).monospacedDigit())
                 .foregroundStyle(PTColor.pearl)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if let frame, let url = resolvedURL(frame.url) {
-                AsyncImage(url: url) { phase in
-                    if case .success(let img) = phase {
-                        // The sheet is scaled so one cell is the tile width, then shifted to the cell.
-                        Color.clear.overlay(alignment: .topLeading) {
-                            img.resizable()
-                                .scaledToFit()
-                                .frame(width: width * CGFloat(frame.cols))
-                                .fixedSize()
-                                .offset(x: -width * CGFloat(frame.col), y: -height * CGFloat(frame.row))
-                        }
-                    }
-                }
+            if let cell {
+                Image(uiImage: cell).resizable().scaledToFill().frame(width: width, height: height).clipped()
             }
         }
         .frame(width: width, height: height, alignment: .topLeading)
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .accessibilityHidden(true)
+        .task(id: frame) {
+            guard let frame, let url = resolvedURL(frame.url) else { cell = nil; return }
+            cell = await Self.loadCell(url: url, frame: frame)
+        }
+    }
+
+    /// Decoded sprite sheets, shared by every tile; NSCache is thread-safe.
+    nonisolated(unsafe) private static let sheets = NSCache<NSURL, UIImage>()
+
+    /// Fetches and decodes the sheet off the main thread, then crops one cell, so a strip of tiles never
+    /// decodes a full sheet per tile on the main thread.
+    private static func loadCell(url: URL, frame: ChapterFrame) async -> UIImage? {
+        let sheet: UIImage
+        if let hit = sheets.object(forKey: url as NSURL) {
+            sheet = hit
+        } else {
+            guard let (data, _) = try? await URLSession.shared.data(from: url) else { return nil }
+            let decoded = await Task.detached(priority: .utility) { UIImage(data: data)?.preparingForDisplay() }.value
+            guard let decoded else { return nil }
+            sheets.setObject(decoded, forKey: url as NSURL)
+            sheet = decoded
+        }
+        return await Task.detached(priority: .utility) { () -> UIImage? in
+            guard let cg = sheet.cgImage, frame.cols > 0, frame.width > 0 else { return nil }
+            // The relay may serve a larger sheet than the declared cell grid; scale the cell rect to it.
+            let scale = CGFloat(cg.width) / CGFloat(frame.cols * frame.width)
+            let rect = CGRect(
+                x: CGFloat(frame.x) * scale,
+                y: CGFloat(frame.y) * scale,
+                width: CGFloat(frame.width) * scale,
+                height: CGFloat(frame.height) * scale
+            ).integral.intersection(CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+            guard !rect.isEmpty, let crop = cg.cropping(to: rect) else { return nil }
+            return UIImage(cgImage: crop)
+        }.value
     }
 
     private func resolvedURL(_ raw: String) -> URL? {
@@ -809,9 +834,10 @@ struct PlayerChaptersSheet: View {
 
     var body: some View {
         let current = ChapterNav.currentIndex(chapters, positionMs: positionMs)
+        let shown = ChapterNav.shownIndex(chapters, positionMs: positionMs)
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if current >= 0 { nowCard(current) }
+                if shown >= 0 { nowCard(shown, mode: ChapterNav.nowMode(chapters, positionMs: positionMs)) }
                 if showAll { fullList(current) } else { filmstrip(current) }
             }
             .padding(20)
@@ -830,21 +856,49 @@ struct PlayerChaptersSheet: View {
         Date().addingTimeInterval(remainingMs / 1000).formatted(date: .omitted, time: .shortened)
     }
 
-    private func nowCard(_ idx: Int) -> some View {
+    private func progressBar(_ fraction: Double) -> some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(PTColor.line)
+                Capsule().fill(PTColor.brand).frame(width: geo.size.width * CGFloat(min(1, max(0, fraction))))
+            }
+        }
+        .frame(height: 3)
+        .accessibilityHidden(true)
+    }
+
+    /// NOW while the position is inside a chapter; UP NEXT in uncovered time before one; ENDED after the last.
+    private func nowCard(_ idx: Int, mode: ChapterNav.NowMode) -> some View {
         let ch = chapters[idx]
-        let left = max(0, ChapterNav.endMs(ch, durationMs: durationMs) - positionMs)
+        let end = ChapterNav.endMs(ch, durationMs: durationMs)
+        let len = max(1, end - ch.startMs)
+        let left = max(0, end - positionMs)
+        let pill: String
+        let status: String
+        switch mode {
+        case .now:
+            pill = "NOW"
+            status = "\(clock(left)) left · ends \(endsAt(left))"
+        case .upNext:
+            pill = "UP NEXT"
+            status = "Starts in \(clock(max(0, ch.startMs - positionMs)))"
+        case .ended:
+            pill = "ENDED"
+            status = "Ended"
+        }
+        let next = mode == .upNext ? ch : (idx + 1 < chapters.count ? chapters[idx + 1] : nil)
         return HStack(alignment: .top, spacing: 12) {
             ChapterFrameTile(frame: frames.frameFor(ch, durationMs: durationMs), number: idx + 1, baseURL: model.apiBaseURL)
             VStack(alignment: .leading, spacing: 4) {
-                Text("NOW · \(idx + 1) of \(chapters.count)")
+                Text("\(pill) · \(idx + 1) of \(chapters.count)")
                     .font(.caption2.weight(.bold)).foregroundStyle(PTColor.pearl)
                 Text(ch.title).font(.subheadline.weight(.semibold)).lineLimit(2)
-                Text("\(clock(left)) left · ends \(endsAt(left))")
+                if mode == .now { progressBar((positionMs - ch.startMs) / len) }
+                Text(status)
                     .font(.caption.monospacedDigit()).foregroundStyle(PTColor.dim)
             }
             Spacer(minLength: 0)
-            if idx + 1 < chapters.count {
-                let next = chapters[idx + 1]
+            if let next {
                 Button { seek(next) } label: {
                     Text("Next ⏭ \(clock(next.startMs))")
                         .font(.caption.weight(.semibold).monospacedDigit())
@@ -884,22 +938,45 @@ struct PlayerChaptersSheet: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: 10) {
                         ForEach(Array(chapters.enumerated()), id: \.offset) { idx, ch in
+                            let end = ChapterNav.endMs(ch, durationMs: durationMs)
+                            let watched = idx != current && ChapterNav.isWatched(ch, furthestMs: furthestMs, durationMs: durationMs)
                             Button { seek(ch) } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     ChapterFrameTile(frame: frames.frameFor(ch, durationMs: durationMs), number: idx + 1, baseURL: model.apiBaseURL, width: 128)
+                                        .overlay(alignment: .bottomLeading) {
+                                            Text(clock(ch.startMs))
+                                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                                .background(Color.black.opacity(0.7), in: Capsule())
+                                                .foregroundStyle(.white)
+                                                .padding(5)
+                                        }
+                                        .overlay(alignment: .topTrailing) {
+                                            if watched {
+                                                Image(systemName: "checkmark")
+                                                    .font(.caption2.weight(.bold))
+                                                    .padding(4)
+                                                    .background(Color.black.opacity(0.7), in: Circle())
+                                                    .foregroundStyle(.white)
+                                                    .padding(5)
+                                            }
+                                        }
                                         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(idx == current ? PTColor.pearl : .clear, lineWidth: 2))
-                                        .opacity(ChapterNav.isWatched(ch, furthestMs: furthestMs, durationMs: durationMs) && idx != current ? 0.55 : 1)
-                                    Text(ch.title).font(.caption.weight(.semibold)).lineLimit(2)
+                                        .opacity(watched ? 0.55 : 1)
+                                    Text("\(idx + 1) \(ch.title)").font(.caption.weight(.semibold)).lineLimit(2)
                                     HStack(spacing: 4) {
-                                        Text(clock(ch.startMs)).font(.caption2.monospacedDigit()).foregroundStyle(PTColor.dim)
+                                        Text(idx == current ? "\(clock(max(0, end - positionMs))) left" : clock(max(0, end - ch.startMs)))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(idx == current ? PTColor.pearl : PTColor.dim)
                                         tagView(ch.title)
                                     }
+                                    if idx == current { progressBar((positionMs - ch.startMs) / max(1, end - ch.startMs)) }
                                 }
                                 .frame(width: 128, alignment: .leading)
                             }
                             .buttonStyle(.plain)
                             .id(idx)
-                            .accessibilityLabel("Chapter \(idx + 1), \(ch.title), \(clock(ch.startMs))")
+                            .accessibilityLabel("Chapter \(idx + 1), \(ch.title), \(clock(ch.startMs))\(watched ? ", watched" : "")")
                         }
                     }
                 }

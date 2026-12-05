@@ -145,8 +145,43 @@ final class TvPlaybackContinuityTests: XCTestCase {
         XCTAssertEqual(segs.map(\.from), [0, 0.06, 0.6])
         XCTAssertTrue(TvChapterNav.segments(Array(navChapters.prefix(1)), durationMs: 1_000_000).isEmpty)
         XCTAssertEqual(TvChapterNav.currentIndex(navChapters, positionMs: 60_000), 1)
-        XCTAssertTrue(TvChapterNav.isWatched(navChapters[1], furthestMs: 599_000, durationMs: 1_000_000))
-        XCTAssertFalse(TvChapterNav.isWatched(navChapters[1], furthestMs: 598_999, durationMs: 1_000_000))
+        XCTAssertTrue(TvChapterNav.isWatched(navChapters[1], furthestMs: 600_000, durationMs: 1_000_000))
+        XCTAssertFalse(TvChapterNav.isWatched(navChapters[1], furthestMs: 599_500, durationMs: 1_000_000))
+        XCTAssertFalse(
+            TvChapterNav.isWatched(TvPlayerChapter(title: "Cold open", startMs: 0, endMs: 500), furthestMs: 0, durationMs: 60_000),
+            "a 0.5 s chapter is not watched at position 0"
+        )
+    }
+
+    private let spacedChapters = [
+        TvPlayerChapter(title: "A", startMs: 0, endMs: 10_000),
+        TvPlayerChapter(title: "B", startMs: 20_000, endMs: 30_000)
+    ]
+
+    func testUncoveredTimeHasNoCurrentChapterAndStaysOnTheBar() {
+        XCTAssertEqual(TvChapterNav.currentIndex(spacedChapters, positionMs: 15_000), -1)
+        XCTAssertEqual(TvChapterNav.currentIndex(spacedChapters, positionMs: 30_000), 1, "the last chapter keeps its final instant")
+        XCTAssertEqual(TvChapterNav.currentIndex(spacedChapters, positionMs: 45_000), -1)
+        XCTAssertEqual(TvChapterNav.segments(spacedChapters, durationMs: 60_000).map(\.chapter), [0, -1, 1, -1])
+        XCTAssertEqual(TvChapterNav.shownIndex(spacedChapters, positionMs: 15_000), 1)
+        XCTAssertEqual(TvChapterNav.nowMode(spacedChapters, positionMs: 15_000), .upNext)
+        XCTAssertEqual(TvChapterNav.nowMode(spacedChapters, positionMs: 45_000), .ended)
+        XCTAssertEqual(TvChapterNav.snapTarget(spacedChapters, fromMs: 15_000, forward: false), 0)
+    }
+
+    func testNormalizeKeepsStoredEndsAndDropsDuplicatesAndStartsPastTheEnd() {
+        let out = TvPlaybackContinuity.normalizeChapters(
+            [
+                TvPlayerChapter(title: "B", startMs: 20_000, endMs: 30_000),
+                TvPlayerChapter(title: "A", startMs: 0, endMs: 10_000),
+                TvPlayerChapter(title: "A again", startMs: 0, endMs: nil),
+                TvPlayerChapter(title: "Overlong", startMs: 40_000, endMs: 90_000),
+                TvPlayerChapter(title: "At the end", startMs: 60_000, endMs: nil)
+            ],
+            durationMs: 60_000
+        )
+        XCTAssertEqual(out.map(\.title), ["A", "B", "Overlong"])
+        XCTAssertEqual(out.map(\.endMs), [10_000, 30_000, 60_000])
     }
 
     func testChapterSnapTargets() {

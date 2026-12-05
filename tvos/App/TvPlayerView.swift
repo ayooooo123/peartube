@@ -41,8 +41,8 @@ struct TvPlayerView: View {
         TvPlaybackContinuity.normalizeChapters(controller.chapters, durationMs: Double(controller.durationMs))
     }
 
-    /// With two or more chapters, Left/Right snap to chapter starts instead of stepping by time.
-    private var chapterSnaps: Bool { chapters.count >= 2 && controller.durationMs > 0 }
+    /// With two or more chapters, Down on the hidden HUD opens the chapter rail.
+    private var hasChapters: Bool { chapters.count >= 2 && controller.durationMs > 0 }
 
     private var isEpisode: Bool {
         session.mediaType.lowercased() == "series" || (session.season != nil && session.episode != nil)
@@ -100,10 +100,6 @@ struct TvPlayerView: View {
                             .padding(.horizontal, 26)
                             .padding(.vertical, 10)
                             .background(TvColor.pearl, in: Capsule())
-
-                        if chapterSnaps {
-                            chapterSnapPreview
-                        }
 
                         let dur = max(1, controller.durationMs)
                         TvSegmentedSeekBar(
@@ -375,6 +371,10 @@ struct TvPlayerView: View {
                 triggerQuickSeek(forward: true)
             case .left:
                 triggerQuickSeek(forward: false)
+            case .down where hasChapters:
+                // Design C: Down opens the chapter rail; ◀/▶ there moves chapter by chapter, Select plays.
+                commitQuickSeekNow()
+                showChapterRail = true
             case .down, .up:
                 commitQuickSeekNow()
                 hudVisible = true
@@ -525,28 +525,20 @@ struct TvPlayerView: View {
         onPlayNext()
     }
 
+    /// Hidden-HUD ◀/▶ is always the fine seek; chapter jumps live in the rail, which commits only on Select.
     private func triggerQuickSeek(forward: Bool) {
         let basePos = quickSeekVisible ? quickSeekTargetMs : controller.positionMs
-        let clamped: Int64
-        if chapterSnaps {
-            // Each press snaps to the next or previous chapter start; Play/Pause jumps, Menu cancels.
-            let snapped = TvChapterNav.snapTarget(chapters, fromMs: Double(basePos), forward: forward)
-            clamped = snapped.map { Int64($0) } ?? basePos
-        } else {
-            let step = TvClockLogic.seekStepMs(repeatCount: quickSeekTapCount)
-            let signedStep = forward ? step : -step
-            clamped = max(0, min(max(controller.durationMs, basePos), basePos + signedStep))
-        }
+        let step = TvClockLogic.seekStepMs(repeatCount: quickSeekTapCount)
+        let signedStep = forward ? step : -step
+        let clamped = max(0, min(max(controller.durationMs, basePos), basePos + signedStep))
         quickSeekTargetMs = clamped
         quickSeekDeltaMs = clamped - controller.positionMs
         quickSeekTapCount += 1
         quickSeekVisible = true
 
         quickSeekCommitTask?.cancel()
-        // A chapter snap waits longer so the viewer can read the preview and press again.
-        let commitDelayNs: UInt64 = chapterSnaps ? 2_500_000_000 : 280_000_000
         quickSeekCommitTask = Task {
-            try? await Task.sleep(nanoseconds: commitDelayNs)
+            try? await Task.sleep(nanoseconds: 280_000_000)
             if !Task.isCancelled {
                 commitQuickSeekNow()
             }
@@ -569,35 +561,6 @@ struct TvPlayerView: View {
             try? await Task.sleep(nanoseconds: 4_500_000_000)
             if !Task.isCancelled && controller.isPlaying && !showInfoSheet && !showChapterRail {
                 hudVisible = false
-            }
-        }
-    }
-
-    /// Chapter, length, and distance from the current position for a pending chapter-snap target.
-    @ViewBuilder
-    private var chapterSnapPreview: some View {
-        let idx = TvChapterNav.currentIndex(chapters, positionMs: Double(quickSeekTargetMs))
-        if idx >= 0 {
-            let ch = chapters[idx]
-            let lenMin = max(1, Int((TvChapterNav.endMs(ch, durationMs: Double(controller.durationMs)) - ch.startMs) / 60_000))
-            let delta = quickSeekTargetMs - controller.positionMs
-            let whereText = delta >= 0
-                ? "\(TvClockLogic.formatClock(delta)) ahead of where you were"
-                : "\(TvClockLogic.formatClock(-delta)) before where you were"
-            VStack(spacing: 6) {
-                Text("Chapter \(idx + 1) · \(ch.title)")
-                    .font(.system(size: 30, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text("\(lenMin) min · \(whereText)")
-                    .font(.system(size: 22, weight: .medium))
-                    .foregroundStyle(TvColor.dim)
-                Text("\(TvClockLogic.formatClock(quickSeekTargetMs)) · was \(TvClockLogic.formatClock(controller.positionMs))")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(TvColor.pearl)
-                Text("◀▶ Chapter    Play/Pause Jump    Menu Cancel")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(TvColor.dim)
             }
         }
     }
@@ -834,11 +797,13 @@ private struct TvAVPlayerLayerView: UIViewRepresentable {
     }
 }
 
-/// Seek track cut into chapter segments, with an optional pending target for the chapter-snap scrub.
+/// Seek track cut into chapter segments, with an optional pending fine-seek target and a lit chapter segment
+/// (the chapter focused in the rail).
 private struct TvSegmentedSeekBar: View {
     let fraction: Double
     let pendingFraction: Double?
-    let segments: [(from: Double, to: Double)]
+    let segments: [(from: Double, to: Double, chapter: Int)]
+    var highlight: Int? = nil
 
     var body: some View {
         GeometryReader { geo in
@@ -859,6 +824,12 @@ private struct TvSegmentedSeekBar: View {
                         .fill(Color.black)
                         .frame(width: 4, height: geo.size.height + 2)
                         .position(x: w * seg.from, y: geo.size.height / 2)
+                }
+                if let lit = segments.first(where: { $0.chapter >= 0 && $0.chapter == highlight }) {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .strokeBorder(TvColor.pearl, lineWidth: 3)
+                        .frame(width: max(8, w * (lit.to - lit.from)), height: geo.size.height + 12)
+                        .position(x: w * (lit.from + lit.to) / 2, y: geo.size.height / 2)
                 }
                 if let pending = pendingFraction.map({ min(1, max(0, $0)) }) {
                     Circle()
@@ -883,13 +854,24 @@ private struct TvChapterRailOverlay: View {
     @FocusState private var focused: Int?
 
     var body: some View {
-        let current = max(0, TvChapterNav.currentIndex(chapters, positionMs: positionMs))
-        let shown = focused ?? current
+        // `current` is the live chapter (-1 in uncovered time); focus starts on the one a Now card would name.
+        let current = TvChapterNav.currentIndex(chapters, positionMs: positionMs)
+        let initial = max(0, TvChapterNav.shownIndex(chapters, positionMs: positionMs))
+        let shown = focused ?? initial
         VStack(alignment: .leading, spacing: 22) {
             Spacer()
             if chapters.indices.contains(shown) {
                 header(shown)
             }
+            // The rail covers the HUD transport bar, so it carries its own: the focused chapter's segment is lit.
+            TvSegmentedSeekBar(
+                fraction: durationMs > 0 ? positionMs / durationMs : 0,
+                pendingFraction: nil,
+                segments: TvChapterNav.segments(chapters, durationMs: durationMs),
+                highlight: shown
+            )
+            .frame(height: 8)
+            .padding(.horizontal, 80)
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 28) {
@@ -904,8 +886,8 @@ private struct TvChapterRailOverlay: View {
                     .padding(.horizontal, 80)
                 }
                 .onAppear {
-                    proxy.scrollTo(current, anchor: .center)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { focused = current }
+                    proxy.scrollTo(initial, anchor: .center)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { focused = initial }
                 }
             }
             .focusSection()
@@ -954,13 +936,24 @@ private struct TvChapterRailOverlay: View {
     }
 
     private func card(_ idx: Int, _ ch: TvPlayerChapter, isCurrent: Bool, isFocused: Bool) -> some View {
-        let watched = TvChapterNav.isWatched(ch, furthestMs: furthestMs, durationMs: durationMs)
+        let watched = !isCurrent && TvChapterNav.isWatched(ch, furthestMs: furthestMs, durationMs: durationMs)
+        let end = TvChapterNav.endMs(ch, durationMs: durationMs)
         return VStack(alignment: .leading, spacing: 10) {
-            ZStack {
+            ZStack(alignment: .topTrailing) {
                 (isCurrent ? TvColor.brand.opacity(0.35) : TvColor.surface)
                 Text("\(idx + 1)")
                     .font(.system(size: 44, weight: .heavy, design: .rounded))
                     .foregroundStyle(TvColor.pearl)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if watched {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(8)
+                        .background(Color.black.opacity(0.7), in: Circle())
+                        .padding(10)
+                        .accessibilityLabel("Watched")
+                }
             }
             .frame(width: 320, height: 180)
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -968,13 +961,13 @@ private struct TvChapterRailOverlay: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(isFocused ? TvColor.pearl : .clear, lineWidth: 6)
             )
-            .opacity(watched && !isCurrent ? 0.6 : 1)
+            .opacity(watched ? 0.6 : 1)
             Text(ch.title)
                 .font(.system(size: 22, weight: .semibold))
                 .foregroundStyle(.white)
                 .lineLimit(1)
                 .frame(width: 320, alignment: .leading)
-            Text(isCurrent ? "Playing" : TvClockLogic.formatClock(Int64(ch.startMs)))
+            Text(isCurrent ? "Playing · \(TvClockLogic.formatClock(Int64(max(0, end - positionMs)))) left" : TvClockLogic.formatClock(Int64(ch.startMs)))
                 .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(isCurrent ? TvColor.pearl : TvColor.dim)
         }

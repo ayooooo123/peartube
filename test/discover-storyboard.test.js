@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import b4a from 'b4a'
 import { createDiscover } from '../src/discover.js'
+import { createApi } from '../src/http.js'
+import { createPeerCommands } from '../src/peer-commands.js'
 // Dynamic import: on a base without the module, the tests fail by assertion instead of at load.
 const storyboards = await import('../src/discover-storyboard.js').catch(() => ({}))
 
@@ -140,10 +142,17 @@ test('YouTube watch returns a storyboard whose sheets route through private disc
   )
 })
 
-test('ubit-first YouTube watch still attaches the InnerTube storyboard', async (t) => {
+test('ubit-first YouTube watch replies at once; a storyboardOnly follow-up brings the frames', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-sb-ubit-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const calls = []
+  const youtube = fakeYoutube(calls)
+  let playerDelayMs = 3000
+  const fetchBytes = async (url, opts) => {
+    if (url.includes('/youtubei/v1/player'))
+      await new Promise((resolve) => setTimeout(resolve, playerDelayMs))
+    return youtube(url, opts)
+  }
   const ubitInfo = async (url) => ({
     id: 'AbCdEfGh123',
     site: 'youtube',
@@ -162,14 +171,88 @@ test('ubit-first YouTube watch still attaches the InnerTube storyboard', async (
       }
     ]
   })
-  const discover = createDiscover({
-    storage: dir,
-    fetchBytes: fakeYoutube(calls),
-    ubitInfo,
-    allowPrivateUrls: false
-  })
-  const yt = await discover.watch({ url: 'https://www.youtube.com/watch?v=AbCdEfGh123' })
+  const discover = createDiscover({ storage: dir, fetchBytes, ubitInfo, allowPrivateUrls: false })
+  const url = 'https://www.youtube.com/watch?v=AbCdEfGh123'
+  const started = Date.now()
+  const yt = await discover.watch({ url })
+  const waited = Date.now() - started
   assert.equal(yt.title, 'Chaptered Video')
-  assert.ok(yt.storyboard, 'ubit reply gains the storyboard from the parallel player fetch')
-  assert.equal(yt.storyboard.width, 160)
+  assert.ok(waited < 500, `watch reply must not wait for the storyboard (waited ${waited} ms)`)
+  assert.equal(
+    calls.filter((c) => c.includes('/youtubei/v1/player')).length,
+    0,
+    'the watch itself makes no optional InnerTube request'
+  )
+  playerDelayMs = 0
+  const late = await discover.watch({ url, storyboardOnly: true })
+  assert.equal(late.storyboard?.width, 160, 'the follow-up returns the storyboard')
+  assert.equal(late.title, undefined, 'the follow-up is not a second watch')
+})
+
+function chapteredDiscover(t, calls) {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-sb-privacy-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return createDiscover({ storage: dir, fetchBytes: fakeYoutube(calls), allowPrivateUrls: true })
+}
+
+const sheetCalls = (calls) => calls.filter((c) => c.includes('/sb/')).length
+const playerCalls = (calls) => calls.filter((c) => c.includes('/youtubei/v1/player')).length
+
+test('HTTP: storyboard egress is checked against the privacy modes at request time', async (t) => {
+  const calls = []
+  let blocked = false
+  const discover = chapteredDiscover(t, calls)
+  const srv = createApi({
+    node: null,
+    discover,
+    p2pOnlyMetadata: () => blocked,
+    fallbackStatus: { peers: 0 }
+  })
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => srv.close(resolve)))
+  const base = `http://127.0.0.1:${srv.address().port}`
+  const url = 'https://www.youtube.com/watch?v=AbCdEfGh123'
+  const post = (body) =>
+    fetch(`${base}/v1/discover/watch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then((r) => r.json())
+  const yt = await post({ url })
+  const sheet = yt.storyboard.sheets[0]
+  blocked = true
+  const players = playerCalls(calls)
+  const refused = await fetch(`${base}${sheet}`)
+  assert.equal(refused.status, 204, 'a sheet is refused once a privacy mode is on')
+  assert.equal(sheetCalls(calls), 0, 'no sheet request leaves the relay')
+  assert.deepEqual(await post({ url, storyboardOnly: true }), { storyboard: null })
+  assert.equal(playerCalls(calls), players, 'no player lookup leaves the relay')
+  blocked = false
+  const allowed = await fetch(`${base}${sheet}`)
+  assert.equal(allowed.status, 200, 'the sheet loads again once the mode is off')
+  assert.equal(sheetCalls(calls), 1)
+})
+
+test('IPC: storyboard egress is checked against the privacy modes at request time', async (t) => {
+  const calls = []
+  const state = { node: null, discover: chapteredDiscover(t, calls), p2pOnlyMetadata: () => false }
+  const commands = createPeerCommands(() => state)
+  const url = 'https://www.youtube.com/watch?v=AbCdEfGh123'
+  const yt = await commands.dispatchControl('discover.watch', { url })
+  const id = yt.storyboard.sheets[0].split('/').pop()
+  state.node = { privateRouting: true }
+  const players = playerCalls(calls)
+  const refused = await commands.getArt({ kind: 'discover-thumb', id })
+  assert.equal(refused.found, false, 'private routing refuses the sheet')
+  assert.equal(sheetCalls(calls), 0, 'no sheet request leaves the device')
+  assert.deepEqual(
+    await commands.dispatchControl('discover.watch', { url, storyboardOnly: true }),
+    {
+      storyboard: null
+    }
+  )
+  assert.equal(playerCalls(calls), players, 'no player lookup leaves the device')
+  state.node = null
+  const allowed = await commands.getArt({ kind: 'discover-thumb', id })
+  assert.equal(allowed.found, true, 'the sheet loads again once private routing is off')
 })

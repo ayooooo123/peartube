@@ -475,6 +475,7 @@ final class AppModel: ObservableObject {
         genreEnrichmentInFlight = []
         genreEnrichmentAttempted = []
         becauseYouWatchedTask?.cancel()
+        furthestPositions = [:]
         if vault.configured {
             storage?.remove("recent-watches.json")
         }
@@ -2526,6 +2527,14 @@ final class AppModel: ObservableObject {
             upsertRecentWatch(recentItem, forcePersist: true)
             let sf2 = soundfontPresent ? storage?.soundfont.path : nil
             player.open(entry, at: Double(resumeMs), soundfont: sf2)
+            if resolved.storyboard == nil, sourceName.lowercased() == "youtube", !webpageUrl.isEmpty {
+                let key = entry.key
+                Task { [weak self] in
+                    guard let found = try? await api.discoverStoryboard(url: webpageUrl) else { return }
+                    guard let self, self.player.entry?.key == key, self.activeDiscoverStoryboard == nil else { return }
+                    self.activeDiscoverStoryboard = found
+                }
+            }
             showSettings = false
         } catch {
             if let expectedToken, Task.isCancelled || self.videoQueuePlayToken != expectedToken { return }
@@ -4600,6 +4609,11 @@ final class AppModel: ObservableObject {
 
         storage.remove("watch-history.json")
         storage.remove("recent-watches.json")
+        // Furthest positions never sync, so the account store has no record for them. With a vault they live in
+        // memory only (as on Android TV); fold the plaintext records in before the file goes.
+        for (key, record) in storage.load("furthest-positions.json", fallback: [String: FurthestPosition]()) {
+            furthestPositions = ChapterNav.recordFurthest(furthestPositions, key: key, positionMs: record.ms, now: record.updatedAt)
+        }
         storage.remove("furthest-positions.json")
         storage.remove("visited-shelves.json")
         storage.remove("music-state.json")

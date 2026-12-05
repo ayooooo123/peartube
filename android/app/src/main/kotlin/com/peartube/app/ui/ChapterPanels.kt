@@ -49,7 +49,10 @@ import com.peartube.app.ChapterFrame
 import com.peartube.app.ChapterFrameSource
 import com.peartube.app.chapterEndMs
 import com.peartube.app.chapterTag
+import com.peartube.app.ChapterNowMode
+import com.peartube.app.chapterNowMode
 import com.peartube.app.currentChapterIndex
+import com.peartube.app.shownChapterIndex
 import com.peartube.app.isChapterWatched
 import com.peartube.app.player.Chapter
 import com.peartube.app.resolveLoopbackThumbUrl
@@ -72,15 +75,19 @@ internal fun PhoneChapterNav(
     onSeek: (Long) -> Unit,
 ) {
     if (chapters.size < 2) return
-    val idx = currentChapterIndex(chapters, positionMs).coerceAtLeast(0)
+    // The Now card names the current chapter, else the next to start, else the last; it never claims a
+    // chapter the position is not in. Filmstrip and sheet highlight only a chapter the position is in.
+    val idx = shownChapterIndex(chapters, positionMs)
+    val live = currentChapterIndex(chapters, positionMs)
+    val mode = chapterNowMode(chapters, positionMs)
     var sheetOpen by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("CHAPTERS", color = Dim, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-        ChapterNowCard(chapters, idx, positionMs, durationMs, frameSource, apiUrl, onSeek)
-        ChapterFilmstrip(chapters, idx, positionMs, durationMs, furthestMs, frameSource, apiUrl, onSeek) { sheetOpen = true }
+        ChapterNowCard(chapters, idx, mode, positionMs, durationMs, frameSource, apiUrl, onSeek)
+        ChapterFilmstrip(chapters, idx, live, positionMs, durationMs, furthestMs, frameSource, apiUrl, onSeek) { sheetOpen = true }
     }
     if (sheetOpen) {
-        ChapterListSheet(chapters, idx, positionMs, durationMs, furthestMs, frameSource, apiUrl, onSeek) { sheetOpen = false }
+        ChapterListSheet(chapters, idx, live, positionMs, durationMs, furthestMs, frameSource, apiUrl, onSeek) { sheetOpen = false }
     }
 }
 
@@ -96,6 +103,7 @@ private fun chapterProgress(chapter: Chapter, positionMs: Long, durationMs: Long
 private fun ChapterNowCard(
     chapters: List<Chapter>,
     idx: Int,
+    mode: ChapterNowMode,
     positionMs: Long,
     durationMs: Long?,
     frameSource: ChapterFrameSource,
@@ -121,7 +129,7 @@ private fun ChapterNowCard(
         ChapterFrameTile(cur, idx, frameSource.frameFor(cur, durationMs), apiUrl, watched = false, Modifier.width(104.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-                "NOW · ${idx + 1} of ${chapters.size}",
+                "${if (mode == ChapterNowMode.NOW) "NOW" else if (mode == ChapterNowMode.UP_NEXT) "UP NEXT" else "ENDED"} · ${idx + 1} of ${chapters.size}",
                 color = PearlInk,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
@@ -129,7 +137,16 @@ private fun ChapterNowCard(
             )
             ChapterTitle(cur, idx)
             ChapterProgressLine(chapterProgress(cur, positionMs, durationMs))
-            Text("${clock(leftMs)} left · ends $endsAt", color = Dim, fontSize = 11.sp, maxLines = 1)
+            Text(
+                when (mode) {
+                    ChapterNowMode.NOW -> "${clock(leftMs)} left · ends $endsAt"
+                    ChapterNowMode.UP_NEXT -> "Starts in ${clock((cur.startMs - positionMs).coerceAtLeast(0L))}"
+                    ChapterNowMode.ENDED -> "Ended"
+                },
+                color = Dim,
+                fontSize = 11.sp,
+                maxLines = 1,
+            )
         }
         if (next != null) {
             Column(
@@ -151,6 +168,7 @@ private fun ChapterNowCard(
 private fun ChapterFilmstrip(
     chapters: List<Chapter>,
     idx: Int,
+    live: Int,
     positionMs: Long,
     durationMs: Long?,
     furthestMs: Long,
@@ -163,7 +181,7 @@ private fun ChapterFilmstrip(
     LaunchedEffect(idx) { listState.animateScrollToItem((idx - 1).coerceAtLeast(0)) }
     LazyRow(state = listState, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         itemsIndexed(chapters) { i, ch ->
-            val current = i == idx
+            val current = i == live
             val watched = !current && isChapterWatched(ch, furthestMs, durationMs)
             Column(
                 Modifier
@@ -198,6 +216,7 @@ private fun ChapterFilmstrip(
 private fun ChapterListSheet(
     chapters: List<Chapter>,
     idx: Int,
+    live: Int,
     positionMs: Long,
     durationMs: Long?,
     furthestMs: Long,
@@ -238,7 +257,7 @@ private fun ChapterListSheet(
             }
             itemsIndexed(chapters) { i, ch ->
                 if (fold && i < watchedLead) return@itemsIndexed
-                val current = i == idx
+                val current = i == live
                 val watched = !current && isChapterWatched(ch, furthestMs, durationMs)
                 val len = chapterEndMs(ch, durationMs) - ch.startMs
                 Row(

@@ -8256,6 +8256,20 @@ class AppModel(private val app: Application) {
             startPositionMs = startMs.takeIf { it > 0L },
             externalPlayback = session,
         )
+        if (watch.wantsStoryboardFollowUp) fetchStoryboardLater(watch.webpageUrl)
+    }
+
+    /** Asks the relay for chapter frames after playback has started, then adds them to the live session. */
+    private fun fetchStoryboardLater(url: String) {
+        scope.launch(Dispatchers.IO) {
+            val sb = loopbackApi.discoverStoryboard(url).getOrNull() ?: return@launch
+            withContext(Dispatchers.Main) {
+                val cur = activeExternalPlayback.value
+                if (cur != null && cur.discoverUrl == url && cur.discoverStoryboard == null) {
+                    activeExternalPlayback.value = cur.copy(discoverStoryboard = sb)
+                }
+            }
+        }
     }
 
     fun castExternalVideoStream(
@@ -9359,7 +9373,7 @@ class AppModel(private val app: Application) {
         }
         val watchObj = JSONObject().apply {
             for ((k, prog) in watchHistory.value) {
-                put(k, prog.json())
+                put(k, prog.accountJson())
             }
         }
         val ms = musicState.value

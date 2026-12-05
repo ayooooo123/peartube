@@ -8,8 +8,8 @@ import com.peartube.app.player.Chapter
  * with `endMs` filled except perhaps on the last one.
  */
 
-/** A seek bar segment as fractions of the whole duration. */
-data class ChapterSegment(val from: Float, val to: Float)
+/** A seek bar span as fractions of the whole duration; [chapter] is its chapter index, or -1 for uncovered time. */
+data class ChapterSegment(val from: Float, val to: Float, val chapter: Int = -1)
 
 /** One storyboard cell: the sheet path, its grid cell, and the pixel crop inside the sheet. */
 data class ChapterFrame(
@@ -36,37 +36,69 @@ class StoryboardFrameSource(private val storyboard: VideoStoryboard?) : ChapterF
         storyboardFrame(storyboard, chapterFrameTimeMs(chapter, durationMs))
 }
 
-/** Watched marks allow one second of slack: playback often stops just short of the true end. */
-const val CHAPTER_WATCHED_SLACK_MS = 1_000L
-
 fun chapterEndMs(chapter: Chapter, durationMs: Long?): Long =
     chapter.endMs ?: durationMs?.takeIf { it > chapter.startMs } ?: chapter.startMs
 
+/**
+ * The seek bar split at chapter bounds: each chapter's span, plus a span ([ChapterSegment.chapter] -1) for
+ * uncovered time before, between, or after chapters. The spans cover the whole bar, so a cut at each
+ * [ChapterSegment.from] after the first marks every bound and no part of the timeline goes undrawn.
+ */
 fun chapterSegments(chapters: List<Chapter>, durationMs: Long?): List<ChapterSegment> {
     val dur = durationMs?.takeIf { it > 0L } ?: return emptyList()
     if (chapters.size < 2) return emptyList()
-    return chapters.map { ch ->
-        ChapterSegment(
-            from = (ch.startMs.toFloat() / dur).coerceIn(0f, 1f),
-            to = (chapterEndMs(ch, dur).toFloat() / dur).coerceIn(0f, 1f),
-        )
-    }
-}
-
-/** Index of the chapter that holds [positionMs], or -1 before the first chapter. */
-fun currentChapterIndex(chapters: List<Chapter>, positionMs: Long): Int {
-    var idx = -1
+    val out = ArrayList<ChapterSegment>(chapters.size + 2)
+    var at = 0L
     for ((i, ch) in chapters.withIndex()) {
-        if (ch.startMs > positionMs) break
-        idx = i
+        if (ch.startMs > at) out += ChapterSegment(at.toFloat() / dur, ch.startMs.toFloat() / dur, -1)
+        val end = chapterEndMs(ch, dur).coerceAtMost(dur)
+        out += ChapterSegment(ch.startMs.toFloat() / dur, end.toFloat() / dur, i)
+        at = end
     }
-    return idx
+    if (at < dur) out += ChapterSegment(at.toFloat() / dur, 1f, -1)
+    return out
 }
 
-/** Watched means the furthest position ever reached (never the resume point) is at the chapter end. */
+/**
+ * Index of the chapter that holds [positionMs] (start inclusive, end exclusive), or -1 before the first
+ * chapter, in uncovered time between chapters, and after the last. An open last chapter (no end yet) runs
+ * on; the last chapter keeps its final instant, so a finished title still shows it.
+ */
+fun currentChapterIndex(chapters: List<Chapter>, positionMs: Long): Int {
+    for ((i, ch) in chapters.withIndex()) {
+        val end = ch.endMs ?: Long.MAX_VALUE
+        if (positionMs >= ch.startMs && (positionMs < end || (i == chapters.lastIndex && positionMs == end))) return i
+    }
+    return -1
+}
+
+/** The chapter a Now card names: the current one, else the next to start, else the last. -1 only when empty. */
+fun shownChapterIndex(chapters: List<Chapter>, positionMs: Long): Int {
+    val idx = currentChapterIndex(chapters, positionMs)
+    if (idx >= 0 || chapters.isEmpty()) return idx
+    val next = chapters.indexOfFirst { it.startMs > positionMs }
+    return if (next >= 0) next else chapters.lastIndex
+}
+
+/** What a Now card says about the chapter that [shownChapterIndex] picked. */
+enum class ChapterNowMode { NOW, UP_NEXT, ENDED }
+
+fun chapterNowMode(chapters: List<Chapter>, positionMs: Long): ChapterNowMode {
+    val shown = shownChapterIndex(chapters, positionMs)
+    return when {
+        shown >= 0 && currentChapterIndex(chapters, positionMs) == shown -> ChapterNowMode.NOW
+        shown >= 0 && chapters[shown].startMs > positionMs -> ChapterNowMode.UP_NEXT
+        else -> ChapterNowMode.ENDED
+    }
+}
+
+/**
+ * Watched means the furthest position ever reached (never the resume point) is at or past the chapter end.
+ * The end is always after the start, so a chapter never entered is never watched.
+ */
 fun isChapterWatched(chapter: Chapter, furthestMs: Long, durationMs: Long?): Boolean {
     val end = chapterEndMs(chapter, durationMs)
-    return end > chapter.startMs && furthestMs >= end - CHAPTER_WATCHED_SLACK_MS
+    return end > chapter.startMs && furthestMs >= end
 }
 
 /** A frame a little into the chapter skips the fade at its first second. */
@@ -99,7 +131,7 @@ fun chapterSnapTarget(chapters: List<Chapter>, fromMs: Long, forward: Boolean): 
     return if (forward) {
         chapters.firstOrNull { it.startMs > fromMs }?.startMs
     } else {
-        val idx = currentChapterIndex(chapters, fromMs)
+        val idx = chapters.indexOfLast { it.startMs <= fromMs }
         when {
             idx < 0 -> null
             fromMs - chapters[idx].startMs > CHAPTER_SNAP_BACK_GRACE_MS -> chapters[idx].startMs

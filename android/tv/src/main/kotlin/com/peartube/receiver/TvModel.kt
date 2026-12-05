@@ -595,6 +595,31 @@ object TvStateLogic {
 
     fun nextPlaybackSessionId(): Long = playbackSessionCounter.getAndIncrement()
 
+    /** What Back does in the player, first match wins. A pending chapter-snap scrub cancels before anything else. */
+    enum class PlayerBack { CancelScrub, CancelUpNext, CloseSheet, DismissSkip, HideHud, Stop }
+
+    fun playerBackAction(
+        scrubPending: Boolean,
+        upNextCountdown: Boolean,
+        sheetOpen: Boolean,
+        skipPromptWithHudHidden: Boolean,
+        hudVisibleWhilePlaying: Boolean,
+    ): PlayerBack = when {
+        scrubPending -> PlayerBack.CancelScrub
+        upNextCountdown -> PlayerBack.CancelUpNext
+        sheetOpen -> PlayerBack.CloseSheet
+        skipPromptWithHudHidden -> PlayerBack.DismissSkip
+        hudVisibleWhilePlaying -> PlayerBack.HideHud
+        else -> PlayerBack.Stop
+    }
+
+    /**
+     * The chapter furthest-position key: `ext:<url>` for a Discover title (stable across quality switches,
+     * which change the synthetic entry key), else the library entry key.
+     */
+    fun chapterFurthestKey(entryKey: String?, discoverUrl: String?): String? =
+        discoverUrl?.takeIf { it.isNotBlank() }?.let { "ext:$it" } ?: entryKey?.takeIf { it.isNotBlank() }
+
     fun nextQueueItemId(): String = "vq-${queueItemCounter.getAndIncrement()}"
 
     fun sortLibraryEpisodes(tile: LibraryTile, startSeason: Int? = null): List<Entry> {
@@ -1490,6 +1515,7 @@ class TvModel(
     companion object {
         private val EPISODE_CODE_RE = Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE)
         private val WHITESPACE_RE = Regex("\\s+")
+        private const val CHAPTER_FURTHEST_MAX = 500
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -1519,6 +1545,16 @@ class TvModel(
 
     private val _watchHistory = MutableStateFlow(loadLocalWatchHistory())
     val watchHistory: StateFlow<Map<String, WatchProgress>> = _watchHistory.asStateFlow()
+
+    /**
+     * The furthest position reached per title (library entry key, or `ext:<url>` for Discover), for
+     * chapter watched marks. Device-local: it never enters account sync, and it follows the watch-history
+     * file rules (no plaintext file once a vault is configured; cleared with watch history).
+     */
+    private val chapterFurthestFile = File(castDir, "chapter-furthest.json")
+    private val _chapterFurthest = MutableStateFlow(loadChapterFurthest())
+    val chapterFurthest: StateFlow<Map<String, Long>> = _chapterFurthest.asStateFlow()
+    private var chapterFurthestDirty = false
 
     private val _recentlyWatched = MutableStateFlow(loadRecentlyWatched())
     val recentlyWatched: StateFlow<List<TvRecentWatchItem>> = _recentlyWatched.asStateFlow()
@@ -2780,6 +2816,21 @@ class TvModel(
             external = session,
         )
         syncStreamingFlag()
+        if (watch.wantsStoryboardFollowUp) fetchStoryboardLater(watch.webpageUrl)
+    }
+
+    /** Asks the relay for chapter frames after playback has started, then adds them to the live session. */
+    private fun fetchStoryboardLater(url: String) {
+        scope.launch(Dispatchers.IO) {
+            val sb = loopbackApi.discoverStoryboard(url).getOrNull() ?: return@launch
+            withContext(Dispatchers.Main) {
+                val cur = _activePlayback.value
+                val ext = cur?.external
+                if (ext != null && ext.discoverUrl == url && ext.discoverStoryboard == null) {
+                    _activePlayback.value = cur.copy(external = ext.copy(discoverStoryboard = sb))
+                }
+            }
+        }
     }
 
     fun saveExternalVideo(url: String, title: String, audioOnly: Boolean = false) {
@@ -4851,6 +4902,8 @@ class TvModel(
     fun clearRecentWatchHistory() {
         _recentlyWatched.value = emptyList()
         saveRecentlyWatched(emptyList())
+        _chapterFurthest.value = emptyMap()
+        scope.launch(diskIo) { runCatching { chapterFurthestFile.delete() } }
         _notice.value = "Watch history cleared"
     }
 
@@ -5021,7 +5074,7 @@ class TvModel(
                 runCatching {
                     worker.accountPut(
                         "watch:${entry.key}",
-                        prog.json().put("key", entry.key),
+                        prog.accountJson().put("key", entry.key),
                     )
                 }
             }
@@ -6027,7 +6080,7 @@ class TvModel(
             }
             for ((key, prog) in localWatch) {
                 runCatching {
-                    worker.accountPut("watch:$key", prog.json().put("key", key))
+                    worker.accountPut("watch:$key", prog.accountJson().put("key", key))
                 }
             }
         }
@@ -6343,6 +6396,7 @@ class TvModel(
             runCatching {
                 snapshot.withoutMnemonic().forDisk(true).save(castDir)
                 if (watchHistoryFile.exists()) watchHistoryFile.delete()
+                if (chapterFurthestFile.exists()) chapterFurthestFile.delete()
             }
         }
     }
@@ -6384,4 +6438,42 @@ class TvModel(
             }
         }
     }
+
+    /** Raises the furthest position for [key]; called on every player tick, apart from the timed resume writes. */
+    fun recordChapterFurthest(key: String, positionMs: Long) {
+        if (key.isBlank() || positionMs <= (_chapterFurthest.value[key] ?: 0L)) return
+        val next = LinkedHashMap(_chapterFurthest.value).apply {
+            remove(key)
+            put(key, positionMs)
+            while (size > CHAPTER_FURTHEST_MAX) remove(keys.first())
+        }
+        _chapterFurthest.value = next
+        chapterFurthestDirty = true
+    }
+
+    /** Writes the furthest positions to disk, only while no vault is configured (like watch history). */
+    fun persistChapterFurthest() {
+        if (!chapterFurthestDirty || _vaultStatus.value.configured) return
+        chapterFurthestDirty = false
+        val snapshot = _chapterFurthest.value
+        scope.launch(diskIo) {
+            runCatching {
+                castDir.mkdirs()
+                val out = JSONObject()
+                for ((k, v) in snapshot) out.put(k, v)
+                val tmp = File(castDir, "chapter-furthest.json.tmp")
+                tmp.writeText(out.toString())
+                if (!tmp.renameTo(chapterFurthestFile)) {
+                    chapterFurthestFile.writeText(out.toString())
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
+    private fun loadChapterFurthest(): Map<String, Long> = runCatching {
+        if (!chapterFurthestFile.isFile) return@runCatching emptyMap()
+        val obj = JSONObject(chapterFurthestFile.readText())
+        buildMap { obj.keys().forEach { k -> obj.optLong(k).takeIf { it > 0L }?.let { put(k, it) } } }
+    }.getOrDefault(emptyMap())
 }

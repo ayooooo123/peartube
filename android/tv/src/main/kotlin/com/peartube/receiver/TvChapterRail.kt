@@ -33,6 +33,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -52,8 +54,10 @@ import com.peartube.app.ChapterFrame
 import com.peartube.app.ChapterFrameSource
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.chapterEndMs
+import com.peartube.app.chapterSegments
 import com.peartube.app.chapterTag
 import com.peartube.app.currentChapterIndex
+import com.peartube.app.shownChapterIndex
 import com.peartube.app.isChapterWatched
 import com.peartube.app.player.Chapter
 import com.peartube.app.resolveLoopbackThumbUrl
@@ -71,11 +75,15 @@ internal fun TvChapterRail(
     onSeek: (Long) -> Unit,
     onClose: () -> Unit,
 ) {
-    val current = currentChapterIndex(chapters, positionMs).coerceAtLeast(0)
-    var focusedIdx by remember { mutableIntStateOf(current) }
+    // `current` is the chapter the position is in (-1 in uncovered time); focus starts on the one a Now
+    // card would name, so the rail never opens on a chapter that has not started as if it were playing.
+    val current = currentChapterIndex(chapters, positionMs)
+    val initial = shownChapterIndex(chapters, positionMs).coerceAtLeast(0)
+    var focusedIdx by remember { mutableIntStateOf(initial) }
     val requesters = remember(chapters.size) { List(chapters.size) { FocusRequester() } }
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = (current - 1).coerceAtLeast(0))
-    LaunchedEffect(Unit) { runCatching { requesters[current].requestFocus() } }
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = (initial - 1).coerceAtLeast(0))
+    LaunchedEffect(Unit) { runCatching { requesters[initial].requestFocus() } }
+    val segments = remember(chapters, durationMs) { chapterSegments(chapters, durationMs) }
     val clockState = LocalTvClock.current
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Box(
@@ -108,6 +116,28 @@ internal fun TvChapterRail(
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("${focusedIdx + 1}", color = TvPearlInk, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clip(RoundedCornerShape(50)).background(TvPearl).padding(horizontal = 10.dp, vertical = 2.dp))
                     Text(header, color = TvInk, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                // The transport bar above the rail: the focused chapter's segment lights up as focus moves.
+                if (segments.isNotEmpty()) {
+                    val playedFrac = durationMs?.takeIf { it > 0L }?.let { (positionMs.toFloat() / it).coerceIn(0f, 1f) } ?: 0f
+                    Canvas(Modifier.fillMaxWidth().height(14.dp)) {
+                        val h = 6.dp.toPx()
+                        val lift = 3.dp.toPx()
+                        val y = (size.height - h) / 2f
+                        val half = 1.5.dp.toPx()
+                        val playedX = size.width * playedFrac
+                        segments.forEachIndexed { i, seg ->
+                            val from = seg.from * size.width + if (i > 0) half else 0f
+                            val to = seg.to * size.width - if (i < segments.lastIndex) half else 0f
+                            if (to <= from) return@forEachIndexed
+                            val lit = seg.chapter >= 0 && seg.chapter == focusedIdx
+                            val top = if (lit) y - lift else y
+                            val height = if (lit) h + 2 * lift else h
+                            drawRect(if (lit) TvPearl else TvWhite.copy(alpha = 0.24f), Offset(from, top), Size(to - from, height))
+                            val played = minOf(to, playedX)
+                            if (played > from) drawRect(if (lit) TvBrand else TvBrand.copy(alpha = 0.85f), Offset(from, top), Size(played - from, height))
+                        }
+                    }
                 }
                 LazyRow(
                     state = listState,

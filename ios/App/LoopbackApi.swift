@@ -1727,6 +1727,15 @@ struct LoopbackApi {
         return try await postJSON("v1/discover/browse", body: payload, timeout: 45)
     }
 
+    /// Chapter frames for a YouTube title, fetched after the watch reply so playback never waits for them.
+    /// The relay answers `{storyboard: null}` while a privacy mode blocks clearnet metadata.
+    func discoverStoryboard(url: String) async throws -> DiscoverStoryboard? {
+        let payload: [String: Any] = ["url": url, "storyboardOnly": true]
+        let data = try await requestRaw(method: "POST", path: "v1/discover/watch", body: payload, timeout: 20)
+        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return DiscoverStoryboard(json: obj?["storyboard"] as? [String: Any])
+    }
+
     func watchDiscover(
         url: String,
         source: String,

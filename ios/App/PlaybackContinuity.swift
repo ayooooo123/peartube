@@ -50,27 +50,24 @@ enum PlaybackContinuity {
             }
         guard !sorted.isEmpty else { return [] }
 
+        // Bounds rule shared with Android and web: one chapter per start, starts inside the video, a stored
+        // end is kept but capped at the next start and the duration, and an empty span is dropped.
         let validDuration = (durationMs.isFinite && durationMs > 0) ? durationMs : 0
+        var seen = Set<Double>()
+        let starts = sorted.filter { ch in
+            guard validDuration == 0 || ch.startMs < validDuration else { return false }
+            return seen.insert(ch.startMs).inserted
+        }
         var resolved: [PlayerChapter] = []
-        resolved.reserveCapacity(sorted.count)
+        resolved.reserveCapacity(starts.count)
 
-        for idx in sorted.indices {
-            let current = sorted[idx]
-            let nextStart: Double? = (idx + 1 < sorted.count) ? sorted[idx + 1].startMs : nil
-            var endMs = current.endMs
-            if let existingEnd = endMs, (!existingEnd.isFinite || existingEnd <= current.startMs) {
-                endMs = nil
-            }
-            if endMs == nil {
-                if let nextStart, nextStart > current.startMs {
-                    endMs = nextStart
-                } else if validDuration > current.startMs {
-                    endMs = validDuration
-                }
-            }
-            if validDuration > 0, let existingEnd = endMs, existingEnd > validDuration {
-                endMs = validDuration
-            }
+        for idx in starts.indices {
+            let current = starts[idx]
+            var limit: Double? = (idx + 1 < starts.count) ? starts[idx + 1].startMs : nil
+            if validDuration > 0 { limit = min(limit ?? validDuration, validDuration) }
+            var endMs = current.endMs.flatMap { ($0.isFinite && $0 > current.startMs) ? $0 : nil }
+            if let stored = endMs, let limit { endMs = min(stored, limit) } else if endMs == nil { endMs = limit }
+            if let end = endMs, end <= current.startMs { continue }
             resolved.append(PlayerChapter(title: current.title, startMs: current.startMs, endMs: endMs))
         }
         return resolved
@@ -397,7 +394,8 @@ struct FurthestPosition: Codable, Equatable {
 /// Chapter navigation logic for the seek bar, Now card, filmstrip, and See all sheet.
 /// Chapters come from `PlaybackContinuity.normalizeChapters`: sorted, with ends filled where known.
 enum ChapterNav {
-    static let watchedSlackMs: Double = 1_000
+    enum NowMode: Equatable { case now, upNext, ended }
+
     static let maxFurthestPositions = 400
 
     static func endMs(_ chapter: PlayerChapter, durationMs: Double) -> Double {
@@ -405,28 +403,51 @@ enum ChapterNav {
         return durationMs > chapter.startMs ? durationMs : chapter.startMs
     }
 
-    /// Seek bar segments as fractions of the whole; one chapter needs no gaps.
-    static func segments(_ chapters: [PlayerChapter], durationMs: Double) -> [(from: Double, to: Double)] {
+    /// Seek bar segments as fractions of the whole, uncovered time included (chapter -1); one chapter needs no gaps.
+    static func segments(_ chapters: [PlayerChapter], durationMs: Double) -> [(from: Double, to: Double, chapter: Int)] {
         guard durationMs > 0, chapters.count >= 2 else { return [] }
-        return chapters.map { ch in
-            (from: min(1, max(0, ch.startMs / durationMs)), to: min(1, max(0, endMs(ch, durationMs: durationMs) / durationMs)))
+        func frac(_ ms: Double) -> Double { min(1, max(0, ms / durationMs)) }
+        var out: [(from: Double, to: Double, chapter: Int)] = []
+        var at = 0.0
+        for (i, ch) in chapters.enumerated() {
+            let from = max(at, frac(ch.startMs))
+            let to = frac(endMs(ch, durationMs: durationMs))
+            if from > at { out.append((from: at, to: from, chapter: -1)) }
+            if to > from { out.append((from: from, to: to, chapter: i)) }
+            at = max(at, to)
         }
+        if at < 1 { out.append((from: at, to: 1, chapter: -1)) }
+        return out
     }
 
-    /// Index of the chapter that holds `positionMs`, or -1 before the first chapter.
+    /// Index of the chapter with start <= position < end, or -1 in uncovered time. An open end runs to the
+    /// next start; the last chapter keeps its final instant.
     static func currentIndex(_ chapters: [PlayerChapter], positionMs: Double) -> Int {
-        var idx = -1
         for (i, ch) in chapters.enumerated() {
             if ch.startMs > positionMs { break }
-            idx = i
+            let isLast = i == chapters.count - 1
+            let end = ch.endMs ?? (isLast ? .infinity : chapters[i + 1].startMs)
+            if positionMs < end || (isLast && positionMs == end) { return i }
         }
-        return idx
+        return -1
+    }
+
+    /// The chapter a Now card names: the live one, else the next to start, else the last (ended).
+    static func shownIndex(_ chapters: [PlayerChapter], positionMs: Double) -> Int {
+        let live = currentIndex(chapters, positionMs: positionMs)
+        if live >= 0 { return live }
+        return chapters.firstIndex(where: { $0.startMs > positionMs }) ?? (chapters.count - 1)
+    }
+
+    static func nowMode(_ chapters: [PlayerChapter], positionMs: Double) -> NowMode {
+        if currentIndex(chapters, positionMs: positionMs) >= 0 { return .now }
+        return chapters.contains(where: { $0.startMs > positionMs }) ? .upNext : .ended
     }
 
     /// Watched means the furthest position ever reached (never the resume point) is at the chapter end.
     static func isWatched(_ chapter: PlayerChapter, furthestMs: Double, durationMs: Double) -> Bool {
         let end = endMs(chapter, durationMs: durationMs)
-        return end > chapter.startMs && furthestMs >= end - watchedSlackMs
+        return end > chapter.startMs && furthestMs >= end
     }
 
     /// A frame a little into the chapter skips the fade at its first second.
@@ -451,8 +472,7 @@ enum ChapterNav {
     static func snapTarget(_ chapters: [PlayerChapter], fromMs: Double, forward: Bool) -> Double? {
         guard !chapters.isEmpty else { return nil }
         if forward { return chapters.first(where: { $0.startMs > fromMs })?.startMs }
-        let idx = currentIndex(chapters, positionMs: fromMs)
-        guard idx >= 0 else { return nil }
+        guard let idx = chapters.lastIndex(where: { $0.startMs <= fromMs }) else { return nil }
         if fromMs - chapters[idx].startMs > 3_000 { return chapters[idx].startMs }
         if idx > 0 { return chapters[idx - 1].startMs }
         return chapters[0].startMs < fromMs ? chapters[0].startMs : nil

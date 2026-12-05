@@ -1928,7 +1928,7 @@ export const page = `<!doctype html>
       </div>
     </div>
     <div class="p-mini-controls">
-      <input type="range" id="pMiniSeek" min="0" max="1000" value="0" step="1" aria-label="Mini player position">
+      <div class="p-seek-wrap"><input type="range" id="pMiniSeek" min="0" max="1000" value="0" step="1" aria-label="Mini player position"><div class="p-seek-segs" id="pMiniSeekSegs" aria-hidden="true"></div></div>
       <div class="row">
         <button class="btn" id="pMiniBack" type="button" aria-label="Back 10 seconds">↶ 10</button>
         <button class="btn primary" id="pMiniPlay" type="button" aria-label="Pause">Pause</button>
@@ -3197,11 +3197,12 @@ const WATCH_KEY = 'peartube-watch'
 let watchStore = {}
 try { watchStore = JSON.parse(localStorage.getItem(WATCH_KEY) || '{}') || {} } catch {}
 const watchId = e => e.sha256 ? 's:' + e.sha256 : 'i:' + e.id
-function saveResume (entry, at, dur) {
+function saveResume (entry, at, dur, far = at) {
   if (!entry || !(dur > 0) || !isFinite(at)) return
   const id = watchId(entry)
-  // far is the furthest position ever reached; chapter watched marks read it, resume never does.
-  watchStore[id] = { at: Math.max(0, at), dur, t: Date.now(), far: Math.max(Number(watchStore[id]?.far) || 0, at) }
+  // far is the furthest position ever reached; chapter watched marks read it, resume never does. An old
+  // record without far starts from its resume point.
+  watchStore[id] = { at: Math.max(0, at), dur, t: Date.now(), far: Math.max(storedFurthest(watchStore[id]), Number(far) || 0, at) }
   const ids = Object.keys(watchStore)
   if (ids.length > 300) ids.sort((a, b) => watchStore[a].t - watchStore[b].t).slice(0, ids.length - 300).forEach(i => delete watchStore[i])
   try { localStorage.setItem(WATCH_KEY, JSON.stringify(watchStore)) } catch {}
@@ -11116,6 +11117,9 @@ function updateSkipPrompt (p, now) {
 }
 // chapter-nav:begin
 // Chapter logic for the seek bar, Now card, filmstrip, and See all sheet. All times are seconds.
+// Chapter bounds, the same rule on every surface: drop bad and duplicate starts and starts at or past the end;
+// keep an explicit end clamped to the next start and the duration; else end at the next start, else the duration;
+// a last chapter with neither stays open (end Infinity) until the duration is known; zero-length spans go.
 function chapterList (chapters, durSec) {
   const raw = []
   for (const ch of Array.isArray(chapters) ? chapters : []) {
@@ -11129,30 +11133,48 @@ function chapterList (chapters, durSec) {
   const out = []
   for (let i = 0; i < kept.length; i++) {
     const ch = kept[i]
-    let end = i + 1 < kept.length ? kept[i + 1].start : (Number.isFinite(ch.end) && ch.end > ch.start ? ch.end : durSec)
-    if (durSec > 0) end = Math.min(end, durSec)
+    const limit = Math.min(i + 1 < kept.length ? kept[i + 1].start : Infinity, durSec > 0 ? durSec : Infinity)
+    const end = Number.isFinite(ch.end) && ch.end > ch.start ? Math.min(ch.end, limit) : limit
     if (!(end > ch.start)) continue
     out.push({ index: out.length, title: ch.title || 'Chapter ' + (out.length + 1), start: ch.start, end })
   }
   return out
 }
-// Seek bar segments as fractions of the whole; one chapter needs no gaps.
-function chapterSegments (list, durSec) {
+// Seek bar gaps as fractions of the whole: one at each chapter start after the first, and one at each end
+// that leaves uncovered time before the next start. One chapter needs no gaps.
+function chapterGaps (list, durSec) {
   if (!(durSec > 0) || list.length < 2) return []
-  return list.map(ch => ({ from: ch.start / durSec, to: Math.min(1, ch.end / durSec) }))
+  const at = []
+  list.forEach((ch, i) => {
+    if (i > 0) at.push(ch.start / durSec)
+    const next = list[i + 1]
+    if (ch.end < durSec && (!next || ch.end < next.start)) at.push(ch.end / durSec)
+  })
+  return at
 }
+// The chapter that holds the position, or -1 before the first chapter, in uncovered time, and after the last.
+// The last chapter keeps its final instant, so a finished title still shows it.
 function currentChapterIndex (list, posSec) {
-  let idx = -1
   for (const ch of list) {
-    if (ch.start > posSec) break
-    idx = ch.index
+    if (posSec >= ch.start && (posSec < ch.end || (ch.index === list.length - 1 && posSec === ch.end))) return ch.index
   }
-  return idx
+  return -1
 }
-// Watched means the furthest position ever reached (not the resume point) is at the chapter end.
-const CHAPTER_WATCHED_SLACK_SEC = 1
+// The chapter the Now card names: the current one, else the next to start, else the last.
+function shownChapterIndex (list, posSec) {
+  const idx = currentChapterIndex(list, posSec)
+  if (idx >= 0 || !list.length) return idx
+  const next = list.find(ch => ch.start > posSec)
+  return next ? next.index : list.length - 1
+}
+// Watched means the furthest position ever reached (not the resume point) is at or past the chapter end.
+// The end is always after the start, so a chapter never entered is never watched.
 function chapterWatched (ch, furthestSec) {
-  return Number.isFinite(furthestSec) && furthestSec >= ch.end - CHAPTER_WATCHED_SLACK_SEC
+  return Number.isFinite(furthestSec) && furthestSec >= ch.end
+}
+// Old records have no far; their resume point is a known lower bound.
+function storedFurthest (w) {
+  return w ? Math.max(Number(w.far) || 0, Number(w.at) || 0) : 0
 }
 // The skip prompts' classifiers name the tag.
 function chapterTag (title) {
@@ -11206,20 +11228,21 @@ function playerChapters (p) {
     p.chapterDur = p.duration
     p.chapterList = chapterList(src, p.duration)
     p.chapterUiKey = ''
-    const segs = chapterSegments(p.chapterList, p.duration)
-    $('pSeekSegs').replaceChildren(...segs.slice(1).map(s => {
+    const gaps = chapterGaps(p.chapterList, p.duration)
+    const marks = () => gaps.map(at => {
       const gap = h('span')
-      gap.style.left = (s.from * 100) + '%'
+      gap.style.left = (at * 100) + '%'
       return gap
-    }))
-    $('pChaptersBtn').hidden = segs.length === 0
-    if (!segs.length) closeChapterViews()
+    })
+    $('pSeekSegs').replaceChildren(...marks())
+    $('pMiniSeekSegs').replaceChildren(...marks())
+    $('pChaptersBtn').hidden = gaps.length === 0
+    if (!gaps.length) closeChapterViews()
   }
   return p.chapterList
 }
 function chapterFurthest (p, now) {
-  const w = p.entry ? watchStore[watchId(p.entry)] : null
-  p.furthest = Math.max(p.furthest || 0, Number(w && w.far) || 0, now || 0)
+  p.furthest = Math.max(p.furthest || 0, storedFurthest(p.entry ? watchStore[watchId(p.entry)] : null), now || 0)
   return p.furthest
 }
 const chapterEndsAt = secs => new Date(Date.now() + Math.max(0, secs) * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
@@ -11227,13 +11250,15 @@ function chapterTitleLine (ch) {
   const tag = chapterTag(ch.title)
   return h('div', { class: 'p-ch-title', title: ch.title }, (ch.index + 1) + ' ' + ch.title, tag ? h('span', { class: 'p-ch-tag' }, tag) : null)
 }
-function renderChapterPanel (p, list, idx, far) {
-  const cur = list[idx] || list[0]
+// mode is NOW inside a chapter; in uncovered time the card names the next chapter (UP NEXT) or the last (ENDED).
+function renderChapterPanel (p, list, idx, far, mode) {
+  const cur = list[idx]
   const next = list[cur.index + 1]
+  const pill = mode + ' · '
   const now = h('div', { class: 'p-ch-now' },
     chapterFrameEl(p, cur, false),
     h('div', { style: 'display:grid;gap:4px;min-width:0' },
-      h('div', null, h('span', { class: 'p-ch-pill' }, 'NOW · ' + (cur.index + 1) + ' of ' + list.length)),
+      h('div', null, h('span', { class: 'p-ch-pill' }, pill + (cur.index + 1) + ' of ' + list.length)),
       chapterTitleLine(cur),
       h('div', { class: 'p-ch-prog' }, h('i', { 'data-ch-prog': cur.index })),
       h('div', { class: 'p-ch-sub', 'data-ch-left': cur.index, 'data-ch-ends': '1' })),
@@ -11254,7 +11279,7 @@ function renderChapterPanel (p, list, idx, far) {
   if (card) strip.scrollLeft = Math.max(0, card.offsetLeft - (strip.clientWidth - card.clientWidth) / 2)
 }
 function renderChapterSheet (p, list, idx, far, now) {
-  const cur = list[idx] || list[0]
+  const cur = list[idx]
   let watchedLead = 0
   while (watchedLead < cur.index && chapterWatched(list[watchedLead], far)) watchedLead++
   const fold = watchedLead >= 2 && !p.chapterSheetUnfold
@@ -11291,20 +11316,25 @@ function updateChapterUi (p, now) {
   const sheetOpen = !$('pChapterSheet').hidden
   if (list.length < 2 || (!panelOpen && !sheetOpen)) return
   const far = chapterFurthest(p, now)
-  const idx = Math.max(0, currentChapterIndex(list, now))
-  const watched = list.reduce((n, ch) => n + (chapterWatched(ch, far) ? 1 : 0), 0)
-  const key = idx + ':' + watched + ':' + panelOpen + ':' + sheetOpen + ':' + Boolean(p.chapterSheetUnfold)
+  const idx = shownChapterIndex(list, now)
+  const ch = list[idx]
+  const live = currentChapterIndex(list, now) === idx
+  const ahead = !live && ch.start > now
+  const mode = live ? 'NOW' : ahead ? 'UP NEXT' : 'ENDED'
+  const watched = list.reduce((n, c) => n + (chapterWatched(c, far) ? 1 : 0), 0)
+  const key = idx + ':' + mode + ':' + watched + ':' + panelOpen + ':' + sheetOpen + ':' + Boolean(p.chapterSheetUnfold)
   if (key !== p.chapterUiKey) {
     p.chapterUiKey = key
-    if (panelOpen) renderChapterPanel(p, list, idx, far)
+    if (panelOpen) renderChapterPanel(p, list, idx, far, mode)
     if (sheetOpen) renderChapterSheet(p, list, idx, far, now)
   }
-  const ch = list[idx]
   const left = Math.max(0, ch.end - now)
-  const frac = Math.min(1, Math.max(0, (now - ch.start) / (ch.end - ch.start)))
+  const frac = live ? Math.min(1, Math.max(0, (now - ch.start) / (ch.end - ch.start))) : ahead ? 0 : 1
   for (const el of $('playerModal').querySelectorAll('[data-ch-prog]')) el.style.width = (frac * 100) + '%'
   for (const el of $('playerModal').querySelectorAll('[data-ch-left]')) {
-    el.textContent = (el.dataset.chPlaying ? 'Playing · ' : '') + fmtClock(left) + ' left' + (el.dataset.chEnds ? ' · ends ' + chapterEndsAt(left) : '')
+    el.textContent = ahead
+      ? 'Starts in ' + fmtClock(ch.start - now)
+      : live ? (el.dataset.chPlaying ? 'Playing · ' : '') + fmtClock(left) + ' left' + (el.dataset.chEnds ? ' · ends ' + chapterEndsAt(left) : '') : 'Ended'
   }
 }
 function openChapterSheet () {
@@ -11391,7 +11421,10 @@ function closePlayer (opts = {}) {
   $('playerModal').setAttribute('aria-modal', 'true')
   seekTarget = null
   const p = player
-  if (p.primed && p.duration > 0 && !p.seeking) saveResume(p.entry, p.ended ? p.duration : p.currentMediaTime(), p.duration)
+  if (p.primed && p.duration > 0 && !p.seeking) {
+    const at = p.ended ? p.duration : p.currentMediaTime()
+    saveResume(p.entry, at, p.duration, Math.max(p.furthest || 0, at))
+  }
   player = null
   $('playerModal').classList.remove('open')
   cancelAnimationFrame(p.raf)
@@ -11462,6 +11495,7 @@ function openPlayer (entry, at = 0) {
   $('pPlayBtn').textContent = 'Pause'
   $('pSeek').value = '0'
   $('pSeekSegs').replaceChildren()
+  $('pMiniSeekSegs').replaceChildren()
   $('pChaptersBtn').hidden = true
   closeChapterViews()
   $('pClock').textContent = '0:00 / 0:00'
@@ -12376,6 +12410,8 @@ function openPlayer (entry, at = 0) {
     }
 
     if (!p.seeking && p.duration > 0) {
+      // The furthest position is captured every frame; the resume write below only stores it.
+      if (now > (p.furthest || 0)) p.furthest = now
       const seekVal = String(Math.min(1000, Math.round((now / p.duration) * 1000)))
       if (seekVal !== p.lastSeekVal) { p.lastSeekVal = seekVal; $('pSeek').value = seekVal; $('pMiniSeek').value = seekVal }
     }
@@ -12397,7 +12433,7 @@ function openPlayer (entry, at = 0) {
     }
     if (p.duration > 0 && playerEntry && Date.now() - lastResumeSave > 4000) {
       lastResumeSave = Date.now()
-      saveResume(playerEntry, now, p.duration)
+      saveResume(playerEntry, now, p.duration, p.furthest)
     }
     const prevTickGap = p.lastTickWall ? (pf - p.lastTickWall) : 0
     if (prevTickGap > 200) {

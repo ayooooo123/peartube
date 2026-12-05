@@ -129,7 +129,7 @@ import com.peartube.app.p2pSummary
 import com.peartube.app.ChapterSegment
 import com.peartube.app.StoryboardFrameSource
 import com.peartube.app.chapterSegments
-import com.peartube.app.currentChapterIndex
+import com.peartube.app.shownChapterIndex
 import com.peartube.app.player.Chapter
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
@@ -1057,7 +1057,7 @@ fun VideoSessionHost(
                         ) {
                             Text(clockText, color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f).padding(start = 4.dp))
                             if (normalizedChapters.size >= 2) {
-                                val chIdx = currentChapterIndex(normalizedChapters, shown).coerceAtLeast(0)
+                                val chIdx = shownChapterIndex(normalizedChapters, shown)
                                 Text(
                                     "Chapters · ${chIdx + 1} of ${normalizedChapters.size}",
                                     color = Color.White,

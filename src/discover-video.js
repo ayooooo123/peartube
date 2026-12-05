@@ -29,7 +29,7 @@ import {
   pickPreferredAudio
 } from './hls-ts.js'
 import { enrichRumbleWatch } from './discover-rumble.js'
-import { withYoutubeStoryboard } from './discover-storyboard.js'
+import { createYoutubeStoryboardLookup } from './discover-storyboard.js'
 import { createDiscoverYoutube, pickPreferredQuality, qualityLabelFor } from './discover-youtube.js'
 import { createDiscoverChannel } from './discover-video-channel.js'
 
@@ -37,7 +37,6 @@ const TOKEN_TTL_MS = 4 * 60 * 60 * 1000
 const MAX_STREAM_TOKENS = 128
 const MAX_SUB_TOKENS = 128
 const TOKEN_RE = /^[0-9a-f]{48}$/
-const STORYBOARD_WAIT_MS = 1500
 
 function isPeertubeVideoUrl(rawUrl) {
   try {
@@ -111,6 +110,11 @@ export function createDiscoverVideo({
     registerStream,
     registerSub,
     isFollowed
+  })
+  const youtubeStoryboard = createYoutubeStoryboardLookup({
+    fetchPlayer: (id) => fetchYoutubeInnerTubePlayer(id, fetchBytes, { apiBase: youtubeApiBase }),
+    videoIdOf: extractYoutubeVideoId,
+    registerThumb
   })
   const { channel } = createDiscoverChannel({
     fetchBytes,
@@ -304,19 +308,13 @@ export function createDiscoverVideo({
     const detected = detectSourceFromInput(rawUrl)
     const source = String(payload.source || detected?.source || '').toLowerCase()
     if (source === 'youtube' || extractYoutubeVideoId(rawUrl)) {
+      // Chapter frames come in a separate, later request so the watch reply never waits for them.
+      if (payload.storyboardOnly) return { storyboard: await youtubeStoryboard(rawUrl) }
       const preferUbitYt = !allowPrivateUrls && youtubeApiBase === 'https://www.youtube.com'
       if (preferUbitYt && typeof ubitInfo === 'function') {
-        // ubit carries no storyboard; fetch the InnerTube player beside it for chapter frames.
-        const ytId = extractYoutubeVideoId(rawUrl)
-        const playerP = ytId
-          ? fetchYoutubeInnerTubePlayer(ytId, fetchBytes, { apiBase: youtubeApiBase }).catch(
-              () => null
-            )
-          : null
         // Fall back to InnerTube if ubit fails.
         const viaUbit = await watchViaUbit(rawUrl, 'youtube', opts).catch(() => null)
-        if (viaUbit)
-          return withYoutubeStoryboard(viaUbit, playerP, registerThumb, STORYBOARD_WAIT_MS)
+        if (viaUbit) return viaUbit
       }
       if (typeof ubitInfo === 'function' && Date.now() - ytDirectFailedAt < 1_800_000)
         return watchViaUbit(rawUrl, 'youtube', opts)

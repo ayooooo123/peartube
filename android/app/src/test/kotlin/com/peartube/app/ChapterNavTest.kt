@@ -34,15 +34,75 @@ class ChapterNavTest {
         assertEquals(0, currentChapterIndex(late, 10_000L))
         assertEquals(0, currentChapterIndex(late, 99_999L))
         assertEquals(1, currentChapterIndex(late, 100_000L))
+        val spaced = normalizePlaybackChapters(
+            listOf(Chapter("A", 0L, 10_000L), Chapter("B", 20_000L, 30_000L)),
+            emptyList(),
+            60_000L,
+        )
+        assertEquals(-1, currentChapterIndex(spaced, 15_000L))
+        assertEquals(1, currentChapterIndex(spaced, 20_000L))
+        assertEquals("the last chapter keeps its final instant", 1, currentChapterIndex(spaced, 30_000L))
+        assertEquals("uncovered time after the last chapter", -1, currentChapterIndex(spaced, 45_000L))
     }
 
     @Test
-    fun watchedReadsFurthestPositionWithOneSecondSlack() {
-        assertTrue(isChapterWatched(chapters[0], 29_500L, 600_000L))
-        assertFalse(isChapterWatched(chapters[0], 28_900L, 600_000L))
+    fun nowCardNeverClaimsAChapterThePositionIsNotIn() {
+        val spaced = listOf(Chapter("A", 10_000L, 20_000L), Chapter("B", 40_000L, 50_000L))
+        assertEquals(0, shownChapterIndex(spaced, 5_000L))
+        assertEquals(ChapterNowMode.UP_NEXT, chapterNowMode(spaced, 5_000L))
+        assertEquals(ChapterNowMode.NOW, chapterNowMode(spaced, 15_000L))
+        assertEquals(1, shownChapterIndex(spaced, 30_000L))
+        assertEquals(ChapterNowMode.UP_NEXT, chapterNowMode(spaced, 30_000L))
+        assertEquals(1, shownChapterIndex(spaced, 55_000L))
+        assertEquals(ChapterNowMode.ENDED, chapterNowMode(spaced, 55_000L))
+    }
+
+    @Test
+    fun segmentsCoverUncoveredTimeSoNoBoundIsLost() {
+        val spaced = listOf(Chapter("A", 0L, 10_000L), Chapter("B", 20_000L, 30_000L))
+        assertEquals(
+            listOf(Triple(0f, 10f / 60, 0), Triple(10f / 60, 20f / 60, -1), Triple(20f / 60, 30f / 60, 1), Triple(30f / 60, 1f, -1)),
+            chapterSegments(spaced, 60_000L).map { Triple(it.from, it.to, it.chapter) },
+        )
+    }
+
+    @Test
+    fun normalizationKeepsStoredEndsAndDropsDuplicateEndOfFileAndEmptyStarts() {
+        val out = normalizePlaybackChapters(
+            listOf(
+                Chapter("B", 20_000L, 30_000L),
+                Chapter("A", 0L, 10_000L),
+                Chapter("A again", 0L, null),
+                Chapter("Overlong", 40_000L, 90_000L),
+                Chapter("At the end", 60_000L, null),
+            ),
+            emptyList(),
+            60_000L,
+        )
+        assertEquals(
+            listOf(Triple("A", 0L, 10_000L), Triple("B", 20_000L, 30_000L), Triple("Overlong", 40_000L, 60_000L)),
+            out.map { Triple(it.title, it.startMs, it.endMs) },
+        )
+        val open = normalizePlaybackChapters(listOf(Chapter("A", 0L, null), Chapter("B", 50_000L, null)), emptyList(), null)
+        assertEquals("the last chapter stays open until the duration is known", listOf(50_000L, null), open.map { it.endMs })
+    }
+
+    @Test
+    fun watchedNeedsTheFurthestPositionAtTheChapterEnd() {
+        assertTrue(isChapterWatched(chapters[0], 30_000L, 600_000L))
+        assertFalse(isChapterWatched(chapters[0], 29_500L, 600_000L))
         assertFalse("a chapter in progress is not watched", isChapterWatched(chapters[1], 120_000L, 600_000L))
-        assertTrue("the open-ended last chapter ends at the duration", isChapterWatched(chapters[3], 599_500L, 600_000L))
+        assertTrue("the open-ended last chapter ends at the duration", isChapterWatched(chapters[3], 600_000L, 600_000L))
         assertFalse(isChapterWatched(chapters[3], 599_500L, null))
+        val tiny = Chapter("Cold open", 0L, 500L)
+        assertFalse("a 0.5 s chapter is not watched at position 0", isChapterWatched(tiny, 0L, 60_000L))
+    }
+
+    @Test
+    fun accountPayloadNeverCarriesTheFurthestPosition() {
+        val prog = WatchProgress("k", "youtube:a", 30_000L, 600_000L, 2L, furthestMs = 90_000L)
+        assertFalse(prog.accountJson().has("furthestMs"))
+        assertEquals(90_000L, prog.json().getLong("furthestMs"))
     }
 
     @Test

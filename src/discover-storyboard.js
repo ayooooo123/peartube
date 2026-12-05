@@ -62,6 +62,22 @@ export function parseYoutubeStoryboard(
   }
 }
 
+// Thumb tokens of storyboard sheets. Tokens hash the sheet URL, so they are the same for every Discover instance.
+// Both transports read this set to refuse sheet egress at request time while a privacy mode is on.
+const SHEET_TOKENS_MAX = 4096
+const sheetTokens = new Set()
+
+function rememberSheet(path) {
+  const token = String(path).slice(String(path).lastIndexOf('/') + 1)
+  sheetTokens.delete(token)
+  sheetTokens.add(token)
+  while (sheetTokens.size > SHEET_TOKENS_MAX) sheetTokens.delete(sheetTokens.values().next().value)
+}
+
+export function isStoryboardSheetToken(token) {
+  return sheetTokens.has(String(token || ''))
+}
+
 export function youtubeStoryboardFromPlayer(playerData, durationSec, registerThumb) {
   const sb = parseYoutubeStoryboard(
     playerData?.storyboards?.playerStoryboardSpecRenderer?.spec,
@@ -69,20 +85,33 @@ export function youtubeStoryboardFromPlayer(playerData, durationSec, registerThu
   )
   if (!sb) return null
   const sheets = sb.sheets.map(registerThumb)
-  return sheets.every(Boolean) ? { ...sb, sheets } : null
+  if (!sheets.every(Boolean)) return null
+  sheets.forEach(rememberSheet)
+  return { ...sb, sheets }
 }
 
-// Waits a short, bounded time for a parallel InnerTube player fetch so frames never delay the watch reply much.
-export async function withYoutubeStoryboard(result, playerP, registerThumb, waitMs) {
-  if (!playerP) return result
-  let timer
-  const playerData = await Promise.race([
-    playerP,
-    new Promise((resolve) => {
-      timer = setTimeout(resolve, waitMs, null)
-    })
-  ])
-  clearTimeout(timer)
-  const storyboard = youtubeStoryboardFromPlayer(playerData, result.duration || 0, registerThumb)
-  return storyboard ? { ...result, storyboard } : result
+const LOOKUP_TTL_MS = 10 * 60 * 1000
+const LOOKUP_MAX = 64
+
+// The storyboard for a YouTube URL, from one InnerTube player request per video id (cached briefly).
+// Callers ask for it after the watch reply, so the watch layout never waits for frames.
+export function createYoutubeStoryboardLookup({ fetchPlayer, videoIdOf, registerThumb }) {
+  const cache = new Map()
+  return async function lookup(rawUrl) {
+    const id = videoIdOf(rawUrl)
+    if (!id) return null
+    const hit = cache.get(id)
+    if (hit && Date.now() - hit.at < LOOKUP_TTL_MS) return hit.p
+    const p = Promise.resolve()
+      .then(() => fetchPlayer(id))
+      .then((player) => {
+        const sec = Number(player?.videoDetails?.lengthSeconds) || 0
+        return youtubeStoryboardFromPlayer(player, sec, registerThumb)
+      })
+      .catch(() => null)
+    cache.delete(id)
+    cache.set(id, { at: Date.now(), p })
+    while (cache.size > LOOKUP_MAX) cache.delete(cache.keys().next().value)
+    return p
+  }
 }

@@ -9,7 +9,7 @@ const CATALOG_TTL_MS = 10 * 60_000
 const DETAIL_TTL_MS = 15 * 60_000
 const IMDB_RE = /^tt\d{5,10}$/
 
-function normalizeCatalogItem (m, fallbackType) {
+function normalizeCatalogItem(m, fallbackType) {
   const imdbId = String(m?.imdb_id || m?.id || '').trim()
   if (!IMDB_RE.test(imdbId)) return null
   const type = m?.type === 'series' || fallbackType === 'series' ? 'series' : 'movie'
@@ -25,17 +25,19 @@ function normalizeCatalogItem (m, fallbackType) {
     genres: Array.isArray(m?.genres) ? m.genres.map(String).slice(0, 6) : [],
     description: String(m?.description || '').slice(0, 1200),
     poster: typeof m?.poster === 'string' && m.poster ? m.poster : `/v1/poster/${imdbId}`,
-    backdrop: typeof m?.background === 'string' && m.background ? m.background : `/v1/backdrop/${imdbId}`
+    backdrop:
+      typeof m?.background === 'string' && m.background ? m.background : `/v1/backdrop/${imdbId}`
   }
 }
 
-function normalizeEpisodes (videos) {
+function normalizeEpisodes(videos) {
   if (!Array.isArray(videos)) return []
   const out = []
   for (const v of videos) {
     const season = Number(v?.season)
     const episode = Number(v?.episode ?? v?.number)
-    if (!Number.isInteger(season) || season < 0 || !Number.isInteger(episode) || episode < 1) continue
+    if (!Number.isInteger(season) || season < 0 || !Number.isInteger(episode) || episode < 1)
+      continue
     out.push({
       season,
       episode,
@@ -45,11 +47,11 @@ function normalizeEpisodes (videos) {
       thumbnail: typeof v?.thumbnail === 'string' ? v.thumbnail : ''
     })
   }
-  out.sort((a, b) => (a.season - b.season) || (a.episode - b.episode))
+  out.sort((a, b) => a.season - b.season || a.episode - b.episode)
   return out
 }
 
-function libraryIndex (entries) {
+function libraryIndex(entries) {
   const byImdb = new Map()
   for (const e of entries || []) {
     const m = /^imdb:(tt\d{5,10})(?::s(\d{2})e(\d{2}))?/i.exec(String(e?.id || ''))
@@ -64,7 +66,7 @@ function libraryIndex (entries) {
   return byImdb
 }
 
-export function createCatalogService ({
+export function createCatalogService({
   getNode,
   getCinemetaUrl = () => CINEMETA_URL,
   getTmdbApiKey = () => '',
@@ -80,16 +82,16 @@ export function createCatalogService ({
     allowPrivate
   })
 
-  function clearnetBase () {
+  function clearnetBase() {
     if (isClearnetBlocked()) return ''
     return String(getCinemetaUrl() || CINEMETA_URL).replace(/\/+$/, '')
   }
 
-  async function annotate (items) {
+  async function annotate(items) {
     const node = getNode?.()
     const entries = node ? await node.search(null).catch(() => []) : []
     const idx = libraryIndex(entries)
-    return items.map(item => {
+    return items.map((item) => {
       const hit = idx.get(item.imdbId)
       return {
         ...item,
@@ -100,9 +102,9 @@ export function createCatalogService ({
     })
   }
 
-  async function browse ({ type = 'movie', list = 'top', genre = '', query = '', skip = 0 } = {}) {
+  async function browse({ type = 'movie', list = 'top', genre = '', query = '', skip = 0 } = {}) {
     const mediaType = type === 'series' ? 'series' : 'movie'
-    const catalogId = list === 'popular' ? 'top' : (list || 'top')
+    const catalogId = list === 'popular' ? 'top' : list || 'top'
     const key = `${mediaType}:${catalogId}:${genre}:${query}:${skip}`
     const cached = catalogCache.get(key)
     if (cached && Date.now() - cached.at < CATALOG_TTL_MS) {
@@ -124,14 +126,20 @@ export function createCatalogService ({
     if (res.status !== 200 || !Array.isArray(res.data?.metas)) {
       return { items: [], source: 'cinemeta', error: `Catalog answered ${res.status}` }
     }
-    const items = res.data.metas.map(m => normalizeCatalogItem(m, mediaType)).filter(Boolean).slice(0, 60)
+    const items = res.data.metas
+      .map((m) => normalizeCatalogItem(m, mediaType))
+      .filter(Boolean)
+      .slice(0, 60)
     if (catalogCache.size > 128) catalogCache.clear()
     catalogCache.set(key, { items, source: 'cinemeta', at: Date.now() })
     return { items: await annotate(items), source: 'cinemeta' }
   }
 
-  async function titleDetail (rawId, { type = '' } = {}) {
-    const imdbId = String(rawId || '').replace(/^imdb:/i, '').split(':')[0].trim()
+  async function titleDetail(rawId, { type = '' } = {}) {
+    const imdbId = String(rawId || '')
+      .replace(/^imdb:/i, '')
+      .split(':')[0]
+      .trim()
     if (!IMDB_RE.test(imdbId)) throw Object.assign(new Error('Invalid IMDb id'), { status: 400 })
     const node = getNode?.()
     const entries = node ? await node.search(null).catch(() => []) : []
@@ -158,7 +166,9 @@ export function createCatalogService ({
           description: detail?.overview || '',
           cast: Array.isArray(detail?.cast) ? detail.cast : [],
           poster: card?.posterHash ? `/v1/art/${card.posterHash}` : `/v1/poster/${imdbId}`,
-          backdrop: detail?.backdropHash ? `/v1/art/${detail.backdropHash}` : `/v1/backdrop/${imdbId}`,
+          backdrop: detail?.backdropHash
+            ? `/v1/art/${detail.backdropHash}`
+            : `/v1/backdrop/${imdbId}`,
           episodes: Array.isArray(detail?.episodes) ? detail.episodes : []
         }
       }
@@ -174,7 +184,10 @@ export function createCatalogService ({
     if ((!meta || (meta.type === 'series' && !meta.episodes?.length)) && base) {
       const types = type === 'series' ? ['series', 'movie'] : ['movie', 'series']
       for (const t of types) {
-        const res = await httpJson(`${base}/meta/${t}/${imdbId}.json`, { timeoutMs: 10_000, allowPrivate }).catch(() => null)
+        const res = await httpJson(`${base}/meta/${t}/${imdbId}.json`, {
+          timeoutMs: 10_000,
+          allowPrivate
+        }).catch(() => null)
         const m = res?.status === 200 ? res.data?.meta : null
         if (!m || !m.name) continue
         const normalized = normalizeCatalogItem(m, t)
@@ -196,7 +209,7 @@ export function createCatalogService ({
       throw Object.assign(new Error('Title metadata not found'), { status: 404 })
     }
 
-    const episodes = (meta.episodes || []).map(ep => {
+    const episodes = (meta.episodes || []).map((ep) => {
       const tag = `s${String(ep.season).padStart(2, '0')}e${String(ep.episode).padStart(2, '0')}`
       return {
         ...ep,
@@ -215,7 +228,7 @@ export function createCatalogService ({
     }
   }
 
-  async function similar (rawId, opts = {}) {
+  async function similar(rawId, opts = {}) {
     const res = await similarEngine.similar(rawId, opts)
     const items = Array.isArray(res.items) && res.items.length ? await annotate(res.items) : []
     return { ...res, items }

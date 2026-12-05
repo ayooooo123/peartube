@@ -30,7 +30,7 @@ const SIMILAR_TTL_MS = 30 * 60_000
 const TMDB_BASE = 'https://api.themoviedb.org/3'
 const PROLIFIC_CAST_THRESHOLD = 16
 
-function signalPriority (entry) {
+function signalPriority(entry) {
   let priority = 0
   for (const s of entry.signals) {
     if (s.startsWith('tmdb:rec:')) priority += 6
@@ -41,7 +41,7 @@ function signalPriority (entry) {
   return priority
 }
 
-function buildWave1Jobs (base, mediaType, seedProfile, safeJson) {
+function buildWave1Jobs(base, mediaType, seedProfile, safeJson) {
   const searchJobs = []
   for (const fq of seedProfile.franchise.queries) {
     searchJobs.push({
@@ -89,40 +89,45 @@ function buildWave1Jobs (base, mediaType, seedProfile, safeJson) {
     genreJobs.push({
       genre: g,
       list: 'imdbRating',
-      promise: safeJson(`${base}/catalog/${mediaType}/imdbRating/genre=${encodeURIComponent(g)}.json`)
+      promise: safeJson(
+        `${base}/catalog/${mediaType}/imdbRating/genre=${encodeURIComponent(g)}.json`
+      )
     })
     if (i === 0) {
       genreJobs.push({
         genre: g,
         list: 'imdbRating50',
-        promise: safeJson(`${base}/catalog/${mediaType}/imdbRating/genre=${encodeURIComponent(g)}&skip=50.json`)
+        promise: safeJson(
+          `${base}/catalog/${mediaType}/imdbRating/genre=${encodeURIComponent(g)}&skip=50.json`
+        )
       })
     }
   }
   return { searchJobs, genreJobs }
 }
 
-function collectHop2Queries (verifiedDirect, seedProfile, prolificCast) {
-  const seenQueries = new Set([
-    ...seedProfile.franchise.queries,
-    ...seedProfile.directors,
-    ...seedProfile.writers,
-    ...seedProfile.cast
-  ].map(x => x.toLowerCase()))
+function collectHop2Queries(verifiedDirect, seedProfile, prolificCast) {
+  const seenQueries = new Set(
+    [
+      ...seedProfile.franchise.queries,
+      ...seedProfile.directors,
+      ...seedProfile.writers,
+      ...seedProfile.cast
+    ].map((x) => x.toLowerCase())
+  )
 
   const writerCounts = new Map()
   const stemCounts = new Map()
 
   for (const entry of verifiedDirect) {
     const sig = parseSignals(entry.signals)
-    const hasFranchise = [...entry.signals].some(s => s.startsWith('franchise:'))
-    const isProlificCastOnly = (
+    const hasFranchise = [...entry.signals].some((s) => s.startsWith('franchise:'))
+    const isProlificCastOnly =
       !sig.writerSearchHit &&
       !sig.directorSearchHit &&
       !hasFranchise &&
       sig.castSearchNames.length > 0 &&
-      sig.castSearchNames.every(c => prolificCast.has(c))
-    )
+      sig.castSearchNames.every((c) => prolificCast.has(c))
     if (isProlificCastOnly) continue
 
     for (const w of normList(entry.meta?.writer)) {
@@ -130,12 +135,19 @@ function collectHop2Queries (verifiedDirect, seedProfile, prolificCast) {
       if (!seenQueries.has(k)) writerCounts.set(w, (writerCounts.get(w) || 0) + 1)
     }
 
-    const words = String(entry.meta?.name || '').split(/[:\-–—]/)[0].trim().split(/\s+/)
+    const words = String(entry.meta?.name || '')
+      .split(/[:\-–—]/)[0]
+      .trim()
+      .split(/\s+/)
     if (words.length >= 2) {
       const twoWord = words.slice(0, 2).join(' ')
       const k = twoWord.toLowerCase()
-      const nonStop = words.slice(0, 2).filter(w => !STOP_WORDS.has(w.toLowerCase()))
-      if (nonStop.length >= 2 && !seenQueries.has(k) && (!seedProfile.franchise.rootNorm || !k.includes(seedProfile.franchise.rootNorm))) {
+      const nonStop = words.slice(0, 2).filter((w) => !STOP_WORDS.has(w.toLowerCase()))
+      if (
+        nonStop.length >= 2 &&
+        !seenQueries.has(k) &&
+        (!seedProfile.franchise.rootNorm || !k.includes(seedProfile.franchise.rootNorm))
+      ) {
         stemCounts.set(twoWord, (stemCounts.get(twoWord) || 0) + 1)
       }
     }
@@ -149,7 +161,7 @@ function collectHop2Queries (verifiedDirect, seedProfile, prolificCast) {
   return hop2Queries
 }
 
-export function createSimilarEngine ({
+export function createSimilarEngine({
   getCinemetaUrl = () => CINEMETA_URL,
   getTmdbApiKey = () => '',
   isClearnetBlocked = () => false,
@@ -161,18 +173,18 @@ export function createSimilarEngine ({
   const similarCache = new Map()
   const tmdbImdbCache = new Map()
 
-  function clearnetBase () {
+  function clearnetBase() {
     if (isClearnetBlocked()) return ''
     return String(getCinemetaUrl() || CINEMETA_URL).replace(/\/+$/, '')
   }
 
-  async function safeJson (url, timeoutMs = 8000) {
+  async function safeJson(url, timeoutMs = 8000) {
     const res = await httpJsonFn(url, { timeoutMs, allowPrivate }).catch(() => null)
     if (!res || res.status !== 200) return null
     return res.data
   }
 
-  async function fetchCinemetaMeta (base, imdbId, preferredType) {
+  async function fetchCinemetaMeta(base, imdbId, preferredType) {
     const cacheKey = `${preferredType || 'any'}:${imdbId}`
     const hit = metaCache.get(cacheKey) || metaCache.get(`any:${imdbId}`)
     if (hit && getNow() - hit.at < META_TTL_MS) return hit.meta
@@ -192,7 +204,7 @@ export function createSimilarEngine ({
     return null
   }
 
-  async function resolveTmdbCollaborative (seed, mediaType, apiKey) {
+  async function resolveTmdbCollaborative(seed, mediaType, apiKey) {
     if (!apiKey) return []
     const tmdbType = mediaType === 'series' ? 'tv' : 'movie'
     let tmdbId = seed?.moviedb_id ? String(seed.moviedb_id).trim() : ''
@@ -205,8 +217,14 @@ export function createSimilarEngine ({
     if (!tmdbId) return []
 
     const [recData, simData] = await Promise.all([
-      safeJson(`${TMDB_BASE}/${tmdbType}/${encodeURIComponent(tmdbId)}/recommendations?api_key=${encodeURIComponent(apiKey)}&page=1`, 6000),
-      safeJson(`${TMDB_BASE}/${tmdbType}/${encodeURIComponent(tmdbId)}/similar?api_key=${encodeURIComponent(apiKey)}&page=1`, 6000)
+      safeJson(
+        `${TMDB_BASE}/${tmdbType}/${encodeURIComponent(tmdbId)}/recommendations?api_key=${encodeURIComponent(apiKey)}&page=1`,
+        6000
+      ),
+      safeJson(
+        `${TMDB_BASE}/${tmdbType}/${encodeURIComponent(tmdbId)}/similar?api_key=${encodeURIComponent(apiKey)}&page=1`,
+        6000
+      )
     ])
 
     const picks = new Map()
@@ -226,32 +244,39 @@ export function createSimilarEngine ({
     }
 
     const out = []
-    await Promise.all([...picks.values()].slice(0, 18).map(async t => {
-      const extKey = `${tmdbType}:${t.tmdbId}`
-      let imdbId = tmdbImdbCache.get(extKey)
-      if (!imdbId) {
-        const ext = await safeJson(`${TMDB_BASE}/${tmdbType}/${encodeURIComponent(t.tmdbId)}/external_ids?api_key=${encodeURIComponent(apiKey)}`, 5000)
-        imdbId = String(ext?.imdb_id || '').trim()
-        if (IMDB_RE.test(imdbId)) {
-          if (tmdbImdbCache.size > 1024) tmdbImdbCache.clear()
-          tmdbImdbCache.set(extKey, imdbId)
+    await Promise.all(
+      [...picks.values()].slice(0, 18).map(async (t) => {
+        const extKey = `${tmdbType}:${t.tmdbId}`
+        let imdbId = tmdbImdbCache.get(extKey)
+        if (!imdbId) {
+          const ext = await safeJson(
+            `${TMDB_BASE}/${tmdbType}/${encodeURIComponent(t.tmdbId)}/external_ids?api_key=${encodeURIComponent(apiKey)}`,
+            5000
+          )
+          imdbId = String(ext?.imdb_id || '').trim()
+          if (IMDB_RE.test(imdbId)) {
+            if (tmdbImdbCache.size > 1024) tmdbImdbCache.clear()
+            tmdbImdbCache.set(extKey, imdbId)
+          }
         }
-      }
-      if (IMDB_RE.test(imdbId)) {
-        out.push({
-          imdbId,
-          title: t.row.name || t.row.title || imdbId,
-          year: normYear(t.row.first_air_date || t.row.release_date),
-          rating: t.row.vote_average ? String(Math.round(Number(t.row.vote_average) * 10) / 10) : '',
-          description: String(t.row.overview || ''),
-          signals: t.signals
-        })
-      }
-    }))
+        if (IMDB_RE.test(imdbId)) {
+          out.push({
+            imdbId,
+            title: t.row.name || t.row.title || imdbId,
+            year: normYear(t.row.first_air_date || t.row.release_date),
+            rating: t.row.vote_average
+              ? String(Math.round(Number(t.row.vote_average) * 10) / 10)
+              : '',
+            description: String(t.row.overview || ''),
+            signals: t.signals
+          })
+        }
+      })
+    )
     return out
   }
 
-  async function computeRankedSimilar (imdbId, preferredType) {
+  async function computeRankedSimilar(imdbId, preferredType) {
     const base = clearnetBase()
     if (!base) {
       return { items: [], source: 'p2p-only', note: 'Clearnet metadata disabled' }
@@ -267,18 +292,23 @@ export function createSimilarEngine ({
     const tmdbKey = String(getTmdbApiKey?.() || '').trim()
 
     const { searchJobs, genreJobs } = buildWave1Jobs(base, mediaType, seedProfile, safeJson)
-    const tmdbPromise = tmdbKey ? resolveTmdbCollaborative(seed, mediaType, tmdbKey) : Promise.resolve([])
+    const tmdbPromise = tmdbKey
+      ? resolveTmdbCollaborative(seed, mediaType, tmdbKey)
+      : Promise.resolve([])
     const [searchResults, genreResults, tmdbHits] = await Promise.all([
-      Promise.all(searchJobs.map(j => j.promise)),
-      Promise.all(genreJobs.map(j => j.promise)),
+      Promise.all(searchJobs.map((j) => j.promise)),
+      Promise.all(genreJobs.map((j) => j.promise)),
       tmdbPromise
     ])
 
     const pool = new Map()
     const prolificCast = new Set()
 
-    function upsert (m, signal, rank = 99) {
-      const id = String(m?.imdb_id || m?.imdbId || m?.id || '').replace(/^imdb:/i, '').split(':')[0].trim()
+    function upsert(m, signal, rank = 99) {
+      const id = String(m?.imdb_id || m?.imdbId || m?.id || '')
+        .replace(/^imdb:/i, '')
+        .split(':')[0]
+        .trim()
       if (!IMDB_RE.test(id) || id === imdbId) return null
       const hasGenres = normList(m?.genres || m?.genre).length > 0
       let entry = pool.get(id)
@@ -324,27 +354,32 @@ export function createSimilarEngine ({
     }
 
     const toEnrich = [...pool.values()]
-      .filter(e => !e.enriched && [...e.signals].some(s => !s.startsWith('genre:')))
-      .sort((a, b) => (signalPriority(b) - signalPriority(a)) || (a.bestRank - b.bestRank))
+      .filter((e) => !e.enriched && [...e.signals].some((s) => !s.startsWith('genre:')))
+      .sort((a, b) => signalPriority(b) - signalPriority(a) || a.bestRank - b.bestRank)
       .slice(0, 14)
 
-    await Promise.all(toEnrich.map(async entry => {
-      const det = await fetchCinemetaMeta(base, entry.id, mediaType)
-      if (det) {
-        entry.meta = det
-        entry.enriched = true
-      }
-    }))
+    await Promise.all(
+      toEnrich.map(async (entry) => {
+        const det = await fetchCinemetaMeta(base, entry.id, mediaType)
+        if (det) {
+          entry.meta = det
+          entry.enriched = true
+        }
+      })
+    )
 
-    const verifiedDirect = toEnrich.filter(entry => {
-      const g = normList(entry.meta?.genres || entry.meta?.genre).map(x => x.toLowerCase())
+    const verifiedDirect = toEnrich.filter((entry) => {
+      const g = normList(entry.meta?.genres || entry.meta?.genre).map((x) => x.toLowerCase())
       if (!g.length || g.includes('short')) return false
       for (const eg of EXCLUDED_UNMATCHED_GENRES) {
         if (!seedProfile.genreSet.has(eg) && g.includes(eg)) return false
       }
       const ctry = normCountries(entry.meta?.country)
-      const countryOk = seedProfile.countries.size === 0 || ctry.length === 0 || ctry.some(c => seedProfile.countries.has(c))
-      return countryOk && g.some(x => seedProfile.genreSet.has(x))
+      const countryOk =
+        seedProfile.countries.size === 0 ||
+        ctry.length === 0 ||
+        ctry.some((c) => seedProfile.countries.has(c))
+      return countryOk && g.some((x) => seedProfile.genreSet.has(x))
     })
 
     const hop2Queries = collectHop2Queries(verifiedDirect, seedProfile, prolificCast)
@@ -354,7 +389,7 @@ export function createSimilarEngine ({
         q,
         promise: safeJson(`${base}/catalog/${mediaType}/top/search=${encodeURIComponent(q)}.json`)
       }))
-      const hop2Results = await Promise.all(hop2Jobs.map(j => j.promise))
+      const hop2Results = await Promise.all(hop2Jobs.map((j) => j.promise))
       const hop2New = []
       for (let i = 0; i < hop2Jobs.length; i++) {
         const job = hop2Jobs[i]
@@ -366,13 +401,15 @@ export function createSimilarEngine ({
           if (!existed && entry && !entry.enriched) hop2New.push(entry)
         }
       }
-      await Promise.all(hop2New.slice(0, 5).map(async entry => {
-        const det = await fetchCinemetaMeta(base, entry.id, mediaType)
-        if (det) {
-          entry.meta = det
-          entry.enriched = true
-        }
-      }))
+      await Promise.all(
+        hop2New.slice(0, 5).map(async (entry) => {
+          const det = await fetchCinemetaMeta(base, entry.id, mediaType)
+          if (det) {
+            entry.meta = det
+            entry.enriched = true
+          }
+        })
+      )
     }
 
     const ranked = rankSimilarCandidates(
@@ -393,8 +430,12 @@ export function createSimilarEngine ({
     }
   }
 
-  async function similar (rawId, { type = '', skip = 0, limit = 24 } = {}) {
-    const imdbId = String(rawId || '').replace(/^imdb:/i, '').split(':')[0].trim().toLowerCase()
+  async function similar(rawId, { type = '', skip = 0, limit = 24 } = {}) {
+    const imdbId = String(rawId || '')
+      .replace(/^imdb:/i, '')
+      .split(':')[0]
+      .trim()
+      .toLowerCase()
     if (!IMDB_RE.test(imdbId)) throw Object.assign(new Error('Invalid IMDb id'), { status: 400 })
 
     const cleanType = type === 'series' || type === 'movie' ? type : ''

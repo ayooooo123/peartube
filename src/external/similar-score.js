@@ -6,38 +6,18 @@
 
 export const IMDB_RE = /^tt\d{5,10}$/
 
-export const STOP_WORDS = new Set([
-  'the', 'a', 'an', 'of', 'and', 'in', 'on', 'at', 'to', 'for', 'with', 'from', 'by',
-  'is', 'are', 'was', 'were', 'be', 'as', 'it', 'its', 'his', 'her', 'their', 'this',
-  'that', 'who', 'into', 'out', 'up', 'about', 'over', 'after', 'before', 'when',
-  'while', 'where', 'must', 'finds', 'find', 'life', 'lives', 'young', 'old', 'back',
-  'through', 'against', 'between', 'under', 'own', 'only', 'most', 'more', 'very',
-  'just', 'but', 'not', 'also', 'has', 'have', 'had', 'can', 'will', 'would', 'could',
-  'they', 'them', 'him', 'she', 'you', 'your', 'our', 'other', 'some', 'than', 'then',
-  'now', 'well', 'way', 'even', 'many', 'much', 'make', 'take', 'get', 'set', 'help',
-  'become', 'becomes', 'named', 'called', 'leads', 'double', 'new', 'series',
-  'animated', 'show', 'movie', 'film', 'part', 'chapter', 'volume', 'season',
-  'episode', 'adventures', 'story', 'tales', 'chronicles', 'return', 'returns',
-  'rise', 'beyond', 'unlimited', 'legacy', 'reloaded', 'revolutions', 'resurrections',
-  'begins', 'forever', 'world', 'city', 'man', 'men', 'woman', 'girl', 'boy', 'one',
-  'two', 'three', 'all'
-])
+export const STOP_WORDS = new Set(
+  'the a an of and in on at to for with from by is are was were be as it its his her their this that who into out up about over after before when while where must finds find life lives young old back through against between under own only most more very just but not also has have had can will would could they them him she you your our other some than then now well way even many much make take get set help become becomes named called leads double new series animated show movie film part chapter volume season episode adventures story tales chronicles return returns rise beyond unlimited legacy reloaded revolutions resurrections begins forever world city man men woman girl boy one two three all'.split(
+    ' '
+  )
+)
 
 // Single common English words that frequently appear in unrelated show titles.
-const GENERIC_SINGLE_TITLES = new Set([
-  'dark', 'lost', 'you', 'from', 'her', 'him', 'run', 'home', 'life', 'love', 'time',
-  'fire', 'gold', 'king', 'queen', 'boys', 'girls', 'friends', 'crown', 'wire',
-  'shield', 'flash', 'arrow', 'suits', 'house', 'office', 'power', 'evil', 'see',
-  'silo', 'bones', 'weeds', 'scrubs', 'cheers', 'wings', 'ghosts', 'shameless',
-  'revenge', 'castle', 'fringe', 'grimm', 'elementary', 'supernatural', 'heroes',
-  'charmed', 'titans', 'legion', 'prey', 'drive', 'heat', 'rush', 'crash', 'signs',
-  'split', 'glass', 'nope', 'moon', 'salt', 'edge', 'fury', 'glory', 'grace', 'truth',
-  'trust', 'faith', 'angel', 'devil', 'beast', 'alien', 'blood', 'black', 'white',
-  'green', 'red', 'blue', 'night', 'day', 'light', 'shadow', 'ghost', 'dead', 'alive',
-  'gone', 'away', 'alone', 'broken', 'secret', 'hidden', 'silent', 'wild', 'free',
-  'true', 'real', 'big', 'small', 'little', 'good', 'bad', 'last', 'first', 'next',
-  'final'
-])
+const GENERIC_SINGLE_TITLES = new Set(
+  'dark lost you from her him run home life love time fire gold king queen boys girls friends crown wire shield flash arrow suits house office power evil see silo bones weeds scrubs cheers wings ghosts shameless revenge castle fringe grimm elementary supernatural heroes charmed titans legion prey drive heat rush crash signs split glass nope moon salt edge fury glory grace truth trust faith angel devil beast alien blood black white green red blue night day light shadow ghost dead alive gone away alone broken secret hidden silent wild free true real big small little good bad last first next final'.split(
+    ' '
+  )
+)
 
 export const EXCLUDED_UNMATCHED_GENRES = new Set([
   'documentary',
@@ -49,24 +29,24 @@ export const EXCLUDED_UNMATCHED_GENRES = new Set([
 
 const RESONANCE_GENRES = ['sci-fi', 'fantasy', 'mystery']
 
-export function normList (v) {
+export function normList(v) {
   if (!Array.isArray(v)) return []
-  return v.map(x => String(x || '').trim()).filter(Boolean)
+  return v.map((x) => String(x || '').trim()).filter(Boolean)
 }
 
-export function normCountries (raw) {
+export function normCountries(raw) {
   return String(raw || '')
     .split(/[,/]/)
-    .map(s => s.trim().toLowerCase())
+    .map((s) => s.trim().toLowerCase())
     .filter(Boolean)
 }
 
-export function normYear (raw) {
+export function normYear(raw) {
   const m = /\b(19\d\d|20\d\d)\b/.exec(String(raw || ''))
   return m ? Number(m[1]) : null
 }
 
-function normTitle (title) {
+function normTitle(title) {
   return String(title || '')
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
@@ -74,26 +54,29 @@ function normTitle (title) {
     .trim()
 }
 
-function tokenize (text) {
+function tokenize(text) {
   return String(text || '')
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter(w => w.length >= 3 && !STOP_WORDS.has(w))
+    .filter((w) => w.length >= 3 && !STOP_WORDS.has(w))
 }
 
-function escapeRegExp (s) {
+function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function pickBackdrop (m, imdbId) {
+function pickBackdrop(m, imdbId) {
   if (typeof m?.background === 'string' && m.background) return m.background
   if (typeof m?.backdrop === 'string' && m.backdrop) return m.backdrop
   return `/v1/backdrop/${imdbId}`
 }
 
-export function normalizeSimilarItem (m, fallbackType) {
-  const imdbId = String(m?.imdb_id || m?.imdbId || m?.id || '').replace(/^imdb:/i, '').split(':')[0].trim()
+export function normalizeSimilarItem(m, fallbackType) {
+  const imdbId = String(m?.imdb_id || m?.imdbId || m?.id || '')
+    .replace(/^imdb:/i, '')
+    .split(':')[0]
+    .trim()
   if (!IMDB_RE.test(imdbId)) return null
   const type = m?.type === 'series' || fallbackType === 'series' ? 'series' : 'movie'
   return {
@@ -111,13 +94,15 @@ export function normalizeSimilarItem (m, fallbackType) {
   }
 }
 
-export function extractFranchiseInfo (title) {
+export function extractFranchiseInfo(title) {
   const clean = String(title || '').trim()
   const fullNorm = normTitle(clean)
   const fullNoArticle = fullNorm.replace(/^(the|a|an)\s+/, '').trim()
   const hasSubtitle = /[:\-–—]/.test(clean)
   const rootRaw = hasSubtitle ? clean.split(/[:\-–—]/)[0].trim() : clean
-  const rootNorm = normTitle(rootRaw).replace(/^(the|a|an)\s+/, '').trim()
+  const rootNorm = normTitle(rootRaw)
+    .replace(/^(the|a|an)\s+/, '')
+    .trim()
   const queries = []
   if (hasSubtitle && rootNorm.length >= 4 && !STOP_WORDS.has(rootNorm)) {
     queries.push(rootRaw.replace(/^(the|a|an)\s+/i, '').trim())
@@ -136,8 +121,11 @@ export function extractFranchiseInfo (title) {
   }
 }
 
-export function buildSeedProfile (seed) {
-  const imdbId = String(seed?.imdb_id || seed?.imdbId || seed?.id || '').replace(/^imdb:/i, '').split(':')[0].trim()
+export function buildSeedProfile(seed) {
+  const imdbId = String(seed?.imdb_id || seed?.imdbId || seed?.id || '')
+    .replace(/^imdb:/i, '')
+    .split(':')[0]
+    .trim()
   const genres = normList(seed?.genres || seed?.genre)
   const cast = normList(seed?.cast)
   const writers = normList(seed?.writer || seed?.writers)
@@ -147,14 +135,14 @@ export function buildSeedProfile (seed) {
     title: String(seed?.name || seed?.title || imdbId).trim(),
     type: seed?.type === 'series' ? 'series' : 'movie',
     genres,
-    genreSet: new Set(genres.map(g => g.toLowerCase())),
+    genreSet: new Set(genres.map((g) => g.toLowerCase())),
     primaryGenre: genres[0] ? genres[0].toLowerCase() : '',
     cast,
-    castSet: new Set(cast.map(x => x.toLowerCase())),
+    castSet: new Set(cast.map((x) => x.toLowerCase())),
     writers,
-    writerSet: new Set(writers.map(x => x.toLowerCase())),
+    writerSet: new Set(writers.map((x) => x.toLowerCase())),
     directors,
-    directorSet: new Set(directors.map(x => x.toLowerCase())),
+    directorSet: new Set(directors.map((x) => x.toLowerCase())),
     countries: new Set(normCountries(seed?.country)),
     year: normYear(seed?.releaseInfo || seed?.year),
     descTokens: new Set(tokenize(seed?.description)),
@@ -162,7 +150,7 @@ export function buildSeedProfile (seed) {
   }
 }
 
-export function parseSignals (signals) {
+export function parseSignals(signals) {
   const list = Array.isArray(signals) ? signals : [...(signals || [])]
   let writerSearchHit = false
   let directorSearchHit = false
@@ -197,7 +185,7 @@ export function parseSignals (signals) {
   }
 }
 
-function scoreGenreAlignment (seedProfile, candGenreSet, inter) {
+function scoreGenreAlignment(seedProfile, candGenreSet, inter) {
   const union = new Set([...seedProfile.genreSet, ...candGenreSet]).size
   const jaccard = union > 0 ? inter / union : 0
   const recall = seedProfile.genreSet.size > 0 ? inter / seedProfile.genreSet.size : 0
@@ -218,7 +206,13 @@ function scoreGenreAlignment (seedProfile, candGenreSet, inter) {
   return score
 }
 
-function scoreFranchiseLineage (seedProfile, candTitle, hasCreatorOrCast, countryMatch, primaryGenreMatch) {
+function scoreFranchiseLineage(
+  seedProfile,
+  candTitle,
+  hasCreatorOrCast,
+  countryMatch,
+  primaryGenreMatch
+) {
   const candTitleNorm = normTitle(candTitle)
   const candNoArticle = candTitleNorm.replace(/^(the|a|an)\s+/, '').trim()
   const fr = seedProfile.franchise
@@ -228,7 +222,8 @@ function scoreFranchiseLineage (seedProfile, candTitle, hasCreatorOrCast, countr
   if (
     fr.fullNoArticle.length >= 4 &&
     !GENERIC_SINGLE_TITLES.has(fr.fullNoArticle) &&
-    (candTitleNorm.startsWith(`${fr.fullNorm} `) || candNoArticle.startsWith(`${fr.fullNoArticle} `))
+    (candTitleNorm.startsWith(`${fr.fullNorm} `) ||
+      candNoArticle.startsWith(`${fr.fullNoArticle} `))
   ) {
     return 34
   }
@@ -238,12 +233,13 @@ function scoreFranchiseLineage (seedProfile, candTitle, hasCreatorOrCast, countr
     new RegExp(`\\b${escapeRegExp(fr.rootNorm)}\\b`).test(candTitleNorm)
   ) {
     if (hasCreatorOrCast) return 30
-    if (countryMatch !== false && primaryGenreMatch && !GENERIC_SINGLE_TITLES.has(fr.rootNorm)) return 24
+    if (countryMatch !== false && primaryGenreMatch && !GENERIC_SINGLE_TITLES.has(fr.rootNorm))
+      return 24
   }
   return 0
 }
 
-function scoreQualityAndPopularity (candidateMeta, candYear, currentYear) {
+function scoreQualityAndPopularity(candidateMeta, candYear, currentYear) {
   let score = 0
   const rating = Number.parseFloat(candidateMeta?.imdbRating || candidateMeta?.rating || '')
   if (Number.isFinite(rating) && rating > 0) {
@@ -255,12 +251,14 @@ function scoreQualityAndPopularity (candidateMeta, candYear, currentYear) {
   }
   if (candYear && candYear > currentYear) score -= 12
 
-  const pop = Number(candidateMeta?.popularities?.trakt || 0) + Number(candidateMeta?.popularities?.moviedb || 0)
+  const pop =
+    Number(candidateMeta?.popularities?.trakt || 0) +
+    Number(candidateMeta?.popularities?.moviedb || 0)
   if (pop > 0) score += Math.min(Math.log10(pop + 1), 4) * 1.8
   return score
 }
 
-export function scoreSimilarCandidate (seedProfile, candidateMeta, ctx = {}) {
+export function scoreSimilarCandidate(seedProfile, candidateMeta, ctx = {}) {
   const candId = String(candidateMeta?.imdb_id || candidateMeta?.imdbId || candidateMeta?.id || '')
     .replace(/^imdb:/i, '')
     .split(':')[0]
@@ -272,7 +270,7 @@ export function scoreSimilarCandidate (seedProfile, candidateMeta, ctx = {}) {
   const currentYear = ctx.currentYear || new Date().getFullYear()
 
   const candGenres = normList(candidateMeta?.genres || candidateMeta?.genre)
-  const candGenreSet = new Set(candGenres.map(g => g.toLowerCase()))
+  const candGenreSet = new Set(candGenres.map((g) => g.toLowerCase()))
   const isTmdbCollaborative = sig.tmdbRecRank !== null || sig.tmdbSimRank !== null
   if (candGenreSet.size === 0 && !isTmdbCollaborative) return null
 
@@ -286,12 +284,16 @@ export function scoreSimilarCandidate (seedProfile, candidateMeta, ctx = {}) {
     if (seedProfile.genreSet.has(g)) inter++
   }
 
-  const candCast = normList(candidateMeta?.cast).map(x => x.toLowerCase())
-  const candWriters = normList(candidateMeta?.writer || candidateMeta?.writers).map(x => x.toLowerCase())
-  const candDirectors = normList(candidateMeta?.director || candidateMeta?.directors).map(x => x.toLowerCase())
-  const sharedCastList = candCast.filter(x => seedProfile.castSet.has(x))
-  const sharedWriters = candWriters.filter(x => seedProfile.writerSet.has(x)).length
-  const sharedDirectors = candDirectors.filter(x => seedProfile.directorSet.has(x)).length
+  const candCast = normList(candidateMeta?.cast).map((x) => x.toLowerCase())
+  const candWriters = normList(candidateMeta?.writer || candidateMeta?.writers).map((x) =>
+    x.toLowerCase()
+  )
+  const candDirectors = normList(candidateMeta?.director || candidateMeta?.directors).map((x) =>
+    x.toLowerCase()
+  )
+  const sharedCastList = candCast.filter((x) => seedProfile.castSet.has(x))
+  const sharedWriters = candWriters.filter((x) => seedProfile.writerSet.has(x)).length
+  const sharedDirectors = candDirectors.filter((x) => seedProfile.directorSet.has(x)).length
 
   if (inter === 0 && sharedWriters === 0 && sharedDirectors === 0 && sig.tmdbRecRank === null) {
     return null
@@ -302,19 +304,20 @@ export function scoreSimilarCandidate (seedProfile, candidateMeta, ctx = {}) {
   const candCountries = normCountries(candidateMeta?.country)
   let countryMatch = null
   if (seedProfile.countries.size > 0 && candCountries.length > 0) {
-    countryMatch = candCountries.some(c => seedProfile.countries.has(c))
+    countryMatch = candCountries.some((c) => seedProfile.countries.has(c))
     score += countryMatch ? 7 : -6
   }
 
-  const hasCreatorOrCast = (
+  const hasCreatorOrCast =
     sharedWriters > 0 ||
     sharedDirectors > 0 ||
     sharedCastList.length > 0 ||
     sig.writerSearchHit ||
     sig.directorSearchHit ||
     sig.castSearchNames.length > 0
+  const primaryGenreMatch = Boolean(
+    seedProfile.primaryGenre && candGenreSet.has(seedProfile.primaryGenre)
   )
-  const primaryGenreMatch = Boolean(seedProfile.primaryGenre && candGenreSet.has(seedProfile.primaryGenre))
   const franchiseBonus = scoreFranchiseLineage(
     seedProfile,
     candidateMeta?.name || candidateMeta?.title || '',
@@ -329,7 +332,7 @@ export function scoreSimilarCandidate (seedProfile, candidateMeta, ctx = {}) {
   if (sharedWriters > 0) score += 24 + Math.min(sharedWriters - 1, 2) * 18
   else if (sig.writerSearchHit) score += 14
 
-  const hasCorroboration = (
+  const hasCorroboration =
     franchiseBonus > 0 ||
     sharedWriters > 0 ||
     sharedDirectors > 0 ||
@@ -337,14 +340,13 @@ export function scoreSimilarCandidate (seedProfile, candidateMeta, ctx = {}) {
     sig.directorSearchHit ||
     sig.hop2WriterHit ||
     sig.hop2StemHit
-  )
   if (sharedCastList.length > 0) {
     const rawCast = 14 + Math.min(sharedCastList.length - 1, 2) * 7
-    const allProlific = sharedCastList.every(c => prolificCast.has(c))
-    score += (!hasCorroboration && allProlific) ? rawCast * 0.45 : rawCast
+    const allProlific = sharedCastList.every((c) => prolificCast.has(c))
+    score += !hasCorroboration && allProlific ? rawCast * 0.45 : rawCast
   } else if (sig.castSearchNames.length > 0) {
-    const allProlific = sig.castSearchNames.every(c => prolificCast.has(c))
-    score += (!hasCorroboration && allProlific) ? 3.5 : 8
+    const allProlific = sig.castSearchNames.every((c) => prolificCast.has(c))
+    score += !hasCorroboration && allProlific ? 3.5 : 8
   }
 
   if (primaryGenreMatch && countryMatch !== false) {
@@ -382,7 +384,7 @@ export function scoreSimilarCandidate (seedProfile, candidateMeta, ctx = {}) {
   return Math.round(score * 100) / 100
 }
 
-export function rankSimilarCandidates (seed, candidates, ctx = {}) {
+export function rankSimilarCandidates(seed, candidates, ctx = {}) {
   const seedProfile = buildSeedProfile(seed)
   const ranked = []
   for (const cand of candidates || []) {
@@ -397,6 +399,6 @@ export function rankSimilarCandidates (seed, candidates, ctx = {}) {
     if (!item) continue
     ranked.push({ item, score })
   }
-  ranked.sort((a, b) => (b.score - a.score) || a.item.imdbId.localeCompare(b.item.imdbId))
-  return ranked.map(r => r.item)
+  ranked.sort((a, b) => b.score - a.score || a.item.imdbId.localeCompare(b.item.imdbId))
+  return ranked.map((r) => r.item)
 }

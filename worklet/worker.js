@@ -191,7 +191,11 @@ function attachNode(next, owner) {
   })
   next.registerMediaSessions?.(mediaSessions)
   peerCommands = createPeerCommands(() => peerApi?.state || null, {
-    ensureHttpBridge: (opts) => peerApi?.ensureHttpBridge?.(opts)
+    ensureHttpBridge: (opts) => peerApi?.ensureHttpBridge?.(opts),
+    notify: (ev = 'update') => {
+      peerApi?.notify?.(ev)
+      if (ev === 'update') update()
+    }
   })
   node.swarm.on('update', update)
   node.onAccountChange?.(() => send({ event: 'account' }))

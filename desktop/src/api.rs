@@ -4530,13 +4530,116 @@ pub struct MetaCardWriteback {
     pub is_backdrop: bool,
 }
 
+/// Episode or track row attached to a `MetaDetailWriteback` written through to `POST /v1/meta/cache`.
+#[derive(Clone, Debug, Default)]
+pub struct MetaDetailItemWriteback {
+    pub label: String,
+    pub sub_id: String,
+    pub season: u16,
+    pub number: u16,
+    pub runtime_min: u16,
+}
+
+/// Full title card + detail written through to `POST /v1/meta/cache` so connected peers can resolve
+/// synopses, cast, directors, and episode lists over P2P without clearnet lookups.
+#[derive(Clone, Debug, Default)]
+pub struct MetaDetailWriteback {
+    pub imdb: String,
+    pub kind: Option<String>,
+    pub title: String,
+    pub year: Option<u16>,
+    pub rating_x10: Option<u16>,
+    pub runtime_min: Option<u16>,
+    pub genres: Vec<String>,
+    pub synopsis: String,
+    pub cast: Vec<String>,
+    pub directors: Vec<String>,
+    pub items: Vec<MetaDetailItemWriteback>,
+}
+
 const MAX_META_WRITEBACK_ART_BYTES: usize = 256 * 1024;
 
-struct MetaWritebackJob {
-    client: ApiClient,
-    info: MetaCardWriteback,
-    art_bytes: Vec<u8>,
-    check_existing_first: bool,
+enum MetaWritebackJob {
+    Art {
+        client: ApiClient,
+        info: MetaCardWriteback,
+        art_bytes: Vec<u8>,
+        check_existing_first: bool,
+    },
+    Detail {
+        client: ApiClient,
+        info: MetaDetailWriteback,
+    },
+}
+
+fn build_meta_detail_cache_payload(info: &MetaDetailWriteback) -> Value {
+    let clean_tt = info.imdb.trim().trim_start_matches("imdb:");
+    let canonical_id = if info.imdb.trim().starts_with("imdb:") {
+        info.imdb.trim().to_string()
+    } else {
+        format!("imdb:{clean_tt}")
+    };
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), Value::String(canonical_id));
+    if let Some(kind) = info.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("kind".into(), Value::String(kind.to_string()));
+    }
+    let title = info.title.trim();
+    if !title.is_empty() {
+        map.insert("title".into(), Value::String(title.to_string()));
+    }
+    if let Some(year) = info.year.filter(|&y| y > 0) {
+        map.insert("year".into(), Value::from(year));
+    }
+    if let Some(rating) = info.rating_x10.filter(|&r| r > 0 && r <= 100) {
+        map.insert("ratingX10".into(), Value::from(rating));
+    }
+    if let Some(runtime) = info.runtime_min.filter(|&r| r > 0) {
+        map.insert("runtimeMin".into(), Value::from(runtime));
+    }
+    if !info.genres.is_empty() {
+        map.insert(
+            "genres".into(),
+            Value::Array(info.genres.iter().take(16).cloned().map(Value::String).collect()),
+        );
+    }
+    let items: Vec<Value> = info
+        .items
+        .iter()
+        .take(512)
+        .map(|it| {
+            json!({
+                "label": it.label,
+                "subId": it.sub_id,
+                "season": it.season,
+                "number": it.number,
+                "runtimeMin": it.runtime_min,
+            })
+        })
+        .collect();
+    let mut detail_obj = serde_json::Map::new();
+    detail_obj.insert("synopsis".into(), Value::String(info.synopsis.clone()));
+    detail_obj.insert(
+        "cast".into(),
+        Value::Array(info.cast.iter().take(64).cloned().map(Value::String).collect()),
+    );
+    detail_obj.insert(
+        "directors".into(),
+        Value::Array(info.directors.iter().take(64).cloned().map(Value::String).collect()),
+    );
+    detail_obj.insert(
+        "tags".into(),
+        Value::Array(info.genres.iter().take(32).cloned().map(Value::String).collect()),
+    );
+    detail_obj.insert("items".into(), Value::Array(items));
+    if !clean_tt.is_empty() {
+        detail_obj.insert(
+            "externalIds".into(),
+            json!([{ "key": "imdb", "value": clean_tt }]),
+        );
+    }
+    map.insert("detail".into(), Value::Object(detail_obj));
+    Value::Object(map)
 }
 
 fn meta_writeback_sender() -> &'static std::sync::mpsc::SyncSender<MetaWritebackJob> {
@@ -4547,45 +4650,58 @@ fn meta_writeback_sender() -> &'static std::sync::mpsc::SyncSender<MetaWriteback
             .name("peartube-meta-writeback".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    if job.check_existing_first
-                        && let Ok(Some(card)) = job.client.meta_card(&job.info.imdb)
-                    {
-                        let already_has = if job.info.is_backdrop {
-                            !card.backdrop_hash.trim().is_empty()
-                        } else {
-                            !card.poster_hash.trim().is_empty()
-                        };
-                        if already_has {
-                            continue;
+                    match job {
+                        MetaWritebackJob::Art {
+                            client,
+                            info,
+                            art_bytes,
+                            check_existing_first,
+                        } => {
+                            if check_existing_first
+                                && let Ok(Some(card)) = client.meta_card(&info.imdb)
+                            {
+                                let already_has = if info.is_backdrop {
+                                    !card.backdrop_hash.trim().is_empty()
+                                } else {
+                                    !card.poster_hash.trim().is_empty()
+                                };
+                                if already_has {
+                                    continue;
+                                }
+                            }
+                            let mut map = serde_json::Map::new();
+                            map.insert("id".into(), Value::String(info.imdb.clone()));
+                            if let Some(kind) = info.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                map.insert("kind".into(), Value::String(kind.to_string()));
+                            }
+                            if let Some(title) = info.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                map.insert("title".into(), Value::String(title.to_string()));
+                            }
+                            if let Some(year) = info.year.filter(|&y| y > 0) {
+                                map.insert("year".into(), Value::from(year));
+                            }
+                            if let Some(rating) = info.rating_x10.filter(|&r| r > 0 && r <= 100) {
+                                map.insert("ratingX10".into(), Value::from(rating));
+                            }
+                            if !info.genres.is_empty() {
+                                map.insert(
+                                    "genres".into(),
+                                    Value::Array(info.genres.iter().cloned().map(Value::String).collect()),
+                                );
+                            }
+                            let field = if info.is_backdrop {
+                                "backdropBase64"
+                            } else {
+                                "posterBase64"
+                            };
+                            map.insert(field.into(), Value::String(encode_base64(&art_bytes)));
+                            let _ = client.post_meta_cache(&Value::Object(map));
+                        }
+                        MetaWritebackJob::Detail { client, info } => {
+                            let payload = build_meta_detail_cache_payload(&info);
+                            let _ = client.post_meta_cache(&payload);
                         }
                     }
-                    let mut map = serde_json::Map::new();
-                    map.insert("id".into(), Value::String(job.info.imdb.clone()));
-                    if let Some(kind) = job.info.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        map.insert("kind".into(), Value::String(kind.to_string()));
-                    }
-                    if let Some(title) = job.info.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        map.insert("title".into(), Value::String(title.to_string()));
-                    }
-                    if let Some(year) = job.info.year.filter(|&y| y > 0) {
-                        map.insert("year".into(), Value::from(year));
-                    }
-                    if let Some(rating) = job.info.rating_x10.filter(|&r| r > 0 && r <= 100) {
-                        map.insert("ratingX10".into(), Value::from(rating));
-                    }
-                    if !job.info.genres.is_empty() {
-                        map.insert(
-                            "genres".into(),
-                            Value::Array(job.info.genres.iter().cloned().map(Value::String).collect()),
-                        );
-                    }
-                    let field = if job.info.is_backdrop {
-                        "backdropBase64"
-                    } else {
-                        "posterBase64"
-                    };
-                    map.insert(field.into(), Value::String(encode_base64(&job.art_bytes)));
-                    let _ = job.client.post_meta_cache(&Value::Object(map));
                 }
             });
         tx
@@ -4623,11 +4739,39 @@ pub fn enqueue_meta_art_writeback(
     {
         return;
     }
-    let _ = meta_writeback_sender().try_send(MetaWritebackJob {
+    let _ = meta_writeback_sender().try_send(MetaWritebackJob::Art {
         client: client.clone(),
         info,
         art_bytes,
         check_existing_first,
+    });
+}
+
+/// Non-blocking fire-and-forget write-through of external title metadata + detail (synopsis, cast,
+/// directors, episode items) to `POST /v1/meta/cache` for P2P sharing.
+pub fn enqueue_meta_detail_writeback(client: Option<&ApiClient>, info: MetaDetailWriteback) {
+    let Some(client) = client else {
+        return;
+    };
+    let clean_id = info.imdb.trim();
+    if clean_id.is_empty() || info.title.trim().is_empty() {
+        return;
+    }
+    static SEEN_DETAIL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN_DETAIL.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let dedup_key = format!("{}:detail", clean_id.to_ascii_lowercase());
+    if let Ok(mut guard) = seen.lock() {
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
+        if !guard.insert(dedup_key) {
+            return;
+        }
+    }
+    let _ = meta_writeback_sender().try_send(MetaWritebackJob::Detail {
+        client: client.clone(),
+        info,
     });
 }
 
@@ -4640,6 +4784,37 @@ mod art_cache_tests {
         assert_eq!(super::encode_base64(b"fo"), "Zm8=");
         assert_eq!(super::encode_base64(b"foo"), "Zm9v");
         assert_eq!(super::encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn build_meta_detail_cache_payload_encodes_card_and_detail() {
+        let payload = super::build_meta_detail_cache_payload(&super::MetaDetailWriteback {
+            imdb: "tt0133093".into(),
+            kind: Some("movie".into()),
+            title: "The Matrix".into(),
+            year: Some(1999),
+            rating_x10: Some(87),
+            runtime_min: Some(136),
+            genres: vec!["Action".into(), "Sci-Fi".into()],
+            synopsis: "A computer hacker learns about reality.".into(),
+            cast: vec!["Keanu Reeves".into()],
+            directors: vec!["Lana Wachowski".into()],
+            items: vec![super::MetaDetailItemWriteback {
+                label: "Pilot".into(),
+                sub_id: "imdb:tt0133093:s01e01".into(),
+                season: 1,
+                number: 1,
+                runtime_min: 45,
+            }],
+        });
+        assert_eq!(payload["id"], "imdb:tt0133093");
+        assert_eq!(payload["ratingX10"], 87);
+        assert_eq!(payload["runtimeMin"], 136);
+        assert_eq!(payload["detail"]["synopsis"], "A computer hacker learns about reality.");
+        assert_eq!(payload["detail"]["cast"][0], "Keanu Reeves");
+        assert_eq!(payload["detail"]["directors"][0], "Lana Wachowski");
+        assert_eq!(payload["detail"]["items"][0]["subId"], "imdb:tt0133093:s01e01");
+        assert_eq!(payload["detail"]["externalIds"][0]["value"], "tt0133093");
     }
     use super::*;
 
@@ -6586,12 +6761,41 @@ mod tests {
             for (want_method, want_path, status, content_type, resp_body) in routes {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                let mut buf = [0u8; 8192];
-                let n = stream.read(&mut buf).expect("read request");
-                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let mut parts = raw.splitn(2, "\r\n\r\n");
-                let head = parts.next().unwrap_or("");
-                let req_body = parts.next().unwrap_or("").to_string();
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let n = stream.read(&mut chunk).expect("read request");
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let head_str = String::from_utf8_lossy(&raw_bytes[..pos]);
+                            for line in head_str.lines().skip(1) {
+                                if let Some((name, val)) = line.split_once(':') {
+                                    if name.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = val.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw_bytes.len() >= end + content_length {
+                            break;
+                        }
+                    }
+                    assert!(raw_bytes.len() <= 1024 * 1024, "mock request exceeded 1 MiB");
+                }
+                let end = header_end.expect("missing HTTP header terminator");
+                let head = String::from_utf8_lossy(&raw_bytes[..end - 4]).into_owned();
+                let body_end = (end + content_length).min(raw_bytes.len());
+                let req_body = String::from_utf8_lossy(&raw_bytes[end..body_end]).into_owned();
                 let first_line = head.lines().next().unwrap_or("");
                 let mut toks = first_line.split_whitespace();
                 let method = toks.next().unwrap_or("").to_string();
@@ -6612,6 +6816,7 @@ mod tests {
                 stream.write_all(resp_head.as_bytes()).expect("write head");
                 stream.write_all(&resp_body).expect("write body");
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
             seen
         });

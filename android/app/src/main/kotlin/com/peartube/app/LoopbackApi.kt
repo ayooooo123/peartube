@@ -2158,6 +2158,13 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         ).mapCatching { MetaSourcesState.from(it) }.getOrThrow()
     }
 
+    suspend fun postMetaCache(payload: JSONObject): Result<JSONObject> = requestJson(
+        method = "POST",
+        path = "/v1/meta/cache",
+        body = payload,
+        readTimeoutMs = 5_000,
+    )
+
     suspend fun chromecastDiscover(
         timeoutMs: Int = 2_500,
         hosts: List<String> = emptyList(),

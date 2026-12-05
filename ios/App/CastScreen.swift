@@ -405,7 +405,7 @@ struct CastScreen: View {
                 Button("Disconnect") {
                     model.disconnectLanTv()
                     if linkedToCastSession {
-                        Task { await model.stopCast(stopPlayback: false, clearReceiver: false) }
+                        Task { await model.stopCast(stopPlayback: false) }
                     }
                 }
                     .font(.caption2.weight(.semibold))

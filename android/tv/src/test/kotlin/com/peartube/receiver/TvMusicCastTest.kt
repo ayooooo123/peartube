@@ -181,4 +181,40 @@ class TvMusicCastTest {
         assertFalse(idleJson.getBoolean("playing"))
         assertTrue(idleJson.getBoolean("ended"))
     }
+
+    @Test
+    fun hidesBottomMiniBarForCastMusicWhileKeepingLocalMusicBar() {
+        val castMusic = TvMusicPlayerState(
+            trackTitle = "Starboy",
+            artist = "The Weeknd",
+            playing = true,
+            isCast = true,
+            expanded = false,
+        )
+        assertFalse(TvMusicCastLogic.shouldShowBottomMiniBar(castMusic))
+        assertFalse(TvMusicCastLogic.shouldShowBottomMiniBar(castMusic.copy(expanded = true)))
+
+        val localTrack = Entry(
+            key = "k-1",
+            id = "music:1",
+            title = "Discovery",
+            size = 10_000_000L,
+            sha256 = "",
+            local = true,
+            streamUrl = "http://127.0.0.1/a.flac",
+            music = MusicMeta(artist = "Daft Punk", title = "Digital Love"),
+        )
+        val row = com.peartube.app.LibraryCatalog.build(listOf(localTrack)).allTracks.first()
+        val localMusic = TvMusicPlayerState(
+            trackTitle = "Digital Love",
+            artist = "Daft Punk",
+            queue = listOf(row),
+            index = 0,
+            playing = true,
+            isCast = false,
+            expanded = false,
+        )
+        assertTrue(TvMusicCastLogic.shouldShowBottomMiniBar(localMusic))
+        assertFalse(TvMusicCastLogic.shouldShowBottomMiniBar(localMusic.copy(expanded = true)))
+    }
 }

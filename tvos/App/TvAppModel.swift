@@ -146,6 +146,7 @@ final class TvAppModel: ObservableObject {
     @Published var routeStack: [TvRoute] = []
     @Published var quickMenu: TvQuickActionMenu?
     @Published var activePlayback: TvPlaybackSession?
+    weak var activeVideoController: TvPlayerController?
 
     // Dedicated Music Player & LAN Cast Receiver
     let musicPlayer = TvMusicPlayerController()
@@ -265,20 +266,86 @@ final class TvAppModel: ObservableObject {
         }
         castReceiver.stateProvider = { [weak self] in
             guard let self else { return ["status": "idle"] }
-            if self.musicPlayer.state.isCastActive {
-                return self.musicPlayer.castStateDictionary()
-            }
-            if let video = self.activePlayback, video.kind == "cast" {
-                return [
-                    "status": "playing",
-                    "playing": true,
-                    "mediaKind": "video",
-                    "entry": ["key": video.entryKey, "title": video.title]
-                ]
-            }
-            return ["status": "idle", "playing": false]
+            return self.remoteStateDictionary()
         }
         castReceiver.start()
+    }
+
+    static func resolveRemoteTab(_ raw: String) -> TvTab? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "home": return .home
+        case "library": return .library
+        case "discover": return .discover
+        case "search": return .search
+        case "providers", "settings": return .providers
+        case "account": return .account
+        default: return nil
+        }
+    }
+
+    func remoteStateDictionary() -> [String: Any] {
+        let tabs = TvTab.allCases.map { $0.rawValue.lowercased() }
+        let currentTabName = activeTab.rawValue.lowercased()
+        let canBack = activePlayback != nil || musicPlayer.state.expanded || !routeStack.isEmpty || showSourcesSheet || quickMenu != nil
+        let caps = ["dpad", "tabs", "search", "media"]
+
+        if let video = activePlayback {
+            let ctrl = activeVideoController
+            let isPlaying = ctrl?.isPlaying ?? true
+            let posMs = ctrl?.positionMs ?? video.startPositionMs
+            let durMs = ctrl?.durationMs ?? 0
+            return [
+                "status": isPlaying ? "playing" : "paused",
+                "playing": isPlaying,
+                "buffering": false,
+                "positionMs": max(0, posMs),
+                "durationMs": max(0, durMs),
+                "mediaKind": "video",
+                "playbackKind": video.kind,
+                "expanded": false,
+                "entry": [
+                    "key": video.entryKey,
+                    "title": video.title,
+                    "subtitle": video.subtitle
+                ],
+                "currentTab": currentTabName,
+                "tabs": tabs,
+                "canGoBack": true,
+                "hasActiveVideo": true,
+                "hasActiveMusic": musicPlayer.state.isActive,
+                "capabilities": caps
+            ]
+        }
+
+        if musicPlayer.state.isActive {
+            var dict = musicPlayer.castStateDictionary()
+            dict["playbackKind"] = musicPlayer.state.isCastActive ? "cast" : "local"
+            dict["hasNextTrack"] = musicPlayer.state.index + 1 < musicPlayer.state.queue.count
+            dict["hasPrevTrack"] = musicPlayer.state.index > 0
+            dict["currentTab"] = currentTabName
+            dict["tabs"] = tabs
+            dict["canGoBack"] = canBack
+            dict["hasActiveVideo"] = false
+            dict["hasActiveMusic"] = true
+            dict["capabilities"] = caps
+            return dict
+        }
+
+        return [
+            "status": "idle",
+            "playing": false,
+            "buffering": false,
+            "positionMs": 0,
+            "durationMs": 0,
+            "mediaKind": "none",
+            "expanded": false,
+            "currentTab": currentTabName,
+            "tabs": tabs,
+            "canGoBack": canBack,
+            "hasActiveVideo": false,
+            "hasActiveMusic": false,
+            "capabilities": caps
+        ]
     }
 
     func receiveCastLoad(_ req: TvCastLoadRequest) {
@@ -328,12 +395,125 @@ final class TvAppModel: ObservableObject {
     }
 
     func receiveCastCommand(_ cmd: TvCastControlRequest) {
-        if musicPlayer.handleCastCommand(action: cmd.action, positionMs: cmd.positionMs, deltaMs: cmd.deltaMs) {
-            return
+        let action = cmd.action.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !action.isEmpty else { return }
+
+        let hasVideo = activePlayback != nil
+        let hasMusic = musicPlayer.state.isActive
+
+        switch action {
+        case "play":
+            if hasVideo {
+                activeVideoController?.play()
+            } else if hasMusic && !musicPlayer.state.playing {
+                musicPlayer.togglePlayPause()
+            }
+        case "pause":
+            if hasVideo {
+                activeVideoController?.pause()
+            } else if hasMusic && musicPlayer.state.playing {
+                musicPlayer.togglePlayPause()
+            }
+        case "togglePlay":
+            if hasVideo {
+                activeVideoController?.togglePlayPause()
+            } else if hasMusic {
+                musicPlayer.togglePlayPause()
+            }
+        case "seek":
+            guard let pos = cmd.positionMs else { return }
+            if hasVideo {
+                activeVideoController?.seekTo(positionMs: pos)
+            } else if hasMusic {
+                musicPlayer.seek(toMs: pos)
+            }
+        case "skip":
+            guard let delta = cmd.deltaMs else { return }
+            if hasVideo {
+                activeVideoController?.seekBy(deltaMs: delta)
+            } else if hasMusic {
+                musicPlayer.skip(byMs: delta)
+            }
+        case "stop":
+            if hasVideo {
+                stopPlayback()
+            } else if hasMusic {
+                musicPlayer.stop()
+            }
+        case "nextTrack":
+            if hasMusic { musicPlayer.nextTrack() }
+        case "prevTrack":
+            if hasMusic { musicPlayer.previousTrack() }
+        case "expandMusic":
+            if hasMusic { musicPlayer.expand() }
+        case "minimizeMusic":
+            if hasMusic { musicPlayer.minimize() }
+        case "tab":
+            if let target = Self.resolveRemoteTab(cmd.value) {
+                if musicPlayer.state.expanded { musicPlayer.minimize() }
+                selectTab(target)
+            }
+        case "search":
+            let q = (cmd.query.isEmpty ? cmd.value : cmd.query).trimmingCharacters(in: .whitespacesAndNewlines)
+            if musicPlayer.state.expanded { musicPlayer.minimize() }
+            selectTab(.search)
+            if !q.isEmpty {
+                submitSearch(q)
+            }
+        case "home":
+            if hasVideo { stopPlayback() }
+            if musicPlayer.state.expanded { musicPlayer.minimize() }
+            selectTab(.home)
+        case "back":
+            if hasVideo {
+                stopPlayback()
+            } else if musicPlayer.state.expanded {
+                musicPlayer.minimize()
+            } else {
+                _ = navigateBack()
+            }
+        case "left":
+            if hasVideo {
+                activeVideoController?.seekBy(deltaMs: -10_000)
+            } else if musicPlayer.state.expanded {
+                musicPlayer.previousTrack()
+            } else {
+                stepActiveTab(by: -1)
+            }
+        case "right":
+            if hasVideo {
+                activeVideoController?.seekBy(deltaMs: 10_000)
+            } else if musicPlayer.state.expanded {
+                musicPlayer.nextTrack()
+            } else {
+                stepActiveTab(by: 1)
+            }
+        case "up":
+            if hasMusic && !musicPlayer.state.expanded && !hasVideo {
+                musicPlayer.expand()
+            } else if !hasVideo && !routeStack.isEmpty {
+                _ = navigateBack()
+            }
+        case "down":
+            if musicPlayer.state.expanded {
+                musicPlayer.minimize()
+            }
+        case "select", "enter", "ok":
+            if hasVideo {
+                activeVideoController?.togglePlayPause()
+            } else if hasMusic {
+                musicPlayer.togglePlayPause()
+            }
+        default:
+            _ = musicPlayer.handleCastCommand(action: action, positionMs: cmd.positionMs, deltaMs: cmd.deltaMs)
         }
-        if cmd.action == "stop", activePlayback?.kind == "cast" {
-            stopPlayback()
-        }
+    }
+
+    private func stepActiveTab(by delta: Int) {
+        let all = TvTab.allCases
+        guard let idx = all.firstIndex(of: activeTab), !all.isEmpty else { return }
+        let nextIdx = (idx + delta + all.count) % all.count
+        selectTab(all[nextIdx])
     }
 
     func bootstrap() async {

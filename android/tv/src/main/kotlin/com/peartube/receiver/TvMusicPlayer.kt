@@ -148,6 +148,13 @@ object TvMusicCastLogic {
         return hasAudio && !hasVideo
     }
 
+    /**
+     * Cast music stays accessible through the top navigation menu indicator pill (`TvMusicTopNavPill`)
+     * without taking up the bottom of the screen with the full-width mini bar.
+     */
+    fun shouldShowBottomMiniBar(state: TvMusicPlayerState): Boolean =
+        state.isActive && !state.expanded && !state.isCast
+
     fun parseCastTrackMetadata(
         cmd: TvCommand,
         matchedEntry: Entry? = null,
@@ -362,33 +369,36 @@ fun TvMusicTopNavPill(
                 onFocusChange = { focused = it },
                 onClick = onClick,
             )
-            .padding(horizontal = 14.dp, vertical = 7.dp),
+            .padding(horizontal = 11.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        TvMusicEqualizerBars(playing = state.playing, color = eqColor, barWidth = 2.5.dp, maxHeight = 13.dp)
+        TvMusicEqualizerBars(playing = state.playing, color = eqColor, barWidth = 2.5.dp, maxHeight = 12.dp)
         Text(
             text = title,
             color = fg,
-            fontSize = 14.sp,
+            fontSize = 13.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 180.dp),
+            modifier = Modifier.widthIn(max = 116.dp),
         )
         if (state.isCast) {
             Box(
                 modifier = Modifier
                     .clip(CircleShape)
                     .background(if (focused) TvPearlInk.copy(alpha = 0.14f) else TvAccent.copy(alpha = 0.2f))
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
             ) {
                 Text(
                     text = "CAST",
                     color = if (focused) TvPearlInk else TvAccent,
-                    fontSize = 10.sp,
+                    fontSize = 9.5.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 0.6.sp,
+                    letterSpacing = 0.5.sp,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
         }
@@ -398,7 +408,7 @@ fun TvMusicTopNavPill(
 @Composable
 fun TvMusicMiniBarHost(model: TvModel) {
     val musicState by model.musicState.collectAsState()
-    if (!musicState.isActive || musicState.expanded) return
+    if (!TvMusicCastLogic.shouldShowBottomMiniBar(musicState)) return
     Box(Modifier.padding(horizontal = 44.dp, vertical = 10.dp)) {
         TvMusicMiniBar(
             state = musicState,

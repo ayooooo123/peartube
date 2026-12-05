@@ -1220,18 +1220,19 @@ fun TvTopNavBar(
         }
 
         // Right ambient cluster: Now Playing music pill (when active), Queue (when active), Cast icon button, Wall Clock
+        val showMusicPill = musicState.isActive && !musicState.expanded
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (musicState.isActive && !musicState.expanded) {
+            if (showMusicPill) {
                 TvMusicTopNavPill(
                     state = musicState,
                     onClick = onOpenMusicPlayer,
                     modifier = downMod,
                 )
             }
-            if (queuedCount > 0) {
+            if (queuedCount > 0 && !showMusicPill) {
                 TvTopNavIconPill(
                     glyph = TvGlyph.Queue,
                     label = "Queue ($queuedCount)",
@@ -1240,19 +1241,23 @@ fun TvTopNavBar(
                     modifier = downMod,
                 )
             }
-            TvTopNavIconPill(
-                glyph = TvGlyph.Cast,
-                label = if (castActive) "Casting" else "Cast",
-                tint = if (castActive) TvAccent else TvInk.copy(alpha = 0.86f),
-                statusDot = if (castActive) TvAccent else if (peerCount > 0L) TvBrand else null,
-                onClick = onOpenCastQr,
-                modifier = downMod,
-            )
+            if (!showMusicPill || !musicState.isCast) {
+                TvTopNavIconPill(
+                    glyph = TvGlyph.Cast,
+                    label = if (castActive) "Casting" else "Cast",
+                    tint = if (castActive) TvAccent else TvInk.copy(alpha = 0.86f),
+                    statusDot = if (castActive) TvAccent else if (peerCount > 0L) TvBrand else null,
+                    onClick = onOpenCastQr,
+                    modifier = downMod,
+                )
+            }
             Text(
                 text = clock.wallClockText,
                 color = TvWhite.copy(alpha = 0.92f),
-                fontSize = 16.sp,
+                fontSize = 15.sp,
                 fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
             )
         }
     }
@@ -1298,6 +1303,7 @@ private fun TvTopNavPillItem(
             fontSize = 14.sp,
             fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1,
+            softWrap = false,
         )
     }
 }

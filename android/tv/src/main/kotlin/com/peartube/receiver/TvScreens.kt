@@ -279,37 +279,6 @@ fun TvRootScreen(model: TvModel) {
                             )
                         }
                     }
-
-                    // Floating notices & stream-resolution feedback over the stage
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .fillMaxWidth()
-                            .padding(horizontal = 44.dp, vertical = if (isMainRoute) 72.dp else 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        errorBanner?.let { err ->
-                            TvBanner(text = err, isError = true, onDismiss = model::clearErrorBanner)
-                        }
-                        notice?.let { msg ->
-                            TvBanner(text = msg, isError = false, onDismiss = model::clearNotice)
-                        }
-                        if (externalPlayBusy) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(TvBrandSoft.copy(alpha = 0.94f))
-                                    .border(1.dp, TvBrand.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
-                                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                CircularProgressIndicator(color = TvAccent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                Text("Finding best stream…", color = TvInk, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                            }
-                        }
-                    }
                 }
 
                 TvMusicMiniBarHost(model = model)
@@ -337,6 +306,48 @@ fun TvRootScreen(model: TvModel) {
                     .align(Alignment.TopCenter)
                     .onFocusChanged { topNavFocused = it.hasFocus },
             )
+        }
+
+        // Floating notices & stream-resolution feedback above the stage, anchored cleanly at bottom-center
+        // so it never overlaps or slips behind the top navigation bar.
+        if (errorBanner != null || notice != null || externalPlayBusy) {
+            val bottomOffset = if (TvMusicCastLogic.shouldShowBottomMiniBar(musicState)) 96.dp else 28.dp
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .widthIn(max = 560.dp)
+                    .padding(start = 44.dp, end = 44.dp, bottom = bottomOffset),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                errorBanner?.let { err ->
+                    TvBanner(text = err, isError = true, onDismiss = model::clearErrorBanner)
+                }
+                notice?.let { msg ->
+                    TvBanner(text = msg, isError = false, onDismiss = model::clearNotice)
+                }
+                if (externalPlayBusy) {
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(TvSurface.copy(alpha = 0.94f))
+                            .border(1.dp, TvBrand.copy(alpha = 0.65f), CircleShape)
+                            .padding(horizontal = 20.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(color = TvAccent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = "Finding best stream…",
+                            color = TvInk,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
         }
 
         if (musicExpanded) {

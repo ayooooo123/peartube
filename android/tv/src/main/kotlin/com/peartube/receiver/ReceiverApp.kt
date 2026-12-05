@@ -28,6 +28,8 @@ class ReceiverApp : Application() {
         private set
     lateinit var model: TvModel
         private set
+    lateinit var remoteServer: TvRemoteServer
+        private set
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var multicastLock: WifiManager.MulticastLock? = null
     private var highPerfWifiLock: WifiManager.WifiLock? = null
@@ -45,6 +47,13 @@ class ReceiverApp : Application() {
         }
         worker = ReceiverWorker(this)
         model = TvModel(this, worker)
+        remoteServer = TvRemoteServer(
+            context = this,
+            stateProvider = { model.buildRemoteStateJson() },
+            onCommand = { cmd -> model.handleRemoteCommand(cmd) },
+            onLoad = { req -> model.handleRemoteLoad(req) },
+        )
+        model.attachRemoteServer(remoteServer)
         ensureRunning()
     }
 
@@ -56,6 +65,7 @@ class ReceiverApp : Application() {
         if (running) return
         running = true
         val tvName = Build.MODEL?.takeIf { it.isNotBlank() }?.let { "PearTube TV · $it" } ?: "PearTube TV"
+        remoteServer.start(tvName)
         val castDir = File(noBackupFilesDir, "cast")
         appScope.launch {
             val savedSettings = Settings.scrubMnemonic(castDir)

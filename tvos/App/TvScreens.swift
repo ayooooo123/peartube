@@ -40,6 +40,9 @@ private struct TvRootViewBody: View {
                             model.updatePlaybackProgress(session: playback, positionMs: pos, durationMs: dur)
                         }
                         model.stopPlayback()
+                    },
+                    onControllerAttach: { controller in
+                        model.activeVideoController = controller
                     }
                 )
                 .id(playback.id)

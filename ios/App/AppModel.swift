@@ -5485,9 +5485,35 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func controlLanTv(_ action: String, positionMs: Double? = nil, deltaMs: Double? = nil) async {
+    func connectToLanTv(_ device: LanTvCastDevice) async {
+        await lanTvCast.connect(to: device)
+    }
+
+    func disconnectLanTv() {
+        lanTvCast.disconnect()
+    }
+
+    func controlLanTv(
+        _ action: String,
+        positionMs: Double? = nil,
+        deltaMs: Double? = nil,
+        value: String? = nil,
+        query: String? = nil,
+        stream: Int? = nil,
+        volume: Double? = nil,
+        muted: Bool? = nil
+    ) async {
         do {
-            try await lanTvCast.command(action: action, positionMs: positionMs, deltaMs: deltaMs)
+            try await lanTvCast.command(
+                action: action,
+                positionMs: positionMs,
+                deltaMs: deltaMs,
+                value: value,
+                query: query,
+                stream: stream,
+                volume: volume,
+                muted: muted
+            )
         } catch {
             self.error = error.localizedDescription
         }
@@ -5497,6 +5523,11 @@ final class AppModel: ObservableObject {
         selectedReceiver = receiver.id
         if let pendingCast { await castPlay(receiver: receiver.id, entry: pendingCast, position: pendingCastPosition) }
         else {
+            if let lanMatch = lanTvCast.matchingDevice(forReceiverId: receiver.id, name: receiver.name) {
+                await connectToLanTv(lanMatch)
+                _ = try? await castRequest("castAttach", ["receiverId": receiver.id])
+                return
+            }
             do { _ = try await castRequest("castAttach", ["receiverId": receiver.id]); showCast = false; notice = "Ready on \(receiver.name)" } catch { self.error = error.localizedDescription }
         }
     }

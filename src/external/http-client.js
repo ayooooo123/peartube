@@ -107,7 +107,10 @@ export function httpFetch(url, opts = {}) {
     redirects = 0,
     allowPrivate = privateUrlsAllowed(),
     binary = false,
-    agent = false
+    agent = false,
+    // Optional policy check for every redirect hop (e.g. a privacy switch that turned on
+    // mid-request); returning false fails the request instead of following the redirect.
+    allowHop = null
   } = opts
 
   return new Promise((resolve, reject) => {
@@ -139,6 +142,10 @@ export function httpFetch(url, opts = {}) {
         if (REDIRECT_CODES.has(code) && res.headers.location && redirects < MAX_REDIRECTS) {
           res.resume?.()
           const nextUrl = new URL(res.headers.location, u)
+          if (allowHop && !allowHop(nextUrl.href)) {
+            done(Object.assign(new Error('Redirect blocked by request policy'), { status: 451 }))
+            return
+          }
           const nextHeaders = nextUrl.origin === u.origin ? headers : stripCrossOriginAuth(headers)
           const nextMethod = code === 307 || code === 308 ? method : 'GET'
           const nextBody = code === 307 || code === 308 ? body : null

@@ -159,6 +159,7 @@ export function parseSignals(signals) {
   let hop2WriterHit = false
   let hop2StemHit = false
   let seriesWeight = null
+  let seriesOrder = null
   let tmdbRecRank = null
   let tmdbSimRank = null
   const castSearchNames = []
@@ -169,8 +170,12 @@ export function parseSignals(signals) {
     else if (s.startsWith('cast:')) castSearchNames.push(s.slice(5).toLowerCase())
     else if (s.startsWith('hop2-writer:')) hop2WriterHit = true
     else if (s.startsWith('series:')) {
-      const w = Number(s.slice(7))
+      // `series:<weight 0..1>[:<order>]`
+      const [w, order] = s.slice(7).split(':').map(Number)
       if (Number.isFinite(w) && (seriesWeight === null || w > seriesWeight)) seriesWeight = w
+      if (Number.isInteger(order) && (seriesOrder === null || order < seriesOrder)) {
+        seriesOrder = order
+      }
     } else if (s.startsWith('hop2-stem:')) hop2StemHit = true
     else if (s.startsWith('tmdb:rec:')) {
       const rank = Number(s.slice(9))
@@ -188,7 +193,8 @@ export function parseSignals(signals) {
     tmdbRecRank,
     tmdbSimRank,
     castSearchNames,
-    seriesWeight
+    seriesWeight,
+    seriesOrder
   }
 }
 
@@ -332,11 +338,16 @@ export function scoreSimilarCandidate(seedProfile, candidateMeta, ctx = {}) {
     seedProfile.primaryGenre && candGenreSet.has(seedProfile.primaryGenre)
   )
   const candRating = Number.parseFloat(candidateMeta?.imdbRating || candidateMeta?.rating || '')
+  const candYear = normYear(candidateMeta?.releaseInfo || candidateMeta?.year)
   // A curated film-series link (Wikidata P179) counts like a title-lineage match, so a series
   // whose titles share no words (Casino Royale -> Quantum of Solace) still ranks as one.
-  // Members sharing more cast with the seed earn up to 32.
+  // Members sharing more cast with the seed earn up to 28, and closer release years up to 4.
+  const seriesEra =
+    seedProfile.year && candYear ? Math.max(0, 1 - Math.abs(seedProfile.year - candYear) / 20) : 0
   const rawFranchiseBonus = Math.max(
-    sig.seriesWeight === null ? 0 : 16 + 16 * Math.min(Math.max(sig.seriesWeight, 0), 1),
+    sig.seriesWeight === null
+      ? 0
+      : 16 + 12 * Math.min(Math.max(sig.seriesWeight, 0), 1) + 4 * seriesEra,
     scoreFranchiseLineage(
       seedProfile,
       candidateMeta?.name || candidateMeta?.title || '',
@@ -380,7 +391,6 @@ export function scoreSimilarCandidate(seedProfile, candidateMeta, ctx = {}) {
     score += Math.min(hop2Bonus, 26)
   }
 
-  const candYear = normYear(candidateMeta?.releaseInfo || candidateMeta?.year)
   if (seedProfile.year && candYear) {
     const diff = Math.abs(seedProfile.year - candYear)
     if (diff <= 8) score += 6
@@ -447,10 +457,28 @@ export function rankSimilarCandidates(seed, candidates, ctx = {}) {
     if (score === null) continue
     const item = normalizeSimilarItem(meta, seedProfile.type)
     if (!item) continue
-    const seriesMember = [...(cand?.signals || [])].some((s) => s.startsWith('series:'))
-    ranked.push({ item, score, franchise: seriesMember || isFranchiseMatch(seedProfile, meta) })
+    const { seriesWeight, seriesOrder } = parseSignals(cand?.signals)
+    const seriesMember = seriesWeight !== null
+    ranked.push({
+      item,
+      score,
+      seriesMember,
+      seriesOrder: seriesOrder ?? Number.MAX_SAFE_INTEGER,
+      franchise: seriesMember || isFranchiseMatch(seedProfile, meta)
+    })
   }
-  ranked.sort((a, b) => b.score - a.score || a.item.imdbId.localeCompare(b.item.imdbId))
+  // Equal scores keep the film-series order (shared cast, then release-year distance).
+  ranked.sort(
+    (a, b) =>
+      b.score - a.score ||
+      a.seriesOrder - b.seriesOrder ||
+      a.item.imdbId.localeCompare(b.item.imdbId)
+  )
+
+  // A long film series (25 Bond films) must not flood the shelf: keep at most `maxSeries`
+  // members, of which the first `maxFranchiseHead` franchise rows lead.
+  const maxSeries = Number.isInteger(ctx.maxSeries) ? ctx.maxSeries : 6
+  let seriesKept = 0
 
   const maxFranchiseHead = Number.isInteger(ctx.maxFranchiseHead) ? ctx.maxFranchiseHead : 4
   const head = []
@@ -458,6 +486,7 @@ export function rankSimilarCandidates(seed, candidates, ctx = {}) {
   let franchiseKept = 0
   let nonFranchiseKept = 0
   for (const row of ranked) {
+    if (row.seriesMember && seriesKept++ >= maxSeries) continue
     if (row.franchise) {
       if (franchiseKept < maxFranchiseHead) {
         franchiseKept++

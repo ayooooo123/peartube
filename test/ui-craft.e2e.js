@@ -285,13 +285,18 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     await waitFor(`document.body?.classList.contains('loaded') && document.querySelectorAll('#albums .album-card').length === 1`, 'album card rendered on Listen')
 
     // 1. Optical Frame styling & zero resting corner play buttons on album cards (both dark & light color schemes)
-    const readSleeveFrame = () => evaluate(`(() => {
-      const sleeve = document.querySelector('#albums .album-card .sleeve')
-      const shadow = getComputedStyle(sleeve).boxShadow
-      const afterShadow = getComputedStyle(sleeve, '::after').boxShadow
-      const cornerPlays = document.querySelectorAll('#albums .album-card .album-play').length
-      return { shadow, afterShadow, cornerPlays }
-    })()`)
+    // Listen can render its album grid again just after the first paint, so the card read here may be gone for a
+    // moment (CI: "getComputedStyle ... parameter 1 is not of type 'Element'"). Read again until a sleeve is there.
+    const readSleeveFrame = async () => {
+      await waitFor(`document.querySelector('#albums .album-card .sleeve')`, 'album sleeve rendered')
+      return evaluate(`(() => {
+        const sleeve = document.querySelector('#albums .album-card .sleeve')
+        const shadow = getComputedStyle(sleeve).boxShadow
+        const afterShadow = getComputedStyle(sleeve, '::after').boxShadow
+        const cornerPlays = document.querySelectorAll('#albums .album-card .album-play').length
+        return { shadow, afterShadow, cornerPlays }
+      })()`)
+    }
     const frameCheck = await readSleeveFrame()
     assert.equal(frameCheck.cornerPlays, 0, 'no resting corner play badges on album cards')
     assert.ok(

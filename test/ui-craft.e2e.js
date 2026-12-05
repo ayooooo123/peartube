@@ -102,7 +102,15 @@ async function launchBrowser () {
     '--no-sandbox',
     '--disable-dev-shm-usage',
     'about:blank'
-  ], { stdio: 'ignore' })
+  ], { stdio: 'ignore', detached: true })
+  // detached makes Chrome lead its own process group. Kill the whole group: helper processes that outlive the
+  // main process keep writing to the profile, and rmSync then fails with ENOTEMPTY (seen on CI, also after retries).
+  const stop = async () => {
+    const exited = proc.exitCode === null && proc.signalCode === null && new Promise(resolve => proc.once('exit', resolve))
+    try { process.kill(-proc.pid, 'SIGKILL') } catch (err) { void err } // ESRCH: the group has already gone.
+    if (exited) await exited
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  }
   const portFile = join(dir, 'DevToolsActivePort')
   let ws = null
   try {
@@ -117,9 +125,7 @@ async function launchBrowser () {
       ws.onerror = reject
     })
   } catch (err) {
-    proc.kill('SIGKILL')
-    await sleep(300)
-    rmSync(dir, { recursive: true, force: true })
+    await stop()
     throw err
   }
 
@@ -176,14 +182,7 @@ async function launchBrowser () {
   }
   const close = async () => {
     try { ws.close() } catch (err) { void err }
-    proc.kill('SIGTERM')
-    await new Promise(resolve => {
-      const t = setTimeout(() => { proc.kill('SIGKILL'); resolve() }, 3000)
-      proc.once('exit', () => { clearTimeout(t); resolve() })
-    })
-    // Chrome's helper processes can still write to the profile after the main process exits: retry ENOTEMPTY.
-    // A throw here skipped the rest of the test's cleanup, and the open node kept the process alive to the job timeout.
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+    await stop()
   }
   return { send, evaluate, waitFor, issues, close }
 }

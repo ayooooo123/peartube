@@ -3,6 +3,7 @@ package com.peartube.app
 import android.util.AtomicFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
@@ -722,6 +723,7 @@ object GlobalRadioEngine {
     suspend fun gatherSeedsFastStart(
         seeds: List<RadioSeed>,
         backgroundScope: CoroutineScope,
+        parentJob: Job? = null,
         softDeadlineMs: Long = 1_800L,
         consensusGraceMs: Long = 350L,
         hardDeadlineMs: Long = 6_000L,
@@ -733,10 +735,10 @@ object GlobalRadioEngine {
         if (seeds.isEmpty()) return FastStartSeedGatherResult(emptyList(), null)
         val effectiveMinSeeds = minInitialSeeds.coerceIn(1, seeds.size)
         val channel = Channel<List<RadioCandidate>>(Channel.UNLIMITED)
-        val workerParent = SupervisorJob(backgroundScope.coroutineContext[Job])
+        val workerParent = SupervisorJob(parentJob ?: backgroundScope.coroutineContext[Job])
 
         for (seed in seeds) {
-            backgroundScope.launch(workerParent) {
+            backgroundScope.launch(workerParent + Dispatchers.IO) {
                 val batch = try {
                     fetchSeed(seed)
                 } catch (e: CancellationException) {
@@ -797,7 +799,7 @@ object GlobalRadioEngine {
         }
 
         val remainingCount = seeds.size - received
-        backgroundScope.launch(workerParent) {
+        backgroundScope.launch(workerParent + Dispatchers.IO) {
             try {
                 val drainDeadlineMs = (hardDeadlineMs + 4_000L).coerceAtLeast(5_000L)
                 val drainStartNano = System.nanoTime()

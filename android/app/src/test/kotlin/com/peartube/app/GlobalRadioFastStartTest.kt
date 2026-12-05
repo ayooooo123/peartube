@@ -19,6 +19,8 @@ import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -70,16 +72,60 @@ class GlobalRadioFastStartTest {
         )
 
     @Test
-    fun cancellableHttpAbortsStalledGetAndPostInsideWithTimeoutOrNull() = runBlocking {
+    fun extractSwVisitorDataParsesUrlEncodedVisitorIdFromSwJsData() {
+        val encodedTail = "A".repeat(420)
+        val expectedVisitorId = "Cgt6X2J5dGVzX3Rva2Vu%2B${encodedTail}%2Ftest%3D%3D"
+        val swPayload = ")]}'\n[[[\"wrb.fr\",\"\",null,null,null,[\"$expectedVisitorId\",\"en\",\"US\"]]]]"
+
+        val extracted = ExternalDiscoveryApi.extractSwVisitorData(swPayload)
+        assertEquals(expectedVisitorId, extracted)
+    }
+
+    @Test
+    fun cancellableHttpAbortsStalledGetAndPostAndClosesClientSocket() = runBlocking {
         val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         val running = AtomicBoolean(true)
+        val getClosedLatch = CountDownLatch(1)
+        val postClosedLatch = CountDownLatch(1)
         val acceptThread = Thread {
             while (running.get()) {
                 val client = runCatching { server.accept() }.getOrNull() ?: break
                 Thread {
                     client.use { sock ->
-                        // Hold connection open silently without writing HTTP headers.
-                        runCatching { Thread.sleep(10_000L) }
+                        sock.soTimeout = 10_000
+                        val input = sock.getInputStream()
+                        val reqBuf = StringBuilder()
+                        var isPost = false
+                        var contentLength = 0
+                        // Read until end of HTTP request headers so POST body is also drained,
+                        // then block waiting for client EOF/close without writing any response.
+                        while (true) {
+                            val b = runCatching { input.read() }.getOrDefault(-1)
+                            if (b < 0) break
+                            reqBuf.append(b.toChar())
+                            if (reqBuf.endsWith("\r\n\r\n")) {
+                                val headerText = reqBuf.toString()
+                                isPost = headerText.startsWith("POST ")
+                                val clLine = headerText.lines().firstOrNull {
+                                    it.startsWith("Content-Length:", ignoreCase = true)
+                                }
+                                contentLength = clLine?.substringAfter(':')?.trim()?.toIntOrNull() ?: 0
+                                repeat(contentLength) {
+                                    if (runCatching { input.read() }.getOrDefault(-1) < 0) return@repeat
+                                }
+                                break
+                            }
+                        }
+                        // Block until client disconnects (read() == -1 or SocketException).
+                        while (true) {
+                            val b = try {
+                                input.read()
+                            } catch (_: Exception) {
+                                -1
+                            }
+                            if (b < 0) break
+                        }
+                        if (isPost) postClosedLatch.countDown() else getClosedLatch.countDown()
                     }
                 }.apply {
                     isDaemon = true
@@ -106,6 +152,10 @@ class GlobalRadioFastStartTest {
             val getElapsed = System.currentTimeMillis() - getStart
             assertNull(getResult)
             assertTrue("Expected cancellable GET to abort well before 10s readTimeout, took ${getElapsed}ms", getElapsed < 1_500L)
+            assertTrue(
+                "Expected mock server to observe GET client socket close within 1s after cancellation",
+                getClosedLatch.await(1_000L, TimeUnit.MILLISECONDS),
+            )
 
             val postStart = System.currentTimeMillis()
             val postResult = withTimeoutOrNull(250L) {
@@ -120,6 +170,10 @@ class GlobalRadioFastStartTest {
             val postElapsed = System.currentTimeMillis() - postStart
             assertNull(postResult)
             assertTrue("Expected cancellable POST to abort well before 10s readTimeout, took ${postElapsed}ms", postElapsed < 1_500L)
+            assertTrue(
+                "Expected mock server to observe POST client socket close within 1s after cancellation",
+                postClosedLatch.await(1_000L, TimeUnit.MILLISECONDS),
+            )
         } finally {
             running.set(false)
             runCatching { server.close() }
@@ -232,23 +286,23 @@ class GlobalRadioFastStartTest {
         val gathered = GlobalRadioEngine.gatherSeedsFastStart(
             seeds = listOf(fastSeed1, fastSeed2, slowArtistSeed),
             backgroundScope = this,
-            softDeadlineMs = 1_500L,
-            consensusGraceMs = 120L,
-            hardDeadlineMs = 3_000L,
+            softDeadlineMs = 2_000L,
+            consensusGraceMs = 100L,
+            hardDeadlineMs = 4_000L,
             minInitialSeeds = 2,
             minInitialCandidates = 10,
             fetchSeed = { seed ->
                 when (seed) {
                     fastSeed1 -> {
-                        delay(30L)
+                        delay(20L)
                         (1..6).map { i -> candidate("vidFast100$i", "FastArtistA$i", "Fast Track A$i", seed, i) }
                     }
                     fastSeed2 -> {
-                        delay(45L)
+                        delay(35L)
                         (1..6).map { i -> candidate("vidFast200$i", "FastArtistB$i", "Fast Track B$i", seed, i) }
                     }
                     else -> {
-                        delay(800L)
+                        delay(1_400L)
                         (1..4).map { i -> candidate("vidSlow300$i", "SlowArtistC$i", "Slow Track C$i", seed, i) }
                     }
                 }
@@ -257,7 +311,7 @@ class GlobalRadioFastStartTest {
         )
         val initialElapsed = System.currentTimeMillis() - start
 
-        assertTrue("Expected fast-start return well before 800ms slow seed, took ${initialElapsed}ms", initialElapsed < 600L)
+        assertTrue("Expected fast-start return well before 1400ms slow seed, took ${initialElapsed}ms", initialElapsed < 1_000L)
         assertEquals(12, gathered.initialCandidates.size)
         val lateJob = gathered.lateMergeJob
         assertNotNull("Expected lateMergeJob for remaining slow seed", lateJob)
@@ -276,17 +330,17 @@ class GlobalRadioFastStartTest {
         val gathered = GlobalRadioEngine.gatherSeedsFastStart(
             seeds = listOf(slowSeedA, slowSeedB),
             backgroundScope = this,
-            softDeadlineMs = 120L,
+            softDeadlineMs = 100L,
             consensusGraceMs = 80L,
-            hardDeadlineMs = 2_000L,
+            hardDeadlineMs = 3_000L,
             minInitialSeeds = 2,
             minInitialCandidates = 10,
             fetchSeed = { seed ->
                 if (seed == slowSeedA) {
-                    delay(280L)
+                    delay(250L)
                     listOf(candidate("vidSlowA001", "Floating Points", "LesAlpx", seed, 0))
                 } else {
-                    delay(750L)
+                    delay(1_300L)
                     listOf(candidate("vidSlowB001", "Bicep", "Glue", seed, 0))
                 }
             },
@@ -296,7 +350,7 @@ class GlobalRadioFastStartTest {
 
         assertEquals(1, gathered.initialCandidates.size)
         assertEquals("vidSlowA001", gathered.initialCandidates.first().suggestion.videoId)
-        assertTrue("Expected immediate return once first slow seed arrived, took ${elapsed}ms", elapsed < 650L)
+        assertTrue("Expected immediate return once first slow seed arrived, took ${elapsed}ms", elapsed < 1_000L)
         gathered.lateMergeJob?.join()
         assertEquals(1, lateMerged.size)
         assertEquals("vidSlowB001", lateMerged.first().suggestion.videoId)
@@ -344,8 +398,8 @@ class GlobalRadioFastStartTest {
     }
 
     @Test
-    fun externalStreamRetryPolicyFailsFastOnTimeoutAndCapsStartupAutoSkips() {
-        // Network timeout (>= 6s) must fail fast with zero auto-skip cascade.
+    fun externalStreamRetryPolicyFailsFastOnStartupTimeoutAndPreservesTrackChangeResilience() {
+        // Initial startup timeout (>= 6s) fails fast with zero auto-skip cascade.
         assertFalse(
             ExternalStreamRetryPolicy.shouldAutoSkip(
                 isExternalStream = true,
@@ -374,7 +428,7 @@ class GlobalRadioFastStartTest {
                 isInitialStart = true,
             ),
         )
-        // Mid-session track transitions allow up to 2 retries on fast rejection, still 0 on timeout.
+        // Mid-session track transitions allow up to 2 retries on fast rejection.
         assertTrue(
             ExternalStreamRetryPolicy.shouldAutoSkip(
                 isExternalStream = true,
@@ -393,10 +447,21 @@ class GlobalRadioFastStartTest {
                 isInitialStart = false,
             ),
         )
-        assertFalse(
+        // Mid-session track transitions allow 1 retry on a transient timeout so endless radio survives,
+        // then stop if the second consecutive track also times out.
+        assertTrue(
             ExternalStreamRetryPolicy.shouldAutoSkip(
                 isExternalStream = true,
                 autoSkipDepth = 0,
+                upNextCount = 10,
+                resolveElapsedMs = 8_000L,
+                isInitialStart = false,
+            ),
+        )
+        assertFalse(
+            ExternalStreamRetryPolicy.shouldAutoSkip(
+                isExternalStream = true,
+                autoSkipDepth = 1,
                 upNextCount = 10,
                 resolveElapsedMs = 8_000L,
                 isInitialStart = false,

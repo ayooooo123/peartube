@@ -59,6 +59,15 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+      - name: Run Android Global Radio & Discovery Unit Tests
+        working-directory: android
+        run: >-
+          ./gradlew --console=plain :app:testDebugUnitTest
+          --tests com.peartube.app.GlobalRadioFastStartTest
+          --tests com.peartube.app.GlobalRadioEngineTest
+          --tests com.peartube.app.MusicQueueTest
+          --tests com.peartube.app.MetaAndThumbHashTest
+          --tests com.peartube.app.ExternalDiscoveryApiTest
       - name: Build Phone & TV Receiver APKs
         working-directory: android
         run: ./gradlew --console=plain :app:assembleDebug :tv:assembleDebug

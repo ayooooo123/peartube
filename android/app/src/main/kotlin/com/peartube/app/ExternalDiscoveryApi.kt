@@ -37,7 +37,9 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -928,8 +930,17 @@ object ExternalDiscoveryApi {
     private const val VISITOR_DATA_READ_TIMEOUT_MS = 3_500
     private const val AUDIO_PLAYER_CONNECT_TIMEOUT_MS = 4_000
     private const val AUDIO_PLAYER_READ_TIMEOUT_MS = 4_500
-    private val httpExecutor = Executors.newCachedThreadPool { runnable ->
+    private const val MAX_HTTP_THREADS = 64
+    private val httpExecutor = ThreadPoolExecutor(
+        MAX_HTTP_THREADS,
+        MAX_HTTP_THREADS,
+        60L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+    ) { runnable ->
         Thread(runnable, "PearTubeDiscoverHttp").apply { isDaemon = true }
+    }.apply {
+        allowCoreThreadTimeOut(true)
     }
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -963,7 +974,7 @@ object ExternalDiscoveryApi {
     private val ytmArtistReleasesCache = ConcurrentHashMap<String, Pair<Long, List<YtmAlbumSummary>>>()
     private val ytmAlbumCache = ConcurrentHashMap<String, Pair<Long, YtmAlbumPage>>()
     private val VISITOR_DATA_RE = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"")
-    private val SW_VISITOR_DATA_RE = Regex("\"(Cgt[A-Za-z0-9_-]{10,})\"")
+    private val SW_VISITOR_DATA_RE = Regex("\"(Cgt[A-Za-z0-9_%=-]{10,})\"")
     private val YT_THUMB_SIZE_RE = Regex("=w\\d+-h\\d+[^&\\s]*$")
     private val DURATION_MMSS_RE = Regex("^\\d{1,2}:\\d{2}(?::\\d{2})?$")
     @Volatile private var cachedVisitorData: Pair<Long, String>? = null
@@ -1639,7 +1650,7 @@ object ExternalDiscoveryApi {
                 connectTimeoutMs = VISITOR_DATA_CONNECT_TIMEOUT_MS,
                 readTimeoutMs = VISITOR_DATA_READ_TIMEOUT_MS,
             )
-            result = sw?.let { SW_VISITOR_DATA_RE.find(it)?.groupValues?.getOrNull(1) }.orEmpty()
+            result = sw?.let { extractSwVisitorData(it) }.orEmpty()
             if (result.isNotEmpty()) {
                 cachedVisitorData = System.currentTimeMillis() to result
             }
@@ -1654,6 +1665,10 @@ object ExternalDiscoveryApi {
         } finally {
             swVisitorDataInFlight.compareAndSet(mine, null)
         }
+    }
+
+    internal fun extractSwVisitorData(body: String): String {
+        return SW_VISITOR_DATA_RE.find(body)?.groupValues?.getOrNull(1)?.trim().orEmpty()
     }
 
     internal fun extractVisitorData(html: String): String {
@@ -4751,16 +4766,19 @@ object ExternalDiscoveryApi {
         val activeConn = AtomicReference<HttpURLConnection?>(null)
         val future = try {
             httpExecutor.submit {
-                val result = try {
-                    block(activeConn) { cancelled.get() || Thread.currentThread().isInterrupted }
-                } catch (e: Exception) {
-                    if (e is CancellationException) null else null
-                }
-                if (resumed.compareAndSet(false, true) && cont.isActive) {
-                    cont.resume(result)
+                var result: String? = null
+                try {
+                    result = block(activeConn) { cancelled.get() || Thread.currentThread().isInterrupted }
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    result = null
+                } finally {
+                    if (resumed.compareAndSet(false, true) && cont.isActive) {
+                        cont.resume(result)
+                    }
                 }
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             if (resumed.compareAndSet(false, true) && cont.isActive) {
                 cont.resume(null)
             }

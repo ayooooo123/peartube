@@ -1377,8 +1377,7 @@ class AppModel(private val app: Application) {
     private var searchExternalVideosQuery: String = ""
     private var externalStreamResolveJob: Job? = null
     private var radioStartJob: Job? = null
-    private var radioLateMergeJob: Job? = null
-    private var radioRelatedBridgeJob: Job? = null
+    private var radioBackgroundJob: Job? = null
     val tasteFeedbackStore = TasteFeedbackStore(dataDir)
     val globalRadioLoading = MutableStateFlow(false)
     val globalRadioSubtitle = MutableStateFlow("Endless new songs matched to your taste")
@@ -3041,13 +3040,14 @@ class AppModel(private val app: Application) {
             return
         }
         radioStartJob?.cancel()
-        radioLateMergeJob?.cancel()
-        radioRelatedBridgeJob?.cancel()
+        radioBackgroundJob?.cancel()
+        val runBackgroundJob = SupervisorJob(scope.coroutineContext[Job])
+        radioBackgroundJob = runBackgroundJob
         globalRadioLoading.value = true
         notice.value = if (freshMix) "Tuning Global Radio to your taste…" else "Refreshing Global Radio…"
         // Pre-warm lightweight sw.js_data VISITOR_DATA in parallel with radio seed discovery so
         // Track 0 skips an extra round-trip when playback opens.
-        scope.launch(Dispatchers.IO) {
+        scope.launch(runBackgroundJob + Dispatchers.IO) {
             runCatching { ExternalDiscoveryApi.warmYouTubeVisitorData() }
         }
         radioStartJob = scope.launch {
@@ -3058,8 +3058,9 @@ class AppModel(private val app: Application) {
                     desiredCount = 22,
                     fastStart = true,
                     playbackStarted = playbackStarted,
+                    runBackgroundJob = runBackgroundJob,
                 )
-                if (batch.isNotEmpty()) {
+                if (batch.isNotEmpty() && runBackgroundJob.isActive) {
                     externalStreamResolveJob?.cancel()
                     recordGlobalRadioPlayed(batch.first())
                     music.playTrackList(
@@ -3073,19 +3074,23 @@ class AppModel(private val app: Application) {
                     refreshGlobalRadioSubtitle()
                     notice.value = "Global Radio · ${batch.first().title}"
                 } else {
-                    radioLateMergeJob?.cancel()
-                    radioRelatedBridgeJob?.cancel()
+                    runBackgroundJob.cancel()
                     playbackStarted.cancel()
-                    notice.value = "Could not reach Global Radio right now."
+                    if (radioBackgroundJob === runBackgroundJob) {
+                        notice.value = "Could not reach Global Radio right now."
+                    }
                 }
             } catch (e: Exception) {
-                radioLateMergeJob?.cancel()
-                radioRelatedBridgeJob?.cancel()
+                runBackgroundJob.cancel()
                 playbackStarted.cancel()
                 if (e is CancellationException) throw e
-                notice.value = "Could not start Global Radio right now."
+                if (radioBackgroundJob === runBackgroundJob) {
+                    notice.value = "Could not start Global Radio right now."
+                }
             } finally {
-                globalRadioLoading.value = false
+                if (radioBackgroundJob === runBackgroundJob) {
+                    globalRadioLoading.value = false
+                }
             }
         }
     }
@@ -3095,6 +3100,7 @@ class AppModel(private val app: Application) {
         desiredCount: Int = 18,
         fastStart: Boolean = false,
         playbackStarted: CompletableDeferred<Unit>? = null,
+        runBackgroundJob: Job? = null,
     ): List<TrackItem> = withContext(Dispatchers.IO) {
         val profile = currentTasteProfile()
         val feedback = tasteFeedbackStore.snapshot()
@@ -3250,9 +3256,11 @@ class AppModel(private val app: Application) {
 
         suspend fun mergeLateCandidatesIntoActiveQueue(lateCandidates: List<RadioCandidate>, maxToMerge: Int) {
             if (lateCandidates.isEmpty()) return
+            if (runBackgroundJob != null && !runBackgroundJob.isActive) return
             playbackStarted?.let { gate ->
                 runCatching { gate.await() }.onFailure { return }
             }
+            if (runBackgroundJob != null && !runBackgroundJob.isActive) return
             val queuedVids = musicState.value.queue
                 .mapNotNull { it.externalVideoId.takeIf { id -> id.length == 11 } }
                 .toSet()
@@ -3267,6 +3275,7 @@ class AppModel(private val app: Application) {
             val tracks = globalRadioTrackItemsFromRanked(rankedLate)
             if (tracks.isNotEmpty()) {
                 withContext(Dispatchers.Main.immediate) {
+                    if (runBackgroundJob != null && !runBackgroundJob.isActive) return@withContext
                     music.mergeRadioTracksIntoUpNext(tracks, expectedSourceLabel = GLOBAL_RADIO_SOURCE_LABEL)
                 }
             }
@@ -3274,14 +3283,14 @@ class AppModel(private val app: Application) {
 
         val candidates: List<RadioCandidate> = if (fastStart) {
             val handledBridgeArtists = ConcurrentHashMap.newKeySet<String>()
-            val bridgeParent = SupervisorJob(scope.coroutineContext[Job])
-            radioRelatedBridgeJob = bridgeParent
+            val bgParent = runBackgroundJob ?: SupervisorJob(scope.coroutineContext[Job])
             fun launchBridgeForNewPages() {
+                if (!bgParent.isActive) return
                 val pending = discoveredArtistPages.filter { (_, page) ->
                     handledBridgeArtists.add(page.browseId.ifBlank { fold(page.name) })
                 }
                 if (pending.isEmpty()) return
-                scope.launch(bridgeParent + Dispatchers.IO) {
+                scope.launch(bgParent + Dispatchers.IO) {
                     val bridgeCandidates = ArrayList<RadioCandidate>(32)
                     coroutineScope {
                         val bridgeJobs = pending.map { (seed, page) ->
@@ -3296,6 +3305,7 @@ class AppModel(private val app: Application) {
             val gathered = GlobalRadioEngine.gatherSeedsFastStart(
                 seeds = seeds,
                 backgroundScope = scope,
+                parentJob = bgParent,
                 softDeadlineMs = 1_800L,
                 consensusGraceMs = 350L,
                 hardDeadlineMs = 6_000L,
@@ -3307,7 +3317,6 @@ class AppModel(private val app: Application) {
                     launchBridgeForNewPages()
                 },
             )
-            radioLateMergeJob = gathered.lateMergeJob
             if (gathered.initialCandidates.isNotEmpty()) {
                 launchBridgeForNewPages()
             }
@@ -3478,8 +3487,7 @@ class AppModel(private val app: Application) {
     /** Starts an instant infinite Song Radio station seeded from [seedTrack]. */
     fun startSongRadio(seedTrack: TrackItem) {
         radioStartJob?.cancel()
-        radioLateMergeJob?.cancel()
-        radioRelatedBridgeJob?.cancel()
+        radioBackgroundJob?.cancel()
         externalStreamResolveJob?.cancel()
         val label = "${seedTrack.title.ifBlank { "Song" }} · Radio"
         music.playTrackList(listOf(seedTrack), 0, label, shuffleOn = false)
@@ -3503,8 +3511,7 @@ class AppModel(private val app: Application) {
         if (cleanName.isEmpty() && browseId.isBlank()) return
         val label = "${cleanName.ifBlank { "Artist" }} · Radio"
         radioStartJob?.cancel()
-        radioLateMergeJob?.cancel()
-        radioRelatedBridgeJob?.cancel()
+        radioBackgroundJob?.cancel()
         notice.value = "Starting $label…"
         radioStartJob = scope.launch {
             try {

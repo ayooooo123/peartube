@@ -318,16 +318,14 @@ object MusicQueue {
     fun toggleAutoplay(state: MusicState, nowMs: Long = System.currentTimeMillis()): MusicState =
         state.copy(autoplay = !state.autoplay, updatedAt = nowMs)
 
-    fun appendAutoplay(
-        state: MusicState,
+    private fun filterUniqueCandidates(
+        existingQueue: List<TrackItem>,
         candidates: List<TrackItem>,
-        nowMs: Long = System.currentTimeMillis(),
-    ): MusicState {
-        if (!state.hasQueue || candidates.isEmpty()) return state
-        val seenKeys = HashSet<String>(state.queue.size * 2)
-        val seenVideoIds = HashSet<String>(state.queue.size)
-        val seenSignatures = HashSet<String>(state.queue.size)
-        for (existing in state.queue) {
+    ): List<TrackItem> {
+        val seenKeys = HashSet<String>(existingQueue.size * 2)
+        val seenVideoIds = HashSet<String>(existingQueue.size)
+        val seenSignatures = HashSet<String>(existingQueue.size)
+        for (existing in existingQueue) {
             seenKeys.add(existing.key)
             if (existing.externalVideoId.isNotBlank()) seenVideoIds.add(existing.externalVideoId)
             val sig = "${fold(existing.artist)}|${fold(existing.title)}"
@@ -344,6 +342,16 @@ object MusicQueue {
             if (sig != "|") seenSignatures.add(sig)
             fresh.add(cand)
         }
+        return fresh
+    }
+
+    fun appendAutoplay(
+        state: MusicState,
+        candidates: List<TrackItem>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): MusicState {
+        if (!state.hasQueue || candidates.isEmpty()) return state
+        val fresh = filterUniqueCandidates(state.queue, candidates)
         if (fresh.isEmpty()) return state
         val base = state.queue.size
         val nextQueue = state.queue + fresh
@@ -367,26 +375,7 @@ object MusicQueue {
         nowMs: Long = System.currentTimeMillis(),
     ): MusicState {
         if (!state.hasQueue || candidates.isEmpty()) return state
-        val seenKeys = HashSet<String>(state.queue.size * 2)
-        val seenVideoIds = HashSet<String>(state.queue.size)
-        val seenSignatures = HashSet<String>(state.queue.size)
-        for (existing in state.queue) {
-            seenKeys.add(existing.key)
-            if (existing.externalVideoId.isNotBlank()) seenVideoIds.add(existing.externalVideoId)
-            val sig = "${fold(existing.artist)}|${fold(existing.title)}"
-            if (sig != "|") seenSignatures.add(sig)
-        }
-        val fresh = ArrayList<TrackItem>()
-        for (cand in candidates) {
-            if (cand.key in seenKeys) continue
-            if (cand.externalVideoId.isNotBlank() && cand.externalVideoId in seenVideoIds) continue
-            val sig = "${fold(cand.artist)}|${fold(cand.title)}"
-            if (sig != "|" && sig in seenSignatures) continue
-            seenKeys.add(cand.key)
-            if (cand.externalVideoId.isNotBlank()) seenVideoIds.add(cand.externalVideoId)
-            if (sig != "|") seenSignatures.add(sig)
-            fresh.add(cand)
-        }
+        val fresh = filterUniqueCandidates(state.queue, candidates)
         if (fresh.isEmpty()) return state
 
         val base = state.queue.size
@@ -796,15 +785,11 @@ internal fun isLoopbackStreamUrl(url: String): Boolean {
     return clean.startsWith("http://127.0.0.1:") || clean.startsWith("http://localhost:")
 }
 
-/**
- * Manages AAudio-only playback via NativePlayer.openWithOptions (no video Surface needed),
- * 250 ms polling, auto-advance, lookahead prefetching of the next 3 tracks, and AtomicFile
- * persistence in dataDir/music-state.json.
- */
 internal object ExternalStreamRetryPolicy {
     const val TIMEOUT_FAIL_FAST_MS = 6_000L
     const val MAX_INITIAL_START_AUTO_SKIPS = 1
     const val MAX_TRANSITION_AUTO_SKIPS = 2
+    const val MAX_TRANSITION_TIMEOUT_AUTO_SKIPS = 1
 
     fun shouldAutoSkip(
         isExternalStream: Boolean,
@@ -814,12 +799,24 @@ internal object ExternalStreamRetryPolicy {
         isInitialStart: Boolean,
     ): Boolean {
         if (!isExternalStream || upNextCount <= 0) return false
-        if (resolveElapsedMs >= TIMEOUT_FAIL_FAST_MS) return false
-        val maxSkips = if (isInitialStart) MAX_INITIAL_START_AUTO_SKIPS else MAX_TRANSITION_AUTO_SKIPS
+        val isTimeout = resolveElapsedMs >= TIMEOUT_FAIL_FAST_MS
+        if (isInitialStart) {
+            // Fail fast on startup timeouts so outages surface immediately; allow 1 retry on fast rejection.
+            if (isTimeout) return false
+            return autoSkipDepth < MAX_INITIAL_START_AUTO_SKIPS
+        }
+        // Preserve endless-radio resilience on normal track transitions: allow 1 retry even on a
+        // transient slow resolve, and up to 2 retries on fast per-track rejections.
+        val maxSkips = if (isTimeout) MAX_TRANSITION_TIMEOUT_AUTO_SKIPS else MAX_TRANSITION_AUTO_SKIPS
         return autoSkipDepth < maxSkips
     }
 }
 
+/**
+ * Manages AAudio-only playback via NativePlayer.openWithOptions (no video Surface needed),
+ * 250 ms polling, auto-advance, lookahead prefetching of the next 3 tracks, and AtomicFile
+ * persistence in dataDir/music-state.json.
+ */
 class MusicPlayerController(
     private val context: Context,
     private val scope: CoroutineScope,

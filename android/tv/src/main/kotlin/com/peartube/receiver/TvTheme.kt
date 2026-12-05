@@ -501,6 +501,13 @@ fun TvBadge(
     )
 }
 
+/**
+ * The one text field for every TV screen. D-pad focus only highlights it; the soft keyboard
+ * opens when the user clicks it (D-pad center, Enter, or gamepad A) and closes when focus leaves.
+ * The inner field stays read-only until the click, so Compose starts no input session (and
+ * shows no IME) on focus. Leaving the field makes it read-only again, which ends the session
+ * and hides the IME.
+ */
 @Composable
 fun TvTextField(
     value: String,
@@ -514,6 +521,7 @@ fun TvTextField(
     onSubmit: (() -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     Box(
@@ -525,13 +533,22 @@ fun TvTextField(
                 color = if (focused) TvPearl else TvWhite.copy(alpha = 0.14f),
                 shape = RoundedCornerShape(14.dp),
             )
-            .onFocusChanged { focused = it.hasFocus }
+            .onFocusChanged {
+                focused = it.hasFocus
+                if (!it.hasFocus) editing = false
+            }
             .onPreviewKeyEvent { ev ->
                 if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                when (ev.nativeKeyEvent.keyCode) {
-                    KeyEvent.KEYCODE_DPAD_CENTER -> {
+                val keyCode = ev.nativeKeyEvent.keyCode
+                if (!editing && isTvSelectKeyCode(keyCode)) {
+                    editing = true
+                    return@onPreviewKeyEvent true
+                }
+                when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_BUTTON_A -> {
+                        // Back closed the IME but focus stayed: a second click opens it again.
                         keyboardController?.show()
-                        false
+                        true
                     }
                     KeyEvent.KEYCODE_DPAD_DOWN -> {
                         focusManager.moveFocus(FocusDirection.Down)
@@ -547,6 +564,7 @@ fun TvTextField(
                             onSubmit()
                             true
                         } else {
+                            keyboardController?.show()
                             false
                         }
                     }
@@ -567,6 +585,7 @@ fun TvTextField(
         BasicTextField(
             value = value,
             onValueChange = onValueChange,
+            readOnly = !editing,
             singleLine = singleLine,
             textStyle = TextStyle(color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.Medium),
             cursorBrush = SolidColor(TvBrandHover),

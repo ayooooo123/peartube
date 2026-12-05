@@ -572,6 +572,41 @@ export const page = `<!doctype html>
   .p-bar .row { justify-content: space-between; }
   .p-bar .row .row { justify-content: flex-start; }
   #pSeek { width: 100%; accent-color: var(--brand); padding: 0; cursor: pointer; }
+  /* Chapters: gaps cut the seek bar at chapter starts; Now card, filmstrip, and See all sheet sit above it. */
+  .p-seek-wrap { position: relative; }
+  .p-seek-segs { position: absolute; inset: 0; pointer-events: none; }
+  .p-seek-segs span { position: absolute; top: 50%; width: 3px; height: 10px; margin: -5px 0 0 -1.5px; background: rgba(0,0,0,.88); border-radius: 1px; }
+  .p-chapters { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); gap: var(--s3); margin-bottom: var(--s3); color: var(--on-media); }
+  .p-ch-now { display: grid; grid-template-columns: 112px minmax(0,1fr) auto; gap: var(--s2) var(--s3); align-items: center; padding: var(--s2); border-radius: var(--r-card); background: rgba(14,16,23,.78); border: 1px solid var(--on-media-line); }
+  .p-ch-pill { display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: .04em; padding: 2px 8px; border-radius: var(--r-pill); background: var(--pearl); color: var(--pearl-ink); }
+  .p-ch-title { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .p-ch-sub { font-size: 12px; color: var(--on-media-dim); font-variant-numeric: tabular-nums; }
+  .p-ch-next { display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 12px; color: var(--on-media-dim); background: none; border: 0; cursor: pointer; }
+  .p-ch-next b { color: var(--on-media); font-variant-numeric: tabular-nums; }
+  .p-ch-prog { height: 3px; border-radius: 2px; background: var(--on-media-line); overflow: hidden; }
+  .p-ch-prog i { display: block; height: 100%; background: var(--brand); }
+  .p-ch-strip { display: flex; gap: var(--s2); overflow-x: auto; scrollbar-width: thin; padding-bottom: 2px; align-items: stretch; }
+  .p-ch-card { flex: 0 0 148px; display: flex; flex-direction: column; gap: 4px; padding: 0; border: 0; background: none; color: inherit; text-align: left; cursor: pointer; border-radius: var(--r-control); }
+  .p-ch-card:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .p-ch-card.cur .p-ch-frame { box-shadow: 0 0 0 2px var(--pearl); }
+  .p-ch-card.done { opacity: .62; }
+  .p-ch-card .p-ch-title { font-size: 12px; }
+  .p-ch-frame { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-control); overflow: hidden; background: color-mix(in srgb, var(--brand) 22%, var(--surface)); background-repeat: no-repeat; }
+  .p-ch-frame .p-ch-num { position: absolute; inset: 0; display: grid; place-items: center; font-size: 22px; font-weight: 800; color: var(--on-media-dim); }
+  .p-ch-frame .p-ch-at { position: absolute; left: 4px; bottom: 4px; font-size: 11px; font-weight: 600; padding: 1px 5px; border-radius: 6px; background: rgba(0,0,0,.72); font-variant-numeric: tabular-nums; }
+  .p-ch-frame .p-ch-check { position: absolute; right: 4px; top: 4px; width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 800; background: var(--ok); color: var(--pearl-ink); }
+  .p-ch-tag { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: var(--r-pill); border: 1px solid var(--on-media-line); color: var(--on-media-dim); margin-left: 4px; }
+  .p-ch-all { align-self: center; }
+  .p-chapter-sheet { position: absolute; z-index: 4; top: 0; right: 0; bottom: 0; width: min(420px, 100%); display: flex; flex-direction: column; gap: var(--s2); padding: var(--s4); background: rgba(14,16,23,.96); border-left: 1px solid var(--on-media-line); color: var(--on-media); overflow-y: auto; }
+  .p-chapter-sheet header { display: flex; justify-content: space-between; align-items: center; gap: var(--s2); }
+  .p-chapter-sheet h3 { margin: 0; font-size: 15px; }
+  .p-cs-row { display: grid; grid-template-columns: 96px minmax(0,1fr); gap: var(--s3); align-items: center; padding: var(--s2); border-radius: var(--r-card); border: 0; background: none; color: inherit; text-align: left; cursor: pointer; }
+  .p-cs-row:hover { background: rgba(255,255,255,.06); }
+  .p-cs-row.cur { background: var(--brand-soft); box-shadow: inset 0 0 0 1px var(--brand); }
+  .p-cs-row.done { opacity: .62; }
+  .p-cs-len { height: 3px; margin-top: 4px; border-radius: 2px; background: var(--on-media-line); }
+  .p-cs-len i { display: block; height: 100%; border-radius: 2px; background: var(--on-media-dim); }
+  .p-cs-fold { display: flex; justify-content: space-between; align-items: center; padding: var(--s2); border-radius: var(--r-card); border: 1px dashed var(--on-media-line); font-size: 13px; color: var(--on-media-dim); }
   .clock { font-variant-numeric: tabular-nums; font-size: 12.5px; color: var(--p-dim); min-width: 96px; }
   #playerModal.chrome-hidden .p-top, #playerModal.chrome-hidden .p-bar { opacity: 0; pointer-events: none; }
   /* Music: a dock above the room links and a full view of the same track and list. */
@@ -695,7 +730,7 @@ export const page = `<!doctype html>
   #playerModal.mini .p-stage { flex: 1; }
   #playerModal.mini .p-top { padding: 10px 12px 26px; }
   #playerModal.mini .p-title { font-size: 14px; }
-  #playerModal.mini .p-file-info, #playerModal.mini #pRawLink, #playerModal.mini #pFsBtn, #playerModal.mini #pMiniBtn, #playerModal.mini .p-bar > #pSeek, #playerModal.mini .p-bar > .row { display: none; }
+  #playerModal.mini .p-file-info, #playerModal.mini #pRawLink, #playerModal.mini #pFsBtn, #playerModal.mini #pMiniBtn, #playerModal.mini .p-bar > .p-seek-wrap, #playerModal.mini .p-bar > .row, #playerModal.mini .p-chapters, #playerModal.mini .p-chapter-sheet { display: none; }
   #playerModal.mini #pMiniRestore, #playerModal.mini .p-mini-controls { display: flex; }
   #playerModal.mini .p-bar { padding: 24px 12px 10px; }
   #playerModal.mini .p-mini-controls { flex-direction: column; gap: 3px; }
@@ -713,6 +748,8 @@ export const page = `<!doctype html>
     #playerModal:not(.mini) #pRawLink, #playerModal:not(.mini) #pDownloadBtn, #playerModal:not(.mini) #pVol { display: none; }
     #playerModal:not(.mini) .p-bar > .row { flex-wrap: wrap; }
     #playerModal:not(.mini) .p-bar select { max-width: 42vw; }
+    .p-chapters { grid-template-columns: minmax(0, 1fr); }
+    .p-ch-card { flex-basis: 120px; }
     #playerModal.mini { right: 12px; bottom: calc(12px + var(--nav-h)); }
   }
   /* ==== Music: sleeves, the album grid, artists and track rows ==== */
@@ -1868,8 +1905,10 @@ export const page = `<!doctype html>
       <button class="btn quiet p-up-next-cancel" id="pUpNextCancelBtn" type="button">Cancel</button>
     </div>
   </div>
+  <section class="p-chapter-sheet" id="pChapterSheet" aria-label="All chapters" hidden></section>
   <div class="p-bar">
-    <input type="range" id="pSeek" min="0" max="1000" value="0" step="1" aria-label="Position">
+    <div class="p-chapters" id="pChapters" hidden></div>
+    <div class="p-seek-wrap"><input type="range" id="pSeek" min="0" max="1000" value="0" step="1" aria-label="Position"><div class="p-seek-segs" id="pSeekSegs" aria-hidden="true"></div></div>
     <div class="row">
       <div class="row">
         <button class="btn" id="pBackBtn" type="button" aria-label="Back 10 seconds">↶ 10</button>
@@ -1877,6 +1916,7 @@ export const page = `<!doctype html>
         <button class="btn" id="pFwdBtn" type="button" aria-label="Forward 10 seconds">10 ↷</button>
         <button class="btn" id="pNextBtn" type="button" aria-label="Next in queue" hidden>Next ⏭</button>
         <button class="btn quiet" id="pQueueBtn" type="button" aria-haspopup="dialog" hidden>Up next</button>
+        <button class="btn quiet" id="pChaptersBtn" type="button" aria-expanded="false" aria-controls="pChapters" hidden>Chapters</button>
         <span class="clock" id="pClock">0:00 / 0:00</span>
       </div>
       <div class="row">
@@ -3159,7 +3199,9 @@ try { watchStore = JSON.parse(localStorage.getItem(WATCH_KEY) || '{}') || {} } c
 const watchId = e => e.sha256 ? 's:' + e.sha256 : 'i:' + e.id
 function saveResume (entry, at, dur) {
   if (!entry || !(dur > 0) || !isFinite(at)) return
-  watchStore[watchId(entry)] = { at: Math.max(0, at), dur, t: Date.now() }
+  const id = watchId(entry)
+  // far is the furthest position ever reached; chapter watched marks read it, resume never does.
+  watchStore[id] = { at: Math.max(0, at), dur, t: Date.now(), far: Math.max(Number(watchStore[id]?.far) || 0, at) }
   const ids = Object.keys(watchStore)
   if (ids.length > 300) ids.sort((a, b) => watchStore[a].t - watchStore[b].t).slice(0, ids.length - 300).forEach(i => delete watchStore[i])
   try { localStorage.setItem(WATCH_KEY, JSON.stringify(watchStore)) } catch {}
@@ -10358,6 +10400,15 @@ function renderVideoQueueDialog () {
 
 if ($('pNextBtn')) $('pNextBtn').onclick = () => playNextQueuedVideo()
 if ($('pQueueBtn')) $('pQueueBtn').onclick = ev => { renderVideoQueueDialog(); openOverlay($('videoQueueDlg'), ev.currentTarget) }
+$('pChaptersBtn').onclick = () => {
+  if (!player) return
+  const open = $('pChapters').hidden
+  $('pChapters').hidden = !open
+  $('pChaptersBtn').setAttribute('aria-expanded', String(open))
+  if (!open) $('pChapterSheet').hidden = true
+  player.chapterUiKey = ''
+  updateChapterUi(player, player.currentMediaTime())
+}
 if ($('vqShuffleBtn')) $('vqShuffleBtn').onclick = () => shuffleUpcomingVideos()
 if ($('vqClearBtn')) $('vqClearBtn').onclick = () => {
   if (videoQueueIdx >= 0 && videoQueue[videoQueueIdx]) {
@@ -11063,6 +11114,215 @@ function updateSkipPrompt (p, now) {
     box.hidden = true
   }
 }
+// chapter-nav:begin
+// Chapter logic for the seek bar, Now card, filmstrip, and See all sheet. All times are seconds.
+function chapterList (chapters, durSec) {
+  const raw = []
+  for (const ch of Array.isArray(chapters) ? chapters : []) {
+    if (!ch || typeof ch !== 'object') continue
+    const start = Number(ch.start ?? ch.startSec ?? ch.start_sec)
+    if (!Number.isFinite(start) || start < 0 || (durSec > 0 && start >= durSec)) continue
+    raw.push({ title: String(ch.title || ch.name || '').trim(), start, end: Number(ch.end ?? ch.endSec ?? ch.end_sec) })
+  }
+  raw.sort((a, b) => a.start - b.start)
+  const kept = raw.filter((ch, i) => i === 0 || ch.start > raw[i - 1].start)
+  const out = []
+  for (let i = 0; i < kept.length; i++) {
+    const ch = kept[i]
+    let end = i + 1 < kept.length ? kept[i + 1].start : (Number.isFinite(ch.end) && ch.end > ch.start ? ch.end : durSec)
+    if (durSec > 0) end = Math.min(end, durSec)
+    if (!(end > ch.start)) continue
+    out.push({ index: out.length, title: ch.title || 'Chapter ' + (out.length + 1), start: ch.start, end })
+  }
+  return out
+}
+// Seek bar segments as fractions of the whole; one chapter needs no gaps.
+function chapterSegments (list, durSec) {
+  if (!(durSec > 0) || list.length < 2) return []
+  return list.map(ch => ({ from: ch.start / durSec, to: Math.min(1, ch.end / durSec) }))
+}
+function currentChapterIndex (list, posSec) {
+  let idx = -1
+  for (const ch of list) {
+    if (ch.start > posSec) break
+    idx = ch.index
+  }
+  return idx
+}
+// Watched means the furthest position ever reached (not the resume point) is at the chapter end.
+const CHAPTER_WATCHED_SLACK_SEC = 1
+function chapterWatched (ch, furthestSec) {
+  return Number.isFinite(furthestSec) && furthestSec >= ch.end - CHAPTER_WATCHED_SLACK_SEC
+}
+// The skip prompts' classifiers name the tag.
+function chapterTag (title) {
+  const t = String(title || '')
+  if (SKIP_INTRO_RE.test(t)) return 'Intro'
+  if (SKIP_RECAP_RE.test(t)) return 'Recap'
+  if (SKIP_CREDITS_RE.test(t)) return 'Credits'
+  return ''
+}
+// A frame a little into the chapter skips the fade at its first second.
+function chapterFrameTime (ch) { return ch.start + Math.min(5, (ch.end - ch.start) / 4) }
+// One cell of a storyboard sprite sheet: sheet URL, grid cell, and the pixel crop inside the sheet.
+function storyboardFrame (sb, tSec) {
+  if (!sb || !(sb.intervalMs > 0) || !(sb.count > 0) || !(sb.cols > 0) || !(sb.rows > 0) || !Array.isArray(sb.sheets)) return null
+  const per = sb.cols * sb.rows
+  const idx = Math.min(sb.count - 1, Math.max(0, Math.floor((tSec * 1000) / sb.intervalMs)))
+  const sheet = Math.floor(idx / per)
+  if (!sb.sheets[sheet]) return null
+  const cell = idx % per
+  const col = cell % sb.cols
+  const row = Math.floor(cell / sb.cols)
+  return { url: sb.sheets[sheet], col, row, cols: sb.cols, x: col * sb.width, y: row * sb.height, w: sb.width, h: sb.height }
+}
+// chapter-nav:end
+
+// The frame source for a chapter tile: storyboard sprites today (Discover YouTube). A relay chapter sheet or a
+// one-frame decode answers here later. Null means the tile keeps its fallback (the chapter number on a tint).
+const chapterFrameSource = {
+  frameFor (p, ch) { return storyboardFrame(p && p.entry && p.entry.storyboard, chapterFrameTime(ch)) }
+}
+function chapterFrameEl (p, ch, done) {
+  const el = h('div', { class: 'p-ch-frame' }, h('span', { class: 'p-ch-num' }, String(ch.index + 1)))
+  const f = chapterFrameSource.frameFor(p, ch)
+  if (f) {
+    el.style.aspectRatio = f.w + ' / ' + f.h
+    // The sheet is scaled so one cell fills the tile; the layout never waits for it to load.
+    const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src: f.url })
+    img.style.cssText = 'position:absolute;max-width:none;height:auto;width:' + (f.cols * 100) + '%;left:' + (-f.col * 100) + '%;top:' + (-f.row * 100) + '%'
+    img.onerror = () => img.remove()
+    el.append(img)
+  }
+  el.append(h('span', { class: 'p-ch-at' }, fmtClock(ch.start)))
+  if (done) el.append(h('span', { class: 'p-ch-check', 'aria-label': 'Watched' }, '✓'))
+  return el
+}
+function playerChapters (p) {
+  const src = (p.manifest && Array.isArray(p.manifest.chapters) && p.manifest.chapters) ||
+    (p.entry && Array.isArray(p.entry.chapters) && p.entry.chapters) || []
+  if (p.chapterSrc !== src || p.chapterDur !== p.duration) {
+    p.chapterSrc = src
+    p.chapterDur = p.duration
+    p.chapterList = chapterList(src, p.duration)
+    p.chapterUiKey = ''
+    const segs = chapterSegments(p.chapterList, p.duration)
+    $('pSeekSegs').replaceChildren(...segs.slice(1).map(s => {
+      const gap = h('span')
+      gap.style.left = (s.from * 100) + '%'
+      return gap
+    }))
+    $('pChaptersBtn').hidden = segs.length === 0
+    if (!segs.length) closeChapterViews()
+  }
+  return p.chapterList
+}
+function chapterFurthest (p, now) {
+  const w = p.entry ? watchStore[watchId(p.entry)] : null
+  p.furthest = Math.max(p.furthest || 0, Number(w && w.far) || 0, now || 0)
+  return p.furthest
+}
+const chapterEndsAt = secs => new Date(Date.now() + Math.max(0, secs) * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+function chapterTitleLine (ch) {
+  const tag = chapterTag(ch.title)
+  return h('div', { class: 'p-ch-title', title: ch.title }, (ch.index + 1) + ' ' + ch.title, tag ? h('span', { class: 'p-ch-tag' }, tag) : null)
+}
+function renderChapterPanel (p, list, idx, far) {
+  const cur = list[idx] || list[0]
+  const next = list[cur.index + 1]
+  const now = h('div', { class: 'p-ch-now' },
+    chapterFrameEl(p, cur, false),
+    h('div', { style: 'display:grid;gap:4px;min-width:0' },
+      h('div', null, h('span', { class: 'p-ch-pill' }, 'NOW · ' + (cur.index + 1) + ' of ' + list.length)),
+      chapterTitleLine(cur),
+      h('div', { class: 'p-ch-prog' }, h('i', { 'data-ch-prog': cur.index })),
+      h('div', { class: 'p-ch-sub', 'data-ch-left': cur.index, 'data-ch-ends': '1' })),
+    next ? h('button', { class: 'p-ch-next', 'aria-label': 'Next chapter: ' + next.title, onclick: () => seekTo(next.start) }, 'Next ⏭', h('b', null, fmtClock(next.start))) : h('span'))
+  const strip = h('div', { class: 'p-ch-strip', role: 'list', 'aria-label': 'Chapters' },
+    list.map(ch => {
+      const done = ch.index !== cur.index && chapterWatched(ch, far)
+      return h('button', { class: 'p-ch-card' + (ch.index === cur.index ? ' cur' : '') + (done ? ' done' : ''), role: 'listitem', 'data-ch': ch.index, onclick: () => seekTo(ch.start) },
+        chapterFrameEl(p, ch, done),
+        chapterTitleLine(ch),
+        ch.index === cur.index
+          ? [h('div', { class: 'p-ch-sub', 'data-ch-left': ch.index }), h('div', { class: 'p-ch-prog' }, h('i', { 'data-ch-prog': ch.index }))]
+          : h('div', { class: 'p-ch-sub' }, fmtClock(ch.end - ch.start)))
+    }),
+    h('button', { class: 'btn quiet p-ch-all', onclick: () => openChapterSheet() }, 'See all'))
+  $('pChapters').replaceChildren(now, strip)
+  const card = strip.querySelector('.p-ch-card.cur')
+  if (card) strip.scrollLeft = Math.max(0, card.offsetLeft - (strip.clientWidth - card.clientWidth) / 2)
+}
+function renderChapterSheet (p, list, idx, far, now) {
+  const cur = list[idx] || list[0]
+  let watchedLead = 0
+  while (watchedLead < cur.index && chapterWatched(list[watchedLead], far)) watchedLead++
+  const fold = watchedLead >= 2 && !p.chapterSheetUnfold
+  const longest = Math.max(...list.map(ch => ch.end - ch.start))
+  const rows = list.filter(ch => !fold || ch.index >= watchedLead).map(ch => {
+    const done = ch.index !== cur.index && chapterWatched(ch, far)
+    const len = ch.end - ch.start
+    const lenBar = h('i')
+    lenBar.style.width = Math.max(4, (len / longest) * 100) + '%'
+    return h('button', { class: 'p-cs-row' + (ch.index === cur.index ? ' cur' : '') + (done ? ' done' : ''), 'data-ch': ch.index, onclick: () => seekTo(ch.start) },
+      chapterFrameEl(p, ch, done),
+      h('div', { style: 'min-width:0' },
+        chapterTitleLine(ch),
+        ch.index === cur.index
+          ? h('div', { class: 'p-ch-sub', 'data-ch-left': ch.index, 'data-ch-playing': '1' })
+          : h('div', { class: 'p-ch-sub' }, fmtClock(ch.start) + ' · ' + fmtClock(len)),
+        h('div', { class: 'p-cs-len' }, lenBar)))
+  })
+  $('pChapterSheet').replaceChildren(
+    h('header', null,
+      h('div', null, h('h3', null, 'Chapters'),
+        h('div', { class: 'p-ch-sub' }, plural(list.length, 'chapter', 'chapters') + ' · ' + timeLeft(p.duration).replace(/ left$/, '') + ' · ' + fmtClock(Math.max(0, p.duration - now)) + ' left')),
+      h('button', { class: 'btn quiet', 'aria-label': 'Close chapters', onclick: () => closeChapterSheet() }, '×')),
+    fold
+      ? h('div', { class: 'p-cs-fold' }, 'Chapters 1–' + watchedLead + ' watched',
+        h('button', { class: 'btn quiet', onclick: () => { p.chapterSheetUnfold = true; p.chapterUiKey = ''; updateChapterUi(p, p.currentMediaTime()) } }, 'Show'))
+      : null,
+    rows)
+}
+// Runs once a second from the player tick: a full redraw only when the chapter or the watched set changes.
+function updateChapterUi (p, now) {
+  const list = playerChapters(p)
+  const panelOpen = !$('pChapters').hidden
+  const sheetOpen = !$('pChapterSheet').hidden
+  if (list.length < 2 || (!panelOpen && !sheetOpen)) return
+  const far = chapterFurthest(p, now)
+  const idx = Math.max(0, currentChapterIndex(list, now))
+  const watched = list.reduce((n, ch) => n + (chapterWatched(ch, far) ? 1 : 0), 0)
+  const key = idx + ':' + watched + ':' + panelOpen + ':' + sheetOpen + ':' + Boolean(p.chapterSheetUnfold)
+  if (key !== p.chapterUiKey) {
+    p.chapterUiKey = key
+    if (panelOpen) renderChapterPanel(p, list, idx, far)
+    if (sheetOpen) renderChapterSheet(p, list, idx, far, now)
+  }
+  const ch = list[idx]
+  const left = Math.max(0, ch.end - now)
+  const frac = Math.min(1, Math.max(0, (now - ch.start) / (ch.end - ch.start)))
+  for (const el of $('playerModal').querySelectorAll('[data-ch-prog]')) el.style.width = (frac * 100) + '%'
+  for (const el of $('playerModal').querySelectorAll('[data-ch-left]')) {
+    el.textContent = (el.dataset.chPlaying ? 'Playing · ' : '') + fmtClock(left) + ' left' + (el.dataset.chEnds ? ' · ends ' + chapterEndsAt(left) : '')
+  }
+}
+function openChapterSheet () {
+  if (!player) return
+  $('pChapterSheet').hidden = false
+  player.chapterUiKey = ''
+  updateChapterUi(player, player.currentMediaTime())
+  $('pChapterSheet').querySelector('.p-cs-row.cur')?.scrollIntoView({ block: 'center' })
+}
+function closeChapterSheet () {
+  $('pChapterSheet').hidden = true
+  if (!$('pChapters').hidden) $('pChapters').querySelector('.p-ch-all')?.focus({ preventScroll: true })
+}
+function closeChapterViews () {
+  $('pChapters').hidden = true
+  $('pChapterSheet').hidden = true
+  $('pChaptersBtn').setAttribute('aria-expanded', 'false')
+}
 function nowWallMs () { return (performance.timeOrigin || 0) + performance.now() }
 function getWorker () {
   if (!sharedWorker) {
@@ -11093,7 +11353,7 @@ function showPlayerChrome () {
   clearTimeout(chromeTimer)
   if (player && !player.paused && !modal.classList.contains('mini')) {
     chromeTimer = setTimeout(() => {
-      if (player && !player.paused && !modal.classList.contains('mini') && !modal.matches(':focus-within')) {
+      if (player && !player.paused && !modal.classList.contains('mini') && !modal.matches(':focus-within') && $('pChapters').hidden && $('pChapterSheet').hidden) {
         modal.classList.add('chrome-hidden')
       }
     }, 3000)
@@ -11201,6 +11461,9 @@ function openPlayer (entry, at = 0) {
   $('pSubText').textContent = ''
   $('pPlayBtn').textContent = 'Pause'
   $('pSeek').value = '0'
+  $('pSeekSegs').replaceChildren()
+  $('pChaptersBtn').hidden = true
+  closeChapterViews()
   $('pClock').textContent = '0:00 / 0:00'
   $('pMiniSeek').value = '0'
   $('pMiniClock').textContent = '0:00 / 0:00'
@@ -12119,7 +12382,12 @@ function openPlayer (entry, at = 0) {
     // Rewriting the same text node every frame makes the clock shimmer; only touch the DOM when
     // the formatted time actually changes (once a second), not on every animation frame.
     const clockText = fmtClock(now) + ' / ' + fmtClock(p.duration)
-    if (clockText !== p.lastClockText) { p.lastClockText = clockText; $('pClock').textContent = clockText; $('pMiniClock').textContent = clockText }
+    if (clockText !== p.lastClockText) {
+      p.lastClockText = clockText
+      $('pClock').textContent = clockText
+      $('pMiniClock').textContent = clockText
+      updateChapterUi(p, now)
+    }
     updateSkipPrompt(p, now)
     const stEl = $('pStatus')
     if (stEl && stEl.style.display !== 'none' && stEl.dataset.persistent !== '1' &&

@@ -131,4 +131,43 @@ final class TvPlaybackContinuityTests: XCTestCase {
         XCTAssertEqual(TvPlaybackContinuity.noticeAutoDismissNs, 4_500_000_000)
         XCTAssertEqual(TvPlaybackContinuity.errorAutoDismissNs, 6_500_000_000)
     }
+
+    // MARK: - Chapter navigation
+
+    private let navChapters = [
+        TvPlayerChapter(title: "Intro", startMs: 0, endMs: 60_000),
+        TvPlayerChapter(title: "Act one", startMs: 60_000, endMs: 600_000),
+        TvPlayerChapter(title: "End credits", startMs: 600_000, endMs: 1_000_000)
+    ]
+
+    func testChapterSegmentsCurrentAndWatched() {
+        let segs = TvChapterNav.segments(navChapters, durationMs: 1_000_000)
+        XCTAssertEqual(segs.map(\.from), [0, 0.06, 0.6])
+        XCTAssertTrue(TvChapterNav.segments(Array(navChapters.prefix(1)), durationMs: 1_000_000).isEmpty)
+        XCTAssertEqual(TvChapterNav.currentIndex(navChapters, positionMs: 60_000), 1)
+        XCTAssertTrue(TvChapterNav.isWatched(navChapters[1], furthestMs: 599_000, durationMs: 1_000_000))
+        XCTAssertFalse(TvChapterNav.isWatched(navChapters[1], furthestMs: 598_999, durationMs: 1_000_000))
+    }
+
+    func testChapterSnapTargets() {
+        XCTAssertEqual(TvChapterNav.snapTarget(navChapters, fromMs: 30_000, forward: true), 60_000)
+        XCTAssertNil(TvChapterNav.snapTarget(navChapters, fromMs: 700_000, forward: true))
+        XCTAssertEqual(TvChapterNav.snapTarget(navChapters, fromMs: 300_000, forward: false), 60_000)
+        XCTAssertEqual(TvChapterNav.snapTarget(navChapters, fromMs: 61_000, forward: false), 0)
+    }
+
+    func testFurthestPositionOnlyRises() {
+        var store = TvChapterNav.recordFurthest([:], key: "a", positionMs: 50_000, now: 1)
+        store = TvChapterNav.recordFurthest(store, key: "a", positionMs: 20_000, now: 2)
+        XCTAssertEqual(store["a"], TvFurthestPosition(ms: 50_000, updatedAt: 1))
+        store = TvChapterNav.recordFurthest(store, key: "b", positionMs: 10_000, now: 3, cap: 1)
+        XCTAssertNil(store["a"])
+    }
+
+    func testChapterTagsReuseSkipClassifiers() {
+        XCTAssertEqual(TvPlaybackContinuity.chapterTag("Intro"), "Intro")
+        XCTAssertEqual(TvPlaybackContinuity.chapterTag("Recap"), "Recap")
+        XCTAssertEqual(TvPlaybackContinuity.chapterTag("End credits"), "Credits")
+        XCTAssertNil(TvPlaybackContinuity.chapterTag("Act one"))
+    }
 }

@@ -7,6 +7,7 @@ import {
   fetchYoutubeInnerTubePlayer,
   fetchYoutubeNextMeta
 } from './discover-platforms.js'
+import { youtubeStoryboardFromPlayer } from './discover-storyboard.js'
 import { pickPreferredAudio } from './hls-ts.js'
 
 const WEBM_VIDEO_ITAGS = new Set([315, 313, 308, 271, 303, 248, 302, 247, 244, 243, 242, 278])
@@ -176,6 +177,7 @@ export function createDiscoverYoutube({
     const description = String(vd.shortDescription || '').slice(0, 8000)
     const chapters = extractChaptersFromDescription(description, duration || 0)
     const qualities = buildYoutubeQualities(playerData, chapters, videoId)
+    const storyboard = youtubeStoryboardFromPlayer(playerData, duration || 0, registerThumb)
     const picked = pickPreferredQuality(qualities, quality, audioOnly)
     if (!picked)
       throw Object.assign(new Error('No playable stream formats found for this YouTube video'), {
@@ -239,6 +241,7 @@ export function createDiscoverYoutube({
       qualities,
       chapters,
       subtitles,
+      ...(storyboard ? { storyboard } : {}),
       related: nextMeta.related.map((r) => ({ ...r, inLibrary: inLib(r) })),
       acquireId,
       inLibrary: inLib({ acquireId, title: vd.title || '' })

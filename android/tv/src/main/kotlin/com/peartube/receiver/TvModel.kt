@@ -46,6 +46,7 @@ import com.peartube.app.StreamRecoveryAction
 import com.peartube.app.TrackRow
 import com.peartube.app.VaultStatus
 import com.peartube.app.VideoChapter
+import com.peartube.app.VideoStoryboard
 import com.peartube.app.VideoQualityOption
 import com.peartube.app.WatchProgress
 import com.peartube.app.classifyPlaybackError
@@ -199,6 +200,7 @@ data class ActiveExternalPlayback(
     val discoverSource: String = "",
     val discoverCreatorName: String = "",
     val discoverChapters: List<VideoChapter> = emptyList(),
+    val discoverStoryboard: VideoStoryboard? = null,
     val imdbId: String = "",
     val mediaType: String = "movie",
     val season: Int? = null,
@@ -1198,7 +1200,7 @@ object TvStateLogic {
         for ((key, remoteProg) in remote) {
             val localProg = merged[key]
             if (localProg == null || remoteProg.updatedAt > localProg.updatedAt) {
-                merged[key] = remoteProg
+                merged[key] = remoteProg.copy(furthestMs = maxOf(remoteProg.furthestMs, localProg?.furthestMs ?: 0L))
                 changed = true
             }
         }
@@ -2747,6 +2749,7 @@ class TvModel(
             discoverSource = sourceTag,
             discoverCreatorName = watch.creator.displayName,
             discoverChapters = watch.chapters,
+            discoverStoryboard = watch.storyboard,
         )
         _navState.value = TvStateLogic.dismissOverlay(_navState.value)
         recordRecentWatch(
@@ -5000,12 +5003,13 @@ class TvModel(
     fun recordWatchProgress(entry: Entry, positionMs: Long, durationMs: Long) {
         if (entry.key.isBlank() || entry.sourceKind == "external") return
         val now = System.currentTimeMillis()
-        val prog = WatchProgress(
+        val prog = WatchProgress.next(
+            _watchHistory.value[entry.key],
             entryKey = entry.key,
             id = entry.id,
             positionMs = positionMs.coerceAtLeast(0L),
             durationMs = durationMs.coerceAtLeast(0L),
-            updatedAt = now,
+            now = now,
         )
         val next = _watchHistory.value.toMutableMap().apply { put(entry.key, prog) }
         _watchHistory.value = next

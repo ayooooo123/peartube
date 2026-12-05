@@ -352,6 +352,10 @@ final class AppModel: ObservableObject {
     @Published var pendingAutoAdvanceItem: VideoQueueItem?
     @Published var pendingAutoAdvanceSeconds = 0
     @Published var activeDiscoverChapters: [DiscoverVideoChapter] = []
+    @Published var activeDiscoverStoryboard: DiscoverStoryboard?
+    /// Furthest positions by entry key (library, ext:, and disc: keys). Chapter watched marks read them;
+    /// resume never does. Saved beside watch history and under the same vault rules.
+    @Published var furthestPositions: [String: FurthestPosition] = [:]
     private var watchedDiscoverUrls: Set<String> = []
     private var seriesQueueHydrationTask: Task<Void, Never>?
     @Published var showMusicPlayer = false
@@ -401,6 +405,7 @@ final class AppModel: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private static let onboardingDefaultsKey = "peartube.onboarding.completed"
     private var historySaved = Date.distantPast
+    private var furthestSaved = Date.distantPast
     private var evidenceSaved = Date.distantPast
     private var tickCount = 0
     private var applyingRemoteAccountSync = false
@@ -520,6 +525,7 @@ final class AppModel: ObservableObject {
                 }
             }
             history = storage.load("watch-history.json", fallback: [String: WatchProgress]())
+            furthestPositions = storage.load("furthest-positions.json", fallback: [String: FurthestPosition]())
             recentWatches = storage.load("recent-watches.json", fallback: [RecentWatchItem]())
             let prefs = storage.load("ui-state.json", fallback: UIPreferences())
             room = prefs.lastRoom
@@ -1111,6 +1117,7 @@ final class AppModel: ObservableObject {
         activeExternalSaveBusy = false
         activeExternalSaved = false
         activeDiscoverChapters = []
+        activeDiscoverStoryboard = nil
     }
 
     // MARK: - Unified Video Playback Queue
@@ -1744,6 +1751,7 @@ final class AppModel: ObservableObject {
         let mediaID = player.entry?.mediaID ?? session.object("state").object("entry").string("id")
         let playback = player.entry == nil ? remoteState : player.state
         guard !key.isEmpty, playback.positionMs > 0 else { return }
+        furthestPositions = ChapterNav.recordFurthest(furthestPositions, key: key, positionMs: playback.positionMs, now: Date().timeIntervalSince1970 * 1000)
 
         // Keep library watch-history.json strictly for library entry keys (never ext: / disc:).
         if !key.hasPrefix("ext:") && !key.hasPrefix("disc:") {
@@ -1757,6 +1765,10 @@ final class AppModel: ObservableObject {
             if !vault.configured && (force || Date().timeIntervalSince(historySaved) > 5) {
                 do { try storage?.save(history, name: "watch-history.json"); historySaved = Date() } catch { self.error = error.localizedDescription }
             }
+        }
+        if !vault.configured && (force || Date().timeIntervalSince(furthestSaved) > 5) {
+            try? storage?.save(furthestPositions, name: "furthest-positions.json")
+            furthestSaved = Date()
         }
 
         // Update unified Recently Watched across library, external catalog, and Discover videos.
@@ -1790,6 +1802,8 @@ final class AppModel: ObservableObject {
         genreEnrichmentInFlight = []
         genreEnrichmentAttempted = []
         becauseYouWatchedTask?.cancel()
+        furthestPositions = [:]
+        storage?.remove("furthest-positions.json")
         if vault.configured {
             storage?.remove("watch-history.json")
             storage?.remove("recent-watches.json")
@@ -2474,6 +2488,7 @@ final class AppModel: ObservableObject {
             activeExternalSaveBusy = false
             activeExternalSaved = false
             activeDiscoverChapters = resolved.chapters
+            activeDiscoverStoryboard = resolved.storyboard
 
             let recentId = "disc:\(sourceName):\(itemKeySuffix)"
             let resumeMs: Int64 = {
@@ -4217,6 +4232,7 @@ final class AppModel: ObservableObject {
         )
         cancelVideoAutoAdvance(resetEndedKey: true)
         activeDiscoverChapters = []
+        activeDiscoverStoryboard = nil
         let rawImdbForQueue = CatalogText.matchIMDb(canonicalId)?.imdb ?? RecentWatchLogic.normalizeImdbId(canonicalId)
         let queueImdb = rawImdbForQueue.hasPrefix("tt") ? rawImdbForQueue : ""
         let isSeriesEpisode = season != nil && episode != nil
@@ -4584,6 +4600,7 @@ final class AppModel: ObservableObject {
 
         storage.remove("watch-history.json")
         storage.remove("recent-watches.json")
+        storage.remove("furthest-positions.json")
         storage.remove("visited-shelves.json")
         storage.remove("music-state.json")
         settings.mnemonic = ""

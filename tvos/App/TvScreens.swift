@@ -43,7 +43,8 @@ private struct TvRootViewBody: View {
                     },
                     onControllerAttach: { controller in
                         model.activeVideoController = controller
-                    }
+                    },
+                    furthestMs: model.furthestPositions[playback.recentWatchId]?.ms ?? 0
                 )
                 .id(playback.id)
             } else if music.state.isActive && music.state.expanded {

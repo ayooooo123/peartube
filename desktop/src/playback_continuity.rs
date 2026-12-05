@@ -338,6 +338,20 @@ pub fn filter_unseen_related(
     out
 }
 
+/// Seek-bar gap positions (fractions of the whole) between chapters. One chapter or an
+/// unknown duration needs no gaps.
+pub fn chapter_gap_fractions(chapters: &[NormalizedChapter], duration_ms: u64) -> Vec<f32> {
+    if duration_ms == 0 || chapters.len() < 2 {
+        return Vec::new();
+    }
+    chapters
+        .iter()
+        .skip(1)
+        .map(|ch| (ch.start_ms as f64 / duration_ms as f64).clamp(0.0, 1.0) as f32)
+        .filter(|f| *f > 0.0 && *f < 1.0)
+        .collect()
+}
+
 /// Returns `true` for in-progress job/download notices that should remain
 /// visible until cleared by completion or cancellation rather than auto-dismissing.
 pub fn is_persistent_notice(message: &str) -> bool {
@@ -352,6 +366,15 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn chapter_gaps_sit_at_chapter_starts_after_the_first() {
+        let ch = |start_ms, end_ms| NormalizedChapter { title: String::new(), start_ms, end_ms };
+        let chapters = vec![ch(0, 60_000), ch(60_000, 600_000), ch(600_000, 1_000_000)];
+        assert_eq!(chapter_gap_fractions(&chapters, 1_000_000), vec![0.06, 0.6]);
+        assert!(chapter_gap_fractions(&chapters[..1], 1_000_000).is_empty());
+        assert!(chapter_gap_fractions(&chapters, 0).is_empty());
+    }
 
     fn mk_container_ch(title: Option<&str>, start_ms: u64, end_ms: Option<u64>) -> player::Chapter {
         player::Chapter {

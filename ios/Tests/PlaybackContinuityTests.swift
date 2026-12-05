@@ -290,4 +290,63 @@ final class PlaybackContinuityTests: XCTestCase {
         XCTAssertEqual(PlaybackContinuity.noticeAutoDismissNs, 4_500_000_000)
         XCTAssertEqual(PlaybackContinuity.errorAutoDismissNs, 6_500_000_000)
     }
+
+    // MARK: - Chapter navigation
+
+    private let navChapters = [
+        PlayerChapter(title: "Intro", startMs: 0, endMs: 60_000),
+        PlayerChapter(title: "Act one", startMs: 60_000, endMs: 600_000),
+        PlayerChapter(title: "End credits", startMs: 600_000, endMs: 1_000_000)
+    ]
+
+    func testChapterSegmentsAndCurrentIndex() {
+        let segs = ChapterNav.segments(navChapters, durationMs: 1_000_000)
+        XCTAssertEqual(segs.map(\.from), [0, 0.06, 0.6])
+        XCTAssertEqual(segs.map(\.to), [0.06, 0.6, 1])
+        XCTAssertTrue(ChapterNav.segments(Array(navChapters.prefix(1)), durationMs: 1_000_000).isEmpty)
+        XCTAssertEqual(ChapterNav.currentIndex(navChapters, positionMs: 59_999), 0)
+        XCTAssertEqual(ChapterNav.currentIndex(navChapters, positionMs: 60_000), 1)
+        XCTAssertEqual(ChapterNav.currentIndex([PlayerChapter(title: "A", startMs: 5_000, endMs: 9_000)], positionMs: 1_000), -1)
+    }
+
+    func testChapterWatchedUsesFurthestWithOneSecondSlack() {
+        XCTAssertTrue(ChapterNav.isWatched(navChapters[1], furthestMs: 599_000, durationMs: 1_000_000))
+        XCTAssertFalse(ChapterNav.isWatched(navChapters[1], furthestMs: 598_999, durationMs: 1_000_000))
+    }
+
+    func testFurthestPositionOnlyRisesAndKeepsNewestKeys() {
+        var store = ChapterNav.recordFurthest([:], key: "disc:a", positionMs: 50_000, now: 1)
+        store = ChapterNav.recordFurthest(store, key: "disc:a", positionMs: 20_000, now: 2)
+        XCTAssertEqual(store["disc:a"], FurthestPosition(ms: 50_000, updatedAt: 1))
+        store = ChapterNav.recordFurthest(store, key: "disc:b", positionMs: 10_000, now: 3, cap: 1)
+        XCTAssertNil(store["disc:a"])
+        XCTAssertEqual(store["disc:b"]?.ms, 10_000)
+    }
+
+    func testChapterTagsReuseSkipClassifiers() {
+        XCTAssertEqual(PlaybackContinuity.chapterTag("Intro"), "Intro")
+        XCTAssertEqual(PlaybackContinuity.chapterTag("Previously on"), "Recap")
+        XCTAssertEqual(PlaybackContinuity.chapterTag("End credits"), "Credits")
+        XCTAssertNil(PlaybackContinuity.chapterTag("Act one"))
+    }
+
+    func testStoryboardFrameCropsTheRightCell() {
+        let sb = DiscoverStoryboard(width: 160, height: 90, cols: 5, rows: 5, count: 113, intervalMs: 10_000, sheets: ["/s0", "/s1", "/s2", "/s3", "/s4"])
+        let frame = ChapterNav.storyboardFrame(sb, timeMs: 270_000)
+        XCTAssertEqual(frame, ChapterFrame(url: "/s1", col: 2, row: 0, cols: 5, x: 320, y: 0, width: 160, height: 90))
+        XCTAssertEqual(ChapterNav.storyboardFrame(sb, timeMs: 99_000_000)?.url, "/s4")
+        XCTAssertNil(ChapterNav.storyboardFrame(nil, timeMs: 0))
+        let source = StoryboardFrameSource(storyboard: sb)
+        // Frame time is chapter start plus min(5 s, length / 4): 60 s + 5 s.
+        XCTAssertEqual(source.frameFor(navChapters[1], durationMs: 1_000_000)?.col, 1)
+        XCTAssertEqual(source.frameFor(navChapters[1], durationMs: 1_000_000)?.row, 1)
+        XCTAssertNil(DiscoverStoryboard(json: ["width": 160, "height": 90, "cols": 5, "rows": 5, "count": 0, "intervalMs": 10_000, "sheets": ["/s0"]]))
+    }
+
+    func testChapterSnapTargets() {
+        XCTAssertEqual(ChapterNav.snapTarget(navChapters, fromMs: 30_000, forward: true), 60_000)
+        XCTAssertNil(ChapterNav.snapTarget(navChapters, fromMs: 700_000, forward: true))
+        XCTAssertEqual(ChapterNav.snapTarget(navChapters, fromMs: 300_000, forward: false), 60_000)
+        XCTAssertEqual(ChapterNav.snapTarget(navChapters, fromMs: 61_000, forward: false), 0)
+    }
 }

@@ -279,6 +279,15 @@ enum PlaybackContinuity {
         return out
     }
 
+    /// The chapter tag ("Intro", "Recap", "Credits") from the same classifiers as the skip prompts.
+    static func chapterTag(_ title: String) -> String? {
+        switch classifyIntroChapter(title) {
+        case .intro: return "Intro"
+        case .recap: return "Recap"
+        default: return isCreditsChapter(title) ? "Credits" : nil
+        }
+    }
+
     // MARK: - Title Normalization Helpers
 
     private static func normalizedTokens(_ title: String) -> (tokens: [String], phrase: String) {
@@ -351,5 +360,120 @@ enum PlaybackContinuity {
         return value.allSatisfy { ch in
             ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_")
         }
+    }
+}
+
+/// One storyboard cell: the sheet path, its grid cell, and the pixel crop inside the sheet.
+struct ChapterFrame: Equatable {
+    let url: String
+    let col: Int
+    let row: Int
+    let cols: Int
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+}
+
+/// Where a chapter tile gets its picture. Storyboard sprites answer today; a relay chapter sheet or a
+/// one-frame decode plugs in here later. Nil means the tile shows its fallback (the chapter number).
+protocol ChapterFrameSource {
+    func frameFor(_ chapter: PlayerChapter, durationMs: Double) -> ChapterFrame?
+}
+
+struct StoryboardFrameSource: ChapterFrameSource {
+    let storyboard: DiscoverStoryboard?
+    func frameFor(_ chapter: PlayerChapter, durationMs: Double) -> ChapterFrame? {
+        ChapterNav.storyboardFrame(storyboard, timeMs: ChapterNav.frameTimeMs(chapter, durationMs: durationMs))
+    }
+}
+
+/// The furthest position reached in one title, kept apart from the resume point.
+struct FurthestPosition: Codable, Equatable {
+    var ms: Double
+    var updatedAt: Double
+}
+
+/// Chapter navigation logic for the seek bar, Now card, filmstrip, and See all sheet.
+/// Chapters come from `PlaybackContinuity.normalizeChapters`: sorted, with ends filled where known.
+enum ChapterNav {
+    static let watchedSlackMs: Double = 1_000
+    static let maxFurthestPositions = 400
+
+    static func endMs(_ chapter: PlayerChapter, durationMs: Double) -> Double {
+        if let end = chapter.endMs { return end }
+        return durationMs > chapter.startMs ? durationMs : chapter.startMs
+    }
+
+    /// Seek bar segments as fractions of the whole; one chapter needs no gaps.
+    static func segments(_ chapters: [PlayerChapter], durationMs: Double) -> [(from: Double, to: Double)] {
+        guard durationMs > 0, chapters.count >= 2 else { return [] }
+        return chapters.map { ch in
+            (from: min(1, max(0, ch.startMs / durationMs)), to: min(1, max(0, endMs(ch, durationMs: durationMs) / durationMs)))
+        }
+    }
+
+    /// Index of the chapter that holds `positionMs`, or -1 before the first chapter.
+    static func currentIndex(_ chapters: [PlayerChapter], positionMs: Double) -> Int {
+        var idx = -1
+        for (i, ch) in chapters.enumerated() {
+            if ch.startMs > positionMs { break }
+            idx = i
+        }
+        return idx
+    }
+
+    /// Watched means the furthest position ever reached (never the resume point) is at the chapter end.
+    static func isWatched(_ chapter: PlayerChapter, furthestMs: Double, durationMs: Double) -> Bool {
+        let end = endMs(chapter, durationMs: durationMs)
+        return end > chapter.startMs && furthestMs >= end - watchedSlackMs
+    }
+
+    /// A frame a little into the chapter skips the fade at its first second.
+    static func frameTimeMs(_ chapter: PlayerChapter, durationMs: Double) -> Double {
+        let len = max(0, endMs(chapter, durationMs: durationMs) - chapter.startMs)
+        return chapter.startMs + min(5_000, len / 4)
+    }
+
+    static func storyboardFrame(_ storyboard: DiscoverStoryboard?, timeMs: Double) -> ChapterFrame? {
+        guard let sb = storyboard, sb.intervalMs > 0, sb.count > 0, sb.cols > 0, sb.rows > 0 else { return nil }
+        let per = sb.cols * sb.rows
+        let idx = min(sb.count - 1, max(0, Int((timeMs / sb.intervalMs).rounded(.down))))
+        let sheet = idx / per
+        guard sheet < sb.sheets.count, !sb.sheets[sheet].isEmpty else { return nil }
+        let cell = idx % per
+        let col = cell % sb.cols
+        let row = cell / sb.cols
+        return ChapterFrame(url: sb.sheets[sheet], col: col, row: row, cols: sb.cols, x: col * sb.width, y: row * sb.height, width: sb.width, height: sb.height)
+    }
+
+    /// Next and previous chapter starts for a snap scrub. A press just after a start goes back one more.
+    static func snapTarget(_ chapters: [PlayerChapter], fromMs: Double, forward: Bool) -> Double? {
+        guard !chapters.isEmpty else { return nil }
+        if forward { return chapters.first(where: { $0.startMs > fromMs })?.startMs }
+        let idx = currentIndex(chapters, positionMs: fromMs)
+        guard idx >= 0 else { return nil }
+        if fromMs - chapters[idx].startMs > 3_000 { return chapters[idx].startMs }
+        if idx > 0 { return chapters[idx - 1].startMs }
+        return chapters[0].startMs < fromMs ? chapters[0].startMs : nil
+    }
+
+    /// Raises the furthest position for `key`; it never goes down. The newest `cap` keys stay.
+    static func recordFurthest(
+        _ store: [String: FurthestPosition],
+        key: String,
+        positionMs: Double,
+        now: Double,
+        cap: Int = maxFurthestPositions
+    ) -> [String: FurthestPosition] {
+        guard !key.isEmpty, positionMs > 0 else { return store }
+        if let prev = store[key], prev.ms >= positionMs { return store }
+        var next = store
+        next[key] = FurthestPosition(ms: positionMs, updatedAt: now)
+        if next.count > cap {
+            let drop = next.sorted { $0.value.updatedAt < $1.value.updatedAt }.prefix(next.count - cap).map(\.key)
+            for k in drop { next.removeValue(forKey: k) }
+        }
+        return next
     }
 }

@@ -55,6 +55,14 @@ private val CREDITS_CHAPTER_REGEX = Regex(
     RegexOption.IGNORE_CASE,
 )
 
+
+/** The chapter tag (Intro, Recap, Credits) from the same classifiers as the skip prompts, or null. */
+fun chapterTag(title: String): String? = when {
+    INTRO_CHAPTER_REGEX.containsMatchIn(title) -> "Intro"
+    RECAP_CHAPTER_REGEX.containsMatchIn(title) -> "Recap"
+    CREDITS_CHAPTER_REGEX.containsMatchIn(title) -> "Credits"
+    else -> null
+}
 /**
  * Merges container chapters and external discover chapters into a single sorted list
  * with filled [Chapter.endMs] bounds. Prefers [containerChapters] when non-empty.

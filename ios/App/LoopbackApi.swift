@@ -1338,6 +1338,42 @@ struct DiscoverVideoChapter: Equatable, Hashable {
     let endSec: Double?
 }
 
+/// Sprite sheets of small frames at a fixed interval (YouTube storyboards). `sheets` are loopback
+/// `/v1/discover/thumb/:token` paths, so frames take the same private route as Discover thumbnails.
+struct DiscoverStoryboard: Equatable, Hashable {
+    let width: Int
+    let height: Int
+    let cols: Int
+    let rows: Int
+    let count: Int
+    let intervalMs: Double
+    let sheets: [String]
+
+    init?(json: [String: Any]?) {
+        guard let json else { return nil }
+        let int = { (key: String) in (json[key] as? NSNumber)?.intValue ?? 0 }
+        width = int("width")
+        height = int("height")
+        cols = int("cols")
+        rows = int("rows")
+        count = int("count")
+        intervalMs = (json["intervalMs"] as? NSNumber)?.doubleValue ?? 0
+        sheets = (json["sheets"] as? [String] ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard width > 0, height > 0, cols > 0, rows > 0, count > 0, intervalMs > 0,
+              !sheets.isEmpty, !sheets.contains(where: \.isEmpty) else { return nil }
+    }
+
+    init(width: Int, height: Int, cols: Int, rows: Int, count: Int, intervalMs: Double, sheets: [String]) {
+        self.width = width
+        self.height = height
+        self.cols = cols
+        self.rows = rows
+        self.count = count
+        self.intervalMs = intervalMs
+        self.sheets = sheets
+    }
+}
+
 struct DiscoverRelatedItem: Identifiable, Equatable, Hashable {
     let id: String
     let source: String
@@ -1359,6 +1395,7 @@ struct DiscoverWatchPayload: Equatable {
     let durationSec: Double?
     let chapters: [DiscoverVideoChapter]
     let related: [DiscoverRelatedItem]
+    var storyboard: DiscoverStoryboard? = nil
 }
 
 struct DiscoverFollowResponse: Codable, Hashable {
@@ -1773,7 +1810,8 @@ struct LoopbackApi {
             thumbnail: thumbnail,
             durationSec: durationSec,
             chapters: chapters,
-            related: related
+            related: related,
+            storyboard: DiscoverStoryboard(json: obj["storyboard"] as? [String: Any])
         )
     }
 

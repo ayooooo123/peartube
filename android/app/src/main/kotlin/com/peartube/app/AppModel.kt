@@ -998,6 +998,7 @@ data class ActiveExternalPlayback(
     val qualityVariants: List<Pair<VideoQualityOption, Entry>> = emptyList(),
     val selectedQualityId: String = "",
     val discoverChapters: List<VideoChapter> = emptyList(),
+    val discoverStoryboard: VideoStoryboard? = null,
 ) {
     val isDiscoverVideo: Boolean
         get() = discoverUrl.isNotBlank()
@@ -2262,7 +2263,7 @@ class AppModel(private val app: Application) {
     fun recordWatchProgress(entry: Entry, positionMs: Long, durationMs: Long?, forceSync: Boolean = false) {
         if (positionMs <= 0) return
         val now = System.currentTimeMillis()
-        val progress = WatchProgress(entry.key, entry.id, positionMs, durationMs ?: 0L, now)
+        val progress = WatchProgress.next(watchHistory.value[entry.key], entry.key, entry.id, positionMs, durationMs ?: 0L, now)
         val locked = vaultStatus.value.locked
         val vaulted = vaultStatus.value.configured
         if (!locked) {
@@ -6792,7 +6793,7 @@ class AppModel(private val app: Application) {
             watchHistory.value.forEach { (k, v) ->
                 val existing = mergedWatch[k]
                 if (existing == null || v.updatedAt >= existing.updatedAt) {
-                    mergedWatch[k] = v
+                    mergedWatch[k] = v.copy(furthestMs = maxOf(v.furthestMs, existing?.furthestMs ?: 0L))
                 }
             }
             val mergedShelves = LinkedHashMap<String, VisitedShelf>()
@@ -8216,6 +8217,7 @@ class AppModel(private val app: Application) {
             qualityVariants = variants,
             selectedQualityId = activeQualityId,
             discoverChapters = watch.chapters,
+            discoverStoryboard = watch.storyboard,
         )
         return selectedEntry to session
     }
@@ -9491,7 +9493,9 @@ class AppModel(private val app: Application) {
         if (plan.put.isEmpty() && plan.remove.isEmpty()) return
         val current = watchHistory.value.toMutableMap()
         var changed = false
-        for (prog in plan.put) {
+        for (remoteProg in plan.put) {
+            // The account carries the resume point only; the local furthest position stays.
+            val prog = remoteProg.copy(furthestMs = maxOf(remoteProg.furthestMs, current[remoteProg.entryKey]?.furthestMs ?: 0L))
             if (current[prog.entryKey] != prog) {
                 current[prog.entryKey] = prog
                 changed = true

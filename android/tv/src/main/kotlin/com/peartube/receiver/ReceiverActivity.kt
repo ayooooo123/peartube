@@ -87,6 +87,11 @@ import com.peartube.app.NOTICE_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.SkipPrompt
 import com.peartube.app.detectSkipCreditsOrNextPrompt
 import com.peartube.app.detectSkipIntroPrompt
+import com.peartube.app.StoryboardFrameSource
+import com.peartube.app.chapterEndMs
+import com.peartube.app.chapterSegments
+import com.peartube.app.chapterSnapTarget
+import com.peartube.app.currentChapterIndex
 import com.peartube.app.normalizePlaybackChapters
 import com.peartube.app.player.Chapter
 import com.peartube.app.player.NativePlayer
@@ -402,13 +407,42 @@ private fun TvSeekBar(
 ) {
     var focused by remember { mutableStateOf(false) }
     var barWidthPx by remember { mutableIntStateOf(1) }
+    // Chapter-snap scrub: a target that only commits on OK. Back cancels; losing focus cancels.
+    var pendingMs by remember { mutableStateOf<Long?>(null) }
+    var swallowBackUp by remember { mutableStateOf(false) }
     val clockState = LocalTvClock.current
     val dur = (durationMs ?: 0L).coerceAtLeast(0L)
+    val snaps = chapters.size >= 2 && dur > 0L
     val frac = if (dur > 0L) (positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+    val pendingFrac = pendingMs?.let { if (dur > 0L) (it.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else null }
     val remainingMs = if (dur > 0L) (dur - positionMs).coerceAtLeast(0L) else 0L
     val endsAt = clockState.endsAtText(remainingMs.takeIf { it > 0L })
     val activeChapter = remember(chapters, positionMs) {
         chapters.lastOrNull { it.startMs <= positionMs }?.title?.takeIf { it.isNotBlank() }
+    }
+    val segments = remember(chapters, dur) { chapterSegments(chapters, dur) }
+
+    pendingMs?.let { target ->
+        val idx = currentChapterIndex(chapters, target)
+        val ch = chapters.getOrNull(idx)
+        val delta = target - positionMs
+        Column(
+            Modifier
+                .padding(bottom = 10.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(TvBlack.copy(alpha = 0.72f))
+                .border(1.dp, TvPearl.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (ch != null) {
+                Text("Chapter ${idx + 1} · ${ch.title}", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val lenMin = ((chapterEndMs(ch, durationMs) - ch.startMs) / 60_000L).coerceAtLeast(1L)
+                val where = if (delta >= 0L) "${clock(delta)} ahead of where you were" else "${clock(-delta)} before where you were"
+                Text("$lenMin min · $where", color = TvDim, fontSize = 14.sp)
+            }
+            Text("${clock(target)} · was ${clock(positionMs)}", color = TvPearl, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        }
     }
 
     Column(
@@ -420,20 +454,47 @@ private fun TvSeekBar(
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .onFocusChanged {
                 focused = it.isFocused
-                if (it.isFocused) onInteraction()
+                if (it.isFocused) onInteraction() else pendingMs = null
             }
             .onPreviewKeyEvent { ev ->
-                if (!focused || ev.type != KeyEventType.KeyDown || dur <= 0L) return@onPreviewKeyEvent false
-                val stepMs = TvClockLogic.seekStepMs(ev.nativeKeyEvent.repeatCount)
-                when (ev.nativeKeyEvent.keyCode) {
-                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                if (!focused || dur <= 0L) return@onPreviewKeyEvent false
+                val code = ev.nativeKeyEvent.keyCode
+                if (code == KeyEvent.KEYCODE_BACK && ev.type == KeyEventType.KeyUp && swallowBackUp) {
+                    swallowBackUp = false
+                    return@onPreviewKeyEvent true
+                }
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                val repeat = ev.nativeKeyEvent.repeatCount
+                val stepMs = TvClockLogic.seekStepMs(repeat)
+                when (code) {
+                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        val forward = code == KeyEvent.KEYCODE_DPAD_RIGHT
                         onInteraction()
-                        onSeek((positionMs - stepMs).coerceAtLeast(0L))
+                        if (!snaps) {
+                            onSeek(if (forward) (positionMs + stepMs).coerceAtMost(dur) else (positionMs - stepMs).coerceAtLeast(0L))
+                        } else {
+                            val from = pendingMs ?: positionMs
+                            // A press snaps to the next or previous chapter start; a hold seeks finely.
+                            pendingMs = if (repeat == 0) {
+                                chapterSnapTarget(chapters, from, forward) ?: if (forward) from else 0L
+                            } else {
+                                (if (forward) from + stepMs else from - stepMs).coerceIn(0L, dur)
+                            }
+                        }
                         true
                     }
-                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        val target = pendingMs ?: return@onPreviewKeyEvent false
+                        pendingMs = null
                         onInteraction()
-                        onSeek((positionMs + stepMs).coerceAtMost(dur))
+                        onSeek(target)
+                        true
+                    }
+                    KeyEvent.KEYCODE_BACK -> {
+                        if (pendingMs == null) return@onPreviewKeyEvent false
+                        pendingMs = null
+                        swallowBackUp = true
+                        onInteraction()
                         true
                     }
                     else -> false
@@ -452,7 +513,7 @@ private fun TvSeekBar(
             },
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Track with chapter tick notches and elevated scrubber knob
+        // Track with chapter segment gaps, a pending scrub target, and the scrubber knob
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
@@ -477,24 +538,30 @@ private fun TvSeekBar(
                     cornerRadius = radius,
                 )
             }
-            if (dur > 0L && chapters.size > 1) {
-                val tickW = 2.dp.toPx()
-                chapters.forEach { ch ->
-                    val chFrac = (ch.startMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                    if (chFrac in 0.01f..0.99f) {
-                        val x = size.width * chFrac
-                        drawRect(
-                            color = TvBg.copy(alpha = 0.85f),
-                            topLeft = Offset(x - tickW / 2f, top),
-                            size = Size(tickW, trackH),
-                        )
-                    }
+            pendingFrac?.let { pf ->
+                val px = size.width * pf
+                drawRoundRect(
+                    color = TvPearl.copy(alpha = 0.35f),
+                    topLeft = Offset(minOf(fillW, px), top),
+                    size = Size(kotlin.math.abs(px - fillW), trackH),
+                )
+            }
+            // Real gaps between chapter segments, cut through the track.
+            if (segments.isNotEmpty()) {
+                val gapW = 3.dp.toPx()
+                segments.drop(1).forEach { seg ->
+                    val x = size.width * seg.from
+                    drawRect(
+                        color = TvBg,
+                        topLeft = Offset(x - gapW / 2f, top - 1f),
+                        size = Size(gapW, trackH + 2f),
+                    )
                 }
             }
             if (focused && dur > 0L) {
                 val knobR = 7.5.dp.toPx()
-                val knobX = fillW.coerceIn(knobR, (size.width - knobR).coerceAtLeast(knobR))
-                drawCircle(color = TvWhite, radius = knobR, center = Offset(knobX, cy))
+                val knobX = (pendingFrac?.let { size.width * it } ?: fillW).coerceIn(knobR, (size.width - knobR).coerceAtLeast(knobR))
+                drawCircle(color = if (pendingFrac != null) TvPearl else TvWhite, radius = knobR, center = Offset(knobX, cy))
             }
         }
         Row(
@@ -525,7 +592,11 @@ private fun TvSeekBar(
             )
             if (focused) {
                 Text(
-                    "◀ / ▶ Scrub (hold to accelerate)",
+                    when {
+                        pendingMs != null -> "◀▶ Next chapter   Hold Fine seek   OK Jump   Back Cancel"
+                        snaps -> "◀▶ Chapter   Hold Fine seek"
+                        else -> "◀ / ▶ Scrub (hold to accelerate)"
+                    },
                     color = TvPearl,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -963,6 +1034,10 @@ private fun TvAppRoot(
             durationMs = state.durationMs,
         )
     }
+    val chapterFrameSource = remember(currentExternal?.discoverStoryboard) { StoryboardFrameSource(currentExternal?.discoverStoryboard) }
+    val tvWatchHistory by model.watchHistory.collectAsState()
+    val tvApiUrl by model.apiUrl.collectAsState()
+    val chapterFurthestMs = maxOf(currentPlay?.entry?.key?.let { tvWatchHistory[it]?.furthestMs } ?: 0L, state.positionMs)
     val isEpisodePlayback = currentPlay?.entry?.isEpisode == true ||
         (currentExternal?.season != null && currentExternal?.episode != null) ||
         currentExternal?.mediaType.equals("series", ignoreCase = true)
@@ -1807,7 +1882,20 @@ private fun TvAppRoot(
                         onInteraction = ::touchHud,
                     )
                     Row(
-                        Modifier.fillMaxWidth(),
+                        Modifier
+                            .fillMaxWidth()
+                            .onPreviewKeyEvent { ev ->
+                                // Down from the bottom row opens the chapter rail; nothing else sits below it.
+                                if (normalizedChapters.size >= 2 && ev.type == KeyEventType.KeyDown &&
+                                    ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                                ) {
+                                    touchHud()
+                                    overlaySheet = TvOverlaySheet.Chapters
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -2153,7 +2241,27 @@ private fun TvAppRoot(
             TvSourcesPickerOverlay(model = model)
         }
 
-        overlaySheet?.let { sheet ->
+        if (overlaySheet == TvOverlaySheet.Chapters && normalizedChapters.isNotEmpty()) {
+            TvChapterRail(
+                chapters = normalizedChapters,
+                positionMs = state.positionMs,
+                durationMs = state.durationMs,
+                furthestMs = chapterFurthestMs,
+                frameSource = chapterFrameSource,
+                apiUrl = tvApiUrl,
+                onSeek = { targetMs ->
+                    NativePlayer.seek(handle, targetMs)
+                    overlaySheet = null
+                    syncStateSoon()
+                    touchHud()
+                },
+                onClose = {
+                    overlaySheet = null
+                    touchHud()
+                },
+            )
+        }
+        overlaySheet?.takeIf { it != TvOverlaySheet.Chapters || normalizedChapters.isEmpty() }?.let { sheet ->
             val closeGetsInitialFocus = sheet == TvOverlaySheet.Info ||
                 (sheet == TvOverlaySheet.Audio && audioTracks.isEmpty()) ||
                 (sheet == TvOverlaySheet.Chapters && normalizedChapters.isEmpty()) ||
@@ -2220,32 +2328,7 @@ private fun TvAppRoot(
                         }
                         when (sheet) {
                             TvOverlaySheet.Chapters -> {
-                                if (normalizedChapters.isEmpty()) {
-                                    Text("No chapters available", color = TvDim, fontSize = 14.sp)
-                                } else {
-                                    LazyColumn(
-                                        Modifier.weight(1f, fill = false),
-                                        contentPadding = PaddingValues(vertical = 4.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        itemsIndexed(normalizedChapters, key = { idx, _ -> idx }) { idx, chap ->
-                                            val active = state.positionMs >= chap.startMs && (chap.endMs == null || state.positionMs < chap.endMs)
-                                            TvHudButton(
-                                                label = "${if (active) "✓  " else ""}${clock(chap.startMs)} · ${chap.title}",
-                                                primary = active,
-                                                onInteraction = ::touchHud,
-                                                onClick = {
-                                                    NativePlayer.seek(handle, chap.startMs)
-                                                    overlaySheet = null
-                                                    syncStateSoon()
-                                                },
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .then(if (idx == 0) Modifier.focusRequester(sheetFirstFocus) else Modifier),
-                                            )
-                                        }
-                                    }
-                                }
+                                Text("No chapters available", color = TvDim, fontSize = 14.sp)
                             }
                             TvOverlaySheet.Audio -> {
                                 if (audioTracks.isEmpty()) {

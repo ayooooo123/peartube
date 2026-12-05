@@ -29,6 +29,7 @@ import {
   pickPreferredAudio
 } from './hls-ts.js'
 import { enrichRumbleWatch } from './discover-rumble.js'
+import { withYoutubeStoryboard } from './discover-storyboard.js'
 import { createDiscoverYoutube, pickPreferredQuality, qualityLabelFor } from './discover-youtube.js'
 import { createDiscoverChannel } from './discover-video-channel.js'
 
@@ -36,6 +37,7 @@ const TOKEN_TTL_MS = 4 * 60 * 60 * 1000
 const MAX_STREAM_TOKENS = 128
 const MAX_SUB_TOKENS = 128
 const TOKEN_RE = /^[0-9a-f]{48}$/
+const STORYBOARD_WAIT_MS = 1500
 
 function isPeertubeVideoUrl(rawUrl) {
   try {
@@ -304,10 +306,17 @@ export function createDiscoverVideo({
     if (source === 'youtube' || extractYoutubeVideoId(rawUrl)) {
       const preferUbitYt = !allowPrivateUrls && youtubeApiBase === 'https://www.youtube.com'
       if (preferUbitYt && typeof ubitInfo === 'function') {
-        // ast-grep-ignore: js-no-empty-catch -- fall back to InnerTube if ubit fails
-        try {
-          return await watchViaUbit(rawUrl, 'youtube', opts)
-        } catch {}
+        // ubit carries no storyboard; fetch the InnerTube player beside it for chapter frames.
+        const ytId = extractYoutubeVideoId(rawUrl)
+        const playerP = ytId
+          ? fetchYoutubeInnerTubePlayer(ytId, fetchBytes, { apiBase: youtubeApiBase }).catch(
+              () => null
+            )
+          : null
+        // Fall back to InnerTube if ubit fails.
+        const viaUbit = await watchViaUbit(rawUrl, 'youtube', opts).catch(() => null)
+        if (viaUbit)
+          return withYoutubeStoryboard(viaUbit, playerP, registerThumb, STORYBOARD_WAIT_MS)
       }
       if (typeof ubitInfo === 'function' && Date.now() - ytDirectFailedAt < 1_800_000)
         return watchViaUbit(rawUrl, 'youtube', opts)
@@ -324,10 +333,9 @@ export function createDiscoverVideo({
     if (source === 'rumble' || /rumble\.com/i.test(rawUrl)) {
       const customOrigin = rumbleSiteOrigin !== 'https://rumble.com'
       if (!customOrigin && typeof ubitInfo === 'function') {
-        // ast-grep-ignore: js-no-empty-catch -- fall back to direct Rumble resolver if ubit fails
-        try {
-          return await watchViaUbit(rawUrl, 'rumble', opts)
-        } catch {}
+        // Fall back to the direct Rumble resolver if ubit fails.
+        const viaUbit = await watchViaUbit(rawUrl, 'rumble', opts).catch(() => null)
+        if (viaUbit) return viaUbit
       }
       try {
         const raw = await resolveRumbleVideo(rawUrl, fetchBytes, { siteOrigin: rumbleSiteOrigin })

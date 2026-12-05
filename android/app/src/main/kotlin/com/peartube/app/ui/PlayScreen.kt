@@ -126,6 +126,11 @@ import com.peartube.app.normalizePlaybackChapters
 import com.peartube.app.plural
 import com.peartube.shared.formatBytes
 import com.peartube.app.p2pSummary
+import com.peartube.app.ChapterSegment
+import com.peartube.app.StoryboardFrameSource
+import com.peartube.app.chapterSegments
+import com.peartube.app.currentChapterIndex
+import com.peartube.app.player.Chapter
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
@@ -606,6 +611,7 @@ fun VideoSessionHost(
             durationMs = state.durationMs,
         )
     }
+    val chapterSegs = remember(normalizedChapters, state.durationMs) { chapterSegments(normalizedChapters, state.durationMs) }
     val isEpisodePlayback = liveEntry.isEpisode ||
         (activeExternal?.season != null && activeExternal?.episode != null) ||
         activeExternal?.mediaType.equals("series", ignoreCase = true)
@@ -1050,6 +1056,22 @@ fun VideoSessionHost(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(clockText, color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f).padding(start = 4.dp))
+                            if (normalizedChapters.size >= 2) {
+                                val chIdx = currentChapterIndex(normalizedChapters, shown).coerceAtLeast(0)
+                                Text(
+                                    "Chapters · ${chIdx + 1} of ${normalizedChapters.size}",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    modifier = Modifier
+                                        .clip(PillShape)
+                                        .background(FloatingDockBg)
+                                        .border(0.75.dp, FloatingDockBorder, PillShape)
+                                        .clickable { infoOpen = true }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                )
+                            }
                             if (videoQueue.hasNext) {
                                 Row(
                                     modifier = Modifier
@@ -1116,6 +1138,7 @@ fun VideoSessionHost(
                         SeekBar(
                             fraction = if (length > 0) shown.toFloat() / length else 0f,
                             enabled = handle != 0L && length > 0,
+                            segments = chapterSegs,
                             onScrub = {
                                 scrubbing = true
                                 controls = true
@@ -1338,6 +1361,7 @@ fun VideoSessionHost(
                 model = model,
                 entry = liveEntry,
                 state = state,
+                chapters = normalizedChapters,
                 landscape = landscape,
                 onSelectAudio = selectAudio,
                 onSeek = ::seekTo,
@@ -2132,6 +2156,7 @@ private fun PlayerInfoPanel(
     model: AppModel,
     entry: Entry,
     state: PlayerState,
+    chapters: List<Chapter>,
     landscape: Boolean,
     onSelectAudio: (Int) -> Unit,
     onSeek: (Long) -> Unit,
@@ -2143,7 +2168,9 @@ private fun PlayerInfoPanel(
     val status by model.status.collectAsState()
     val activeExternal by model.activeExternalPlayback.collectAsState()
     val qualityVariants = activeExternal?.qualityVariants.orEmpty()
-    val discoverChapters = activeExternal?.discoverChapters.orEmpty()
+    val watchHistory by model.watchHistory.collectAsState()
+    val frameSource = remember(activeExternal?.discoverStoryboard) { StoryboardFrameSource(activeExternal?.discoverStoryboard) }
+    val furthestMs = maxOf(watchHistory[entry.key]?.furthestMs ?: 0L, state.positionMs)
     val episodes = remember(entries, entry.id, entry.seriesKey) {
         if (entry.season == null) emptyList()
         else entries.filter { it.season != null && it.seriesKey == entry.seriesKey }
@@ -2280,34 +2307,15 @@ private fun PlayerInfoPanel(
             SpecRow("Subtitles", subSpec)
             SpecRow("Source", sourceSpec)
         }
-        if (state.chapters.isNotEmpty() || discoverChapters.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("CHAPTERS", color = Dim, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (state.chapters.isNotEmpty()) {
-                        state.chapters.forEach { chap ->
-                            val active = state.positionMs >= chap.startMs && (chap.endMs == null || state.positionMs < chap.endMs)
-                            FilterChip(
-                                selected = active,
-                                onClick = { onSeek(chap.startMs) },
-                                label = { Text("${clock(chap.startMs)} · ${chap.title}", fontSize = 12.sp) },
-                            )
-                        }
-                    } else {
-                        discoverChapters.forEach { chap ->
-                            val startMs = chap.startSec * 1000L
-                            val endMs = chap.endSec?.let { it * 1000L }
-                            val active = state.positionMs >= startMs && (endMs == null || state.positionMs < endMs)
-                            FilterChip(
-                                selected = active,
-                                onClick = { onSeek(startMs) },
-                                label = { Text("${clock(startMs)} · ${chap.title}", fontSize = 12.sp) },
-                            )
-                        }
-                    }
-                }
-            }
-        }
+        PhoneChapterNav(
+            chapters = chapters,
+            positionMs = state.positionMs,
+            durationMs = state.durationMs,
+            furthestMs = furthestMs,
+            frameSource = frameSource,
+            apiUrl = status?.apiUrl,
+            onSeek = onSeek,
+        )
         if (qualityVariants.size > 1) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("QUALITY", color = Dim, fontSize = 11.sp, fontWeight = FontWeight.Bold)
@@ -2461,7 +2469,13 @@ private fun OverlayButton(
 
 /** A thin bar, thicker under the finger: tap or drag to seek. [fraction] is the position. */
 @Composable
-private fun SeekBar(fraction: Float, enabled: Boolean, onScrub: (Float) -> Unit, onCommit: (Float) -> Unit) {
+private fun SeekBar(
+    fraction: Float,
+    enabled: Boolean,
+    segments: List<ChapterSegment>,
+    onScrub: (Float) -> Unit,
+    onCommit: (Float) -> Unit,
+) {
     val scrub by rememberUpdatedState(onScrub)
     val commit by rememberUpdatedState(onCommit)
     var active by remember { mutableStateOf(false) }
@@ -2503,8 +2517,21 @@ private fun SeekBar(fraction: Float, enabled: Boolean, onScrub: (Float) -> Unit,
         val y = size.height / 2
         val x = size.width * fraction.coerceIn(0f, 1f)
         val stroke = (if (active) 5.dp else 3.dp).toPx()
-        drawLine(Color.White.copy(alpha = 0.35f), Offset(0f, y), Offset(size.width, y), stroke, StrokeCap.Round)
-        drawLine(Brand, Offset(0f, y), Offset(x, y), stroke, StrokeCap.Round)
+        if (segments.isEmpty()) {
+            drawLine(Color.White.copy(alpha = 0.35f), Offset(0f, y), Offset(size.width, y), stroke, StrokeCap.Round)
+            drawLine(Brand, Offset(0f, y), Offset(x, y), stroke, StrokeCap.Round)
+        } else {
+            // Chapter segments: a small gap at each chapter start, played part in brand.
+            val half = 1.5.dp.toPx()
+            segments.forEachIndexed { i, seg ->
+                val from = seg.from * size.width + if (i > 0) half else 0f
+                val to = seg.to * size.width - if (i < segments.lastIndex) half else 0f
+                if (to <= from) return@forEachIndexed
+                drawLine(Color.White.copy(alpha = 0.35f), Offset(from, y), Offset(to, y), stroke, StrokeCap.Butt)
+                val played = minOf(to, x)
+                if (played > from) drawLine(Brand, Offset(from, y), Offset(played, y), stroke, StrokeCap.Butt)
+            }
+        }
         if (enabled) drawCircle(Brand, (if (active) 9.dp else 6.dp).toPx(), Offset(x, y))
     }
 }

@@ -330,6 +330,15 @@ enum TvPlaybackContinuity {
         return (items, startIdx)
     }
 
+    /// The chapter tag ("Intro", "Recap", "Credits") from the same classifiers as the skip prompts.
+    static func chapterTag(_ title: String) -> String? {
+        switch classifyIntroChapter(title) {
+        case .intro: return "Intro"
+        case .recap: return "Recap"
+        default: return isCreditsChapter(title) ? "Credits" : nil
+        }
+    }
+
     // MARK: - Title Normalization Helpers
 
     private static func normalizedTokens(_ title: String) -> (tokens: [String], phrase: String) {
@@ -376,5 +385,78 @@ enum TvPlaybackContinuity {
             || phrase == "ed"
             || phrase == "ed1"
             || phrase == "ed 1"
+    }
+}
+
+/// The furthest position reached in one title, kept apart from the resume point.
+struct TvFurthestPosition: Codable, Equatable {
+    var ms: Int64
+    var updatedAt: Int64
+}
+
+/// Chapter navigation for the segmented seek bar, the D-pad chapter rail, and the chapter-snap scrub.
+/// Chapters come from `TvPlaybackContinuity.normalizeChapters`: sorted, with ends filled where known.
+enum TvChapterNav {
+    static let watchedSlackMs: Double = 1_000
+    static let snapBackGraceMs: Double = 3_000
+    static let maxFurthestPositions = 400
+
+    static func endMs(_ chapter: TvPlayerChapter, durationMs: Double) -> Double {
+        if let end = chapter.endMs { return end }
+        return durationMs > chapter.startMs ? durationMs : chapter.startMs
+    }
+
+    /// Seek bar segments as fractions of the whole; one chapter needs no gaps.
+    static func segments(_ chapters: [TvPlayerChapter], durationMs: Double) -> [(from: Double, to: Double)] {
+        guard durationMs > 0, chapters.count >= 2 else { return [] }
+        return chapters.map { ch in
+            (from: min(1, max(0, ch.startMs / durationMs)), to: min(1, max(0, endMs(ch, durationMs: durationMs) / durationMs)))
+        }
+    }
+
+    /// Index of the chapter that holds `positionMs`, or -1 before the first chapter.
+    static func currentIndex(_ chapters: [TvPlayerChapter], positionMs: Double) -> Int {
+        var idx = -1
+        for (i, ch) in chapters.enumerated() {
+            if ch.startMs > positionMs { break }
+            idx = i
+        }
+        return idx
+    }
+
+    /// Watched means the furthest position ever reached (never the resume point) is at the chapter end.
+    static func isWatched(_ chapter: TvPlayerChapter, furthestMs: Double, durationMs: Double) -> Bool {
+        let end = endMs(chapter, durationMs: durationMs)
+        return end > chapter.startMs && furthestMs >= end - watchedSlackMs
+    }
+
+    /// Next and previous chapter starts for a snap scrub. A press just after a start goes back one more.
+    static func snapTarget(_ chapters: [TvPlayerChapter], fromMs: Double, forward: Bool) -> Double? {
+        guard !chapters.isEmpty else { return nil }
+        if forward { return chapters.first(where: { $0.startMs > fromMs })?.startMs }
+        let idx = currentIndex(chapters, positionMs: fromMs)
+        guard idx >= 0 else { return nil }
+        if fromMs - chapters[idx].startMs > snapBackGraceMs { return chapters[idx].startMs }
+        if idx > 0 { return chapters[idx - 1].startMs }
+        return chapters[0].startMs < fromMs ? chapters[0].startMs : nil
+    }
+
+    /// Raises the furthest position for `key`; it never goes down. The newest `cap` keys stay.
+    static func recordFurthest(
+        _ store: [String: TvFurthestPosition],
+        key: String,
+        positionMs: Int64,
+        now: Int64,
+        cap: Int = maxFurthestPositions
+    ) -> [String: TvFurthestPosition] {
+        guard !key.isEmpty, positionMs > 0 else { return store }
+        if let prev = store[key], prev.ms >= positionMs { return store }
+        var next = store
+        next[key] = TvFurthestPosition(ms: positionMs, updatedAt: now)
+        if next.count > cap {
+            let drop = next.sorted { $0.value.updatedAt < $1.value.updatedAt }.prefix(next.count - cap).map(\.key)
+            for k in drop { next.removeValue(forKey: k) }
+        }
+        return next
     }
 }

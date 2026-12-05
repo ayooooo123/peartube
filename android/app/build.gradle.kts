@@ -147,7 +147,7 @@ android {
             // The clean-install test must not use the normal dev app's data.
             val e2e = providers.gradleProperty("peartube.e2e").isPresent
             applicationIdSuffix = if (e2e) ".dev.firstrun" else ".dev"
-            if (e2e) manifestPlaceholders["appLabel"] = "PearTube test"
+            manifestPlaceholders["appLabel"] = if (e2e) "PearTube test" else "PearTube dev"
             versionNameSuffix = "-dev"
         }
         release {
@@ -159,6 +159,7 @@ android {
             // its size and speed in place of a debug build, beside the release app.
             if (providers.gradleProperty("peartube.dev").isPresent) {
                 applicationIdSuffix = ".dev"
+                manifestPlaceholders["appLabel"] = "PearTube dev"
                 versionNameSuffix = "-dev"
                 signingConfig = signingConfigs.getByName("debug")
             }

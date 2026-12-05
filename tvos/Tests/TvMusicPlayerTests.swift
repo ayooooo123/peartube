@@ -79,6 +79,26 @@ final class TvMusicPlayerTests: XCTestCase {
         let cmd = TvCastHttpCodec.decodeCommand(Data(cmdBody.utf8))
         XCTAssertEqual(cmd?.action, "skip")
         XCTAssertEqual(cmd?.deltaMs, 15_000)
+
+        let navBody = #"{"action":"search","query":"dune","value":"search","stream":1,"volume":0.5,"muted":false}"#
+        let navCmd = TvCastHttpCodec.decodeCommand(Data(navBody.utf8))
+        XCTAssertEqual(navCmd?.action, "search")
+        XCTAssertEqual(navCmd?.query, "dune")
+        XCTAssertEqual(navCmd?.value, "search")
+        XCTAssertEqual(navCmd?.stream, 1)
+        XCTAssertEqual(navCmd?.volume, 0.5)
+        XCTAssertEqual(navCmd?.muted, false)
+    }
+
+    @MainActor
+    func testRemoteTabResolutionAndNavigation() {
+        XCTAssertEqual(TvAppModel.resolveRemoteTab("home"), .home)
+        XCTAssertEqual(TvAppModel.resolveRemoteTab("library"), .library)
+        XCTAssertEqual(TvAppModel.resolveRemoteTab("discover"), .discover)
+        XCTAssertEqual(TvAppModel.resolveRemoteTab("search"), .search)
+        XCTAssertEqual(TvAppModel.resolveRemoteTab("settings"), .providers)
+        XCTAssertEqual(TvAppModel.resolveRemoteTab("account"), .account)
+        XCTAssertNil(TvAppModel.resolveRemoteTab("unknown"))
     }
 
     @MainActor

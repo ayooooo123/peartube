@@ -15,11 +15,16 @@ struct TvCastLoadRequest: Equatable {
     let startPositionMs: Int64
 }
 
-/// Incoming remote playback command delivered over LAN HTTP to the Apple TV app.
+/// Incoming remote playback or navigation command delivered over LAN HTTP to the Apple TV app.
 struct TvCastControlRequest: Equatable {
     let action: String
     let positionMs: Int64?
     let deltaMs: Int64?
+    var value: String = ""
+    var query: String = ""
+    var stream: Int? = nil
+    var volume: Double? = nil
+    var muted: Bool? = nil
 }
 
 /// Pure parser for Apple TV LAN cast HTTP requests (unit-testable without sockets).
@@ -75,7 +80,21 @@ enum TvCastHttpCodec {
         guard !action.isEmpty else { return nil }
         let pos = (obj["positionMs"] as? NSNumber)?.int64Value
         let delta = (obj["deltaMs"] as? NSNumber)?.int64Value
-        return TvCastControlRequest(action: action, positionMs: pos, deltaMs: delta)
+        let value = (obj["value"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let query = (obj["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stream = (obj["stream"] as? NSNumber)?.intValue
+        let volume = (obj["volume"] as? NSNumber)?.doubleValue
+        let muted = obj["muted"] as? Bool
+        return TvCastControlRequest(
+            action: action,
+            positionMs: pos,
+            deltaMs: delta,
+            value: value,
+            query: query,
+            stream: stream,
+            volume: volume,
+            muted: muted
+        )
     }
 
     static func jsonResponse(status: Int = 200, payload: [String: Any]) -> Data {
@@ -150,7 +169,7 @@ final class TvCastReceiverServer: ObservableObject {
                 "id": deviceId,
                 "name": deviceName,
                 "platform": "tvos",
-                "v": "1"
+                "v": "2"
             ])
             nwListener.service = NWListener.Service(
                 name: deviceName,

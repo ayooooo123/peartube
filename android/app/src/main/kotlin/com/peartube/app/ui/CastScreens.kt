@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -49,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -64,9 +67,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
 import com.peartube.app.CastReceiver
+import com.peartube.app.LanTvCastSession
+import com.peartube.app.LanTvRemoteLogic
 import com.peartube.shared.clock
 import kotlinx.coroutines.delay
 import org.json.JSONObject
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
@@ -89,6 +95,7 @@ fun TvsDialog(model: AppModel) {
     val ccError by model.chromecastError.collectAsState()
     val lanTvDevices by model.lanTvDevices.collectAsState()
     val lanTvSession by model.lanTvSession.collectAsState()
+    val lanTvPreviews by model.lanTvPreviews.collectAsState()
     var scanner by remember { mutableStateOf(false) }
     var pairCode by remember { mutableStateOf("") }
     var forgetTarget by remember { mutableStateOf<CastReceiver?>(null) }
@@ -213,8 +220,10 @@ fun TvsDialog(model: AppModel) {
                     }
                 }
 
-                // Active PearTube TV Remote Console
-                if (session != null) {
+                val lanMatchesCast = LanTvRemoteLogic.isSameTv(session, lanTvSession)
+
+                // Active PearTube TV Remote Console (only shown when LAN remote is NOT already showing this same TV)
+                if (session != null && !lanMatchesCast) {
                     val state = session.state
                     val duration = state.durationMs ?: 0L
                     val title = state.entry?.title?.ifBlank { session.receiverName } ?: session.receiverName
@@ -270,25 +279,45 @@ fun TvsDialog(model: AppModel) {
                     }
                 }
 
-                // Active Apple TV (PearTube TV) Remote Console
-                lanTvSession?.takeIf { it.active }?.let { tvSession ->
-                    item(key = "cast-active-appletv") {
-                        CastRemoteConsoleCard(
-                            statusDotColor = if (tvSession.playing) Accent else Warn,
-                            statusText = "APPLE TV · ${tvSession.device.name}",
-                            modeBadge = if (tvSession.mediaKind == "music") "Music Player" else "LAN Direct",
-                            modeBadgeColor = Accent,
-                            title = tvSession.title.ifBlank { tvSession.device.name },
-                            errorText = tvSession.error,
-                            positionMs = tvSession.positionMs,
-                            durationMs = tvSession.durationMs,
-                            playing = tvSession.playing,
-                            skipSeconds = 15,
-                            onSeekMs = { targetMs -> model.controlLanTv("seek", positionMs = targetMs) },
-                            onSkipBack = { model.controlLanTv("skip", deltaMs = -15_000L) },
-                            onTogglePlay = { model.controlLanTv("togglePlay") },
-                            onSkipForward = { model.controlLanTv("skip", deltaMs = 15_000L) },
-                            onStop = { model.controlLanTv("stop") },
+                // Connected PearTube TV Remote Console (unified with active P2P cast session when on the same TV)
+                lanTvSession?.let { tvSession ->
+                    val linkedCastMode = if (lanMatchesCast) {
+                        if (reconnecting) "Reconnecting" else "P2P Direct"
+                    } else {
+                        null
+                    }
+                    item(key = "cast-active-tv-remote") {
+                        TvRemoteConsoleCard(
+                            session = tvSession,
+                            modeBadge = linkedCastMode,
+                            showCastHandoffActions = lanMatchesCast,
+                            onPlayOnPhone = {
+                                model.disconnectLanTv()
+                                model.switchCastToPhone()
+                            },
+                            onLeavePlaying = {
+                                model.disconnectLanTv()
+                                model.detachCasting()
+                            },
+                            onCommand = { action, posMs, deltaMs, value, query, stream ->
+                                if (action == "stop" && lanMatchesCast) {
+                                    model.stopCasting()
+                                }
+                                model.controlLanTv(
+                                    action = action,
+                                    positionMs = posMs,
+                                    deltaMs = deltaMs,
+                                    value = value,
+                                    query = query,
+                                    stream = stream,
+                                )
+                            },
+                            onDisconnect = {
+                                model.disconnectLanTv()
+                                if (lanMatchesCast) {
+                                    model.detachCasting()
+                                }
+                            },
                         )
                     }
                 }
@@ -490,7 +519,8 @@ fun TvsDialog(model: AppModel) {
                 }
 
                 // 02 · PEARTUBE TV RECEIVERS
-                val totalPearTubeTvs = cast.receivers.size + lanTvDevices.size
+                val standaloneLanTvs = LanTvRemoteLogic.unmatchedLanDevices(cast.receivers, lanTvDevices)
+                val totalPearTubeTvs = cast.receivers.size + standaloneLanTvs.size
                 item(key = "cast-sec-pt") {
                     EngravedSectionHeader(
                         index = "02",
@@ -515,20 +545,34 @@ fun TvsDialog(model: AppModel) {
                         )
                     }
                 } else {
-                    if (lanTvDevices.isNotEmpty()) {
-                        items(lanTvDevices, key = { "appletv-${it.id}" }) { tv ->
-                            val isPlayingHere = lanTvSession?.active == true && lanTvSession?.device?.id == tv.id
+                    if (standaloneLanTvs.isNotEmpty()) {
+                        items(standaloneLanTvs, key = { "lantv-${it.id}" }) { tv ->
+                            val isConnected = lanTvSession?.device?.id == tv.id
+                            val preview = if (isConnected) lanTvSession else lanTvPreviews[tv.id]
+                            val hasPlaying = preview?.hasMedia == true
+                            val subtitleText = when {
+                                hasPlaying && !preview?.title.isNullOrBlank() ->
+                                    "${if (preview?.playing == true) "Playing" else "Paused"} · ${preview?.title}"
+                                isConnected -> "Remote connected · ${tv.platformLabel}"
+                                else -> "${tv.platformLabel} · PearTube"
+                            }
                             Row(
                                 Modifier
                                     .fillMaxWidth()
                                     .clip(CardShape)
-                                    .background(if (isPlayingHere) CardElevated else CardBg)
+                                    .background(if (isConnected || hasPlaying) CardElevated else CardBg)
                                     .border(
                                         width = 0.75.dp,
-                                        color = if (isPlayingHere) Accent.copy(alpha = 0.55f) else GlassBorder,
+                                        color = if (isConnected || hasPlaying) Accent.copy(alpha = 0.55f) else GlassBorder,
                                         shape = CardShape,
                                     )
-                                    .clickable(enabled = !ccBusy) { model.castToLanTv(tv) }
+                                    .clickable(enabled = !ccBusy) {
+                                        if (pending != null) {
+                                            model.castToLanTv(tv)
+                                        } else {
+                                            model.connectToLanTv(tv)
+                                        }
+                                    }
                                     .padding(horizontal = 14.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -537,13 +581,13 @@ fun TvsDialog(model: AppModel) {
                                     modifier = Modifier
                                         .size(40.dp)
                                         .clip(RoundedCornerShape(11.dp))
-                                        .background(if (isPlayingHere) Accent.copy(alpha = 0.16f) else CardElevated),
+                                        .background(if (isConnected || hasPlaying) Accent.copy(alpha = 0.16f) else CardElevated),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(
-                                        CastIcon,
+                                        TvIcon,
                                         contentDescription = null,
-                                        tint = if (isPlayingHere) Accent else Ink,
+                                        tint = if (isConnected || hasPlaying) Accent else Ink,
                                         modifier = Modifier.size(20.dp),
                                     )
                                 }
@@ -557,33 +601,57 @@ fun TvsDialog(model: AppModel) {
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = if (isPlayingHere) "Playing on Apple TV" else "Apple TV · PearTube",
-                                        color = if (isPlayingHere) Accent else Dim,
+                                        text = subtitleText,
+                                        color = if (isConnected || hasPlaying) Accent else Dim,
                                         fontSize = 12.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                if (isPlayingHere) {
-                                    CastStatusChip(label = "ACTIVE", color = Accent)
-                                } else {
-                                    Icon(ChevronRightIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(PillShape)
+                                        .background(if (isConnected) Accent.copy(alpha = 0.16f) else CardElevated)
+                                        .border(
+                                            0.75.dp,
+                                            if (isConnected) Accent.copy(alpha = 0.45f) else GlassBorder,
+                                            PillShape,
+                                        )
+                                        .clickable { model.connectToLanTv(tv) }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = if (isConnected) "Active" else "Remote",
+                                        color = if (isConnected) Accent else Ink,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
                                 }
                             }
                         }
                     }
                     items(cast.receivers, key = { it.id }) { receiver ->
-                        val isPlayingHere = session?.receiverId == receiver.id
+                        val lanMatch = remember(receiver, lanTvDevices) {
+                            LanTvRemoteLogic.findMatchingLanDevice(receiver, lanTvDevices)
+                        }
+                        val isRemoteConnected = lanMatch != null && lanTvSession?.device?.id == lanMatch.id
+                        val lanPreview = if (isRemoteConnected) lanTvSession else lanMatch?.let { lanTvPreviews[it.id] }
+                        val isPlayingHere = session?.receiverId == receiver.id || lanPreview?.hasMedia == true
                         val statusText = when {
                             !receiver.current -> "Needs an update"
-                            isPlayingHere -> "Playing"
+                            lanPreview?.hasMedia == true && lanPreview.title.isNotBlank() ->
+                                "${if (lanPreview.playing) "Playing" else "Paused"} · ${lanPreview.title}"
+                            session?.receiverId == receiver.id -> "Playing"
+                            isRemoteConnected -> "Remote connected"
                             !receiver.paired && receiver.auth != "open" -> "Needs pair code"
                             else -> "Ready"
                         }
-                        val statusColor = when (statusText) {
-                            "Playing" -> Accent
-                            "Needs an update" -> Danger
-                            "Needs pair code" -> Warn
+                        val statusColor = when {
+                            statusText == "Needs an update" -> Danger
+                            statusText == "Needs pair code" -> Warn
+                            isPlayingHere || isRemoteConnected -> Accent
                             else -> Accent
                         }
                         val canSelect = receiver.current && (receiver.paired || receiver.auth == "open")
@@ -591,10 +659,10 @@ fun TvsDialog(model: AppModel) {
                             Modifier
                                 .fillMaxWidth()
                                 .clip(CardShape)
-                                .background(if (isPlayingHere) CardElevated else CardBg)
+                                .background(if (isPlayingHere || isRemoteConnected) CardElevated else CardBg)
                                 .border(
                                     width = 0.75.dp,
-                                    color = if (isPlayingHere) Accent.copy(alpha = 0.55f) else GlassBorder,
+                                    color = if (isPlayingHere || isRemoteConnected) Accent.copy(alpha = 0.55f) else GlassBorder,
                                     shape = CardShape,
                                 )
                                 .clickable(enabled = canSelect) { model.selectCastReceiver(receiver) }
@@ -606,13 +674,13 @@ fun TvsDialog(model: AppModel) {
                                 modifier = Modifier
                                     .size(40.dp)
                                     .clip(RoundedCornerShape(11.dp))
-                                    .background(if (isPlayingHere) Accent.copy(alpha = 0.16f) else CardElevated),
+                                    .background(if (isPlayingHere || isRemoteConnected) Accent.copy(alpha = 0.16f) else CardElevated),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
                                     TvIcon,
                                     contentDescription = null,
-                                    tint = if (isPlayingHere) Accent else Ink,
+                                    tint = if (isPlayingHere || isRemoteConnected) Accent else Ink,
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
@@ -633,6 +701,29 @@ fun TvsDialog(model: AppModel) {
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                            if (lanMatch != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(PillShape)
+                                        .background(if (isRemoteConnected) Accent.copy(alpha = 0.16f) else CardElevated)
+                                        .border(
+                                            0.75.dp,
+                                            if (isRemoteConnected) Accent.copy(alpha = 0.45f) else GlassBorder,
+                                            PillShape,
+                                        )
+                                        .clickable { model.connectToLanTv(lanMatch) }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = if (isRemoteConnected) "Active" else "Remote",
+                                        color = if (isRemoteConnected) Accent else Ink,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
                             if (receiver.paired) {
                                 Box(
                                     modifier = Modifier
@@ -651,7 +742,7 @@ fun TvsDialog(model: AppModel) {
                                         softWrap = false,
                                     )
                                 }
-                            } else if (canSelect) {
+                            } else if (canSelect && lanMatch == null) {
                                 Icon(ChevronRightIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
                             }
                         }
@@ -1136,13 +1227,745 @@ private fun CastSecondaryPill(
 }
 
 @Composable
+private fun TvRemoteConsoleCard(
+    session: LanTvCastSession,
+    modeBadge: String? = null,
+    showCastHandoffActions: Boolean = false,
+    onPlayOnPhone: () -> Unit = {},
+    onLeavePlaying: () -> Unit = {},
+    onCommand: (
+        action: String,
+        positionMs: Long?,
+        deltaMs: Long?,
+        value: String?,
+        query: String?,
+        stream: Int?,
+    ) -> Unit,
+    onDisconnect: () -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    var tvSearchQuery by remember(session.device.id) { mutableStateOf("") }
+    var scrubMs by remember(session.title) { mutableStateOf<Long?>(null) }
+
+    val displayPosMs = scrubMs ?: session.positionMs
+    val tabs = session.tabs.ifEmpty { listOf("home", "library", "discover", "search", "providers", "account") }
+    val audioTracks = remember(session.tracks) { session.tracks.filter { it.kind.equals("audio", ignoreCase = true) } }
+    val subtitleTracks = remember(session.tracks) { session.tracks.filter { it.kind.equals("subtitle", ignoreCase = true) } }
+
+    fun fireNav(action: String) {
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        onCommand(action, null, null, null, null, null)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(CardShape)
+            .background(CardElevated)
+            .border(0.75.dp, Accent.copy(alpha = 0.45f), CardShape)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        // Header: TV name + platform badge + Disconnect
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(if (session.hasMedia && !session.playing) Warn else Accent),
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = session.device.name,
+                    color = Accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = listOfNotNull(
+                        session.device.platformLabel,
+                        session.currentTab.replaceFirstChar { it.titlecase(Locale.ROOT) },
+                        modeBadge,
+                    ).joinToString(" · "),
+                    color = Dim,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(PillShape)
+                    .background(CardBg)
+                    .border(0.75.dp, GlassBorder, PillShape)
+                    .clickable(onClick = onDisconnect)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    text = "Disconnect",
+                    color = Dim,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+
+        // Now Playing media control module (when anything is playing on the TV)
+        if (session.hasMedia) {
+            val isMusic = session.mediaKind.equals("music", ignoreCase = true)
+            val subtitleLine = listOf(session.artist, session.album, session.subtitle)
+                .firstOrNull { it.isNotBlank() }
+                .orEmpty()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(CardBg)
+                    .border(0.75.dp, GlassBorder, RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (isMusic) MusicNoteIcon else TvIcon,
+                        contentDescription = null,
+                        tint = Accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = session.title.ifBlank { session.device.name },
+                            color = Ink,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (subtitleLine.isNotBlank()) {
+                            Text(
+                                text = subtitleLine,
+                                color = Dim,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    CastStatusChip(
+                        label = when {
+                            session.buffering -> "Buffering"
+                            isMusic -> "Music"
+                            else -> "Video"
+                        },
+                        color = if (session.buffering) Warn else Accent,
+                    )
+                }
+
+                if (!session.error.isNullOrBlank()) {
+                    Text(text = session.error, color = Danger, fontSize = 12.sp)
+                }
+
+                // Timeline scrub bar
+                if (session.durationMs > 0L) {
+                    val fraction = (displayPosMs.toFloat() / session.durationMs.toFloat()).coerceIn(0f, 1f)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        CastScrubBar(
+                            fraction = fraction,
+                            enabled = true,
+                            scrubbing = scrubMs != null,
+                            onScrubStart = { frac ->
+                                scrubMs = (frac.coerceIn(0f, 1f) * session.durationMs).toLong()
+                            },
+                            onScrubChange = { frac ->
+                                scrubMs = (frac.coerceIn(0f, 1f) * session.durationMs).toLong()
+                            },
+                            onScrubEnd = { frac ->
+                                val targetMs = (frac.coerceIn(0f, 1f) * session.durationMs).toLong()
+                                scrubMs = null
+                                onCommand("seek", targetMs, null, null, null, null)
+                            },
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = clock(displayPosMs),
+                                color = Dim,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Text(
+                                text = clock(session.durationMs),
+                                color = Dim,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+                }
+
+                // Transport buttons
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (isMusic && session.hasPrevTrack) {
+                        TvRemoteRoundButton(
+                            icon = SkipPreviousIcon,
+                            contentDescription = "Previous track",
+                            sizeDp = 42,
+                            onClick = { fireNav("prevTrack") },
+                        )
+                    } else {
+                        TvRemoteTextPillButton(
+                            label = "-10s",
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onCommand("skip", null, -10_000L, null, null, null)
+                            },
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(CircleShape)
+                            .background(Pearl)
+                            .clickable { fireNav("togglePlay") },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (session.playing) PauseIcon else PlayIcon,
+                            contentDescription = if (session.playing) "Pause" else "Play",
+                            tint = PearlInk,
+                            modifier = Modifier.size(26.dp),
+                        )
+                    }
+                    if (isMusic && session.hasNextTrack) {
+                        TvRemoteRoundButton(
+                            icon = SkipNextIcon,
+                            contentDescription = "Next track",
+                            sizeDp = 42,
+                            onClick = { fireNav("nextTrack") },
+                        )
+                    } else {
+                        TvRemoteTextPillButton(
+                            label = "+10s",
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onCommand("skip", null, 10_000L, null, null, null)
+                            },
+                        )
+                    }
+                    TvRemoteRoundButton(
+                        icon = StopPreviewIcon,
+                        contentDescription = "Stop playback",
+                        sizeDp = 42,
+                        tint = Danger,
+                        onClick = { fireNav("stop") },
+                    )
+                }
+
+                // Context-specific extras: Music expand/minimize or Video audio/subtitle selectors
+                if (isMusic) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CastSecondaryPill(
+                            label = if (session.expanded) "Minimize TV Player" else "Open Full TV Player",
+                            tint = Pearl,
+                            background = Pearl.copy(alpha = 0.12f),
+                            border = Pearl.copy(alpha = 0.28f),
+                            modifier = Modifier.weight(1f),
+                            onClick = { fireNav(if (session.expanded) "minimizeMusic" else "expandMusic") },
+                        )
+                    }
+                } else if (audioTracks.size > 1 || subtitleTracks.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (audioTracks.size > 1) {
+                            val curIdx = audioTracks.indexOfFirst { it.stream == session.audioTrack }
+                            val curAudio = audioTracks.getOrNull(curIdx)
+                            val nextAudio = audioTracks[(curIdx + 1) % audioTracks.size]
+                            TvRemoteChipButton(
+                                icon = AudioIcon,
+                                label = "Audio: ${curAudio?.displayLabel ?: "Auto"}",
+                                active = true,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onCommand("selectAudio", null, null, null, null, nextAudio.stream)
+                                },
+                            )
+                        }
+                        if (subtitleTracks.isNotEmpty()) {
+                            val curSubIdx = subtitleTracks.indexOfFirst { it.stream == session.subtitleTrack }
+                            val curSubLabel = subtitleTracks.getOrNull(curSubIdx)?.displayLabel ?: "Off"
+                            val nextStream = if (curSubIdx < 0) {
+                                subtitleTracks.first().stream
+                            } else if (curSubIdx + 1 < subtitleTracks.size) {
+                                subtitleTracks[curSubIdx + 1].stream
+                            } else {
+                                -1
+                            }
+                            TvRemoteChipButton(
+                                icon = SubtitlesIcon,
+                                label = "Subs: $curSubLabel",
+                                active = session.subtitleTrack >= 0,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onCommand("selectSubtitle", null, null, null, null, nextStream)
+                                },
+                            )
+                        }
+                    }
+                }
+
+                if (showCastHandoffActions) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CastSecondaryPill(
+                            label = "Play on phone",
+                            tint = Pearl,
+                            background = Pearl.copy(alpha = 0.12f),
+                            border = Pearl.copy(alpha = 0.25f),
+                            modifier = Modifier.weight(1f),
+                            onClick = onPlayOnPhone,
+                        )
+                        CastSecondaryPill(
+                            label = "Leave playing",
+                            tint = Dim,
+                            background = CardElevated,
+                            border = GlassBorder,
+                            modifier = Modifier.weight(1f),
+                            onClick = onLeavePlaying,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Tactile circular D-pad navigator
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 2.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(184.dp)
+                    .clip(CircleShape)
+                    .background(CardBg)
+                    .border(1.dp, GlassBorder, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                TvRemoteDpadButton(
+                    icon = ChevronUpIcon,
+                    contentDescription = "Up",
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
+                    onClick = { fireNav("up") },
+                )
+                TvRemoteDpadButton(
+                    icon = ExpandIcon,
+                    contentDescription = "Down",
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp),
+                    onClick = { fireNav("down") },
+                )
+                TvRemoteDpadButton(
+                    icon = ChevronLeftIcon,
+                    contentDescription = "Left",
+                    modifier = Modifier.align(Alignment.CenterStart).padding(start = 8.dp),
+                    onClick = { fireNav("left") },
+                )
+                TvRemoteDpadButton(
+                    icon = ChevronRightIcon,
+                    contentDescription = "Right",
+                    modifier = Modifier.align(Alignment.CenterEnd).padding(end = 8.dp),
+                    onClick = { fireNav("right") },
+                )
+                Box(
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(CircleShape)
+                        .background(CardElevated)
+                        .border(1.dp, Accent.copy(alpha = 0.55f), CircleShape)
+                        .clickable { fireNav("select") },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "OK",
+                        color = Ink,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp,
+                    )
+                }
+            }
+        }
+
+        // Back / Home / Volume controls row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TvRemoteActionButton(
+                icon = BackIcon,
+                label = "Back",
+                onClick = { fireNav("back") },
+            )
+            TvRemoteActionButton(
+                icon = HomeIcon,
+                label = "Home",
+                onClick = { fireNav("home") },
+            )
+            if (session.supportsVolume) {
+                TvRemoteActionButton(
+                    icon = VolumeDownIcon,
+                    label = "Vol -",
+                    onClick = { fireNav("volumeDown") },
+                )
+                TvRemoteActionButton(
+                    icon = VolumeOffIcon,
+                    label = if (session.muted) "Unmute" else "Mute",
+                    active = session.muted,
+                    onClick = { fireNav("mute") },
+                )
+                TvRemoteActionButton(
+                    icon = VolumeUpIcon,
+                    label = "Vol +",
+                    onClick = { fireNav("volumeUp") },
+                )
+            }
+        }
+
+        // Quick TV App Tab Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            for (tab in tabs) {
+                val active = tab.equals(session.currentTab, ignoreCase = true)
+                val label = tab.replaceFirstChar { it.titlecase(Locale.ROOT) }
+                Box(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(if (active) Accent.copy(alpha = 0.18f) else CardBg)
+                        .border(
+                            0.75.dp,
+                            if (active) Accent.copy(alpha = 0.55f) else GlassBorder,
+                            PillShape,
+                        )
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onCommand("tab", null, null, tab, null, null)
+                        }
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        text = label,
+                        color = if (active) Accent else Ink,
+                        fontSize = 12.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+
+        // Phone keyboard Search-on-TV field
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = tvSearchQuery,
+                onValueChange = { tvSearchQuery = it },
+                placeholder = { Text("Search on TV…", color = Dim, fontSize = 13.sp) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        val q = tvSearchQuery.trim()
+                        if (q.isNotEmpty()) {
+                            onCommand("search", null, null, null, q, null)
+                        }
+                    },
+                ),
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (tvSearchQuery.isNotBlank()) Pearl else CardBg)
+                    .border(0.75.dp, GlassBorder, RoundedCornerShape(12.dp))
+                    .clickable(enabled = tvSearchQuery.isNotBlank()) {
+                        val q = tvSearchQuery.trim()
+                        if (q.isNotEmpty()) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onCommand("search", null, null, null, q, null)
+                        }
+                    }
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = SearchIcon,
+                    contentDescription = "Search on TV",
+                    tint = if (tvSearchQuery.isNotBlank()) PearlInk else Dim,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvRemoteDpadButton(
+    icon: ImageVector,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .size(46.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = Ink,
+            modifier = Modifier.size(26.dp),
+        )
+    }
+}
+
+@Composable
+private fun TvRemoteRoundButton(
+    icon: ImageVector,
+    contentDescription: String,
+    sizeDp: Int = 42,
+    tint: Color = Ink,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(sizeDp.dp)
+            .clip(CircleShape)
+            .background(CardElevated)
+            .border(0.75.dp, GlassBorder, CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@Composable
+private fun TvRemoteTextPillButton(
+    label: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .clip(PillShape)
+            .background(CardElevated)
+            .border(0.75.dp, GlassBorder, PillShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = Ink,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun TvRemoteChipButton(
+    icon: ImageVector,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .clip(PillShape)
+            .background(if (active) Accent.copy(alpha = 0.14f) else CardElevated)
+            .border(0.75.dp, if (active) Accent.copy(alpha = 0.45f) else GlassBorder, PillShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(icon, null, tint = if (active) Accent else Dim, modifier = Modifier.size(14.dp))
+        Text(
+            text = label,
+            color = if (active) Accent else Ink,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun TvRemoteActionButton(
+    icon: ImageVector,
+    label: String,
+    active: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (active) Accent.copy(alpha = 0.16f) else CardBg)
+            .border(0.75.dp, if (active) Accent.copy(alpha = 0.45f) else GlassBorder, RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (active) Accent else Ink,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = label,
+            color = if (active) Accent else Dim,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
 fun CastRemoteBar(model: AppModel) {
     val cast by model.cast.collectAsState()
     val castReconnecting by model.castReconnecting.collectAsState()
     val lastCastSession by model.lastCastSession.collectAsState()
     val ccStatus by model.chromecastStatus.collectAsState()
+    val lanTvSession by model.lanTvSession.collectAsState()
     val density = LocalDensity.current
     val upThresholdPx = remember(density) { with(density) { 40.dp.toPx() } }
+
+    val activeLan = lanTvSession
+    if (cast.session == null && !ccStatus.active && activeLan != null) {
+        val hasMedia = activeLan.hasMedia
+        val ratio = if (activeLan.durationMs > 0L) {
+            (activeLan.positionMs.toFloat() / activeLan.durationMs.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val title = if (hasMedia && activeLan.title.isNotBlank()) activeLan.title else activeLan.device.name
+        val subtitle = when {
+            hasMedia && activeLan.playing -> "Playing on ${activeLan.device.name} · Tap for Remote"
+            hasMedia -> "Paused on ${activeLan.device.name} · Tap for Remote"
+            else -> "TV Remote connected · ${activeLan.device.platformLabel}"
+        }
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(CardBg)
+                .clickable { model.openCastSheet() },
+        ) {
+            if (hasMedia && activeLan.durationMs > 0L) {
+                LinearProgressIndicator(
+                    progress = { ratio },
+                    modifier = Modifier.fillMaxWidth().height(2.dp),
+                    color = BrandHover,
+                    trackColor = Line,
+                )
+            } else {
+                HorizontalDivider(thickness = 0.5.dp, color = Line)
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(TvIcon, null, tint = Accent, modifier = Modifier.size(20.dp))
+                Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = title,
+                        color = Ink,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = subtitle,
+                        color = Accent,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (hasMedia) {
+                    CinemaIcon(
+                        icon = if (activeLan.playing) PauseIcon else PlayIcon,
+                        description = if (activeLan.playing) "Pause" else "Play",
+                        tint = Pearl,
+                    ) {
+                        model.controlLanTv("togglePlay")
+                    }
+                }
+                CinemaIcon(
+                    icon = CloseIcon,
+                    description = "Disconnect remote",
+                    tint = Dim,
+                ) {
+                    model.disconnectLanTv()
+                }
+            }
+        }
+        return
+    }
 
     if (cast.session == null && ccStatus.active) {
         val devName = ccStatus.device?.name?.ifBlank { "Chromecast" } ?: "Chromecast"

@@ -13,6 +13,8 @@ struct CastScreen: View {
     @State private var pairing = false
     @State private var showManualUri = false
     @State private var forgetTarget: CastReceiver?
+    @State private var tvSearchQuery = ""
+    @State private var tvScrubMs: Double? = nil
     @FocusState private var codeFocused: Bool
 
     init(model: AppModel) {
@@ -76,49 +78,25 @@ struct CastScreen: View {
                         .background(PTColor.bad.opacity(0.14), in: RoundedRectangle(cornerRadius: PTRadius.control, style: .continuous))
                     }
 
-                    // Active PearTube TV Remote Console
-                    if !model.session.isEmpty {
+                    // Active PearTube TV Console — unified with LAN TV Remote when pointing at the same TV
+                    let lanMatchesSession = !model.session.isEmpty && lanTvCast.isSameTv(
+                        receiverId: model.session.string("receiverId"),
+                        receiverName: model.session.string("receiverName"),
+                        as: lanTvCast.session
+                    )
+                    if !model.session.isEmpty && !lanMatchesSession {
                         activeSessionConsole
                     }
 
-                    // Active Apple TV Remote Console
-                    if let tvSession = lanTvCast.session, tvSession.isActive {
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(tvSession.playing ? PTColor.ok : PTColor.warn)
-                                    .frame(width: 8, height: 8)
-                                Text("APPLE TV · \(tvSession.device.name.uppercased())")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(PTColor.dim)
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(tvSession.mediaKind == "music" ? "Music Player" : "LAN Direct")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(PTColor.ok)
-                            }
-                            Text(tvSession.title.isEmpty ? tvSession.device.name : tvSession.title)
-                                .font(.headline.weight(.bold))
-                                .foregroundStyle(PTColor.ink)
-                                .lineLimit(2)
-                            HStack(spacing: 12) {
-                                Button("-15s") { Task { await model.controlLanTv("skip", deltaMs: -15_000) } }
-                                    .buttonStyle(PTQuietButtonStyle())
-                                Button(tvSession.playing ? "Pause" : "Play") { Task { await model.controlLanTv("togglePlay") } }
-                                    .buttonStyle(PTPrimaryButtonStyle())
-                                Button("+15s") { Task { await model.controlLanTv("skip", deltaMs: 15_000) } }
-                                    .buttonStyle(PTQuietButtonStyle())
-                                Button("Stop") { Task { await model.controlLanTv("stop") } }
-                                    .buttonStyle(PTQuietButtonStyle())
-                            }
-                        }
-                        .padding(14)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.ok.opacity(0.4), lineWidth: 1))
+                    // Connected PearTube TV Remote Console (Android TV & Apple TV — controls app + live media)
+                    if let tvSession = lanTvCast.session {
+                        tvRemoteConsole(tvSession, linkedToCastSession: lanMatchesSession)
                     }
 
                     // 01 · NEARBY TVS
-                    let nearbyCount = model.receivers.count + lanTvCast.devices.count
+                    let receiverPairs = model.receivers.map { (id: $0.id, name: $0.name) }
+                    let standaloneLanTvs = lanTvCast.standaloneDevices(excludingReceivers: receiverPairs)
+                    let nearbyCount = model.receivers.count + standaloneLanTvs.count
                     VStack(alignment: .leading, spacing: 10) {
                         PTEngravedSectionHeader(
                             index = "01",
@@ -137,40 +115,67 @@ struct CastScreen: View {
                                 .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
                         } else {
                             VStack(spacing: 10) {
-                                ForEach(lanTvCast.devices) { tv in
-                                    let isPlayingHere = lanTvCast.session?.isActive == true && lanTvCast.session?.device.id == tv.id
-                                    Button {
-                                        Task { await model.castToLanTv(tv) }
-                                    } label: {
-                                        HStack(spacing: 12) {
-                                            Image(systemName: "appletv.fill")
-                                                .font(.title3)
-                                                .foregroundStyle(isPlayingHere ? PTColor.ok : PTColor.ink)
-                                                .frame(width: 38, height: 38)
-                                                .background(PTColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(tv.name)
-                                                    .font(.system(size: 15, weight: .semibold))
-                                                    .foregroundStyle(PTColor.ink)
-                                                    .lineLimit(1)
-                                                Text(isPlayingHere ? "Playing on Apple TV" : "Apple TV · PearTube")
-                                                    .font(.caption)
-                                                    .foregroundStyle(isPlayingHere ? PTColor.ok : PTColor.dim)
-                                            }
-                                            Spacer()
-                                            Image(systemName: "chevron.right")
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(PTColor.dim)
+                                ForEach(standaloneLanTvs) { tv in
+                                    let isConnected = lanTvCast.session?.device.id == tv.id
+                                    let preview = isConnected ? lanTvCast.session : lanTvCast.previews[tv.id]
+                                    let hasPlaying = preview?.hasMedia == true
+                                    let subtitle: String = {
+                                        if hasPlaying, let title = preview?.title, !title.isEmpty {
+                                            return "\(preview?.playing == true ? "Playing" : "Paused") · \(title)"
                                         }
-                                        .padding(12)
-                                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous)
-                                                .strokeBorder(isPlayingHere ? PTColor.ok.opacity(0.55) : PTColor.line.opacity(0.6), lineWidth: 0.75)
-                                        )
+                                        if isConnected { return "Remote connected · \(tv.platformLabel)" }
+                                        return "\(tv.platformLabel) · PearTube"
+                                    }()
+                                    HStack(spacing: 12) {
+                                        Button {
+                                            Task {
+                                                if model.pendingCast != nil {
+                                                    await model.castToLanTv(tv)
+                                                } else {
+                                                    await model.connectToLanTv(tv)
+                                                }
+                                            }
+                                        } label: {
+                                            HStack(spacing: 12) {
+                                                Image(systemName: tv.isAndroidTv ? "tv" : "appletv.fill")
+                                                    .font(.title3)
+                                                    .foregroundStyle((isConnected || hasPlaying) ? PTColor.ok : PTColor.ink)
+                                                    .frame(width: 38, height: 38)
+                                                    .background(PTColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(tv.name)
+                                                        .font(.system(size: 15, weight: .semibold))
+                                                        .foregroundStyle(PTColor.ink)
+                                                        .lineLimit(1)
+                                                    Text(subtitle)
+                                                        .font(.caption)
+                                                        .foregroundStyle((isConnected || hasPlaying) ? PTColor.ok : PTColor.dim)
+                                                        .lineLimit(1)
+                                                }
+                                                Spacer(minLength: 0)
+                                            }
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityIdentifier("cast.appletv.\(tv.id)")
+
+                                        Button(isConnected ? "Active" : "Remote") {
+                                            Task { await model.connectToLanTv(tv) }
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(isConnected ? PTColor.ok : PTColor.ink)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6)
+                                        .background(isConnected ? PTColor.ok.opacity(0.16) : PTColor.raised, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(isConnected ? PTColor.ok.opacity(0.45) : PTColor.line.opacity(0.6), lineWidth: 0.75))
+                                        .accessibilityIdentifier("cast.remote.\(tv.id)")
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityIdentifier("cast.appletv.\(tv.id)")
+                                    .padding(12)
+                                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous)
+                                            .strokeBorder((isConnected || hasPlaying) ? PTColor.ok.opacity(0.55) : PTColor.line.opacity(0.6), lineWidth: 0.75)
+                                    )
                                 }
                                 ForEach(model.receivers) { receiver in
                                     receiverCard(receiver)
@@ -338,7 +343,389 @@ struct CastScreen: View {
             Text("Pairing again needs the code shown on the TV.")
         }
         .sheet(isPresented: $scanner) { QRScanner { value in scanner = false; Task { await model.pairURI(value) } } }
-        .task { await model.refreshCast() }
+        .task {
+            await model.refreshCast()
+            while !Task.isCancelled {
+                await lanTvCast.refreshState()
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+            }
+        }
+    }
+
+    private func fireTvHaptic() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func sendTvRemote(
+        _ action: String,
+        positionMs: Double? = nil,
+        deltaMs: Double? = nil,
+        value: String? = nil,
+        query: String? = nil,
+        stream: Int? = nil
+    ) {
+        fireTvHaptic()
+        Task {
+            await model.controlLanTv(
+                action,
+                positionMs: positionMs,
+                deltaMs: deltaMs,
+                value: value,
+                query: query,
+                stream: stream
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func tvRemoteConsole(_ tvSession: LanTvCastSession, linkedToCastSession: Bool = false) -> some View {
+        let tabs = tvSession.tabs.isEmpty ? ["home", "library", "discover", "search", "providers", "account"] : tvSession.tabs
+        let isMusic = tvSession.mediaKind.lowercased() == "music"
+        let audioTracks = tvSession.tracks.filter { $0.kind.lowercased() == "audio" }
+        let subtitleTracks = tvSession.tracks.filter { $0.kind.lowercased() == "subtitle" }
+        let displayPos = tvScrubMs ?? tvSession.positionMs
+
+        VStack(alignment: .leading, spacing: 14) {
+            // Header
+            HStack(spacing: 8) {
+                Circle()
+                    .fill((tvSession.hasMedia && !tvSession.playing) ? PTColor.warn : PTColor.ok)
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(tvSession.device.name)
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(PTColor.ok)
+                        .lineLimit(1)
+                    Text("\(tvSession.device.platformLabel) · \(tvSession.currentTab.capitalized)\(linkedToCastSession ? " · P2P Direct" : "")")
+                        .font(.caption2)
+                        .foregroundStyle(PTColor.dim)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button("Disconnect") {
+                    model.disconnectLanTv()
+                    if linkedToCastSession {
+                        Task { await model.castStop(clearReceiver: false) }
+                    }
+                }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(PTColor.dim)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(PTColor.bg, in: Capsule())
+                    .overlay(Capsule().strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+            }
+
+            // Now Playing Media Card
+            if tvSession.hasMedia {
+                let subtitleText = [tvSession.artist, tvSession.album, tvSession.subtitle].first { !$0.isEmpty } ?? ""
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: isMusic ? "music.note" : "tv.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PTColor.ok)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(tvSession.title.isEmpty ? tvSession.device.name : tvSession.title)
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(PTColor.ink)
+                                .lineLimit(1)
+                            if !subtitleText.isEmpty {
+                                Text(subtitleText)
+                                    .font(.caption)
+                                    .foregroundStyle(PTColor.dim)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        Text(tvSession.buffering ? "Buffering" : (isMusic ? "Music" : "Video"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(tvSession.buffering ? PTColor.warn : PTColor.ok)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background((tvSession.buffering ? PTColor.warn : PTColor.ok).opacity(0.14), in: Capsule())
+                    }
+
+                    if tvSession.durationMs > 0 {
+                        VStack(spacing: 4) {
+                            Slider(
+                                value: Binding(
+                                    get: { min(max(displayPos, 0), tvSession.durationMs) },
+                                    set: { tvScrubMs = $0 }
+                                ),
+                                in: 0...max(1, tvSession.durationMs),
+                                onEditingChanged: { editing in
+                                    if !editing, let target = tvScrubMs {
+                                        tvScrubMs = nil
+                                        sendTvRemote("seek", positionMs: target)
+                                    }
+                                }
+                            )
+                            .tint(PTColor.pearl)
+                            HStack {
+                                Text(clock(displayPos))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(PTColor.dim)
+                                Spacer()
+                                Text(clock(tvSession.durationMs))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(PTColor.dim)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 14) {
+                        Spacer()
+                        if isMusic && tvSession.hasPrevTrack {
+                            Button { sendTvRemote("prevTrack") } label: {
+                                Image(systemName: "backward.end.fill")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(PTColor.ink)
+                                    .frame(width: 42, height: 42)
+                                    .background(PTColor.raised, in: Circle())
+                            }
+                        } else {
+                            Button("-10s") { sendTvRemote("skip", deltaMs: -10_000) }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PTColor.ink)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(PTColor.raised, in: Capsule())
+                        }
+
+                        Button { sendTvRemote("togglePlay") } label: {
+                            Image(systemName: tvSession.playing ? "pause.fill" : "play.fill")
+                                .font(.system(size: 20, weight: .bold))
+                                .foregroundStyle(PTColor.pearlInk)
+                                .frame(width: 52, height: 52)
+                                .background(PTColor.pearl, in: Circle())
+                        }
+
+                        if isMusic && tvSession.hasNextTrack {
+                            Button { sendTvRemote("nextTrack") } label: {
+                                Image(systemName: "forward.end.fill")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(PTColor.ink)
+                                    .frame(width: 42, height: 42)
+                                    .background(PTColor.raised, in: Circle())
+                            }
+                        } else {
+                            Button("+10s") { sendTvRemote("skip", deltaMs: 10_000) }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PTColor.ink)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(PTColor.raised, in: Capsule())
+                        }
+
+                        Button { sendTvRemote("stop") } label: {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(PTColor.bad)
+                                .frame(width: 42, height: 42)
+                                .background(PTColor.raised, in: Circle())
+                        }
+                        Spacer()
+                    }
+                    .buttonStyle(.plain)
+
+                    if isMusic {
+                        Button {
+                            sendTvRemote(tvSession.expanded ? "minimizeMusic" : "expandMusic")
+                        } label: {
+                            Text(tvSession.expanded ? "Minimize TV Player" : "Open Full TV Player")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PTColor.pearl)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(PTColor.pearl.opacity(0.12), in: Capsule())
+                                .overlay(Capsule().strokeBorder(PTColor.pearl.opacity(0.28), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                    } else if audioTracks.count > 1 || !subtitleTracks.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                if audioTracks.count > 1 {
+                                    let curIdx = audioTracks.firstIndex { $0.stream == tvSession.audioTrack }
+                                    let nextIdx = ((curIdx ?? -1) + 1) % audioTracks.count
+                                    let curLabel = curIdx.map { audioTracks[$0].displayLabel } ?? "Auto"
+                                    Button {
+                                        sendTvRemote("selectAudio", stream: audioTracks[nextIdx].stream)
+                                    } label: {
+                                        Label("Audio: \(curLabel)", systemImage: "speaker.wave.2")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(PTColor.ok)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(PTColor.ok.opacity(0.14), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                if !subtitleTracks.isEmpty {
+                                    let curIdx = subtitleTracks.firstIndex { $0.stream == tvSession.subtitleTrack }
+                                    let curLabel = curIdx.map { subtitleTracks[$0].displayLabel } ?? "Off"
+                                    let nextStream: Int = {
+                                        guard let idx = curIdx else { return subtitleTracks[0].stream }
+                                        return (idx + 1 < subtitleTracks.count) ? subtitleTracks[idx + 1].stream : -1
+                                    }()
+                                    Button {
+                                        sendTvRemote("selectSubtitle", stream: nextStream)
+                                    } label: {
+                                        Label("Subs: \(curLabel)", systemImage: "captions.bubble")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(tvSession.subtitleTrack >= 0 ? PTColor.ok : PTColor.ink)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(PTColor.raised, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(12)
+                .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(PTColor.line.opacity(0.5), lineWidth: 0.75))
+            }
+
+            // Circular Tactile D-Pad
+            HStack {
+                Spacer()
+                ZStack {
+                    Circle()
+                        .fill(PTColor.bg)
+                        .frame(width: 180, height: 180)
+                        .overlay(Circle().strokeBorder(PTColor.line.opacity(0.7), lineWidth: 1))
+
+                    VStack {
+                        Button { sendTvRemote("up") } label: {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(PTColor.ink)
+                                .frame(width: 48, height: 44)
+                        }
+                        Spacer()
+                        Button { sendTvRemote("down") } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(PTColor.ink)
+                                .frame(width: 48, height: 44)
+                        }
+                    }
+                    .frame(height: 170)
+
+                    HStack {
+                        Button { sendTvRemote("left") } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(PTColor.ink)
+                                .frame(width: 44, height: 48)
+                        }
+                        Spacer()
+                        Button { sendTvRemote("right") } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(PTColor.ink)
+                                .frame(width: 44, height: 48)
+                        }
+                    }
+                    .frame(width: 170)
+
+                    Button { sendTvRemote("select") } label: {
+                        Text("OK")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(PTColor.ink)
+                            .frame(width: 64, height: 64)
+                            .background(PTColor.raised, in: Circle())
+                            .overlay(Circle().strokeBorder(PTColor.ok.opacity(0.55), lineWidth: 1))
+                    }
+                }
+                .buttonStyle(.plain)
+                Spacer()
+            }
+
+            // Back / Home / Volume Row
+            HStack(spacing: 10) {
+                tvRemoteUtilityButton(icon: "arrow.uturn.backward", label: "Back") { sendTvRemote("back") }
+                tvRemoteUtilityButton(icon: "house.fill", label: "Home") { sendTvRemote("home") }
+                if tvSession.supportsVolume {
+                    tvRemoteUtilityButton(icon: "speaker.wave.1.fill", label: "Vol -") { sendTvRemote("volumeDown") }
+                    tvRemoteUtilityButton(icon: "speaker.slash.fill", label: tvSession.muted ? "Unmute" : "Mute", active: tvSession.muted) { sendTvRemote("mute") }
+                    tvRemoteUtilityButton(icon: "speaker.wave.3.fill", label: "Vol +") { sendTvRemote("volumeUp") }
+                }
+            }
+
+            // Quick TV App Tabs
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(tabs, id: \.self) { tab in
+                        let isActive = tab.caseInsensitiveCompare(tvSession.currentTab) == .orderedSame
+                        Button {
+                            sendTvRemote("tab", value: tab)
+                        } label: {
+                            Text(tab.capitalized)
+                                .font(.caption.weight(isActive ? .bold : .medium))
+                                .foregroundStyle(isActive ? PTColor.ok : PTColor.ink)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(isActive ? PTColor.ok.opacity(0.16) : PTColor.bg, in: Capsule())
+                                .overlay(Capsule().strokeBorder(isActive ? PTColor.ok.opacity(0.55) : PTColor.line.opacity(0.6), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Search on TV keyboard input
+            HStack(spacing: 8) {
+                TextField("Search on TV…", text: $tvSearchQuery)
+                    .font(.system(size: 14))
+                    .submitLabel(.search)
+                    .onSubmit {
+                        let q = tvSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !q.isEmpty { sendTvRemote("search", query: q) }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 40)
+                    .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+
+                Button {
+                    let q = tvSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !q.isEmpty { sendTvRemote("search", query: q) }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(tvSearchQuery.isEmpty ? PTColor.dim : PTColor.pearlInk)
+                        .frame(width: 40, height: 40)
+                        .background(tvSearchQuery.isEmpty ? PTColor.bg : PTColor.pearl, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(tvSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(14)
+        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.ok.opacity(0.45), lineWidth: 1))
+    }
+
+    private func tvRemoteUtilityButton(icon: String, label: String, active: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(active ? PTColor.ok : PTColor.ink)
+                Text(label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(active ? PTColor.ok : PTColor.dim)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background(active ? PTColor.ok.opacity(0.16) : PTColor.bg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(active ? PTColor.ok.opacity(0.45) : PTColor.line.opacity(0.6), lineWidth: 0.75))
+        }
+        .buttonStyle(.plain)
     }
 
     private var activeSessionConsole: some View {
@@ -563,6 +950,18 @@ struct CastScreen: View {
                         .padding(.vertical, 6)
                         .background(PTColor.pearl, in: Capsule())
                         .accessibilityIdentifier("cast.play.\(receiver.id)")
+                    }
+                    if let lanMatch = lanTvCast.matchingDevice(forReceiverId: receiver.id, name: receiver.name) {
+                        let isConnected = lanTvCast.session?.device.id == lanMatch.id
+                        Button(isConnected ? "Remote active" : "Remote") {
+                            Task { await model.connectToLanTv(lanMatch) }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isConnected ? PTColor.ok : PTColor.ink)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(isConnected ? PTColor.ok.opacity(0.16) : PTColor.raised, in: Capsule())
+                        .overlay(Capsule().strokeBorder(isConnected ? PTColor.ok.opacity(0.45) : PTColor.line.opacity(0.6), lineWidth: 0.75))
                     }
                     Spacer()
                     if receiver.paired {

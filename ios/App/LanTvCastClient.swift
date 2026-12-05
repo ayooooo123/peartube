@@ -7,6 +7,31 @@ struct LanTvCastDevice: Identifiable, Hashable {
     let host: String
     let port: Int
     let platform: String
+
+    var isAndroidTv: Bool {
+        platform.lowercased() == "androidtv"
+    }
+
+    var platformLabel: String {
+        isAndroidTv ? "Android TV" : "Apple TV"
+    }
+}
+
+struct LanTvTrackInfo: Identifiable, Equatable {
+    let stream: Int
+    let kind: String
+    let codec: String
+    let language: String
+    let title: String
+
+    var id: String { "\(kind)-\(stream)" }
+
+    var displayLabel: String {
+        if !title.isEmpty { return title }
+        if !language.isEmpty { return language.uppercased() }
+        if !codec.isEmpty { return codec.uppercased() }
+        return "Track \(stream)"
+    }
 }
 
 struct LanTvCastSession: Equatable {
@@ -16,23 +41,45 @@ struct LanTvCastSession: Equatable {
     var buffering: Bool = false
     var positionMs: Double = 0
     var durationMs: Double = 0
-    var mediaKind: String = "music"
+    var mediaKind: String = "none"
+    var playbackKind: String = ""
     var expanded: Bool = false
+    var hasNextTrack: Bool = false
+    var hasPrevTrack: Bool = false
     var title: String = ""
+    var subtitle: String = ""
     var artist: String = ""
     var album: String = ""
     var error: String? = nil
+    var currentTab: String = "home"
+    var tabs: [String] = []
+    var canGoBack: Bool = false
+    var hasActiveVideo: Bool = false
+    var hasActiveMusic: Bool = false
+    var volume: Double = 1.0
+    var muted: Bool = false
+    var tracks: [LanTvTrackInfo] = []
+    var audioTrack: Int = -2
+    var subtitleTrack: Int = -2
+    var capabilities: [String] = []
 
     var isActive: Bool {
         status != "idle" && status != "ended" && (playing || buffering || !title.isEmpty)
     }
+
+    var hasMedia: Bool { isActive }
+
+    var supportsVolume: Bool {
+        capabilities.contains("volume") || device.isAndroidTv
+    }
 }
 
-/// Discovers and controls PearTube Apple TV (`_peartube-tvcast._tcp`) receivers on the local LAN.
+/// Discovers and controls PearTube TV (`_peartube-tvcast._tcp`, Android TV & Apple TV) receivers on the local LAN.
 @MainActor
 final class LanTvCastClient: NSObject, ObservableObject, NetServiceBrowserDelegate, NetServiceDelegate {
     @Published private(set) var devices: [LanTvCastDevice] = []
     @Published private(set) var session: LanTvCastSession? = nil
+    @Published private(set) var previews: [String: LanTvCastSession] = [:]
 
     private var browser: NetServiceBrowser?
     private var resolving: [String: NetService] = [:]
@@ -105,6 +152,65 @@ final class LanTvCastClient: NSObject, ObservableObject, NetServiceBrowserDelega
             } else {
                 self.devices.append(dev)
             }
+            await self.probeDevice(dev)
+        }
+    }
+
+    private static func normalizedName(_ raw: String) -> String {
+        raw.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map(String.init).joined()
+    }
+
+    func matchingDevice(forReceiverId id: String, name: String) -> LanTvCastDevice? {
+        let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanId.isEmpty, let byId = devices.first(where: { $0.id.caseInsensitiveCompare(cleanId) == .orderedSame }) {
+            return byId
+        }
+        let cleanName = Self.normalizedName(name)
+        if !cleanName.isEmpty, let byName = devices.first(where: { Self.normalizedName($0.name) == cleanName }) {
+            return byName
+        }
+        return nil
+    }
+
+    func standaloneDevices(excludingReceivers receivers: [(id: String, name: String)]) -> [LanTvCastDevice] {
+        guard !receivers.isEmpty else { return devices }
+        let matched = Set(receivers.compactMap { matchingDevice(forReceiverId: $0.id, name: $0.name)?.id })
+        return devices.filter { !matched.contains($0.id) }
+    }
+
+    func isSameTv(receiverId: String, receiverName: String, as tvSession: LanTvCastSession?) -> Bool {
+        guard let tvSession else { return false }
+        let cleanId = receiverId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanId.isEmpty && tvSession.device.id.caseInsensitiveCompare(cleanId) == .orderedSame {
+            return true
+        }
+        let normRec = Self.normalizedName(receiverName)
+        let normDev = Self.normalizedName(tvSession.device.name)
+        return !normRec.isEmpty && normRec == normDev
+    }
+
+    func connect(to device: LanTvCastDevice) async {
+        self.session = previews[device.id] ?? LanTvCastSession(device: device)
+        await probeDevice(device)
+        if let updated = previews[device.id], self.session?.device.id == device.id {
+            self.session = updated
+        }
+    }
+
+    func disconnect() {
+        self.session = nil
+    }
+
+    func probeDevice(_ device: LanTvCastDevice) async {
+        guard let url = URL(string: "http://\(device.host):\(device.port)/cast/state") else { return }
+        guard let (data, response) = try? await urlSession.data(from: url),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        let parsed = parseSession(device: device, state: json["state"] as? [String: Any])
+        self.previews[device.id] = parsed
+        if self.session?.device.id == device.id {
+            self.session = parsed
         }
     }
 
@@ -135,32 +241,39 @@ final class LanTvCastClient: NSObject, ObservableObject, NetServiceBrowserDelega
         self.session = parseSession(device: device, state: json["state"] as? [String: Any])
     }
 
-    func command(action: String, positionMs: Double? = nil, deltaMs: Double? = nil) async throws {
+    func command(
+        action: String,
+        positionMs: Double? = nil,
+        deltaMs: Double? = nil,
+        value: String? = nil,
+        query: String? = nil,
+        stream: Int? = nil,
+        volume: Double? = nil,
+        muted: Bool? = nil
+    ) async throws {
         guard let device = session?.device else { return }
         var body: [String: Any] = ["action": action]
         if let positionMs { body["positionMs"] = Int64(max(0, positionMs)) }
         if let deltaMs { body["deltaMs"] = Int64(deltaMs) }
+        if let value, !value.isEmpty { body["value"] = value }
+        if let query, !query.isEmpty { body["query"] = query }
+        if let stream { body["stream"] = stream }
+        if let volume { body["volume"] = min(max(volume, 0), 1) }
+        if let muted { body["muted"] = muted }
         let json = try await post(device: device, path: "/cast/command", body: body)
         let parsed = parseSession(device: device, state: json["state"] as? [String: Any])
-        if action == "stop" || !parsed.isActive {
-            self.session = nil
-        } else {
+        self.previews[device.id] = parsed
+        if self.session?.device.id == device.id {
             self.session = parsed
         }
     }
 
     func refreshState() async {
-        guard let device = session?.device,
-              let url = URL(string: "http://\(device.host):\(device.port)/cast/state") else { return }
-        guard let (data, response) = try? await urlSession.data(from: url),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        let parsed = parseSession(device: device, state: json["state"] as? [String: Any])
-        if parsed.isActive {
-            self.session = parsed
-        } else {
-            self.session = nil
+        if let device = session?.device {
+            await probeDevice(device)
+        }
+        for dev in devices where dev.id != session?.device.id {
+            await probeDevice(dev)
         }
     }
 
@@ -182,6 +295,20 @@ final class LanTvCastClient: NSObject, ObservableObject, NetServiceBrowserDelega
     private func parseSession(device: LanTvCastDevice, state: [String: Any]?) -> LanTvCastSession {
         guard let st = state else { return LanTvCastSession(device: device) }
         let entry = st["entry"] as? [String: Any]
+        let tabs = (st["tabs"] as? [String]) ?? []
+        let caps = (st["capabilities"] as? [String]) ?? []
+        let rawTracks = (st["tracks"] as? [[String: Any]]) ?? []
+        let tracks: [LanTvTrackInfo] = rawTracks.compactMap { item in
+            guard let stream = (item["stream"] as? NSNumber)?.intValue,
+                  let kind = item["kind"] as? String, !kind.isEmpty else { return nil }
+            return LanTvTrackInfo(
+                stream: stream,
+                kind: kind,
+                codec: (item["codec"] as? String) ?? "",
+                language: (item["language"] as? String) ?? "",
+                title: (item["title"] as? String) ?? ""
+            )
+        }
         return LanTvCastSession(
             device: device,
             status: (st["status"] as? String) ?? "idle",
@@ -189,12 +316,27 @@ final class LanTvCastClient: NSObject, ObservableObject, NetServiceBrowserDelega
             buffering: (st["buffering"] as? Bool) ?? false,
             positionMs: (st["positionMs"] as? NSNumber)?.doubleValue ?? 0,
             durationMs: (st["durationMs"] as? NSNumber)?.doubleValue ?? 0,
-            mediaKind: (st["mediaKind"] as? String) ?? "music",
+            mediaKind: (st["mediaKind"] as? String) ?? "none",
+            playbackKind: (st["playbackKind"] as? String) ?? "",
             expanded: (st["expanded"] as? Bool) ?? false,
+            hasNextTrack: (st["hasNextTrack"] as? Bool) ?? false,
+            hasPrevTrack: (st["hasPrevTrack"] as? Bool) ?? false,
             title: (entry?["title"] as? String) ?? "",
+            subtitle: (entry?["subtitle"] as? String) ?? "",
             artist: (entry?["artist"] as? String) ?? "",
             album: (entry?["album"] as? String) ?? "",
-            error: (st["error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            error: (st["error"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            currentTab: ((st["currentTab"] as? String)?.isEmpty == false ? (st["currentTab"] as? String) : nil) ?? "home",
+            tabs: tabs,
+            canGoBack: (st["canGoBack"] as? Bool) ?? false,
+            hasActiveVideo: (st["hasActiveVideo"] as? Bool) ?? false,
+            hasActiveMusic: (st["hasActiveMusic"] as? Bool) ?? false,
+            volume: (st["volume"] as? NSNumber)?.doubleValue ?? 1.0,
+            muted: (st["muted"] as? Bool) ?? false,
+            tracks: tracks,
+            audioTrack: (st["audio"] as? NSNumber)?.intValue ?? -2,
+            subtitleTrack: (st["subtitleTrack"] as? NSNumber)?.intValue ?? -2,
+            capabilities: caps
         )
     }
 }

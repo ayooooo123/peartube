@@ -1,0 +1,546 @@
+package com.peartube.receiver
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.util.Log
+import com.peartube.app.player.Track
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+data class TvRemoteLoadRequest(
+    val streamUrl: String,
+    val title: String,
+    val artist: String = "",
+    val album: String = "",
+    val artUrl: String = "",
+    val entryKey: String = "",
+    val entryId: String = "",
+    val mediaKind: String = "",
+    val startPositionMs: Long = 0L,
+)
+
+data class TvRemoteCommand(
+    val action: String,
+    val positionMs: Long? = null,
+    val deltaMs: Long? = null,
+    val value: String = "",
+    val query: String = "",
+    val stream: Int? = null,
+    val volume: Float? = null,
+    val muted: Boolean? = null,
+)
+
+data class TvRemoteVideoSnapshot(
+    val title: String,
+    val subtitle: String = "",
+    val entryKey: String = "",
+    val kind: String = "video",
+    val playing: Boolean = false,
+    val buffering: Boolean = false,
+    val ended: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val tracks: List<Track> = emptyList(),
+    val audioTrack: Int? = null,
+    val subtitleTrack: Int? = null,
+    val error: String? = null,
+)
+
+interface TvRemoteVideoController {
+    fun play()
+    fun pause()
+    fun togglePlay()
+    fun seekTo(positionMs: Long)
+    fun skipBy(deltaMs: Long)
+    fun selectAudio(stream: Int)
+    fun selectSubtitle(stream: Int)
+    fun stop()
+    fun showHud()
+}
+
+/**
+ * Pure HTTP/JSON codec for the LAN TV remote & cast receiver (`_peartube-tvcast._tcp`).
+ * Matches the Apple TV `TvCastHttpCodec` contract while extending commands for full TV navigation.
+ */
+object TvRemoteHttpCodec {
+    data class ParsedHttpRequest(
+        val method: String,
+        val path: String,
+        val body: String,
+    )
+
+    fun parseHttpRequest(raw: String): ParsedHttpRequest? {
+        val sepIdx = raw.indexOf("\r\n\r\n")
+        if (sepIdx < 0) return null
+        val head = raw.substring(0, sepIdx)
+        val firstLine = head.lineSequence().firstOrNull()?.trim().orEmpty()
+        val parts = firstLine.split(" ")
+        if (parts.size < 2) return null
+        val method = parts[0].uppercase(Locale.ROOT)
+        val path = parts[1].substringBefore('?')
+        val body = raw.substring(sepIdx + 4)
+        return ParsedHttpRequest(method = method, path = path, body = body)
+    }
+
+    fun parseContentLength(head: String): Int {
+        for (line in head.split("\r\n")) {
+            val idx = line.indexOf(':')
+            if (idx > 0 && line.substring(0, idx).trim().equals("content-length", ignoreCase = true)) {
+                return line.substring(idx + 1).trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+            }
+        }
+        return 0
+    }
+
+    fun decodeLoad(body: String): TvRemoteLoadRequest? {
+        val obj = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        val streamUrl = obj.optString("streamUrl").trim()
+        if (streamUrl.isEmpty()) return null
+        val entry = obj.optJSONObject("entry")
+        return TvRemoteLoadRequest(
+            streamUrl = streamUrl,
+            title = obj.optString("title").ifBlank { entry?.optString("title").orEmpty() }.ifBlank { "PearTube Cast" },
+            artist = obj.optString("artist").ifBlank { entry?.optString("artist").orEmpty() },
+            album = obj.optString("album").ifBlank { entry?.optString("album").orEmpty() },
+            artUrl = obj.optString("artUrl").ifBlank { entry?.optString("artUrl").orEmpty() },
+            entryKey = obj.optString("entryKey").ifBlank { entry?.optString("key").orEmpty() },
+            entryId = obj.optString("entryId").ifBlank { entry?.optString("id").orEmpty() },
+            mediaKind = obj.optString("mediaKind").ifBlank { entry?.optString("mediaKind").orEmpty() },
+            startPositionMs = obj.optLong("startPositionMs", 0L).coerceAtLeast(0L),
+        )
+    }
+
+    fun decodeCommand(body: String): TvRemoteCommand? {
+        val obj = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        val action = obj.optString("action").trim()
+        if (action.isEmpty()) return null
+        val positionMs = if (obj.has("positionMs") && !obj.isNull("positionMs")) {
+            obj.optLong("positionMs", 0L).coerceAtLeast(0L)
+        } else {
+            null
+        }
+        val deltaMs = if (obj.has("deltaMs") && !obj.isNull("deltaMs")) {
+            obj.optLong("deltaMs", 0L)
+        } else {
+            null
+        }
+        val stream = if (obj.has("stream") && !obj.isNull("stream")) {
+            obj.optInt("stream", -1)
+        } else {
+            null
+        }
+        val volume = if (obj.has("volume") && !obj.isNull("volume")) {
+            obj.optDouble("volume", -1.0).toFloat().takeIf { it in 0f..1f }
+        } else {
+            null
+        }
+        val muted = if (obj.has("muted") && !obj.isNull("muted")) {
+            obj.optBoolean("muted")
+        } else {
+            null
+        }
+        return TvRemoteCommand(
+            action = action,
+            positionMs = positionMs,
+            deltaMs = deltaMs,
+            value = obj.optString("value").trim(),
+            query = obj.optString("query").trim(),
+            stream = stream,
+            volume = volume,
+            muted = muted,
+        )
+    }
+
+    fun resolveTab(raw: String): TvTab? {
+        return when (raw.trim().lowercase(Locale.ROOT)) {
+            "home" -> TvTab.Home
+            "library" -> TvTab.Library
+            "discover" -> TvTab.Discover
+            "search" -> TvTab.Search
+            "providers", "settings" -> TvTab.Providers
+            "account" -> TvTab.Account
+            else -> null
+        }
+    }
+
+    fun buildStateJson(
+        video: TvRemoteVideoSnapshot?,
+        music: TvMusicPlayerState,
+        currentTab: TvTab,
+        canGoBack: Boolean,
+        volume: Float,
+        muted: Boolean,
+    ): JSONObject {
+        val tabsArr = JSONArray().apply {
+            TvTab.entries.forEach { put(it.name.lowercase(Locale.ROOT)) }
+        }
+        val capsArr = JSONArray().apply {
+            put("dpad")
+            put("volume")
+            put("tabs")
+            put("search")
+            put("media")
+            put("tracks")
+        }
+
+        if (video != null) {
+            val status = when {
+                !video.error.isNullOrBlank() -> "error"
+                video.ended -> "ended"
+                video.buffering -> "buffering"
+                video.playing -> "playing"
+                else -> "paused"
+            }
+            val tracksArr = JSONArray()
+            for (t in video.tracks) {
+                tracksArr.put(
+                    JSONObject()
+                        .put("stream", t.stream)
+                        .put("kind", t.kind)
+                        .put("codec", t.codec)
+                        .put("language", t.language.orEmpty())
+                        .put("title", t.title.orEmpty()),
+                )
+            }
+            val entry = JSONObject()
+                .put("key", video.entryKey)
+                .put("title", video.title)
+                .put("subtitle", video.subtitle)
+            return JSONObject()
+                .put("status", status)
+                .put("playing", video.playing)
+                .put("buffering", video.buffering)
+                .put("positionMs", video.positionMs.coerceAtLeast(0L))
+                .put("durationMs", video.durationMs.coerceAtLeast(0L))
+                .put("mediaKind", "video")
+                .put("playbackKind", video.kind)
+                .put("expanded", false)
+                .put("entry", entry)
+                .put("tracks", tracksArr)
+                .put("audio", video.audioTrack ?: -2)
+                .put("subtitleTrack", video.subtitleTrack ?: -2)
+                .put("error", video.error.orEmpty())
+                .put("currentTab", currentTab.name.lowercase(Locale.ROOT))
+                .put("tabs", tabsArr)
+                .put("canGoBack", true)
+                .put("hasActiveVideo", true)
+                .put("hasActiveMusic", music.isActive)
+                .put("volume", volume.coerceIn(0f, 1f).toDouble())
+                .put("muted", muted)
+                .put("capabilities", capsArr)
+        }
+
+        if (music.isActive) {
+            val status = when {
+                !music.error.isNullOrBlank() -> "error"
+                music.buffering -> "buffering"
+                music.playing -> "playing"
+                else -> "paused"
+            }
+            val entry = JSONObject()
+                .put("key", music.currentTrack?.entry?.key.orEmpty())
+                .put("title", music.displayTitle)
+                .put("artist", music.artist)
+                .put("album", music.albumTitle)
+                .put("subtitle", listOf(music.artist, music.albumTitle).filter { it.isNotBlank() }.joinToString(" · "))
+            return JSONObject()
+                .put("status", status)
+                .put("playing", music.playing)
+                .put("buffering", music.buffering)
+                .put("positionMs", music.positionMs.coerceAtLeast(0L))
+                .put("durationMs", music.durationMs.coerceAtLeast(0L))
+                .put("mediaKind", "music")
+                .put("playbackKind", if (music.isCast) "cast" else "local")
+                .put("expanded", music.expanded)
+                .put("hasNextTrack", music.index + 1 < music.queue.size)
+                .put("hasPrevTrack", music.index > 0)
+                .put("entry", entry)
+                .put("tracks", JSONArray())
+                .put("audio", -2)
+                .put("subtitleTrack", -2)
+                .put("error", music.error.orEmpty())
+                .put("currentTab", currentTab.name.lowercase(Locale.ROOT))
+                .put("tabs", tabsArr)
+                .put("canGoBack", canGoBack || music.expanded)
+                .put("hasActiveVideo", false)
+                .put("hasActiveMusic", true)
+                .put("volume", volume.coerceIn(0f, 1f).toDouble())
+                .put("muted", muted)
+                .put("capabilities", capsArr)
+        }
+
+        return JSONObject()
+            .put("status", "idle")
+            .put("playing", false)
+            .put("buffering", false)
+            .put("positionMs", 0L)
+            .put("durationMs", 0L)
+            .put("mediaKind", "none")
+            .put("expanded", false)
+            .put("tracks", JSONArray())
+            .put("audio", -2)
+            .put("subtitleTrack", -2)
+            .put("currentTab", currentTab.name.lowercase(Locale.ROOT))
+            .put("tabs", tabsArr)
+            .put("canGoBack", canGoBack)
+            .put("hasActiveVideo", false)
+            .put("hasActiveMusic", false)
+            .put("volume", volume.coerceIn(0f, 1f).toDouble())
+            .put("muted", muted)
+            .put("capabilities", capsArr)
+    }
+
+    fun jsonHttpResponse(status: Int = 200, payload: JSONObject): ByteArray {
+        val reason = when (status) {
+            200 -> "OK"
+            400 -> "Bad Request"
+            404 -> "Not Found"
+            else -> "Error"
+        }
+        val bodyBytes = payload.toString().toByteArray(Charsets.UTF_8)
+        val headers = buildString {
+            append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n")
+            append("Content-Type: application/json; charset=utf-8\r\n")
+            append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+            append("Connection: close\r\n")
+            append("Access-Control-Allow-Origin: *\r\n")
+            append("\r\n")
+        }.toByteArray(Charsets.UTF_8)
+        return headers + bodyBytes
+    }
+}
+
+/**
+ * Lightweight zero-dependency LAN HTTP server + NSD advertiser (`_peartube-tvcast._tcp`) on Android TV.
+ * Allows any PearTube phone on the same LAN to inspect what is currently playing (local or cast),
+ * navigate the TV app with a D-pad / tab bar / phone search keyboard, and control playback & volume.
+ */
+class TvRemoteServer(
+    private val context: Context,
+    private val stateProvider: () -> JSONObject,
+    private val onCommand: (TvRemoteCommand) -> Unit,
+    private val onLoad: (TvRemoteLoadRequest) -> Unit,
+) {
+    private val lock = Any()
+    private val pool: ExecutorService = Executors.newCachedThreadPool()
+    private var serverSocket: ServerSocket? = null
+    private var acceptThread: Thread? = null
+    private var nsdListener: NsdManager.RegistrationListener? = null
+    private var nsdManager: NsdManager? = null
+
+    @Volatile var deviceId: String = loadOrCreateFallbackId()
+        private set
+    @Volatile var deviceName: String = "PearTube TV"
+        private set
+    @Volatile var listeningPort: Int = 0
+        private set
+
+    fun start(name: String, preferredDeviceId: String? = null) {
+        synchronized(lock) {
+            val cleanName = name.trim().ifEmpty { "PearTube TV" }
+            val cleanId = preferredDeviceId?.trim().orEmpty()
+            val identityChanged = (cleanName != deviceName) || (cleanId.isNotEmpty() && cleanId != deviceId)
+            deviceName = cleanName
+            if (cleanId.isNotEmpty()) deviceId = cleanId
+
+            if (serverSocket == null || serverSocket?.isClosed == true) {
+                val ss = runCatching { ServerSocket(0, 32, InetAddress.getByName("0.0.0.0")) }.getOrNull() ?: return
+                serverSocket = ss
+                listeningPort = ss.localPort
+                acceptThread = Thread(
+                    {
+                        while (!ss.isClosed) {
+                            val client = try {
+                                ss.accept()
+                            } catch (_: Exception) {
+                                break
+                            }
+                            pool.execute { handleClient(client) }
+                        }
+                    },
+                    "PearTubeTvRemoteServer",
+                ).apply {
+                    isDaemon = true
+                    start()
+                }
+                registerNsdLocked()
+            } else if (identityChanged) {
+                unregisterNsdLocked()
+                registerNsdLocked()
+            }
+        }
+    }
+
+    fun updateIdentity(name: String, id: String) {
+        if (name.isBlank() && id.isBlank()) return
+        start(
+            name = name.ifBlank { deviceName },
+            preferredDeviceId = id.ifBlank { deviceId },
+        )
+    }
+
+    fun stop() {
+        synchronized(lock) {
+            unregisterNsdLocked()
+            runCatching { serverSocket?.close() }
+            serverSocket = null
+            acceptThread = null
+            listeningPort = 0
+        }
+    }
+
+    private fun loadOrCreateFallbackId(): String {
+        val prefs = context.getSharedPreferences("peartube_tv_remote", Context.MODE_PRIVATE)
+        val saved = prefs.getString("device_id", null)?.trim().orEmpty()
+        if (saved.isNotEmpty()) return saved
+        val fresh = UUID.randomUUID().toString().replace("-", "").lowercase(Locale.ROOT)
+        prefs.edit().putString("device_id", fresh).apply()
+        return fresh
+    }
+
+    private fun registerNsdLocked() {
+        val port = listeningPort
+        if (port <= 0) return
+        val mgr = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
+        nsdManager = mgr
+        val info = NsdServiceInfo().apply {
+            serviceName = deviceName
+            serviceType = "_peartube-tvcast._tcp."
+            setPort(port)
+            setAttribute("id", deviceId)
+            setAttribute("name", deviceName)
+            setAttribute("platform", "androidtv")
+            setAttribute("v", "2")
+        }
+        val listener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+                Log.i("PearTubeTV", "TvRemoteServer registered NSD: ${serviceInfo.serviceName} port=$port")
+            }
+
+            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                Log.w("PearTubeTV", "TvRemoteServer NSD registration failed: $errorCode")
+            }
+
+            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = Unit
+            override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
+        }
+        nsdListener = listener
+        runCatching { mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener) }
+            .onFailure { err -> Log.w("PearTubeTV", "TvRemoteServer NSD register threw: ${err.message}") }
+    }
+
+    private fun unregisterNsdLocked() {
+        val mgr = nsdManager
+        val listener = nsdListener
+        nsdListener = null
+        if (mgr != null && listener != null) {
+            runCatching { mgr.unregisterService(listener) }
+        }
+    }
+
+    private fun handleClient(socket: Socket) {
+        try {
+            socket.soTimeout = 8_000
+            val input = BufferedInputStream(socket.getInputStream())
+            val output = BufferedOutputStream(socket.getOutputStream())
+            val buffer = ByteArray(65_536)
+            var total = 0
+            var headerEnd = -1
+            var expectedBody = 0
+            while (total < buffer.size) {
+                val n = input.read(buffer, total, buffer.size - total)
+                if (n <= 0) break
+                total += n
+                if (headerEnd < 0) {
+                    val str = String(buffer, 0, total, Charsets.UTF_8)
+                    val idx = str.indexOf("\r\n\r\n")
+                    if (idx >= 0) {
+                        headerEnd = idx + 4
+                        expectedBody = TvRemoteHttpCodec.parseContentLength(str.substring(0, idx))
+                    }
+                }
+                if (headerEnd >= 0 && total - headerEnd >= expectedBody) {
+                    break
+                }
+            }
+            val raw = String(buffer, 0, total, Charsets.UTF_8)
+            val parsed = TvRemoteHttpCodec.parseHttpRequest(raw)
+            val response = if (parsed == null) {
+                TvRemoteHttpCodec.jsonHttpResponse(
+                    status = 400,
+                    payload = JSONObject().put("error", "Malformed HTTP request"),
+                )
+            } else {
+                dispatch(parsed)
+            }
+            output.write(response)
+            output.flush()
+        } catch (_: Exception) {
+            // Transient LAN probe socket closed early.
+        } finally {
+            runCatching { socket.close() }
+        }
+    }
+
+    private fun dispatch(req: TvRemoteHttpCodec.ParsedHttpRequest): ByteArray {
+        return when {
+            req.method == "OPTIONS" -> {
+                TvRemoteHttpCodec.jsonHttpResponse(200, JSONObject().put("ok", true))
+            }
+            req.method == "GET" && req.path == "/cast/state" -> {
+                val stateObj = runCatching { stateProvider() }.getOrElse { JSONObject().put("status", "idle") }
+                TvRemoteHttpCodec.jsonHttpResponse(
+                    200,
+                    JSONObject()
+                        .put("deviceId", deviceId)
+                        .put("name", deviceName)
+                        .put("platform", "androidtv")
+                        .put("state", stateObj),
+                )
+            }
+            req.method == "POST" && req.path == "/cast/command" -> {
+                val cmd = TvRemoteHttpCodec.decodeCommand(req.body)
+                if (cmd == null) {
+                    TvRemoteHttpCodec.jsonHttpResponse(400, JSONObject().put("error", "action is required"))
+                } else {
+                    runCatching { onCommand(cmd) }
+                    val stateObj = runCatching { stateProvider() }.getOrElse { JSONObject().put("status", "idle") }
+                    TvRemoteHttpCodec.jsonHttpResponse(
+                        200,
+                        JSONObject()
+                            .put("ok", true)
+                            .put("state", stateObj),
+                    )
+                }
+            }
+            req.method == "POST" && req.path == "/cast/load" -> {
+                val load = TvRemoteHttpCodec.decodeLoad(req.body)
+                if (load == null) {
+                    TvRemoteHttpCodec.jsonHttpResponse(400, JSONObject().put("error", "streamUrl is required"))
+                } else {
+                    runCatching { onLoad(load) }
+                    val stateObj = runCatching { stateProvider() }.getOrElse { JSONObject().put("status", "loading") }
+                    TvRemoteHttpCodec.jsonHttpResponse(
+                        200,
+                        JSONObject()
+                            .put("ok", true)
+                            .put("state", stateObj),
+                    )
+                }
+            }
+            else -> {
+                TvRemoteHttpCodec.jsonHttpResponse(404, JSONObject().put("error", "Not found"))
+            }
+        }
+    }
+}

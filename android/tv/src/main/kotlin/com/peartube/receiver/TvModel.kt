@@ -1,7 +1,11 @@
 package com.peartube.receiver
 
 import android.content.Context
+import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.KeyEvent
 import com.peartube.app.AccountNetworkPrefs
 import com.peartube.app.AccountSyncStatus
 import com.peartube.app.AcquireJob
@@ -86,6 +90,8 @@ import java.io.File
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
@@ -1746,6 +1752,11 @@ class TvModel(
     @Volatile private var applyingRemoteSync = false
     @Volatile private var sessionVaultKey: String? = null
     @Volatile private var sessionVaultPassphrase: String? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var remoteVideoSnapshot: TvRemoteVideoSnapshot? = null
+    @Volatile var remoteVideoController: TvRemoteVideoController? = null
+    @Volatile var remoteKeyInjector: ((Int) -> Unit)? = null
+    @Volatile private var remoteServer: TvRemoteServer? = null
 
     init {
         TvImageCache.init(appContext)
@@ -1755,6 +1766,12 @@ class TvModel(
             worker.info.collect { recInfo ->
                 val url = recInfo?.apiUrl ?: _status.value?.apiUrl
                 handleApiUrlCandidate(url)
+                if (recInfo != null) {
+                    remoteServer?.updateIdentity(
+                        name = recInfo.name.ifBlank { defaultTvName() },
+                        id = recInfo.deviceId,
+                    )
+                }
             }
         }
         scope.launch {
@@ -5213,6 +5230,252 @@ class TvModel(
                 }
                 delay(400L)
             }
+        }
+    }
+
+    fun attachRemoteServer(server: TvRemoteServer) {
+        remoteServer = server
+        val info = worker.info.value
+        if (info != null) {
+            server.updateIdentity(
+                name = info.name.ifBlank { defaultTvName() },
+                id = info.deviceId,
+            )
+        }
+    }
+
+    fun updateRemoteVideoSnapshot(playback: TvActivePlayback, snap: PlayerState) {
+        val subtitleText = playback.external?.let { ext ->
+            listOfNotNull(
+                ext.year?.toString(),
+                if (ext.season != null && ext.episode != null) "S${ext.season}E${ext.episode}" else null,
+            ).joinToString(" · ")
+        }.orEmpty()
+        remoteVideoSnapshot = TvRemoteVideoSnapshot(
+            title = playback.title.ifBlank { playback.entry?.title.orEmpty() }.ifBlank { "Video" },
+            subtitle = subtitleText,
+            entryKey = playback.entry?.key.orEmpty(),
+            kind = playback.kind.name.lowercase(Locale.ROOT),
+            playing = snap.playing,
+            buffering = snap.buffering,
+            ended = snap.ended,
+            positionMs = snap.positionMs.coerceAtLeast(0L),
+            durationMs = (snap.durationMs ?: 0L).coerceAtLeast(0L),
+            tracks = snap.tracks,
+            audioTrack = snap.audio,
+            subtitleTrack = snap.subtitle,
+            error = snap.error,
+        )
+    }
+
+    fun clearRemoteVideoSnapshot() {
+        remoteVideoSnapshot = null
+    }
+
+    fun buildRemoteStateJson(): JSONObject {
+        val audioMgr = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val maxVol = audioMgr?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+        val curVol = audioMgr?.getStreamVolume(AudioManager.STREAM_MUSIC)?.coerceIn(0, maxVol) ?: maxVol
+        val muted = audioMgr?.isStreamMute(AudioManager.STREAM_MUSIC) == true || curVol == 0
+        val nav = _navState.value
+        return TvRemoteHttpCodec.buildStateJson(
+            video = remoteVideoSnapshot,
+            music = _musicState.value,
+            currentTab = nav.activeTab,
+            canGoBack = nav.backStack.size > 1 || nav.overlay != TvOverlay.None,
+            volume = curVol.toFloat() / maxVol.toFloat(),
+            muted = muted,
+        )
+    }
+
+    fun handleRemoteLoad(req: TvRemoteLoadRequest) {
+        mainHandler.post {
+            val synthetic = TvCommand(
+                seq = System.currentTimeMillis(),
+                action = "load",
+                title = req.title,
+                mode = "lan",
+                streamUrl = req.streamUrl,
+                httpStreamUrl = req.streamUrl,
+                startPositionMs = req.startPositionMs,
+                entryKey = req.entryKey,
+                entryId = req.entryId,
+                artist = req.artist,
+                album = req.album,
+                artUrl = req.artUrl,
+                mediaKind = req.mediaKind,
+            )
+            launchCastPlayback(synthetic)
+        }
+    }
+
+    fun handleRemoteCommand(cmd: TvRemoteCommand) {
+        val action = cmd.action.trim()
+        if (action.isEmpty()) return
+        val latch = CountDownLatch(1)
+        val runnable = Runnable {
+            try {
+                applyRemoteCommandOnMain(cmd, action)
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runnable.run()
+        } else {
+            mainHandler.post(runnable)
+            runCatching { latch.await(450L, TimeUnit.MILLISECONDS) }
+        }
+    }
+
+    private fun applyRemoteCommandOnMain(cmd: TvRemoteCommand, action: String) {
+        val videoCtrl = remoteVideoController
+        val hasVideo = videoCtrl != null && remoteVideoSnapshot != null
+        val hasMusic = _musicState.value.isActive
+        when (action) {
+            "play" -> {
+                if (hasVideo) {
+                    videoCtrl?.play()
+                    videoCtrl?.showHud()
+                } else if (hasMusic && !_musicState.value.playing) {
+                    toggleMusicPlayPause()
+                }
+            }
+            "pause" -> {
+                if (hasVideo) {
+                    videoCtrl?.pause()
+                    videoCtrl?.showHud()
+                } else if (hasMusic && _musicState.value.playing) {
+                    toggleMusicPlayPause()
+                }
+            }
+            "togglePlay" -> {
+                if (hasVideo) {
+                    videoCtrl?.togglePlay()
+                    videoCtrl?.showHud()
+                } else if (hasMusic) {
+                    toggleMusicPlayPause()
+                }
+            }
+            "seek" -> {
+                val target = cmd.positionMs ?: return
+                if (hasVideo) {
+                    videoCtrl?.seekTo(target)
+                    videoCtrl?.showHud()
+                } else if (hasMusic) {
+                    seekMusicTo(target)
+                }
+            }
+            "skip" -> {
+                val delta = cmd.deltaMs ?: return
+                if (hasVideo) {
+                    videoCtrl?.skipBy(delta)
+                    videoCtrl?.showHud()
+                } else if (hasMusic) {
+                    skipMusicBy(delta)
+                }
+            }
+            "selectAudio" -> {
+                val stream = cmd.stream ?: return
+                if (hasVideo) {
+                    videoCtrl?.selectAudio(stream)
+                    videoCtrl?.showHud()
+                }
+            }
+            "selectSubtitle" -> {
+                val stream = cmd.stream ?: -1
+                if (hasVideo) {
+                    videoCtrl?.selectSubtitle(stream)
+                    videoCtrl?.showHud()
+                }
+            }
+            "stop" -> {
+                if (hasVideo) {
+                    videoCtrl?.stop()
+                } else if (hasMusic) {
+                    stopMusic(reportCastIdle = true)
+                }
+            }
+            "nextTrack" -> {
+                if (hasMusic) nextMusicTrack()
+            }
+            "prevTrack" -> {
+                if (hasMusic) prevMusicTrack()
+            }
+            "expandMusic" -> {
+                if (hasMusic) expandMusicPlayer()
+            }
+            "minimizeMusic" -> {
+                if (hasMusic) minimizeMusicPlayer()
+            }
+            "volumeUp" -> adjustMusicVolume(AudioManager.ADJUST_RAISE)
+            "volumeDown" -> adjustMusicVolume(AudioManager.ADJUST_LOWER)
+            "mute" -> adjustMusicVolume(AudioManager.ADJUST_TOGGLE_MUTE)
+            "volume" -> {
+                val audioMgr = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (audioMgr != null) {
+                    cmd.muted?.let { wantMute ->
+                        audioMgr.adjustStreamVolume(
+                            AudioManager.STREAM_MUSIC,
+                            if (wantMute) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE,
+                            AudioManager.FLAG_SHOW_UI,
+                        )
+                    }
+                    cmd.volume?.let { frac ->
+                        val maxVol = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                        val targetVol = (frac.coerceIn(0f, 1f) * maxVol).toInt().coerceIn(0, maxVol)
+                        audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, AudioManager.FLAG_SHOW_UI)
+                    }
+                }
+            }
+            "up" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_UP)
+            "down" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_DOWN)
+            "left" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_LEFT)
+            "right" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_RIGHT)
+            "select", "enter", "ok" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_CENTER)
+            "menu" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_MENU)
+            "back" -> {
+                if (_musicState.value.expanded) {
+                    minimizeMusicPlayer()
+                } else if (remoteKeyInjector != null) {
+                    remoteKeyInjector?.invoke(KeyEvent.KEYCODE_BACK)
+                } else {
+                    navigateBack()
+                }
+            }
+            "home" -> {
+                if (hasVideo) {
+                    videoCtrl?.stop()
+                }
+                if (_musicState.value.expanded) {
+                    minimizeMusicPlayer()
+                }
+                selectTab(TvTab.Home)
+            }
+            "tab" -> {
+                val targetTab = TvRemoteHttpCodec.resolveTab(cmd.value) ?: return
+                if (_musicState.value.expanded) {
+                    minimizeMusicPlayer()
+                }
+                selectTab(targetTab)
+            }
+            "search" -> {
+                val q = cmd.query.ifBlank { cmd.value }.trim()
+                if (_musicState.value.expanded) {
+                    minimizeMusicPlayer()
+                }
+                selectTab(TvTab.Search)
+                if (q.isNotEmpty()) {
+                    submitSearch(q)
+                }
+            }
+        }
+    }
+
+    private fun adjustMusicVolume(direction: Int) {
+        val audioMgr = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching {
+            audioMgr.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
         }
     }
 

@@ -148,6 +148,13 @@ object TvMusicCastLogic {
         return hasAudio && !hasVideo
     }
 
+    /**
+     * Cast music stays accessible through the top navigation menu indicator pill (`TvMusicTopNavPill`)
+     * without taking up the bottom of the screen with the full-width mini bar.
+     */
+    fun shouldShowBottomMiniBar(state: TvMusicPlayerState): Boolean =
+        state.isActive && !state.expanded && !state.isCast
+
     fun parseCastTrackMetadata(
         cmd: TvCommand,
         matchedEntry: Entry? = null,
@@ -398,7 +405,7 @@ fun TvMusicTopNavPill(
 @Composable
 fun TvMusicMiniBarHost(model: TvModel) {
     val musicState by model.musicState.collectAsState()
-    if (!musicState.isActive || musicState.expanded) return
+    if (!TvMusicCastLogic.shouldShowBottomMiniBar(musicState)) return
     Box(Modifier.padding(horizontal = 44.dp, vertical = 10.dp)) {
         TvMusicMiniBar(
             state = musicState,

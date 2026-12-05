@@ -11,6 +11,7 @@ struct TvPlayerView: View {
     let onPlayNext: () -> Void
     let onProgress: (Int64, Int64) -> Void
     let onClose: (Int64, Int64) -> Void
+    var onControllerAttach: (TvPlayerController?) -> Void = { _ in }
 
     private enum PlayerFocusTarget: Hashable {
         case skipPrimary
@@ -410,6 +411,7 @@ struct TvPlayerView: View {
         .onAppear {
             dismissedSkipKeys = []
             cancelUpNextCountdown()
+            onControllerAttach(controller)
             controller.open(
                 urlString: session.streamUrl,
                 startPositionMs: session.startPositionMs,
@@ -423,6 +425,7 @@ struct TvPlayerView: View {
             scheduleHudAutoHide()
         }
         .onDisappear {
+            onControllerAttach(nil)
             quickSeekCommitTask?.cancel()
             hudAutoHideTask?.cancel()
             cancelUpNextCountdown()
@@ -682,6 +685,16 @@ final class TvPlayerController: ObservableObject {
                 }
             }
         }
+    }
+
+    func play() {
+        player.play()
+        isPlaying = true
+    }
+
+    func pause() {
+        player.pause()
+        isPlaying = false
     }
 
     func togglePlayPause() {

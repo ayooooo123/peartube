@@ -237,8 +237,23 @@ class ReceiverActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        (application as ReceiverApp).worker.activityResumed = true
+        val app = application as ReceiverApp
+        app.worker.activityResumed = true
+        app.model.remoteKeyInjector = { keyCode -> injectRemoteKey(keyCode) }
         window.decorView.post { ensureComposeFocus() }
+    }
+
+    internal fun injectRemoteKey(keyCode: Int) {
+        if (isFinishing || isDestroyed) return
+        ensureComposeFocus()
+        val now = SystemClock.uptimeMillis()
+        val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0)
+        val up = KeyEvent(now, now + 20L, KeyEvent.ACTION_UP, keyCode, 0)
+        val handledDown = dispatchKeyEvent(down)
+        val handledUp = dispatchKeyEvent(up)
+        if (keyCode == KeyEvent.KEYCODE_BACK && !handledDown && !handledUp) {
+            onBackPressedDispatcher.onBackPressed()
+        }
     }
 
     override fun onPause() {
@@ -257,6 +272,8 @@ class ReceiverActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        val app = application as ReceiverApp
+        app.model.remoteKeyInjector = null
         activePlayerHandle = 0L
         userPaused = false
         suspendedByStop = false
@@ -583,6 +600,9 @@ private fun TvAppRoot(
             if (handle == h) {
                 runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()?.let { snap ->
                     state = snap
+                    if (curPlay != null) {
+                        model.updateRemoteVideoSnapshot(curPlay, snap)
+                    }
                     if (TvStateLogic.shouldReportCastState(curPlay?.kind)) {
                         runCatching { worker.reportState(playerStateJson(snap)) }
                     }
@@ -716,6 +736,7 @@ private fun TvAppRoot(
         upNextCountdown = null
         pendingSeekMs = null
         state = PlayerState()
+        model.clearRemoteVideoSnapshot()
         if (h != 0L) {
             host.close()
             (activity as? ReceiverActivity)?.ensureComposeFocus()
@@ -739,6 +760,69 @@ private fun TvAppRoot(
 
     DisposableEffect(Unit) {
         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        model.remoteVideoController = object : TvRemoteVideoController {
+            override fun play() {
+                playActiveStream()
+                val next = state.copy(playing = true)
+                state = next
+                loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
+            }
+            override fun pause() {
+                pauseActiveStream()
+                val next = state.copy(playing = false)
+                state = next
+                loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
+            }
+            override fun togglePlay() {
+                val wantPlaying = !state.playing
+                toggleActiveStreamPlayPause()
+                val next = state.copy(playing = wantPlaying)
+                state = next
+                loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
+            }
+            override fun seekTo(positionMs: Long) {
+                val h = handle
+                if (h == 0L) return
+                val clamped = state.durationMs?.takeIf { it > 0L }?.let { positionMs.coerceIn(0L, it) }
+                    ?: positionMs.coerceAtLeast(0L)
+                NativePlayer.seek(h, clamped)
+                val next = state.copy(positionMs = clamped)
+                state = next
+                loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
+                syncStateSoon()
+            }
+            override fun skipBy(deltaMs: Long) {
+                val h = handle
+                if (h == 0L) return
+                val raw = (state.positionMs + deltaMs).coerceAtLeast(0L)
+                val clamped = state.durationMs?.takeIf { it > 0L }?.let { raw.coerceAtMost(it) } ?: raw
+                NativePlayer.seek(h, clamped)
+                val next = state.copy(positionMs = clamped)
+                state = next
+                loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
+                syncStateSoon()
+            }
+            override fun selectAudio(stream: Int) {
+                val h = handle
+                if (h == 0L) return
+                NativePlayer.selectAudio(h, stream)
+                val next = state.copy(audio = stream)
+                state = next
+                loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
+                syncStateSoon()
+            }
+            override fun selectSubtitle(stream: Int) {
+                val h = handle
+                if (h == 0L) return
+                NativePlayer.selectSubtitle(h, stream)
+                val next = state.copy(subtitle = stream)
+                state = next
+                loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
+                syncStateSoon()
+            }
+            override fun stop() = stopPlayback()
+            override fun showHud() = touchHud()
+        }
         scope.launch {
             runCatching {
                 worker.ensureStarted(
@@ -750,6 +834,8 @@ private fun TvAppRoot(
             }.onFailure { openError = it.message }
         }
         onDispose {
+            model.remoteVideoController = null
+            model.clearRemoteVideoSnapshot()
             closeStream(clearModelPlayback = false, reportCastIdle = false)
             activity.setImmersive(false, view)
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1017,6 +1103,7 @@ private fun TvAppRoot(
                 val snap = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
                 if (snap != null) {
                     latestHolder.snap = snap
+                    model.updateRemoteVideoSnapshot(curPlay, snap)
                     if (curPlay.kind == TvPlaybackKind.Cast && TvMusicCastLogic.isAudioOnlyTracks(snap.tracks)) {
                         closeStream(clearModelPlayback = true, reportCastIdle = false)
                         model.promoteActiveCastToMusic(

@@ -11,11 +11,14 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.net.HttpURLConnection
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -26,7 +29,25 @@ data class LanTvCastDevice(
     val host: String,
     val port: Int,
     val platform: String = "tvos",
-)
+) {
+    val isAndroidTv: Boolean
+        get() = platform.equals("androidtv", ignoreCase = true)
+
+    val platformLabel: String
+        get() = if (isAndroidTv) "Android TV" else "Apple TV"
+}
+
+data class LanTvTrackInfo(
+    val stream: Int,
+    val kind: String,
+    val codec: String = "",
+    val language: String = "",
+    val title: String = "",
+) {
+    val displayLabel: String
+        get() = listOf(title, language.uppercase(Locale.ROOT), codec.uppercase(Locale.ROOT))
+            .firstOrNull { it.isNotBlank() } ?: "Track $stream"
+}
 
 data class LanTvCastSession(
     val device: LanTvCastDevice,
@@ -35,15 +56,75 @@ data class LanTvCastSession(
     val buffering: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
-    val mediaKind: String = "music",
+    val mediaKind: String = "none",
+    val playbackKind: String = "",
     val expanded: Boolean = false,
+    val hasNextTrack: Boolean = false,
+    val hasPrevTrack: Boolean = false,
     val title: String = "",
+    val subtitle: String = "",
     val artist: String = "",
     val album: String = "",
     val error: String? = null,
+    val currentTab: String = "home",
+    val tabs: List<String> = emptyList(),
+    val canGoBack: Boolean = false,
+    val hasActiveVideo: Boolean = false,
+    val hasActiveMusic: Boolean = false,
+    val volume: Float = 1f,
+    val muted: Boolean = false,
+    val tracks: List<LanTvTrackInfo> = emptyList(),
+    val audioTrack: Int = -2,
+    val subtitleTrack: Int = -2,
+    val capabilities: Set<String> = emptySet(),
 ) {
     val active: Boolean
         get() = status != "idle" && status != "ended" && (playing || buffering || title.isNotBlank())
+
+    val hasMedia: Boolean
+        get() = active
+
+    val supportsVolume: Boolean
+        get() = "volume" in capabilities || device.isAndroidTv
+
+    val supportsDpad: Boolean
+        get() = "dpad" in capabilities || device.isAndroidTv || tabs.isNotEmpty()
+}
+
+object LanTvRemoteLogic {
+    private fun norm(raw: String): String =
+        raw.trim().lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "")
+
+    fun findMatchingLanDevice(receiver: CastReceiver, lanDevices: List<LanTvCastDevice>): LanTvCastDevice? {
+        if (lanDevices.isEmpty()) return null
+        val recId = receiver.id.trim()
+        if (recId.isNotEmpty()) {
+            lanDevices.firstOrNull { it.id.equals(recId, ignoreCase = true) }?.let { return it }
+        }
+        val recName = norm(receiver.name)
+        if (recName.isNotEmpty()) {
+            lanDevices.firstOrNull { norm(it.name) == recName }?.let { return it }
+        }
+        return null
+    }
+
+    fun unmatchedLanDevices(receivers: List<CastReceiver>, lanDevices: List<LanTvCastDevice>): List<LanTvCastDevice> {
+        if (receivers.isEmpty()) return lanDevices
+        val matchedIds = receivers.mapNotNull { findMatchingLanDevice(it, lanDevices)?.id }.toSet()
+        return lanDevices.filter { it.id !in matchedIds }
+    }
+
+    fun isSameTv(castSession: CastSession?, lanSession: LanTvCastSession?): Boolean {
+        if (castSession == null || lanSession == null) return false
+        val recId = castSession.receiverId.trim()
+        val devId = lanSession.device.id.trim()
+        if (recId.isNotEmpty() && devId.isNotEmpty() && recId.equals(devId, ignoreCase = true)) {
+            return true
+        }
+        val recName = norm(castSession.receiverName)
+        val devName = norm(lanSession.device.name)
+        return recName.isNotEmpty() && recName == devName
+    }
 }
 
 /**
@@ -236,8 +317,11 @@ object LanTvCastClient {
                                 override fun onServiceLost() {}
                                 override fun onServiceInfoCallbackUnregistered() {}
                                 override fun onServiceUpdated(updated: NsdServiceInfo) {
-                                    nsdInfoToDevice(updated)?.let(onFound)
-                                    runCatching { nsd.unregisterServiceInfoCallback(this) }
+                                    val dev = nsdInfoToDevice(updated)
+                                    if (dev != null) {
+                                        onFound(dev)
+                                        runCatching { nsd.unregisterServiceInfoCallback(this) }
+                                    }
                                 }
                             },
                         )
@@ -298,60 +382,218 @@ object LanTvCastClient {
         action: String,
         positionMs: Long? = null,
         deltaMs: Long? = null,
+        value: String? = null,
+        query: String? = null,
+        stream: Int? = null,
+        volume: Float? = null,
+        muted: Boolean? = null,
     ): Result<LanTvCastSession> = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("action", action).apply {
-            positionMs?.let { put("positionMs", it) }
-            deltaMs?.let { put("deltaMs", it) }
-        }
+        val body = buildCommandJson(
+            action = action,
+            positionMs = positionMs,
+            deltaMs = deltaMs,
+            value = value,
+            query = query,
+            stream = stream,
+            volume = volume,
+            muted = muted,
+        )
         if (action == "stop") clearRelay()
         postJson(device, "/cast/command", body).map { parseSession(device, it.optJSONObject("state")) }
     }
 
+    fun buildCommandJson(
+        action: String,
+        positionMs: Long? = null,
+        deltaMs: Long? = null,
+        value: String? = null,
+        query: String? = null,
+        stream: Int? = null,
+        volume: Float? = null,
+        muted: Boolean? = null,
+    ): JSONObject = JSONObject().put("action", action).apply {
+        positionMs?.let { put("positionMs", it) }
+        deltaMs?.let { put("deltaMs", it) }
+        if (!value.isNullOrBlank()) put("value", value)
+        if (!query.isNullOrBlank()) put("query", query)
+        stream?.let { put("stream", it) }
+        volume?.let { put("volume", it.coerceIn(0f, 1f).toDouble()) }
+        muted?.let { put("muted", it) }
+    }
+
     suspend fun fetchState(device: LanTvCastDevice): Result<LanTvCastSession> = withContext(Dispatchers.IO) {
-        runCatching {
-            val conn = (URL("http://${device.host}:${device.port}/cast/state").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 4_000
-                readTimeout = 4_000
+        lanHttpRequest(device, method = "GET", path = "/cast/state", payload = null)
+            .map { parseSession(device, it.optJSONObject("state")) }
+    }
+
+    private fun postJson(device: LanTvCastDevice, path: String, payload: JSONObject): Result<JSONObject> =
+        lanHttpRequest(device, method = "POST", path = path, payload = payload)
+
+    /**
+     * Restricts LAN TV remote HTTP traffic strictly to RFC1918 / loopback / link-local / ULA / `.local`
+     * hosts so public-internet traffic always remains governed by `network_security_config.xml`.
+     */
+    fun isPrivateLanHost(rawHost: String): Boolean {
+        val clean = rawHost.trim().trimStart('[').trimEnd(']').substringBefore('%').lowercase(Locale.ROOT)
+        if (clean.isEmpty()) return false
+        if (clean == "localhost" || clean.endsWith(".local")) return true
+        val addr = runCatching { InetAddress.getByName(clean) }.getOrNull() ?: return false
+        if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isSiteLocalAddress) return true
+        if (addr is Inet6Address) {
+            val b0 = addr.address.firstOrNull()?.toInt()?.and(0xFF) ?: return false
+            // RFC 4193 Unique Local Address (fc00::/7)
+            if ((b0 and 0xFE) == 0xFC) return true
+        }
+        return false
+    }
+
+    /**
+     * Raw TCP HTTP/1.1 client for local-network TV remote calls (`_peartube-tvcast._tcp`).
+     * Uses `java.net.Socket` restricted to [isPrivateLanHost] so Android's loopback-only
+     * `network_security_config.xml` continues blocking public cleartext HTTP while allowing
+     * local Wi-Fi TV remote control.
+     */
+    internal fun lanHttpRequest(
+        device: LanTvCastDevice,
+        method: String,
+        path: String,
+        payload: JSONObject?,
+    ): Result<JSONObject> = runCatching {
+        require(isPrivateLanHost(device.host)) { "Refusing non-LAN TV remote host: ${device.host}" }
+        require(device.port in 1..65535) { "Invalid TV remote port: ${device.port}" }
+        val bodyBytes = payload?.toString()?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
+        val hostHeader = if (device.host.contains(':')) "[${device.host}]:${device.port}" else "${device.host}:${device.port}"
+        val reqHead = buildString {
+            append(method).append(' ').append(path).append(" HTTP/1.1\r\n")
+            append("Host: ").append(hostHeader).append("\r\n")
+            if (payload != null) {
+                append("Content-Type: application/json; charset=utf-8\r\n")
+                append("Content-Length: ").append(bodyBytes.size).append("\r\n")
             }
-            try {
-                val code = conn.responseCode
-                val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                    ?.bufferedReader()?.use { it.readText() }.orEmpty()
-                if (code !in 200..299) error("Apple TV returned HTTP $code")
-                val json = JSONObject(text)
-                parseSession(device, json.optJSONObject("state"))
-            } finally {
-                conn.disconnect()
+            append("Accept: application/json\r\n")
+            append("Connection: close\r\n")
+            append("\r\n")
+        }.toByteArray(Charsets.UTF_8)
+
+        val socket = Socket()
+        try {
+            socket.connect(InetSocketAddress(device.host, device.port), 4_000)
+            socket.soTimeout = 6_000
+            val out = BufferedOutputStream(socket.getOutputStream())
+            out.write(reqHead)
+            if (bodyBytes.isNotEmpty()) out.write(bodyBytes)
+            out.flush()
+
+            val input = BufferedInputStream(socket.getInputStream())
+            val rawOut = ByteArrayOutputStream()
+            val buf = ByteArray(8_192)
+            var headerEnd = -1
+            var contentLength = -1
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                rawOut.write(buf, 0, n)
+                if (rawOut.size() > 1_048_576) error("TV remote response too large")
+                if (headerEnd < 0) {
+                    val bytes = rawOut.toByteArray()
+                    val headIdx = findHttpHeaderEnd(bytes)
+                    if (headIdx >= 0) {
+                        headerEnd = headIdx + 4
+                        val headStr = String(bytes, 0, headIdx, Charsets.UTF_8)
+                        contentLength = parseHttpContentLength(headStr)
+                    }
+                }
+                if (headerEnd >= 0 && contentLength >= 0 && rawOut.size() - headerEnd >= contentLength) {
+                    break
+                }
             }
+            val full = rawOut.toByteArray()
+            val sep = findHttpHeaderEnd(full)
+            if (sep < 0) error("Malformed HTTP response from ${device.name}")
+            val headText = String(full, 0, sep, Charsets.UTF_8)
+            val statusLine = headText.lineSequence().firstOrNull().orEmpty()
+            val code = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 0
+            val bodyStart = sep + 4
+            val bodyLen = if (contentLength >= 0) {
+                minOf(contentLength, full.size - bodyStart).coerceAtLeast(0)
+            } else {
+                (full.size - bodyStart).coerceAtLeast(0)
+            }
+            val bodyText = String(full, bodyStart, bodyLen, Charsets.UTF_8).trim()
+            if (code !in 200..299) {
+                error("${device.name} returned HTTP $code")
+            }
+            JSONObject(bodyText.ifBlank { "{}" })
+        } finally {
+            runCatching { socket.close() }
         }
     }
 
-    private fun postJson(device: LanTvCastDevice, path: String, payload: JSONObject): Result<JSONObject> = runCatching {
-        val bytes = payload.toString().toByteArray(Charsets.UTF_8)
-        val conn = (URL("http://${device.host}:${device.port}$path").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 5_000
-            readTimeout = 8_000
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("Content-Length", bytes.size.toString())
+    private fun findHttpHeaderEnd(bytes: ByteArray): Int {
+        for (i in 0 until bytes.size - 3) {
+            if (bytes[i] == '\r'.code.toByte() &&
+                bytes[i + 1] == '\n'.code.toByte() &&
+                bytes[i + 2] == '\r'.code.toByte() &&
+                bytes[i + 3] == '\n'.code.toByte()
+            ) {
+                return i
+            }
         }
-        try {
-            conn.outputStream.use { it.write(bytes) }
-            val code = conn.responseCode
-            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()?.use { it.readText() }.orEmpty()
-            if (code !in 200..299) error("Apple TV cast failed ($code)")
-            JSONObject(text.ifBlank { "{}" })
-        } finally {
-            conn.disconnect()
+        return -1
+    }
+
+    private fun parseHttpContentLength(head: String): Int {
+        for (line in head.split("\r\n")) {
+            val idx = line.indexOf(':')
+            if (idx > 0 && line.substring(0, idx).trim().equals("content-length", ignoreCase = true)) {
+                return line.substring(idx + 1).trim().toIntOrNull()?.coerceAtLeast(0) ?: -1
+            }
         }
+        return -1
     }
 
     fun parseSession(device: LanTvCastDevice, st: JSONObject?): LanTvCastSession {
         if (st == null) return LanTvCastSession(device = device)
         val entry = st.optJSONObject("entry")
+        val tabsList = buildList {
+            val arr = st.optJSONArray("tabs")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i).trim()
+                    if (v.isNotEmpty()) add(v)
+                }
+            }
+        }
+        val capsSet = buildSet {
+            val arr = st.optJSONArray("capabilities")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i).trim()
+                    if (v.isNotEmpty()) add(v)
+                }
+            }
+        }
+        val trackList = buildList {
+            val arr = st.optJSONArray("tracks")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val t = arr.optJSONObject(i) ?: continue
+                    val stream = t.optInt("stream", -1)
+                    val kind = t.optString("kind").trim()
+                    if (stream >= 0 && kind.isNotEmpty()) {
+                        add(
+                            LanTvTrackInfo(
+                                stream = stream,
+                                kind = kind,
+                                codec = t.optString("codec").trim(),
+                                language = t.optString("language").trim(),
+                                title = t.optString("title").trim(),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
         return LanTvCastSession(
             device = device,
             status = st.optString("status", "idle"),
@@ -359,12 +601,27 @@ object LanTvCastClient {
             buffering = st.optBoolean("buffering", false),
             positionMs = st.optLong("positionMs", 0L),
             durationMs = st.optLong("durationMs", 0L),
-            mediaKind = st.optString("mediaKind", "music"),
+            mediaKind = st.optString("mediaKind", "none"),
+            playbackKind = st.optString("playbackKind", ""),
             expanded = st.optBoolean("expanded", false),
+            hasNextTrack = st.optBoolean("hasNextTrack", false),
+            hasPrevTrack = st.optBoolean("hasPrevTrack", false),
             title = entry?.optString("title").orEmpty(),
+            subtitle = entry?.optString("subtitle").orEmpty(),
             artist = entry?.optString("artist").orEmpty(),
             album = entry?.optString("album").orEmpty(),
             error = st.optString("error").takeIf { it.isNotBlank() },
+            currentTab = st.optString("currentTab", "home").ifBlank { "home" },
+            tabs = tabsList,
+            canGoBack = st.optBoolean("canGoBack", false),
+            hasActiveVideo = st.optBoolean("hasActiveVideo", false),
+            hasActiveMusic = st.optBoolean("hasActiveMusic", false),
+            volume = st.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f),
+            muted = st.optBoolean("muted", false),
+            tracks = trackList,
+            audioTrack = st.optInt("audio", -2),
+            subtitleTrack = st.optInt("subtitleTrack", -2),
+            capabilities = capsSet,
         )
     }
 }

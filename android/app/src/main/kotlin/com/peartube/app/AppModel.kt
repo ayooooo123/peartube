@@ -1103,7 +1103,9 @@ class AppModel(private val app: Application) {
     val pendingCast = MutableStateFlow<PendingCast?>(null)
     val lanTvDevices = MutableStateFlow<List<LanTvCastDevice>>(emptyList())
     val lanTvSession = MutableStateFlow<LanTvCastSession?>(null)
+    val lanTvPreviews = MutableStateFlow<Map<String, LanTvCastSession>>(emptyMap())
     private var stopLanTvDiscovery: (() -> Unit)? = null
+    private var lastLanTvDiscoveryStartMs: Long = 0L
     val chromecastDevices = MutableStateFlow<List<ChromecastDevice>>(emptyList())
     val chromecastStatus = MutableStateFlow(ChromecastStatus())
     val chromecastScanning = MutableStateFlow(false)
@@ -4224,7 +4226,12 @@ class AppModel(private val app: Application) {
         refreshLanTvSession()
     }
 
-    fun discoverLanTvDevices() {
+    fun discoverLanTvDevices(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && stopLanTvDiscovery != null && now - lastLanTvDiscoveryStartMs < 5_000L) {
+            return
+        }
+        lastLanTvDiscoveryStartMs = now
         stopLanTvDiscovery?.invoke()
         stopLanTvDiscovery = LanTvCastClient.startDiscovery(app) { found ->
             scope.launch {
@@ -4235,15 +4242,57 @@ class AppModel(private val app: Application) {
                     cur + found
                 }
                 lanTvDevices.value = next
+                LanTvCastClient.fetchState(found).onSuccess { st ->
+                    lanTvPreviews.value = lanTvPreviews.value + (found.id to st)
+                    if (lanTvSession.value?.device?.id == found.id) {
+                        lanTvSession.value = st
+                    }
+                }.onFailure { err ->
+                    android.util.Log.w("PearTube", "LanTv probe failed for ${found.name} (${found.host}:${found.port}): ${err.message}")
+                }
             }
         }
     }
 
-    fun refreshLanTvSession() {
-        val active = lanTvSession.value ?: return
+    fun connectToLanTv(device: LanTvCastDevice) {
+        chromecastError.value = null
+        val preview = lanTvPreviews.value[device.id]
+        lanTvSession.value = preview ?: LanTvCastSession(device = device)
+        showTvsDialog.value = true
         scope.launch {
-            LanTvCastClient.fetchState(active.device).onSuccess { st ->
-                lanTvSession.value = if (st.active) st else null
+            LanTvCastClient.fetchState(device).onSuccess { st ->
+                lanTvSession.value = st
+                lanTvPreviews.value = lanTvPreviews.value + (device.id to st)
+            }.onFailure { err ->
+                android.util.Log.w("PearTube", "LanTv connect failed for ${device.name}: ${err.message}")
+                chromecastError.value = err.message ?: "Could not connect to ${device.name}."
+            }
+        }
+    }
+
+    fun disconnectLanTv() {
+        lanTvSession.value = null
+    }
+
+    fun refreshLanTvSession() {
+        val active = lanTvSession.value
+        val devices = lanTvDevices.value
+        if (active != null) {
+            scope.launch {
+                LanTvCastClient.fetchState(active.device).onSuccess { st ->
+                    if (lanTvSession.value?.device?.id == active.device.id) {
+                        lanTvSession.value = st
+                    }
+                    lanTvPreviews.value = lanTvPreviews.value + (active.device.id to st)
+                }
+            }
+        }
+        for (dev in devices) {
+            if (dev.id == active?.device?.id) continue
+            scope.launch {
+                LanTvCastClient.fetchState(dev).onSuccess { st ->
+                    lanTvPreviews.value = lanTvPreviews.value + (dev.id to st)
+                }
             }
         }
     }
@@ -4302,7 +4351,16 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun controlLanTv(action: String, positionMs: Long? = null, deltaMs: Long? = null) {
+    fun controlLanTv(
+        action: String,
+        positionMs: Long? = null,
+        deltaMs: Long? = null,
+        value: String? = null,
+        query: String? = null,
+        stream: Int? = null,
+        volume: Float? = null,
+        muted: Boolean? = null,
+    ) {
         val active = lanTvSession.value ?: return
         scope.launch {
             LanTvCastClient.command(
@@ -4310,9 +4368,18 @@ class AppModel(private val app: Application) {
                 action = action,
                 positionMs = positionMs,
                 deltaMs = deltaMs,
+                value = value,
+                query = query,
+                stream = stream,
+                volume = volume,
+                muted = muted,
             ).onSuccess { st ->
-                lanTvSession.value = if (action == "stop" || !st.active) null else st
+                if (lanTvSession.value?.device?.id == active.device.id) {
+                    lanTvSession.value = st
+                }
+                lanTvPreviews.value = lanTvPreviews.value + (active.device.id to st)
             }.onFailure { err ->
+                android.util.Log.w("PearTube", "LanTv command '$action' failed for ${active.device.name}: ${err.message}")
                 error.value = err.message
             }
         }
@@ -5028,8 +5095,13 @@ class AppModel(private val app: Application) {
                 isAudio = pending.isAudio,
             )
         } else {
-            showTvsDialog.value = false
-            notice.value = "Ready on ${receiver.name}"
+            val lanMatch = LanTvRemoteLogic.findMatchingLanDevice(receiver, lanTvDevices.value)
+            if (lanMatch != null) {
+                connectToLanTv(lanMatch)
+            } else {
+                showTvsDialog.value = false
+                notice.value = "Ready on ${receiver.name}"
+            }
             scope.launch {
                 runCatching { worker.castAttach(receiver.id) }.onSuccess { st ->
                     if (st.session != null && isCastSessionLive(st.session)) {
@@ -6034,7 +6106,12 @@ class AppModel(private val app: Application) {
                     pauseOnLoadUntilMs = 0L
                     pauseOnLoadSent = false
                 }
-                result.receivers.firstOrNull { it.id == receiverId }?.let { selectedCastReceiver.value = it }
+                result.receivers.firstOrNull { it.id == receiverId }?.let { rec ->
+                    selectedCastReceiver.value = rec
+                    LanTvRemoteLogic.findMatchingLanDevice(rec, lanTvDevices.value)?.let { lanDev ->
+                        connectToLanTv(lanDev)
+                    }
+                }
                 handleCastStatusUpdate(result)
                 pendingCast.value = null
                 showMusicPlayer.value = false

@@ -299,6 +299,21 @@ class PearTubeIpcTest {
         assertEquals("youtube", provThumb.provider)
         assertEquals("abc123", provThumb.id)
 
+        // Title art goes over IPC too; a P2P miss maps to the clearnet copy of the same title.
+        val titlePoster = parseIpcArtUrl("http://peartube.ipc/v1/poster/tt0133093")
+        assertEquals(ArtGetReq("poster", "tt0133093", ""), titlePoster)
+        assertEquals(
+            "https://images.metahub.space/poster/medium/tt0133093/img",
+            com.peartube.app.ExternalImageCache.clearnetArtUrl(titlePoster!!),
+        )
+        assertEquals(ArtGetReq("logo", "tt0133093", ""), parseIpcArtUrl("http://127.0.0.1:8174/v1/logo/tt0133093"))
+        assertEquals(
+            "https://images.metahub.space/background/medium/tt0133093/img",
+            com.peartube.app.ExternalImageCache.clearnetArtUrl(ArtGetReq("backdrop", "tt0133093", "")),
+        )
+        assertNull(com.peartube.app.ExternalImageCache.clearnetArtUrl(p2pArt))
+        assertNull(parseIpcArtUrl("http://127.0.0.1:8174/v1/poster/tt0133093x"))
+
         assertNull(parseIpcArtUrl("https://images.metahub.space/poster/medium/tt0133093/img"))
 
         val feed = mapLoopbackRouteToHrpc("GET", "/v1/discover/feed?limit=25&refresh=1&source=youtube")

@@ -11,6 +11,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.ArtGetReq
 import com.peartube.shared.parseIpcArtUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -568,12 +569,21 @@ object ExternalImageCache {
             return path.startsWith("/v1/art/") ||
                 path.startsWith("/v1/poster/") ||
                 path.startsWith("/v1/backdrop/") ||
+                path.startsWith("/v1/logo/") ||
                 path.startsWith("/v1/discover/thumb/") ||
                 path.startsWith("/v1/providers/")
         }
         if (!trimmed.startsWith("https://", ignoreCase = true)) return false
         val host = runCatching { URI(trimmed).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return false
         return allowedDomains.any { domain -> host == domain || host.endsWith(".$domain") }
+    }
+
+    /** The clearnet copy of a title's art, for a `/v1/<kind>/<tt>` request that the engine has no P2P bytes for. */
+    internal fun clearnetArtUrl(req: ArtGetReq): String? = when (req.kind) {
+        "poster" -> "https://images.metahub.space/poster/medium/${req.id}/img"
+        "backdrop" -> "https://images.metahub.space/background/medium/${req.id}/img"
+        "logo" -> "https://images.metahub.space/logo/medium/${req.id}/img"
+        else -> null
     }
 
     private fun cacheKey(url: String, maxWidthPx: Int, maxHeightPx: Int): String =
@@ -747,34 +757,39 @@ object ExternalImageCache {
         }
 
         // Tier 2.5: Direct HRPC binary artwork fetch for local peer URLs (zero loopback HTTP).
+        // When the engine has no P2P bytes for a title's art (`/v1/poster/<tt>` and the like), for example
+        // because the peers that seed it are offline, the clearnet copy loads instead unless privacy modes block it.
+        var networkUrl = url
         val ipcArtReq = parseIpcArtUrl(url)
         val activeBridge = if (ipcArtReq != null) ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc } else null
         if (ipcArtReq != null && activeBridge != null) {
-            return@withContext try {
-                val res = activeBridge.artGet(ipcArtReq)
-                if (!res.found || res.bytes.isEmpty() || res.bytes.size > 5 * 1024 * 1024) {
-                    failedUrls[url] = System.currentTimeMillis()
-                    null
-                } else {
-                    val decoded = decodeSampledBitmap(res.bytes, maxWidthPx, maxHeightPx, opaque)
-                    if (decoded != null) {
-                        failedUrls.remove(url)
-                        writeDiskAtomic(diskFile, res.bytes)
-                    } else {
-                        failedUrls[url] = System.currentTimeMillis()
-                    }
-                    decoded
-                }
+            val ipcBytes = try {
+                activeBridge.artGet(ipcArtReq).takeIf { it.found && it.bytes.isNotEmpty() && it.bytes.size <= 5 * 1024 * 1024 }?.bytes
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                failedUrls[url] = System.currentTimeMillis()
                 null
             }
+            if (ipcBytes != null) {
+                val decoded = runCatching { decodeSampledBitmap(ipcBytes, maxWidthPx, maxHeightPx, opaque) }.getOrNull()
+                if (decoded != null) {
+                    failedUrls.remove(url)
+                    writeDiskAtomic(diskFile, ipcBytes)
+                } else {
+                    failedUrls[url] = System.currentTimeMillis()
+                }
+                return@withContext decoded
+            }
+            val fallback = if (failClosed) null else clearnetArtUrl(ipcArtReq)
+            if (fallback == null) {
+                failedUrls[url] = System.currentTimeMillis()
+                return@withContext null
+            }
+            networkUrl = fallback
         }
 
         // Network fetch with explicit hop-by-hop redirect enforcement
-        var currentUrl = url
+        var currentUrl = networkUrl
         var conn: HttpURLConnection? = null
         try {
             var redirects = 0

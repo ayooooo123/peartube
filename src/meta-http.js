@@ -2,8 +2,15 @@ import b4a from 'b4a'
 import { canonicalMetaId } from './meta-wire.js'
 
 const HEX64_LOWER = /^[0-9a-f]{64}$/
+const IMDB_TT = /^tt\d{5,10}$/
 const ART_HASH_PATH = /^\/v1\/art\/([0-9a-f]{64})$/
 const LEGACY_ART_PATH = /^\/v1\/(poster|backdrop|logo)\/(tt\d{5,10})$/
+// Art that is not on this device waits on the peers that seed it. When clearnet art is allowed, a title's
+// poster stops waiting after these budgets and falls back to clearnet, so offline seeders cost a short delay
+// and not a missing poster.
+const P2P_CARD_WAIT_MS = 2_000
+const P2P_ART_WAIT_MS = 3_000
+const LEGACY_ART_CACHE_CONTROL = 'public, max-age=86400'
 const META_CARD_PATH = /^\/v1\/meta\/card\/(.+)$/
 const META_DETAIL_PATH = /^\/v1\/meta\/detail\/(.+)$/
 const META_LIST_PATH = /^\/v1\/meta\/list\/([^/]+)\/(.+)$/
@@ -89,6 +96,34 @@ export function serializeDetail(detail, source = undefined) {
   }
 }
 
+function within(promise, ms) {
+  if (!Number.isFinite(ms)) return Promise.resolve(promise).catch(() => null)
+  let timer
+  return Promise.race([
+    Promise.resolve(promise).catch(() => null),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, ms, null)
+    })
+  ]).finally(() => clearTimeout(timer))
+}
+
+// P2P bytes for an IMDb title's poster, backdrop, or logo, or null when the title has no P2P art or its bytes
+// do not arrive in time. `wait: true` drops the time budgets, for privacy modes that have no clearnet fallback.
+export async function legacyP2pArt(meta, kind, tt, { wait = false } = {}) {
+  if (!meta?.getCard || !meta.getArt || !IMDB_TT.test(tt)) return null
+  const cardWait = wait ? Infinity : P2P_CARD_WAIT_MS
+  const card = await within(meta.getCard(`imdb:${tt}`), cardWait)
+  let hash = card?.[`${kind}Hash`] || ''
+  if (kind === 'backdrop' && !hash && meta.getDetail) {
+    const detail = await within(meta.getDetail(`imdb:${tt}`), cardWait)
+    hash = detail?.backdropHash || ''
+  }
+  if (kind === 'backdrop' && !hash) hash = card?.posterHash || ''
+  if (!HEX64_LOWER.test(hash)) return null
+  const art = await within(meta.getArt(hash), wait ? Infinity : P2P_ART_WAIT_MS)
+  return art?.bytes?.byteLength ? { ...art, hash } : null
+}
+
 export function isClearnetMetaBlocked(state) {
   if (state?.node?.privateRouting) return true
   if (state?.node?.meta?.isP2pOnly) return Boolean(state.node.meta.isP2pOnly())
@@ -135,39 +170,22 @@ export async function handleLegacyArtRequest(req, res, url, state, cors) {
   const match = url.pathname.match(LEGACY_ART_PATH)
   if (!match) return false
   const [, kind, tt] = match
-  let card = null
-  try {
-    if (state.node?.meta?.getCard) card = await state.node.meta.getCard(`imdb:${tt}`)
-  } catch (err) {
-    void err
-    card = null
-  }
-  const hashes = {
-    poster: card?.posterHash || '',
-    backdrop: card?.backdropHash || '',
-    logo: card?.logoHash || ''
-  }
-  let hash = hashes[kind] || ''
-  if (kind === 'backdrop' && !hash && state.node?.meta?.getDetail) {
-    try {
-      const detail = await state.node.meta.getDetail(`imdb:${tt}`)
-      hash = detail?.backdropHash || ''
-    } catch (err) {
-      void err
-    }
-  }
-  if (kind === 'backdrop' && !hash) hash = card?.posterHash || ''
-  if (hash && HEX64_LOWER.test(hash)) {
-    res.writeHead(302, {
+  const clearnetBlocked = isClearnetMetaBlocked(state)
+  const p2pArt = await legacyP2pArt(state.node?.meta, kind, tt, { wait: clearnetBlocked })
+  if (p2pArt) {
+    res.writeHead(200, {
       ...cors,
-      location: `/v1/art/${hash}`,
-      'cache-control': 'public, max-age=86400'
+      'content-type': p2pArt.mime || 'image/webp',
+      'content-length': String(p2pArt.bytes.byteLength),
+      'cache-control': LEGACY_ART_CACHE_CONTROL,
+      'x-content-type-options': 'nosniff',
+      etag: `"${p2pArt.hash}"`
     })
-    res.end()
+    res.end(p2pArt.bytes)
     return true
   }
   const missingStatus = url.searchParams?.get('optional') === '1' ? 204 : 404
-  if (isClearnetMetaBlocked(state)) {
+  if (clearnetBlocked) {
     res.writeHead(missingStatus, cors)
     res.end()
     return true

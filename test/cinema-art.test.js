@@ -68,7 +68,8 @@ test('GET /v1/logo/:tt never falls back to posterHash when logo is absent', asyn
   assert.equal(res.headers.location, undefined)
 })
 
-test('GET /v1/logo/:tt redirects to /v1/art/:hash when P2P metadata card has logoHash', async () => {
+test('GET /v1/logo/:tt serves the P2P logo bytes when the metadata card has a logoHash', async () => {
+  const logoBytes = Buffer.from('logo-webp')
   const res = mockRes()
   const handled = await handleLegacyArtRequest(
     { method: 'GET' },
@@ -80,6 +81,9 @@ test('GET /v1/logo/:tt redirects to /v1/art/:hash when P2P metadata card has log
         meta: {
           async getCard () {
             return { id: 'imdb:tt0133093', posterHash: POSTER_HASH, logoHash: LOGO_HASH }
+          },
+          async getArt (hash) {
+            return hash === LOGO_HASH ? { bytes: logoBytes, mime: 'image/webp' } : null
           }
         }
       },
@@ -89,8 +93,9 @@ test('GET /v1/logo/:tt redirects to /v1/art/:hash when P2P metadata card has log
     {}
   )
   assert.equal(handled, true)
-  assert.equal(res.status, 302)
-  assert.equal(res.headers.location, `/v1/art/${LOGO_HASH}`)
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.etag, `"${LOGO_HASH}"`)
+  assert.deepEqual(res.body, logoBytes)
 })
 
 test('GET /v1/logo/:tt returns 404 when privateRouting or p2pOnlyMetadata blocks clearnet', async () => {

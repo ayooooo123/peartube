@@ -277,7 +277,12 @@ fun isP2PMediaTarget(
     return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "peartube.ipc"
 }
 
-/** Parses a local `/v1/art/<hex>`, `/v1/discover/thumb/<id>`, or `/v1/providers/<p>/thumb/<id>` URL into [ArtGetReq]. */
+private val LEGACY_ART_PATH = Regex("^/v1/(poster|backdrop|logo)/(tt\\d{5,10})$")
+
+/**
+ * Parses a local `/v1/art/<hex>`, `/v1/poster|backdrop|logo/<tt>`, `/v1/discover/thumb/<id>`, or
+ * `/v1/providers/<p>/thumb/<id>` URL into [ArtGetReq].
+ */
 fun parseIpcArtUrl(rawUrl: String): ArtGetReq? {
     val trimmed = rawUrl.trim()
     if (trimmed.isEmpty()) return null
@@ -294,6 +299,9 @@ fun parseIpcArtUrl(rawUrl: String): ArtGetReq? {
     if (path.startsWith("/v1/art/")) {
         val id = decodeUrlPart(path.removePrefix("/v1/art/"))
         return if (id.isNotEmpty()) ArtGetReq("p2p", id, "") else null
+    }
+    LEGACY_ART_PATH.matchEntire(path)?.let { m ->
+        return ArtGetReq(m.groupValues[1], m.groupValues[2], "")
     }
     if (path.startsWith("/v1/discover/thumb/")) {
         val id = decodeUrlPart(path.removePrefix("/v1/discover/thumb/"))

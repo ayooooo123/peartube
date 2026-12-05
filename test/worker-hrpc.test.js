@@ -95,6 +95,10 @@ test('protocol bridge auto-detects HRPC and serves all 8 commands including stre
     settings: { view: () => ({ replicate: false, cacheMaxGb: 4 }) },
     node: {
       meta: {
+        getCard: async (id) => ({
+          'imdb:tt0133093': { id, posterHash: artHex },
+          'imdb:tt0000002': { id, posterHash: 'd'.repeat(64) }
+        })[id] || null,
         getArt: async (id) => (id === artHex ? { mime: 'image/webp', bytes: artBytes } : null)
       }
     },
@@ -190,6 +194,14 @@ test('protocol bridge auto-detects HRPC and serves all 8 commands including stre
   assert.equal(art.found, true)
   assert.equal(art.mime, 'image/webp')
   assert.ok(b4a.equals(art.bytes, artBytes))
+
+  // 6b. artGet by IMDb title: P2P bytes when reachable; a miss (bytes not reachable) tells the app to use clearnet.
+  const titleArt = await client.artGet({ kind: 'poster', id: 'tt0133093', provider: '' })
+  assert.equal(titleArt.found, true)
+  assert.equal(titleArt.etag, `"${artHex}"`)
+  assert.ok(b4a.equals(titleArt.bytes, artBytes))
+  const missingTitleArt = await client.artGet({ kind: 'poster', id: 'tt0000002', provider: '' })
+  assert.equal(missingTitleArt.found, false)
 
   // 7. controlStream (search.sources)
   const searchStream = client.controlStream({

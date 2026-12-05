@@ -177,8 +177,9 @@ class MetaAndThumbHashTest {
         assertEquals(listOf("Action", "Sci-Fi"), card.genres)
         assertEquals(136, card.runtimeMin)
         assertEquals(specThumbHashBase64, card.thumbHash)
-        assertEquals("/v1/art/${"4".repeat(64)}", card.posterUrl)
-        assertEquals("/v1/art/${"5".repeat(64)}", card.backdropUrl)
+        // IMDb titles load art through /v1/<kind>/<tt>, which falls back to clearnet when P2P bytes are missing.
+        assertEquals("/v1/poster/tt0133093", card.posterUrl)
+        assertEquals("/v1/backdrop/tt0133093", card.backdropUrl)
         assertEquals(1735689600123L, card.updatedAt)
         assertEquals("a".repeat(64), card.source)
 
@@ -220,6 +221,14 @@ class MetaAndThumbHashTest {
         assertEquals(1, detail.items[0].season)
         assertEquals(1, detail.items[0].number)
         assertEquals(58, detail.items[0].runtimeMin)
+        assertEquals("/v1/backdrop/tt0903747", detail.backdropUrl)
+
+        // A raw HRPC card (hashes only) gets the same title routes; non-IMDb records keep /v1/art/<hash>.
+        val rawCard = MetaCard.from(JSONObject().put("id", "imdb:tt0133093").put("posterHash", "4".repeat(64)))
+        assertEquals("/v1/poster/tt0133093", rawCard.posterUrl)
+        assertNull(rawCard.backdropUrl)
+        val album = MetaCard.from(JSONObject().put("id", "mb:album-1").put("posterHash", "6".repeat(64)))
+        assertEquals("/v1/art/${"6".repeat(64)}", album.posterUrl)
         assertEquals("1396", detail.externalIds["tmdb"])
         assertEquals("81189", detail.externalIds["tvdb"])
 
@@ -256,7 +265,7 @@ class MetaAndThumbHashTest {
         assertEquals("imdb:tt0133093", hit.id)
         assertEquals(980, hit.score)
         assertEquals(specThumbHashBase64, hit.thumbHash)
-        assertEquals("/v1/art/${"4".repeat(64)}", hit.posterUrl)
+        assertEquals("/v1/poster/tt0133093", hit.posterUrl)
 
         val sourcesJson = JSONObject()
             .put(
@@ -408,17 +417,19 @@ class MetaAndThumbHashTest {
             assertEquals(listOf("Action", "Sci-Fi"), meta.genres)
             assertEquals(listOf("Keanu Reeves", "Carrie-Anne Moss"), meta.cast)
             assertEquals("A hacker learns the truth about reality.", meta.description)
-            assertEquals("$baseUrl/v1/art/$posterHash", meta.posterUrl)
-            assertEquals("$baseUrl/v1/art/$backdropHash", meta.backdropUrl)
+            assertEquals("$baseUrl/v1/poster/tt0133093", meta.posterUrl)
+            assertEquals("$baseUrl/v1/backdrop/tt0133093", meta.backdropUrl)
             assertEquals("Chapter 1", meta.episodes[1 to 1]?.name)
             assertEquals(specThumbHashBase64, ThumbHash.thumbHashFor("imdb:tt0133093"))
             assertTrue(ExternalImageCache.isAllowedUrl("$baseUrl/v1/art/$posterHash"))
+            assertTrue(ExternalImageCache.isAllowedUrl("$baseUrl/v1/poster/tt0133093"))
+            assertTrue(ExternalImageCache.isAllowedUrl("$baseUrl/v1/logo/tt0133093"))
 
             // 2. P2P cinema discover hit
             val cinema = ExternalDiscoveryApi.discoverCinema("Popular")
             assertEquals(1, cinema.movies.size)
             assertEquals("The Matrix", cinema.movies[0].title)
-            assertEquals("$baseUrl/v1/art/$posterHash", cinema.movies[0].posterUrl)
+            assertEquals("$baseUrl/v1/poster/tt0133093", cinema.movies[0].posterUrl)
 
             // 3. P2P music discover & search in fail-closed mode
             val music = ExternalDiscoveryApi.discoverMusic("featured")

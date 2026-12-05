@@ -104,6 +104,9 @@ test(
     assert.equal(card.source, 'local-cache')
     assert.equal(card.posterUrl, `/v1/art/${posterReply.posterHash}`)
     assert.equal(card.backdropUrl, `/v1/art/${backdropReply.backdropHash}`)
+    const posterRes = await fetch(`${base}/v1/poster/tt0133093`, { redirect: 'manual' })
+    assert.equal(posterRes.status, 200)
+    assert.deepEqual(b4a.from(await posterRes.arrayBuffer()), VALID_PNG)
 
     const artRes = await fetch(`${base}/v1/art/${posterReply.posterHash}`)
     assert.equal(artRes.status, 200)

@@ -2,6 +2,7 @@
 // worklet HRPC (`worklet/hrpc-server.js`) and HTTP (`src/http.js`).
 import b4a from 'b4a'
 import { HEX64 } from './protocol.js'
+import { isClearnetMetaBlocked, legacyP2pArt } from './meta-http.js'
 
 function requireFeature(obj, label) {
   if (!obj) throw new Error(`${label} unavailable on this peer`)
@@ -331,6 +332,20 @@ export function createPeerCommands(getState, opts = {}) {
         found: true,
         mime: art.mime || 'image/webp',
         etag: `"${hex}"`,
+        bytes: art.bytes
+      }
+    }
+
+    // A title's art by IMDb id. A miss tells the app to load the clearnet copy, unless privacy modes block it.
+    if (kind === 'poster' || kind === 'backdrop' || kind === 'logo') {
+      const art = await legacyP2pArt(st.node?.meta, kind, String(id), {
+        wait: isClearnetMetaBlocked(st)
+      })
+      if (!art) return empty
+      return {
+        found: true,
+        mime: art.mime || 'image/webp',
+        etag: `"${art.hash}"`,
         bytes: art.bytes
       }
     }

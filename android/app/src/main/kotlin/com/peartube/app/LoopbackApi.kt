@@ -1022,6 +1022,21 @@ data class DiscoverUnfollowResponse(
     val creators: List<DiscoverCreator> = emptyList(),
 )
 
+private val IMDB_META_ID = Regex("^imdb:(tt\\d{5,10})$")
+
+/**
+ * App-side art path for a metadata record. An IMDb title's art goes through `/v1/<kind>/<tt>`: the engine serves
+ * the P2P bytes there when it can get them and falls back to clearnet otherwise. A bare `/v1/art/<hash>` link
+ * has no fallback, so the poster stays blank when the peers that seed the bytes are offline. Other records keep
+ * the engine's URL, or `/v1/art/<hash>` when the JSON carries only the hash (HRPC `meta.card` replies are raw).
+ */
+internal fun metaArtPath(id: String, kind: String, hash: String, engineUrl: String): String? {
+    val tt = IMDB_META_ID.matchEntire(id)?.groupValues?.get(1)
+    if (tt != null && hash.length == 64) return "/v1/$kind/$tt"
+    if (engineUrl.isNotBlank()) return engineUrl
+    return if (hash.length == 64) "/v1/art/$hash" else null
+}
+
 data class MetaCard(
     val id: String,
     val kind: String = "",
@@ -1041,16 +1056,13 @@ data class MetaCard(
 ) {
     companion object {
         fun from(json: JSONObject): MetaCard {
+            val id = optCleanString(json, "id")
             val posterHash = optCleanString(json, "posterHash")
             val backdropHash = optCleanString(json, "backdropHash")
-            val posterUrl = optCleanString(json, "posterUrl").ifBlank {
-                if (posterHash.length == 64) "/v1/art/$posterHash" else ""
-            }.takeIf { it.isNotEmpty() }
-            val backdropUrl = optCleanString(json, "backdropUrl").ifBlank {
-                if (backdropHash.length == 64) "/v1/art/$backdropHash" else ""
-            }.takeIf { it.isNotEmpty() }
+            val posterUrl = metaArtPath(id, "poster", posterHash, optCleanString(json, "posterUrl"))
+            val backdropUrl = metaArtPath(id, "backdrop", backdropHash, optCleanString(json, "backdropUrl"))
             return MetaCard(
-                id = optCleanString(json, "id"),
+                id = id,
                 kind = optCleanString(json, "kind").lowercase(Locale.ROOT),
                 title = optCleanString(json, "title"),
                 subtitle = optCleanString(json, "subtitle"),
@@ -1104,9 +1116,7 @@ data class MetaDetail(
     companion object {
         fun from(json: JSONObject): MetaDetail {
             val backdropHash = optCleanString(json, "backdropHash")
-            val backdropUrl = optCleanString(json, "backdropUrl").ifBlank {
-                if (backdropHash.length == 64) "/v1/art/$backdropHash" else ""
-            }.takeIf { it.isNotEmpty() }
+            val backdropUrl = metaArtPath(optCleanString(json, "id"), "backdrop", backdropHash, optCleanString(json, "backdropUrl"))
             val itemsArr = json.optJSONArray("items")
             val items = if (itemsArr == null) emptyList() else (0 until itemsArr.length()).mapNotNull {
                 itemsArr.optJSONObject(it)?.let(MetaDetailItem::from)
@@ -1191,9 +1201,7 @@ data class MetaSearchHit(
     companion object {
         fun from(json: JSONObject): MetaSearchHit {
             val posterHash = optCleanString(json, "posterHash")
-            val posterUrl = optCleanString(json, "posterUrl").ifBlank {
-                if (posterHash.length == 64) "/v1/art/$posterHash" else ""
-            }.takeIf { it.isNotEmpty() }
+            val posterUrl = metaArtPath(optCleanString(json, "id"), "poster", posterHash, optCleanString(json, "posterUrl"))
             return MetaSearchHit(
                 id = optCleanString(json, "id"),
                 kind = optCleanString(json, "kind").lowercase(Locale.ROOT),

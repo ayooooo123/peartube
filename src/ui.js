@@ -3682,7 +3682,7 @@ async function openCatalogTitleSheet (item, opener) {
   let resolved = item
   if (imdb) {
     try {
-      const det = await api('/v1/catalog/title/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(item.type || 'movie'))
+      const det = await api('/v1/catalog/title/' + encodeURIComponent(imdb) + '?optional=1&type=' + encodeURIComponent(item.type || 'movie'))
       if (det && dlg.open && seq === catSheetSeq) {
         resolved = { ...item, ...det }
         paint(resolved)
@@ -8189,7 +8189,7 @@ function renderTitlePage (box, t) {
     ;(async () => {
       let target = baseTarget
       if (t.imdb) {
-        const det = await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?type=' + encodeURIComponent(mediaType)).catch(() => null)
+        const det = await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?optional=1&type=' + encodeURIComponent(mediaType)).catch(() => null)
         if (det) target = { ...baseTarget, ...det, type: mediaType }
       }
       const sim = await loadSimilarTitles(target).catch(() => [])
@@ -10464,7 +10464,7 @@ async function searchExternalCatalog (words) {
     const [m, s, detail] = await Promise.all([
       api('/v1/catalog/browse?type=movie&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
       api('/v1/catalog/browse?type=series&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
-      parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId)).catch(() => null) : Promise.resolve(null)
+      parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId) + '?optional=1').catch(() => null) : Promise.resolve(null)
     ])
     const items = [...(m.items || []).slice(0, 6), ...(s.items || []).slice(0, 6)]
     if (detail && detail.imdbId && !items.some(i => i.imdbId === detail.imdbId)) {

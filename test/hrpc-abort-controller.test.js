@@ -3,7 +3,7 @@ import test from 'node:test'
 import b4a from 'b4a'
 import { Duplex } from 'streamx'
 import HRPC from '../spec/ipc-hrpc/index.js'
-import { attachHrpcServer } from '../worklet/hrpc-server.js'
+import * as hrpcServer from '../worklet/hrpc-server.js'
 
 function createLinkedStreams() {
   let a = null
@@ -32,15 +32,33 @@ function createLinkedStreams() {
 }
 
 test('HRPC controlStream and mediaRead work without global AbortController (Bare/QuickJS-NG)', async () => {
+  assert.equal(
+    typeof hrpcServer.createAbortController,
+    'function',
+    'worklet/hrpc-server.js must export createAbortController fallback for Bare/QuickJS-NG'
+  )
+
   const savedAbortController = globalThis.AbortController
   globalThis.AbortController = undefined
 
   try {
+    const fallbackAc = hrpcServer.createAbortController()
+    let fired = 0
+    const onOnce = () => {
+      fired += 1
+    }
+    fallbackAc.signal.addEventListener('abort', onOnce, { once: true })
+    assert.equal(fallbackAc.signal.aborted, false)
+    fallbackAc.abort()
+    fallbackAc.abort()
+    assert.equal(fallbackAc.signal.aborted, true)
+    assert.equal(fired, 1)
+
     const [clientPipe, serverPipe] = createLinkedStreams()
     let seenControlSignal = null
     let seenMediaSignal = null
 
-    attachHrpcServer(serverPipe, {
+    hrpcServer.attachHrpcServer(serverPipe, {
       workerMethods: {},
       getPeerCommands: () => ({
         has: () => true,

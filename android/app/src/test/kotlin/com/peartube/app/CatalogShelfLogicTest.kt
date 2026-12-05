@@ -270,15 +270,18 @@ class CatalogShelfLogicTest {
         assertEquals("movie", allSpecs[0].type)
         assertEquals("imdbRating", allSpecs[0].list)
         assertEquals("Sci-Fi", allSpecs[0].genre)
+        assertEquals("tt1160419", allSpecs[0].seedImdb)
 
         assertEquals("byw_tt3230854", allSpecs[1].id)
         assertEquals("Because you watched The Expanse", allSpecs[1].title)
         assertEquals("series", allSpecs[1].type)
         assertEquals("Sci-Fi", allSpecs[1].genre)
+        assertEquals("tt3230854", allSpecs[1].seedImdb)
 
         assertEquals("byw_tt1392214", allSpecs[2].id)
         assertEquals("Because you watched Prisoners", allSpecs[2].title)
         assertEquals("Thriller", allSpecs[2].genre)
+        assertEquals("tt1392214", allSpecs[2].seedImdb)
 
         val movieSpecs = BecauseYouWatchedLogic.buildSpecs(recent, typeFilter = "movie", maxShelves = 3)
         assertEquals(listOf("byw_tt1160419", "byw_tt1392214", "byw_tt2278388"), movieSpecs.map { it.id })

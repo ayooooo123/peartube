@@ -8,13 +8,15 @@ struct CatalogShelfSpec: Identifiable, Hashable {
     let type: String
     let list: String
     let genre: String
+    let seedImdb: String
 
-    init(id: String, title: String, type: String, list: String = "top", genre: String = "") {
+    init(id: String, title: String, type: String, list: String = "top", genre: String = "", seedImdb: String = "") {
         self.id = id
         self.title = title
         self.type = type
         self.list = list
         self.genre = genre
+        self.seedImdb = seedImdb
     }
 }
 
@@ -24,10 +26,35 @@ struct CatalogShelf: Identifiable, Hashable {
     let type: String
     let list: String
     let genre: String
+    var seedImdb: String = ""
     var items: [CatalogItem]
     var loadingMore: Bool = false
     var hasMore: Bool = true
     var nextSkip: Int = 0
+
+    init(
+        id: String,
+        title: String,
+        type: String,
+        list: String,
+        genre: String,
+        items: [CatalogItem],
+        loadingMore: Bool = false,
+        hasMore: Bool = true,
+        nextSkip: Int = 0,
+        seedImdb: String = ""
+    ) {
+        self.id = id
+        self.title = title
+        self.type = type
+        self.list = list
+        self.genre = genre
+        self.seedImdb = seedImdb
+        self.items = items
+        self.loadingMore = loadingMore
+        self.hasMore = hasMore
+        self.nextSkip = nextSkip
+    }
 }
 
 // MARK: - Deterministic Session PRNG (FNV-1a 64-bit + SplitMix64)
@@ -547,7 +574,8 @@ enum BecauseYouWatchedLogic {
                     title: "Because you watched \(cleanTitle)",
                     type: type,
                     list: "top",
-                    genre: genre
+                    genre: genre,
+                    seedImdb: imdb
                 )
             )
         }

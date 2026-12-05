@@ -1205,6 +1205,48 @@ impl ApiClient {
         serde_json::from_value(val).map_err(|e| format!("Parse catalog browse reply: {e}"))
     }
 
+    pub fn catalog_similar_path(
+        imdb_id: &str,
+        media_type: Option<&str>,
+        skip: u32,
+        limit: u32,
+    ) -> String {
+        let clean = imdb_id.trim().trim_start_matches("imdb:");
+        let enc = percent_encode_component(clean);
+        let mut params: Vec<String> = Vec::new();
+        if let Some(t) = media_type.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = if t.eq_ignore_ascii_case("series") {
+                "series"
+            } else {
+                "movie"
+            };
+            params.push(format!("type={norm}"));
+        }
+        if skip > 0 {
+            params.push(format!("skip={skip}"));
+        }
+        if limit > 0 && limit != 24 {
+            params.push(format!("limit={limit}"));
+        }
+        if params.is_empty() {
+            format!("/v1/catalog/similar/{enc}")
+        } else {
+            format!("/v1/catalog/similar/{enc}?{}", params.join("&"))
+        }
+    }
+
+    pub fn catalog_similar(
+        &self,
+        imdb_id: &str,
+        media_type: Option<&str>,
+        skip: u32,
+        limit: u32,
+    ) -> Result<CatalogBrowseResult, String> {
+        let path = Self::catalog_similar_path(imdb_id, media_type, skip, limit);
+        let val = self.get_with_timeout(&path, LONG_TIMEOUT)?;
+        serde_json::from_value(val).map_err(|e| format!("Parse catalog similar reply: {e}"))
+    }
+
     pub fn catalog_title(
         &self,
         imdb_id: &str,
@@ -1389,6 +1431,14 @@ mod tests {
         assert_eq!(
             ApiClient::catalog_browse_path("series", "top", Some("Sci-Fi"), Some("dune"), 20),
             "/v1/catalog/browse?type=series&list=top&genre=Sci-Fi&q=dune&skip=20"
+        );
+        assert_eq!(
+            ApiClient::catalog_similar_path("imdb:tt0103359", Some("series"), 0, 24),
+            "/v1/catalog/similar/tt0103359?type=series"
+        );
+        assert_eq!(
+            ApiClient::catalog_similar_path("tt0103359", Some("series"), 24, 24),
+            "/v1/catalog/similar/tt0103359?type=series&skip=24"
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");

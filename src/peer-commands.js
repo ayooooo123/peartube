@@ -202,6 +202,12 @@ function buildHandlers(getState, { ensureHttpBridge = null } = {}) {
       }),
     'catalog.title': async ({ id, type = '' } = {}) =>
       requireFeature(S().external, 'Catalog').titleDetail(id, { type }),
+    'catalog.similar': async ({ id, type = '', skip = 0, limit = 24 } = {}) =>
+      requireFeature(S().external, 'Catalog').similarCatalog(id, {
+        type,
+        skip: Number(skip) || 0,
+        limit: Number(limit) || 24
+      }),
 
     // P2P Metadata
     'meta.sources.list': async () => {

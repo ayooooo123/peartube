@@ -51,6 +51,7 @@ export function createExternalStreaming({
   const catalog = createCatalogService({
     getNode,
     getCinemetaUrl,
+    getTmdbApiKey: () => store.get().tmdbApiKey || '',
     isClearnetBlocked: isClearnetMetaBlocked,
     allowPrivate: allowPrivateUrls
   })
@@ -537,6 +538,7 @@ export function createExternalStreaming({
     proxyStream,
     close,
     browseCatalog: (opts) => catalog.browse(opts),
-    titleDetail: (id, opts) => catalog.titleDetail(id, opts)
+    titleDetail: (id, opts) => catalog.titleDetail(id, opts),
+    similarCatalog: (id, opts) => catalog.similar(id, opts)
   }
 }

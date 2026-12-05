@@ -597,6 +597,14 @@ export function createApi(state) {
           type: url.searchParams.get('type') || ''
         })
       }
+      const similarMatch = path.match(/^\/v1\/catalog\/similar\/([^/]+)$/)
+      if (similarMatch && req.method === 'GET') {
+        return state.external.similarCatalog(decodeURIComponent(similarMatch[1]), {
+          type: url.searchParams.get('type') || '',
+          skip: Number(url.searchParams.get('skip')) || 0,
+          limit: Number(url.searchParams.get('limit')) || 24
+        })
+      }
     }
     if (req.method === 'POST' && path === '/v1/identify' && state.identify) {
       const { url: link } = await body(req)

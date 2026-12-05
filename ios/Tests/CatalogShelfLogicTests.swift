@@ -257,14 +257,17 @@ final class CatalogShelfLogicTests: XCTestCase {
         XCTAssertEqual(allSpecs[0].title, "Because you watched Arrival")
         XCTAssertEqual(allSpecs[0].type, "movie")
         XCTAssertEqual(allSpecs[0].genre, "Sci-Fi")
+        XCTAssertEqual(allSpecs[0].seedImdb, "tt2543164")
 
         XCTAssertEqual(allSpecs[1].title, "Because you watched Dune")
         XCTAssertEqual(allSpecs[1].type, "movie")
         XCTAssertEqual(allSpecs[1].genre, "Adventure")
+        XCTAssertEqual(allSpecs[1].seedImdb, "tt1160419")
 
         XCTAssertEqual(allSpecs[2].title, "Because you watched Dark")
         XCTAssertEqual(allSpecs[2].type, "series")
         XCTAssertEqual(allSpecs[2].genre, "Sci-Fi")
+        XCTAssertEqual(allSpecs[2].seedImdb, "tt5753856")
 
         // Type filter returns only series shelves.
         let seriesSpecs = BecauseYouWatchedLogic.buildSpecs(recent: recent, typeFilter: "series", maxShelves: 3)

@@ -56,6 +56,7 @@ import com.peartube.app.browseCatalog
 import com.peartube.app.buildRelatedDiscoverQueueItems
 import com.peartube.app.findIn
 import com.peartube.app.getCatalogTitle
+import com.peartube.app.getSimilarCatalog
 import com.peartube.app.getExternalConfig
 import com.peartube.app.normalizeDiscoverUrlKey
 import com.peartube.app.player.NativePlayer
@@ -3102,37 +3103,46 @@ class TvModel(
         similarTitlesJob?.cancel()
         similarTitlesJob = scope.launch {
             try {
-                val specs = SimilarTitlesLogic.buildQuerySpecs(normType, detail.genres)
-                val candidates = coroutineScope {
-                    specs.map { spec ->
-                        async {
-                            val cachedPage = synchronized(detailCacheLock) { similarBrowseCache[spec] }
-                            if (cachedPage != null) {
-                                cachedPage
-                            } else {
-                                val items = loopbackApi.browseCatalog(
-                                    type = spec.type,
-                                    list = spec.list,
-                                    genre = spec.genre,
-                                ).getOrNull()?.items.orEmpty()
-                                if (items.isNotEmpty()) {
-                                    synchronized(detailCacheLock) { similarBrowseCache[spec] = items }
+                val engineItems = loopbackApi.getSimilarCatalog(
+                    imdbId = cleanImdb,
+                    type = normType,
+                    limit = 18,
+                ).getOrNull()?.items.orEmpty()
+                val ranked = if (engineItems.isNotEmpty()) {
+                    engineItems
+                } else {
+                    val specs = SimilarTitlesLogic.buildQuerySpecs(normType, detail.genres)
+                    val candidates = coroutineScope {
+                        specs.map { spec ->
+                            async {
+                                val cachedPage = synchronized(detailCacheLock) { similarBrowseCache[spec] }
+                                if (cachedPage != null) {
+                                    cachedPage
+                                } else {
+                                    val items = loopbackApi.browseCatalog(
+                                        type = spec.type,
+                                        list = spec.list,
+                                        genre = spec.genre,
+                                    ).getOrNull()?.items.orEmpty()
+                                    if (items.isNotEmpty()) {
+                                        synchronized(detailCacheLock) { similarBrowseCache[spec] = items }
+                                    }
+                                    items
                                 }
-                                items
                             }
-                        }
-                    }.flatMap { it.await() }
-                }
-                val ranked = withContext(Dispatchers.Default) {
-                    SimilarTitlesLogic.rankSimilar(
-                        targetImdbId = cleanImdb,
-                        targetTitle = detail.title,
-                        targetType = normType,
-                        targetGenres = detail.genres,
-                        targetYear = detail.year,
-                        candidates = candidates,
-                        sessionSeed = sessionShuffleSeed,
-                    )
+                        }.flatMap { it.await() }
+                    }
+                    withContext(Dispatchers.Default) {
+                        SimilarTitlesLogic.rankSimilar(
+                            targetImdbId = cleanImdb,
+                            targetTitle = detail.title,
+                            targetType = normType,
+                            targetGenres = detail.genres,
+                            targetYear = detail.year,
+                            candidates = candidates,
+                            sessionSeed = sessionShuffleSeed,
+                        )
+                    }
                 }
                 if (ranked.isNotEmpty()) {
                     synchronized(detailCacheLock) {

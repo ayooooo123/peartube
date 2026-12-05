@@ -1858,6 +1858,34 @@ extension LoopbackApi {
         return try await getJSON("v1/catalog/browse", queryItems: queryItems, timeout: 20)
     }
 
+    func similarCatalog(
+        imdbId: String,
+        type: String? = nil,
+        skip: Int = 0,
+        limit: Int = 24
+    ) async throws -> CatalogBrowseResult {
+        let clean = imdbId
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "imdb:", with: "", options: [.anchored, .caseInsensitive])
+            .split(separator: ":")
+            .first
+            .map(String.init) ?? ""
+        let unreserved = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encoded = clean.addingPercentEncoding(withAllowedCharacters: unreserved) ?? clean
+        var queryItems: [URLQueryItem] = []
+        if let type, !type.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let norm = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series" ? "series" : "movie"
+            queryItems.append(URLQueryItem(name: "type", value: norm))
+        }
+        if skip > 0 {
+            queryItems.append(URLQueryItem(name: "skip", value: String(skip)))
+        }
+        if limit > 0 && limit != 24 {
+            queryItems.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        return try await getJSON("v1/catalog/similar", queryItems: queryItems, percentEncodedTail: encoded, timeout: 20)
+    }
+
     func catalogTitleDetail(imdbId: String, type: String? = nil) async throws -> CatalogTitleDetail {
         let unreserved = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
         let encoded = imdbId.addingPercentEncoding(withAllowedCharacters: unreserved) ?? imdbId

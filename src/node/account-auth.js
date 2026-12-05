@@ -27,9 +27,8 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
       })) {
         try {
           session.broadcastLookup()
-        } catch (err) {
-          void err
-        }
+          // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
+        } catch {}
       }
       accountBee.update().catch(() => {})
     }

@@ -74,6 +74,7 @@ export const PAIR_CANDIDATE = {
   protocol: 'peartube/pair-candidate/v1',
   ops: [
     request('offer', 'pair-candidate-offer', 'pair-candidate-offer-ack'),
+    request('reveal', 'pair-candidate-reveal', 'pair-candidate-reveal-ack'),
     request('deliver', 'pair-candidate-deliver', 'pair-candidate-result'),
     event('result', 'pair-candidate-result')
   ]

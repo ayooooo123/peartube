@@ -973,14 +973,14 @@ const encoding35 = {
   preencode(state, m) {
     c.fixed16.preencode(state, m.sessionId)
     c.fixed32.preencode(state, m.ownerPub)
-    c.fixed32.preencode(state, m.nonceO)
+    c.fixed32.preencode(state, m.nonceOCommit)
     c.fixed32.preencode(state, m.mac)
     c.string.preencode(state, m.phoneName)
   },
   encode(state, m) {
     c.fixed16.encode(state, m.sessionId)
     c.fixed32.encode(state, m.ownerPub)
-    c.fixed32.encode(state, m.nonceO)
+    c.fixed32.encode(state, m.nonceOCommit)
     c.fixed32.encode(state, m.mac)
     c.string.encode(state, m.phoneName)
   },
@@ -994,7 +994,7 @@ const encoding35 = {
     return {
       sessionId: r0,
       ownerPub: r1,
-      nonceO: r2,
+      nonceOCommit: r2,
       mac: r3,
       phoneName: r4
     }
@@ -1032,8 +1032,51 @@ const encoding36 = {
   }
 }
 
-// @peartube/pair-candidate-deliver
+// @peartube/pair-candidate-reveal
 const encoding37 = {
+  preencode(state, m) {
+    c.fixed16.preencode(state, m.sessionId)
+    c.fixed32.preencode(state, m.nonceO)
+  },
+  encode(state, m) {
+    c.fixed16.encode(state, m.sessionId)
+    c.fixed32.encode(state, m.nonceO)
+  },
+  decode(state) {
+    const r0 = c.fixed16.decode(state)
+    const r1 = c.fixed32.decode(state)
+
+    return {
+      sessionId: r0,
+      nonceO: r1
+    }
+  }
+}
+
+// @peartube/pair-candidate-reveal-ack
+const encoding38 = {
+  preencode(state, m) {
+    state.end++ // max flag is 1 so always one byte
+    c.string.preencode(state, m.error)
+  },
+  encode(state, m) {
+    const flags = (version >= 5 && m.ok) ? 1 : 0
+
+    c.uint.encode(state, flags)
+    c.string.encode(state, m.error)
+  },
+  decode(state) {
+    const flags = c.uint.decode(state)
+
+    return {
+      ok: (version >= 5 && (flags & 1) !== 0),
+      error: c.string.decode(state)
+    }
+  }
+}
+
+// @peartube/pair-candidate-deliver
+const encoding39 = {
   preencode(state, m) {
     c.fixed16.preencode(state, m.sessionId)
     c.fixed24.preencode(state, m.nonce)
@@ -1058,7 +1101,7 @@ const encoding37 = {
 }
 
 // @peartube/pair-candidate-result
-const encoding38 = {
+const encoding40 = {
   preencode(state, m) {
     state.end++ // max flag is 2 so always one byte
     c.string.preencode(state, m.reason)
@@ -1177,10 +1220,14 @@ function getEncoding(name) {
       return encoding35
     case '@peartube/pair-candidate-offer-ack':
       return encoding36
-    case '@peartube/pair-candidate-deliver':
+    case '@peartube/pair-candidate-reveal':
       return encoding37
-    case '@peartube/pair-candidate-result':
+    case '@peartube/pair-candidate-reveal-ack':
       return encoding38
+    case '@peartube/pair-candidate-deliver':
+      return encoding39
+    case '@peartube/pair-candidate-result':
+      return encoding40
     default:
       throw new Error('Encoder not found ' + name)
   }

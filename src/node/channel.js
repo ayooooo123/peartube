@@ -30,7 +30,7 @@ export async function createChannel(ctx) {
 
   let viewEpoch = 1
 
-  const isGuest = Boolean(guestOpt && !trackerOpt)
+  const isGuest = Boolean(guestOpt && !trackerOpt && ctx.identity.isGuest())
   let targetKey =
     String(trackerOpt || '')
       .trim()
@@ -176,9 +176,8 @@ export async function createChannel(ctx) {
     if (ctx.identity.isDirty()) {
       try {
         ctx.identity.saveIdentity()
-      } catch (err) {
-        void err
-      }
+        // ast-grep-ignore: js-no-empty-catch -- best-effort identity persistence at startup
+      } catch {}
     }
     if (!targetKey && channel.local.length === 0 && channel.bootstrap.writable) {
       await channel.append(
@@ -267,9 +266,8 @@ export async function createChannel(ctx) {
       })) {
         try {
           session.broadcastLookup()
-        } catch (err) {
-          void err
-        }
+          // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
+        } catch {}
       }
       await Promise.race([
         channel.update().catch(() => {}),
@@ -408,15 +406,13 @@ export async function createChannel(ctx) {
       for (const peer of session.peers) {
         try {
           session.announce(peer, hint)
-        } catch (err) {
-          void err
-        }
+          // ast-grep-ignore: js-no-empty-catch -- wakeup announce is best-effort
+        } catch {}
       }
       try {
         session.broadcastLookup()
-      } catch (err) {
-        void err
-      }
+        // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
+      } catch {}
     }
     ctx.update()
   }

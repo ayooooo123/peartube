@@ -208,7 +208,7 @@ struct('magnet-hits', [list('records', '@peartube/magnet-record')])
 struct('pair-candidate-offer', [
   req('sessionId', 'fixed16'),
   req('ownerPub', 'fixed32'),
-  req('nonceO', 'fixed32'),
+  req('nonceOCommit', 'fixed32'),
   req('mac', 'fixed32'),
   req('phoneName', 'string')
 ])
@@ -223,6 +223,10 @@ struct(
   ],
   { flagsPosition: 0 }
 )
+struct('pair-candidate-reveal', [req('sessionId', 'fixed16'), req('nonceO', 'fixed32')])
+struct('pair-candidate-reveal-ack', [req('ok', 'bool'), req('error', 'string')], {
+  flagsPosition: 0
+})
 struct('pair-candidate-deliver', [
   req('sessionId', 'fixed16'),
   req('nonce', 'fixed24'),

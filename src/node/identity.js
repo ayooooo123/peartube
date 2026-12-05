@@ -52,16 +52,15 @@ export function createIdentity({
   // Private 0600 identity/vault storage beside settings.json: holds ONLY the derived 32-byte masterSeed
   // and subscriber epoch passes, never the 12-word phrase and never in Corestore.
   const identityFile = join(storage, 'identity.json')
-  const vault = createVaultManager(storage)
+  let vault = createVaultManager(storage)
   const lockListeners = new Set()
   const unlockListeners = new Set()
 
   let savedIdentity = {}
   try {
     savedIdentity = JSON.parse(readFileSync(identityFile, 'utf8')) || {}
-  } catch (err) {
-    void err
-  }
+    // ast-grep-ignore: js-no-empty-catch -- missing or unreadable identity.json starts with an empty record
+  } catch {}
 
   const accessKeys = new Map()
   function loadAccessMap(obj) {
@@ -224,9 +223,8 @@ export function createIdentity({
     if (payload.mnemonic && currentSeedHex) {
       try {
         saveIdentity()
-      } catch (err) {
-        void err
-      }
+        // ast-grep-ignore: js-no-empty-catch -- best-effort migration of legacy vault payload on unlock
+      } catch {}
     }
     const rawPending = idVault ? vault.readSealedPending(idVault.sealKeyPair) : []
     const pending = rawPending.map(({ ts, record }) => ({ ts, record }))
@@ -234,9 +232,8 @@ export function createIdentity({
     for (const fn of unlockListeners) {
       try {
         fn({ idVault, pending: rawPending, clearSealedPending })
-      } catch (err) {
-        void err
-      }
+        // ast-grep-ignore: js-no-empty-catch -- listener errors must not block vault unlock
+      } catch {}
     }
     onUpdate?.()
     return { status: vault.status(), pending }
@@ -247,9 +244,8 @@ export function createIdentity({
     for (const fn of lockListeners) {
       try {
         fn()
-      } catch (err) {
-        void err
-      }
+        // ast-grep-ignore: js-no-empty-catch -- listener errors must not leave secret keys in RAM
+      } catch {}
     }
     if (idVault) {
       idVault.zeroize()
@@ -349,12 +345,16 @@ export function createIdentity({
     }
     const hadFile = existsSync(identityFile)
     const prevRawFile = hadFile ? readFileSync(identityFile) : null
+    const vaultFile = vault.vaultFile
+    const hadVaultFile = existsSync(vaultFile)
+    const prevVaultRaw = hadVaultFile ? readFileSync(vaultFile) : null
     const prevSeedBuf = currentSeedHex ? b4a.from(currentSeedHex, 'hex') : null
     const prevFounded = foundedKey
     let settled = false
     const cleanup = () => {
       if (prevSeedBuf) sodium.sodium_memzero(prevSeedBuf)
       if (prevRawFile) sodium.sodium_memzero(prevRawFile)
+      if (prevVaultRaw) sodium.sodium_memzero(prevVaultRaw)
     }
     return {
       commit() {
@@ -371,19 +371,35 @@ export function createIdentity({
             idVault = null
           }
           foundedKey = prevFounded
-          currentSeedHex = prevSeedBuf ? b4a.toString(prevSeedBuf, 'hex') : ''
-          idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
-          if (vault.isConfigured() && !vault.isLocked()) {
-            saveIdentity()
-          } else if (hadFile && prevRawFile) {
+          const lockedNow = vault.isLocked()
+          if (lockedNow) {
+            // Restore the encrypted vault.enc bytes on disk and reload the vault manager in locked state.
+            if (hadVaultFile && prevVaultRaw) {
+              writeFileSync(vaultFile + '.tmp', prevVaultRaw, { mode: 0o600 })
+              renameSync(vaultFile + '.tmp', vaultFile)
+            } else if (!hadVaultFile) {
+              try {
+                unlinkSync(vaultFile)
+                // ast-grep-ignore: js-no-empty-catch -- vault.enc may not exist if rolled back before setup
+              } catch {}
+            }
+            vault = createVaultManager(storage)
+            currentSeedHex = ''
+            idVault = null
+            accessKeys.clear()
+          } else {
+            currentSeedHex = prevSeedBuf ? b4a.toString(prevSeedBuf, 'hex') : ''
+            idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
+            if (vault.isConfigured()) saveIdentity()
+          }
+          if (hadFile && prevRawFile) {
             writeFileSync(identityFile + '.tmp', prevRawFile, { mode: 0o600 })
             renameSync(identityFile + '.tmp', identityFile)
           } else if (!hadFile) {
             try {
               unlinkSync(identityFile)
-            } catch (err) {
-              void err
-            }
+              // ast-grep-ignore: js-no-empty-catch -- identity.json may not exist if rolled back before write
+            } catch {}
           }
           dirty = false
           onUpdate?.()

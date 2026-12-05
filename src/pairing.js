@@ -168,9 +168,7 @@ export function createPairCandidateInvite({
     candidateSecret: sec,
     sessionIdHex: b4a.toString(sid, 'hex'),
     qrPayload,
-    uri: qrPayload,
-    shortCode: code,
-    code
+    shortCode: code
   }
 }
 
@@ -280,9 +278,16 @@ export function computePairRequestMac(
   return hmacSha256(inviteAuthKey, msg)
 }
 
+export function computePairNonceCommit(nonceO) {
+  if (!nonceO || nonceO.byteLength !== 32) {
+    throw new Error('Pairing nonce must be 32 bytes')
+  }
+  return sha256('peartube:pair-commit:cand:v1:', nonceO)
+}
+
 export function computePairCandidateOfferMac(
   inviteAuthKey,
-  { sessionId, ownerPub, candidatePub, nonceO, phoneName = '' }
+  { sessionId, ownerPub, candidatePub, nonceOCommit, phoneName = '' }
 ) {
   const name = cleanName(phoneName, 'PearTube Phone')
   const msg = b4a.concat([
@@ -290,7 +295,7 @@ export function computePairCandidateOfferMac(
     sessionId,
     ownerPub,
     candidatePub,
-    nonceO,
+    nonceOCommit,
     b4a.from(name)
   ])
   return hmacSha256(inviteAuthKey, msg)
@@ -298,7 +303,7 @@ export function computePairCandidateOfferMac(
 
 export function computePairCandidateAckMac(
   inviteAuthKey,
-  { sessionId, candidatePub, ownerPub, nonceO, nonceC, deviceName = '' }
+  { sessionId, candidatePub, ownerPub, nonceOCommit, nonceC, deviceName = '' }
 ) {
   const name = cleanName(deviceName, 'PearTube TV')
   const msg = b4a.concat([
@@ -306,7 +311,7 @@ export function computePairCandidateAckMac(
     sessionId,
     candidatePub,
     ownerPub,
-    nonceO,
+    nonceOCommit,
     nonceC,
     b4a.from(name)
   ])
@@ -331,13 +336,6 @@ export function computePairSasCode(
     : sha256('peartube:pair-sas:v1:', inviteAuthKey, sessionId, candidatePub, peerPub, nonceC)
   const num = ((digest[0] << 24) | (digest[1] << 16) | (digest[2] << 8) | digest[3]) >>> 0
   return String(num % 10_000).padStart(4, '0')
-}
-
-export function computePairCandidateSasCode(
-  inviteAuthKey,
-  { sessionId, candidatePub, ownerPub, nonceC, nonceO }
-) {
-  return computePairSasCode(inviteAuthKey, { sessionId, candidatePub, ownerPub, nonceC, nonceO })
 }
 
 export function derivePairSessionKey(

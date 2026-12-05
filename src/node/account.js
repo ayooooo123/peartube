@@ -59,9 +59,8 @@ export async function createAccountSync(ctx) {
     for (const fn of changeListeners) {
       try {
         fn()
-      } catch (err) {
-        void err
-      }
+        // ast-grep-ignore: js-no-empty-catch -- listener errors must not disrupt account sync
+      } catch {}
     }
     ctx.update()
   }
@@ -208,7 +207,7 @@ export async function createAccountSync(ctx) {
       !hasLocal &&
       !joinOpt &&
       !join &&
-      !ctx.opts.guest &&
+      !ctx.identity.isGuest() &&
       !ctx.opts.tracker &&
       (!founded || founded === idVault.channelKey)
     const useFounder = Boolean(!canBlind && idVault && (isExistingFounder || isNewFounder))
@@ -277,15 +276,13 @@ export async function createAccountSync(ctx) {
         for (const peer of session.peers) {
           try {
             session.announce(peer, hint)
-          } catch (err) {
-            void err
-          }
+            // ast-grep-ignore: js-no-empty-catch -- wakeup announce is best-effort
+          } catch {}
         }
         try {
           session.broadcastLookup()
-        } catch (err) {
-          void err
-        }
+          // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
+        } catch {}
       }
     }
     notifyChange()

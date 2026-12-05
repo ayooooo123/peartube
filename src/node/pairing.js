@@ -40,9 +40,8 @@ export function createDevicePairing(
     for (const fn of eventListeners) {
       try {
         fn(lastEvent)
-      } catch (err) {
-        void err
-      }
+        // ast-grep-ignore: js-no-empty-catch -- listener errors must not disrupt pairing
+      } catch {}
     }
   }
 
@@ -51,9 +50,8 @@ export function createDevicePairing(
     for (const fn of changeListeners) {
       try {
         fn(snap)
-      } catch (err) {
-        void err
-      }
+        // ast-grep-ignore: js-no-empty-catch -- listener errors must not disrupt pairing
+      } catch {}
     }
     ctx.update()
   }
@@ -108,9 +106,8 @@ export function createDevicePairing(
     for (const unpair of unpairFns.values()) {
       try {
         unpair()
-      } catch (err) {
-        void err
-      }
+        // ast-grep-ignore: js-no-empty-catch -- connection may already be closed when ending pairing
+      } catch {}
     }
     unpairFns.clear()
     if (cur.pending) {
@@ -306,9 +303,9 @@ export function createDevicePairing(
     return status()
   }
 
-  async function approve(requestId, opts) {
+  async function approve(requestId) {
     if (!active?.pending && candDialer.hasAccepting()) {
-      return candDialer.approve(requestId, opts)
+      return candDialer.approve(requestId)
     }
     const cur = active
     const req = cur?.pending

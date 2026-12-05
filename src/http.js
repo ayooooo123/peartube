@@ -456,7 +456,10 @@ export function createApi(state) {
     }
     if (path === '/v1/pair' || path.startsWith('/v1/pair/')) {
       const n = requireNode(node)
-      const withQr = (st) => (st?.active && st.uri ? { ...st, qrSvg: qrSvg(st.uri) } : st)
+      const withQr = (st) => {
+        const target = st?.qrPayload || st?.uri
+        return st?.active && target ? { ...st, qrSvg: qrSvg(target) } : st
+      }
       if (req.method === 'GET' && path === '/v1/pair/status') return withQr(n.pairStatus())
       if (req.method === 'POST' && path === '/v1/pair/start') {
         const st = n.pairStart(await body(req))

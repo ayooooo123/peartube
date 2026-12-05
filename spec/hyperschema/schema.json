@@ -1040,7 +1040,7 @@
           "version": 5
         },
         {
-          "name": "nonceO",
+          "name": "nonceOCommit",
           "required": true,
           "type": "fixed32",
           "version": 5
@@ -1087,6 +1087,46 @@
           "name": "deviceName",
           "required": true,
           "type": "string",
+          "version": 5
+        },
+        {
+          "name": "error",
+          "required": true,
+          "type": "string",
+          "version": 5
+        }
+      ]
+    },
+    {
+      "name": "pair-candidate-reveal",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "sessionId",
+          "required": true,
+          "type": "fixed16",
+          "version": 5
+        },
+        {
+          "name": "nonceO",
+          "required": true,
+          "type": "fixed32",
+          "version": 5
+        }
+      ]
+    },
+    {
+      "name": "pair-candidate-reveal-ack",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": 0,
+      "fields": [
+        {
+          "name": "ok",
+          "required": false,
+          "type": "bool",
           "version": 5
         },
         {

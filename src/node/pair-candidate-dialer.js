@@ -1,6 +1,7 @@
 // Dialer (Phone owner) side of peartube/pair-candidate/v1:
-// Parses candidate QR (m=c) or 8-char short code, requires unlocked vault, sends authenticated `offer`,
-// verifies TV's response MAC, displays 4-digit SAS, and on Phone approval delivers encrypted owner vault.
+// Parses candidate QR (m=c) or 8-char short code, requires unlocked vault, runs commit-reveal
+// (`offer` with H(nonceO) -> verify TV `ack` -> `reveal` with nonceO -> 4-digit SAS), and on
+// explicit Phone approval delivers the encrypted owner vault.
 import b4a from 'b4a'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { PAIR_CANDIDATE } from '../../spec/protocols.js'
@@ -9,6 +10,7 @@ import { cleanName } from '../protocol.js'
 import {
   computePairCandidateAckMac,
   computePairCandidateOfferMac,
+  computePairNonceCommit,
   computePairSasCode,
   derivePairCandidateKeys,
   derivePairSessionKey,
@@ -32,15 +34,13 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     if (notifyPeerReason && cur.ctrl && !cur.ctrl.closed) {
       try {
         cur.ctrl.emit('result', { linked: false, reason: notifyPeerReason, rolledBack: false })
-      } catch (err) {
-        void err
-      }
+        // ast-grep-ignore: js-no-empty-catch -- control channel may already be closed
+      } catch {}
     }
     try {
       cur.ctrl?.close()
-    } catch (err) {
-      void err
-    }
+      // ast-grep-ignore: js-no-empty-catch -- control channel may already be closed
+    } catch {}
     ctx.net.leaveLanTopic('pair-cand:dial')
     if (cur.topicSess && !ctx.life.closing) cur.topicSess.destroy?.().catch(() => {})
     zeroizeBuf(cur.inviteSecret)
@@ -68,8 +68,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     code = '',
     phoneName = '',
     deviceName = '',
-    timeoutMs = 120_000,
-    autoApprove = false
+    timeoutMs = 120_000
   } = {}) {
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw lockedVaultError()
     const invite = parsePairCandidateInvite(uri || code)
@@ -77,12 +76,13 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     const cleanPhoneName = cleanName(phoneName || deviceName, 'PearTube Phone')
     if (accepting) cleanup(accepting, { notifyPeerReason: 'replaced' })
 
-    const topicSess = ctx.net.swarm.join(keys.pairTopic, { server: true, client: true })
+    const topicSess = ctx.net.swarm.join(keys.pairTopic, { server: false, client: true })
     ctx.net.joinLanTopic('pair-cand:dial', keys.pairTopic)
     const skipConns = new WeakSet()
     const deadline = Date.now() + timeoutMs
     const localPub = ctx.net.swarm.keyPair.publicKey
     let opened = null
+    let nonceO = null
     let kept = false
 
     const onRemoteResult = (res) => {
@@ -102,7 +102,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
 
     try {
       let ack = null
-      let nonceO = null
+      let nonceOCommit = null
       while (true) {
         opened = await openPairProtoChannel(ctx, {
           invite,
@@ -118,6 +118,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           timedOut: 'Timed out opening candidate pairing channel',
           unreachableMessage:
             'Could not reach the TV. Check the code and keep both devices online.',
+          topicOnly: !invite.peerKey,
           events: { result: onRemoteResult },
           onClose(closedConn) {
             if (accepting && accepting.conn === closedConn) {
@@ -136,11 +137,12 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         })
         const tvPub = opened.conn.remotePublicKey
         nonceO = randomBytes(32)
+        nonceOCommit = computePairNonceCommit(nonceO)
         const mac = computePairCandidateOfferMac(keys.inviteAuthKey, {
           sessionId: invite.sessionId,
           ownerPub: localPub,
           candidatePub: tvPub,
-          nonceO,
+          nonceOCommit,
           phoneName: cleanPhoneName
         })
         try {
@@ -149,7 +151,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
             {
               sessionId: invite.sessionId,
               ownerPub: localPub,
-              nonceO,
+              nonceOCommit,
               mac,
               phoneName: cleanPhoneName
             },
@@ -160,6 +162,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           opened.ch.close()
           opened = null
           zeroizeBuf(nonceO)
+          nonceO = null
           if (ctx.life.closing || Date.now() >= deadline || !isConnClosedErr(err, failedConn))
             throw err
           skipConns.add(failedConn)
@@ -174,6 +177,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           skipConns.add(opened.conn)
           opened = null
           zeroizeBuf(nonceO)
+          nonceO = null
           continue
         }
         break
@@ -188,12 +192,22 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         sessionId: invite.sessionId,
         candidatePub: tvPub,
         ownerPub: localPub,
-        nonceO,
+        nonceOCommit,
         nonceC: ack.nonceC,
         deviceName: ack.deviceName
       })
       if (!bufEqual(expectedAckMac, ack.mac)) {
         throw Object.assign(new Error('auth_failed'), { code: 'auth_failed' })
+      }
+
+      const revealAck = await opened.ch.call(
+        'reveal',
+        { sessionId: invite.sessionId, nonceO },
+        Math.max(1_000, deadline - Date.now())
+      )
+      if (!revealAck?.ok) {
+        const reason = revealAck?.error || 'reveal_failed'
+        throw Object.assign(new Error(reason), { code: reason })
       }
 
       const sasCode = computePairSasCode(keys.inviteAuthKey, {
@@ -240,7 +254,6 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
       })
       notify()
 
-      if (autoApprove) return await approve(requestId)
       return {
         mode: 'candidate',
         requestId,
@@ -255,13 +268,14 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         opened?.ch?.close()
         ctx.net.leaveLanTopic('pair-cand:dial')
         if (topicSess && !ctx.life.closing) topicSess.destroy?.().catch(() => {})
+        zeroizeBuf(nonceO)
         zeroizeBuf(invite.candidateSecret)
         zeroizeKeys(keys)
       }
     }
   }
 
-  async function approve(requestId = '', { overridePayload = null } = {}) {
+  async function approve(requestId = '') {
     const cur = accepting
     if (!cur || (requestId && cur.requestId !== requestId && cur.sessionIdHex !== requestId)) {
       throw new Error('No matching candidate pairing session waiting for approval')
@@ -288,13 +302,12 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     })
     let encrypted
     try {
-      const payload = overridePayload || {
+      encrypted = encryptPairPayload(sessionKey, {
         masterSeed: idVault.masterSeedHex(),
         channelKey: accountChannelKey,
         accountKey: idVault.accountKey || '',
         inviterName: cur.phoneName
-      }
-      encrypted = encryptPairPayload(sessionKey, payload)
+      })
     } finally {
       zeroizeBuf(sessionKey)
     }

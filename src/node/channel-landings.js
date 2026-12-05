@@ -1,4 +1,12 @@
-// Tracks fast-forward landed system/view cores per channel so relays can hand landings on.
+// Fast-forward lands only on views stamped by the channel owner (makeIsTrusted); every other writer's
+// nodes still go through apply here. A landing needs a connected peer that holds the owner's own
+// system and view cores: the owner itself, or a node that landed on them before. A landing leaves
+// those cores sparse here, so keep them whole and live: this node can then hand the landing on
+// when the owner is unreachable, and never stalls on a block only the owner holds.
+// Landings are held per channel. A channel that lands again on new keys closes its old cores. A sleeping
+// channel keeps its landed cores open only until they are whole, so this node can still hand the landing
+// on, then closes them; it reopens them when it wakes. An unfollowed channel has them purged.
+// `landedCores` is the flat view of open sessions the relay seeds from and the node closes wholesale.
 import b4a from 'b4a'
 
 export function createLandingTracker(ctx, { isWorklet = false } = {}) {

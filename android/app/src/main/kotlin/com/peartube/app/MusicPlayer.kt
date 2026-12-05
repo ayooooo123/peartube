@@ -318,16 +318,14 @@ object MusicQueue {
     fun toggleAutoplay(state: MusicState, nowMs: Long = System.currentTimeMillis()): MusicState =
         state.copy(autoplay = !state.autoplay, updatedAt = nowMs)
 
-    fun appendAutoplay(
-        state: MusicState,
+    private fun filterUniqueCandidates(
+        existingQueue: List<TrackItem>,
         candidates: List<TrackItem>,
-        nowMs: Long = System.currentTimeMillis(),
-    ): MusicState {
-        if (!state.hasQueue || candidates.isEmpty()) return state
-        val seenKeys = HashSet<String>(state.queue.size * 2)
-        val seenVideoIds = HashSet<String>(state.queue.size)
-        val seenSignatures = HashSet<String>(state.queue.size)
-        for (existing in state.queue) {
+    ): List<TrackItem> {
+        val seenKeys = HashSet<String>(existingQueue.size * 2)
+        val seenVideoIds = HashSet<String>(existingQueue.size)
+        val seenSignatures = HashSet<String>(existingQueue.size)
+        for (existing in existingQueue) {
             seenKeys.add(existing.key)
             if (existing.externalVideoId.isNotBlank()) seenVideoIds.add(existing.externalVideoId)
             val sig = "${fold(existing.artist)}|${fold(existing.title)}"
@@ -344,6 +342,16 @@ object MusicQueue {
             if (sig != "|") seenSignatures.add(sig)
             fresh.add(cand)
         }
+        return fresh
+    }
+
+    fun appendAutoplay(
+        state: MusicState,
+        candidates: List<TrackItem>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): MusicState {
+        if (!state.hasQueue || candidates.isEmpty()) return state
+        val fresh = filterUniqueCandidates(state.queue, candidates)
         if (fresh.isEmpty()) return state
         val base = state.queue.size
         val nextQueue = state.queue + fresh
@@ -351,6 +359,47 @@ object MusicQueue {
         return state.copy(
             queue = nextQueue,
             order = state.order + addedIndices,
+            updatedAt = nowMs,
+        )
+    }
+
+    /**
+     * Merges late-arriving Global Radio tracks (e.g. slower artist seeds or 1-hop related-artist
+     * discoveries) into Up Next after the first [preserveLeadingUpNext] upcoming tracks so the
+     * active track and immediate lookahead remain undisturbed while discoveries interleave smoothly.
+     */
+    fun mergeIntoUpNext(
+        state: MusicState,
+        candidates: List<TrackItem>,
+        preserveLeadingUpNext: Int = 2,
+        nowMs: Long = System.currentTimeMillis(),
+    ): MusicState {
+        if (!state.hasQueue || candidates.isEmpty()) return state
+        val fresh = filterUniqueCandidates(state.queue, candidates)
+        if (fresh.isEmpty()) return state
+
+        val base = state.queue.size
+        val nextQueue = state.queue + fresh
+        val addedIndices = (base until base + fresh.size).toList()
+
+        val headCount = (state.index + 1).coerceIn(0, state.order.size)
+        val head = state.order.subList(0, headCount)
+        val existingTail = state.order.subList(headCount, state.order.size)
+        val leadCount = preserveLeadingUpNext.coerceIn(0, existingTail.size)
+        val preservedLead = existingTail.subList(0, leadCount)
+        val remainingTail = existingTail.subList(leadCount, existingTail.size)
+
+        val interleaved = ArrayList<Int>(remainingTail.size + addedIndices.size)
+        var oldIdx = 0
+        var newIdx = 0
+        while (oldIdx < remainingTail.size || newIdx < addedIndices.size) {
+            if (newIdx < addedIndices.size) interleaved.add(addedIndices[newIdx++])
+            if (oldIdx < remainingTail.size) interleaved.add(remainingTail[oldIdx++])
+        }
+
+        return state.copy(
+            queue = nextQueue,
+            order = head + preservedLead + interleaved,
             updatedAt = nowMs,
         )
     }
@@ -736,6 +785,33 @@ internal fun isLoopbackStreamUrl(url: String): Boolean {
     return clean.startsWith("http://127.0.0.1:") || clean.startsWith("http://localhost:")
 }
 
+internal object ExternalStreamRetryPolicy {
+    const val TIMEOUT_FAIL_FAST_MS = 6_000L
+    const val MAX_INITIAL_START_AUTO_SKIPS = 1
+    const val MAX_TRANSITION_AUTO_SKIPS = 2
+    const val MAX_TRANSITION_TIMEOUT_AUTO_SKIPS = 1
+
+    fun shouldAutoSkip(
+        isExternalStream: Boolean,
+        autoSkipDepth: Int,
+        upNextCount: Int,
+        resolveElapsedMs: Long,
+        isInitialStart: Boolean,
+    ): Boolean {
+        if (!isExternalStream || upNextCount <= 0) return false
+        val isTimeout = resolveElapsedMs >= TIMEOUT_FAIL_FAST_MS
+        if (isInitialStart) {
+            // Fail fast on startup timeouts so outages surface immediately; allow 1 retry on fast rejection.
+            if (isTimeout) return false
+            return autoSkipDepth < MAX_INITIAL_START_AUTO_SKIPS
+        }
+        // Preserve endless-radio resilience on normal track transitions: allow 1 retry even on a
+        // transient slow resolve, and up to 2 retries on fast per-track rejections.
+        val maxSkips = if (isTimeout) MAX_TRANSITION_TIMEOUT_AUTO_SKIPS else MAX_TRANSITION_AUTO_SKIPS
+        return autoSkipDepth < maxSkips
+    }
+}
+
 /**
  * Manages AAudio-only playback via NativePlayer.openWithOptions (no video Surface needed),
  * 250 ms polling, auto-advance, lookahead prefetching of the next 3 tracks, and AtomicFile
@@ -845,8 +921,11 @@ class MusicPlayerController(
         val step = MusicQueue.playList(_state.value, items, startIndex, sourceLabel, shuffleOn)
         _state.value = step.state.copy(autoplayLoading = false)
         persist(step.state)
-        step.openTrack?.let { openAndPlay(it, seekMs = 0L) }
-        schedulePrefetchUpcoming()
+        if (step.openTrack != null) {
+            openAndPlay(step.openTrack, seekMs = 0L, isInitialStart = true)
+        } else {
+            schedulePrefetchUpcoming()
+        }
         maybeRefillAutoplay()
     }
 
@@ -1077,6 +1156,24 @@ class MusicPlayerController(
         persist(nextState)
         schedulePrefetchUpcoming()
         maybeRefillAutoplay()
+    }
+
+    /**
+     * Merges late-arriving radio tracks into Up Next only if the user is still listening to
+     * [expectedSourceLabel]. Safe to call from background discovery jobs.
+     */
+    fun mergeRadioTracksIntoUpNext(
+        tracks: List<TrackItem>,
+        expectedSourceLabel: String = GLOBAL_RADIO_SOURCE_LABEL,
+    ) {
+        if (tracks.isEmpty()) return
+        val cur = _state.value
+        if (!cur.hasQueue || cur.sourceLabel != expectedSourceLabel) return
+        val merged = MusicQueue.mergeIntoUpNext(cur, tracks)
+        if (merged == cur) return
+        _state.value = merged
+        persist(merged)
+        schedulePrefetchUpcoming()
     }
 
     /**
@@ -1320,6 +1417,9 @@ class MusicPlayerController(
     private fun schedulePrefetchUpcoming(count: Int = PREFETCH_LOOKAHEAD) {
         val cur = _state.value
         if (!cur.hasQueue) return
+        // Defer prefetch until the active track has finished opening so it never competes with
+        // Track 0 stream resolution or initial buffering on slow mobile links.
+        if (openJob?.isActive == true && openedKey != cur.currentTrack?.key) return
         val upcoming = MusicQueue.upcomingTracks(cur, count)
         val desiredPins = buildSet {
             cur.currentTrack?.takeIf { it.isExternalStream }?.let { add(AudioStreamCache.cacheKeyFor(it)) }
@@ -1377,7 +1477,12 @@ class MusicPlayerController(
         }
     }
 
-    private fun openAndPlay(track: TrackItem, seekMs: Long, autoSkipDepth: Int = 0) {
+    private fun openAndPlay(
+        track: TrackItem,
+        seekMs: Long,
+        autoSkipDepth: Int = 0,
+        isInitialStart: Boolean = false,
+    ) {
         openJob?.cancel()
         pollJob?.cancel()
         closeHandle()
@@ -1393,6 +1498,7 @@ class MusicPlayerController(
                 null
             }
             var ipcEntry: Entry? = null
+            var resolveElapsedMs = 0L
             val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
             val url = if (cachedLocalFile != null) {
                 withContext(Dispatchers.IO) {
@@ -1405,11 +1511,13 @@ class MusicPlayerController(
                         track.entry
                     } else {
                         // Lazy resolution for infinite radio tracks: resolve fresh playable audio right on open.
+                        val resolveStartMs = System.currentTimeMillis()
                         val fresh = if (track.externalVideoId.isNotBlank()) {
                             ExternalDiscoveryApi.resolveYouTubeAudioStream(track.externalVideoId)
                         } else {
                             ExternalDiscoveryApi.resolveFullSongStream(track.artist, track.title)
                         }
+                        resolveElapsedMs = (System.currentTimeMillis() - resolveStartMs).coerceAtLeast(0L)
                         if (fresh != null) {
                             val updatedEntry = track.entry.copy(streamUrl = fresh.streamUrl)
                             activeTrack = track.copy(
@@ -1442,12 +1550,24 @@ class MusicPlayerController(
                     ""
                 } else {
                     if (rawUrl.isBlank()) {
-                        if (activeTrack.isExternalStream && autoSkipDepth < 3 && _state.value.upNextCount > 0) {
+                        if (ExternalStreamRetryPolicy.shouldAutoSkip(
+                                isExternalStream = activeTrack.isExternalStream,
+                                autoSkipDepth = autoSkipDepth,
+                                upNextCount = _state.value.upNextCount,
+                                resolveElapsedMs = resolveElapsedMs,
+                                isInitialStart = isInitialStart,
+                            )
+                        ) {
                             val step = MusicQueue.next(_state.value, userTriggered = false)
                             _state.value = step.state
                             persist(step.state)
                             if (step.openTrack != null) {
-                                openAndPlay(step.openTrack, seekMs = 0L, autoSkipDepth = autoSkipDepth + 1)
+                                openAndPlay(
+                                    track = step.openTrack,
+                                    seekMs = 0L,
+                                    autoSkipDepth = autoSkipDepth + 1,
+                                    isInitialStart = isInitialStart,
+                                )
                                 return@launch
                             }
                         }

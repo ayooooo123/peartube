@@ -18,10 +18,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -33,7 +37,13 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
 
 enum class DiscoverTab(val label: String) {
     All("Everything"),
@@ -915,6 +925,23 @@ object ExternalImageCache {
 object ExternalDiscoveryApi {
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 7_000
+    internal const val RESOLVE_AUDIO_TIMEOUT_MS = 8_000L
+    private const val VISITOR_DATA_CONNECT_TIMEOUT_MS = 3_000
+    private const val VISITOR_DATA_READ_TIMEOUT_MS = 3_500
+    private const val AUDIO_PLAYER_CONNECT_TIMEOUT_MS = 4_000
+    private const val AUDIO_PLAYER_READ_TIMEOUT_MS = 4_500
+    private const val MAX_HTTP_THREADS = 64
+    private val httpExecutor = ThreadPoolExecutor(
+        MAX_HTTP_THREADS,
+        MAX_HTTP_THREADS,
+        60L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+    ) { runnable ->
+        Thread(runnable, "PearTubeDiscoverHttp").apply { isDaemon = true }
+    }.apply {
+        allowCoreThreadTimeOut(true)
+    }
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private const val YT_CONSENT_COOKIE = "CONSENT=YES+cb.20210328-17-p0.en+FX+417"
@@ -947,10 +974,11 @@ object ExternalDiscoveryApi {
     private val ytmArtistReleasesCache = ConcurrentHashMap<String, Pair<Long, List<YtmAlbumSummary>>>()
     private val ytmAlbumCache = ConcurrentHashMap<String, Pair<Long, YtmAlbumPage>>()
     private val VISITOR_DATA_RE = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"")
-    private val SW_VISITOR_DATA_RE = Regex("\"(Cgt[A-Za-z0-9_-]{10,})\"")
+    private val SW_VISITOR_DATA_RE = Regex("\"(Cg[A-Za-z0-9_%=-]{100,})\"")
     private val YT_THUMB_SIZE_RE = Regex("=w\\d+-h\\d+[^&\\s]*$")
     private val DURATION_MMSS_RE = Regex("^\\d{1,2}:\\d{2}(?::\\d{2})?$")
     @Volatile private var cachedVisitorData: Pair<Long, String>? = null
+    private val swVisitorDataInFlight = AtomicReference<CompletableDeferred<String>?>(null)
     @Volatile private var cachedFeaturedCreators: List<CreatorSuggestion>? = null
     @Volatile private var localApiBaseUrl: String? = null
     @Volatile private var failClosedMeta: Boolean = false
@@ -1469,7 +1497,10 @@ object ExternalDiscoveryApi {
         parsed
     }
 
-    suspend fun resolveYouTubeAudioStream(videoId: String): ResolvedAudioStream? = withContext(Dispatchers.IO) {
+    suspend fun resolveYouTubeAudioStream(
+        videoId: String,
+        totalTimeoutMs: Long = RESOLVE_AUDIO_TIMEOUT_MS,
+    ): ResolvedAudioStream? = withContext(Dispatchers.IO) {
         if (failClosedMeta) return@withContext null
         val cleanId = videoId.trim()
         if (cleanId.isEmpty()) return@withContext null
@@ -1477,83 +1508,110 @@ object ExternalDiscoveryApi {
         resolvedAudioCache[cleanId]?.let { (ts, cached) ->
             if (now - ts < RESOLVED_AUDIO_TTL_MS) return@withContext cached
         }
-        // Match ubit's primary client: VISIONOS 1.02 + watch-page VISITOR_DATA requires no GVS PO token
-        // so full-track Range requests succeed from start to tail without 403s past 1 MiB.
-        val visitorData = fetchYouTubeVisitorData(cleanId)
-        val visionClient = JSONObject()
-            .put("clientName", "VISIONOS")
-            .put("clientVersion", "1.02")
-            .put("hl", "en")
-            .put("gl", "US")
-            .put("userAgent", YT_VISIONOS_USER_AGENT)
-            .put("deviceMake", "Apple")
-            .put("deviceModel", "RealityDevice17,1")
-            .put("osName", "visionOS")
-            .put("osVersion", "26.5.23O471")
-            .apply {
-                if (visitorData.isNotEmpty()) put("visitorData", visitorData)
+        withTimeoutOrNull(totalTimeoutMs.coerceAtLeast(1L)) {
+            // Match ubit's primary client: VISIONOS 1.02 + VISITOR_DATA requires no GVS PO token
+            // so full-track Range requests succeed from start to tail without 403s past 1 MiB.
+            val visitorData = fetchYouTubeVisitorData(cleanId)
+            currentCoroutineContext().ensureActive()
+            val visionClient = JSONObject()
+                .put("clientName", "VISIONOS")
+                .put("clientVersion", "1.02")
+                .put("hl", "en")
+                .put("gl", "US")
+                .put("userAgent", YT_VISIONOS_USER_AGENT)
+                .put("deviceMake", "Apple")
+                .put("deviceModel", "RealityDevice17,1")
+                .put("osName", "visionOS")
+                .put("osVersion", "26.5.23O471")
+                .apply {
+                    if (visitorData.isNotEmpty()) put("visitorData", visitorData)
+                }
+            val visionPayload = JSONObject()
+                .put("videoId", cleanId)
+                .put("contentCheckOk", true)
+                .put("racyCheckOk", true)
+                .put("context", JSONObject().put("client", visionClient))
+            val visionHeaders = LinkedHashMap<String, String>().apply {
+                put("Content-Type", "application/json")
+                put("User-Agent", YT_VISIONOS_USER_AGENT)
+                put("X-YouTube-Client-Name", "101")
+                put("X-YouTube-Client-Version", "1.02")
+                put("Origin", "https://www.youtube.com")
+                if (visitorData.isNotEmpty()) put("X-Goog-Visitor-Id", visitorData)
             }
-        val visionPayload = JSONObject()
-            .put("videoId", cleanId)
-            .put("contentCheckOk", true)
-            .put("racyCheckOk", true)
-            .put("context", JSONObject().put("client", visionClient))
-        val visionHeaders = LinkedHashMap<String, String>().apply {
-            put("Content-Type", "application/json")
-            put("User-Agent", YT_VISIONOS_USER_AGENT)
-            put("X-YouTube-Client-Name", "101")
-            put("X-YouTube-Client-Version", "1.02")
-            put("Origin", "https://www.youtube.com")
-            if (visitorData.isNotEmpty()) put("X-Goog-Visitor-Id", visitorData)
-        }
-        val visionBody = httpPostText(
-            url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-            body = visionPayload.toString(),
-            headers = visionHeaders,
-        )
-        val visionResolved = visionBody?.let { parseYouTubeAudioStream(it, cleanId, YT_VISIONOS_USER_AGENT) }
-        if (visionResolved != null) {
-            resolvedAudioCache[cleanId] = System.currentTimeMillis() to visionResolved
-            return@withContext visionResolved
-        }
-
-        // Fallback to IOS if VISIONOS is unavailable for a specific video.
-        val iosPayload = JSONObject()
-            .put("videoId", cleanId)
-            .put("contentCheckOk", true)
-            .put("racyCheckOk", true)
-            .put(
-                "context",
-                JSONObject().put(
-                    "client",
-                    JSONObject()
-                        .put("clientName", "IOS")
-                        .put("clientVersion", "20.10.4")
-                        .put("hl", "en")
-                        .put("gl", "US")
-                        .apply {
-                            if (visitorData.isNotEmpty()) put("visitorData", visitorData)
-                        },
-                ),
+            val visionBody = httpPostText(
+                url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                body = visionPayload.toString(),
+                headers = visionHeaders,
+                connectTimeoutMs = AUDIO_PLAYER_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = AUDIO_PLAYER_READ_TIMEOUT_MS,
             )
-        val iosBody = httpPostText(
-            url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-            body = iosPayload.toString(),
-            headers = mapOf(
-                "Content-Type" to "application/json",
-                "User-Agent" to YT_IOS_USER_AGENT,
-            ),
-        ) ?: return@withContext null
-        val iosResolved = parseYouTubeAudioStream(iosBody, cleanId, YT_IOS_USER_AGENT) ?: return@withContext null
-        resolvedAudioCache[cleanId] = System.currentTimeMillis() to iosResolved
-        iosResolved
+            val visionResolved = visionBody?.let { parseYouTubeAudioStream(it, cleanId, YT_VISIONOS_USER_AGENT) }
+            if (visionResolved != null) {
+                resolvedAudioCache[cleanId] = System.currentTimeMillis() to visionResolved
+                return@withTimeoutOrNull visionResolved
+            }
+
+            currentCoroutineContext().ensureActive()
+            // Fallback to IOS if VISIONOS is unavailable for a specific video.
+            val iosPayload = JSONObject()
+                .put("videoId", cleanId)
+                .put("contentCheckOk", true)
+                .put("racyCheckOk", true)
+                .put(
+                    "context",
+                    JSONObject().put(
+                        "client",
+                        JSONObject()
+                            .put("clientName", "IOS")
+                            .put("clientVersion", "20.10.4")
+                            .put("hl", "en")
+                            .put("gl", "US")
+                            .apply {
+                                if (visitorData.isNotEmpty()) put("visitorData", visitorData)
+                            },
+                    ),
+                )
+            val iosBody = httpPostText(
+                url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                body = iosPayload.toString(),
+                headers = mapOf(
+                    "Content-Type" to "application/json",
+                    "User-Agent" to YT_IOS_USER_AGENT,
+                ),
+                connectTimeoutMs = AUDIO_PLAYER_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = AUDIO_PLAYER_READ_TIMEOUT_MS,
+            ) ?: return@withTimeoutOrNull null
+            val iosResolved = parseYouTubeAudioStream(iosBody, cleanId, YT_IOS_USER_AGENT) ?: return@withTimeoutOrNull null
+            resolvedAudioCache[cleanId] = System.currentTimeMillis() to iosResolved
+            iosResolved
+        }
     }
 
-    private fun fetchYouTubeVisitorData(videoId: String): String {
+    /** Pre-warms YouTube VISITOR_DATA via lightweight sw.js_data so Track 0 stream resolution skips a round-trip. */
+    suspend fun warmYouTubeVisitorData(): String = withContext(Dispatchers.IO) {
+        if (failClosedMeta) return@withContext ""
+        fetchYouTubeVisitorData(videoId = "")
+    }
+
+    internal fun clearVisitorDataCacheForTesting() {
+        cachedVisitorData = null
+        swVisitorDataInFlight.getAndSet(null)?.cancel()
+    }
+
+    private suspend fun fetchYouTubeVisitorData(videoId: String): String {
         val now = System.currentTimeMillis()
         cachedVisitorData?.let { (ts, vd) ->
             if (now - ts < VISITOR_DATA_TTL_MS && vd.isNotEmpty()) return vd
         }
+        // Prefer lightweight sw.js_data (~few KB) over downloading the full watch-page HTML (~1 MB),
+        // deduplicating concurrent warm-up + Track 0 fetches.
+        val fromSw = fetchSwVisitorDataDeduplicated()
+        if (fromSw.isNotEmpty()) {
+            return fromSw
+        }
+        if (videoId.isBlank()) return ""
+        currentCoroutineContext().ensureActive()
         val watchHtml = httpGetText(
             url = "https://www.youtube.com/watch?v=$videoId&bpctr=9999999999&has_verified=1",
             headers = mapOf(
@@ -1561,21 +1619,56 @@ object ExternalDiscoveryApi {
                 "Accept-Language" to "en-US,en;q=0.9",
                 "Cookie" to YT_CONSENT_COOKIE,
             ),
+            connectTimeoutMs = VISITOR_DATA_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = VISITOR_DATA_READ_TIMEOUT_MS,
         )
         val fromWatch = watchHtml?.let { extractVisitorData(it) }.orEmpty()
         if (fromWatch.isNotEmpty()) {
-            cachedVisitorData = now to fromWatch
-            return fromWatch
+            cachedVisitorData = System.currentTimeMillis() to fromWatch
         }
-        val sw = httpGetText(
-            url = "https://www.youtube.com/sw.js_data",
-            headers = mapOf("User-Agent" to USER_AGENT),
-        )
-        val fromSw = sw?.let { SW_VISITOR_DATA_RE.find(it)?.groupValues?.getOrNull(1) }.orEmpty()
-        if (fromSw.isNotEmpty()) {
-            cachedVisitorData = now to fromSw
+        return fromWatch
+    }
+
+    private suspend fun fetchSwVisitorDataDeduplicated(): String {
+        val mine = CompletableDeferred<String>()
+        if (!swVisitorDataInFlight.compareAndSet(null, mine)) {
+            val existing = swVisitorDataInFlight.get()
+            if (existing != null) {
+                return try {
+                    existing.await()
+                } catch (e: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    ""
+                }
+            }
         }
-        return fromSw
+        var result = ""
+        try {
+            val sw = httpGetText(
+                url = "https://www.youtube.com/sw.js_data",
+                headers = mapOf("User-Agent" to USER_AGENT),
+                connectTimeoutMs = VISITOR_DATA_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = VISITOR_DATA_READ_TIMEOUT_MS,
+            )
+            result = sw?.let { extractSwVisitorData(it) }.orEmpty()
+            if (result.isNotEmpty()) {
+                cachedVisitorData = System.currentTimeMillis() to result
+            }
+            mine.complete(result)
+            return result
+        } catch (e: CancellationException) {
+            mine.cancel(e)
+            throw e
+        } catch (_: Exception) {
+            mine.complete("")
+            return ""
+        } finally {
+            swVisitorDataInFlight.compareAndSet(mine, null)
+        }
+    }
+
+    internal fun extractSwVisitorData(body: String): String {
+        return SW_VISITOR_DATA_RE.find(body)?.groupValues?.getOrNull(1)?.trim().orEmpty()
     }
 
     internal fun extractVisitorData(html: String): String {
@@ -1594,8 +1687,9 @@ object ExternalDiscoveryApi {
         }
         val baseQuery = listOf(cleanArtist, cleanTitle).filter { it.isNotEmpty() }.joinToString(" ")
         // Prefer YouTube Music's JSON InnerTube search for official album audio tracks;
-        // fall back to YouTube web video search only if YTM returns no song matches.
-        val ytmSongs = searchYouTubeMusic(baseQuery).songs
+        // skip P2P local metadata because resolving playback strictly requires a YouTube videoId.
+        val ytmSongs = searchYouTubeMusic(baseQuery, skipLocalMeta = true).songs
+        currentCoroutineContext().ensureActive()
         val targetTitle = fold(cleanTitle)
         val targetArtist = fold(cleanArtist)
         val ytmPick = ytmSongs.firstOrNull { song ->
@@ -1606,6 +1700,7 @@ object ExternalDiscoveryApi {
 
         val videoId = ytmPick?.videoId?.takeIf { it.isNotBlank() } ?: run {
             val candidates = discoverYouTubeVideos("$baseQuery official audio").ifEmpty {
+                currentCoroutineContext().ensureActive()
                 discoverYouTubeVideos(baseQuery)
             }
             val pick = candidates.firstOrNull { (parseDurationTextSeconds(it.durationText) ?: 0) >= 60 }
@@ -1613,6 +1708,7 @@ object ExternalDiscoveryApi {
                 ?: return@withContext null
             pick.videoId
         }
+        currentCoroutineContext().ensureActive()
         val resolved = resolveYouTubeAudioStream(videoId) ?: return@withContext null
         resolvedAudioCache[cacheKey] = System.currentTimeMillis() to resolved
         resolved
@@ -1633,9 +1729,13 @@ object ExternalDiscoveryApi {
         val seedId = seedVideoId?.trim()?.takeIf { it.length == 11 } ?: run {
             val baseQuery = listOf(artist.trim(), title.trim()).filter { it.isNotEmpty() }.joinToString(" ")
             if (baseQuery.length < 2) return@withContext emptyList()
-            val ytmSeed = searchYouTubeMusic(baseQuery).songs.firstOrNull { it.videoId.length == 11 }?.videoId
+            val ytmSeed = searchYouTubeMusic(baseQuery, skipLocalMeta = true).songs
+                .firstOrNull { it.videoId.length == 11 }
+                ?.videoId
             ytmSeed ?: run {
+                currentCoroutineContext().ensureActive()
                 val candidates = discoverYouTubeVideos("$baseQuery official audio").ifEmpty {
+                    currentCoroutineContext().ensureActive()
                     discoverYouTubeVideos(baseQuery)
                 }
                 val pick = candidates.firstOrNull { (parseDurationTextSeconds(it.durationText) ?: 0) in 60..900 }
@@ -1644,6 +1744,7 @@ object ExternalDiscoveryApi {
             }
         }
         if (seedId.length != 11) return@withContext emptyList()
+        currentCoroutineContext().ensureActive()
 
         val now = System.currentTimeMillis()
         val rawList = radioNextCache[seedId]?.takeIf { now - it.first < RADIO_NEXT_TTL_MS }?.second ?: run {
@@ -1798,7 +1899,12 @@ object ExternalDiscoveryApi {
         )
     }
 
-    private fun ytmPost(endpoint: String, payload: JSONObject): String? {
+    private suspend fun ytmPost(
+        endpoint: String,
+        payload: JSONObject,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): String? {
         val clientVersion = "1.20261101.01.00"
         payload.put(
             "context",
@@ -1824,6 +1930,8 @@ object ExternalDiscoveryApi {
                 "X-YouTube-Client-Version" to clientVersion,
                 "Cookie" to YT_CONSENT_COOKIE,
             ),
+            connectTimeoutMs = connectTimeoutMs,
+            readTimeoutMs = readTimeoutMs,
         )
     }
 
@@ -2349,16 +2457,21 @@ object ExternalDiscoveryApi {
         }
     }
 
-    suspend fun searchYouTubeMusic(query: String): YtmSearchResult = withContext(Dispatchers.IO) {
+    suspend fun searchYouTubeMusic(
+        query: String,
+        skipLocalMeta: Boolean = false,
+    ): YtmSearchResult = withContext(Dispatchers.IO) {
         val clean = query.trim()
         if (clean.length < 2) return@withContext YtmSearchResult(query = clean)
-        val cacheKey = clean.lowercase(Locale.ROOT)
+        val baseKey = clean.lowercase(Locale.ROOT)
+        val cacheKey = if (skipLocalMeta) "ytm:$baseKey" else baseKey
         val now = System.currentTimeMillis()
         ytmSearchCache[cacheKey]?.let { (ts, cached) ->
             if (now - ts < YTM_CACHE_TTL_MS) return@withContext cached
         }
         // Step 1: Query local P2P metadata first whenever loopback API is configured
-        if (localApiBaseUrl != null) {
+        // (skipped by callers that strictly require YouTube videoId / YTM browseId).
+        if (!skipLocalMeta && localApiBaseUrl != null) {
             val metaTimeoutMs = if (failClosedMeta) 8_000 else 1_500
             val (albumHits, artistHits) = coroutineScope {
                 val a = async { localMetaClient.searchMeta(kind = "album", query = clean, limit = 12, readTimeoutMs = metaTimeoutMs) }
@@ -2401,12 +2514,13 @@ object ExternalDiscoveryApi {
             }
             val res = YtmSearchResult(query = clean, artists = artists, songs = emptyList(), albums = albums)
             if (!res.isEmpty) {
-                ytmSearchCache[cacheKey] = System.currentTimeMillis() to res
+                ytmSearchCache[baseKey] = System.currentTimeMillis() to res
                 return@withContext res
             }
         }
         // Step 2: Fail closed with zero clearnet calls
         if (failClosedMeta) return@withContext YtmSearchResult(query = clean)
+        currentCoroutineContext().ensureActive()
         val (topBody, songsBody, artistsBody) = coroutineScope {
             val top = async { ytmPost("search", JSONObject().put("query", clean)) }
             val songs = async {
@@ -2424,9 +2538,18 @@ object ExternalDiscoveryApi {
             Triple(top.await(), songs.await(), artists.await())
         }
         val parsed = mergeYtmSearchResponses(clean, topBody, songsBody, artistsBody)
-        val finalResult = if (!parsed.isEmpty) parsed else searchItunesMusicCatalog(clean)
+        val finalResult = if (!parsed.isEmpty) {
+            parsed
+        } else {
+            currentCoroutineContext().ensureActive()
+            searchItunesMusicCatalog(clean)
+        }
         if (!finalResult.isEmpty) {
-            ytmSearchCache[cacheKey] = System.currentTimeMillis() to finalResult
+            val cachedAt = System.currentTimeMillis()
+            ytmSearchCache["ytm:$baseKey"] = cachedAt to finalResult
+            if (!skipLocalMeta) {
+                ytmSearchCache[baseKey] = cachedAt to finalResult
+            }
         }
         finalResult
     }
@@ -2475,7 +2598,7 @@ object ExternalDiscoveryApi {
         return "$mins:${rem.toString().padStart(2, '0')}"
     }
 
-    internal fun searchItunesMusicCatalog(query: String): YtmSearchResult {
+    internal suspend fun searchItunesMusicCatalog(query: String): YtmSearchResult {
         val rows = fetchItunesSongs(query, 28)
         if (rows.isEmpty()) return YtmSearchResult(query = query)
         val disc = parseItunesDiscovery("featured", query, rows)
@@ -2513,7 +2636,7 @@ object ExternalDiscoveryApi {
         return YtmSearchResult(query = query, artists = artists, songs = songs, albums = albums)
     }
 
-    private fun loadItunesArtistPage(artistName: String, browseId: String): YtmArtistPage? {
+    private suspend fun loadItunesArtistPage(artistName: String, browseId: String): YtmArtistPage? {
         val clean = artistName.trim().ifBlank { browseId.removePrefix("itunes:artist:").trim() }
         if (clean.length < 2) return null
         val rows = fetchItunesSongs(clean, 36)
@@ -2551,7 +2674,7 @@ object ExternalDiscoveryApi {
         )
     }
 
-    private fun loadItunesAlbumPage(artist: String, albumTitle: String, browseId: String): YtmAlbumPage? {
+    private suspend fun loadItunesAlbumPage(artist: String, albumTitle: String, browseId: String): YtmAlbumPage? {
         val rawSpec = browseId.removePrefix("itunes:album:")
         val cleanArtist = artist.trim().ifBlank { rawSpec.substringBefore('|', "").trim() }
         val cleanAlbum = albumTitle.trim().ifBlank { rawSpec.substringAfter('|', "").trim() }
@@ -2589,7 +2712,7 @@ object ExternalDiscoveryApi {
         val resolvedName = artistName.trim().ifBlank { rawId.removePrefix("itunes:artist:").trim() }
         val resolvedId = rawId.takeIf { it.isNotEmpty() && !isItunesId } ?: run {
             if (resolvedName.length < 2) return@withContext null
-            val res = searchYouTubeMusic(resolvedName)
+            val res = searchYouTubeMusic(resolvedName, skipLocalMeta = true)
             val targetFold = fold(resolvedName)
             res.artists.firstOrNull { !it.browseId.startsWith("itunes:") && fold(it.name) == targetFold }?.browseId
                 ?: res.artists.firstOrNull { !it.browseId.startsWith("itunes:") }?.browseId
@@ -2601,13 +2724,17 @@ object ExternalDiscoveryApi {
         ytmArtistCache[cacheKey]?.let { (ts, cached) ->
             if (now - ts < YTM_CACHE_TTL_MS) return@withContext cached
         }
+        currentCoroutineContext().ensureActive()
         val ytmParsed = if (resolvedId.isNotEmpty()) {
             ytmPost("browse", JSONObject().put("browseId", resolvedId))
                 ?.let { parseYtmArtistPage(it, resolvedId, fallbackName = resolvedName) }
         } else {
             null
         }
-        val parsed = ytmParsed ?: loadItunesArtistPage(resolvedName, cacheKey) ?: return@withContext null
+        val parsed = ytmParsed ?: run {
+            currentCoroutineContext().ensureActive()
+            loadItunesArtistPage(resolvedName, cacheKey)
+        } ?: return@withContext null
         ytmArtistCache[cacheKey] = System.currentTimeMillis() to parsed
         parsed
     }
@@ -4455,7 +4582,7 @@ object ExternalDiscoveryApi {
         parseItunesDiscovery(normalizedMood, cleanQuery, interleaved)
     }
 
-    private fun fetchDirectYouTubeHandle(handle: String): CreatorSuggestion? {
+    private suspend fun fetchDirectYouTubeHandle(handle: String): CreatorSuggestion? {
         val encoded = URLEncoder.encode(handle, "UTF-8").replace("+", "%20")
         val html = httpGetText(
             url = "https://www.youtube.com/@$encoded",
@@ -4469,7 +4596,7 @@ object ExternalDiscoveryApi {
         return parseDirectYouTubeChannel(json, handle)
     }
 
-    private fun fetchYouTubeChannelSearch(query: String): List<CreatorSuggestion> {
+    private suspend fun fetchYouTubeChannelSearch(query: String): List<CreatorSuggestion> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val html = httpGetText(
             url = "https://www.youtube.com/results?search_query=$encoded&sp=EgIQAg%3D%3D",
@@ -4483,7 +4610,7 @@ object ExternalDiscoveryApi {
         return parseYouTubeChannelSearch(json)
     }
 
-    private fun fetchItunesSongs(term: String, limit: Int): List<JSONObject> {
+    private suspend fun fetchItunesSongs(term: String, limit: Int): List<JSONObject> {
         val encoded = URLEncoder.encode(term, "UTF-8")
         val body = httpGetText(
             url = "https://itunes.apple.com/search?term=$encoded&media=music&entity=song&limit=$limit",
@@ -4502,103 +4629,167 @@ object ExternalDiscoveryApi {
         runCatching { android.util.Log.w("PearTubeDiscover", msg) }
     }
 
-    private fun httpPostText(url: String, body: String, headers: Map<String, String>): String? {
+    internal suspend fun httpPostText(
+        url: String,
+        body: String,
+        headers: Map<String, String>,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): String? {
         if (!ExternalImageCache.isLoopbackUrl(url)) {
             if (failClosedMeta) return null
             clearnetRequestHook?.invoke(url)
         }
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = true
-                doOutput = true
-                setRequestProperty("User-Agent", USER_AGENT)
-                headers.forEach { (k, v) -> setRequestProperty(k, v) }
-            }
-            val payloadBytes = body.toByteArray(Charsets.UTF_8)
-            conn.outputStream.use { it.write(payloadBytes) }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                logDiscoverWarn("POST $url -> HTTP $code")
-                return null
-            }
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                val sb = StringBuilder()
-                val buf = CharArray(8192)
-                var total = 0
-                while (true) {
-                    val n = reader.read(buf)
-                    if (n < 0) break
-                    total += n
-                    if (total > 2_500_000) break
-                    sb.append(buf, 0, n)
-                }
-                sb.toString()
-            }
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            logDiscoverWarn("POST $url failed: ${e.javaClass.simpleName}: ${e.message}")
-            null
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
-    }
-
-    private fun httpGetText(url: String, headers: Map<String, String>): String? {
-        if (!ExternalImageCache.isLoopbackUrl(url)) {
-            if (failClosedMeta) return null
-            clearnetRequestHook?.invoke(url)
-        }
-        var currentUrl = url
-        for (hop in 0..3) {
+        currentCoroutineContext().ensureActive()
+        return executeCancellableHttp { activeConn, isCancelled ->
             var conn: HttpURLConnection? = null
             try {
-                conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = CONNECT_TIMEOUT_MS
-                    readTimeout = READ_TIMEOUT_MS
-                    instanceFollowRedirects = false
+                if (isCancelled()) return@executeCancellableHttp null
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = connectTimeoutMs.coerceAtLeast(1)
+                    readTimeout = readTimeoutMs.coerceAtLeast(1)
+                    instanceFollowRedirects = true
+                    doOutput = true
                     setRequestProperty("User-Agent", USER_AGENT)
                     headers.forEach { (k, v) -> setRequestProperty(k, v) }
                 }
+                activeConn.set(conn)
+                if (isCancelled()) return@executeCancellableHttp null
+                val payloadBytes = body.toByteArray(Charsets.UTF_8)
+                conn.outputStream.use { it.write(payloadBytes) }
                 val code = conn.responseCode
-                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-                    val loc = conn.getHeaderField("Location")?.trim().orEmpty()
-                    if (loc.isEmpty() || hop == 3) return null
-                    val next = runCatching { URL(URL(currentUrl), loc).toString() }.getOrNull() ?: return null
-                    if (!next.startsWith("https://", ignoreCase = true)) return null
-                    currentUrl = next
-                    continue
-                }
                 if (code !in 200..299) {
-                    logDiscoverWarn("GET $currentUrl -> HTTP $code")
-                    return null
+                    logDiscoverWarn("POST $url -> HTTP $code")
+                    return@executeCancellableHttp null
                 }
-                return conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                     val sb = StringBuilder()
                     val buf = CharArray(8192)
                     var total = 0
-                    while (true) {
+                    while (!isCancelled()) {
                         val n = reader.read(buf)
                         if (n < 0) break
                         total += n
                         if (total > 2_500_000) break
                         sb.append(buf, 0, n)
                     }
-                    sb.toString()
+                    if (isCancelled()) null else sb.toString()
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                logDiscoverWarn("GET $currentUrl failed: ${e.javaClass.simpleName}: ${e.message}")
-                return null
+                if (!isCancelled()) {
+                    logDiscoverWarn("POST $url failed: ${e.javaClass.simpleName}: ${e.message}")
+                }
+                null
             } finally {
+                activeConn.compareAndSet(conn, null)
                 runCatching { conn?.disconnect() }
             }
         }
-        return null
+    }
+
+    internal suspend fun httpGetText(
+        url: String,
+        headers: Map<String, String>,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): String? {
+        if (!ExternalImageCache.isLoopbackUrl(url)) {
+            if (failClosedMeta) return null
+            clearnetRequestHook?.invoke(url)
+        }
+        currentCoroutineContext().ensureActive()
+        return executeCancellableHttp { activeConn, isCancelled ->
+            var currentUrl = url
+            for (hop in 0..3) {
+                if (isCancelled()) return@executeCancellableHttp null
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = connectTimeoutMs.coerceAtLeast(1)
+                        readTimeout = readTimeoutMs.coerceAtLeast(1)
+                        instanceFollowRedirects = false
+                        setRequestProperty("User-Agent", USER_AGENT)
+                        headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                    }
+                    activeConn.set(conn)
+                    if (isCancelled()) return@executeCancellableHttp null
+                    val code = conn.responseCode
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+                        if (loc.isEmpty() || hop == 3) return@executeCancellableHttp null
+                        val next = runCatching { URL(URL(currentUrl), loc).toString() }.getOrNull()
+                            ?: return@executeCancellableHttp null
+                        if (!next.startsWith("https://", ignoreCase = true)) return@executeCancellableHttp null
+                        currentUrl = next
+                        continue
+                    }
+                    if (code !in 200..299) {
+                        logDiscoverWarn("GET $currentUrl -> HTTP $code")
+                        return@executeCancellableHttp null
+                    }
+                    return@executeCancellableHttp conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        val sb = StringBuilder()
+                        val buf = CharArray(8192)
+                        var total = 0
+                        while (!isCancelled()) {
+                            val n = reader.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > 2_500_000) break
+                            sb.append(buf, 0, n)
+                        }
+                        if (isCancelled()) null else sb.toString()
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    if (!isCancelled()) {
+                        logDiscoverWarn("GET $currentUrl failed: ${e.javaClass.simpleName}: ${e.message}")
+                    }
+                    return@executeCancellableHttp null
+                } finally {
+                    activeConn.compareAndSet(conn, null)
+                    runCatching { conn?.disconnect() }
+                }
+            }
+            null
+        }
+    }
+
+    private suspend fun executeCancellableHttp(
+        block: (activeConn: AtomicReference<HttpURLConnection?>, isCancelled: () -> Boolean) -> String?,
+    ): String? = suspendCancellableCoroutine { cont ->
+        val cancelled = AtomicBoolean(false)
+        val resumed = AtomicBoolean(false)
+        val activeConn = AtomicReference<HttpURLConnection?>(null)
+        val future = try {
+            httpExecutor.submit {
+                var result: String? = null
+                try {
+                    result = block(activeConn) { cancelled.get() || Thread.currentThread().isInterrupted }
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    result = null
+                } finally {
+                    if (resumed.compareAndSet(false, true) && cont.isActive) {
+                        cont.resume(result)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            if (resumed.compareAndSet(false, true) && cont.isActive) {
+                cont.resume(null)
+            }
+            return@suspendCancellableCoroutine
+        }
+        cont.invokeOnCancellation {
+            cancelled.set(true)
+            resumed.set(true)
+            activeConn.getAndSet(null)?.let { conn -> runCatching { conn.disconnect() } }
+            future.cancel(true)
+        }
     }
 
     internal fun extractPrimaryArtist(rawArtist: String): String {

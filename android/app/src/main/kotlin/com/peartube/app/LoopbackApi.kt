@@ -6,6 +6,7 @@ import com.peartube.shared.mapLoopbackRouteToHrpc
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -1608,6 +1609,11 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     }
 
     internal companion object {
+        private val HRPC_BOUNDED_META_METHODS = setOf("meta.search", "meta.list")
+
+        internal fun shouldEnforceHrpcReadTimeout(hrpcMethod: String): Boolean =
+            hrpcMethod in HRPC_BOUNDED_META_METHODS
+
         internal fun buildAcquirePayload(
             id: String,
             title: String,
@@ -2254,7 +2260,16 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             val mapped = mapLoopbackRouteToHrpc(method, path, body)
             if (mapped != null) {
                 return@withContext try {
-                    val raw = bridge.controlCallRaw(mapped.first, mapped.second)
+                    val raw = if (shouldEnforceHrpcReadTimeout(mapped.first)) {
+                        val timeoutMs = readTimeoutMs.toLong().coerceAtLeast(1L)
+                        withTimeoutOrNull(timeoutMs) {
+                            bridge.controlCallRaw(mapped.first, mapped.second)
+                        } ?: return@withContext Result.failure(
+                            LoopbackApiException("Local peer request timed out after ${timeoutMs}ms."),
+                        )
+                    } else {
+                        bridge.controlCallRaw(mapped.first, mapped.second)
+                    }
                     val trimmed = raw.trim()
                     val parsed = when {
                         trimmed.isEmpty() || trimmed == "null" -> JSONObject()

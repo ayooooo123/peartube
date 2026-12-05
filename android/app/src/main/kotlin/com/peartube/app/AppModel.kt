@@ -31,6 +31,7 @@ import com.peartube.shared.SimilarTitlesLogic
 import com.peartube.shared.formatBytes
 import com.peartube.shared.isP2PMediaTarget
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +64,7 @@ import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.random.Random
@@ -1375,6 +1377,7 @@ class AppModel(private val app: Application) {
     private var searchExternalVideosQuery: String = ""
     private var externalStreamResolveJob: Job? = null
     private var radioStartJob: Job? = null
+    private var radioBackgroundJob: Job? = null
     val tasteFeedbackStore = TasteFeedbackStore(dataDir)
     val globalRadioLoading = MutableStateFlow(false)
     val globalRadioSubtitle = MutableStateFlow("Endless new songs matched to your taste")
@@ -3037,15 +3040,27 @@ class AppModel(private val app: Application) {
             return
         }
         radioStartJob?.cancel()
+        radioBackgroundJob?.cancel()
+        val runBackgroundJob = SupervisorJob(scope.coroutineContext[Job])
+        radioBackgroundJob = runBackgroundJob
         globalRadioLoading.value = true
         notice.value = if (freshMix) "Tuning Global Radio to your taste…" else "Refreshing Global Radio…"
+        // Pre-warm lightweight sw.js_data VISITOR_DATA in parallel with radio seed discovery so
+        // Track 0 skips an extra round-trip when playback opens.
+        scope.launch(runBackgroundJob + Dispatchers.IO) {
+            runCatching { ExternalDiscoveryApi.warmYouTubeVisitorData() }
+        }
         radioStartJob = scope.launch {
+            val playbackStarted = CompletableDeferred<Unit>()
             try {
                 val batch = buildGlobalRadioBatch(
                     excludeVideoIds = emptySet(),
                     desiredCount = 22,
+                    fastStart = true,
+                    playbackStarted = playbackStarted,
+                    runBackgroundJob = runBackgroundJob,
                 )
-                if (batch.isNotEmpty()) {
+                if (batch.isNotEmpty() && runBackgroundJob.isActive) {
                     externalStreamResolveJob?.cancel()
                     recordGlobalRadioPlayed(batch.first())
                     music.playTrackList(
@@ -3055,16 +3070,27 @@ class AppModel(private val app: Application) {
                         shuffleOn = false,
                     )
                     music.ensureAutoplayEnabled(refillNow = false)
+                    playbackStarted.complete(Unit)
                     refreshGlobalRadioSubtitle()
                     notice.value = "Global Radio · ${batch.first().title}"
                 } else {
-                    notice.value = "Could not reach Global Radio right now."
+                    runBackgroundJob.cancel()
+                    playbackStarted.cancel()
+                    if (radioBackgroundJob === runBackgroundJob) {
+                        notice.value = "Could not reach Global Radio right now."
+                    }
                 }
             } catch (e: Exception) {
+                runBackgroundJob.cancel()
+                playbackStarted.cancel()
                 if (e is CancellationException) throw e
-                notice.value = "Could not start Global Radio right now."
+                if (radioBackgroundJob === runBackgroundJob) {
+                    notice.value = "Could not start Global Radio right now."
+                }
             } finally {
-                globalRadioLoading.value = false
+                if (radioBackgroundJob === runBackgroundJob) {
+                    globalRadioLoading.value = false
+                }
             }
         }
     }
@@ -3072,6 +3098,9 @@ class AppModel(private val app: Application) {
     private suspend fun buildGlobalRadioBatch(
         excludeVideoIds: Set<String>,
         desiredCount: Int = 18,
+        fastStart: Boolean = false,
+        playbackStarted: CompletableDeferred<Unit>? = null,
+        runBackgroundJob: Job? = null,
     ): List<TrackItem> = withContext(Dispatchers.IO) {
         val profile = currentTasteProfile()
         val feedback = tasteFeedbackStore.snapshot()
@@ -3083,8 +3112,11 @@ class AppModel(private val app: Application) {
         // Cold-start fallback for brand-new users with no likes, history, or library yet.
         if (seeds.isEmpty()) {
             val discoverPool = musicDiscoverData.value?.songs?.takeIf { it.isNotEmpty() }
-                ?: runCatching { ExternalDiscoveryApi.discoverMusic(mood = "featured", seedArtists = emptyList()).songs }
-                    .getOrDefault(emptyList())
+                ?: withTimeoutOrNull(5_500L) {
+                    runCatching {
+                        ExternalDiscoveryApi.discoverMusic(mood = "featured", seedArtists = emptyList()).songs
+                    }.getOrDefault(emptyList())
+                }.orEmpty()
             seeds = discoverPool.shuffled().take(4).map { song ->
                 RadioSeed(
                     kind = RadioSeedKind.DiscoveryFallback,
@@ -3102,130 +3134,211 @@ class AppModel(private val app: Application) {
         }
 
         val allExcludedVids = excludeVideoIds + globalRadioSessionVideoIds
-        val candidates = ArrayList<RadioCandidate>(140)
         val libraryArtists = profile.artistAffinities
             .filterValues { it.libraryTrackCount > 0 || it.likedTrackCount > 0 }
             .keys
+        val discoveredArtistPages = CopyOnWriteArrayList<Pair<RadioSeed, YtmArtistPage>>()
 
-        coroutineScope {
-            val jobs = seeds.map { seed ->
-                async {
-                    val perSeed = ArrayList<RadioCandidate>(40)
-                    when {
-                        seed.title.isNotBlank() || seed.videoId.length == 11 -> {
-                            val picks = withTimeoutOrNull(3_800L) {
-                                ExternalDiscoveryApi.fetchRadioNext(
-                                    seedVideoId = seed.videoId.takeIf { it.length == 11 },
-                                    artist = seed.artist,
-                                    title = seed.title,
+        suspend fun fetchPrimarySeed(seed: RadioSeed): List<RadioCandidate> {
+            val perSeed = ArrayList<RadioCandidate>(40)
+            when {
+                seed.title.isNotBlank() || seed.videoId.length == 11 -> {
+                    val picks = withTimeoutOrNull(5_500L) {
+                        ExternalDiscoveryApi.fetchRadioNext(
+                            seedVideoId = seed.videoId.takeIf { it.length == 11 },
+                            artist = seed.artist,
+                            title = seed.title,
+                            excludeVideoIds = allExcludedVids,
+                            limit = 26,
+                        )
+                    }.orEmpty()
+                    picks.forEachIndexed { idx, pick ->
+                        perSeed.add(RadioCandidate(pick, seed, rankInPool = idx, fromRelatedArtist = false))
+                    }
+                }
+                else -> {
+                    val page = withTimeoutOrNull(5_000L) {
+                        ExternalDiscoveryApi.loadYtmArtist(
+                            browseId = seed.browseId.takeIf { it.isNotBlank() },
+                            artistName = seed.artist,
+                        )
+                    }
+                    if (page != null) {
+                        discoveredArtistPages.add(seed to page)
+                        val pid = page.radioPlaylistId.ifBlank { seed.radioPlaylistId }
+                        val picks = if (pid.isNotBlank()) {
+                            withTimeoutOrNull(5_000L) {
+                                ExternalDiscoveryApi.fetchPlaylistRadio(
+                                    playlistId = pid,
+                                    params = page.radioParams.ifBlank { seed.radioParams },
+                                    seedVideoId = page.radioVideoId,
                                     excludeVideoIds = allExcludedVids,
-                                    limit = 26,
+                                    limit = 28,
                                 )
                             }.orEmpty()
-                            picks.forEachIndexed { idx, pick ->
-                                perSeed.add(RadioCandidate(pick, seed, rankInPool = idx, fromRelatedArtist = false))
+                        } else {
+                            val topSong = page.topSongs.firstOrNull { it.videoId.length == 11 }
+                            if (topSong != null) {
+                                withTimeoutOrNull(5_000L) {
+                                    ExternalDiscoveryApi.fetchRadioNext(
+                                        seedVideoId = topSong.videoId,
+                                        artist = seed.artist,
+                                        title = topSong.title,
+                                        excludeVideoIds = allExcludedVids,
+                                        limit = 24,
+                                    )
+                                }.orEmpty()
+                            } else {
+                                emptyList()
                             }
                         }
-                        else -> {
-                            val page = withTimeoutOrNull(3_500L) {
-                                ExternalDiscoveryApi.loadYtmArtist(
-                                    browseId = seed.browseId.takeIf { it.isNotBlank() },
-                                    artistName = seed.artist,
-                                )
-                            }
-                            if (page != null) {
-                                val pid = page.radioPlaylistId.ifBlank { seed.radioPlaylistId }
-                                val picks = if (pid.isNotBlank()) {
-                                    withTimeoutOrNull(3_500L) {
-                                        ExternalDiscoveryApi.fetchPlaylistRadio(
-                                            playlistId = pid,
-                                            params = page.radioParams.ifBlank { seed.radioParams },
-                                            seedVideoId = page.radioVideoId,
-                                            excludeVideoIds = allExcludedVids,
-                                            limit = 28,
-                                        )
-                                    }.orEmpty()
-                                } else {
-                                    val topSong = page.topSongs.firstOrNull { it.videoId.length == 11 }
-                                    if (topSong != null) {
-                                        withTimeoutOrNull(3_500L) {
-                                            ExternalDiscoveryApi.fetchRadioNext(
-                                                seedVideoId = topSong.videoId,
-                                                artist = seed.artist,
-                                                title = topSong.title,
-                                                excludeVideoIds = allExcludedVids,
-                                                limit = 24,
-                                            )
-                                        }.orEmpty()
-                                    } else {
-                                        emptyList()
-                                    }
-                                }
-                                picks.forEachIndexed { idx, pick ->
-                                    perSeed.add(RadioCandidate(pick, seed, rankInPool = idx, fromRelatedArtist = false))
-                                }
-
-                                // Hop 1 step into an unfamiliar related artist to guarantee genuine new-artist discovery.
-                                val novelRelated = page.relatedArtists
-                                    .filter { rel ->
-                                        val norm = fold(rel.name)
-                                        norm.isNotEmpty() && norm !in libraryArtists &&
-                                            (feedback.artistAdjustments[norm] ?: 0.0) > -2.0
-                                    }
-                                    .shuffled()
-                                    .firstOrNull()
-                                if (novelRelated != null) {
-                                    val relPage = withTimeoutOrNull(3_000L) {
-                                        ExternalDiscoveryApi.loadYtmArtist(
-                                            browseId = novelRelated.browseId.takeIf { it.isNotBlank() },
-                                            artistName = novelRelated.name,
-                                        )
-                                    }
-                                    if (relPage != null) {
-                                        val bridgeSeed = RadioSeed(
-                                            kind = RadioSeedKind.RelatedBridge,
-                                            artist = seed.artist,
-                                            weight = (seed.weight * 0.92).coerceAtLeast(1.4),
-                                        )
-                                        val relPicks = if (relPage.radioPlaylistId.isNotBlank()) {
-                                            withTimeoutOrNull(3_000L) {
-                                                ExternalDiscoveryApi.fetchPlaylistRadio(
-                                                    playlistId = relPage.radioPlaylistId,
-                                                    params = relPage.radioParams,
-                                                    seedVideoId = relPage.radioVideoId,
-                                                    excludeVideoIds = allExcludedVids,
-                                                    limit = 16,
-                                                )
-                                            }.orEmpty()
-                                        } else {
-                                            relPage.topSongs.take(8).mapNotNull { song ->
-                                                if (song.videoId.length != 11) return@mapNotNull null
-                                                RadioTrackSuggestion(
-                                                    videoId = song.videoId,
-                                                    title = song.title,
-                                                    artist = song.artist.ifBlank { relPage.name },
-                                                    album = song.album,
-                                                    durationSecs = 210,
-                                                    artUrl = song.artUrl,
-                                                )
-                                            }
-                                        }
-                                        relPicks.forEachIndexed { idx, pick ->
-                                            perSeed.add(
-                                                RadioCandidate(pick, bridgeSeed, rankInPool = idx, fromRelatedArtist = true),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                        picks.forEachIndexed { idx, pick ->
+                            perSeed.add(RadioCandidate(pick, seed, rankInPool = idx, fromRelatedArtist = false))
                         }
                     }
-                    perSeed
                 }
             }
-            for (job in jobs) {
-                candidates.addAll(job.await())
+            return perSeed
+        }
+
+        suspend fun fetchRelatedArtistBridgeCandidates(
+            seed: RadioSeed,
+            page: YtmArtistPage,
+            excludedVids: Set<String>,
+        ): List<RadioCandidate> {
+            val novelRelated = page.relatedArtists
+                .filter { rel ->
+                    val norm = fold(rel.name)
+                    norm.isNotEmpty() && norm !in libraryArtists &&
+                        (feedback.artistAdjustments[norm] ?: 0.0) > -2.0
+                }
+                .shuffled()
+                .firstOrNull()
+                ?: return emptyList()
+            val relPage = withTimeoutOrNull(4_500L) {
+                ExternalDiscoveryApi.loadYtmArtist(
+                    browseId = novelRelated.browseId.takeIf { it.isNotBlank() },
+                    artistName = novelRelated.name,
+                )
+            } ?: return emptyList()
+            val bridgeSeed = RadioSeed(
+                kind = RadioSeedKind.RelatedBridge,
+                artist = seed.artist,
+                weight = (seed.weight * 0.92).coerceAtLeast(1.4),
+            )
+            val relPicks = if (relPage.radioPlaylistId.isNotBlank()) {
+                withTimeoutOrNull(4_500L) {
+                    ExternalDiscoveryApi.fetchPlaylistRadio(
+                        playlistId = relPage.radioPlaylistId,
+                        params = relPage.radioParams,
+                        seedVideoId = relPage.radioVideoId,
+                        excludeVideoIds = excludedVids,
+                        limit = 16,
+                    )
+                }.orEmpty()
+            } else {
+                relPage.topSongs.take(8).mapNotNull { song ->
+                    if (song.videoId.length != 11) return@mapNotNull null
+                    RadioTrackSuggestion(
+                        videoId = song.videoId,
+                        title = song.title,
+                        artist = song.artist.ifBlank { relPage.name },
+                        album = song.album,
+                        durationSecs = 210,
+                        artUrl = song.artUrl,
+                    )
+                }
             }
+            return relPicks.mapIndexed { idx, pick ->
+                RadioCandidate(pick, bridgeSeed, rankInPool = idx, fromRelatedArtist = true)
+            }
+        }
+
+        suspend fun mergeLateCandidatesIntoActiveQueue(lateCandidates: List<RadioCandidate>, maxToMerge: Int) {
+            if (lateCandidates.isEmpty()) return
+            if (runBackgroundJob != null && !runBackgroundJob.isActive) return
+            playbackStarted?.let { gate ->
+                runCatching { gate.await() }.onFailure { return }
+            }
+            if (runBackgroundJob != null && !runBackgroundJob.isActive) return
+            val queuedVids = musicState.value.queue
+                .mapNotNull { it.externalVideoId.takeIf { id -> id.length == 11 } }
+                .toSet()
+            val rankedLate = GlobalRadioEngine.rankAndSequence(
+                candidates = lateCandidates,
+                profile = profile,
+                feedback = feedback,
+                sessionPlayedVideoIds = allExcludedVids + queuedVids,
+                sessionPlayedSignatures = globalRadioSessionSignatures,
+                desiredCount = maxToMerge,
+            )
+            val tracks = globalRadioTrackItemsFromRanked(rankedLate)
+            if (tracks.isNotEmpty()) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (runBackgroundJob != null && !runBackgroundJob.isActive) return@withContext
+                    music.mergeRadioTracksIntoUpNext(tracks, expectedSourceLabel = GLOBAL_RADIO_SOURCE_LABEL)
+                }
+            }
+        }
+
+        val candidates: List<RadioCandidate> = if (fastStart) {
+            val handledBridgeArtists = ConcurrentHashMap.newKeySet<String>()
+            val bgParent = runBackgroundJob ?: SupervisorJob(scope.coroutineContext[Job])
+            fun launchBridgeForNewPages() {
+                if (!bgParent.isActive) return
+                val pending = discoveredArtistPages.filter { (_, page) ->
+                    handledBridgeArtists.add(page.browseId.ifBlank { fold(page.name) })
+                }
+                if (pending.isEmpty()) return
+                scope.launch(bgParent + Dispatchers.IO) {
+                    val bridgeCandidates = ArrayList<RadioCandidate>(32)
+                    coroutineScope {
+                        val bridgeJobs = pending.map { (seed, page) ->
+                            async { fetchRelatedArtistBridgeCandidates(seed, page, allExcludedVids) }
+                        }
+                        for (j in bridgeJobs) bridgeCandidates.addAll(j.await())
+                    }
+                    mergeLateCandidatesIntoActiveQueue(bridgeCandidates, maxToMerge = 8)
+                }
+            }
+
+            val gathered = GlobalRadioEngine.gatherSeedsFastStart(
+                seeds = seeds,
+                backgroundScope = scope,
+                parentJob = bgParent,
+                softDeadlineMs = 1_800L,
+                consensusGraceMs = 350L,
+                hardDeadlineMs = 6_000L,
+                minInitialSeeds = 2,
+                minInitialCandidates = 10,
+                fetchSeed = { seed -> fetchPrimarySeed(seed) },
+                onLateCandidates = { lateBatch ->
+                    mergeLateCandidatesIntoActiveQueue(lateBatch, maxToMerge = 10)
+                    launchBridgeForNewPages()
+                },
+            )
+            if (gathered.initialCandidates.isNotEmpty()) {
+                launchBridgeForNewPages()
+            }
+            gathered.initialCandidates
+        } else {
+            val collected = ArrayList<RadioCandidate>(140)
+            coroutineScope {
+                val jobs = seeds.map { seed -> async { fetchPrimarySeed(seed) } }
+                for (job in jobs) {
+                    collected.addAll(job.await())
+                }
+                // Background refill can safely run 1-hop related-artist expansion concurrently.
+                if (discoveredArtistPages.isNotEmpty()) {
+                    val bridgeJobs = discoveredArtistPages.map { (seed, page) ->
+                        async { fetchRelatedArtistBridgeCandidates(seed, page, allExcludedVids) }
+                    }
+                    for (job in bridgeJobs) {
+                        collected.addAll(job.await())
+                    }
+                }
+            }
+            collected
         }
 
         val ranked = GlobalRadioEngine.rankAndSequence(
@@ -3236,6 +3349,10 @@ class AppModel(private val app: Application) {
             sessionPlayedSignatures = globalRadioSessionSignatures,
             desiredCount = desiredCount,
         )
+        globalRadioTrackItemsFromRanked(ranked)
+    }
+
+    private fun globalRadioTrackItemsFromRanked(ranked: List<RankedRadioPick>): List<TrackItem> =
         ranked.map { pick ->
             val s = pick.suggestion
             val itemSeed = sleeveHash("${s.artist}|${s.album}|${s.title}|${s.videoId}")
@@ -3271,7 +3388,6 @@ class AppModel(private val app: Application) {
                 externalVideoId = s.videoId,
             )
         }
-    }
 
     private suspend fun buildAutoplayRadioBatch(
         seed: TrackItem,
@@ -3371,6 +3487,7 @@ class AppModel(private val app: Application) {
     /** Starts an instant infinite Song Radio station seeded from [seedTrack]. */
     fun startSongRadio(seedTrack: TrackItem) {
         radioStartJob?.cancel()
+        radioBackgroundJob?.cancel()
         externalStreamResolveJob?.cancel()
         val label = "${seedTrack.title.ifBlank { "Song" }} · Radio"
         music.playTrackList(listOf(seedTrack), 0, label, shuffleOn = false)
@@ -3394,6 +3511,7 @@ class AppModel(private val app: Application) {
         if (cleanName.isEmpty() && browseId.isBlank()) return
         val label = "${cleanName.ifBlank { "Artist" }} · Radio"
         radioStartJob?.cancel()
+        radioBackgroundJob?.cancel()
         notice.value = "Starting $label…"
         radioStartJob = scope.launch {
             try {

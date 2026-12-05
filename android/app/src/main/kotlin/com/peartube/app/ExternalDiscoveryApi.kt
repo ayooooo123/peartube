@@ -16,15 +16,19 @@ import com.peartube.shared.engineArtReq
 import com.peartube.shared.parseIpcArtUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -37,6 +41,7 @@ import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
@@ -918,6 +923,9 @@ object ExternalImageCache {
             if (decoded != null) {
                 failedUrls.remove(url)
                 writeDiskAtomic(diskFileFor(diskCacheUrl(url, finalUrl)), bytes)
+                if (!blockedNow(finalUrl) && !isLoopbackUrl(finalUrl)) {
+                    ExternalDiscoveryApi.writeThroughArtBytes(finalUrl, bytes, decoded)
+                }
             } else {
                 failedUrls[url] = System.currentTimeMillis()
             }
@@ -1047,6 +1055,22 @@ object ExternalDiscoveryApi {
     private val _localMetaEpoch = MutableStateFlow(0)
     val localMetaEpoch: StateFlow<Int> = _localMetaEpoch.asStateFlow()
     private val localMetaClient = LoopbackApi { localApiBaseUrl }
+    private val metaWritebackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val metaWritebackChannel = Channel<JSONObject>(capacity = 64)
+    private val metaWritebackSeen = ConcurrentHashMap.newKeySet<String>()
+    private val METAHUB_ART_URL_RE = Regex(
+        "^https://images\\.metahub\\.space/(poster|background)/[^/]+/(tt[0-9]{5,10})/img(?:\\?.*)?$",
+        RegexOption.IGNORE_CASE,
+    )
+    private const val MAX_META_WRITEBACK_ART_BYTES = 256 * 1024
+
+    init {
+        metaWritebackScope.launch {
+            for (payload in metaWritebackChannel) {
+                runCatching { localMetaClient.postMetaCache(payload) }
+            }
+        }
+    }
     private const val CINEMA_DISCOVER_DISK_TTL_MS = 30 * 60_000L
     private const val EXTERNAL_VIDEOS_TTL_MS = 15 * 60_000L
     private const val RESOLVED_AUDIO_TTL_MS = 30 * 60_000L
@@ -1080,6 +1104,7 @@ object ExternalDiscoveryApi {
             ytmArtistReleasesCache.clear()
             ytmAlbumCache.clear()
             trackAlbumMetaCache.clear()
+            metaWritebackSeen.clear()
             ExternalImageCache.clearNegativeCache()
             _localMetaEpoch.value = _localMetaEpoch.value + 1
         }
@@ -1126,6 +1151,151 @@ object ExternalDiscoveryApi {
             if (posterUrl.isNotBlank()) ThumbHash.rememberThumbHash(posterUrl, card.thumbHash)
             if (backdropUrl.isNotBlank()) ThumbHash.rememberThumbHash(backdropUrl, card.thumbHash)
         }
+    }
+
+    private fun canWriteThroughLocalMeta(): Boolean {
+        if (failClosedMeta) return false
+        return localApiBaseUrl != null || ActiveEngineBridge.current()?.isBinaryRpc == true
+    }
+
+    private fun enqueueMetaWriteback(dedupKey: String, payload: JSONObject) {
+        if (!canWriteThroughLocalMeta()) return
+        if (metaWritebackSeen.contains(dedupKey)) return
+        if (metaWritebackChannel.trySend(payload).isSuccess) {
+            if (metaWritebackSeen.size >= 1024) metaWritebackSeen.clear()
+            metaWritebackSeen.add(dedupKey)
+        }
+    }
+
+    internal fun parseMetahubArtUrl(url: String): Pair<String, Boolean>? {
+        val m = METAHUB_ART_URL_RE.matchEntire(url.trim()) ?: return null
+        val slot = m.groupValues[1].lowercase(Locale.ROOT)
+        val tt = m.groupValues[2].lowercase(Locale.ROOT)
+        return tt to (slot == "background")
+    }
+
+    private fun parseMetaYear(raw: String): Int =
+        YEAR_FOUR_RE.find(raw)?.value?.toIntOrNull() ?: 0
+
+    private fun parseMetaRatingX10(raw: String): Int {
+        val v = raw.trim().toDoubleOrNull() ?: return 0
+        if (!v.isFinite() || v <= 0.0) return 0
+        return Math.round(v * 10.0).toInt().coerceIn(1, 100)
+    }
+
+    private fun parseMetaRuntimeMin(raw: String): Int {
+        val m = Regex("(\\d+)").find(raw) ?: return 0
+        val n = m.groupValues[1].toIntOrNull() ?: return 0
+        return n.coerceIn(0, 0xffff)
+    }
+
+    internal fun buildMetaCardCachePayload(item: CinemaDiscoverItem): JSONObject? {
+        val tt = extractImdbId(item.imdbId) ?: return null
+        val title = item.title.trim()
+        if (title.isEmpty()) return null
+        return JSONObject().apply {
+            put("id", "imdb:$tt")
+            put("kind", if (item.kind.equals("series", ignoreCase = true)) "series" else "movie")
+            put("title", title)
+            val year = parseMetaYear(item.year)
+            if (year > 0) put("year", year)
+            val ratingX10 = parseMetaRatingX10(item.rating)
+            if (ratingX10 > 0) put("ratingX10", ratingX10)
+            val runtimeMin = parseMetaRuntimeMin(item.runtime)
+            if (runtimeMin > 0) put("runtimeMin", runtimeMin)
+            if (item.genres.isNotEmpty()) put("genres", JSONArray(item.genres.take(16)))
+        }
+    }
+
+    internal fun buildMetaDetailCachePayload(meta: CinemaTitleMeta): JSONObject? {
+        val tt = extractImdbId(meta.imdbId) ?: return null
+        val title = meta.title.trim()
+        if (title.isEmpty()) return null
+        val itemsArr = JSONArray()
+        meta.episodes.values
+            .sortedWith(compareBy<CinemaEpisodeMeta> { it.season }.thenBy { it.episode })
+            .take(512)
+            .forEach { ep ->
+                if (ep.season >= 0 && ep.episode > 0) {
+                    val sPad = ep.season.toString().padStart(2, '0')
+                    val ePad = ep.episode.toString().padStart(2, '0')
+                    itemsArr.put(
+                        JSONObject().apply {
+                            put("label", ep.name.ifBlank { "Episode ${ep.episode}" })
+                            put("subId", "imdb:$tt:s${sPad}e${ePad}")
+                            put("season", ep.season)
+                            put("number", ep.episode)
+                            put("runtimeMin", 0)
+                        },
+                    )
+                }
+            }
+        val detailObj = JSONObject().apply {
+            put("synopsis", meta.description)
+            put("cast", JSONArray(meta.cast.take(64)))
+            put("directors", JSONArray())
+            put("tags", JSONArray(meta.genres.take(32)))
+            put("items", itemsArr)
+            put(
+                "externalIds",
+                JSONArray().put(
+                    JSONObject().put("key", "imdb").put("value", tt),
+                ),
+            )
+        }
+        return JSONObject().apply {
+            put("id", "imdb:$tt")
+            put("kind", if (meta.kind.equals("series", ignoreCase = true)) "series" else "movie")
+            put("title", title)
+            val year = parseMetaYear(meta.year)
+            if (year > 0) put("year", year)
+            val ratingX10 = parseMetaRatingX10(meta.rating)
+            if (ratingX10 > 0) put("ratingX10", ratingX10)
+            val runtimeMin = parseMetaRuntimeMin(meta.runtime)
+            if (runtimeMin > 0) put("runtimeMin", runtimeMin)
+            if (meta.genres.isNotEmpty()) put("genres", JSONArray(meta.genres.take(16)))
+            put("detail", detailObj)
+        }
+    }
+
+    internal fun writeThroughTitleMeta(meta: CinemaTitleMeta) {
+        if (!canWriteThroughLocalMeta()) return
+        val payload = buildMetaDetailCachePayload(meta) ?: return
+        val tt = extractImdbId(meta.imdbId) ?: return
+        enqueueMetaWriteback("detail:$tt", payload)
+    }
+
+    internal fun writeThroughDiscoverItems(items: List<CinemaDiscoverItem>) {
+        if (!canWriteThroughLocalMeta()) return
+        for (item in items.take(40)) {
+            val tt = extractImdbId(item.imdbId) ?: continue
+            val payload = buildMetaCardCachePayload(item) ?: continue
+            enqueueMetaWriteback("card:$tt", payload)
+        }
+    }
+
+    internal fun writeThroughArtBytes(url: String, rawBytes: ByteArray, decoded: Bitmap) {
+        if (!canWriteThroughLocalMeta()) return
+        val (tt, isBackdrop) = parseMetahubArtUrl(url) ?: return
+        val slot = if (isBackdrop) "backdrop" else "poster"
+        val dedupKey = "art:$tt:$slot"
+        if (metaWritebackSeen.contains(dedupKey)) return
+        val outBytes = if (rawBytes.size in 1..MAX_META_WRITEBACK_ART_BYTES) {
+            rawBytes
+        } else {
+            val baos = ByteArrayOutputStream()
+            val ok = runCatching { decoded.compress(Bitmap.CompressFormat.JPEG, 82, baos) }.getOrDefault(false)
+            if (!ok) return
+            val compressed = baos.toByteArray()
+            if (compressed.isEmpty() || compressed.size > MAX_META_WRITEBACK_ART_BYTES) return
+            compressed
+        }
+        val b64 = Base64.getEncoder().encodeToString(outBytes)
+        val payload = JSONObject().apply {
+            put("id", "imdb:$tt")
+            put(if (isBackdrop) "backdropBase64" else "posterBase64", b64)
+        }
+        enqueueMetaWriteback(dedupKey, payload)
     }
 
     /**
@@ -1323,6 +1493,7 @@ object ExternalDiscoveryApi {
             val fromDisk = savedText?.let { parseCinemetaTitleMeta(it, tt, kind) }
             if (fromDisk != null) {
                 titleMetaCache[cacheKey] = fromDisk
+                writeThroughTitleMeta(fromDisk)
                 return@withContext fromDisk
             } else {
                 runCatching { metaFile.delete() }
@@ -1336,6 +1507,7 @@ object ExternalDiscoveryApi {
 
         val parsed = parseCinemetaTitleMeta(body, tt, kind) ?: return@withContext null
         titleMetaCache[cacheKey] = parsed
+        writeThroughTitleMeta(parsed)
         if (metaFile != null) {
             runCatching {
                 metaFile.parentFile?.mkdirs()
@@ -1466,6 +1638,8 @@ object ExternalDiscoveryApi {
         val data = CinemaDiscoverData(genre = normGenre, movies = movies, series = series)
         if (movies.isNotEmpty() || series.isNotEmpty()) {
             cinemaDiscoverCache[normGenre] = data
+            writeThroughDiscoverItems(movies)
+            writeThroughDiscoverItems(series)
             if (movieFile != null && !moviesBody.isNullOrBlank()) {
                 runCatching {
                     movieFile.parentFile?.mkdirs()

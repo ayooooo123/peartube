@@ -17,7 +17,9 @@ import {
   artHashHex,
   canonicalMetaId,
   decodeCard,
-  encodeCard
+  decodeDetail,
+  encodeCard,
+  encodeDetail
 } from '../meta-wire.js'
 import { sniffArtHeader } from '../meta-image.js'
 import { asMimeCode } from './meta-helpers.js'
@@ -27,7 +29,8 @@ const ART_MAGIC_1 = 0x41
 const ART_HEADER_BYTES = 8
 const MAX_CACHE_ART_BYTES = 256 * 1024
 
-export function createArtDiskCache(dir, maxBytes) {
+export function createArtDiskCache(dir, initialMaxBytes) {
+  let maxBytes = Math.max(1024, Number(initialMaxBytes) || 1024)
   const index = new Map() // hashHex -> size (insertion order = LRU, oldest first)
   let totalBytes = 0
   let tmpSeq = 0
@@ -158,24 +161,46 @@ export function createArtDiskCache(dir, maxBytes) {
     }
   }
 
-  return { get, put, remove }
+  function setMaxBytes(nextMaxBytes) {
+    const clean = Math.max(1024, Number(nextMaxBytes) || 1024)
+    maxBytes = clean
+    evict()
+    return maxBytes
+  }
+
+  return { get, put, remove, setMaxBytes, getMaxBytes: () => maxBytes }
 }
 
-export function createCardDiskCache(dir, maxCards = 4000) {
-  const index = new Set()
+function createRecordDiskCache(
+  dir,
+  ext,
+  { maxEntries: initialMaxEntries, maxBytes: initialMaxBytes = 0, encode, decode }
+) {
+  let maxEntries = Math.max(1, Math.floor(Number(initialMaxEntries) || 1))
+  let maxBytes =
+    Number(initialMaxBytes) > 0 ? Math.max(512, Math.floor(Number(initialMaxBytes))) : 0
+  const index = new Map() // hashHex -> byteSize (insertion order = LRU, oldest first)
+  let totalBytes = 0
   let tmpSeq = 0
   const keyHash = (cid) => artHashHex(b4a.from(cid))
-  const fileFor = (h) => join(dir, `${h}.card`)
+  const fileFor = (h) => join(dir, `${h}${ext}`)
+
+  function dropHash(h) {
+    const sz = index.get(h) || 0
+    index.delete(h)
+    totalBytes = Math.max(0, totalBytes - sz)
+    try {
+      unlinkSync(fileFor(h))
+    } catch (err) {
+      void err
+    }
+  }
 
   function evict() {
-    for (const h of index) {
-      if (index.size <= maxCards) break
-      index.delete(h)
-      try {
-        unlinkSync(fileFor(h))
-      } catch (err) {
-        void err
-      }
+    while (index.size > maxEntries || (maxBytes > 0 && totalBytes > maxBytes && index.size > 0)) {
+      const oldest = index.keys().next().value
+      if (!oldest) break
+      dropHash(oldest)
     }
   }
 
@@ -191,18 +216,21 @@ export function createCardDiskCache(dir, maxCards = 4000) {
         }
         continue
       }
-      if (!name.endsWith('.card')) continue
-      const h = name.slice(0, -5).toLowerCase()
+      if (!name.endsWith(ext)) continue
+      const h = name.slice(0, -ext.length).toLowerCase()
       if (!HEX64.test(h)) continue
       try {
         const st = statSync(join(dir, name))
-        if (st.isFile()) entries.push({ h, mtimeMs: st.mtimeMs })
+        if (st.isFile()) entries.push({ h, size: st.size, mtimeMs: st.mtimeMs })
       } catch (err) {
         void err
       }
     }
     entries.sort((a, b) => a.mtimeMs - b.mtimeMs)
-    for (const e of entries) index.add(e.h)
+    for (const e of entries) {
+      index.set(e.h, e.size)
+      totalBytes += e.size
+    }
     evict()
   } catch (err) {
     void err
@@ -218,33 +246,39 @@ export function createCardDiskCache(dir, maxCards = 4000) {
       return null
     }
     try {
-      const card = decodeCard(raw)
-      if (card.id !== cid) return null
-      index.delete(h)
-      index.add(h)
-      return card
+      const rec = decode(raw)
+      if (rec.id !== cid) return null
+      const sz = raw.byteLength
+      if (index.has(h)) {
+        totalBytes = Math.max(0, totalBytes - index.get(h))
+        index.delete(h)
+      }
+      index.set(h, sz)
+      totalBytes += sz
+      return rec
     } catch (err) {
       void err
-      index.delete(h)
-      try {
-        unlinkSync(fileFor(h))
-      } catch (e) {
-        void e
-      }
+      dropHash(h)
       return null
     }
   }
 
-  function put(card) {
-    const encoded = encodeCard(card)
-    const h = keyHash(card.id)
+  function put(record) {
+    const encoded = encode(record)
+    const decoded = decode(encoded)
+    if (maxBytes > 0 && encoded.byteLength > maxBytes) return decoded
+    const h = keyHash(decoded.id)
     const tmpPath = join(dir, `${h}.tmp.${process.pid}.${++tmpSeq}`)
     try {
       mkdirSync(dir, { recursive: true })
       writeFileSync(tmpPath, encoded, { mode: 0o600 })
       renameSync(tmpPath, fileFor(h))
-      index.delete(h)
-      index.add(h)
+      if (index.has(h)) {
+        totalBytes = Math.max(0, totalBytes - index.get(h))
+        index.delete(h)
+      }
+      index.set(h, encoded.byteLength)
+      totalBytes += encoded.byteLength
       evict()
     } catch (err) {
       void err
@@ -254,10 +288,52 @@ export function createCardDiskCache(dir, maxCards = 4000) {
         void e
       }
     }
-    return decodeCard(encoded)
+    return decoded
   }
 
-  return { get, put }
+  function remove(cid) {
+    dropHash(keyHash(cid))
+  }
+
+  function setMaxEntries(nextMax) {
+    maxEntries = Math.max(1, Math.floor(Number(nextMax) || 1))
+    evict()
+    return maxEntries
+  }
+
+  function setMaxBytes(nextMaxBytes) {
+    maxBytes = Number(nextMaxBytes) > 0 ? Math.max(512, Math.floor(Number(nextMaxBytes))) : 0
+    evict()
+    return maxBytes
+  }
+
+  return {
+    get,
+    put,
+    remove,
+    setMaxEntries,
+    getMaxEntries: () => maxEntries,
+    setMaxBytes,
+    getMaxBytes: () => maxBytes,
+    getTotalBytes: () => totalBytes
+  }
+}
+
+export function createCardDiskCache(dir, maxCards = 4000) {
+  return createRecordDiskCache(dir, '.card', {
+    maxEntries: maxCards,
+    encode: encodeCard,
+    decode: decodeCard
+  })
+}
+
+export function createDetailDiskCache(dir, maxDetails = 2000, maxBytes = 0) {
+  return createRecordDiskCache(dir, '.detail', {
+    maxEntries: maxDetails,
+    maxBytes,
+    encode: encodeDetail,
+    decode: decodeDetail
+  })
 }
 
 export function storeCachedArtBlob(artCache, bytes) {
@@ -276,7 +352,52 @@ export function storeCachedArtBlob(artCache, bytes) {
   return hash
 }
 
-export function cacheLocalMeta(artCache, cardCache, input = {}) {
+function mergeLocalDetail(detailCache, cid, rawDetail, backdropHash) {
+  const prev = detailCache?.get(cid) || null
+  const d = rawDetail && typeof rawDetail === 'object' ? rawDetail : null
+  if (!d) return prev
+  const synopsis =
+    typeof d.synopsis === 'string' && d.synopsis.trim() ? d.synopsis : prev?.synopsis || ''
+  const cast = Array.isArray(d.cast) && d.cast.length > 0 ? d.cast : prev?.cast || []
+  const directors =
+    Array.isArray(d.directors) && d.directors.length > 0 ? d.directors : prev?.directors || []
+  const tags = Array.isArray(d.tags) && d.tags.length > 0 ? d.tags : prev?.tags || []
+  const items = Array.isArray(d.items) && d.items.length > 0 ? d.items : prev?.items || []
+  const externalIds =
+    Array.isArray(d.externalIds) && d.externalIds.length > 0
+      ? d.externalIds
+      : prev?.externalIds || []
+  const resolvedBackdrop =
+    backdropHash ||
+    (typeof d.backdropHash === 'string' && HEX64.test(d.backdropHash.trim().toLowerCase())
+      ? d.backdropHash.trim().toLowerCase()
+      : '') ||
+    prev?.backdropHash ||
+    ''
+  try {
+    return detailCache.put({
+      id: cid,
+      synopsis,
+      cast,
+      directors,
+      tags,
+      backdropHash: resolvedBackdrop,
+      items,
+      externalIds,
+      updatedAt: Date.now()
+    })
+  } catch (err) {
+    throw Object.assign(new Error(err?.message || 'Invalid metadata detail'), { status: 400 })
+  }
+}
+
+export function cacheLocalMeta(artCache, cardCache, detailCacheOrInput, maybeInput) {
+  const hasDetailCache =
+    detailCacheOrInput &&
+    typeof detailCacheOrInput.get === 'function' &&
+    typeof detailCacheOrInput.put === 'function'
+  const detailCache = hasDetailCache ? detailCacheOrInput : null
+  const input = (hasDetailCache ? maybeInput : detailCacheOrInput) || {}
   const cid = canonicalMetaId(input.id)
   if (!cid)
     throw Object.assign(new Error('Valid canonical metadata id is required'), { status: 400 })
@@ -291,20 +412,51 @@ export function cacheLocalMeta(artCache, cardCache, input = {}) {
   const kind = META_KINDS.includes(rawKind) ? rawKind : prev?.kind || defaultKind
   const numYear = Number(input.year)
   const numRating = Number(input.ratingX10)
-  const card = cardCache.put({
-    id: cid,
-    kind,
-    title: cleanText(input.title || '') || prev?.title || cid,
-    subtitle: cleanText(input.subtitle || '') || prev?.subtitle || '',
-    year: Number.isSafeInteger(numYear) && numYear > 0 ? numYear : prev?.year || 0,
-    ratingX10: Number.isSafeInteger(numRating) && numRating > 0 ? numRating : prev?.ratingX10 || 0,
-    genres:
-      Array.isArray(input.genres) && input.genres.length > 0 ? input.genres : prev?.genres || [],
-    runtimeMin: prev?.runtimeMin || 0,
-    thumbHash: prev?.thumbHash || b4a.alloc(0),
-    posterHash,
-    backdropHash,
-    updatedAt: Date.now()
-  })
-  return { cached: true, id: cid, posterHash, backdropHash, card }
+  const numRuntime = Number(input.runtimeMin)
+  const cleanTitle = cleanText(input.title || '')
+  const cleanSubtitle = cleanText(input.subtitle || '')
+  const hasRealTitle = Boolean(cleanTitle || prev?.title)
+  const hasCardUpdate = Boolean(
+    hasRealTitle &&
+    (prev ||
+      posterHash ||
+      backdropHash ||
+      cleanTitle ||
+      cleanSubtitle ||
+      (Number.isSafeInteger(numYear) && numYear > 0) ||
+      (Number.isSafeInteger(numRating) && numRating > 0) ||
+      (Number.isSafeInteger(numRuntime) && numRuntime > 0) ||
+      (Array.isArray(input.genres) && input.genres.length > 0))
+  )
+  let card = prev
+  if (hasCardUpdate) {
+    try {
+      card = cardCache.put({
+        id: cid,
+        kind,
+        title: cleanTitle || prev.title,
+        subtitle: cleanSubtitle || prev?.subtitle || '',
+        year: Number.isSafeInteger(numYear) && numYear > 0 ? numYear : prev?.year || 0,
+        ratingX10:
+          Number.isSafeInteger(numRating) && numRating > 0 ? numRating : prev?.ratingX10 || 0,
+        genres:
+          Array.isArray(input.genres) && input.genres.length > 0
+            ? input.genres
+            : prev?.genres || [],
+        runtimeMin:
+          Number.isSafeInteger(numRuntime) && numRuntime > 0 ? numRuntime : prev?.runtimeMin || 0,
+        thumbHash: prev?.thumbHash || b4a.alloc(0),
+        posterHash,
+        backdropHash,
+        updatedAt: Date.now()
+      })
+    } catch (err) {
+      throw Object.assign(new Error(err?.message || 'Invalid metadata card'), { status: 400 })
+    }
+  }
+  const detail =
+    detailCache && input.detail && typeof input.detail === 'object'
+      ? mergeLocalDetail(detailCache, cid, input.detail, backdropHash)
+      : null
+  return { cached: true, id: cid, posterHash, backdropHash, card, detail }
 }

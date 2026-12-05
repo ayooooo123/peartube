@@ -1,11 +1,28 @@
 package com.peartube.app
 
 import com.peartube.app.player.Chapter
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.Locale
 
 const val NOTICE_BANNER_AUTO_DISMISS_MS = 4_500L
 const val ERROR_BANNER_AUTO_DISMISS_MS = 6_500L
 const val MAX_WATCHED_DISCOVER_URLS = 64
+
+/**
+ * Atomically clears [state] when [expected] is null (explicit user dismiss) or matches the
+ * currently displayed notice (auto-dismiss timer), preventing a stale timer from clearing
+ * a newer consecutive notice.
+ */
+internal fun dismissNoticeState(
+    state: MutableStateFlow<String?>,
+    expected: String? = null,
+): Boolean {
+    while (true) {
+        val current = state.value ?: return false
+        if (expected != null && current != expected) return false
+        if (state.compareAndSet(current, null)) return true
+    }
+}
 
 enum class SkipPromptKind {
     Intro,

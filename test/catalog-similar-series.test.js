@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createServer } from 'node:http'
+import { Agent, createServer } from 'node:http'
 import test from 'node:test'
 import { httpFetch } from '../src/external/http-client.js'
 import { createSimilarEngine, rankSimilarCandidates } from '../src/external/similar.js'
@@ -417,6 +417,35 @@ test('a request policy can refuse a redirect hop', async () => {
     const ok = await httpFetch(url, { allowPrivate: true, allowHop: () => true })
     assert.equal(ok.status, 200)
   } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test('a request policy can refuse the stale keep-alive retry', async () => {
+  // The pooled socket dies before the second answer, and the privacy switch turns on while
+  // that request is in flight: the retry must not send the URL again.
+  let blocked = false
+  const hits = []
+  const server = createServer((req, res) => {
+    hits.push(req.url)
+    if (hits.length === 2) {
+      blocked = true
+      req.socket.destroy()
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const agent = { http: new Agent({ keepAlive: true }) }
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/meta/movie/${CASINO_ROYALE}.json`
+    const opts = { allowPrivate: true, agent, allowHop: () => !blocked }
+    assert.equal((await httpFetch(url, opts)).status, 200)
+    await assert.rejects(httpFetch(url, opts))
+    assert.equal(hits.length, 2, 'no retry after the privacy switch turned on')
+  } finally {
+    agent.http.destroy()
     await new Promise((resolve) => server.close(resolve))
   }
 })

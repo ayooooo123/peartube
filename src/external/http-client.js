@@ -173,8 +173,9 @@ export function httpFetch(url, opts = {}) {
     allowPrivate = privateUrlsAllowed(),
     binary = false,
     agent = false,
-    // Optional policy check for every redirect hop (e.g. a privacy switch that turned on
-    // mid-request); returning false fails the request instead of following the redirect.
+    // Optional policy check before every follow-up dispatch: each redirect hop and the stale
+    // socket retry (e.g. a privacy switch that turned on mid-request). Returning false fails
+    // the request instead of sending again.
     allowHop = null,
     // One deadline for the whole redirect chain; each hop gets only the time left.
     deadlineAt = Date.now() + timeoutMs
@@ -282,6 +283,10 @@ export function httpFetch(url, opts = {}) {
       if (canRetryStale) {
         // The retry shares this request's deadline.
         if (deadlineAt > Date.now()) {
+          if (allowHop && !allowHop(url)) {
+            done(Object.assign(new Error('Retry blocked by request policy'), { status: 451 }))
+            return
+          }
           done(null, httpFetch(url, { ...opts, deadlineAt, _staleRetry: true }))
           return
         }

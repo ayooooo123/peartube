@@ -341,7 +341,10 @@ export function createPeerCommands(getState, opts = {}) {
     // to load the clearnet copy. Privacy modes wait on the peers instead.
     if (kind === 'poster' || kind === 'backdrop' || kind === 'logo') {
       const [tt, hash = ''] = String(id).split(':')
-      const art = await titleArt(st.node?.meta, kind, tt, { local: !isClearnetMetaBlocked(st), hash })
+      const art = await titleArt(st.node?.meta, kind, tt, {
+        local: !isClearnetMetaBlocked(st),
+        hash
+      })
       if (!art) return empty
       return {
         found: true,

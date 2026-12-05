@@ -189,7 +189,9 @@ export async function handleLegacyArtRequest(req, res, url, state, cors) {
     const hash = HEX64_LOWER.test(hint) ? hint : await titleArtHash(meta, kind, tt, false)
     res.writeHead(
       hash ? 302 : missingStatus,
-      hash ? { ...cors, location: `/v1/art/${hash}`, 'cache-control': LEGACY_ART_CACHE_CONTROL } : cors
+      hash
+        ? { ...cors, location: `/v1/art/${hash}`, 'cache-control': LEGACY_ART_CACHE_CONTROL }
+        : cors
     )
     res.end()
     return true

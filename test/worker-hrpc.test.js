@@ -95,11 +95,13 @@ test('protocol bridge auto-detects HRPC and serves all 8 commands including stre
     settings: { view: () => ({ replicate: false, cacheMaxGb: 4 }) },
     node: {
       meta: {
-        getCard: async (id) => ({
-          'imdb:tt0133093': { id, posterHash: artHex },
-          'imdb:tt0000002': { id, posterHash: 'd'.repeat(64) }
-        })[id] || null,
-        getArt: async (id) => (id === artHex || id === 'd'.repeat(64) ? { mime: 'image/webp', bytes: artBytes } : null),
+        getCard: async (id) =>
+          ({
+            'imdb:tt0133093': { id, posterHash: artHex },
+            'imdb:tt0000002': { id, posterHash: 'd'.repeat(64) }
+          })[id] || null,
+        getArt: async (id) =>
+          id === artHex || id === 'd'.repeat(64) ? { mime: 'image/webp', bytes: artBytes } : null,
         getLocalCard: async (id) => peerState.node.meta.getCard(id),
         // Bytes for tt0000002's poster exist only on peers, never on this device.
         getLocalArt: async (id) => (id === artHex ? { mime: 'image/webp', bytes: artBytes } : null)
@@ -207,7 +209,11 @@ test('protocol bridge auto-detects HRPC and serves all 8 commands including stre
   assert.equal(missingTitleArt.found, false)
   // The app passes the hash it already knows as `<tt>:<hash>`. It loads from this device even when the title's
   // card is only on peers.
-  const hintedTitleArt = await client.artGet({ kind: 'poster', id: `tt0000003:${artHex}`, provider: '' })
+  const hintedTitleArt = await client.artGet({
+    kind: 'poster',
+    id: `tt0000003:${artHex}`,
+    provider: ''
+  })
   assert.equal(hintedTitleArt.found, true)
   assert.equal(hintedTitleArt.etag, `"${artHex}"`)
 

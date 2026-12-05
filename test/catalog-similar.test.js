@@ -675,8 +675,8 @@ test('titleDetail keeps /v1/art/<hash> links for P2P art so IPC clients can rout
     getNode: () => ({
       search: async () => [],
       meta: {
-        getCard: async id => ({ id, kind: 'movie', title: 'The Matrix', posterHash }),
-        getDetail: async id => ({ id, backdropHash })
+        getCard: async (id) => ({ id, kind: 'movie', title: 'The Matrix', posterHash }),
+        getDetail: async (id) => ({ id, backdropHash })
       }
     }),
     isClearnetBlocked: () => true

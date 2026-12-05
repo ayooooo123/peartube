@@ -2,12 +2,62 @@
 // Checks PearTube P2P metadata mesh (`node.meta`) first, then Cinemeta (zero-key default)
 // and optional TMDB enrichment, strictly honoring `p2pOnlyMetadata` and `privateRouting`.
 import { CINEMETA_URL } from '../art.js'
-import { httpJson } from './http-client.js'
+import { httpFetch, httpJson } from './http-client.js'
 import { createSimilarEngine } from './similar.js'
 
 const CATALOG_TTL_MS = 10 * 60_000
 const DETAIL_TTL_MS = 15 * 60_000
 const IMDB_RE = /^tt\d{5,10}$/
+const MAX_WRITE_THROUGH_ART_BYTES = 256 * 1024
+
+function parseRatingX10(raw) {
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? Math.min(100, Math.max(0, Math.round(n * 10))) : 0
+}
+
+function parseRuntimeMin(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.min(0xffff, Math.round(raw))
+  }
+  const m = String(raw || '').match(/(\d+)/)
+  return m ? Math.min(0xffff, Number(m[1])) : 0
+}
+
+function pad2(n) {
+  return String(Math.max(0, Number(n) || 0)).padStart(2, '0')
+}
+
+function mapWireEpisodes(items) {
+  if (!Array.isArray(items)) return []
+  const out = []
+  for (const it of items) {
+    const season = Number(it?.season)
+    const episode = Number(it?.number)
+    if (!Number.isInteger(season) || season <= 0 || !Number.isInteger(episode) || episode <= 0)
+      continue
+    out.push({
+      season,
+      episode,
+      title: String(it?.label || `Episode ${episode}`),
+      overview: '',
+      released: '',
+      thumbnail: ''
+    })
+  }
+  out.sort((a, b) => a.season - b.season || a.episode - b.episode)
+  return out
+}
+
+function toWireDetailItems(imdbId, episodes) {
+  if (!Array.isArray(episodes)) return []
+  return episodes.slice(0, 512).map((ep) => ({
+    label: String(ep.title || `Episode ${ep.episode}`),
+    subId: `imdb:${imdbId}:s${pad2(ep.season)}e${pad2(ep.episode)}`,
+    season: ep.season,
+    number: ep.episode,
+    runtimeMin: 0
+  }))
+}
 
 function normalizeCatalogItem(m, fallbackType) {
   const imdbId = String(m?.imdb_id || m?.id || '').trim()
@@ -75,6 +125,7 @@ export function createCatalogService({
 }) {
   const catalogCache = new Map()
   const detailCache = new Map()
+  const artWritebackSeen = new Set()
   const similarEngine = createSimilarEngine({
     getCinemetaUrl,
     getTmdbApiKey,
@@ -85,6 +136,93 @@ export function createCatalogService({
   function clearnetBase() {
     if (isClearnetBlocked()) return ''
     return String(getCinemetaUrl() || CINEMETA_URL).replace(/\/+$/, '')
+  }
+
+  function writeThroughCard(node, item) {
+    if (!node?.meta?.cacheLocal || !item?.id || !item?.title) return
+    try {
+      node.meta.cacheLocal({
+        id: item.id,
+        kind: item.type === 'series' ? 'series' : 'movie',
+        title: item.title,
+        year: item.year || 0,
+        ratingX10: parseRatingX10(item.rating),
+        runtimeMin: parseRuntimeMin(item.runtime),
+        genres: Array.isArray(item.genres) ? item.genres : []
+      })
+    } catch (err) {
+      void err
+    }
+  }
+
+  function writeThroughTitle(node, meta) {
+    if (!node?.meta?.cacheLocal || !meta?.id || !meta?.title) return
+    try {
+      node.meta.cacheLocal({
+        id: meta.id,
+        kind: meta.type === 'series' ? 'series' : 'movie',
+        title: meta.title,
+        year: meta.year || 0,
+        ratingX10: parseRatingX10(meta.rating),
+        runtimeMin: parseRuntimeMin(meta.runtime),
+        genres: Array.isArray(meta.genres) ? meta.genres : [],
+        detail: {
+          synopsis: meta.description || '',
+          cast: Array.isArray(meta.cast) ? meta.cast : [],
+          directors: Array.isArray(meta.director) ? meta.director : [],
+          tags: Array.isArray(meta.genres) ? meta.genres : [],
+          items: toWireDetailItems(meta.imdbId, meta.episodes),
+          externalIds: [{ key: 'imdb', value: meta.imdbId }]
+        }
+      })
+    } catch (err) {
+      void err
+    }
+  }
+
+  function enqueueArtWriteThrough(node, meta, existingCard) {
+    if (!node?.meta?.cacheLocal || isClearnetBlocked()) return
+    const slots = [
+      {
+        field: 'posterBytes',
+        slot: 'poster',
+        url: meta.poster,
+        haveHash: Boolean(existingCard?.posterHash)
+      },
+      {
+        field: 'backdropBytes',
+        slot: 'backdrop',
+        url: meta.backdrop,
+        haveHash: Boolean(existingCard?.backdropHash)
+      }
+    ]
+    for (const s of slots) {
+      if (s.haveHash || typeof s.url !== 'string' || !/^https?:\/\//i.test(s.url)) continue
+      const seenKey = `${meta.imdbId}:${s.slot}`
+      if (artWritebackSeen.has(seenKey)) continue
+      if (artWritebackSeen.size >= 512) artWritebackSeen.clear()
+      artWritebackSeen.add(seenKey)
+      httpFetch(s.url, {
+        binary: true,
+        timeoutMs: 5_000,
+        maxBytes: MAX_WRITE_THROUGH_ART_BYTES,
+        allowPrivate
+      })
+        .then((res) => {
+          if (res?.status !== 200 || !res.body?.byteLength) return
+          if (res.body.byteLength > MAX_WRITE_THROUGH_ART_BYTES) return
+          if (getNode?.() !== node) return
+          node.meta?.cacheLocal?.({
+            id: meta.id,
+            kind: meta.type === 'series' ? 'series' : 'movie',
+            title: meta.title,
+            [s.field]: res.body
+          })
+        })
+        .catch((err) => {
+          void err
+        })
+    }
   }
 
   async function annotate(items) {
@@ -132,6 +270,10 @@ export function createCatalogService({
       .slice(0, 60)
     if (catalogCache.size > 128) catalogCache.clear()
     catalogCache.set(key, { items, source: 'cinemeta', at: Date.now() })
+    const node = getNode?.()
+    if (node?.meta?.cacheLocal) {
+      for (const item of items) writeThroughCard(node, item)
+    }
     return { items: await annotate(items), source: 'cinemeta' }
   }
 
@@ -148,28 +290,35 @@ export function createCatalogService({
 
     let meta = null
     let source = 'p2p'
-    if (node?.meta?.getDetail) {
+    let p2pCard = null
+    let p2pDetail = null
+    if (node?.meta?.getDetail || node?.meta?.getCard) {
       const [card, detail] = await Promise.all([
         node.meta.getCard?.(`imdb:${imdbId}`).catch(() => null),
-        node.meta.getDetail(`imdb:${imdbId}`).catch(() => null)
+        node.meta.getDetail?.(`imdb:${imdbId}`).catch(() => null)
       ])
+      p2pCard = card
+      p2pDetail = detail
       if (card || detail) {
+        let genres = []
+        if (Array.isArray(card?.genres) && card.genres.length > 0) genres = card.genres
+        else if (Array.isArray(detail?.tags)) genres = detail.tags
+        const backdropHash = detail?.backdropHash || card?.backdropHash || ''
         meta = {
           imdbId,
           id: `imdb:${imdbId}`,
           type: card?.kind === 'series' ? 'series' : 'movie',
-          title: card?.title || detail?.title || imdbId,
+          title: card?.title || imdbId,
           year: card?.year || null,
-          rating: card?.rating ? String(card.rating) : '',
-          runtime: detail?.runtime ? String(detail.runtime) : '',
-          genres: Array.isArray(detail?.genres) ? detail.genres : [],
-          description: detail?.overview || '',
+          rating: card?.ratingX10 ? (card.ratingX10 / 10).toFixed(1) : '',
+          runtime: card?.runtimeMin ? `${card.runtimeMin} min` : '',
+          genres,
+          description: detail?.synopsis || card?.subtitle || '',
           cast: Array.isArray(detail?.cast) ? detail.cast : [],
+          director: Array.isArray(detail?.directors) ? detail.directors : [],
           poster: card?.posterHash ? `/v1/art/${card.posterHash}` : `/v1/poster/${imdbId}`,
-          backdrop: detail?.backdropHash
-            ? `/v1/art/${detail.backdropHash}`
-            : `/v1/backdrop/${imdbId}`,
-          episodes: Array.isArray(detail?.episodes) ? detail.episodes : []
+          backdrop: backdropHash ? `/v1/art/${backdropHash}` : `/v1/backdrop/${imdbId}`,
+          episodes: mapWireEpisodes(detail?.items)
         }
       }
     }
@@ -181,7 +330,8 @@ export function createCatalogService({
     }
 
     const base = clearnetBase()
-    if ((!meta || (meta.type === 'series' && !meta.episodes?.length)) && base) {
+    const needsEnrich = !meta || !p2pDetail || (meta.type === 'series' && !meta.episodes?.length)
+    if (needsEnrich && base) {
       const types = type === 'series' ? ['series', 'movie'] : ['movie', 'series']
       for (const t of types) {
         const res = await httpJson(`${base}/meta/${t}/${imdbId}.json`, {
@@ -192,11 +342,21 @@ export function createCatalogService({
         if (!m || !m.name) continue
         const normalized = normalizeCatalogItem(m, t)
         if (!normalized) continue
-        meta = {
+        const enriched = {
           ...normalized,
           cast: Array.isArray(m.cast) ? m.cast.slice(0, 12) : [],
           director: Array.isArray(m.director) ? m.director.slice(0, 4) : [],
           episodes: normalizeEpisodes(m.videos)
+        }
+        writeThroughTitle(node, enriched)
+        enqueueArtWriteThrough(node, enriched, p2pCard)
+        meta = {
+          ...enriched,
+          poster: p2pCard?.posterHash ? `/v1/art/${p2pCard.posterHash}` : enriched.poster,
+          backdrop:
+            p2pDetail?.backdropHash || p2pCard?.backdropHash
+              ? `/v1/art/${p2pDetail?.backdropHash || p2pCard.backdropHash}`
+              : enriched.backdrop
         }
         source = 'cinemeta'
         if (detailCache.size > 256) detailCache.clear()

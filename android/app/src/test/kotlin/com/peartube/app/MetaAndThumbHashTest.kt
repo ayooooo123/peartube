@@ -705,4 +705,49 @@ class MetaAndThumbHashTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun metaWritebackBuildersEncodeCardDetailAndMetahubUrls() {
+        val meta = CinemaTitleMeta(
+            imdbId = "tt0133093",
+            kind = "series",
+            title = "The Matrix",
+            year = "1999",
+            rating = "8.7",
+            runtime = "136 min",
+            genres = listOf("Action", "Sci-Fi"),
+            description = "A computer hacker learns about reality.",
+            cast = listOf("Keanu Reeves", "Laurence Fishburne"),
+            posterUrl = "https://images.metahub.space/poster/medium/tt0133093/img",
+            backdropUrl = "https://images.metahub.space/background/medium/tt0133093/img",
+            episodes = mapOf(
+                (1 to 1) to CinemaEpisodeMeta(1, 1, "Pilot", "First ep", ""),
+            ),
+        )
+        val payload = ExternalDiscoveryApi.buildMetaDetailCachePayload(meta)
+        assertNotNull(payload)
+        assertEquals("imdb:tt0133093", payload?.optString("id"))
+        assertEquals("series", payload?.optString("kind"))
+        assertEquals(1999, payload?.optInt("year"))
+        assertEquals(87, payload?.optInt("ratingX10"))
+        assertEquals(136, payload?.optInt("runtimeMin"))
+        val detail = payload?.optJSONObject("detail")
+        assertNotNull(detail)
+        assertEquals("A computer hacker learns about reality.", detail?.optString("synopsis"))
+        assertEquals("Keanu Reeves", detail?.optJSONArray("cast")?.optString(0))
+        val ep = detail?.optJSONArray("items")?.optJSONObject(0)
+        assertEquals("imdb:tt0133093:s01e01", ep?.optString("subId"))
+        assertEquals(1, ep?.optInt("season"))
+        assertEquals(1, ep?.optInt("number"))
+
+        assertEquals(
+            "tt0133093" to false,
+            ExternalDiscoveryApi.parseMetahubArtUrl("https://images.metahub.space/poster/medium/tt0133093/img"),
+        )
+        assertEquals(
+            "tt0133093" to true,
+            ExternalDiscoveryApi.parseMetahubArtUrl("https://images.metahub.space/background/large/tt0133093/img"),
+        )
+        assertNull(ExternalDiscoveryApi.parseMetahubArtUrl("https://example.com/poster/tt0133093.jpg"))
+    }
 }

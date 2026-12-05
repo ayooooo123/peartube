@@ -2,6 +2,16 @@
 // worklet HRPC (`worklet/hrpc-server.js`) and HTTP (`src/http.js`).
 import b4a from 'b4a'
 import { HEX64 } from './protocol.js'
+import {
+  cacheLocalMetaPayload,
+  deleteMetaSource,
+  getMetaCardSerialized,
+  getMetaDetailSerialized,
+  getMetaListSerialized,
+  listMetaSources,
+  searchMetaSerialized,
+  updateMetaSources
+} from './meta-http.js'
 
 function requireFeature(obj, label) {
   if (!obj) throw new Error(`${label} unavailable on this peer`)
@@ -211,42 +221,40 @@ function buildHandlers(getState, { ensureHttpBridge = null } = {}) {
 
     // P2P Metadata
     'meta.sources.list': async () => {
-      const meta = requireFeature(S().node?.meta, 'Metadata')
-      return { sources: meta.listSources(), peerMesh: meta.peerStats?.() || null }
-    },
-    'meta.sources.add': async ({ key } = {}) => {
       const st = S()
-      const meta = requireFeature(st.node?.meta, 'Metadata')
-      const source = await meta.addSource(key)
-      await st.onMetaSourcesChanged?.(meta.listSources())
-      return { source, sources: meta.listSources() }
+      requireFeature(st.node?.meta, 'Metadata')
+      return listMetaSources(st)
+    },
+    'meta.sources.add': async (params = {}) => {
+      const st = S()
+      return updateMetaSources(st, params, {
+        requireNode: (node) => requireFeature(node, 'Node'),
+        notify: (ev) => st.notify?.(ev)
+      })
     },
     'meta.sources.delete': async ({ key } = {}) => {
       const st = S()
-      const meta = requireFeature(st.node?.meta, 'Metadata')
-      await meta.removeSource(key)
-      await st.onMetaSourcesChanged?.(meta.listSources())
-      return { removed: true, sources: meta.listSources() }
+      return deleteMetaSource(st, key, {
+        requireNode: (node) => requireFeature(node, 'Node'),
+        notify: (ev) => st.notify?.(ev)
+      })
     },
     'meta.search': async ({ kind = '', type = '', q = '', limit = 20 } = {}) => {
       const meta = requireFeature(S().node?.meta, 'Metadata')
-      const raw = meta.searchIndex ? await meta.searchIndex(kind || type, q, { limit }) : []
-      const list = Array.isArray(raw) ? raw : raw?.hits || []
-      return {
-        hits: list.map((h) => ({
-          ...h,
-          thumbHash: h.thumbHash?.byteLength ? b4a.toString(h.thumbHash, 'base64') : '',
-          posterUrl: h.posterHash ? `/v1/art/${h.posterHash}` : null
-        })),
-        source: list[0]?.source ?? raw?.source ?? null
-      }
+      return searchMetaSerialized(meta, { kind: kind || type, q, limit })
     },
-    'meta.card': async ({ id } = {}) => requireFeature(S().node?.meta, 'Metadata').getCard(id),
-    'meta.detail': async ({ id } = {}) => requireFeature(S().node?.meta, 'Metadata').getDetail(id),
+    'meta.card': async ({ id } = {}) =>
+      getMetaCardSerialized(requireFeature(S().node?.meta, 'Metadata'), id),
+    'meta.detail': async ({ id } = {}) =>
+      getMetaDetailSerialized(requireFeature(S().node?.meta, 'Metadata'), id),
     'meta.list': async ({ kind, slug } = {}) =>
-      requireFeature(S().node?.meta, 'Metadata').getList(kind, slug),
-    'meta.cache': async (params = {}) =>
-      requireFeature(S().node?.meta, 'Metadata').cacheRecord(params),
+      getMetaListSerialized(requireFeature(S().node?.meta, 'Metadata'), kind, slug),
+    'meta.cache': async (params = {}) => {
+      const st = S()
+      return cacheLocalMetaPayload(st, params, {
+        requireNode: (node) => requireFeature(node, 'Node')
+      })
+    },
 
     // Chromecast
     'chromecast.devices': async () => ({ devices: S().chromecast?.devices?.() || [] }),

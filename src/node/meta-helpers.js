@@ -69,7 +69,7 @@ function tryDecodeShardOwner(rec) {
 
 // Deterministic ACL gate for multi-writer Metadata Autobees: founder is owner; every other writer
 // must hold an explicit `writer/<hex>` grant (never an open-writer fallback).
-export function makeMetaApply(getChHex) {
+export function makeMetaApply(getChHex, hooks = null) {
   return async function apply(nodes, view, host) {
     const chHex = getChHex()
     const roles = new Map()
@@ -164,6 +164,14 @@ export function makeMetaApply(getChHex) {
       else w.tryDelete(k)
     }
     await w.flush()
+    if (hooks) {
+      for (const [kind, k] of ops) {
+        const keyStr = b4a.toString(k)
+        if (!keyStr.startsWith('card/') && !keyStr.startsWith('detail/')) continue
+        if (kind === 'put') hooks.onPut?.(keyStr)
+        else hooks.onRemove?.(keyStr)
+      }
+    }
   }
 }
 

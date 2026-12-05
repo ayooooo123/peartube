@@ -137,3 +137,117 @@ test(
     assert.deepEqual(peerArt.bytes, VALID_PNG)
   }
 )
+
+test(
+  'disk detail-cache persists across restart, enforces LRU eviction, and yields to signed Autobee catalogs',
+  { timeout: 60_000 },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'pt-detail-cache-'))
+    const testnet = await createTestnet(2)
+    let node = await createNode({
+      storage: dir,
+      bootstrap: testnet.bootstrap,
+      detailCacheMax: 2
+    })
+    const srv = createApi({ node })
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    const base = `http://127.0.0.1:${srv.address().port}`
+
+    t.after(async () => {
+      await new Promise((resolve) => srv.close(resolve))
+      if (node) await node.close().catch(() => {})
+      await testnet.destroy()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    // 1. Write 2 details via POST /v1/meta/cache (including detail-only payload without title/art).
+    const put1 = await fetch(`${base}/v1/meta/cache`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'imdb:tt0133093',
+        detail: {
+          synopsis: 'Cached Matrix synopsis.',
+          cast: ['Keanu Reeves'],
+          directors: ['Lana Wachowski'],
+          tags: ['Sci-Fi'],
+          items: [
+            {
+              label: 'Feature',
+              subId: 'imdb:tt0133093:s01e01',
+              season: 1,
+              number: 1,
+              runtimeMin: 136
+            }
+          ],
+          externalIds: [{ key: 'imdb', value: 'tt0133093' }]
+        }
+      })
+    })
+    assert.equal(put1.status, 200)
+    const r1 = await put1.json()
+    assert.equal(r1.detail.synopsis, 'Cached Matrix synopsis.')
+    assert.equal(r1.detail.source, 'local-cache')
+
+    const put2 = await fetch(`${base}/v1/meta/cache`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'imdb:tt0083658',
+        detail: { synopsis: 'Cached Blade Runner synopsis.', cast: ['Harrison Ford'] }
+      })
+    })
+    assert.equal(put2.status, 200)
+
+    // Touch tt0133093 so tt0083658 becomes oldest.
+    const touched = await node.meta.getDetail('imdb:tt0133093')
+    assert.equal(touched.synopsis, 'Cached Matrix synopsis.')
+
+    // Writing a 3rd detail evicts oldest (tt0083658) while keeping tt0133093 and tt0903747.
+    const put3 = await fetch(`${base}/v1/meta/cache`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'imdb:tt0903747',
+        detail: { synopsis: 'Cached Breaking Bad synopsis.', cast: ['Bryan Cranston'] }
+      })
+    })
+    assert.equal(put3.status, 200)
+    assert.equal(await node.meta.getDetail('imdb:tt0083658'), null, 'LRU must evict oldest detail')
+    assert.equal((await node.meta.getDetail('imdb:tt0133093')).synopsis, 'Cached Matrix synopsis.')
+    assert.equal(
+      (await node.meta.getDetail('imdb:tt0903747')).synopsis,
+      'Cached Breaking Bad synopsis.'
+    )
+
+    // 2. Rejects out-of-bounds detail payload with 400 (wire bounds enforcement).
+    const badDetail = await fetch(`${base}/v1/meta/cache`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'imdb:tt0133093',
+        detail: { cast: Array.from({ length: 80 }, (_, i) => `Actor ${i}`) }
+      })
+    })
+    assert.equal(badDetail.status, 400)
+
+    // 3. Persistence across node close + reopen.
+    await node.close()
+    node = await createNode({ storage: dir, bootstrap: testnet.bootstrap, detailCacheMax: 2 })
+    const afterRestart = await node.meta.getDetail('imdb:tt0133093')
+    assert.ok(afterRestart, 'detail-cache must persist across node restart')
+    assert.equal(afterRestart.synopsis, 'Cached Matrix synopsis.')
+    assert.equal(afterRestart.source, 'local-cache')
+
+    // 4. Signed Autobee catalog ALWAYS wins over opportunistic local-cache.
+    const ch = await node.meta.createChannel({ alias: 'Signed Catalog' })
+    await node.meta.putDetail(ch.key, {
+      id: 'imdb:tt0133093',
+      synopsis: 'Signed Autobee Matrix synopsis.',
+      cast: ['Keanu Reeves', 'Carrie-Anne Moss']
+    })
+    const signedDetail = await node.meta.getDetail('imdb:tt0133093')
+    assert.equal(signedDetail.synopsis, 'Signed Autobee Matrix synopsis.')
+    assert.equal(signedDetail.source, ch.key)
+  }
+)

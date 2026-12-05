@@ -208,12 +208,14 @@ const isWikidata = (url) => /^https:\/\/query(-next)?\.wikidata\.org\//.test(url
 
 // Cinemeta answers after a few ms, like a fast network. `searchDown` fails every Cinemeta
 // search after a delay (a timeout); `cinemetaDown` fails every Cinemeta request; `onlySeed`
-// fails every Cinemeta request except that title's own metadata. `wikidata` overrides the
-// Wikidata answer: { status, headers, delayMs }, read on every request.
+// fails every Cinemeta request except that title's own metadata, and `genreDelayMs` slows
+// genre catalog requests. `wikidata` overrides the Wikidata answer: { status, headers,
+// delayMs }, read on every request.
 function recordedHttp({
   searchDown = false,
   cinemetaDown = false,
   onlySeed = '',
+  genreDelayMs = 0,
   wikidata = {},
   onRequest
 } = {}) {
@@ -238,7 +240,10 @@ function recordedHttp({
       return { status: 200, headers: {}, data: { results: { bindings } } }
     }
     const seedOnlyMiss = onlySeed && !url.endsWith(`/meta/movie/${onlySeed}.json`)
-    await sleep((searchDown && url.includes('/search=')) || seedOnlyMiss ? 20 : 2)
+    const slowGenre = genreDelayMs && url.includes('/genre=')
+    await sleep(
+      slowGenre ? genreDelayMs : (searchDown && url.includes('/search=')) || seedOnlyMiss ? 20 : 2
+    )
     if (cinemetaDown || seedOnlyMiss || (searchDown && url.includes('/search='))) {
       return { status: 0, data: null }
     }
@@ -447,18 +452,26 @@ for (const [label, wikidata, recoverAfterMs] of [
   })
 }
 
-test('a reachable engine whose candidate sources fail still returns the known series', async () => {
-  // Seed metadata loads, but search, catalogs and enrichment fail: series stubs carry no
-  // genres and cannot score, so the engine used to return an empty list.
-  const engine = createSimilarEngine({
-    httpJsonFn: recordedHttp({ onlySeed: CASINO_ROYALE }).httpJsonFn
+for (const [label, timing] of [
+  ['Wikidata answers first', {}],
+  [
+    'Wikidata answers after search but before the genre catalogs',
+    { wikidata: { delayMs: 60 }, genreDelayMs: 150 }
+  ]
+]) {
+  test(`a reachable engine whose candidate sources fail still returns the known series (${label})`, async () => {
+    // Seed metadata loads, but search, catalogs and enrichment fail: series stubs carry no
+    // genres and cannot score, so the engine used to return an empty list.
+    const engine = createSimilarEngine({
+      httpJsonFn: recordedHttp({ onlySeed: CASINO_ROYALE, ...timing }).httpJsonFn
+    })
+    const res = await engine.similar(CASINO_ROYALE, { type: 'movie' })
+    const top5 = res.items.slice(0, 5).map((item) => item.imdbId)
+    assert.ok(top5.includes(QUANTUM_OF_SOLACE), `top 5 was ${top5.join(', ')}`)
+    assert.ok(top5.includes(SPECTRE), `top 5 was ${top5.join(', ')}`)
+    assert.equal(res.provisional, true, 'a degraded list is not final')
   })
-  const res = await engine.similar(CASINO_ROYALE, { type: 'movie' })
-  const top5 = res.items.slice(0, 5).map((item) => item.imdbId)
-  assert.ok(top5.includes(QUANTUM_OF_SOLACE), `top 5 was ${top5.join(', ')}`)
-  assert.ok(top5.includes(SPECTRE), `top 5 was ${top5.join(', ')}`)
-  assert.equal(res.provisional, true, 'a degraded list is not final')
-})
+}
 
 function countingLookup(answer) {
   let now = Date.UTC(2026, 11, 5)

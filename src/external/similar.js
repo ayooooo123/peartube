@@ -395,9 +395,10 @@ export function createSimilarEngine({
       { prolificCast, currentYear: new Date(getNow()).getFullYear() }
     ).slice(0, 100)
     // Candidate sources failed (search, catalogs, enrichment) but the series is known: series
-    // stubs carry no genres and cannot score, so return them alone rather than nothing.
-    if (!ranked.length) {
-      const fallback = seriesOnlyResult(imdbId, seriesMembers)
+    // stubs carry no genres and cannot score, so return them alone rather than nothing. Read
+    // the lookup now: it may have answered while the slower genre catalogs ran.
+    if (!ranked.length && mediaType === 'movie') {
+      const fallback = seriesOnlyResult(imdbId, seriesNow?.members)
       if (fallback) return fallback
     }
 

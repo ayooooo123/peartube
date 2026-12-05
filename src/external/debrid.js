@@ -40,6 +40,7 @@ function createDebridRequester(base, apiKey, opts = {}) {
       headers: { ...bearer(apiKey), ...init.headers },
       timeoutMs,
       allowPrivate,
+      allowSend: opts.allowSend,
       agent
     })
 }
@@ -408,6 +409,7 @@ export async function checkDebridCache(providers, candidates, opts = {}) {
       const client = createDebridClient(p, {
         timeoutMs: opts.timeoutMs || 4_000,
         allowPrivate: opts.allowPrivate,
+        allowSend: opts.allowSend,
         ...(opts.agent !== undefined ? { agent: opts.agent } : {})
       })
       const map = await client.checkCached(hashes)
@@ -460,6 +462,7 @@ export async function resolveWithDebrid(providers, candidate, sel = {}, opts = {
       const client = createDebridClient(p, {
         timeoutMs: opts.timeoutMs || 15_000,
         allowPrivate: opts.allowPrivate,
+        allowSend: opts.allowSend,
         ...(opts.agent !== undefined ? { agent: opts.agent } : {})
       })
       const resolved = await client.resolveMagnet(magnet, {

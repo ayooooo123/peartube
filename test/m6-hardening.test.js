@@ -111,7 +111,7 @@ test('extractInfoHash anchors btih boundaries and indexers/unified filter ZERO_H
   const ixRes = await searchIndexers([
     { name: 'Tz', type: 'torznab', enabled: true, url: `http://127.0.0.1:${port}/torznab` },
     { name: 'St', type: 'stremio', enabled: true, url: `http://127.0.0.1:${port}/stremio` }
-  ], { imdbId: 'tt0133093', type: 'movie', query: 'Valid' }, { allowPrivate: true })
+  ], { imdbId: 'tt0133093', type: 'movie', query: 'Valid' }, { allowPrivate: true, allowSend: () => true })
   assert.equal(ixRes.errors.length, 0)
   assert.deepEqual(ixRes.candidates.map(c => c.infoHash), [HEX40])
 })

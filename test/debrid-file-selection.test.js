@@ -75,7 +75,7 @@ test('resolveWithDebrid rejects misaligned fileIdx pointing to Sample.mkv or tin
         sizeBytes: 24_492_051_005
       },
       {},
-      { allowPrivate: true }
+      { allowPrivate: true, allowSend: () => true }
     )
     assert.equal(withName.url, 'https://cdn.example.invalid/file/10')
     assert.equal(withName.sizeBytes, 24_492_051_005)
@@ -84,7 +84,7 @@ test('resolveWithDebrid rejects misaligned fileIdx pointing to Sample.mkv or tin
       providers,
       { infoHash: hash, title: 'Superman 2025', fileIdx: 2, sizeBytes: 24_492_051_005 },
       {},
-      { allowPrivate: true }
+      { allowPrivate: true, allowSend: () => true }
     )
     assert.equal(noNameBonus.url, 'https://cdn.example.invalid/file/10')
   } finally {
@@ -106,7 +106,7 @@ test('resolveWithDebrid rejects misaligned fileIdx pointing to wrong episode in 
       providers,
       { infoHash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', title: 'Show S02E05', fileIdx: 0 },
       { season: 2, episode: 5 },
-      { allowPrivate: true }
+      { allowPrivate: true, allowSend: () => true }
     )
     assert.equal(picked.url, 'https://cdn.example.invalid/file/21')
   } finally {

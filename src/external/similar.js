@@ -60,7 +60,7 @@ export function createSimilarEngine({
     return String(getCinemetaUrl() || CINEMETA_URL).replace(/\/+$/, '')
   }
 
-  // Every engine request passes the privacy gate when it is sent and on each redirect hop.
+  // Every engine request passes the live privacy gate (httpFetch `allowSend`) on each send.
   async function fetchJson(url, timeoutMs = 4500, headers = undefined) {
     if (isClearnetBlocked()) return null
     return httpJsonFn(url, {
@@ -68,7 +68,7 @@ export function createSimilarEngine({
       allowPrivate,
       agent: httpsAgent,
       headers,
-      allowHop: () => !isClearnetBlocked()
+      allowSend: () => !isClearnetBlocked()
     }).catch(() => null)
   }
 

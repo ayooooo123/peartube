@@ -48,10 +48,15 @@ export function createExternalStreaming({
     (embeddedTorrent
       ? createEmbeddedTorrentResolver({ storage, getConfig: () => store.get().torrent, getNode })
       : null)
+  // Live privacy gate for external providers (debrid, indexers and addons, Usenet, the HTTP
+  // BitTorrent engine, the home relay). httpFetch checks it before every send.
+  const externalAllowed = () =>
+    !(getNode?.()?.privateRouting && !store.get().allowExternalOverClearnet)
   const torrent = createTorrentAdapter({
     getConfig: () => store.get().torrent,
     nativeResolver: resolver,
-    allowPrivate: allowPrivateUrls
+    allowPrivate: allowPrivateUrls,
+    allowSend: externalAllowed
   })
   const catalog = createCatalogService({
     getNode,
@@ -72,8 +77,7 @@ export function createExternalStreaming({
   })
 
   function assertExternalAllowed() {
-    const node = getNode?.()
-    if (node?.privateRouting && !store.get().allowExternalOverClearnet) {
+    if (!externalAllowed()) {
       throw Object.assign(
         new Error(
           'External providers are blocked while Private Routing is on (enable allowExternalOverClearnet in External Providers settings to override)'
@@ -165,7 +169,13 @@ export function createExternalStreaming({
 
   async function testTarget(opts = {}) {
     assertExternalAllowed()
-    return runExternalConnectionTest({ saved: store.get(), torrent, allowPrivateUrls, ...opts })
+    return runExternalConnectionTest({
+      saved: store.get(),
+      torrent,
+      allowPrivateUrls,
+      ...opts,
+      allowSend: externalAllowed
+    })
   }
 
   async function runUnifiedSearch(rawReq = {}, includePearTube = true) {
@@ -175,6 +185,7 @@ export function createExternalStreaming({
       node: getNode?.(),
       cfg: store.get(),
       allowPrivateUrls,
+      allowSend: externalAllowed,
       getCachedCandidatesForId: sessions.getCachedCandidatesForId
     })
     for (const c of ranked) sessions.rememberCandidate(c, meta)
@@ -193,7 +204,8 @@ export function createExternalStreaming({
       resolved = resolveDirectCandidate(candidate)
     } else if (candidate.kind === 'nzb') {
       resolved = await resolveUsenetCandidate(cfg.usenet, candidate, {
-        allowPrivate: allowPrivateUrls
+        allowPrivate: allowPrivateUrls,
+        allowSend: externalAllowed
       })
     } else if (cfg.debrid.some((d) => d.enabled && d.apiKey)) {
       resolved = await resolveDebridWithTorrentFallback({
@@ -202,6 +214,7 @@ export function createExternalStreaming({
         meta,
         torrent,
         allowPrivateUrls,
+        allowSend: externalAllowed,
         avoidProvider
       })
     } else if (cfg.torrent.enabled) {
@@ -428,7 +441,8 @@ export function createExternalStreaming({
         headers,
         body: { id: mediaId, title, source: { url: upstreamUrl }, private: Boolean(req.private) },
         timeoutMs: 15_000,
-        allowPrivate: allowPrivateUrls
+        allowPrivate: allowPrivateUrls,
+        allowSend: externalAllowed
       })
       if (res.status < 200 || res.status >= 300) {
         throw Object.assign(
@@ -470,6 +484,7 @@ export function createExternalStreaming({
       entry: active,
       cfg: store.get(),
       allowPrivateUrls,
+      allowSend: externalAllowed,
       force: opts.force !== false
     })
     return {

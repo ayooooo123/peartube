@@ -91,10 +91,10 @@ test('TorBox sequential calls reuse one keep-alive connection across checkDebrid
   const candidate = { infoHash: TEST_HASH, title: 'Feature Film 2025' }
 
   try {
-    const checked = await checkDebridCache(providers, [candidate], { allowPrivate: true })
+    const checked = await checkDebridCache(providers, [candidate], { allowPrivate: true, allowSend: () => true })
     assert.equal(checked[0].cached, true)
 
-    const resolved = await resolveWithDebrid(providers, checked[0], {}, { allowPrivate: true })
+    const resolved = await resolveWithDebrid(providers, checked[0], {}, { allowPrivate: true, allowSend: () => true })
     assert.equal(resolved.url, 'https://cdn.example.invalid/torbox/77/3.mkv')
     assert.deepEqual(seen, [
       '/torrents/checkcached',
@@ -106,8 +106,8 @@ test('TorBox sequential calls reuse one keep-alive connection across checkDebrid
 
     // Negative control: disabling pooling must open 4 separate sockets for the same 4 requests.
     const beforeControl = connections
-    await checkDebridCache(providers, [candidate], { allowPrivate: true, agent: false })
-    await resolveWithDebrid(providers, candidate, {}, { allowPrivate: true, agent: false })
+    await checkDebridCache(providers, [candidate], { allowPrivate: true, agent: false, allowSend: () => true })
+    await resolveWithDebrid(providers, candidate, {}, { allowPrivate: true, agent: false, allowSend: () => true })
     assert.equal(connections - beforeControl, 4, 'unpooled control must open 1 socket per request')
   } finally {
     closeDebridAgents()
@@ -175,7 +175,7 @@ test('Real-Debrid sequential resolveMagnet calls reuse one keep-alive connection
       providers,
       { infoHash: TEST_HASH, title: 'Movie 2025' },
       {},
-      { allowPrivate: true }
+      { allowPrivate: true, allowSend: () => true }
     )
     assert.equal(resolved.url, 'https://cdn.example.invalid/rd/movie.mkv')
     assert.equal(seen.length, 5)
@@ -216,13 +216,13 @@ test('stale keep-alive socket reset recovers once for GET, while fresh socket er
   const candidate = { infoHash: TEST_HASH, title: 'Feature Film 2025' }
 
   try {
-    await checkDebridCache(providers, [candidate], { allowPrivate: true })
+    await checkDebridCache(providers, [candidate], { allowPrivate: true, allowSend: () => true })
     assert.equal(connections, 1)
 
     let resolved = null
     let resolveErr = null
     try {
-      resolved = await resolveWithDebrid(providers, candidate, {}, { allowPrivate: true })
+      resolved = await resolveWithDebrid(providers, candidate, {}, { allowPrivate: true, allowSend: () => true })
     } catch (err) {
       resolveErr = err
     }
@@ -257,7 +257,7 @@ test('stale keep-alive socket reset recovers once for GET, while fresh socket er
   try {
     const client = createDebridClient(
       { id: 'tb-drop', type: 'torbox', apiKey: 'k', baseUrl: `http://127.0.0.1:${dropPort}` },
-      { allowPrivate: true }
+      { allowPrivate: true, allowSend: () => true }
     )
     await assert.rejects(() => client.testAccount())
     assert.equal(freshConnections, 1, 'fresh socket failure must not silently retry')
@@ -297,10 +297,10 @@ test('dropped reused POST does not retry or double-submit createtorrent', async 
   const candidate = { infoHash: TEST_HASH, title: 'Feature Film 2025' }
 
   try {
-    await checkDebridCache(providers, [candidate], { allowPrivate: true })
+    await checkDebridCache(providers, [candidate], { allowPrivate: true, allowSend: () => true })
     assert.equal(connections, 1)
 
-    await assert.rejects(() => resolveWithDebrid(providers, candidate, {}, { allowPrivate: true }))
+    await assert.rejects(() => resolveWithDebrid(providers, candidate, {}, { allowPrivate: true, allowSend: () => true }))
     assert.equal(arrivals, 1, 'dropped POST must arrive exactly once and never auto-retry')
     assert.equal(connections, 1, 'dropped POST must not open a retry connection')
   } finally {
@@ -322,12 +322,12 @@ test('strict allowPrivate=false pool is isolated from allowPrivate=true pooled s
   }
 
   try {
-    const allowedClient = createDebridClient(cfg, { allowPrivate: true })
+    const allowedClient = createDebridClient(cfg, { allowPrivate: true, allowSend: () => true })
     const ok = await allowedClient.testAccount()
     assert.equal(ok.ok, true)
     assert.equal(seen.length, 1)
 
-    const strictClient = createDebridClient(cfg, { allowPrivate: false })
+    const strictClient = createDebridClient(cfg, { allowPrivate: false, allowSend: () => true })
     await assert.rejects(() => strictClient.testAccount(), /Refusing to fetch/)
     assert.equal(
       seen.length,
@@ -382,9 +382,9 @@ test('HTTPS TLS pool reuses one secureConnection across sequential TorBox calls 
     import { checkDebridCache, resolveWithDebrid } from ${JSON.stringify(debridUrl)}
     const providers = [{ id: 'tb', type: 'torbox', apiKey: 'k', baseUrl: 'https://127.0.0.1:${port}', enabled: true }]
     const candidate = { infoHash: '${TEST_HASH}', title: 'Feature Film 2025' }
-    const checked = await checkDebridCache(providers, [candidate], { allowPrivate: true })
+    const checked = await checkDebridCache(providers, [candidate], { allowPrivate: true, allowSend: () => true })
     assert.equal(checked[0].cached, true)
-    const resolved = await resolveWithDebrid(providers, checked[0], {}, { allowPrivate: true })
+    const resolved = await resolveWithDebrid(providers, checked[0], {}, { allowPrivate: true, allowSend: () => true })
     assert.equal(resolved.url, 'https://cdn.example.invalid/torbox/77/3.mkv')
     // Intentionally do NOT call closeDebridAgents() or process.exit(): idle keep-alive sockets must be unref'd.
   `

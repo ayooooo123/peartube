@@ -207,7 +207,7 @@ export async function fetchNntpArticle (server, messageId, { timeoutMs = 15_000 
   }
 }
 
-export async function resolveUsenetCandidate (usenetCfg, candidate, { allowPrivate = false, timeoutMs = 15_000 } = {}) {
+export async function resolveUsenetCandidate (usenetCfg, candidate, { allowPrivate = false, allowSend, timeoutMs = 15_000 } = {}) {
   const bridge = usenetCfg?.bridge
   if (bridge?.enabled && bridge.url) {
     const base = bridge.url.replace(/\/+$/, '')
@@ -217,7 +217,8 @@ export async function resolveUsenetCandidate (usenetCfg, candidate, { allowPriva
       headers,
       body: { nzbUrl: candidate.nzbUrl, title: candidate.title },
       timeoutMs,
-      allowPrivate
+      allowPrivate,
+      allowSend
     })
     if (res.status >= 200 && res.status < 300 && res.data?.url) {
       return {
@@ -234,7 +235,7 @@ export async function resolveUsenetCandidate (usenetCfg, candidate, { allowPriva
   if (!servers.length) {
     throw Object.assign(new Error('No Usenet NNTP server or HTTP bridge configured'), { status: 400 })
   }
-  const nzbRes = await httpFetch(candidate.nzbUrl, { timeoutMs, allowPrivate })
+  const nzbRes = await httpFetch(candidate.nzbUrl, { timeoutMs, allowPrivate, allowSend })
   if (nzbRes.status < 200 || nzbRes.status >= 300) {
     throw new Error(`Failed to download NZB (HTTP ${nzbRes.status})`)
   }

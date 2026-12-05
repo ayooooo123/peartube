@@ -6,7 +6,7 @@ import { buildMagnet } from './release-parser.js'
 
 const MAX_FILE_IDX = 4095
 
-export function createTorrentAdapter ({ getConfig, nativeResolver = null, allowPrivate = false } = {}) {
+export function createTorrentAdapter ({ getConfig, nativeResolver = null, allowPrivate = false, allowSend } = {}) {
   function hasNative () {
     return typeof nativeResolver === 'function' || Boolean(nativeResolver && typeof nativeResolver.resolveMagnet === 'function')
   }
@@ -65,14 +65,14 @@ export function createTorrentAdapter ({ getConfig, nativeResolver = null, allowP
     const engineUrl = typeof cfg.engineUrl === 'string' ? cfg.engineUrl.trim() : ''
     if (engineUrl) {
       const base = engineUrl.replace(/\/+$/, '')
-      const res = await httpFetch(`${base}/echo`, { timeoutMs: 5_000, allowPrivate }).catch(err => {
+      const res = await httpFetch(`${base}/echo`, { timeoutMs: 5_000, allowPrivate, allowSend }).catch(err => {
         if (err?.code === 'ERR_SSRF' || err?.status === 400 || err?.status === 403) throw err
         return null
       })
       if (res && res.status >= 200 && res.status < 300) {
         return { ok: true, detail: `BitTorrent engine reachable (${base})` }
       }
-      const root = await httpFetch(base, { timeoutMs: 5_000, allowPrivate })
+      const root = await httpFetch(base, { timeoutMs: 5_000, allowPrivate, allowSend })
       if (root.status >= 200 && root.status < 400) {
         return { ok: true, detail: `BitTorrent engine reachable (${base})` }
       }
@@ -142,7 +142,8 @@ export function createTorrentAdapter ({ getConfig, nativeResolver = null, allowP
       method: 'POST',
       body: { action: 'add', link: magnet, title: candidate.title || '', save_to_db: false },
       timeoutMs: 12_000,
-      allowPrivate
+      allowPrivate,
+      allowSend
     }).catch(() => null)
 
     const hash = addRes?.data?.hash || candidate.infoHash

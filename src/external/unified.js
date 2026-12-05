@@ -358,6 +358,8 @@ export async function executeUnifiedSearch({
   node,
   cfg,
   allowPrivateUrls = false,
+  // Live privacy gate for indexer and debrid requests (httpFetch `allowSend`).
+  allowSend,
   getCachedCandidatesForId = null
 }) {
   const { req, explicitType, queryText } = normalizeSearchRequest(rawReq)
@@ -404,7 +406,7 @@ export async function executeUnifiedSearch({
             season: parsed.season,
             episode: parsed.episode
           },
-          { timeoutMs: 12_000, allowPrivate: allowPrivateUrls }
+          { timeoutMs: 12_000, allowPrivate: allowPrivateUrls, allowSend }
         )
       : Promise.resolve({ candidates: [], errors: [] })
   ])
@@ -425,7 +427,8 @@ export async function executeUnifiedSearch({
     canAskExternal && merged.length
       ? await checkDebridCache(cfg.debrid, merged, {
           timeoutMs: 4_000,
-          allowPrivate: allowPrivateUrls
+          allowPrivate: allowPrivateUrls,
+          allowSend
         })
       : merged
   const ranked = rankCandidates(withCache, cfg.ranking)

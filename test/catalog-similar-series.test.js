@@ -394,7 +394,7 @@ test('privacy that turns on during the seed fetch stops the Wikidata lookup and 
   assert.equal(flipped.res.source, 'p2p-only')
 })
 
-test('a request policy can refuse a redirect hop', async () => {
+test('the privacy gate can refuse a redirect hop', async () => {
   const hits = []
   const server = createServer((req, res) => {
     hits.push(req.url)
@@ -410,18 +410,18 @@ test('a request policy can refuse a redirect hop', async () => {
   try {
     const url = `http://127.0.0.1:${server.address().port}/start`
     await assert.rejects(
-      httpFetch(url, { allowPrivate: true, allowHop: () => false }),
-      /Redirect blocked/
+      httpFetch(url, { allowPrivate: true, allowSend: (u) => !u.endsWith('/next') }),
+      /blocked by privacy policy/
     )
     assert.deepEqual(hits, ['/start'])
-    const ok = await httpFetch(url, { allowPrivate: true, allowHop: () => true })
+    const ok = await httpFetch(url, { allowPrivate: true, allowSend: () => true })
     assert.equal(ok.status, 200)
   } finally {
     await new Promise((resolve) => server.close(resolve))
   }
 })
 
-test('a request policy can refuse the stale keep-alive retry', async () => {
+test('the privacy gate can refuse the stale keep-alive retry', async () => {
   // The pooled socket dies before the second answer, and the privacy switch turns on while
   // that request is in flight: the retry must not send the URL again.
   let blocked = false
@@ -440,7 +440,7 @@ test('a request policy can refuse the stale keep-alive retry', async () => {
   const agent = { http: new Agent({ keepAlive: true }) }
   try {
     const url = `http://127.0.0.1:${server.address().port}/meta/movie/${CASINO_ROYALE}.json`
-    const opts = { allowPrivate: true, agent, allowHop: () => !blocked }
+    const opts = { allowPrivate: true, agent, allowSend: () => !blocked }
     assert.equal((await httpFetch(url, opts)).status, 200)
     await assert.rejects(httpFetch(url, opts))
     assert.equal(hits.length, 2, 'no retry after the privacy switch turned on')
@@ -604,7 +604,10 @@ test('one request deadline covers every redirect hop', async () => {
   try {
     const url = `http://127.0.0.1:${server.address().port}/start`
     // Each hop alone fits in 400 ms; both together do not.
-    await assert.rejects(httpFetch(url, { allowPrivate: true, timeoutMs: 400 }), /timed out/)
+    await assert.rejects(
+      httpFetch(url, { allowPrivate: true, allowSend: () => true, timeoutMs: 400 }),
+      /timed out/
+    )
   } finally {
     server.closeAllConnections?.()
     await new Promise((resolve) => server.close(resolve))

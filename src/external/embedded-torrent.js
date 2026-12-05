@@ -291,6 +291,7 @@ export async function runExternalConnectionTest({
   saved,
   torrent,
   allowPrivateUrls,
+  allowSend,
   kind,
   config: item = {},
   id = ''
@@ -300,13 +301,14 @@ export async function runExternalConnectionTest({
     const merged = { ...existing, ...item, apiKey: item.apiKey || existing?.apiKey || '' }
     return createDebridClient(merged, {
       timeoutMs: 10_000,
-      allowPrivate: allowPrivateUrls
+      allowPrivate: allowPrivateUrls,
+      allowSend
     }).testAccount()
   }
   if (kind === 'indexer') {
     const existing = id ? saved.indexers.find((i) => i.id === id) : null
     const merged = { ...existing, ...item, apiKey: item.apiKey || existing?.apiKey || '' }
-    return testIndexer(merged, { timeoutMs: 10_000, allowPrivate: allowPrivateUrls })
+    return testIndexer(merged, { timeoutMs: 10_000, allowPrivate: allowPrivateUrls, allowSend })
   }
   if (kind === 'usenet') {
     const existing = id ? saved.usenet.servers.find((s) => s.id === id) : null
@@ -325,7 +327,8 @@ export async function runExternalConnectionTest({
     const res = await httpJson(`${url}/v1/status`, {
       headers,
       timeoutMs: 8_000,
-      allowPrivate: allowPrivateUrls
+      allowPrivate: allowPrivateUrls,
+      allowSend
     })
     if (res.status !== 200 || !res.data?.tracker)
       throw new Error(`Home relay answered HTTP ${res.status}`)
@@ -336,7 +339,13 @@ export async function runExternalConnectionTest({
 
 const REFRESH_COOLDOWN_MS = 5_000
 
-export async function refreshHttpTokenEntry({ entry, cfg, allowPrivateUrls, force = false }) {
+export async function refreshHttpTokenEntry({
+  entry,
+  cfg,
+  allowPrivateUrls,
+  allowSend,
+  force = false
+}) {
   if (!entry || entry.resolved?.kind !== 'http') return false
   const candidate = entry.meta?.candidate
   if (!candidate || candidate.kind === 'direct' || candidate.kind === 'nzb') return false
@@ -358,7 +367,8 @@ export async function refreshHttpTokenEntry({ entry, cfg, allowPrivateUrls, forc
   const task = (async () => {
     try {
       const fresh = await resolveWithDebrid(ordered, candidate, entry.meta, {
-        allowPrivate: allowPrivateUrls
+        allowPrivate: allowPrivateUrls,
+        allowSend
       })
       if (!fresh?.url) return false
       const prevSize = Number(entry.resolved.sizeBytes) || 0
@@ -388,12 +398,14 @@ export async function resolveDebridWithTorrentFallback({
   meta,
   torrent,
   allowPrivateUrls,
+  allowSend,
   avoidProvider = ''
 }) {
   try {
     const sel = avoidProvider ? { ...meta, avoidProvider } : meta
     const dRes = await resolveWithDebrid(cfg.debrid, candidate, sel, {
-      allowPrivate: allowPrivateUrls
+      allowPrivate: allowPrivateUrls,
+      allowSend
     })
     return { kind: 'http', ...dRes }
   } catch (debridErr) {

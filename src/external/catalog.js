@@ -133,6 +133,9 @@ export function createCatalogService({
     allowPrivate
   })
 
+  // Live privacy gate for every catalog request (httpFetch checks it before each send).
+  const allowSend = () => !isClearnetBlocked()
+
   function clearnetBase() {
     if (isClearnetBlocked()) return ''
     return String(getCinemetaUrl() || CINEMETA_URL).replace(/\/+$/, '')
@@ -206,7 +209,8 @@ export function createCatalogService({
         binary: true,
         timeoutMs: 5_000,
         maxBytes: MAX_WRITE_THROUGH_ART_BYTES,
-        allowPrivate
+        allowPrivate,
+        allowSend
       })
         .then((res) => {
           if (res?.status !== 200 || !res.body?.byteLength) return
@@ -260,7 +264,7 @@ export function createCatalogService({
     if (Number(skip) > 0) extra.push(`skip=${Number(skip)}`)
     const suffix = extra.length ? `/${extra.join('&')}.json` : '.json'
     const url = `${base}/catalog/${mediaType}/${encodeURIComponent(catalogId)}${suffix}`
-    const res = await httpJson(url, { timeoutMs: 10_000, allowPrivate })
+    const res = await httpJson(url, { timeoutMs: 10_000, allowPrivate, allowSend })
     if (res.status !== 200 || !Array.isArray(res.data?.metas)) {
       return { items: [], source: 'cinemeta', error: `Catalog answered ${res.status}` }
     }
@@ -336,7 +340,8 @@ export function createCatalogService({
       for (const t of types) {
         const res = await httpJson(`${base}/meta/${t}/${imdbId}.json`, {
           timeoutMs: 10_000,
-          allowPrivate
+          allowPrivate,
+          allowSend
         }).catch(() => null)
         const m = res?.status === 200 ? res.data?.meta : null
         if (!m || !m.name) continue

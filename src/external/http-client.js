@@ -1,7 +1,8 @@
 // Bare + Node SSRF-guarded HTTP(S) client for external indexers, debrid APIs, catalog lookups,
 // and the local Range stream proxy. Every hop (initial URL and redirects) is checked via src/ssrf.js
 // (either `agent: false` or a guarded keep-alive agent built with `guardedLookup`), and
-// Authorization/Cookie headers are stripped on cross-origin redirects.
+// Authorization/Cookie headers are stripped on cross-origin redirects. httpFetch also requires
+// the caller's live privacy gate (`allowSend`) and checks it before every send.
 import { Agent as HttpAgent, request as httpRequest } from 'node:http'
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https'
 import b4a from 'b4a'
@@ -173,21 +174,29 @@ export function httpFetch(url, opts = {}) {
     allowPrivate = privateUrlsAllowed(),
     binary = false,
     agent = false,
-    // Optional policy check before every follow-up dispatch: each redirect hop and the stale
-    // socket retry (e.g. a privacy switch that turned on mid-request). Returning false fails
-    // the request instead of sending again.
-    allowHop = null,
+    // Required live privacy gate, called with the URL before every send: the first request,
+    // each redirect hop and the stale-socket retry. When it returns false (e.g. Private Routing
+    // or P2P-only metadata turned on mid-request) the request fails and nothing is sent.
+    allowSend,
     // One deadline for the whole redirect chain; each hop gets only the time left.
     deadlineAt = Date.now() + timeoutMs
   } = opts
 
   return new Promise((resolve, reject) => {
+    if (typeof allowSend !== 'function') {
+      reject(new TypeError('httpFetch needs an allowSend privacy gate'))
+      return
+    }
     let u
     try {
       u = parseHttpUrl(url)
       checkUrlHost(u, allowPrivate)
     } catch (err) {
       reject(err)
+      return
+    }
+    if (!allowSend(u.href)) {
+      reject(Object.assign(new Error('Request blocked by privacy policy'), { status: 451 }))
       return
     }
     const baseHeaders = { 'user-agent': DEFAULT_UA, accept: '*/*', ...headers }
@@ -213,10 +222,7 @@ export function httpFetch(url, opts = {}) {
         if (REDIRECT_CODES.has(code) && res.headers.location && redirects < MAX_REDIRECTS) {
           res.resume?.()
           const nextUrl = new URL(res.headers.location, u)
-          if (allowHop && !allowHop(nextUrl.href)) {
-            done(Object.assign(new Error('Redirect blocked by request policy'), { status: 451 }))
-            return
-          }
+          // The next hop passes the privacy gate again when it is sent.
           const nextHeaders = nextUrl.origin === u.origin ? headers : stripCrossOriginAuth(headers)
           const nextMethod = code === 307 || code === 308 ? method : 'GET'
           const nextBody = code === 307 || code === 308 ? body : null
@@ -281,12 +287,8 @@ export function httpFetch(url, opts = {}) {
         !opts._staleRetry &&
         isStaleSocketError(err)
       if (canRetryStale) {
-        // The retry shares this request's deadline.
+        // The retry shares this request's deadline and passes the privacy gate again.
         if (deadlineAt > Date.now()) {
-          if (allowHop && !allowHop(url)) {
-            done(Object.assign(new Error('Retry blocked by request policy'), { status: 451 }))
-            return
-          }
           done(null, httpFetch(url, { ...opts, deadlineAt, _staleRetry: true }))
           return
         }

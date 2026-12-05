@@ -115,7 +115,7 @@ test('Stremio proxyHeaders.request extracts allowlisted headers, rejects invalid
       }
     ],
     { imdbId: 'tt1234567', type: 'movie' },
-    { allowPrivate: true }
+    { allowPrivate: true, allowSend: () => true }
   )
   assert.equal(ixRes.errors.length, 0)
   assert.equal(ixRes.candidates.length, 2)

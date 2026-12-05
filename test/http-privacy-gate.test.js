@@ -67,7 +67,8 @@ test('Private Routing that turns on during a pooled debrid request stops the sta
   const srv = await listen((req, res) => {
     const path = new URL(req.url, 'http://x').pathname
     seen.push(path)
-    if (path === '/torrents/createtorrent') return json(res, { success: true, data: { torrent_id: 77 } })
+    if (path === '/torrents/createtorrent')
+      return json(res, { success: true, data: { torrent_id: 77 } })
     if (path === '/torrents/mylist') {
       // The switch turns on while this request is in flight, then the reused socket dies.
       privateRouting = true
@@ -80,9 +81,7 @@ test('Private Routing that turns on during a pooled debrid request stops the sta
     closeDebridAgents()
     await srv.close()
   })
-  const providers = [
-    { id: 'tb', type: 'torbox', apiKey: 'k', baseUrl: srv.base, enabled: true }
-  ]
+  const providers = [{ id: 'tb', type: 'torbox', apiKey: 'k', baseUrl: srv.base, enabled: true }]
   await assert.rejects(
     resolveWithDebrid(
       providers,

@@ -394,7 +394,7 @@ test('privacy that turns on during the seed fetch stops the Wikidata lookup and 
   assert.equal(flipped.res.source, 'p2p-only')
 })
 
-test('the privacy gate can refuse a redirect hop', async () => {
+test('a request policy can refuse a redirect hop', async () => {
   const hits = []
   const server = createServer((req, res) => {
     hits.push(req.url)
@@ -421,7 +421,7 @@ test('the privacy gate can refuse a redirect hop', async () => {
   }
 })
 
-test('the privacy gate can refuse the stale keep-alive retry', async () => {
+test('a request policy can refuse the stale keep-alive retry', async () => {
   // The pooled socket dies before the second answer, and the privacy switch turns on while
   // that request is in flight: the retry must not send the URL again.
   let blocked = false

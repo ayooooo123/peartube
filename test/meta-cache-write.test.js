@@ -392,7 +392,7 @@ test(
     let nodeB = await createNode({
       storage: dirB,
       bootstrap: testnet.bootstrap,
-      tombstoneMax: 3
+      tombstoneMax: 50
     })
     let peerApi = await openPeerApi({
       node: nodeB,
@@ -540,7 +540,7 @@ test(
     nodeB = await createNode({
       storage: dirB,
       bootstrap: testnet.bootstrap,
-      tombstoneMax: 3
+      tombstoneMax: 50
     })
     peerApi = await openPeerApi({
       node: nodeB,

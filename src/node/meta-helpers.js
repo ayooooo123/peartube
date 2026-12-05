@@ -75,6 +75,8 @@ export function makeMetaApply(getChHex, hooks = null) {
     const roles = new Map()
     const seenArt = new Set()
     const deletedArt = new Set()
+    const batchPut = new Set()
+    const batchDel = new Set()
     const pendingShards = new Map() // shardKey -> { writer, coreKey }
     const ops = []
     async function resolveRole(writer) {
@@ -140,19 +142,35 @@ export function makeMetaApply(getChHex, hooks = null) {
         seenArt.add(op.hash)
         if (!existing) ops.push(['put', b4a.from(`art/${op.hash}`), op.raw])
       } else if (op.type === 'putCard') {
-        ops.push(['put', b4a.from(`card/${op.card.id}`), op.raw])
+        const keyStr = `card/${op.card.id}`
+        batchPut.add(keyStr)
+        batchDel.delete(keyStr)
+        ops.push(['put', b4a.from(keyStr), op.raw])
       } else if (op.type === 'putDetail') {
-        ops.push(['put', b4a.from(`detail/${op.detail.id}`), op.raw])
+        const keyStr = `detail/${op.detail.id}`
+        batchPut.add(keyStr)
+        batchDel.delete(keyStr)
+        ops.push(['put', b4a.from(keyStr), op.raw])
       } else if (op.type === 'setSnapshot') {
         if (role !== 'owner' && role !== 'mod') continue
         ops.push(['put', b4a.from('meta/searchSnapshot'), op.raw])
       } else if (op.type === 'remove') {
-        if ((role === 'owner' || role === 'mod') && isRemovableKey(op.key)) {
-          if (op.key.startsWith('art/')) {
-            const h = op.key.slice(4)
-            seenArt.delete(h)
-            deletedArt.add(h)
+        if ((role !== 'owner' && role !== 'mod') || !isRemovableKey(op.key)) continue
+        if (op.key.startsWith('art/')) {
+          const h = op.key.slice(4)
+          seenArt.delete(h)
+          deletedArt.add(h)
+          ops.push(['del', b4a.from(op.key)])
+        } else if (op.key.startsWith('card/') || op.key.startsWith('detail/')) {
+          const k = b4a.from(op.key)
+          const existed =
+            batchPut.has(op.key) || (!batchDel.has(op.key) && Boolean(await view.get(k)))
+          if (existed) {
+            batchPut.delete(op.key)
+            batchDel.add(op.key)
+            ops.push(['del', k])
           }
+        } else {
           ops.push(['del', b4a.from(op.key)])
         }
       }
@@ -164,12 +182,12 @@ export function makeMetaApply(getChHex, hooks = null) {
       else w.tryDelete(k)
     }
     await w.flush()
-    if (hooks) {
-      for (const [kind, k] of ops) {
-        const keyStr = b4a.toString(k)
-        if (!keyStr.startsWith('card/') && !keyStr.startsWith('detail/')) continue
-        if (kind === 'put') hooks.onPut?.(keyStr)
-        else hooks.onRemove?.(keyStr)
+    if (hooks && (batchPut.size || batchDel.size)) {
+      if (hooks.onBatch) {
+        hooks.onBatch({ sourceKey: chHex, puts: [...batchPut], removes: [...batchDel] })
+      } else {
+        for (const keyStr of batchPut) hooks.onPut?.(keyStr, chHex)
+        for (const keyStr of batchDel) hooks.onRemove?.(keyStr, chHex)
       }
     }
   }

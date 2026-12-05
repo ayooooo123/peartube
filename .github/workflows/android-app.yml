@@ -62,6 +62,11 @@ jobs:
       - name: Build Phone & TV Receiver APKs
         working-directory: android
         run: ./gradlew --console=plain :app:assembleDebug :tv:assembleDebug
+      - name: Run Phone unit tests (MetaAndThumbHashTest)
+        working-directory: android
+        run: |
+          ./gradlew --console=plain :app:testDebugUnitTest --tests 'com.peartube.app.MetaAndThumbHashTest'
+          cat app/build/test-results/testDebugUnitTest/TEST-com.peartube.app.MetaAndThumbHashTest.xml
       - uses: actions/upload-artifact@v4
         with:
           name: PearTube-debug-arm64

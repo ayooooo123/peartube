@@ -1,24 +1,62 @@
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { HEX64 } from '../protocol.js'
 import { createArtDiskCache, createCardDiskCache, createDetailDiskCache } from './meta-cache.js'
 
 const DEFAULT_TOMBSTONE_MAX = 5000
 
+const isMetaRecordKey = (key) =>
+  typeof key === 'string' && (key.startsWith('card/') || key.startsWith('detail/'))
+
 export function createTombstoneStore(filePath, initialMax = DEFAULT_TOMBSTONE_MAX) {
   const maxEntries = Math.max(1, Math.floor(Number(initialMax) || DEFAULT_TOMBSTONE_MAX))
-  const set = new Set()
+  const entries = new Map() // `${sourceKey}:${key}` -> [sourceKey, key]
+  const byKey = new Map() // key -> Set<sourceKey>
   let tmpSeq = 0
+
+  function addEntry(sourceKey, key) {
+    const id = `${sourceKey}:${key}`
+    entries.delete(id)
+    entries.set(id, [sourceKey, key])
+    let srcs = byKey.get(key)
+    if (!srcs) {
+      srcs = new Set()
+      byKey.set(key, srcs)
+    }
+    srcs.add(sourceKey)
+    while (entries.size > maxEntries) {
+      const oldestId = entries.keys().next().value
+      const oldest = entries.get(oldestId)
+      entries.delete(oldestId)
+      if (oldest) {
+        const set = byKey.get(oldest[1])
+        set?.delete(oldest[0])
+        if (set && !set.size) byKey.delete(oldest[1])
+      }
+    }
+  }
+
+  function deleteEntry(sourceKey, key) {
+    const id = `${sourceKey}:${key}`
+    if (!entries.delete(id)) return false
+    const srcs = byKey.get(key)
+    srcs?.delete(sourceKey)
+    if (srcs && !srcs.size) byKey.delete(key)
+    return true
+  }
 
   try {
     const raw = JSON.parse(readFileSync(filePath, 'utf8'))
     if (Array.isArray(raw)) {
       for (const item of raw) {
-        if (typeof item !== 'string') continue
-        if (!item.startsWith('card/') && !item.startsWith('detail/')) continue
-        set.delete(item)
-        set.add(item)
+        if (!Array.isArray(item) || item.length !== 2) continue
+        const src = String(item[0] || '')
+          .trim()
+          .toLowerCase()
+        const key = item[1]
+        if (!HEX64.test(src) || !isMetaRecordKey(key)) continue
+        addEntry(src, key)
       }
-      while (set.size > maxEntries) set.delete(set.keys().next().value)
     }
   } catch (err) {
     void err
@@ -29,7 +67,7 @@ export function createTombstoneStore(filePath, initialMax = DEFAULT_TOMBSTONE_MA
     const tmpPath = `${filePath}.tmp.${process.pid}.${++tmpSeq}`
     try {
       mkdirSync(dir, { recursive: true })
-      writeFileSync(tmpPath, JSON.stringify([...set]), { mode: 0o600 })
+      writeFileSync(tmpPath, JSON.stringify([...entries.values()]), { mode: 0o600 })
       renameSync(tmpPath, filePath)
     } catch (err) {
       void err
@@ -42,24 +80,51 @@ export function createTombstoneStore(filePath, initialMax = DEFAULT_TOMBSTONE_MA
   }
 
   return {
-    has(key) {
-      return set.has(key)
+    has(key, activeSources = null) {
+      const srcs = byKey.get(key)
+      if (!srcs || !srcs.size) return false
+      if (!activeSources) return true
+      for (const src of srcs) {
+        if (activeSources.has(src)) return true
+      }
+      return false
     },
-    add(key) {
-      if (typeof key !== 'string') return
-      if (!key.startsWith('card/') && !key.startsWith('detail/')) return
-      set.delete(key)
-      set.add(key)
-      while (set.size > maxEntries) set.delete(set.keys().next().value)
-      persist()
+    applyBatch(sourceKey, { puts = [], removes = [] } = {}) {
+      const src = String(sourceKey || '')
+        .trim()
+        .toLowerCase()
+      if (!HEX64.test(src)) return false
+      let dirty = false
+      for (const key of puts) {
+        if (isMetaRecordKey(key) && deleteEntry(src, key)) dirty = true
+      }
+      for (const key of removes) {
+        if (!isMetaRecordKey(key)) continue
+        addEntry(src, key)
+        dirty = true
+      }
+      if (dirty) persist()
+      return dirty
     },
-    delete(key) {
-      if (!set.delete(key)) return false
-      persist()
-      return true
+    clearSource(sourceKey) {
+      const src = String(sourceKey || '')
+        .trim()
+        .toLowerCase()
+      if (!HEX64.test(src)) return false
+      let dirty = false
+      for (const [id, pair] of [...entries.entries()]) {
+        if (pair[0] !== src) continue
+        entries.delete(id)
+        const srcs = byKey.get(pair[1])
+        srcs?.delete(src)
+        if (srcs && !srcs.size) byKey.delete(pair[1])
+        dirty = true
+      }
+      if (dirty) persist()
+      return dirty
     },
     size() {
-      return set.size
+      return entries.size
     },
     maxEntries() {
       return maxEntries
@@ -131,18 +196,15 @@ export function createMetaCaches(ctx, isSeedFull) {
 
   function createApplyHooks(getPeerMesh) {
     return {
-      onPut(key) {
-        removedMeta.delete(key)
-      },
-      onRemove(key) {
-        removedMeta.add(key)
-        const slash = key.indexOf('/')
-        if (slash <= 0) return
-        const prefix = key.slice(0, slash)
-        const cid = key.slice(slash + 1)
-        if (prefix === 'card') cardCache.remove(cid)
-        else if (prefix === 'detail') detailCache.remove(cid)
-        getPeerMesh()?.invalidateRecord(cid)
+      onBatch({ sourceKey, puts = [], removes = [] }) {
+        removedMeta.applyBatch(sourceKey, { puts, removes })
+        if (!removes.length) return
+        const peerMesh = getPeerMesh()
+        if (!peerMesh) return
+        for (const key of removes) {
+          const slash = key.indexOf('/')
+          if (slash > 0) peerMesh.invalidateRecord(key.slice(slash + 1))
+        }
       }
     }
   }

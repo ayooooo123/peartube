@@ -233,6 +233,7 @@ export async function createMeta(ctx) {
     const src = sources.get(k)
     if (!src) return { removed: false }
     sources.delete(k)
+    removedMeta.clearSource(k)
     await closeSourceRecord(src)
     ctx.update()
     return { removed: true }
@@ -368,7 +369,6 @@ export async function createMeta(ctx) {
     if (!cid) return null
     const fromSource = await sourceGetRecord(prefix, cid, decode)
     if (fromSource) return fromSource
-    if (removedMeta.has(`${prefix}/${cid}`)) return null
     const cached = diskCache.get(cid)
     return cached ? { ...cached, source: 'local-cache' } : null
   }
@@ -388,8 +388,6 @@ export async function createMeta(ctx) {
 
   function cacheLocal(input) {
     const res = cacheLocalMeta(artCache, cardCache, detailCache, input)
-    if (res.card) removedMeta.delete(`card/${res.id}`)
-    if (res.detail) removedMeta.delete(`detail/${res.id}`)
     peerMesh.invalidateRecord(res.id)
     return res
   }
@@ -410,9 +408,9 @@ export async function createMeta(ctx) {
     if (!cid) return null
     const fromSource = await sourceGetRecord(prefix, cid, decode)
     if (fromSource) return fromSource
-    if (removedMeta.has(`${prefix}/${cid}`)) return null
     const diskHit = diskCache.get(cid)
     if (diskHit) return { ...diskHit, source: 'local-cache' }
+    if (removedMeta.has(`${prefix}/${cid}`, sources)) return null
     const memHit = getMem(cid)
     if (memHit) return memHit
     return isBootstrappingSource() ? null : queryPeer(cid)

@@ -55,6 +55,27 @@ test(
         )
         return
       }
+      if (req.url === '/meta/movie/tt0133093.json') {
+        cinemetaHits++
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            meta: {
+              id: 'tt0133093',
+              type: 'movie',
+              name: 'The Matrix',
+              releaseInfo: '1999',
+              imdbRating: '8.7',
+              runtime: '136 min',
+              genres: ['Action', 'Sci-Fi'],
+              description: 'Enriched movie synopsis from Cinemeta.',
+              cast: ['Keanu Reeves', 'Laurence Fishburne'],
+              director: ['Lana Wachowski']
+            }
+          })
+        )
+        return
+      }
       if (req.url === '/meta/series/tt0903747.json') {
         cinemetaHits++
         const base = `http://127.0.0.1:${srv.address().port}`
@@ -174,6 +195,27 @@ test(
 
     let cinemetaHits = 0
     const srv = createServer((req, res) => {
+      if (req.url === '/meta/movie/tt0133093.json') {
+        cinemetaHits++
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            meta: {
+              id: 'tt0133093',
+              type: 'movie',
+              name: 'The Matrix',
+              releaseInfo: '1999',
+              imdbRating: '8.7',
+              runtime: '136 min',
+              genres: ['Action', 'Sci-Fi'],
+              description: 'Enriched movie synopsis from Cinemeta.',
+              cast: ['Keanu Reeves', 'Laurence Fishburne'],
+              director: ['Lana Wachowski']
+            }
+          })
+        )
+        return
+      }
       if (req.url === '/meta/series/tt0903747.json') {
         cinemetaHits++
         res.writeHead(200, { 'content-type': 'application/json' })
@@ -247,5 +289,30 @@ test(
     const storedDetail = await node.meta.getDetail('imdb:tt0903747')
     assert.ok(storedDetail, 'enriched detail must be written back to node.meta')
     assert.equal(storedDetail.synopsis, 'Enriched synopsis from Cinemeta.')
+
+    // Card-only movie hit (no detail, no episodes branch) MUST also enrich via !p2pDetail while preserving P2P art.
+    const cachedMovie = node.meta.cacheLocal({
+      id: 'imdb:tt0133093',
+      kind: 'movie',
+      title: 'The Matrix',
+      year: 1999,
+      ratingX10: 87,
+      runtimeMin: 136,
+      genres: ['Action', 'Sci-Fi'],
+      posterBytes: VALID_PNG
+    })
+    assert.equal(await node.meta.getDetail('imdb:tt0133093'), null)
+
+    const enrichedMovie = await catalog.titleDetail('imdb:tt0133093', { type: 'movie' })
+    assert.equal(cinemetaHits, 2, 'card-only movie P2P hit must enrich detail via !p2pDetail')
+    assert.equal(enrichedMovie.source, 'cinemeta')
+    assert.equal(enrichedMovie.poster, `/v1/art/${cachedMovie.posterHash}`)
+    assert.equal(enrichedMovie.description, 'Enriched movie synopsis from Cinemeta.')
+    assert.deepEqual(enrichedMovie.cast, ['Keanu Reeves', 'Laurence Fishburne'])
+    assert.deepEqual(enrichedMovie.director, ['Lana Wachowski'])
+
+    const storedMovieDetail = await node.meta.getDetail('imdb:tt0133093')
+    assert.ok(storedMovieDetail, 'enriched movie detail must be written back to node.meta')
+    assert.equal(storedMovieDetail.synopsis, 'Enriched movie synopsis from Cinemeta.')
   }
 )

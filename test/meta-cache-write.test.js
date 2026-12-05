@@ -380,7 +380,7 @@ async function pollUntil(fn, ms = 15_000) {
 }
 
 test(
-  'signed Autobee removeKey tombstones persist (0600, bounded) and suppress lagging peer across openPeerApi restart',
+  'signed Autobee removeKey tombstones are source-scoped, ignore non-existent keys, preserve local cache, and clear on unsubscribe',
   { timeout: 120_000 },
   async (t) => {
     const dirA = mkdtempSync(join(tmpdir(), 'pt-tomb-a-'))
@@ -413,7 +413,7 @@ test(
       rmSync(dirL, { recursive: true, force: true })
     })
 
-    // Origin A creates a signed Autobee channel and publishes a card + detail.
+    // Origin A creates a signed Autobee channel and publishes tt0111161 (and tt0111162).
     const ch = await originA.meta.createChannel({ alias: 'Signed Origin' })
     await originA.meta.putCard(ch.key, {
       id: 'imdb:tt0111161',
@@ -425,8 +425,30 @@ test(
       id: 'imdb:tt0111161',
       synopsis: 'Signed synopsis before removal.'
     })
+    await originA.meta.putCard(ch.key, {
+      id: 'imdb:tt0111162',
+      kind: 'movie',
+      title: 'Signed Shared Title',
+      year: 1995
+    })
 
-    // Lagging Peer L holds stale copies of the deleted record plus an unrelated live card.
+    // Subscriber B has its OWN trusted local write-through cache for tt0133093 (never published by Origin A)
+    // and tt0111162 (also published by Origin A).
+    nodeB.meta.cacheLocal({
+      id: 'imdb:tt0133093',
+      kind: 'movie',
+      title: 'The Matrix (Local)',
+      year: 1999,
+      detail: { synopsis: 'Subscriber local Matrix detail.' }
+    })
+    nodeB.meta.cacheLocal({
+      id: 'imdb:tt0111162',
+      kind: 'movie',
+      title: 'Subscriber Local Shared Title',
+      year: 1995
+    })
+
+    // Lagging Peer L holds stale copies of tt0111161 plus tt0068646 (never published by Origin A).
     laggingL.meta.cacheLocal({
       id: 'imdb:tt0111161',
       kind: 'movie',
@@ -455,28 +477,58 @@ test(
     assert.ok(synced, 'Peer B must sync signed card from Origin A')
     assert.equal(synced.title, 'The Shawshank Redemption')
 
-    // Origin A deletes both card and detail from the signed catalog.
+    // Origin A tries to remove keys it NEVER published (tt0133093, tt0068646) AND keys it DID publish (tt0111161, tt0111162).
+    await originA.meta.removeKey(ch.key, 'card/imdb:tt0133093')
+    await originA.meta.removeKey(ch.key, 'detail/imdb:tt0133093')
+    await originA.meta.removeKey(ch.key, 'card/imdb:tt0068646')
+    await originA.meta.removeKey(ch.key, 'card/imdb:tt0111162')
     await originA.meta.removeKey(ch.key, 'card/imdb:tt0111161')
     await originA.meta.removeKey(ch.key, 'detail/imdb:tt0111161')
 
-    // 1. Same-process suppression: Peer B suppresses the deleted card & detail even with Lagging Peer L connected.
+    // 1. Same-process suppression: tt0111161 is suppressed even with Lagging Peer L connected.
     const suppressed = await pollUntil(
       async () =>
         (await nodeB.meta.getCard('imdb:tt0111161')) === null &&
         (await nodeB.meta.getDetail('imdb:tt0111161')) === null,
       15_000
     )
-    assert.ok(suppressed, 'Peer B must apply signed removal tombstones')
-    assert.equal(await nodeB.meta.getCard('imdb:tt0111161'), null)
-    assert.equal(await nodeB.meta.getDetail('imdb:tt0111161'), null)
+    assert.ok(suppressed, 'Peer B must apply signed removal tombstones for keys source published')
 
-    // Verify meta-tombstones.json was persisted with mode 0600.
+    // Non-existent key removals MUST NOT create tombstones or delete subscriber's own local disk cache.
     const tombPath = join(dirB, 'meta-tombstones.json')
     assert.equal(existsSync(tombPath), true, 'meta-tombstones.json must be persisted on disk')
     assert.equal(statSync(tombPath).mode & 0o777, 0o600)
     const persisted = JSON.parse(readFileSync(tombPath, 'utf8'))
-    assert.ok(persisted.includes('card/imdb:tt0111161'))
-    assert.ok(persisted.includes('detail/imdb:tt0111161'))
+    assert.ok(
+      persisted.some((p) => Array.isArray(p) && p[0] === ch.key && p[1] === 'card/imdb:tt0111161'),
+      'source-scoped card tombstone must be persisted'
+    )
+    assert.ok(
+      persisted.some(
+        (p) => Array.isArray(p) && p[0] === ch.key && p[1] === 'detail/imdb:tt0111161'
+      ),
+      'source-scoped detail tombstone must be persisted'
+    )
+    assert.equal(
+      persisted.some(
+        (p) =>
+          p[1] === 'card/imdb:tt0133093' ||
+          p[1] === 'detail/imdb:tt0133093' ||
+          p[1] === 'card/imdb:tt0068646'
+      ),
+      false,
+      'removing keys never published by source must not create tombstones'
+    )
+
+    // Subscriber's own local disk cache is untouched for both unpublished (tt0133093) and shared (tt0111162) IDs.
+    const localMatrix = await nodeB.meta.getCard('imdb:tt0133093')
+    assert.equal(localMatrix?.source, 'local-cache')
+    assert.equal(localMatrix?.title, 'The Matrix (Local)')
+    const localMatrixDetail = await nodeB.meta.getDetail('imdb:tt0133093')
+    assert.equal(localMatrixDetail?.synopsis, 'Subscriber local Matrix detail.')
+    const localShared = await nodeB.meta.getCard('imdb:tt0111162')
+    assert.equal(localShared?.source, 'local-cache')
+    assert.equal(localShared?.title, 'Subscriber Local Shared Title')
 
     // 2. Restart Peer B via production openPeerApi (which re-adds metaSources from settings.json on reopen).
     originClosed = true
@@ -503,28 +555,72 @@ test(
 
     await nodeB.connectPeer(laggingL.peerKey)
     const liveCard = await pollUntil(() => nodeB.meta.getCard('imdb:tt0068646'), 15_000)
-    assert.ok(liveCard, 'restarted Peer B must query non-tombstoned card from Lagging Peer L')
+    assert.ok(liveCard, 'restarted Peer B must resolve unpublished key from Lagging Peer L')
     assert.equal(liveCard.title, 'The Godfather')
 
     assert.equal(
       await nodeB.meta.getCard('imdb:tt0111161'),
       null,
-      'persisted tombstone must suppress deleted card from lagging peer after restart'
+      'persisted source-scoped tombstone must suppress deleted card from lagging peer after restart'
     )
     assert.equal(
       await nodeB.meta.getDetail('imdb:tt0111161'),
       null,
-      'persisted tombstone must suppress deleted detail from lagging peer after restart'
+      'persisted source-scoped tombstone must suppress deleted detail from lagging peer after restart'
     )
 
-    // 3. Verify tombstone store enforces tombstoneMax bound (3).
+    // 3. Unsubscribing from Origin A (removeSource via meta.sources.delete) drops its tombstones in memory and on disk.
+    const commands2 = createPeerCommands(() => peerApi.state)
+    const delRes = await commands2.dispatchControl('meta.sources.delete', { key: ch.key })
+    assert.equal(delRes.removed, true)
+    const afterUnsub = JSON.parse(readFileSync(tombPath, 'utf8'))
+    assert.equal(
+      afterUnsub.some((p) => p[0] === ch.key),
+      false,
+      'unsubscribing from a source must purge its tombstones from disk'
+    )
+    const unblockedInMem = await pollUntil(() => nodeB.meta.getCard('imdb:tt0111161'), 15_000)
+    assert.ok(unblockedInMem, 'unsubscribing must lift source-scoped tombstone in-memory')
+    assert.equal(unblockedInMem.title, 'Stale Shawshank')
+
+    // Confirm unsubscribe cleanup survives restart too.
+    await peerApi.close()
+    peerApi = null
+    await nodeB.close()
+    nodeB = await createNode({
+      storage: dirB,
+      bootstrap: testnet.bootstrap,
+      tombstoneMax: 3
+    })
+    peerApi = await openPeerApi({
+      node: nodeB,
+      storage: dirB,
+      preferredPort: 0,
+      listen: false
+    })
+    assert.equal(nodeB.meta.listSources().length, 0)
+    await nodeB.connectPeer(laggingL.peerKey)
+    const unblockedAfterRestart = await pollUntil(
+      () => nodeB.meta.getCard('imdb:tt0111161'),
+      15_000
+    )
+    assert.ok(
+      unblockedAfterRestart,
+      'unsubscribed source tombstones must remain cleared across restart'
+    )
+
+    // 4. Verify tombstone store enforces tombstoneMax bound (3).
     const localCh = await nodeB.meta.createChannel({ alias: 'Bound Check' })
-    for (const id of ['imdb:tt0000010', 'imdb:tt0000011', 'imdb:tt0000012']) {
+    for (const id of ['imdb:tt0000010', 'imdb:tt0000011', 'imdb:tt0000012', 'imdb:tt0000013']) {
       await nodeB.meta.putCard(localCh.key, { id, kind: 'movie', title: id })
       await nodeB.meta.removeKey(localCh.key, `card/${id}`)
     }
     const bounded = JSON.parse(readFileSync(tombPath, 'utf8'))
     assert.equal(bounded.length, 3, 'tombstone file must stay bounded by tombstoneMax')
-    assert.deepEqual(bounded, ['card/imdb:tt0000010', 'card/imdb:tt0000011', 'card/imdb:tt0000012'])
+    assert.deepEqual(bounded, [
+      [localCh.key, 'card/imdb:tt0000011'],
+      [localCh.key, 'card/imdb:tt0000012'],
+      [localCh.key, 'card/imdb:tt0000013']
+    ])
   }
 )

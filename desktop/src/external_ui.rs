@@ -2463,7 +2463,7 @@ impl PearTube {
                                 .episodes
                                 .iter()
                                 .take(512)
-                                .filter(|e| e.season > 0 && e.episode > 0)
+                                .filter(|e| e.episode > 0)
                                 .map(|e| peartube::api::MetaDetailItemWriteback {
                                     label: e.title.clone(),
                                     sub_id: if !e.id.trim().is_empty() {

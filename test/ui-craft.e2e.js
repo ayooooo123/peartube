@@ -181,7 +181,9 @@ async function launchBrowser () {
       const t = setTimeout(() => { proc.kill('SIGKILL'); resolve() }, 3000)
       proc.once('exit', () => { clearTimeout(t); resolve() })
     })
-    rmSync(dir, { recursive: true, force: true })
+    // Chrome's helper processes can still write to the profile after the main process exits: retry ENOTEMPTY.
+    // A throw here skipped the rest of the test's cleanup, and the open node kept the process alive to the job timeout.
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
   return { send, evaluate, waitFor, issues, close }
 }

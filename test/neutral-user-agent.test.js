@@ -97,7 +97,7 @@ test('every user-agent literal is a real client, not an invented one', () => {
   }
   const lines = new Set([
     ...grepLines('user.?agent'),
-    ...grepLines('const\\s+agent\\s*='),
+    ...grepLines('const[[:space:]]+agent[[:space:]]*='),
     ...grepLines('agent=')
   ])
   const bad = []

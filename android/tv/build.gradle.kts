@@ -132,6 +132,7 @@ android {
     defaultConfig {
         applicationId = "com.peartube.receiver"
         minSdk = 29
+        manifestPlaceholders["appLabel"] = "PearTube"
         targetSdk = 34
         val (major, minor, patch) = appVersion.split(".").map { it.toInt() }
         versionCode = major * 10_000 + minor * 100 + patch
@@ -168,6 +169,7 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".dev"
+            manifestPlaceholders["appLabel"] = "PearTube dev"
             versionNameSuffix = "-dev"
         }
         release {
@@ -177,6 +179,7 @@ android {
             signingConfig = signingConfigs.findByName("release")
             if (providers.gradleProperty("peartube.dev").isPresent) {
                 applicationIdSuffix = ".dev"
+                manifestPlaceholders["appLabel"] = "PearTube dev"
                 versionNameSuffix = "-dev"
                 signingConfig = signingConfigs.getByName("debug")
             }
@@ -292,4 +295,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    testImplementation("org.robolectric:robolectric:4.15.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
 }

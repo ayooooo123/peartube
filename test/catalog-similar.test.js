@@ -667,3 +667,21 @@ test('createCatalogService.similar annotates library status and respects privacy
   assert.equal(res.source, 'p2p-only')
   assert.deepEqual(res.items, [])
 })
+
+test('titleDetail keeps /v1/art/<hash> links for P2P art so IPC clients can route them', async () => {
+  const posterHash = 'a'.repeat(64)
+  const backdropHash = 'b'.repeat(64)
+  const catalog = createCatalogService({
+    getNode: () => ({
+      search: async () => [],
+      meta: {
+        getCard: async (id) => ({ id, kind: 'movie', title: 'The Matrix', posterHash }),
+        getDetail: async (id) => ({ id, backdropHash })
+      }
+    }),
+    isClearnetBlocked: () => true
+  })
+  const detail = await catalog.titleDetail('tt0133093')
+  assert.equal(detail.poster, `/v1/art/${posterHash}`)
+  assert.equal(detail.backdrop, `/v1/art/${backdropHash}`)
+})

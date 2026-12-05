@@ -1014,8 +1014,9 @@ data class CatalogTitleDetail(
                 description = extCleanString(json, "description"),
                 cast = extStringList(json.optJSONArray("cast")),
                 director = extStringList(json.optJSONArray("director")),
-                poster = resolveLoopbackUrl(baseUrl, extCleanString(json, "poster")),
-                backdrop = resolveLoopbackUrl(baseUrl, extCleanString(json, "backdrop")),
+                // The catalog links P2P art as `/v1/art/<hash>`; the title route keeps that hash and adds a fallback.
+                poster = titleArtUrl(resolveLoopbackUrl(baseUrl, extCleanString(json, "poster")), "poster", imdbId),
+                backdrop = titleArtUrl(resolveLoopbackUrl(baseUrl, extCleanString(json, "backdrop")), "backdrop", imdbId),
                 source = extCleanString(json, "source"),
                 inLibrary = json.optBoolean("inLibrary", false),
                 savedLocally = json.optBoolean("savedLocally", false),

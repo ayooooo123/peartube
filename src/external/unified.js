@@ -204,6 +204,9 @@ function mergeTwoCandidates(prev, next) {
     prev.sourceKind === 'external-indexer' || next.sourceKind === 'external-indexer'
       ? 'external-indexer'
       : 'p2p-magnet'
+  let mergedHeaders
+  if (prev.headers && Object.keys(prev.headers).length) mergedHeaders = { ...prev.headers }
+  else if (next.headers && Object.keys(next.headers).length) mergedHeaders = { ...next.headers }
   return {
     ...prev,
     fileIdx: normalizeFileIdx(prev.fileIdx ?? next.fileIdx),
@@ -219,6 +222,7 @@ function mergeTwoCandidates(prev, next) {
     cached: Boolean(prev.cached || next.cached),
     cachedHint: Boolean(prev.cachedHint || next.cachedHint),
     directUrl: prev.directUrl || next.directUrl || '',
+    ...(mergedHeaders ? { headers: mergedHeaders } : {}),
     magnet: prev.magnet || next.magnet || '',
     magnetUrl: prev.magnetUrl || next.magnetUrl || '',
     imdbId: prev.imdbId || next.imdbId || '',

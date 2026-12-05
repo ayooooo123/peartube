@@ -1,6 +1,13 @@
 package com.peartube.app
 
 import android.util.AtomicFile
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -87,6 +94,11 @@ data class RankedRadioPick(
     val reason: String,
     val consensusCount: Int,
     val isNewArtist: Boolean,
+)
+
+data class FastStartSeedGatherResult(
+    val initialCandidates: List<RadioCandidate>,
+    val lateMergeJob: Job?,
 )
 
 enum class TrackFeedbackKind {
@@ -694,6 +706,117 @@ object GlobalRadioEngine {
         }
 
         return out
+    }
+
+    /**
+     * Progressively gathers candidates across [seeds] without letting the slowest seed block
+     * initial playback:
+     * - Returns early once [minInitialSeeds] non-empty seeds + [minInitialCandidates] tracks have
+     *   landed (allowing a brief [consensusGraceMs] window for sibling fast seeds).
+     * - Returns immediately at [softDeadlineMs] if any candidates are ready.
+     * - On slow links where nothing arrives by [softDeadlineMs], waits up to [hardDeadlineMs] and
+     *   returns the instant the first non-empty seed resolves.
+     * - Remaining in-flight seeds keep running on [backgroundScope] under the returned
+     *   [FastStartSeedGatherResult.lateMergeJob] and emit into [onLateCandidates] as they finish.
+     */
+    suspend fun gatherSeedsFastStart(
+        seeds: List<RadioSeed>,
+        backgroundScope: CoroutineScope,
+        softDeadlineMs: Long = 1_800L,
+        consensusGraceMs: Long = 350L,
+        hardDeadlineMs: Long = 6_000L,
+        minInitialSeeds: Int = 2,
+        minInitialCandidates: Int = 10,
+        fetchSeed: suspend (RadioSeed) -> List<RadioCandidate>,
+        onLateCandidates: suspend (List<RadioCandidate>) -> Unit = {},
+    ): FastStartSeedGatherResult {
+        if (seeds.isEmpty()) return FastStartSeedGatherResult(emptyList(), null)
+        val effectiveMinSeeds = minInitialSeeds.coerceIn(1, seeds.size)
+        val channel = Channel<List<RadioCandidate>>(Channel.UNLIMITED)
+        val workerParent = SupervisorJob(backgroundScope.coroutineContext[Job])
+
+        for (seed in seeds) {
+            backgroundScope.launch(workerParent) {
+                val batch = try {
+                    fetchSeed(seed)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                channel.trySend(batch)
+            }
+        }
+
+        val initial = ArrayList<RadioCandidate>(120)
+        var received = 0
+        var nonEmptySeeds = 0
+        var consensusReachedAtMs = -1L
+        val startNano = System.nanoTime()
+
+        try {
+            while (received < seeds.size) {
+                val elapsedMs = (System.nanoTime() - startNano) / 1_000_000L
+                val deadlineMs = when {
+                    consensusReachedAtMs >= 0L -> minOf(softDeadlineMs, consensusReachedAtMs + consensusGraceMs)
+                    initial.isNotEmpty() -> softDeadlineMs
+                    else -> hardDeadlineMs
+                }
+                val remainingMs = deadlineMs - elapsedMs
+                if (remainingMs <= 0L) break
+
+                val batch = withTimeoutOrNull(remainingMs) { channel.receive() } ?: break
+                received++
+                if (batch.isNotEmpty()) {
+                    initial.addAll(batch)
+                    nonEmptySeeds++
+                    val afterMs = (System.nanoTime() - startNano) / 1_000_000L
+                    if (afterMs >= softDeadlineMs) break
+                    if (consensusReachedAtMs < 0L &&
+                        nonEmptySeeds >= effectiveMinSeeds &&
+                        initial.size >= minInitialCandidates
+                    ) {
+                        consensusReachedAtMs = afterMs
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            workerParent.cancel()
+            channel.close()
+            throw ce
+        }
+
+        if (received >= seeds.size || initial.isEmpty()) {
+            if (initial.isEmpty()) {
+                workerParent.cancel()
+            } else {
+                workerParent.complete()
+            }
+            channel.close()
+            return FastStartSeedGatherResult(initial, null)
+        }
+
+        val remainingCount = seeds.size - received
+        backgroundScope.launch(workerParent) {
+            try {
+                val drainDeadlineMs = (hardDeadlineMs + 4_000L).coerceAtLeast(5_000L)
+                val drainStartNano = System.nanoTime()
+                var drained = 0
+                while (drained < remainingCount) {
+                    val leftMs = drainDeadlineMs - ((System.nanoTime() - drainStartNano) / 1_000_000L)
+                    if (leftMs <= 0L) break
+                    val lateBatch = withTimeoutOrNull(leftMs) { channel.receive() } ?: break
+                    drained++
+                    if (lateBatch.isNotEmpty()) {
+                        onLateCandidates(lateBatch)
+                    }
+                }
+            } finally {
+                channel.close()
+                workerParent.cancel()
+            }
+        }
+        return FastStartSeedGatherResult(initial, workerParent)
     }
 
     /** Builds a short, human subtitle describing what the Global Radio is tuned to. */

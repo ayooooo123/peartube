@@ -8,6 +8,47 @@ import HRPC from '../spec/ipc-hrpc/index.js'
 
 const wellFormed = (_key, value) => (typeof value === 'string' ? value.toWellFormed() : value)
 
+// Bare / QuickJS-NG worklets do not expose a global AbortController. Provide a
+// minimal AbortController-compatible fallback so HRPC streaming cancellation
+// works identically in Node and embedded Bare runtimes.
+export function createAbortController() {
+  if (typeof globalThis.AbortController === 'function') {
+    return new globalThis.AbortController()
+  }
+  const listeners = new Set()
+  const signal = {
+    aborted: false,
+    reason: undefined,
+    onabort: null,
+    addEventListener(type, fn, opts) {
+      if (type !== 'abort' || typeof fn !== 'function' || signal.aborted) return
+      listeners.add({ fn, once: Boolean(opts && typeof opts === 'object' && opts.once) })
+    },
+    removeEventListener(type, fn) {
+      if (type !== 'abort' || typeof fn !== 'function') return
+      for (const entry of listeners) {
+        if (entry.fn === fn) listeners.delete(entry)
+      }
+    }
+  }
+  return {
+    signal,
+    abort(reason) {
+      if (signal.aborted) return
+      signal.aborted = true
+      signal.reason = reason === undefined ? new Error('The operation was aborted') : reason
+      const snapshot = [...listeners]
+      listeners.clear()
+      if (typeof signal.onabort === 'function') {
+        signal.onabort({ type: 'abort', target: signal })
+      }
+      for (const entry of snapshot) {
+        entry.fn({ type: 'abort', target: signal })
+      }
+    }
+  }
+}
+
 // Any valid bare-rpc frame is <= 16 MiB, so byte 3 of its uint32le length prefix is 0x00.
 // Any valid NDJSON line starts with '{' and printable ASCII in bytes 0..3 (byte 3 >= 0x20).
 export function isBinaryRpcHeader(buf) {
@@ -52,7 +93,7 @@ export function attachHrpcServer(stream, handlers) {
       outStream.destroy(new Error('Media sessions not started'))
       return
     }
-    const ac = new AbortController()
+    const ac = createAbortController()
     const abort = () => ac.abort()
     outStream.once('close', abort)
     outStream.once('error', abort)
@@ -109,7 +150,7 @@ export function attachHrpcServer(stream, handlers) {
     }
     const method = req?.method || ''
     const params = req?.paramsJson ? JSON.parse(req.paramsJson) : {}
-    const ac = new AbortController()
+    const ac = createAbortController()
     const abort = () => ac.abort()
     outStream.once('close', abort)
     outStream.once('error', abort)

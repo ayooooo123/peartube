@@ -6,15 +6,21 @@ import { Agent as HttpsAgent, request as httpsRequest } from 'node:https'
 import b4a from 'b4a'
 import { checkUrlHost, guardedLookup, privateUrlsAllowed } from '../ssrf.js'
 
-export function createGuardedHttpsAgent (allowPrivate = privateUrlsAllowed()) {
+export function createGuardedHttpsAgent(allowPrivate = privateUrlsAllowed()) {
   if (typeof HttpsAgent !== 'function') return false
-  return new HttpsAgent({ keepAlive: true, maxSockets: 6, keepAliveMsecs: 15_000, lookup: guardedLookup(allowPrivate) })
+  return new HttpsAgent({
+    keepAlive: true,
+    maxSockets: 10,
+    keepAliveMsecs: 15_000,
+    lookup: guardedLookup(allowPrivate)
+  })
 }
 
 const DEFAULT_UA = 'PearTube/1.0'
 const MAX_REDIRECTS = 6
+const REDIRECT_CODES = new Set([301, 302, 303, 307, 308])
 
-function parseHttpUrl (rawUrl) {
+function parseHttpUrl(rawUrl) {
   let u
   try {
     u = new URL(rawUrl)
@@ -28,7 +34,7 @@ function parseHttpUrl (rawUrl) {
   return u
 }
 
-function stripCrossOriginAuth (headers) {
+function stripCrossOriginAuth(headers) {
   const out = {}
   for (const [k, v] of Object.entries(headers || {})) {
     const low = k.toLowerCase()
@@ -38,10 +44,10 @@ function stripCrossOriginAuth (headers) {
   return out
 }
 
-function encodeRequestBody (body, headers) {
+function encodeRequestBody(body, headers) {
   if (body === null || body === undefined) return { payload: null, headers }
   const out = { ...headers }
-  const hasCT = Object.keys(out).some(k => k.toLowerCase() === 'content-type')
+  const hasCT = Object.keys(out).some((k) => k.toLowerCase() === 'content-type')
   if (typeof body === 'string') {
     const buf = b4a.from(body, 'utf8')
     out['content-length'] = String(buf.byteLength)
@@ -64,7 +70,7 @@ function encodeRequestBody (body, headers) {
   return { payload: buf, headers: out }
 }
 
-export function httpFetch (url, opts = {}) {
+export function httpFetch(url, opts = {}) {
   const {
     method = 'GET',
     headers = {},
@@ -73,7 +79,8 @@ export function httpFetch (url, opts = {}) {
     maxBytes = 8 * 1024 * 1024,
     redirects = 0,
     allowPrivate = privateUrlsAllowed(),
-    binary = false
+    binary = false,
+    agent = false
   } = opts
 
   return new Promise((resolve, reject) => {
@@ -96,57 +103,69 @@ export function httpFetch (url, opts = {}) {
       if (err) reject(err)
       else resolve(val)
     }
-    const req = fn(u, { method, headers: reqHeaders, agent: false, lookup: guardedLookup(allowPrivate) }, res => {
-      const code = res.statusCode || 0
-      if (code >= 300 && code < 400 && res.headers.location && redirects < MAX_REDIRECTS) {
-        res.resume?.()
-        const nextUrl = new URL(res.headers.location, u)
-        const nextHeaders = nextUrl.origin === u.origin ? headers : stripCrossOriginAuth(headers)
-        const nextMethod = (code === 307 || code === 308) ? method : 'GET'
-        const nextBody = (code === 307 || code === 308) ? body : null
-        done(null, httpFetch(nextUrl.href, {
-          ...opts,
-          method: nextMethod,
-          headers: nextHeaders,
-          body: nextBody,
-          redirects: redirects + 1
-        }))
-        return
-      }
-      const chunks = []
-      let total = 0
-      res.on('data', chunk => {
-        if (method === 'HEAD') return
-        const buf = typeof chunk === 'string' ? b4a.from(chunk) : chunk
-        total += buf.byteLength
-        if (total > maxBytes) {
-          req.destroy(Object.assign(new Error(`Response exceeded ${maxBytes} bytes`), { status: 502 }))
+    const reqAgent = u.protocol === 'https:' && agent ? agent : false
+    const req = fn(
+      u,
+      { method, headers: reqHeaders, agent: reqAgent, lookup: guardedLookup(allowPrivate) },
+      (res) => {
+        const code = res.statusCode || 0
+        if (REDIRECT_CODES.has(code) && res.headers.location && redirects < MAX_REDIRECTS) {
+          res.resume?.()
+          const nextUrl = new URL(res.headers.location, u)
+          const nextHeaders = nextUrl.origin === u.origin ? headers : stripCrossOriginAuth(headers)
+          const nextMethod = code === 307 || code === 308 ? method : 'GET'
+          const nextBody = code === 307 || code === 308 ? body : null
+          done(
+            null,
+            httpFetch(nextUrl.href, {
+              ...opts,
+              method: nextMethod,
+              headers: nextHeaders,
+              body: nextBody,
+              redirects: redirects + 1
+            })
+          )
           return
         }
-        chunks.push(buf)
-      })
-      res.on('end', () => {
-        const all = b4a.concat(chunks)
-        done(null, {
-          status: code,
-          headers: res.headers,
-          url: u.href,
-          body: binary ? all : b4a.toString(all, 'utf8')
+        const chunks = []
+        let total = 0
+        res.on('data', (chunk) => {
+          if (method === 'HEAD') return
+          const buf = typeof chunk === 'string' ? b4a.from(chunk) : chunk
+          total += buf.byteLength
+          if (total > maxBytes) {
+            req.destroy(
+              Object.assign(new Error(`Response exceeded ${maxBytes} bytes`), { status: 502 })
+            )
+            return
+          }
+          chunks.push(buf)
         })
-      })
-      res.on('error', err => done(err))
-    })
+        res.on('end', () => {
+          const all = b4a.concat(chunks)
+          done(null, {
+            status: code,
+            headers: res.headers,
+            url: u.href,
+            body: binary ? all : b4a.toString(all, 'utf8')
+          })
+        })
+        res.on('error', (err) => done(err))
+      }
+    )
     const timer = setTimeout(() => {
-      req.destroy(Object.assign(new Error(`Request timed out after ${timeoutMs} ms`), { status: 504 }))
+      req.destroy(
+        Object.assign(new Error(`Request timed out after ${timeoutMs} ms`), { status: 504 })
+      )
     }, timeoutMs)
     timer.unref?.()
-    req.on('error', err => done(err))
+    req.on('error', (err) => done(err))
     if (payload) req.write(payload)
     req.end()
   })
 }
 
-export async function httpJson (url, opts = {}) {
+export async function httpJson(url, opts = {}) {
   const headers = { accept: 'application/json', ...opts.headers }
   const res = await httpFetch(url, { ...opts, headers, binary: false })
   let data = null
@@ -163,7 +182,7 @@ export async function httpJson (url, opts = {}) {
 
 // Opens an upstream HTTP(S) media stream with SSRF checks and redirect auth-stripping.
 // Caller owns destroying `req` and `res` when the downstream player disconnects.
-export function openUpstreamStream (url, opts = {}) {
+export function openUpstreamStream(url, opts = {}) {
   const {
     method = 'GET',
     headers = {},
@@ -183,7 +202,12 @@ export function openUpstreamStream (url, opts = {}) {
       reject(err)
       return
     }
-    const reqHeaders = { 'user-agent': DEFAULT_UA, accept: '*/*', 'accept-encoding': 'identity', ...headers }
+    const reqHeaders = {
+      'user-agent': DEFAULT_UA,
+      accept: '*/*',
+      'accept-encoding': 'identity',
+      ...headers
+    }
     const isHttps = u.protocol === 'https:'
     const fn = isHttps ? httpsRequest : httpRequest
     const useAgent = isHttps && agent ? agent : false
@@ -197,21 +221,28 @@ export function openUpstreamStream (url, opts = {}) {
       if (err) reject(err)
       else resolve(val)
     }
-    const req = fn(u, { method, headers: reqHeaders, agent: useAgent, lookup: guardedLookup(allowPrivate) }, res => {
-      const code = res.statusCode || 0
-      if (code >= 300 && code < 400 && res.headers.location && redirects < MAX_REDIRECTS) {
-        res.resume?.()
-        const nextUrl = new URL(res.headers.location, u)
-        const nextHeaders = nextUrl.origin === u.origin ? headers : stripCrossOriginAuth(headers)
-        done(null, openUpstreamStream(nextUrl.href, {
-          ...opts,
-          headers: nextHeaders,
-          redirects: redirects + 1
-        }))
-        return
+    const req = fn(
+      u,
+      { method, headers: reqHeaders, agent: useAgent, lookup: guardedLookup(allowPrivate) },
+      (res) => {
+        const code = res.statusCode || 0
+        if (REDIRECT_CODES.has(code) && res.headers.location && redirects < MAX_REDIRECTS) {
+          res.resume?.()
+          const nextUrl = new URL(res.headers.location, u)
+          const nextHeaders = nextUrl.origin === u.origin ? headers : stripCrossOriginAuth(headers)
+          done(
+            null,
+            openUpstreamStream(nextUrl.href, {
+              ...opts,
+              headers: nextHeaders,
+              redirects: redirects + 1
+            })
+          )
+          return
+        }
+        done(null, { req, res, url: u.href, status: code, headers: res.headers })
       }
-      done(null, { req, res, url: u.href, status: code, headers: res.headers })
-    })
+    )
     if (typeof onAbort === 'function') {
       cleanupAbort = onAbort(() => {
         req.destroy(Object.assign(new Error('Client aborted'), { status: 499, aborted: true }))
@@ -221,7 +252,7 @@ export function openUpstreamStream (url, opts = {}) {
       req.destroy(Object.assign(new Error('Upstream stream timed out'), { status: 504 }))
     }, timeoutMs)
     timer.unref?.()
-    req.on('error', err => done(err))
+    req.on('error', (err) => done(err))
     req.end()
   })
 }

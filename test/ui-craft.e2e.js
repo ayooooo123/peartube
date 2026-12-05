@@ -237,7 +237,13 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
       extraStatus: () => statusOverride || {},
       cast: { status: () => ({ receivers: [], active: null }) },
       chromecast: { devices: () => [], status: () => ({ active: null }) },
-      external: { getConfig: () => ({ capabilities: { ready: false }, providers: [], indexers: [] }) },
+      // An empty catalog with the same methods as src/external/manager.js: Home asks it for shelves and titles.
+      external: {
+        getConfig: () => ({ capabilities: { ready: false }, providers: [], indexers: [] }),
+        browseCatalog: async () => ({ items: [], source: 'cinemeta' }),
+        titleDetail: async () => { throw Object.assign(new Error('Title metadata not found'), { status: 404 }) },
+        similarCatalog: async () => ({ items: [] })
+      },
       discover: {
         listCreators: () => ({ creators: [] }),
         feed: async () => ({ creators: [], items: [], errors: [], updatedAt: Date.now() }),

@@ -4156,7 +4156,7 @@ pub fn resolve_album_art_with_ids(
                 6,
                 &[
                     "Accept: application/json",
-                    "User-Agent: PearTube/0.5 (https://github.com/ayooooo123/peartube)",
+                    "User-Agent: MediaMetadataLookup/0.5 (media library client)",
                 ],
                 1024 * 1024,
             ) && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
@@ -4323,7 +4323,7 @@ pub fn fetch_actor_headshot_bytes(name: &str) -> Result<Vec<u8>, String> {
     let summary_bytes = curl_get(
         &summary_url,
         4,
-        &["Accept: application/json", "Api-User-Agent: PearTube/0.5"],
+        &["Accept: application/json", "Api-User-Agent: MediaMetadataLookup/0.5 (media library client)"],
         128 * 1024,
     )?;
     let val: Value = serde_json::from_slice(&summary_bytes).map_err(|e| format!("Wikipedia JSON: {e}"))?;

@@ -1,5 +1,6 @@
 // Multi-platform creator channel search helpers for Discover browse (Rumble, Odysee, PeerTube).
 import { asText } from './discover-feeds.js'
+import { BROWSER_UA } from './external/http-client.js'
 
 const TIMEOUT_MS = 12_000
 const ODYSEE_SEARCH_BASE = 'https://lighthouse.odysee.tv/search'
@@ -7,11 +8,15 @@ const ODYSEE_API_BASE = 'https://api.na-backend.odysee.com/api/v1/proxy'
 const ODYSEE_SITE = 'https://odysee.com'
 const SEPIA_CHANNEL_SEARCH_BASE = 'https://sepiasearch.org/api/v1/search/video-channels'
 
-function safeJson (body) {
-  try { return JSON.parse(asText(body)) } catch { return null }
+function safeJson(body) {
+  try {
+    return JSON.parse(asText(body))
+  } catch {
+    return null
+  }
 }
 
-function authorMatchScore (author, queryTokens) {
+function authorMatchScore(author, queryTokens) {
   const low = String(author || '').toLowerCase()
   if (!low || !queryTokens.length) return 0
   const compact = low.replace(/[^a-z0-9]+/g, '')
@@ -24,14 +29,26 @@ function authorMatchScore (author, queryTokens) {
   return score
 }
 
-export async function searchRumbleCreatorsViaUbit ({ query, siteOrigin, ubitInfo, fetchBytes = null, registerThumb, limit = 8 }) {
+export async function searchRumbleCreatorsViaUbit({
+  query,
+  siteOrigin,
+  ubitInfo,
+  fetchBytes = null,
+  registerThumb,
+  limit = 8
+}) {
   const origin = String(siteOrigin || 'https://rumble.com').replace(/\/+$/, '')
-  const clean = String(query || '').trim().replace(/^@+/, '')
+  const clean = String(query || '')
+    .trim()
+    .replace(/^@+/, '')
   const slug = clean.replace(/[^A-Za-z0-9_-]+/g, '')
-  const queryTokens = clean.toLowerCase().split(/[^a-z0-9]+/).filter(t => t.length >= 2)
+  const queryTokens = clean
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 2)
   const out = []
   const seen = new Set()
-  const pushCreator = c => {
+  const pushCreator = (c) => {
     if (!c?.id || seen.has(c.id)) return
     seen.add(c.id)
     out.push(c)
@@ -42,12 +59,24 @@ export async function searchRumbleCreatorsViaUbit ({ query, siteOrigin, ubitInfo
   // official creator channels (e.g. "Nicholas J. Fuentes" at /c/nickjfuentes for query "nick fuentes").
   const canUbit = typeof ubitInfo === 'function'
   const [chanInfo, directInfo, topVids, recentVids] = await Promise.all([
-    canUbit ? ubitInfo(`${origin}/search/channel?q=${encodeURIComponent(query)}`, { timeoutMs: 7000 }).catch(() => null) : null,
-    (canUbit && slug.length >= 3 && slug.length <= 48)
+    canUbit
+      ? ubitInfo(`${origin}/search/channel?q=${encodeURIComponent(query)}`, {
+          timeoutMs: 7000
+        }).catch(() => null)
+      : null,
+    canUbit && slug.length >= 3 && slug.length <= 48
       ? ubitInfo(`${origin}/c/${slug}`, { timeoutMs: 6000 }).catch(() => null)
       : null,
-    canUbit ? ubitInfo(`${origin}/search/video?q=${encodeURIComponent(query)}&sort=views`, { timeoutMs: 10_000 }).catch(() => null) : null,
-    canUbit ? ubitInfo(`${origin}/search/video?q=${encodeURIComponent(query)}`, { timeoutMs: 10_000 }).catch(() => null) : null
+    canUbit
+      ? ubitInfo(`${origin}/search/video?q=${encodeURIComponent(query)}&sort=views`, {
+          timeoutMs: 10_000
+        }).catch(() => null)
+      : null,
+    canUbit
+      ? ubitInfo(`${origin}/search/video?q=${encodeURIComponent(query)}`, {
+          timeoutMs: 10_000
+        }).catch(() => null)
+      : null
   ])
 
   const chanList = Array.isArray(chanInfo?.entries) ? chanInfo.entries : []
@@ -62,7 +91,9 @@ export async function searchRumbleCreatorsViaUbit ({ query, siteOrigin, ubitInfo
       id: `rumble:${cid.toLowerCase()}`,
       source: 'rumble',
       handle,
-      name: String(e?.title || eSlug).trim().slice(0, 120),
+      name: String(e?.title || eSlug)
+        .trim()
+        .slice(0, 120),
       url,
       channelId: cid,
       avatar: e?.thumbnail && registerThumb ? registerThumb(e.thumbnail) : '',
@@ -75,7 +106,9 @@ export async function searchRumbleCreatorsViaUbit ({ query, siteOrigin, ubitInfo
 
   const directEntries = Array.isArray(directInfo?.entries) ? directInfo.entries : []
   if (directEntries.length) {
-    const display = String(directEntries[0]?.author || directInfo?.title || slug).trim().slice(0, 120)
+    const display = String(directEntries[0]?.author || directInfo?.title || slug)
+      .trim()
+      .slice(0, 120)
     const rawThumb = directInfo?.thumbnail || directEntries[0]?.thumbnail || ''
     pushCreator({
       id: `rumble:c/${slug.toLowerCase()}`,
@@ -107,9 +140,9 @@ export async function searchRumbleCreatorsViaUbit ({ query, siteOrigin, ubitInfo
     const sample = [...byAuthor.values()]
       .sort((a, b) => b.score - a.score)
       .slice(0, 6)
-      .map(x => x.entry)
+      .map((x) => x.entry)
 
-    const resolveViaOembed = async e => {
+    const resolveViaOembed = async (e) => {
       if (typeof fetchBytes === 'function') {
         const oeUrl = `${origin}/api/Media/oembed.json?url=${encodeURIComponent(e.url)}`
         const r = await fetchBytes(oeUrl, {
@@ -117,20 +150,26 @@ export async function searchRumbleCreatorsViaUbit ({ query, siteOrigin, ubitInfo
           maxBytes: 128 * 1024,
           headers: {
             accept: 'application/json',
-            'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            'user-agent': BROWSER_UA
           }
         }).catch(() => null)
         if (r && r.status >= 200 && r.status < 300) {
           const oe = safeJson(r.body)
-          const m = /^https?:\/\/(?:www\.|m\.)?rumble\.com\/(c|user)\/([^/?#]+)/i.exec(String(oe?.author_url || '').trim())
+          const m = /^https?:\/\/(?:www\.|m\.)?rumble\.com\/(c|user)\/([^/?#]+)/i.exec(
+            String(oe?.author_url || '').trim()
+          )
           if (m) {
-            const kind = m[1].toLowerCase(), s = m[2], cid = `${kind}/${s}`
+            const kind = m[1].toLowerCase(),
+              s = m[2],
+              cid = `${kind}/${s}`
             const thumb = e.thumbnail || oe?.thumbnail_url || ''
             return {
               id: `rumble:${cid.toLowerCase()}`,
               source: 'rumble',
               handle: `@${s}`,
-              name: String(oe?.author_name || e.author || s).trim().slice(0, 120),
+              name: String(oe?.author_name || e.author || s)
+                .trim()
+                .slice(0, 120),
               url: `${origin}/${cid}`,
               channelId: cid,
               avatar: thumb && registerThumb ? registerThumb(thumb) : '',
@@ -153,7 +192,9 @@ export async function searchRumbleCreatorsViaUbit ({ query, siteOrigin, ubitInfo
               id: `rumble:c/${authorSlug.toLowerCase()}`,
               source: 'rumble',
               handle: `@${authorSlug}`,
-              name: String(probe.entries[0]?.author || e.author || authorSlug).trim().slice(0, 120),
+              name: String(probe.entries[0]?.author || e.author || authorSlug)
+                .trim()
+                .slice(0, 120),
               url: chUrl,
               channelId: `c/${authorSlug}`,
               avatar: thumb && registerThumb ? registerThumb(thumb) : '',
@@ -174,13 +215,23 @@ export async function searchRumbleCreatorsViaUbit ({ query, siteOrigin, ubitInfo
   return out
 }
 
-export async function searchOdyseeCreators (query, fetchBytes, registerThumb, { limit = 6, searchBase = ODYSEE_SEARCH_BASE, apiBase = ODYSEE_API_BASE } = {}) {
+export async function searchOdyseeCreators(
+  query,
+  fetchBytes,
+  registerThumb,
+  { limit = 6, searchBase = ODYSEE_SEARCH_BASE, apiBase = ODYSEE_API_BASE } = {}
+) {
   const url = `${searchBase}?s=${encodeURIComponent(query)}&size=${Math.min(10, Math.max(1, limit))}&from=0&claimType=channel`
-  const res = await fetchBytes(url, { timeoutMs: TIMEOUT_MS, maxBytes: 512 * 1024, headers: { accept: 'application/json' } })
-  if (res.status < 200 || res.status >= 300) throw Object.assign(new Error(`Odysee channel search answered ${res.status}`), { status: 502 })
+  const res = await fetchBytes(url, {
+    timeoutMs: TIMEOUT_MS,
+    maxBytes: 512 * 1024,
+    headers: { accept: 'application/json' }
+  })
+  if (res.status < 200 || res.status >= 300)
+    throw Object.assign(new Error(`Odysee channel search answered ${res.status}`), { status: 502 })
   const hits = safeJson(res.body)
   if (!Array.isArray(hits) || !hits.length) return []
-  const uris = hits.filter(h => h?.name && h?.claimId).map(h => `lbry://${h.name}#${h.claimId}`)
+  const uris = hits.filter((h) => h?.name && h?.claimId).map((h) => `lbry://${h.name}#${h.claimId}`)
   if (!uris.length) return []
   const rpcRes = await fetchBytes(apiBase, {
     method: 'POST',
@@ -200,7 +251,9 @@ export async function searchOdyseeCreators (query, fetchBytes, registerThumb, { 
     seen.add(claimId)
     const handle = String(ch?.name || '').trim()
     const val = ch?.value || {}
-    const display = String(val.title || handle || claimId).trim().slice(0, 120)
+    const display = String(val.title || handle || claimId)
+      .trim()
+      .slice(0, 120)
     const rawAvatar = String(val.thumbnail?.url || '').trim()
     const cleanHandle = !handle || handle.startsWith('@') ? handle : `@${handle}`
     const urlSeg = handle ? `${encodeURIComponent(handle)}:${claimId}` : claimId
@@ -221,23 +274,39 @@ export async function searchOdyseeCreators (query, fetchBytes, registerThumb, { 
   return creators
 }
 
-export async function searchPeertubeCreators (query, fetchBytes, registerThumb, { limit = 6, searchBase = SEPIA_CHANNEL_SEARCH_BASE } = {}) {
+export async function searchPeertubeCreators(
+  query,
+  fetchBytes,
+  registerThumb,
+  { limit = 6, searchBase = SEPIA_CHANNEL_SEARCH_BASE } = {}
+) {
   const url = `${searchBase}?search=${encodeURIComponent(query)}&count=${Math.min(10, Math.max(1, limit))}&sort=-match`
-  const res = await fetchBytes(url, { timeoutMs: TIMEOUT_MS, maxBytes: 1024 * 1024, headers: { accept: 'application/json' } })
-  if (res.status < 200 || res.status >= 300) throw Object.assign(new Error(`PeerTube channel search answered ${res.status}`), { status: 502 })
+  const res = await fetchBytes(url, {
+    timeoutMs: TIMEOUT_MS,
+    maxBytes: 1024 * 1024,
+    headers: { accept: 'application/json' }
+  })
+  if (res.status < 200 || res.status >= 300)
+    throw Object.assign(new Error(`PeerTube channel search answered ${res.status}`), {
+      status: 502
+    })
   const data = safeJson(res.body)
   const rows = Array.isArray(data?.data) ? data.data : []
   const creators = []
   const seen = new Set()
   for (const ch of rows) {
     const nameSlug = String(ch?.name || '').trim()
-    const host = String(ch?.host || '').trim().toLowerCase()
+    const host = String(ch?.host || '')
+      .trim()
+      .toLowerCase()
     const chUrl = String(ch?.url || '').trim()
     if (!nameSlug || !host || !chUrl) continue
     const cid = `${host}/${nameSlug}`
     if (seen.has(cid.toLowerCase())) continue
     seen.add(cid.toLowerCase())
-    const display = String(ch?.displayName || nameSlug).trim().slice(0, 120)
+    const display = String(ch?.displayName || nameSlug)
+      .trim()
+      .slice(0, 120)
     const rawAvatar = String(ch?.avatar?.url || ch?.avatars?.[0]?.url || '').trim()
     const followers = Number(ch?.followersCount) || 0
     creators.push({

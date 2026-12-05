@@ -1963,7 +1963,7 @@ object ExternalDiscoveryApi {
                         url = "https://musicbrainz.org/ws/2/recording?query=$mbQ&fmt=json&limit=8",
                         headers = mapOf(
                             "Accept" to "application/json",
-                            "User-Agent" to "PearTube/0.5.0 (https://github.com/ayooooo123/peartube)",
+                            "User-Agent" to "MediaMetadataLookup/0.5 (media library client)",
                         ),
                     )
                     fromMb = mbBody?.let { parseMusicBrainzTrackAlbumMeta(it, cleanArtist, cleanTitle) }
@@ -3963,7 +3963,7 @@ object ExternalDiscoveryApi {
                     url = "https://musicbrainz.org/ws/2/release-group/?query=${URLEncoder.encode(mbQ, "UTF-8")}&fmt=json&limit=5",
                     headers = mapOf(
                         "Accept" to "application/json",
-                        "User-Agent" to "PearTube/0.5 (https://github.com/ayooooo123/peartube)",
+                        "User-Agent" to "MediaMetadataLookup/0.5 (media library client)",
                     ),
                 )
                 resolved = mbBody?.let { pickBestMusicBrainzReleaseGroupCover(it, cleanArtist, cleanAlbum) }.orEmpty()

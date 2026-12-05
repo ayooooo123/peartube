@@ -1,12 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createApi } from '../src/http.js'
+import { openPeerApi } from '../src/peer-api.js'
+import { createPeerCommands } from '../src/peer-commands.js'
 
 const VALID_PNG = b4a.from(
   '89504e470d0a1a0a0000000d494844520000000200000003080600000072b60d240000000b49444154789c636000020000050001e226059b0000000049454e44ae426082',
@@ -249,5 +251,269 @@ test(
     const signedDetail = await node.meta.getDetail('imdb:tt0133093')
     assert.equal(signedDetail.synopsis, 'Signed Autobee Matrix synopsis.')
     assert.equal(signedDetail.source, ch.key)
+  }
+)
+
+test(
+  'art-only POST /v1/meta/cache stores BLAKE2b art without creating a placeholder card',
+  { timeout: 60_000 },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'pt-art-only-cache-'))
+    const testnet = await createTestnet(2)
+    const node = await createNode({ storage: dir, bootstrap: testnet.bootstrap })
+    const srv = createApi({ node })
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    const base = `http://127.0.0.1:${srv.address().port}`
+
+    t.after(async () => {
+      await new Promise((resolve) => srv.close(resolve))
+      await node.close()
+      await testnet.destroy()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const res = await fetch(`${base}/v1/meta/cache`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'imdb:tt0468569',
+        posterBase64: b4a.toString(VALID_PNG, 'base64')
+      })
+    })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.cached, true)
+    assert.match(body.posterHash, /^[0-9a-f]{64}$/)
+    assert.equal(body.posterUrl, `/v1/art/${body.posterHash}`)
+    assert.equal(body.card, null, 'art-only write-back must not synthesize a placeholder card')
+
+    const artRes = await fetch(`${base}/v1/art/${body.posterHash}`)
+    assert.equal(artRes.status, 200)
+    assert.deepEqual(b4a.from(await artRes.arrayBuffer()), VALID_PNG)
+
+    const cardRes = await fetch(`${base}/v1/meta/card/imdb:tt0468569`)
+    assert.equal(cardRes.status, 404, 'no placeholder card should exist after art-only write-back')
+
+    // Subsequent write with a real title creates the card cleanly.
+    const withTitle = await fetch(`${base}/v1/meta/cache`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'imdb:tt0468569',
+        kind: 'movie',
+        title: 'The Dark Knight',
+        year: 2008
+      })
+    })
+    assert.equal(withTitle.status, 200)
+    const titled = await withTitle.json()
+    assert.equal(titled.card.title, 'The Dark Knight')
+  }
+)
+
+test(
+  'detail-cache enforces strict detailCacheMaxBytes cap alongside entry count and scales under seedFullMetadata',
+  { timeout: 60_000 },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'pt-detail-bytecap-'))
+    const dirDefault = mkdtempSync(join(tmpdir(), 'pt-detail-defaultcap-'))
+    const testnet = await createTestnet(2)
+    const node = await createNode({
+      storage: dir,
+      bootstrap: testnet.bootstrap,
+      detailCacheMax: 100,
+      detailCacheMaxBytes: 700
+    })
+    const nodeDefault = await createNode({
+      storage: dirDefault,
+      bootstrap: testnet.bootstrap,
+      worklet: true
+    })
+
+    t.after(async () => {
+      await Promise.allSettled([node.close(), nodeDefault.close()])
+      await testnet.destroy()
+      rmSync(dir, { recursive: true, force: true })
+      rmSync(dirDefault, { recursive: true, force: true })
+    })
+
+    const pad = 'a'.repeat(280)
+    node.meta.cacheLocal({ id: 'imdb:tt0000001', detail: { synopsis: `1:${pad}` } })
+    node.meta.cacheLocal({ id: 'imdb:tt0000002', detail: { synopsis: `2:${pad}` } })
+    assert.ok(await node.meta.getDetail('imdb:tt0000001'))
+    assert.ok(await node.meta.getDetail('imdb:tt0000002'))
+
+    // Writing a 3rd ~310-byte record exceeds the 700-byte cap even though entry count (3) << 100.
+    node.meta.cacheLocal({ id: 'imdb:tt0000003', detail: { synopsis: `3:${pad}` } })
+    assert.equal(
+      await node.meta.getDetail('imdb:tt0000001'),
+      null,
+      'oldest detail must be evicted when total byte budget is exceeded'
+    )
+    assert.ok(await node.meta.getDetail('imdb:tt0000002'))
+    assert.ok(await node.meta.getDetail('imdb:tt0000003'))
+
+    // Default budget scales up under seedFullMetadata.
+    const baseLim = nodeDefault.meta.cacheLimits()
+    nodeDefault.meta.setSeedFull(true)
+    const seedLim = nodeDefault.meta.cacheLimits()
+    assert.ok(
+      seedLim.detailMaxBytes > baseLim.detailMaxBytes,
+      'seedFullMetadata must expand detailMaxBytes limit'
+    )
+  }
+)
+
+test(
+  'signed Autobee removeKey tombstones persist (0600, bounded) and suppress lagging peer across openPeerApi restart',
+  { timeout: 120_000 },
+  async (t) => {
+    const dirA = mkdtempSync(join(tmpdir(), 'pt-tomb-a-'))
+    const dirB = mkdtempSync(join(tmpdir(), 'pt-tomb-b-'))
+    const dirL = mkdtempSync(join(tmpdir(), 'pt-tomb-l-'))
+    const testnet = await createTestnet(4)
+    const originA = await createNode({ storage: dirA, bootstrap: testnet.bootstrap })
+    const laggingL = await createNode({ storage: dirL, bootstrap: testnet.bootstrap })
+    let nodeB = await createNode({
+      storage: dirB,
+      bootstrap: testnet.bootstrap,
+      tombstoneMax: 3
+    })
+    let peerApi = await openPeerApi({
+      node: nodeB,
+      storage: dirB,
+      preferredPort: 0,
+      listen: false
+    })
+    let originClosed = false
+
+    t.after(async () => {
+      await peerApi?.close().catch(() => {})
+      const closers = [nodeB?.close(), laggingL.close()]
+      if (!originClosed) closers.push(originA.close())
+      await Promise.allSettled(closers)
+      await testnet.destroy()
+      rmSync(dirA, { recursive: true, force: true })
+      rmSync(dirB, { recursive: true, force: true })
+      rmSync(dirL, { recursive: true, force: true })
+    })
+
+    // Origin A creates a signed Autobee channel and publishes a card + detail.
+    const ch = await originA.meta.createChannel({ alias: 'Signed Origin' })
+    await originA.meta.putCard(ch.key, {
+      id: 'imdb:tt0111161',
+      kind: 'movie',
+      title: 'The Shawshank Redemption',
+      year: 1994
+    })
+    await originA.meta.putDetail(ch.key, {
+      id: 'imdb:tt0111161',
+      synopsis: 'Signed synopsis before removal.'
+    })
+
+    // Lagging Peer L holds stale copies of the deleted record plus an unrelated live card.
+    laggingL.meta.cacheLocal({
+      id: 'imdb:tt0111161',
+      kind: 'movie',
+      title: 'Stale Shawshank',
+      year: 1994,
+      detail: { synopsis: 'Stale lagging peer synopsis.' }
+    })
+    laggingL.meta.cacheLocal({
+      id: 'imdb:tt0068646',
+      kind: 'movie',
+      title: 'The Godfather',
+      year: 1972
+    })
+
+    // Peer B subscribes via production peer-commands (persisting metaSources in settings.json).
+    const commands = createPeerCommands(() => peerApi.state)
+    await commands.dispatchControl('meta.sources.add', { key: ch.key })
+    await nodeB.connectPeer(originA.peerKey)
+    await nodeB.connectPeer(laggingL.peerKey)
+
+    const synced = await until(
+      async () => {
+        const c = await nodeB.meta.getCard('imdb:tt0111161')
+        return c?.source === ch.key ? c : null
+      },
+      15_000,
+      'Peer B syncs signed card from Origin A'
+    )
+    assert.equal(synced.title, 'The Shawshank Redemption')
+
+    // Origin A deletes both card and detail from the signed catalog.
+    await originA.meta.removeKey(ch.key, 'card/imdb:tt0111161')
+    await originA.meta.removeKey(ch.key, 'detail/imdb:tt0111161')
+
+    // 1. Same-process suppression: Peer B suppresses the deleted card & detail even with Lagging Peer L connected.
+    await until(
+      async () =>
+        (await nodeB.meta.getCard('imdb:tt0111161')) === null &&
+        (await nodeB.meta.getDetail('imdb:tt0111161')) === null,
+      15_000,
+      'Peer B applies signed removal tombstones'
+    )
+    assert.equal(await nodeB.meta.getCard('imdb:tt0111161'), null)
+    assert.equal(await nodeB.meta.getDetail('imdb:tt0111161'), null)
+
+    // Verify meta-tombstones.json was persisted with mode 0600.
+    const tombPath = join(dirB, 'meta-tombstones.json')
+    assert.equal(statSync(tombPath).mode & 0o777, 0o600)
+    const persisted = JSON.parse(readFileSync(tombPath, 'utf8'))
+    assert.ok(persisted.includes('card/imdb:tt0111161'))
+    assert.ok(persisted.includes('detail/imdb:tt0111161'))
+
+    // 2. Restart Peer B via production openPeerApi (which re-adds metaSources from settings.json on reopen).
+    originClosed = true
+    await originA.close()
+    await peerApi.close()
+    peerApi = null
+    await nodeB.close()
+
+    nodeB = await createNode({
+      storage: dirB,
+      bootstrap: testnet.bootstrap,
+      tombstoneMax: 3
+    })
+    peerApi = await openPeerApi({
+      node: nodeB,
+      storage: dirB,
+      preferredPort: 0,
+      listen: false
+    })
+    assert.ok(
+      nodeB.meta.listSources().some((s) => s.key === ch.key),
+      'openPeerApi startup must re-add persisted metaSources'
+    )
+
+    await nodeB.connectPeer(laggingL.peerKey)
+    const liveCard = await until(
+      () => nodeB.meta.getCard('imdb:tt0068646'),
+      15_000,
+      'restarted Peer B queries non-tombstoned card from Lagging Peer L'
+    )
+    assert.equal(liveCard.title, 'The Godfather')
+
+    assert.equal(
+      await nodeB.meta.getCard('imdb:tt0111161'),
+      null,
+      'persisted tombstone must suppress deleted card from lagging peer after restart'
+    )
+    assert.equal(
+      await nodeB.meta.getDetail('imdb:tt0111161'),
+      null,
+      'persisted tombstone must suppress deleted detail from lagging peer after restart'
+    )
+
+    // 3. Verify tombstone store enforces tombstoneMax bound (3).
+    const localCh = await nodeB.meta.createChannel({ alias: 'Bound Check' })
+    for (const id of ['imdb:tt0000010', 'imdb:tt0000011', 'imdb:tt0000012']) {
+      await nodeB.meta.putCard(localCh.key, { id, kind: 'movie', title: id })
+      await nodeB.meta.removeKey(localCh.key, `card/${id}`)
+    }
+    const bounded = JSON.parse(readFileSync(tombPath, 'utf8'))
+    assert.equal(bounded.length, 3, 'tombstone file must stay bounded by tombstoneMax')
+    assert.deepEqual(bounded, ['card/imdb:tt0000010', 'card/imdb:tt0000011', 'card/imdb:tt0000012'])
   }
 )

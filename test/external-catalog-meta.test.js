@@ -74,6 +74,7 @@ test(
               director: ['Vince Gilligan'],
               poster: `${base}/poster/tt0903747.png`,
               videos: [
+                { season: 0, episode: 1, name: 'Pilot Special' },
                 { season: 1, episode: 1, name: 'Pilot' },
                 { season: 1, episode: 2, name: 'Cat in the Bag' }
               ]
@@ -119,7 +120,7 @@ test(
     const extDetail = await catalog.titleDetail('imdb:tt0903747', { type: 'series' })
     assert.equal(extDetail.source, 'cinemeta')
     assert.equal(extDetail.title, 'Breaking Bad')
-    assert.equal(extDetail.episodes.length, 2)
+    assert.equal(extDetail.episodes.length, 3)
 
     // Wait briefly for detached art write-through to complete.
     for (let i = 0; i < 30; i++) {
@@ -152,10 +153,99 @@ test(
     assert.deepEqual(p2pDetail.cast, ['Bryan Cranston', 'Aaron Paul'])
     assert.deepEqual(p2pDetail.director, ['Vince Gilligan'])
     assert.match(p2pDetail.poster, /^\/v1\/art\/[0-9a-f]{64}$/)
-    assert.equal(p2pDetail.episodes.length, 2)
-    assert.equal(p2pDetail.episodes[0].season, 1)
+    assert.equal(p2pDetail.episodes.length, 3)
+    assert.equal(p2pDetail.episodes[0].season, 0)
     assert.equal(p2pDetail.episodes[0].episode, 1)
-    assert.equal(p2pDetail.episodes[0].title, 'Pilot')
-    assert.equal(p2pDetail.episodes[1].title, 'Cat in the Bag')
+    assert.equal(p2pDetail.episodes[0].title, 'Pilot Special')
+    assert.equal(p2pDetail.episodes[1].season, 1)
+    assert.equal(p2pDetail.episodes[1].episode, 1)
+    assert.equal(p2pDetail.episodes[1].title, 'Pilot')
+    assert.equal(p2pDetail.episodes[2].title, 'Cat in the Bag')
+  }
+)
+
+test(
+  'src/external/catalog.js enriches card-only P2P hits (!p2pDetail) from Cinemeta while preserving P2P art',
+  { timeout: 60_000 },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'pt-catalog-enrich-'))
+    const testnet = await createTestnet(2)
+    const node = await createNode({ storage: dir, bootstrap: testnet.bootstrap })
+
+    let cinemetaHits = 0
+    const srv = createServer((req, res) => {
+      if (req.url === '/meta/series/tt0903747.json') {
+        cinemetaHits++
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            meta: {
+              id: 'tt0903747',
+              type: 'series',
+              name: 'Breaking Bad',
+              releaseInfo: '2008-2013',
+              imdbRating: '9.5',
+              runtime: '49 min',
+              genres: ['Crime', 'Drama'],
+              description: 'Enriched synopsis from Cinemeta.',
+              cast: ['Bryan Cranston', 'Aaron Paul'],
+              director: ['Vince Gilligan'],
+              videos: [
+                { season: 0, episode: 1, name: 'Special 1' },
+                { season: 1, episode: 1, name: 'Pilot' }
+              ]
+            }
+          })
+        )
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    const cinemetaUrl = `http://127.0.0.1:${srv.address().port}`
+
+    t.after(async () => {
+      await new Promise((resolve) => srv.close(resolve))
+      await node.close()
+      await testnet.destroy()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    // Pre-populate ONLY a P2P card + poster art (no detail).
+    const cached = node.meta.cacheLocal({
+      id: 'imdb:tt0903747',
+      kind: 'series',
+      title: 'Breaking Bad',
+      year: 2008,
+      ratingX10: 95,
+      runtimeMin: 49,
+      genres: ['Crime', 'Drama'],
+      posterBytes: VALID_PNG
+    })
+    assert.equal(await node.meta.getDetail('imdb:tt0903747'), null)
+
+    const catalog = createCatalogService({
+      getNode: () => node,
+      getCinemetaUrl: () => cinemetaUrl,
+      isClearnetBlocked: () => false,
+      allowPrivate: true
+    })
+
+    const enriched = await catalog.titleDetail('imdb:tt0903747', { type: 'series' })
+    assert.equal(cinemetaHits, 1, 'card-only P2P hit must enrich detail via Cinemeta')
+    assert.equal(enriched.source, 'cinemeta')
+    assert.equal(enriched.poster, `/v1/art/${cached.posterHash}`)
+    assert.equal(enriched.description, 'Enriched synopsis from Cinemeta.')
+    assert.deepEqual(enriched.cast, ['Bryan Cranston', 'Aaron Paul'])
+    assert.deepEqual(enriched.director, ['Vince Gilligan'])
+    assert.equal(enriched.episodes.length, 2)
+    assert.equal(enriched.episodes[0].season, 0)
+    assert.equal(enriched.episodes[0].title, 'Special 1')
+
+    // Enriched detail must have been written back to node.meta local detail cache.
+    const storedDetail = await node.meta.getDetail('imdb:tt0903747')
+    assert.ok(storedDetail, 'enriched detail must be written back to node.meta')
+    assert.equal(storedDetail.synopsis, 'Enriched synopsis from Cinemeta.')
   }
 )

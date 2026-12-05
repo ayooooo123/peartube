@@ -112,6 +112,8 @@ async function openNode(
     artCacheMaxBytes = null,
     cardCacheMax = null,
     detailCacheMax = null,
+    detailCacheMaxBytes = null,
+    tombstoneMax = null,
     shareMagnetIndex = true,
     magnetIndexIdleMs = undefined,
     onchange = null
@@ -150,6 +152,8 @@ async function openNode(
     artCacheMaxBytes,
     cardCacheMax,
     detailCacheMax,
+    detailCacheMaxBytes,
+    tombstoneMax,
     onchange
   }
 

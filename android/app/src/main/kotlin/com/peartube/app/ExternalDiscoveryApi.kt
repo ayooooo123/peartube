@@ -19,7 +19,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -968,10 +967,7 @@ object ExternalDiscoveryApi {
     val localMetaEpoch: StateFlow<Int> = _localMetaEpoch.asStateFlow()
     private val localMetaClient = LoopbackApi { localApiBaseUrl }
     private val metaWritebackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val metaWritebackChannel = Channel<JSONObject>(
-        capacity = 64,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-    )
+    private val metaWritebackChannel = Channel<JSONObject>(capacity = 64)
     private val metaWritebackSeen = ConcurrentHashMap.newKeySet<String>()
     private val METAHUB_ART_URL_RE = Regex(
         "^https://images\\.metahub\\.space/(poster|background)/[^/]+/(tt[0-9]{5,10})/img(?:\\?.*)?$",
@@ -1075,9 +1071,11 @@ object ExternalDiscoveryApi {
 
     private fun enqueueMetaWriteback(dedupKey: String, payload: JSONObject) {
         if (!canWriteThroughLocalMeta()) return
-        if (metaWritebackSeen.size >= 1024) metaWritebackSeen.clear()
-        if (!metaWritebackSeen.add(dedupKey)) return
-        metaWritebackChannel.trySend(payload)
+        if (metaWritebackSeen.contains(dedupKey)) return
+        if (metaWritebackChannel.trySend(payload).isSuccess) {
+            if (metaWritebackSeen.size >= 1024) metaWritebackSeen.clear()
+            metaWritebackSeen.add(dedupKey)
+        }
     }
 
     internal fun parseMetahubArtUrl(url: String): Pair<String, Boolean>? {
@@ -1129,7 +1127,7 @@ object ExternalDiscoveryApi {
             .sortedWith(compareBy<CinemaEpisodeMeta> { it.season }.thenBy { it.episode })
             .take(512)
             .forEach { ep ->
-                if (ep.season > 0 && ep.episode > 0) {
+                if (ep.season >= 0 && ep.episode > 0) {
                     val sPad = ep.season.toString().padStart(2, '0')
                     val ePad = ep.episode.toString().padStart(2, '0')
                     itemsArr.put(

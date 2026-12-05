@@ -32,7 +32,8 @@ import {
   registerKnownMetaCores,
   seedMetaSource
 } from './meta-helpers.js'
-import { cacheLocalMeta, createMetaCaches } from './meta-cache.js'
+import { cacheLocalMeta } from './meta-cache.js'
+import { createMetaCaches } from './meta-tombstones.js'
 import { createShardManager } from './meta-shards.js'
 import { createMetaPeerMesh } from '../meta-peer.js'
 
@@ -367,6 +368,7 @@ export async function createMeta(ctx) {
     if (!cid) return null
     const fromSource = await sourceGetRecord(prefix, cid, decode)
     if (fromSource) return fromSource
+    if (removedMeta.has(`${prefix}/${cid}`)) return null
     const cached = diskCache.get(cid)
     return cached ? { ...cached, source: 'local-cache' } : null
   }
@@ -381,9 +383,7 @@ export async function createMeta(ctx) {
     localGetCard,
     localGetDetail,
     localGetArt,
-    artCache,
-    cardCache,
-    detailCache
+    artCache
   })
 
   function cacheLocal(input) {
@@ -411,10 +411,10 @@ export async function createMeta(ctx) {
     const fromSource = await sourceGetRecord(prefix, cid, decode)
     if (fromSource) return fromSource
     if (removedMeta.has(`${prefix}/${cid}`)) return null
-    const memHit = getMem(cid)
-    if (memHit) return memHit
     const diskHit = diskCache.get(cid)
     if (diskHit) return { ...diskHit, source: 'local-cache' }
+    const memHit = getMem(cid)
+    if (memHit) return memHit
     return isBootstrappingSource() ? null : queryPeer(cid)
   }
 

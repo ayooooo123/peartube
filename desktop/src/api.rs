@@ -6761,12 +6761,41 @@ mod tests {
             for (want_method, want_path, status, content_type, resp_body) in routes {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                let mut buf = [0u8; 8192];
-                let n = stream.read(&mut buf).expect("read request");
-                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let mut parts = raw.splitn(2, "\r\n\r\n");
-                let head = parts.next().unwrap_or("");
-                let req_body = parts.next().unwrap_or("").to_string();
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let n = stream.read(&mut chunk).expect("read request");
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let head_str = String::from_utf8_lossy(&raw_bytes[..pos]);
+                            for line in head_str.lines().skip(1) {
+                                if let Some((name, val)) = line.split_once(':') {
+                                    if name.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = val.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw_bytes.len() >= end + content_length {
+                            break;
+                        }
+                    }
+                    assert!(raw_bytes.len() <= 1024 * 1024, "mock request exceeded 1 MiB");
+                }
+                let end = header_end.expect("missing HTTP header terminator");
+                let head = String::from_utf8_lossy(&raw_bytes[..end - 4]).into_owned();
+                let body_end = (end + content_length).min(raw_bytes.len());
+                let req_body = String::from_utf8_lossy(&raw_bytes[end..body_end]).into_owned();
                 let first_line = head.lines().next().unwrap_or("");
                 let mut toks = first_line.split_whitespace();
                 let method = toks.next().unwrap_or("").to_string();
@@ -6787,6 +6816,7 @@ mod tests {
                 stream.write_all(resp_head.as_bytes()).expect("write head");
                 stream.write_all(&resp_body).expect("write body");
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
             seen
         });

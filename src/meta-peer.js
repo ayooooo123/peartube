@@ -70,8 +70,6 @@ export function createMetaPeerMesh({
   localGetDetail,
   localGetArt,
   artCache,
-  cardCache = null,
-  detailCache = null,
   allowConn = null
 }) {
   let closed = false
@@ -406,7 +404,7 @@ export function createMetaPeerMesh({
     lru.delete(`detail/${cid}`)
   }
 
-  async function queryRecord(kind, prefix, id, decode, diskCache) {
+  async function queryRecord(kind, prefix, id, decode) {
     const cid = canonicalMetaId(id)
     if (!cid) return null
     const cacheKey = `${prefix}/${cid}`
@@ -422,13 +420,6 @@ export function createMetaPeerMesh({
           rejectedCorrupt++
           return null
         }
-        if (diskCache) {
-          try {
-            diskCache.put(dec)
-          } catch (err) {
-            void err
-          }
-        }
         const out = { ...dec, source: peerTag(peerHex) }
         lru.set(cacheKey, out)
         peerHits++
@@ -443,8 +434,8 @@ export function createMetaPeerMesh({
 
   const getCachedCard = (id) => getCachedRecord('card', id)
   const getCachedDetail = (id) => getCachedRecord('detail', id)
-  const queryCard = (id) => queryRecord(KIND_CARD, 'card', id, decodeCard, cardCache)
-  const queryDetail = (id) => queryRecord(KIND_DETAIL, 'detail', id, decodeDetail, detailCache)
+  const queryCard = (id) => queryRecord(KIND_CARD, 'card', id, decodeCard)
+  const queryDetail = (id) => queryRecord(KIND_DETAIL, 'detail', id, decodeDetail)
 
   async function queryArt(hashHex) {
     const hash = String(hashHex || '')

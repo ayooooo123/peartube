@@ -33,7 +33,7 @@ function mapWireEpisodes(items) {
   for (const it of items) {
     const season = Number(it?.season)
     const episode = Number(it?.number)
-    if (!Number.isInteger(season) || season <= 0 || !Number.isInteger(episode) || episode <= 0)
+    if (!Number.isInteger(season) || season < 0 || !Number.isInteger(episode) || episode <= 0)
       continue
     out.push({
       season,

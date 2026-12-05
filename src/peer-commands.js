@@ -70,11 +70,15 @@ function rewriteVirtualIpcUrls(value, base) {
   return value
 }
 
-function buildHandlers(getState, { ensureHttpBridge = null } = {}) {
+function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}) {
   const S = () => {
     const st = getState()
     if (!st) throw new Error('Peer state not started')
     return st
+  }
+  const emitNotify = (st, ev = 'update') => {
+    if (notify) notify(ev)
+    else st.notify?.(ev)
   }
 
   return {
@@ -229,14 +233,14 @@ function buildHandlers(getState, { ensureHttpBridge = null } = {}) {
       const st = S()
       return updateMetaSources(st, params, {
         requireNode: (node) => requireFeature(node, 'Node'),
-        notify: (ev) => st.notify?.(ev)
+        notify: (ev) => emitNotify(st, ev)
       })
     },
     'meta.sources.delete': async ({ key } = {}) => {
       const st = S()
       return deleteMetaSource(st, key, {
         requireNode: (node) => requireFeature(node, 'Node'),
-        notify: (ev) => st.notify?.(ev)
+        notify: (ev) => emitNotify(st, ev)
       })
     },
     'meta.search': async ({ kind = '', type = '', q = '', limit = 20 } = {}) => {

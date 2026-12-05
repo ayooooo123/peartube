@@ -171,22 +171,36 @@ export function createArtDiskCache(dir, initialMaxBytes) {
   return { get, put, remove, setMaxBytes, getMaxBytes: () => maxBytes }
 }
 
-function createRecordDiskCache(dir, ext, initialMaxEntries, encode, decode) {
+function createRecordDiskCache(
+  dir,
+  ext,
+  { maxEntries: initialMaxEntries, maxBytes: initialMaxBytes = 0, encode, decode }
+) {
   let maxEntries = Math.max(1, Math.floor(Number(initialMaxEntries) || 1))
-  const index = new Set()
+  let maxBytes =
+    Number(initialMaxBytes) > 0 ? Math.max(512, Math.floor(Number(initialMaxBytes))) : 0
+  const index = new Map() // hashHex -> byteSize (insertion order = LRU, oldest first)
+  let totalBytes = 0
   let tmpSeq = 0
   const keyHash = (cid) => artHashHex(b4a.from(cid))
   const fileFor = (h) => join(dir, `${h}${ext}`)
 
+  function dropHash(h) {
+    const sz = index.get(h) || 0
+    index.delete(h)
+    totalBytes = Math.max(0, totalBytes - sz)
+    try {
+      unlinkSync(fileFor(h))
+    } catch (err) {
+      void err
+    }
+  }
+
   function evict() {
-    for (const h of index) {
-      if (index.size <= maxEntries) break
-      index.delete(h)
-      try {
-        unlinkSync(fileFor(h))
-      } catch (err) {
-        void err
-      }
+    while (index.size > maxEntries || (maxBytes > 0 && totalBytes > maxBytes && index.size > 0)) {
+      const oldest = index.keys().next().value
+      if (!oldest) break
+      dropHash(oldest)
     }
   }
 
@@ -207,13 +221,16 @@ function createRecordDiskCache(dir, ext, initialMaxEntries, encode, decode) {
       if (!HEX64.test(h)) continue
       try {
         const st = statSync(join(dir, name))
-        if (st.isFile()) entries.push({ h, mtimeMs: st.mtimeMs })
+        if (st.isFile()) entries.push({ h, size: st.size, mtimeMs: st.mtimeMs })
       } catch (err) {
         void err
       }
     }
     entries.sort((a, b) => a.mtimeMs - b.mtimeMs)
-    for (const e of entries) index.add(e.h)
+    for (const e of entries) {
+      index.set(e.h, e.size)
+      totalBytes += e.size
+    }
     evict()
   } catch (err) {
     void err
@@ -231,17 +248,17 @@ function createRecordDiskCache(dir, ext, initialMaxEntries, encode, decode) {
     try {
       const rec = decode(raw)
       if (rec.id !== cid) return null
-      index.delete(h)
-      index.add(h)
+      const sz = raw.byteLength
+      if (index.has(h)) {
+        totalBytes = Math.max(0, totalBytes - index.get(h))
+        index.delete(h)
+      }
+      index.set(h, sz)
+      totalBytes += sz
       return rec
     } catch (err) {
       void err
-      index.delete(h)
-      try {
-        unlinkSync(fileFor(h))
-      } catch (e) {
-        void e
-      }
+      dropHash(h)
       return null
     }
   }
@@ -249,14 +266,19 @@ function createRecordDiskCache(dir, ext, initialMaxEntries, encode, decode) {
   function put(record) {
     const encoded = encode(record)
     const decoded = decode(encoded)
+    if (maxBytes > 0 && encoded.byteLength > maxBytes) return decoded
     const h = keyHash(decoded.id)
     const tmpPath = join(dir, `${h}.tmp.${process.pid}.${++tmpSeq}`)
     try {
       mkdirSync(dir, { recursive: true })
       writeFileSync(tmpPath, encoded, { mode: 0o600 })
       renameSync(tmpPath, fileFor(h))
-      index.delete(h)
-      index.add(h)
+      if (index.has(h)) {
+        totalBytes = Math.max(0, totalBytes - index.get(h))
+        index.delete(h)
+      }
+      index.set(h, encoded.byteLength)
+      totalBytes += encoded.byteLength
       evict()
     } catch (err) {
       void err
@@ -270,13 +292,7 @@ function createRecordDiskCache(dir, ext, initialMaxEntries, encode, decode) {
   }
 
   function remove(cid) {
-    const h = keyHash(cid)
-    index.delete(h)
-    try {
-      unlinkSync(fileFor(h))
-    } catch (err) {
-      void err
-    }
+    dropHash(keyHash(cid))
   }
 
   function setMaxEntries(nextMax) {
@@ -285,15 +301,39 @@ function createRecordDiskCache(dir, ext, initialMaxEntries, encode, decode) {
     return maxEntries
   }
 
-  return { get, put, remove, setMaxEntries, getMaxEntries: () => maxEntries }
+  function setMaxBytes(nextMaxBytes) {
+    maxBytes = Number(nextMaxBytes) > 0 ? Math.max(512, Math.floor(Number(nextMaxBytes))) : 0
+    evict()
+    return maxBytes
+  }
+
+  return {
+    get,
+    put,
+    remove,
+    setMaxEntries,
+    getMaxEntries: () => maxEntries,
+    setMaxBytes,
+    getMaxBytes: () => maxBytes,
+    getTotalBytes: () => totalBytes
+  }
 }
 
 export function createCardDiskCache(dir, maxCards = 4000) {
-  return createRecordDiskCache(dir, '.card', maxCards, encodeCard, decodeCard)
+  return createRecordDiskCache(dir, '.card', {
+    maxEntries: maxCards,
+    encode: encodeCard,
+    decode: decodeCard
+  })
 }
 
-export function createDetailDiskCache(dir, maxDetails = 2000) {
-  return createRecordDiskCache(dir, '.detail', maxDetails, encodeDetail, decodeDetail)
+export function createDetailDiskCache(dir, maxDetails = 2000, maxBytes = 0) {
+  return createRecordDiskCache(dir, '.detail', {
+    maxEntries: maxDetails,
+    maxBytes,
+    encode: encodeDetail,
+    decode: decodeDetail
+  })
 }
 
 export function storeCachedArtBlob(artCache, bytes) {
@@ -375,16 +415,18 @@ export function cacheLocalMeta(artCache, cardCache, detailCacheOrInput, maybeInp
   const numRuntime = Number(input.runtimeMin)
   const cleanTitle = cleanText(input.title || '')
   const cleanSubtitle = cleanText(input.subtitle || '')
+  const hasRealTitle = Boolean(cleanTitle || prev?.title)
   const hasCardUpdate = Boolean(
-    prev ||
-    posterHash ||
-    backdropHash ||
-    cleanTitle ||
-    cleanSubtitle ||
-    (Number.isSafeInteger(numYear) && numYear > 0) ||
-    (Number.isSafeInteger(numRating) && numRating > 0) ||
-    (Number.isSafeInteger(numRuntime) && numRuntime > 0) ||
-    (Array.isArray(input.genres) && input.genres.length > 0)
+    hasRealTitle &&
+    (prev ||
+      posterHash ||
+      backdropHash ||
+      cleanTitle ||
+      cleanSubtitle ||
+      (Number.isSafeInteger(numYear) && numYear > 0) ||
+      (Number.isSafeInteger(numRating) && numRating > 0) ||
+      (Number.isSafeInteger(numRuntime) && numRuntime > 0) ||
+      (Array.isArray(input.genres) && input.genres.length > 0))
   )
   let card = prev
   if (hasCardUpdate) {
@@ -392,7 +434,7 @@ export function cacheLocalMeta(artCache, cardCache, detailCacheOrInput, maybeInp
       card = cardCache.put({
         id: cid,
         kind,
-        title: cleanTitle || prev?.title || cid,
+        title: cleanTitle || prev.title,
         subtitle: cleanSubtitle || prev?.subtitle || '',
         year: Number.isSafeInteger(numYear) && numYear > 0 ? numYear : prev?.year || 0,
         ratingX10:
@@ -417,72 +459,4 @@ export function cacheLocalMeta(artCache, cardCache, detailCacheOrInput, maybeInp
       ? mergeLocalDetail(detailCache, cid, input.detail, backdropHash)
       : null
   return { cached: true, id: cid, posterHash, backdropHash, card, detail }
-}
-
-export function createMetaCaches(ctx, isSeedFull) {
-  const isWorklet = Boolean(ctx.opts.worklet)
-  const explicitArtMax = Number(ctx.opts.artCacheMaxBytes) || 0
-  const explicitCardMax = Number(ctx.opts.cardCacheMax) || 0
-  const explicitDetailMax = Number(ctx.opts.detailCacheMax) || 0
-  const baseArtBytes = isWorklet ? 64 * 1024 * 1024 : 256 * 1024 * 1024
-  const seedArtBytes = isWorklet ? 256 * 1024 * 1024 : 1024 * 1024 * 1024
-  const baseCardMax = isWorklet ? 2000 : 8000
-  const seedCardMax = isWorklet ? 10_000 : 40_000
-  const baseDetailMax = isWorklet ? 1000 : 4000
-  const seedDetailMax = isWorklet ? 5_000 : 20_000
-
-  const desiredArtMax = () => {
-    if (explicitArtMax > 0) return Math.max(1024, explicitArtMax)
-    return isSeedFull() ? seedArtBytes : baseArtBytes
-  }
-  const desiredCardMax = () => {
-    if (explicitCardMax > 0) return Math.max(1, Math.floor(explicitCardMax))
-    return isSeedFull() ? seedCardMax : baseCardMax
-  }
-  const desiredDetailMax = () => {
-    if (explicitDetailMax > 0) return Math.max(1, Math.floor(explicitDetailMax))
-    return isSeedFull() ? seedDetailMax : baseDetailMax
-  }
-
-  const artCache = createArtDiskCache(join(ctx.opts.storage, 'art-cache'), desiredArtMax())
-  const cardCache = createCardDiskCache(join(ctx.opts.storage, 'meta-card-cache'), desiredCardMax())
-  const detailCache = createDetailDiskCache(
-    join(ctx.opts.storage, 'meta-detail-cache'),
-    desiredDetailMax()
-  )
-
-  function applyLimits() {
-    artCache.setMaxBytes(desiredArtMax())
-    cardCache.setMaxEntries(desiredCardMax())
-    detailCache.setMaxEntries(desiredDetailMax())
-  }
-
-  function limits() {
-    return {
-      artMaxBytes: artCache.getMaxBytes(),
-      cardMaxEntries: cardCache.getMaxEntries(),
-      detailMaxEntries: detailCache.getMaxEntries()
-    }
-  }
-
-  const removedMeta = new Set()
-  function createApplyHooks(getPeerMesh) {
-    return {
-      onPut(key) {
-        removedMeta.delete(key)
-      },
-      onRemove(key) {
-        removedMeta.add(key)
-        const slash = key.indexOf('/')
-        if (slash <= 0) return
-        const prefix = key.slice(0, slash)
-        const cid = key.slice(slash + 1)
-        if (prefix === 'card') cardCache.remove(cid)
-        else if (prefix === 'detail') detailCache.remove(cid)
-        getPeerMesh()?.invalidateRecord(cid)
-      }
-    }
-  }
-
-  return { artCache, cardCache, detailCache, applyLimits, limits, removedMeta, createApplyHooks }
 }

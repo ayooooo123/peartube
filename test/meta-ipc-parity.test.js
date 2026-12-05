@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
-import { createSettings } from '../src/settings.js'
+import { openPeerApi } from '../src/peer-api.js'
 import { createPeerCommands } from '../src/peer-commands.js'
 
 const VALID_PNG = b4a.from(
@@ -22,22 +22,21 @@ test(
     const dir = mkdtempSync(join(tmpdir(), 'pt-meta-ipc-parity-'))
     const testnet = await createTestnet(2)
     const node = await createNode({ storage: dir, bootstrap: testnet.bootstrap, worklet: true })
-    const settings = createSettings(dir, {})
     let notified = 0
-    const state = {
+    const peerApi = await openPeerApi({
       node,
-      settings,
-      p2pOnlyMetadata: () => Boolean(node.meta.isP2pOnly() || settings.get('p2pOnlyMetadata')),
-      onMetaSourcesChanged: (list) => {
-        settings.update({ metaSources: list.map((s) => s.key) })
-      },
-      notify: () => {
+      storage: dir,
+      preferredPort: 0,
+      listen: false,
+      onchange: () => {
         notified++
       }
-    }
-    const commands = createPeerCommands(() => state)
+    })
+    const { settings } = peerApi
+    const commands = createPeerCommands(() => peerApi.state)
 
     t.after(async () => {
+      await peerApi.close()
       await node.close()
       await testnet.destroy()
       rmSync(dir, { recursive: true, force: true })
@@ -74,6 +73,10 @@ test(
       expandedLimits.detailMaxEntries > baseLimits.detailMaxEntries,
       'seedFullMetadata must expand detail cache limit'
     )
+    assert.ok(
+      expandedLimits.detailMaxBytes > baseLimits.detailMaxBytes,
+      'seedFullMetadata must expand detail byte cap'
+    )
 
     // 3. meta.sources.list reflects persisted toggles.
     const afterSeed = await commands.dispatchControl('meta.sources.list', {})
@@ -99,11 +102,16 @@ test(
     assert.equal(added.sources.length, 1)
     assert.equal(added.seedFullMetadata, true)
 
+    const beforeDeleteNotify = notified
     const deleted = await commands.dispatchControl('meta.sources.delete', { key: extKey })
     assert.equal(deleted.removed, true)
     assert.deepEqual(deleted.sources, [])
     assert.equal(deleted.seedFullMetadata, true)
     assert.equal(deleted.p2pOnlyMetadata, true)
+    assert.ok(
+      notified > beforeDeleteNotify,
+      'real openPeerApi state.notify must fire update on meta.sources.delete'
+    )
 
     // 6. Empty payload rejects cleanly with 400-style message.
     await assert.rejects(

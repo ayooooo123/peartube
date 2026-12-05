@@ -144,6 +144,10 @@ export async function openPeerApi({
       return getCast()
     },
     extraStatus: () => (extraStatus ? extraStatus(url) : {}),
+    notify: (event = 'update') => {
+      notify(event)
+      if (event === 'update') onchange?.()
+    },
     onSourcesChanged,
     onMetaSourcesChanged: (list) => {
       try {

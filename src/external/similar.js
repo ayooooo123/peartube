@@ -28,9 +28,15 @@ export {
 
 const META_TTL_MS = 30 * 60_000
 const SIMILAR_TTL_MS = 30 * 60_000
-// A result built before the film-series lookup answered is kept briefly, so the next open
-// picks up the series once the lookup cache holds it.
+// A provisional result (built before a final film-series answer, or from degraded sources) is
+// kept briefly, so the next open picks up the series once the lookup cache holds it. Clients
+// get `provisional: true` and must not pin such a list.
 const SIMILAR_PARTIAL_TTL_MS = 60_000
+// End-to-end wait for the series lookup when the seed's own metadata cannot load. A late
+// answer still fills the lookup cache for the next open.
+const SERIES_FALLBACK_BUDGET_MS = 1000
+// Lookup result for seeds that never need the film series.
+const SERIES_NONE = Object.freeze({ members: Object.freeze([]), final: true })
 const TMDB_BASE = 'https://api.themoviedb.org/3'
 const PROLIFIC_CAST_THRESHOLD = 16
 const SERIES_ENRICH_MAX = 6
@@ -191,16 +197,27 @@ export function createSimilarEngine({
     // Film series only (TV seeds skip it). Sent right after the seed fetch, each under the
     // privacy gate; never awaited on the normal path, so a slow Wikidata answer cannot delay
     // the result.
+    const startedAt = Date.now()
     const seedPromise = fetchCinemetaMeta(base, imdbId, preferredType)
     let seriesNow
     const seriesPromise = (
-      preferredType === 'series' ? Promise.resolve([]) : seriesLookup.lookup(imdbId)
-    ).then((members) => (seriesNow = members))
+      preferredType === 'series' ? Promise.resolve(SERIES_NONE) : seriesLookup.lookup(imdbId)
+    ).then((res) => (seriesNow = res))
     const seed = await seedPromise
     if (!seed) {
       // No seed metadata (Cinemeta down or unknown title): series members alone still beat an
-      // empty list, which would push every client to its genre-row fallback.
-      const fallback = seriesOnlyResult(imdbId, await seriesPromise)
+      // empty list, which would push every client to its genre-row fallback. Wait for the
+      // lookup only within one end-to-end budget.
+      const left = SERIES_FALLBACK_BUDGET_MS - (Date.now() - startedAt)
+      if (!seriesNow && left > 0) {
+        let timer
+        await Promise.race([
+          seriesPromise,
+          new Promise((resolve) => (timer = setTimeout(resolve, left)))
+        ])
+        clearTimeout(timer)
+      }
+      const fallback = seriesOnlyResult(imdbId, seriesNow?.members)
       return fallback || { items: [], source: 'cinemeta', error: 'Title metadata not found' }
     }
 
@@ -224,8 +241,9 @@ export function createSimilarEngine({
       Promise.all(searchJobs.map((j) => j.promise)),
       tmdbPromise
     ])
-    const partial = mediaType === 'movie' && seriesNow === undefined
-    const seriesMembers = mediaType === 'movie' && seriesNow ? seriesNow : []
+    // Provisional until the series lookup gave a final answer (TV seeds never need one).
+    const partial = mediaType === 'movie' && !seriesNow?.final
+    const seriesMembers = mediaType === 'movie' && seriesNow ? seriesNow.members : []
 
     const pool = new Map()
     const prolificCast = new Set()
@@ -376,6 +394,12 @@ export function createSimilarEngine({
       [...pool.values()],
       { prolificCast, currentYear: new Date(getNow()).getFullYear() }
     ).slice(0, 100)
+    // Candidate sources failed (search, catalogs, enrichment) but the series is known: series
+    // stubs carry no genres and cannot score, so return them alone rather than nothing.
+    if (!ranked.length) {
+      const fallback = seriesOnlyResult(imdbId, seriesMembers)
+      if (fallback) return fallback
+    }
 
     return {
       items: ranked,
@@ -430,6 +454,8 @@ export function createSimilarEngine({
         return {
           items: [],
           source: computed.source,
+          // Usually Cinemeta being unreachable: never final.
+          provisional: true,
           error: computed.error,
           total: 0,
           hasMore: false
@@ -448,6 +474,7 @@ export function createSimilarEngine({
     return {
       items: page,
       source: entry.source,
+      ...(entry.partial ? { provisional: true } : {}),
       seed: entry.seed,
       total: entry.items.length,
       hasMore: safeSkip + page.length < entry.items.length

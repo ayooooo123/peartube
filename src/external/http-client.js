@@ -110,7 +110,9 @@ export function httpFetch(url, opts = {}) {
     agent = false,
     // Optional policy check for every redirect hop (e.g. a privacy switch that turned on
     // mid-request); returning false fails the request instead of following the redirect.
-    allowHop = null
+    allowHop = null,
+    // One deadline for the whole redirect chain; each hop gets only the time left.
+    deadlineAt = Date.now() + timeoutMs
   } = opts
 
   return new Promise((resolve, reject) => {
@@ -156,7 +158,8 @@ export function httpFetch(url, opts = {}) {
               method: nextMethod,
               headers: nextHeaders,
               body: nextBody,
-              redirects: redirects + 1
+              redirects: redirects + 1,
+              deadlineAt
             })
           )
           return
@@ -187,11 +190,14 @@ export function httpFetch(url, opts = {}) {
         res.on('error', (err) => done(err))
       }
     )
-    const timer = setTimeout(() => {
-      req.destroy(
-        Object.assign(new Error(`Request timed out after ${timeoutMs} ms`), { status: 504 })
-      )
-    }, timeoutMs)
+    const timer = setTimeout(
+      () => {
+        req.destroy(
+          Object.assign(new Error(`Request timed out after ${timeoutMs} ms`), { status: 504 })
+        )
+      },
+      Math.max(0, deadlineAt - Date.now())
+    )
     timer.unref?.()
     req.on('error', (err) => done(err))
     if (payload) req.write(payload)

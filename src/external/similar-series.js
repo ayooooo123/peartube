@@ -17,9 +17,15 @@ const REQUEST_TIMEOUT_MS = 3500
 const MEMBER_LIMIT = 24
 const CACHE_MAX = 256
 const HIT_TTL_MS = 24 * 60 * 60_000
-const MISS_TTL_MS = 10 * 60_000
+// A failed lookup (transport error, 5xx) waits this long before the same title asks again.
+const FAILURE_RETRY_MS = 60_000
 const COOLDOWN_DEFAULT_MS = 60_000
 const COOLDOWN_MAX_MS = 60 * 60_000
+// Proactive admission under the documented anonymous WDQS limit (about 4 queries/s, 240/min,
+// per IP and agent): at most RATE_MAX new lookups in any RATE_WINDOW_MS. A lookup over the
+// limit is skipped (not queued) and stays provisional, so the next open asks again.
+const RATE_MAX = 4
+const RATE_WINDOW_MS = 1000
 // Upper bound on a series-only list (used when the seed's own metadata cannot load).
 const SERIES_ONLY_MAX = 6
 
@@ -79,37 +85,60 @@ function retryAfterMs(value, now) {
   return Math.min(Math.max(ms, 1000), COOLDOWN_MAX_MS)
 }
 
-// One lookup per engine (service-wide): bounded cache, in-flight dedupe, and a shared cooldown
-// after HTTP 429/503 that honors Retry-After. `fetchJson(url, timeoutMs, headers)` resolves to
-// `{ status, headers, data }` or null and enforces the privacy gate on every hop. Resolves to
-// the member list, or [] when the lookup is blocked, cooling down, or failed.
+// One lookup per engine (service-wide): bounded cache, in-flight dedupe, proactive rate limit,
+// and a shared cooldown after HTTP 429/503 that honors Retry-After. `fetchJson(url, timeoutMs,
+// headers)` resolves to `{ status, headers, data }` or null and enforces the privacy gate on
+// every hop. Resolves to `{ members, final }`: `final` is true only for a real Wikidata answer
+// (an empty `members` then means "no film series"); a skipped, blocked, cooling-down, or failed
+// lookup is not final, so callers must treat their result as provisional.
 export function createSeriesLookup({ fetchJson, isClearnetBlocked = () => false, getNow }) {
   const cache = new Map()
+  const failedUntil = new Map()
   const inflight = new Map()
+  const dispatchTimes = []
   let cooldownUntil = 0
+  const NOT_FINAL = Object.freeze({ members: Object.freeze([]), final: false })
 
-  function remember(imdbId, members, ttl) {
+  function remember(imdbId, members) {
     cache.delete(imdbId)
     if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value)
-    cache.set(imdbId, { members, until: getNow() + ttl })
+    cache.set(imdbId, { members, until: getNow() + HIT_TTL_MS })
+  }
+
+  function noteFailure(imdbId) {
+    failedUntil.delete(imdbId)
+    if (failedUntil.size >= CACHE_MAX) failedUntil.delete(failedUntil.keys().next().value)
+    failedUntil.set(imdbId, getNow() + FAILURE_RETRY_MS)
+  }
+
+  // Sliding window over the last RATE_MAX dispatch times.
+  function admit() {
+    const now = getNow()
+    if (dispatchTimes.length >= RATE_MAX && now - dispatchTimes[0] < RATE_WINDOW_MS) return false
+    if (dispatchTimes.length >= RATE_MAX) dispatchTimes.shift()
+    dispatchTimes.push(now)
+    return true
   }
 
   async function load(imdbId) {
     const url = `${WIKIDATA_SPARQL}?query=${encodeURIComponent(seriesMembersQuery(imdbId))}&timeout=${QUERY_TIMEOUT}`
     const res = await fetchJson(url, REQUEST_TIMEOUT_MS, WIKIDATA_HEADERS)
     // Privacy turned on while the request ran: discard the answer and keep nothing.
-    if (isClearnetBlocked()) return []
+    if (isClearnetBlocked()) return NOT_FINAL
     if (res?.status === 429 || res?.status === 503) {
-      cooldownUntil = getNow() + retryAfterMs(res.headers?.['retry-after'], getNow())
-      return []
+      // Several outstanding answers may arrive; the longest Retry-After wins.
+      const until = getNow() + retryAfterMs(res.headers?.['retry-after'], getNow())
+      cooldownUntil = Math.max(cooldownUntil, until)
+      return NOT_FINAL
     }
     if (res?.status !== 200 || !Array.isArray(res.data?.results?.bindings)) {
-      remember(imdbId, [], MISS_TTL_MS)
-      return []
+      noteFailure(imdbId)
+      return NOT_FINAL
     }
     const members = parseSeriesMembers(res.data)
-    remember(imdbId, members, HIT_TTL_MS)
-    return members
+    remember(imdbId, members)
+    failedUntil.delete(imdbId)
+    return { members, final: true }
   }
 
   // `peek` returns cached members synchronously (or undefined) so callers never wait on a miss.
@@ -124,17 +153,22 @@ export function createSeriesLookup({ fetchJson, isClearnetBlocked = () => false,
   }
 
   function lookup(imdbId) {
-    if (!IMDB_RE.test(imdbId) || isClearnetBlocked()) return Promise.resolve([])
+    if (!IMDB_RE.test(imdbId) || isClearnetBlocked()) return Promise.resolve(NOT_FINAL)
     const hit = peek(imdbId)
-    if (hit) return Promise.resolve(hit)
-    if (getNow() < cooldownUntil) return Promise.resolve([])
+    if (hit) return Promise.resolve({ members: hit, final: true })
     let pending = inflight.get(imdbId)
-    if (!pending) {
-      pending = load(imdbId)
-        .catch(() => [])
-        .finally(() => inflight.delete(imdbId))
-      inflight.set(imdbId, pending)
+    if (pending) return pending
+    const now = getNow()
+    if (now < cooldownUntil || now < (failedUntil.get(imdbId) || 0) || !admit()) {
+      return Promise.resolve(NOT_FINAL)
     }
+    pending = load(imdbId)
+      .catch(() => {
+        noteFailure(imdbId)
+        return NOT_FINAL
+      })
+      .finally(() => inflight.delete(imdbId))
+    inflight.set(imdbId, pending)
     return pending
   }
 

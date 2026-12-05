@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import test from 'node:test'
 import { httpFetch } from '../src/external/http-client.js'
+import { createSeriesLookup } from '../src/external/similar-series.js'
 import { createSimilarEngine, rankSimilarCandidates } from '../src/external/similar.js'
 
 // Recorded on 2026-12-05 from Cinemeta (v3-cinemeta.strem.io) and the Wikidata Query Service
@@ -206,9 +207,16 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const isWikidata = (url) => /^https:\/\/query(-next)?\.wikidata\.org\//.test(url)
 
 // Cinemeta answers after a few ms, like a fast network. `searchDown` fails every Cinemeta
-// search after a delay (a timeout); `cinemetaDown` fails every Cinemeta request. `wikidata`
-// overrides the Wikidata answer: { status, headers, delayMs }.
-function recordedHttp({ searchDown = false, cinemetaDown = false, wikidata = {}, onRequest } = {}) {
+// search after a delay (a timeout); `cinemetaDown` fails every Cinemeta request; `onlySeed`
+// fails every Cinemeta request except that title's own metadata. `wikidata` overrides the
+// Wikidata answer: { status, headers, delayMs }, read on every request.
+function recordedHttp({
+  searchDown = false,
+  cinemetaDown = false,
+  onlySeed = '',
+  wikidata = {},
+  onRequest
+} = {}) {
   const requests = []
   const httpJsonFn = async (url) => {
     requests.push(url)
@@ -229,8 +237,11 @@ function recordedHttp({ searchDown = false, cinemetaDown = false, wikidata = {},
       )
       return { status: 200, headers: {}, data: { results: { bindings } } }
     }
-    await sleep(searchDown && url.includes('/search=') ? 20 : 2)
-    if (cinemetaDown || (searchDown && url.includes('/search='))) return { status: 0, data: null }
+    const seedOnlyMiss = onlySeed && !url.endsWith(`/meta/movie/${onlySeed}.json`)
+    await sleep((searchDown && url.includes('/search=')) || seedOnlyMiss ? 20 : 2)
+    if (cinemetaDown || seedOnlyMiss || (searchDown && url.includes('/search='))) {
+      return { status: 0, data: null }
+    }
     const body = CINEMETA.get(url.replace('https://v3-cinemeta.strem.io', ''))
     return body ? { status: 200, data: body } : { status: 404, data: null }
   }
@@ -412,4 +423,130 @@ test('the film-series lookup stays off when clearnet metadata is blocked', async
   const res = await engine.similar(CASINO_ROYALE, { type: 'movie' })
   assert.deepEqual(res.items, [])
   assert.deepEqual(requests, [])
+})
+
+for (const [label, wikidata, recoverAfterMs] of [
+  ['HTTP 429 with Retry-After', { status: 429, headers: { 'retry-after': '120' } }, 121_000],
+  ['a transport failure', { status: 0 }, 61_000]
+]) {
+  test(`after ${label}, the list is provisional and the same title gets the series on recovery`, async () => {
+    let now = Date.UTC(2026, 11, 5)
+    const outage = { ...wikidata }
+    const { httpJsonFn } = recordedHttp({ wikidata: outage })
+    const engine = createSimilarEngine({ httpJsonFn, getNow: () => now })
+    const first = await engine.similar(CASINO_ROYALE, { type: 'movie' })
+    assert.equal(first.provisional, true, 'a failed lookup must not look final to clients')
+    outage.status = 200
+    now += recoverAfterMs
+    const again = await engine.similar(CASINO_ROYALE, { type: 'movie' })
+    assertOtherCraigFilmsLead(
+      CASINO_ROYALE,
+      again.items.map((item) => item.imdbId)
+    )
+    assert.equal(again.provisional, undefined, 'a final answer is not provisional')
+  })
+}
+
+test('a reachable engine whose candidate sources fail still returns the known series', async () => {
+  // Seed metadata loads, but search, catalogs and enrichment fail: series stubs carry no
+  // genres and cannot score, so the engine used to return an empty list.
+  const engine = createSimilarEngine({
+    httpJsonFn: recordedHttp({ onlySeed: CASINO_ROYALE }).httpJsonFn
+  })
+  const res = await engine.similar(CASINO_ROYALE, { type: 'movie' })
+  const top5 = res.items.slice(0, 5).map((item) => item.imdbId)
+  assert.ok(top5.includes(QUANTUM_OF_SOLACE), `top 5 was ${top5.join(', ')}`)
+  assert.ok(top5.includes(SPECTRE), `top 5 was ${top5.join(', ')}`)
+  assert.equal(res.provisional, true, 'a degraded list is not final')
+})
+
+function countingLookup(answer) {
+  let now = Date.UTC(2026, 11, 5)
+  const calls = []
+  const lookup = createSeriesLookup({
+    fetchJson: (url) =>
+      new Promise((resolve) => {
+        const n = calls.length + 1
+        calls.push({ url, resolve: () => resolve(answer(n)) })
+      }),
+    getNow: () => now
+  })
+  return { lookup, calls, advance: (ms) => (now += ms) }
+}
+
+test('a cold burst of distinct titles stays under the Wikidata rate limit without queueing', async () => {
+  const ok = { status: 200, headers: {}, data: { results: { bindings: [] } } }
+  const { lookup, calls, advance } = countingLookup(() => ok)
+  const ids = ['tt0000001', 'tt0000002', 'tt0000003', 'tt0000004', 'tt0000005', 'tt0000006']
+  const pending = ids.map((id) => lookup.lookup(id))
+  assert.equal(calls.length, 4, 'at most 4 new lookups per second')
+  for (const call of calls) call.resolve()
+  const results = await Promise.all(pending)
+  assert.deepEqual(
+    results.map((r) => r.final),
+    [true, true, true, true, false, false],
+    'skipped lookups stay provisional'
+  )
+  advance(1000)
+  const later = lookup.lookup('tt0000005')
+  assert.equal(calls.length, 5, 'the next second admits the skipped title')
+  calls[4].resolve()
+  assert.equal((await later).final, true)
+})
+
+test('a shorter Retry-After never shortens a longer cooldown', async () => {
+  const answers = [
+    { status: 429, headers: { 'retry-after': '120' }, data: null },
+    { status: 429, headers: { 'retry-after': '10' }, data: null }
+  ]
+  const { lookup, calls, advance } = countingLookup((n) => answers[n - 1])
+  const a = lookup.lookup('tt0000001')
+  const b = lookup.lookup('tt0000002')
+  calls[0].resolve()
+  await a
+  calls[1].resolve()
+  await b
+  advance(30_000)
+  const c = lookup.lookup('tt0000003')
+  assert.equal(calls.length, 2, 'no request while the 120 s cooldown runs')
+  assert.equal((await c).final, false)
+})
+
+test('a fast seed miss does not wait out a slow Wikidata lookup', async () => {
+  const { httpJsonFn, requests } = recordedHttp({ cinemetaDown: true, wikidata: { delayMs: 1800 } })
+  const engine = createSimilarEngine({ httpJsonFn })
+  const started = Date.now()
+  const first = await engine.similar(CASINO_ROYALE, { type: 'movie' })
+  const took = Date.now() - started
+  assert.ok(took < 1500, `the seed miss waited ${took} ms`)
+  assert.deepEqual(first.items, [])
+  assert.equal(first.provisional, true)
+  // The late answer still fills the lookup cache for the next open.
+  await sleep(1800 - took + 100)
+  const second = await engine.similar(CASINO_ROYALE, { type: 'movie' })
+  assert.ok(second.items.some((item) => item.imdbId === SPECTRE))
+  assert.equal(requests.filter(isWikidata).length, 1)
+})
+
+test('one request deadline covers every redirect hop', async () => {
+  const server = createServer((req, res) => {
+    setTimeout(() => {
+      if (req.url === '/start') {
+        res.writeHead(302, { location: '/next' })
+        res.end()
+      } else {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{}')
+      }
+    }, 250)
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/start`
+    // Each hop alone fits in 400 ms; both together do not.
+    await assert.rejects(httpFetch(url, { allowPrivate: true, timeoutMs: 400 }), /timed out/)
+  } finally {
+    server.closeAllConnections?.()
+    await new Promise((resolve) => server.close(resolve))
+  }
 })

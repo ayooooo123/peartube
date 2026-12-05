@@ -3522,12 +3522,19 @@ async function loadSimilarTitles (target) {
   const imdb = normCatalogId(target)
   const cacheKey = mt + ':' + (imdb || String((target && target.title) || '').trim().toLowerCase())
   if (similarTitlesCache.has(cacheKey)) return similarTitlesCache.get(cacheKey)
+  // Pin a list only when the engine gave a final answer. A provisional engine list (series
+  // lookup still pending, sources degraded) or a fallback built after a relay failure is shown
+  // but not kept, so the next open asks the engine again.
+  let final = !imdb
   if (imdb) {
     const simRes = await api('/v1/catalog/similar/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(mt) + '&limit=18').catch(() => null)
     const simItems = simRes && Array.isArray(simRes.items) ? simRes.items : []
+    final = Boolean(simRes) && !simRes.provisional
     if (simItems.length) {
-      if (similarTitlesCache.size > 48) similarTitlesCache.clear()
-      similarTitlesCache.set(cacheKey, simItems)
+      if (final) {
+        if (similarTitlesCache.size > 48) similarTitlesCache.clear()
+        similarTitlesCache.set(cacheKey, simItems)
+      }
       return simItems
     }
   }
@@ -3541,8 +3548,10 @@ async function loadSimilarTitles (target) {
     for (const item of list) flat.push(item)
   }
   const ranked = rankSimilarTitles(target, flat, 18)
-  if (similarTitlesCache.size > 48) similarTitlesCache.clear()
-  similarTitlesCache.set(cacheKey, ranked)
+  if (final) {
+    if (similarTitlesCache.size > 48) similarTitlesCache.clear()
+    similarTitlesCache.set(cacheKey, ranked)
+  }
   return ranked
 }
 function renderSimilarSection (items, mediaType, headingTag) {

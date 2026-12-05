@@ -9859,15 +9859,21 @@ class AppModel(private val app: Application) {
             }
         }
         return try {
+            // null: engine not reached; then the fallback list must not be pinned either.
+            var engineProvisional: Boolean? = null
             if (normImdb.isNotEmpty()) {
-                val engineItems = loopbackApi.getSimilarCatalog(
+                val engine = loopbackApi.getSimilarCatalog(
                     imdbId = normImdb,
                     type = normType,
                     limit = 18,
-                ).getOrNull()?.items.orEmpty()
+                ).getOrNull()
+                engineProvisional = engine?.provisional
+                val engineItems = engine?.items.orEmpty()
                 if (engineItems.isNotEmpty()) {
-                    synchronized(similarCacheLock) {
-                        similarTitlesCache[cacheKey] = SimilarCacheEntry(genreKey = genreKey, items = engineItems)
+                    if (SimilarTitlesLogic.canPinSimilar(hasImdb = true, engineProvisional = engineProvisional)) {
+                        synchronized(similarCacheLock) {
+                            similarTitlesCache[cacheKey] = SimilarCacheEntry(genreKey = genreKey, items = engineItems)
+                        }
                     }
                     return engineItems
                 }
@@ -9904,7 +9910,9 @@ class AppModel(private val app: Application) {
                     sessionSeed = catalogSessionSeed,
                 )
             }
-            if (ranked.isNotEmpty()) {
+            if (ranked.isNotEmpty() &&
+                SimilarTitlesLogic.canPinSimilar(hasImdb = normImdb.isNotEmpty(), engineProvisional = engineProvisional)
+            ) {
                 synchronized(similarCacheLock) {
                     similarTitlesCache[cacheKey] = SimilarCacheEntry(genreKey = genreKey, items = ranked)
                 }

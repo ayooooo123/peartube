@@ -163,8 +163,8 @@ function torBoxClient(cfg, opts) {
 
 function allDebridClient(cfg, opts) {
   const base = (cfg.baseUrl || 'https://api.alldebrid.com/v4').replace(/\/+$/, '')
-  // Neutral app identifier AllDebrid requires on every call; does not name the client.
-  const agent = 'MediaMetadataLookup'
+  // AllDebrid requires an agent parameter on every call; send a browser-style one.
+  const agent = 'Mozilla/5.0'
   const req = (path, init = {}) =>
     httpJson(`${base}${path}`, {
       ...init,

@@ -166,9 +166,8 @@ class AudioStreamCache(
                             instanceFollowRedirects = true
                             setRequestProperty("Accept-Encoding", "identity")
                             setRequestProperty("Range", "bytes=$written-$rangeEnd")
-                            if (userAgent.isNotBlank()) {
-                                setRequestProperty("User-Agent", userAgent)
-                            }
+                            // A blank persisted user agent must not fall back to the runtime default (Dalvik).
+                            setRequestProperty("User-Agent", userAgent.ifBlank { ExternalDiscoveryApi.USER_AGENT })
                         }
                         val code = conn.responseCode
                         if (code != 206 && code != 200) return null

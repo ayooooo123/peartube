@@ -915,7 +915,7 @@ object ExternalImageCache {
 object ExternalDiscoveryApi {
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 7_000
-    private const val USER_AGENT =
+    const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     private const val YT_CONSENT_COOKIE = "CONSENT=YES+cb.20210328-17-p0.en+FX+417"
     private val HANDLE_RE = Regex("^[A-Za-z0-9._-]{2,40}$")
@@ -1963,7 +1963,7 @@ object ExternalDiscoveryApi {
                         url = "https://musicbrainz.org/ws/2/recording?query=$mbQ&fmt=json&limit=8",
                         headers = mapOf(
                             "Accept" to "application/json",
-                            "User-Agent" to "MediaMetadataLookup/0.5 (media library client)",
+                            "User-Agent" to USER_AGENT,
                         ),
                     )
                     fromMb = mbBody?.let { parseMusicBrainzTrackAlbumMeta(it, cleanArtist, cleanTitle) }
@@ -3963,7 +3963,7 @@ object ExternalDiscoveryApi {
                     url = "https://musicbrainz.org/ws/2/release-group/?query=${URLEncoder.encode(mbQ, "UTF-8")}&fmt=json&limit=5",
                     headers = mapOf(
                         "Accept" to "application/json",
-                        "User-Agent" to "MediaMetadataLookup/0.5 (media library client)",
+                        "User-Agent" to USER_AGENT,
                     ),
                 )
                 resolved = mbBody?.let { pickBestMusicBrainzReleaseGroupCover(it, cleanArtist, cleanAlbum) }.orEmpty()
@@ -4515,7 +4515,8 @@ object ExternalDiscoveryApi {
                 readTimeout = READ_TIMEOUT_MS
                 instanceFollowRedirects = true
                 doOutput = true
-                headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                setRequestProperty("User-Agent", headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: USER_AGENT)
+                headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }.forEach { (k, v) -> setRequestProperty(k, v) }
             }
             val payloadBytes = body.toByteArray(Charsets.UTF_8)
             conn.outputStream.use { it.write(payloadBytes) }
@@ -4560,7 +4561,8 @@ object ExternalDiscoveryApi {
                     connectTimeout = CONNECT_TIMEOUT_MS
                     readTimeout = READ_TIMEOUT_MS
                     instanceFollowRedirects = false
-                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                    setRequestProperty("User-Agent", headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: USER_AGENT)
+                    headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }.forEach { (k, v) -> setRequestProperty(k, v) }
                 }
                 val code = conn.responseCode
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {

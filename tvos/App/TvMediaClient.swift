@@ -112,7 +112,10 @@ final class TvArtworkCache {
         let task = Task<UIImage?, Never> {
             var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 12)
             req.assumesHTTP3Capable = false
-            req.setValue("MediaClient/1.0", forHTTPHeaderField: "User-Agent")
+            req.setValue(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                forHTTPHeaderField: "User-Agent"
+            )
             guard let (data, response) = try? await URLSession.shared.data(for: req),
                   let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode),
@@ -199,6 +202,11 @@ actor TvMediaClient {
         config.timeoutIntervalForRequest = 14
         config.timeoutIntervalForResource = 25
         config.waitsForConnectivity = false
+        // Without an explicit user agent CFNetwork sends the bundle name; send a normal browser one.
+        config.httpAdditionalHeaders = [
+            "User-Agent":
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ]
         self.session = URLSession(configuration: config)
     }
 
@@ -635,7 +643,10 @@ actor TvMediaClient {
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.assumesHTTP3Capable = false
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("MediaClient/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            forHTTPHeaderField: "User-Agent"
+        )
         guard let (data, response) = try? await session.data(for: req),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else {

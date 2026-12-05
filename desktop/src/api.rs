@@ -2975,7 +2975,7 @@ pub fn split_artist_title(raw: &str, fallback_artist: Option<&str>) -> (String, 
 
 const YT_CONSENT_COOKIE: &str = "CONSENT=YES+cb.20210328-17-p0.en+FX+417";
 const BROWSER_UA: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const ALLOWED_IMAGE_HOSTS: &[&str] = &[
     "ytimg.com",
@@ -4156,7 +4156,7 @@ pub fn resolve_album_art_with_ids(
                 6,
                 &[
                     "Accept: application/json",
-                    "User-Agent: MediaMetadataLookup/0.5 (media library client)",
+                    "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                 ],
                 1024 * 1024,
             ) && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
@@ -4323,7 +4323,7 @@ pub fn fetch_actor_headshot_bytes(name: &str) -> Result<Vec<u8>, String> {
     let summary_bytes = curl_get(
         &summary_url,
         4,
-        &["Accept: application/json", "Api-User-Agent: MediaMetadataLookup/0.5 (media library client)"],
+        &["Accept: application/json", "Api-User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"],
         128 * 1024,
     )?;
     let val: Value = serde_json::from_slice(&summary_bytes).map_err(|e| format!("Wikipedia JSON: {e}"))?;

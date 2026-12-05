@@ -1,8 +1,8 @@
 // Thin Range-capable HTTP stream passthrough for browser WASM and discover streams.
 // Strips upstream ETag / Last-Modified / Vary validators and avoids piping error pages as media.
-import { openUpstreamStream } from './http-client.js'
+import { openUpstreamStream, sanitizeProxyHeaders } from './http-client.js'
 
-export async function serveHttpProxiedStream ({
+export async function serveHttpProxiedStream({
   resolved,
   req,
   res,
@@ -11,10 +11,13 @@ export async function serveHttpProxiedStream ({
   opts = {}
 }) {
   const contentType = opts.contentType || 'video/x-matroska'
-  const upHeaders = {}
+  const upHeaders = sanitizeProxyHeaders(resolved?.headers)
   if (req.headers.range) upHeaders.range = req.headers.range
-  const onAbort = fn => {
-    if (res.destroyed) { fn(); return null }
+  const onAbort = (fn) => {
+    if (res.destroyed) {
+      fn()
+      return null
+    }
     res.once('close', fn)
     return () => res.removeListener('close', fn)
   }
@@ -41,7 +44,10 @@ export async function serveHttpProxiedStream ({
   }
 
   let syntheticHead = false
-  if (req.method === 'HEAD' && (upstream.status === 403 || upstream.status === 405 || upstream.status === 501)) {
+  if (
+    req.method === 'HEAD' &&
+    (upstream.status === 403 || upstream.status === 405 || upstream.status === 501)
+  ) {
     // CDNs like googlevideo.com reject HEAD with 403 while accepting a 1-byte Range GET.
     upstream.res.resume?.()
     upstream.req.destroy()
@@ -75,7 +81,8 @@ export async function serveHttpProxiedStream ({
     upstream.req.destroy()
     if (!res.headersSent && !res.destroyed) {
       const errHeaders = { ...cors, 'content-type': 'application/json' }
-      if (code === 416 && upstream.headers['content-range']) errHeaders['content-range'] = upstream.headers['content-range']
+      if (code === 416 && upstream.headers['content-range'])
+        errHeaders['content-range'] = upstream.headers['content-range']
       res.writeHead(code, errHeaders)
       res.end(JSON.stringify({ error: `Upstream answered HTTP ${code}` }))
     }
@@ -105,7 +112,9 @@ export async function serveHttpProxiedStream ({
     return
   }
   res.flushHeaders?.()
-  upstream.res.once('error', () => { if (!res.destroyed) res.destroy() })
+  upstream.res.once('error', () => {
+    if (!res.destroyed) res.destroy()
+  })
   upstream.res.once('close', () => {
     if (!upstream.res.complete && !res.writableEnded && !res.destroyed) res.destroy()
   })

@@ -2,7 +2,7 @@
 // shared by discover-video.js, virtual-webm.js, and hls-ts.js.
 
 import b4a from 'b4a'
-import { openUpstreamStream } from './external/http-client.js'
+import { openUpstreamStream, sanitizeProxyHeaders } from './external/http-client.js'
 
 const RETRY_DELAYS_MS = [200, 600, 1400]
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -314,7 +314,7 @@ function buildUbitQualities(info, registerStream, qualityLabelFor) {
         audioSize: Number(webmAudio.filesize),
         audioIndexEnd: 0,
         chapters: [],
-        headers: {},
+        headers: { ...sanitizeProxyHeaders(webmAudio.headers), ...sanitizeProxyHeaders(f.headers) },
         height: h
       })
     })
@@ -327,10 +327,12 @@ function buildUbitQualities(info, registerStream, qualityLabelFor) {
     if (ext === 'mp4') seenMp4.add(h)
     const id = seen.has(h) ? `${h}p-mp4` : `${h}p`
     seen.add(h)
+    const headers = sanitizeProxyHeaders(f.headers)
     const resolved = {
       url: f.url,
       filename: `${info.id || 'video'}.${ext}`,
-      sizeBytes: Number(f.filesize) || 0
+      sizeBytes: Number(f.filesize) || 0,
+      headers
     }
     const codec = ext === 'mp4' ? 'h264+aac' : 'vp9+opus'
     const label = id.endsWith('-mp4')
@@ -346,7 +348,7 @@ function buildUbitQualities(info, registerStream, qualityLabelFor) {
         kind: 'http',
         resolved,
         contentType: ext === 'webm' ? 'video/webm' : 'video/mp4',
-        headers: {},
+        headers,
         height: h,
         directUrl: f.url
       })
@@ -367,7 +369,7 @@ function buildUbitQualities(info, registerStream, qualityLabelFor) {
       streamUrl: registerStream({
         kind: 'hls-ts',
         playlistUrl: f.url,
-        headers: {},
+        headers: sanitizeProxyHeaders(f.headers),
         height: h,
         directUrl: f.url
       })
@@ -382,10 +384,12 @@ function buildUbitQualities(info, registerStream, qualityLabelFor) {
     )
     const af = m4aHi || audioFmts[0]
     const ext = af.ext || 'm4a'
+    const headers = sanitizeProxyHeaders(af.headers)
     const resolved = {
       url: af.url,
       filename: `${info.id || 'audio'}.${ext}`,
-      sizeBytes: Number(af.filesize) || 0
+      sizeBytes: Number(af.filesize) || 0,
+      headers
     }
     qualities.push({
       id: 'audio',
@@ -397,7 +401,7 @@ function buildUbitQualities(info, registerStream, qualityLabelFor) {
         kind: 'http',
         resolved,
         contentType: ext === 'webm' ? 'audio/webm' : 'audio/mp4',
-        headers: {},
+        headers,
         directUrl: af.url
       })
     })

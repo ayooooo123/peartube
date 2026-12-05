@@ -341,19 +341,25 @@ async function serveLive({ activeUrl, parsed, opts }, req, res, cors) {
 async function createHlsTsSession({ playlistUrl, headers = {}, allowPrivate = false }) {
   const agent = createGuardedHttpsAgent(allowPrivate)
   let activeUrl = playlistUrl,
-    body = ''
-  for (let hop = 0; hop < 2; hop++) {
-    body = await fetchText(activeUrl, headers, allowPrivate, agent)
-    if (hop === 0 && body.includes('#EXT-X-STREAM-INF:')) {
-      const variant = parseMasterBestVariant(activeUrl, body)
-      if (variant) {
-        activeUrl = variant
-        continue
+    body = '',
+    parsed
+  try {
+    for (let hop = 0; hop < 2; hop++) {
+      body = await fetchText(activeUrl, headers, allowPrivate, agent)
+      if (hop === 0 && body.includes('#EXT-X-STREAM-INF:')) {
+        const variant = parseMasterBestVariant(activeUrl, body)
+        if (variant) {
+          activeUrl = variant
+          continue
+        }
       }
+      break
     }
-    break
+    parsed = parseHlsTsSegments(activeUrl, body)
+  } catch (err) {
+    agent?.destroy?.()
+    throw err
   }
-  const parsed = parseHlsTsSegments(activeUrl, body)
   const { segments, totalSize, isLive } = parsed
 
   const netOpts = { headers, allowPrivate, agent }
@@ -453,7 +459,13 @@ async function createHlsTsSession({ playlistUrl, headers = {}, allowPrivate = fa
     if (!res.destroyed) res.end()
   }
 
-  return { segments, totalSize, serve }
+  function close() {
+    blockCache.clear()
+    inFlight.clear()
+    agent?.destroy?.()
+  }
+
+  return { segments, totalSize, serve, close }
 }
 
 export {

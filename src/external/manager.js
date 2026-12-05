@@ -9,7 +9,6 @@ import { ID, str } from '../protocol.js'
 import { privateUrlsAllowed } from '../ssrf.js'
 import { createCatalogService } from './catalog.js'
 import {
-  buildInternalStreamUrl,
   createEmbeddedTorrentResolver,
   extractInternalStreamToken,
   openTorrentAcquireStream,
@@ -19,7 +18,13 @@ import {
 } from './embedded-torrent.js'
 import { httpJson } from './http-client.js'
 import { formatAcquireTitle, parseCanonicalId, pickPlayableLibraryEntry } from './ids.js'
-import { serveProxiedStream } from './proxy.js'
+import {
+  directPlayUrlFor,
+  releaseProxiedStreamSession,
+  resolveDirectCandidate,
+  resolveSaveUpstreamUrl,
+  serveProxiedStream
+} from './proxy.js'
 import { createStreamSessions } from './sessions.js'
 import { createExternalStore } from './store.js'
 import { createTorrentAdapter } from './torrent.js'
@@ -62,6 +67,7 @@ export function createExternalStreaming({
       if (entry?.resolved?.kind === 'torrent' && entry.resolved.sessionId) {
         Promise.resolve(torrent.releaseSession?.(entry.resolved.sessionId)).catch(() => {})
       }
+      releaseProxiedStreamSession(entry?.resolved)
     }
   })
 
@@ -184,13 +190,7 @@ export function createExternalStreaming({
     const cfg = store.get()
     let resolved = null
     if (candidate.kind === 'direct' && candidate.directUrl) {
-      resolved = {
-        kind: 'http',
-        url: candidate.directUrl,
-        filename: candidate.filename || `${candidate.title || 'stream'}.mkv`,
-        sizeBytes: Number(candidate.sizeBytes) || 0,
-        provider: candidate.indexers?.[0] || 'direct'
-      }
+      resolved = resolveDirectCandidate(candidate)
     } else if (candidate.kind === 'nzb') {
       resolved = await resolveUsenetCandidate(cfg.usenet, candidate, {
         allowPrivate: allowPrivateUrls
@@ -223,7 +223,7 @@ export function createExternalStreaming({
       mode: 'external',
       token,
       streamUrl: `/v1/external/stream/${token}`,
-      directUrl: resolved.kind === 'http' && resolved.url ? resolved.url : '',
+      directUrl: directPlayUrlFor(resolved),
       filename: resolved.filename,
       sizeBytes: resolved.sizeBytes,
       provider: resolved.provider,
@@ -404,29 +404,12 @@ export function createExternalStreaming({
       throw Object.assign(new Error('Home relay is not enabled or configured'), { status: 400 })
     }
 
-    let upstreamUrl = ''
-    if (active.resolved.kind === 'torrent' && active.resolved.sessionId) {
-      if (target === 'relay') {
-        if (!requestOrigin) {
-          throw Object.assign(
-            new Error(
-              'Local torrent streams cannot be forwarded by URL to a remote home relay; save locally instead'
-            ),
-            { status: 400 }
-          )
-        }
-        upstreamUrl = `${requestOrigin.replace(/\/+$/, '')}/v1/external/stream/${tok}`
-      } else {
-        upstreamUrl = buildInternalStreamUrl(tok)
-      }
-    } else if (active.resolved.kind === 'http' && active.resolved.url) {
-      upstreamUrl = active.resolved.url
-    } else {
-      throw Object.assign(
-        new Error('Only HTTP or embedded BitTorrent streams can be ingested directly right now'),
-        { status: 400 }
-      )
-    }
+    const upstreamUrl = resolveSaveUpstreamUrl({
+      resolved: active.resolved,
+      target,
+      requestOrigin,
+      token: tok
+    })
 
     const mediaId = str(meta.id, ID)
       ? meta.id
@@ -494,7 +477,7 @@ export function createExternalStreaming({
       refreshed,
       token,
       streamUrl: `/v1/external/stream/${token}`,
-      directUrl: active.resolved.kind === 'http' && active.resolved.url ? active.resolved.url : '',
+      directUrl: directPlayUrlFor(active.resolved),
       provider: active.resolved.provider || ''
     }
   }

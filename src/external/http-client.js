@@ -19,6 +19,29 @@ export function createGuardedHttpsAgent(allowPrivate = privateUrlsAllowed()) {
 const DEFAULT_UA = 'PearTube/1.0'
 const MAX_REDIRECTS = 6
 const REDIRECT_CODES = new Set([301, 302, 303, 307, 308])
+const ALLOWED_PROXY_HEADERS = new Set([
+  'referer',
+  'origin',
+  'user-agent',
+  'accept',
+  'accept-language'
+])
+const HEADER_CTRL_RE = /[\x00-\x1f\x7f]/
+const MAX_PROXY_HEADER_LEN = 2048
+
+export function sanitizeProxyHeaders(raw) {
+  const out = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v !== 'string' || HEADER_CTRL_RE.test(v)) continue
+    const key = String(k).trim().toLowerCase()
+    if (!ALLOWED_PROXY_HEADERS.has(key)) continue
+    const val = v.trim()
+    if (!val || val.length > MAX_PROXY_HEADER_LEN) continue
+    out[key] = val
+  }
+  return out
+}
 
 function parseHttpUrl(rawUrl) {
   let u

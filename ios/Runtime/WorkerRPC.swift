@@ -286,7 +286,7 @@ final class WorkerRPCTransport: @unchecked Sendable {
         }
     }
 
-    func suspend(linger: UInt32 = 5000) {
+    func suspend(linger: Int32 = 5000) {
         guard !isClosed else { return }
         worklet.suspend(linger: linger)
     }
@@ -625,7 +625,7 @@ final class PearTubeArtURLProtocol: URLProtocol {
         _ = registerOnce
     }
 
-    private var task: Task<Void, Never>?
+    private var loadTask: Task<Void, Never>?
 
     override class func canInit(with request: URLRequest) -> Bool {
         guard WorkerRPCTransport.current != nil,
@@ -648,7 +648,7 @@ final class PearTubeArtURLProtocol: URLProtocol {
             return
         }
 
-        task = Task.detached(priority: .userInitiated) { [weak self] in
+        loadTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
                 let res = try await transport.artGet(
@@ -682,7 +682,7 @@ final class PearTubeArtURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {
-        task?.cancel()
-        task = nil
+        loadTask?.cancel()
+        loadTask = nil
     }
 }

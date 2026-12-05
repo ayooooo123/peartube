@@ -99,10 +99,10 @@ struct CastScreen: View {
                     let nearbyCount = model.receivers.count + standaloneLanTvs.count
                     VStack(alignment: .leading, spacing: 10) {
                         PTEngravedSectionHeader(
-                            index = "01",
-                            title = "PearTube TVs",
-                            statusText = nearbyCount == 0 ? nil : "\(nearbyCount) NEARBY",
-                            statusColor = PTColor.ok
+                            index: "01",
+                            title: "PearTube TVs",
+                            statusText: nearbyCount == 0 ? nil : "\(nearbyCount) NEARBY",
+                            statusColor: PTColor.ok
                         )
 
                         if nearbyCount == 0 {
@@ -405,7 +405,7 @@ struct CastScreen: View {
                 Button("Disconnect") {
                     model.disconnectLanTv()
                     if linkedToCastSession {
-                        Task { await model.castStop(clearReceiver: false) }
+                        Task { await model.stopCast(stopPlayback: false, clearReceiver: false) }
                     }
                 }
                     .font(.caption2.weight(.semibold))

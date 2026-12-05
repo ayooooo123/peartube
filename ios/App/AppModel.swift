@@ -5621,9 +5621,13 @@ final class AppModel: ObservableObject {
     func control(_ action: String, _ params: [String: Any] = [:]) async {
         do { var payload = params; payload["action"] = action; _ = try await castRequest("castControl", payload) } catch { self.error = error.localizedDescription }
     }
-    func stopCast(stopPlayback: Bool) async {
+    func stopCast(stopPlayback: Bool, clearReceiver: Bool = true) async {
         recordProgress(force: true)
-        do { _ = try await castRequest("castStop", ["stopPlayback": stopPlayback]); selectedReceiver = nil; showRemote = false } catch { self.error = error.localizedDescription }
+        do {
+            _ = try await castRequest("castStop", ["stopPlayback": stopPlayback])
+            if clearReceiver { selectedReceiver = nil }
+            showRemote = false
+        } catch { self.error = error.localizedDescription }
     }
     func transferBack() async {
         let meta = session.object("state").object("entry")

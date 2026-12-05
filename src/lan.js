@@ -22,13 +22,17 @@ export function tuneUdxSocket(sock) {
     try {
       sock.setRecvBufferSize?.(sz)
       break
-    } catch {}
+    } catch (err) {
+      void err
+    }
   }
   for (const sz of SOCKET_BUFS) {
     try {
       sock.setSendBufferSize?.(sz)
       break
-    } catch {}
+    } catch (err) {
+      void err
+    }
   }
 }
 

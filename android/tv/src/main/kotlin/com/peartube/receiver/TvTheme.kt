@@ -35,6 +35,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,6 +56,8 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
@@ -70,6 +73,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 // BEGIN GENERATED TOKENS — do not edit by hand; run `node scripts/gen-tokens.mjs`
 val TvBg = Color(0xFF06070A)
@@ -501,12 +505,21 @@ fun TvBadge(
     )
 }
 
+private class TvTextFieldTap {
+    /** A pointer press on the unfocused field: the focus it causes keeps the IME. */
+    var focusing = false
+}
+
 /**
- * The one text field for every TV screen. D-pad focus only highlights it; the soft keyboard
- * opens when the user clicks it (D-pad center, Enter, or gamepad A) and closes when focus leaves.
- * The inner field stays read-only until the click, so Compose starts no input session (and
- * shows no IME) on focus. Leaving the field makes it read-only again, which ends the session
- * and hides the IME.
+ * The one text field for every TV screen. The field is always editable, so a hardware keyboard
+ * types into it as soon as it has focus. Only the soft keyboard is gated:
+ * - D-pad or programmatic focus does not show it. Compose requests the IME when a field gains
+ *   focus; this field queues a hide right after that request.
+ * - A click (D-pad center, Enter, or gamepad A from a remote or hardware keyboard) shows it.
+ *   This also reopens it after Back closed it. The click never submits.
+ * - Submit is a separate step: the IME action (Search, Done, Go).
+ * - Leaving the field ends the input session, which hides the IME.
+ * A pointer tap that focuses the field keeps the IME, like a tap on a phone.
  */
 @Composable
 fun TvTextField(
@@ -521,7 +534,8 @@ fun TvTextField(
     onSubmit: (() -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
-    var editing by remember { mutableStateOf(false) }
+    val tap = remember { TvTextFieldTap() }
+    val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     Box(
@@ -533,23 +547,37 @@ fun TvTextField(
                 color = if (focused) TvPearl else TvWhite.copy(alpha = 0.14f),
                 shape = RoundedCornerShape(14.dp),
             )
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.type == PointerEventType.Press && !focused) tap.focusing = true
+                    }
+                }
+            }
             .onFocusChanged {
+                val gained = it.hasFocus && !focused
                 focused = it.hasFocus
-                if (!it.hasFocus) editing = false
+                if (!gained) return@onFocusChanged
+                if (tap.focusing) {
+                    tap.focusing = false
+                } else {
+                    // The text field starts its input session (and requests the IME) in this
+                    // same focus pass. The launch runs after it, so this hide wins.
+                    scope.launch { keyboardController?.hide() }
+                }
             }
             .onPreviewKeyEvent { ev ->
-                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                val keyCode = ev.nativeKeyEvent.keyCode
-                if (!editing && isTvSelectKeyCode(keyCode)) {
-                    editing = true
+                val native = ev.nativeKeyEvent
+                // Keys that the soft keyboard sends (its Enter, its letters) belong to the field.
+                if (native.flags and KeyEvent.FLAG_SOFT_KEYBOARD != 0) return@onPreviewKeyEvent false
+                if (isTvSelectKeyCode(native.keyCode)) {
+                    // Consume down and up, so no Enter reaches the field's IME action.
+                    if (ev.type == KeyEventType.KeyDown) keyboardController?.show()
                     return@onPreviewKeyEvent true
                 }
-                when (keyCode) {
-                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_BUTTON_A -> {
-                        // Back closed the IME but focus stayed: a second click opens it again.
-                        keyboardController?.show()
-                        true
-                    }
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (native.keyCode) {
                     KeyEvent.KEYCODE_DPAD_DOWN -> {
                         focusManager.moveFocus(FocusDirection.Down)
                         true
@@ -557,16 +585,6 @@ fun TvTextField(
                     KeyEvent.KEYCODE_DPAD_UP -> {
                         focusManager.moveFocus(FocusDirection.Up)
                         true
-                    }
-                    KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                        if (singleLine && onSubmit != null && value.isNotBlank()) {
-                            keyboardController?.hide()
-                            onSubmit()
-                            true
-                        } else {
-                            keyboardController?.show()
-                            false
-                        }
                     }
                     else -> false
                 }
@@ -585,7 +603,6 @@ fun TvTextField(
         BasicTextField(
             value = value,
             onValueChange = onValueChange,
-            readOnly = !editing,
             singleLine = singleLine,
             textStyle = TextStyle(color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.Medium),
             cursorBrush = SolidColor(TvBrandHover),

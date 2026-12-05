@@ -118,12 +118,21 @@ async function titleArtHash(meta, kind, tt, local) {
 
 // P2P bytes for an IMDb title's poster, backdrop, or logo, or null. `local: true` returns only bytes that this
 // device already holds, so a title whose seeders are offline costs no wait when clearnet art can stand in.
-export async function titleArt(meta, kind, tt, { local }) {
-  const hash = await titleArtHash(meta, kind, tt, local)
+// `hash` is the art hash that the client already knows. It is tried first, so the art loads even when the
+// title's card is not on this device; the card's own hash is tried only after that.
+export async function titleArt(meta, kind, tt, { local, hash = '' }) {
   const getArt = local ? meta?.getLocalArt : meta?.getArt
-  if (!hash || !getArt) return null
-  const art = await settle(() => getArt.call(meta, hash))
-  return art?.bytes?.byteLength ? { ...art, hash } : null
+  if (!getArt) return null
+  const artFor = async (h) => {
+    if (!h) return null
+    const art = await settle(() => getArt.call(meta, h))
+    return art?.bytes?.byteLength ? { ...art, hash: h } : null
+  }
+  const hint = HEX64_LOWER.test(hash) ? hash : ''
+  const hinted = await artFor(hint)
+  if (hinted) return hinted
+  const cardHash = await titleArtHash(meta, kind, tt, local)
+  return cardHash === hint ? null : artFor(cardHash)
 }
 
 export function isClearnetMetaBlocked(state) {
@@ -174,9 +183,10 @@ export async function handleLegacyArtRequest(req, res, url, state, cors) {
   const [, kind, tt] = match
   const meta = state.node?.meta
   const missingStatus = url.searchParams?.get('optional') === '1' ? 204 : 404
-  // Privacy modes have no clearnet fallback: point at the card's art and let /v1/art wait on the peers.
+  const hint = url.searchParams?.get('hash') || ''
+  // Privacy modes have no clearnet fallback: point at the art and let /v1/art wait on the peers.
   const sendP2pArt = async () => {
-    const hash = await titleArtHash(meta, kind, tt, false)
+    const hash = HEX64_LOWER.test(hint) ? hint : await titleArtHash(meta, kind, tt, false)
     res.writeHead(
       hash ? 302 : missingStatus,
       hash ? { ...cors, location: `/v1/art/${hash}`, 'cache-control': LEGACY_ART_CACHE_CONTROL } : cors
@@ -185,12 +195,19 @@ export async function handleLegacyArtRequest(req, res, url, state, cors) {
     return true
   }
   if (isClearnetMetaBlocked(state)) return sendP2pArt()
-  // Clearnet is allowed: point at the P2P art only when this device already holds the bytes, so a title
-  // whose seeders are offline gets the clearnet copy at once and not a blank poster.
-  const local = await titleArt(meta, kind, tt, { local: true })
+  // Clearnet is allowed: serve the P2P art only when this device already holds the bytes, so a title whose
+  // seeders are offline gets the clearnet copy at once and not a blank poster.
+  const local = await titleArt(meta, kind, tt, { local: true, hash: hint })
   if (local) {
-    res.writeHead(302, { ...cors, location: `/v1/art/${local.hash}`, 'cache-control': LEGACY_ART_CACHE_CONTROL })
-    res.end()
+    res.writeHead(200, {
+      ...cors,
+      'content-type': local.mime || 'image/webp',
+      'content-length': String(local.bytes.byteLength),
+      'cache-control': LEGACY_ART_CACHE_CONTROL,
+      'x-content-type-options': 'nosniff',
+      etag: `"${local.hash}"`
+    })
+    res.end(local.bytes)
     return true
   }
   // Privacy settings can change while this request runs, so check them again around the clearnet lookup.

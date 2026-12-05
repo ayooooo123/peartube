@@ -313,6 +313,16 @@ class PearTubeIpcTest {
         )
         assertNull(com.peartube.app.ExternalImageCache.clearnetArtUrl(p2pArt))
         assertNull(parseIpcArtUrl("http://127.0.0.1:8174/v1/poster/tt0133093x"))
+        // A known art hash travels as `<tt>:<hash>`; the clearnet fallback still names only the title.
+        val hash = "7".repeat(64)
+        val hinted = parseIpcArtUrl("http://peartube.ipc/v1/poster/tt0133093?hash=$hash")
+        assertEquals(ArtGetReq("poster", "tt0133093:$hash", ""), hinted)
+        assertEquals(ArtGetReq("backdrop", "tt0133093:$hash", ""), parseIpcArtUrl("/v1/backdrop/tt0133093?hash=$hash"))
+        assertEquals(
+            "https://images.metahub.space/poster/medium/tt0133093/img",
+            com.peartube.app.ExternalImageCache.clearnetArtUrl(hinted!!),
+        )
+        assertEquals(ArtGetReq("poster", "tt0133093", ""), parseIpcArtUrl("/v1/poster/tt0133093?hash=nothex"))
 
         assertNull(parseIpcArtUrl("https://images.metahub.space/poster/medium/tt0133093/img"))
 

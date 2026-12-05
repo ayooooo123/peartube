@@ -34,6 +34,7 @@ import com.peartube.app.extractImdbId
 import com.peartube.app.imdbHeroBackdropUrl
 import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
+import com.peartube.app.titleArtUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -86,7 +87,8 @@ object TvImageCache {
         apiUrl: String?,
         failClosed: Boolean,
     ): String {
-        val explicit = resolveLoopbackImageUrl(rawUrl, apiUrl)
+        // A catalog `/v1/art/<hash>` link becomes the title route, which falls back when this device lacks the hash.
+        val explicit = titleArtUrl(resolveLoopbackImageUrl(rawUrl, apiUrl), "poster", imdbOrId)
         if (explicit.isNotEmpty() && (!failClosed || ExternalImageCache.isLoopbackUrl(explicit))) {
             return explicit
         }
@@ -104,7 +106,7 @@ object TvImageCache {
         apiUrl: String?,
         failClosed: Boolean,
     ): String {
-        val explicit = resolveLoopbackImageUrl(rawUrl, apiUrl)
+        val explicit = titleArtUrl(resolveLoopbackImageUrl(rawUrl, apiUrl), "backdrop", imdbOrId)
         if (explicit.isNotEmpty() && (!failClosed || ExternalImageCache.isLoopbackUrl(explicit))) {
             return explicit
         }

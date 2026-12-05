@@ -205,6 +205,11 @@ test('protocol bridge auto-detects HRPC and serves all 8 commands including stre
   assert.ok(b4a.equals(titleArt.bytes, artBytes))
   const missingTitleArt = await client.artGet({ kind: 'poster', id: 'tt0000002', provider: '' })
   assert.equal(missingTitleArt.found, false)
+  // The app passes the hash it already knows as `<tt>:<hash>`. It loads from this device even when the title's
+  // card is only on peers.
+  const hintedTitleArt = await client.artGet({ kind: 'poster', id: `tt0000003:${artHex}`, provider: '' })
+  assert.equal(hintedTitleArt.found, true)
+  assert.equal(hintedTitleArt.etag, `"${artHex}"`)
 
   // 7. controlStream (search.sources)
   const searchStream = client.controlStream({

@@ -336,10 +336,12 @@ export function createPeerCommands(getState, opts = {}) {
       }
     }
 
-    // A title's art by IMDb id. When clearnet art is allowed, only bytes that this device holds count, and a
-    // miss tells the app to load the clearnet copy. Privacy modes wait on the peers instead.
+    // A title's art by IMDb id: `id` is `<tt>` or `<tt>:<hash>`, where the hash is art that the app already
+    // knows. When clearnet art is allowed, only bytes that this device holds count, and a miss tells the app
+    // to load the clearnet copy. Privacy modes wait on the peers instead.
     if (kind === 'poster' || kind === 'backdrop' || kind === 'logo') {
-      const art = await titleArt(st.node?.meta, kind, String(id), { local: !isClearnetMetaBlocked(st) })
+      const [tt, hash = ''] = String(id).split(':')
+      const art = await titleArt(st.node?.meta, kind, tt, { local: !isClearnetMetaBlocked(st), hash })
       if (!art) return empty
       return {
         found: true,

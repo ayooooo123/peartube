@@ -278,15 +278,19 @@ fun isP2PMediaTarget(
 }
 
 private val LEGACY_ART_PATH = Regex("^/v1/(poster|backdrop|logo)/(tt\\d{5,10})$")
+private val ART_HASH_QUERY = Regex("(?:^|&)hash=([0-9a-f]{64})(?:&|$)")
 
 /**
- * Parses a local `/v1/art/<hex>`, `/v1/poster|backdrop|logo/<tt>`, `/v1/discover/thumb/<id>`, or
- * `/v1/providers/<p>/thumb/<id>` URL into [ArtGetReq].
+ * Parses a local `/v1/art/<hex>`, `/v1/poster|backdrop|logo/<tt>[?hash=<hex>]`, `/v1/discover/thumb/<id>`, or
+ * `/v1/providers/<p>/thumb/<id>` URL into [ArtGetReq]. A title URL with a known art hash becomes the id
+ * `<tt>:<hash>`, so the engine tries that hash first.
  */
 fun parseIpcArtUrl(rawUrl: String): ArtGetReq? {
     val trimmed = rawUrl.trim()
     if (trimmed.isEmpty()) return null
+    val query: String
     val path = if (trimmed.startsWith("/")) {
+        query = trimmed.substringAfter('?', "")
         trimmed.substringBefore('?')
     } else {
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
@@ -294,6 +298,7 @@ fun parseIpcArtUrl(rawUrl: String): ArtGetReq? {
         if (host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "peartube.ipc") {
             return null
         }
+        query = uri.rawQuery.orEmpty()
         uri.rawPath ?: return null
     }
     if (path.startsWith("/v1/art/")) {
@@ -301,7 +306,9 @@ fun parseIpcArtUrl(rawUrl: String): ArtGetReq? {
         return if (id.isNotEmpty()) ArtGetReq("p2p", id, "") else null
     }
     LEGACY_ART_PATH.matchEntire(path)?.let { m ->
-        return ArtGetReq(m.groupValues[1], m.groupValues[2], "")
+        val hash = ART_HASH_QUERY.find(query)?.groupValues?.get(1)
+        val tt = m.groupValues[2]
+        return ArtGetReq(m.groupValues[1], if (hash != null) "$tt:$hash" else tt, "")
     }
     if (path.startsWith("/v1/discover/thumb/")) {
         val id = decodeUrlPart(path.removePrefix("/v1/discover/thumb/"))

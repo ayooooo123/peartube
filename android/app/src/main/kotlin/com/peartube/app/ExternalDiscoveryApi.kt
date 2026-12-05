@@ -974,7 +974,7 @@ object ExternalDiscoveryApi {
     private val ytmArtistReleasesCache = ConcurrentHashMap<String, Pair<Long, List<YtmAlbumSummary>>>()
     private val ytmAlbumCache = ConcurrentHashMap<String, Pair<Long, YtmAlbumPage>>()
     private val VISITOR_DATA_RE = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"")
-    private val SW_VISITOR_DATA_RE = Regex("\"(Cgt[A-Za-z0-9_%=-]{10,})\"")
+    private val SW_VISITOR_DATA_RE = Regex("\"(Cg[A-Za-z0-9_%=-]{100,})\"")
     private val YT_THUMB_SIZE_RE = Regex("=w\\d+-h\\d+[^&\\s]*$")
     private val DURATION_MMSS_RE = Regex("^\\d{1,2}:\\d{2}(?::\\d{2})?$")
     @Volatile private var cachedVisitorData: Pair<Long, String>? = null

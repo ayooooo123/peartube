@@ -1609,6 +1609,11 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     }
 
     internal companion object {
+        private val HRPC_BOUNDED_META_METHODS = setOf("meta.search", "meta.list")
+
+        internal fun shouldEnforceHrpcReadTimeout(hrpcMethod: String): Boolean =
+            hrpcMethod in HRPC_BOUNDED_META_METHODS
+
         internal fun buildAcquirePayload(
             id: String,
             title: String,
@@ -2255,12 +2260,16 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             val mapped = mapLoopbackRouteToHrpc(method, path, body)
             if (mapped != null) {
                 return@withContext try {
-                    val timeoutMs = readTimeoutMs.toLong().coerceAtLeast(1L)
-                    val raw = withTimeoutOrNull(timeoutMs) {
+                    val raw = if (shouldEnforceHrpcReadTimeout(mapped.first)) {
+                        val timeoutMs = readTimeoutMs.toLong().coerceAtLeast(1L)
+                        withTimeoutOrNull(timeoutMs) {
+                            bridge.controlCallRaw(mapped.first, mapped.second)
+                        } ?: return@withContext Result.failure(
+                            LoopbackApiException("Local peer request timed out after ${timeoutMs}ms."),
+                        )
+                    } else {
                         bridge.controlCallRaw(mapped.first, mapped.second)
-                    } ?: return@withContext Result.failure(
-                        LoopbackApiException("Local peer request timed out after ${timeoutMs}ms."),
-                    )
+                    }
                     val trimmed = raw.trim()
                     val parsed = when {
                         trimmed.isEmpty() || trimmed == "null" -> JSONObject()

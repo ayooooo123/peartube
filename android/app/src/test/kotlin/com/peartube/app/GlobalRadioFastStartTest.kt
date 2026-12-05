@@ -72,13 +72,16 @@ class GlobalRadioFastStartTest {
         )
 
     @Test
-    fun extractSwVisitorDataParsesUrlEncodedVisitorIdFromSwJsData() {
-        val encodedTail = "A".repeat(420)
-        val expectedVisitorId = "Cgt6X2J5dGVzX3Rva2Vu%2B${encodedTail}%2Ftest%3D%3D"
-        val swPayload = ")]}'\n[[[\"wrb.fr\",\"\",null,null,null,[\"$expectedVisitorId\",\"en\",\"US\"]]]]"
+    fun extractSwVisitorDataParsesCgsAndCgtUrlEncodedVisitorIdsFromSwJsData() {
+        val cgtTail = "A".repeat(428)
+        val cgtToken = "Cgt6X2J5dGVzX3Rva2Vu%2B${cgtTail}%3D%3D"
+        val cgtPayload = ")]}'\n[[[\"wrb.fr\",\"\",null,null,null,[\"$cgtToken\",\"en\",\"US\"]]]]"
+        assertEquals(cgtToken, ExternalDiscoveryApi.extractSwVisitorData(cgtPayload))
 
-        val extracted = ExternalDiscoveryApi.extractSwVisitorData(swPayload)
-        assertEquals(expectedVisitorId, extracted)
+        val cgsTail = "B".repeat(430)
+        val cgsToken = "Cgs9X2xpdmVfdG9rZW4_${cgsTail}%2Fabc%3D"
+        val cgsPayload = ")]}'\n[[[\"wrb.fr\",\"\",null,null,null,[\"$cgsToken\",\"en\",\"US\"]]]]"
+        assertEquals(cgsToken, ExternalDiscoveryApi.extractSwVisitorData(cgsPayload))
     }
 
     @Test
@@ -254,7 +257,13 @@ class GlobalRadioFastStartTest {
     }
 
     @Test
-    fun loopbackApiEnforcesReadTimeoutOverBinaryHrpc() = runBlocking {
+    fun loopbackApiEnforcesReadTimeoutOnMetaRoutesOnlyOverBinaryHrpc() = runBlocking {
+        assertTrue(LoopbackApi.shouldEnforceHrpcReadTimeout("meta.search"))
+        assertTrue(LoopbackApi.shouldEnforceHrpcReadTimeout("meta.list"))
+        assertFalse(LoopbackApi.shouldEnforceHrpcReadTimeout("external.play"))
+        assertFalse(LoopbackApi.shouldEnforceHrpcReadTimeout("external.resolve"))
+        assertFalse(LoopbackApi.shouldEnforceHrpcReadTimeout("external.save"))
+
         val bridge = EngineBridge(
             transport = object : EngineTransport {
                 override val supportsBinaryRpc: Boolean = true

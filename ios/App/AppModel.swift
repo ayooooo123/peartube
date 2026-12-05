@@ -5861,7 +5861,13 @@ final class AppModel: ObservableObject {
         return nil
     }
     nonisolated private static func streamToDocuments(url: URL, fallbackTitle: String, expectedSize: Int64, onProgress: @Sendable @escaping (Int64) async -> Void) async throws -> String {
-        let (bytes, response) = try await URLSession.shared.bytes(from: url)
+        // Without an explicit user agent CFNetwork sends the bundle name; send a normal browser one.
+        var uaRequest = URLRequest(url: url)
+        uaRequest.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            forHTTPHeaderField: "User-Agent"
+        )
+        let (bytes, response) = try await URLSession.shared.bytes(for: uaRequest)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 && http.statusCode != 206 {
             throw AppFailure("Stream answered HTTP \(http.statusCode)")
         }

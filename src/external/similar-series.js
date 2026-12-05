@@ -20,7 +20,6 @@ const HIT_TTL_MS = 24 * 60 * 60_000
 // A failed lookup (transport error, 5xx) waits this long before the same title asks again.
 const FAILURE_RETRY_MS = 60_000
 const COOLDOWN_DEFAULT_MS = 60_000
-const COOLDOWN_MAX_MS = 60 * 60_000
 // Proactive admission under the documented anonymous WDQS limit (about 4 queries/s, 240/min,
 // per IP and agent): at most RATE_MAX new lookups in any RATE_WINDOW_MS. A lookup over the
 // limit is skipped (not queued) and stays provisional, so the next open asks again.
@@ -77,12 +76,14 @@ export function parseSeriesMembers(data, seedYear = null) {
   return members
 }
 
+// A valid Retry-After (delta seconds or HTTP date) is honored in full; only a missing or
+// invalid value falls back to the default wait.
 function retryAfterMs(value, now) {
   const raw = String(value || '').trim()
   if (!raw) return COOLDOWN_DEFAULT_MS
   const ms = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - now
   if (!Number.isFinite(ms)) return COOLDOWN_DEFAULT_MS
-  return Math.min(Math.max(ms, 1000), COOLDOWN_MAX_MS)
+  return Math.max(ms, 1000)
 }
 
 // One lookup per engine (service-wide): bounded cache, in-flight dedupe, proactive rate limit,

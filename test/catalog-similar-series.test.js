@@ -207,13 +207,14 @@ const isWikidata = (url) => /^https:\/\/query(-next)?\.wikidata\.org\//.test(url
 
 // Cinemeta answers after a few ms, like a fast network. `searchDown` fails every Cinemeta
 // search after a delay (a timeout); `cinemetaDown` fails every Cinemeta request; `onlySeed`
-// fails every Cinemeta request except that title's own metadata, and `genreDelayMs` slows
-// genre catalog requests. `wikidata` overrides the Wikidata answer: { status, headers,
-// delayMs }, read on every request.
+// fails every Cinemeta request except that title's own metadata; `seedAndGenres` does the
+// same but keeps the genre catalogs; `genreDelayMs` slows genre catalog requests. `wikidata`
+// overrides the Wikidata answer: { status, headers, delayMs }, read on every request.
 function recordedHttp({
   searchDown = false,
   cinemetaDown = false,
   onlySeed = '',
+  seedAndGenres = '',
   genreDelayMs = 0,
   wikidata = {},
   onRequest
@@ -238,7 +239,11 @@ function recordedHttp({
       )
       return { status: 200, headers: {}, data: { results: { bindings } } }
     }
-    const seedOnlyMiss = onlySeed && !url.endsWith(`/meta/movie/${onlySeed}.json`)
+    const keep = onlySeed || seedAndGenres
+    const seedOnlyMiss =
+      keep &&
+      !url.endsWith(`/meta/movie/${keep}.json`) &&
+      !(seedAndGenres && url.includes('/genre='))
     const slowGenre = genreDelayMs && url.includes('/genre=')
     await sleep(
       slowGenre ? genreDelayMs : (searchDown && url.includes('/search=')) || seedOnlyMiss ? 20 : 2
@@ -456,7 +461,9 @@ for (const [label, timing] of [
   [
     'Wikidata answers after search but before the genre catalogs',
     { wikidata: { delayMs: 60 }, genreDelayMs: 150 }
-  ]
+  ],
+  // Search and enrichment fail, but the genre rows still give a nonempty unrelated list.
+  ['the genre catalogs still load', { seedAndGenres: CASINO_ROYALE }]
 ]) {
   test(`a reachable engine whose candidate sources fail still returns the known series (${label})`, async () => {
     // Seed metadata loads, but search, catalogs and enrichment fail: series stubs carry no
@@ -514,6 +521,27 @@ test('a shorter Retry-After never shortens a longer cooldown', async () => {
   await engine.similar(UNKNOWN_IDS[2], { type: 'movie' })
   assert.equal(wikidataRequests(), 2, 'no request while the 120 s cooldown runs')
 })
+
+for (const [label, retryAfter] of [
+  ['delta seconds', () => '7200'],
+  ['an HTTP date', (now) => new Date(now + 7200_000).toUTCString()]
+]) {
+  test(`a valid Retry-After over one hour is honored in full (${label})`, async () => {
+    let start = 0
+    const { engine, wikidataRequests, advance } = scriptedWikidataEngine((n) =>
+      n === 1 ? { status: 429, headers: { 'retry-after': retryAfter(start) } } : {}
+    )
+    start = advance(0)
+    await engine.similar(UNKNOWN_IDS[0], { type: 'movie' })
+    assert.equal(wikidataRequests(), 1)
+    advance(3_601_000)
+    await engine.similar(UNKNOWN_IDS[1], { type: 'movie' })
+    assert.equal(wikidataRequests(), 1, 'no request one hour into a two-hour wait')
+    advance(3_600_000)
+    await engine.similar(UNKNOWN_IDS[2], { type: 'movie' })
+    assert.equal(wikidataRequests(), 2, 'the lookup resumes after the full wait')
+  })
+}
 
 test('a fast seed miss does not wait out a slow Wikidata lookup', async () => {
   const { httpJsonFn, requests } = recordedHttp({ cinemetaDown: true, wikidata: { delayMs: 1800 } })

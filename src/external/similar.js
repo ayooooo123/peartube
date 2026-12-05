@@ -394,12 +394,22 @@ export function createSimilarEngine({
       [...pool.values()],
       { prolificCast, currentYear: new Date(getNow()).getFullYear() }
     ).slice(0, 100)
-    // Candidate sources failed (search, catalogs, enrichment) but the series is known: series
-    // stubs carry no genres and cannot score, so return them alone rather than nothing. Read
-    // the lookup now: it may have answered while the slower genre catalogs ran.
-    if (!ranked.length && mediaType === 'movie') {
-      const fallback = seriesOnlyResult(imdbId, seriesNow?.members)
-      if (fallback) return fallback
+    // Candidate sources failed (search, enrichment) but the series is known: series stubs carry
+    // no genres and cannot score. When no series member survived, put the series first and mark
+    // the list provisional, even when genre rows still produced a list. Read the lookup now: it
+    // may have answered while the slower genre catalogs ran.
+    const known = mediaType === 'movie' ? seriesNow?.members || [] : []
+    const fallback = ranked.some((item) => known.some((m) => m.imdbId === item.imdbId))
+      ? null
+      : seriesOnlyResult(imdbId, known)
+    if (fallback && !ranked.length) return fallback
+    if (fallback) {
+      return {
+        items: [...fallback.items, ...ranked].slice(0, 100),
+        partial: true,
+        source: 'cinemeta+wikidata',
+        seed: { imdbId, type: mediaType, title: seedProfile.title, genres: seedProfile.genres }
+      }
     }
 
     return {

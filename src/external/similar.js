@@ -1,7 +1,7 @@
 // Multi-signal similar shows & movies engine (Cinemeta zero-key + optional TMDB fusion).
 // Strictly honors `isClearnetBlocked()` (p2pOnlyMetadata / privateRouting).
 import { CINEMETA_URL } from '../art.js'
-import { httpJson } from './http-client.js'
+import { createGuardedHttpsAgent, httpJson } from './http-client.js'
 import {
   buildSeedProfile,
   EXCLUDED_UNMATCHED_GENRES,
@@ -41,7 +41,7 @@ function signalPriority(entry) {
   return priority
 }
 
-function buildWave1Jobs(base, mediaType, seedProfile, safeJson) {
+function buildWave1Jobs(base, mediaType, seedProfile, safeJson, safeGenreJson = safeJson) {
   const searchJobs = []
   for (const fq of seedProfile.franchise.queries) {
     searchJobs.push({
@@ -51,7 +51,7 @@ function buildWave1Jobs(base, mediaType, seedProfile, safeJson) {
     })
   }
   const seenCreator = new Set()
-  for (const d of seedProfile.directors.slice(0, 2)) {
+  for (const d of seedProfile.directors.slice(0, 1)) {
     seenCreator.add(d.toLowerCase())
     searchJobs.push({
       kind: 'director',
@@ -59,9 +59,12 @@ function buildWave1Jobs(base, mediaType, seedProfile, safeJson) {
       promise: safeJson(`${base}/catalog/${mediaType}/top/search=${encodeURIComponent(d)}.json`)
     })
   }
-  for (const w of seedProfile.writers.slice(0, 2)) {
+  let writerJobsAdded = 0
+  for (const w of seedProfile.writers.slice(0, 4)) {
+    if (writerJobsAdded >= 2) break
     if (!seenCreator.has(w.toLowerCase())) {
       seenCreator.add(w.toLowerCase())
+      writerJobsAdded++
       searchJobs.push({
         kind: 'writer',
         q: w,
@@ -69,7 +72,7 @@ function buildWave1Jobs(base, mediaType, seedProfile, safeJson) {
       })
     }
   }
-  for (const c of seedProfile.cast.slice(0, 2)) {
+  for (const c of seedProfile.cast.slice(0, 1)) {
     searchJobs.push({
       kind: 'cast',
       q: c,
@@ -84,21 +87,14 @@ function buildWave1Jobs(base, mediaType, seedProfile, safeJson) {
     genreJobs.push({
       genre: g,
       list: 'top',
-      promise: safeJson(`${base}/catalog/${mediaType}/top/genre=${encodeURIComponent(g)}.json`)
-    })
-    genreJobs.push({
-      genre: g,
-      list: 'imdbRating',
-      promise: safeJson(
-        `${base}/catalog/${mediaType}/imdbRating/genre=${encodeURIComponent(g)}.json`
-      )
+      promise: safeGenreJson(`${base}/catalog/${mediaType}/top/genre=${encodeURIComponent(g)}.json`)
     })
     if (i === 0) {
       genreJobs.push({
         genre: g,
-        list: 'imdbRating50',
-        promise: safeJson(
-          `${base}/catalog/${mediaType}/imdbRating/genre=${encodeURIComponent(g)}&skip=50.json`
+        list: 'imdbRating',
+        promise: safeGenreJson(
+          `${base}/catalog/${mediaType}/imdbRating/genre=${encodeURIComponent(g)}.json`
         )
       })
     }
@@ -170,28 +166,48 @@ export function createSimilarEngine({
   getNow = () => Date.now()
 } = {}) {
   const metaCache = new Map()
+  const genreCache = new Map()
   const similarCache = new Map()
   const tmdbImdbCache = new Map()
+  const httpsAgent = createGuardedHttpsAgent(allowPrivate)
 
   function clearnetBase() {
     if (isClearnetBlocked()) return ''
     return String(getCinemetaUrl() || CINEMETA_URL).replace(/\/+$/, '')
   }
 
-  async function safeJson(url, timeoutMs = 8000) {
-    const res = await httpJsonFn(url, { timeoutMs, allowPrivate }).catch(() => null)
+  async function safeJson(url, timeoutMs = 4500) {
+    const res = await httpJsonFn(url, { timeoutMs, allowPrivate, agent: httpsAgent }).catch(
+      () => null
+    )
     if (!res || res.status !== 200) return null
     return res.data
   }
 
-  async function fetchCinemetaMeta(base, imdbId, preferredType) {
+  async function safeGenreJson(url) {
+    const hit = genreCache.get(url)
+    if (hit && getNow() - hit.at < META_TTL_MS) return hit.data
+    const data = await safeJson(url, 2500)
+    if (data && Array.isArray(data.metas)) {
+      if (genreCache.size > 128) genreCache.clear()
+      genreCache.set(url, { data, at: getNow() })
+    }
+    return data
+  }
+
+  async function fetchCinemetaMeta(base, imdbId, preferredType, { strictType = false } = {}) {
     const cacheKey = `${preferredType || 'any'}:${imdbId}`
     const hit = metaCache.get(cacheKey) || metaCache.get(`any:${imdbId}`)
     if (hit && getNow() - hit.at < META_TTL_MS) return hit.meta
 
-    const types = preferredType === 'series' ? ['series', 'movie'] : ['movie', 'series']
+    let types
+    if (strictType && (preferredType === 'series' || preferredType === 'movie')) {
+      types = [preferredType]
+    } else {
+      types = preferredType === 'series' ? ['series', 'movie'] : ['movie', 'series']
+    }
     for (const t of types) {
-      const data = await safeJson(`${base}/meta/${t}/${imdbId}.json`, 6000)
+      const data = await safeJson(`${base}/meta/${t}/${imdbId}.json`, 4000)
       const m = data?.meta
       if (!m || !m.name) continue
       const enriched = { ...m, type: m.type || t }
@@ -291,13 +307,20 @@ export function createSimilarEngine({
     const seedProfile = buildSeedProfile({ ...seed, imdb_id: imdbId, type: mediaType })
     const tmdbKey = String(getTmdbApiKey?.() || '').trim()
 
-    const { searchJobs, genreJobs } = buildWave1Jobs(base, mediaType, seedProfile, safeJson)
+    const { searchJobs, genreJobs } = buildWave1Jobs(
+      base,
+      mediaType,
+      seedProfile,
+      safeJson,
+      safeGenreJson
+    )
+    const genrePromise = Promise.all(genreJobs.map((j) => j.promise))
     const tmdbPromise = tmdbKey
       ? resolveTmdbCollaborative(seed, mediaType, tmdbKey)
       : Promise.resolve([])
-    const [searchResults, genreResults, tmdbHits] = await Promise.all([
+    // Overlap slow genre catalog downloads with fast search -> enrichment -> 2-hop discovery.
+    const [searchResults, tmdbHits] = await Promise.all([
       Promise.all(searchJobs.map((j) => j.promise)),
-      Promise.all(genreJobs.map((j) => j.promise)),
       tmdbPromise
     ])
 
@@ -334,13 +357,6 @@ export function createSimilarEngine({
         upsert(m, `${job.kind}:${job.q}`, idx)
       }
     }
-    for (let i = 0; i < genreJobs.length; i++) {
-      const job = genreJobs[i]
-      const metas = Array.isArray(genreResults[i]?.metas) ? genreResults[i].metas : []
-      for (const [idx, m] of metas.entries()) {
-        upsert(m, `genre:${job.genre}:${job.list}`, 50 + idx)
-      }
-    }
     for (const [idx, hit] of tmdbHits.entries()) {
       const stub = {
         imdb_id: hit.imdbId,
@@ -353,14 +369,31 @@ export function createSimilarEngine({
       for (const s of hit.signals) upsert(stub, s, idx)
     }
 
-    const toEnrich = [...pool.values()]
+    const unenriched = [...pool.values()]
       .filter((e) => !e.enriched && [...e.signals].some((s) => !s.startsWith('genre:')))
       .sort((a, b) => signalPriority(b) - signalPriority(a) || a.bestRank - b.bestRank)
-      .slice(0, 14)
+
+    // Reserve slots for non-franchise cast/creator hits so franchise results cannot starve
+    // shared-universe titles (e.g. Kevin Conroy -> Justice League Unlimited).
+    const toEnrich = []
+    const pickedIds = new Set()
+    const pickEntry = (entry) => {
+      if (!entry || pickedIds.has(entry.id)) return
+      pickedIds.add(entry.id)
+      toEnrich.push(entry)
+    }
+    for (const entry of unenriched) {
+      const hasFranchise = [...entry.signals].some((s) => s.startsWith('franchise:'))
+      if (!hasFranchise && toEnrich.length < 5) pickEntry(entry)
+    }
+    for (const entry of unenriched) {
+      if (toEnrich.length >= 12) break
+      pickEntry(entry)
+    }
 
     await Promise.all(
       toEnrich.map(async (entry) => {
-        const det = await fetchCinemetaMeta(base, entry.id, mediaType)
+        const det = await fetchCinemetaMeta(base, entry.id, mediaType, { strictType: true })
         if (det) {
           entry.meta = det
           entry.enriched = true
@@ -402,14 +435,23 @@ export function createSimilarEngine({
         }
       }
       await Promise.all(
-        hop2New.slice(0, 5).map(async (entry) => {
-          const det = await fetchCinemetaMeta(base, entry.id, mediaType)
+        hop2New.slice(0, 4).map(async (entry) => {
+          const det = await fetchCinemetaMeta(base, entry.id, mediaType, { strictType: true })
           if (det) {
             entry.meta = det
             entry.enriched = true
           }
         })
       )
+    }
+
+    const genreResults = await genrePromise
+    for (let i = 0; i < genreJobs.length; i++) {
+      const job = genreJobs[i]
+      const metas = Array.isArray(genreResults[i]?.metas) ? genreResults[i].metas : []
+      for (const [idx, m] of metas.entries()) {
+        upsert(m, `genre:${job.genre}:${job.list}`, 50 + idx)
+      }
     }
 
     const ranked = rankSimilarCandidates(

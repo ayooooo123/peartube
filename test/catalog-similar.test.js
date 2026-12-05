@@ -20,11 +20,17 @@ test('extractFranchiseInfo distinguishes subtitle franchises from generic single
   const matrix = extractFranchiseInfo('The Matrix')
   assert.equal(matrix.hasSubtitle, false)
   assert.equal(matrix.fullNoArticle, 'matrix')
-  assert.deepEqual(matrix.queries, ['The Matrix'])
+  assert.deepEqual(matrix.queries, ['Matrix'])
+
+  const theBatman = extractFranchiseInfo('The Batman')
+  assert.equal(theBatman.hasSubtitle, false)
+  assert.equal(theBatman.fullNoArticle, 'batman')
+  assert.deepEqual(theBatman.queries, ['Batman'])
 
   const dark = extractFranchiseInfo('Dark')
   assert.equal(dark.hasSubtitle, false)
   assert.equal(dark.fullNoArticle, 'dark')
+  assert.deepEqual(dark.queries, ['Dark'])
 })
 
 test('Batman: The Animated Series ranks DCAU/Batman shows at top and crushes comedy/doc noise', async () => {
@@ -490,6 +496,160 @@ test('createSimilarEngine runs 2-hop discovery, caches pagination, and honors cl
   await assert.rejects(
     () => engine.similar('not-an-imdb'),
     (err) => err.status === 400
+  )
+})
+
+test('The Batman (2022) blends Batman movies with non-Batman thrillers and keeps Dark Knight above weak franchise entries', async () => {
+  const { rankSimilarCandidates } = await loadSimilarModule()
+  const seed = {
+    imdb_id: 'tt1877830',
+    type: 'movie',
+    name: 'The Batman',
+    releaseInfo: '2022',
+    genres: ['Action', 'Crime', 'Drama'],
+    director: ['Matt Reeves'],
+    writer: ['Matt Reeves', 'Peter Craig', 'Bob Kane'],
+    cast: ['Robert Pattinson', 'Zoë Kravitz'],
+    country: 'United States',
+    imdbRating: '7.8',
+    description:
+      'When a sadistic serial killer begins murdering key political figures in Gotham, Batman investigates corruption.'
+  }
+
+  const candidates = [
+    {
+      meta: {
+        imdb_id: 'tt0372784',
+        type: 'movie',
+        name: 'Batman Begins',
+        releaseInfo: '2005',
+        genres: ['Action', 'Crime', 'Drama'],
+        writer: ['Bob Kane', 'Christopher Nolan'],
+        country: 'United States',
+        imdbRating: '8.2'
+      },
+      signals: ['franchise:Batman', 'writer:Bob Kane']
+    },
+    {
+      meta: {
+        imdb_id: 'tt0096895',
+        type: 'movie',
+        name: 'Batman',
+        releaseInfo: '1989',
+        genres: ['Action', 'Adventure'],
+        writer: ['Bob Kane'],
+        country: 'United States',
+        imdbRating: '7.5'
+      },
+      signals: ['franchise:Batman', 'writer:Bob Kane']
+    },
+    {
+      meta: {
+        imdb_id: 'tt0103776',
+        type: 'movie',
+        name: 'Batman Returns',
+        releaseInfo: '1992',
+        genres: ['Action', 'Crime', 'Fantasy'],
+        writer: ['Bob Kane'],
+        country: 'United States',
+        imdbRating: '7.1'
+      },
+      signals: ['franchise:Batman', 'writer:Bob Kane']
+    },
+    {
+      meta: {
+        imdb_id: 'tt2975590',
+        type: 'movie',
+        name: 'Batman v Superman: Dawn of Justice',
+        releaseInfo: '2016',
+        genres: ['Action', 'Adventure', 'Sci-Fi'],
+        writer: ['Bob Kane'],
+        country: 'United States',
+        imdbRating: '6.4'
+      },
+      signals: ['franchise:Batman', 'writer:Bob Kane']
+    },
+    {
+      meta: {
+        imdb_id: 'tt0112462',
+        type: 'movie',
+        name: 'Batman Forever',
+        releaseInfo: '1995',
+        genres: ['Action', 'Adventure'],
+        writer: ['Bob Kane'],
+        country: 'United States',
+        imdbRating: '5.5'
+      },
+      signals: ['franchise:Batman', 'writer:Bob Kane']
+    },
+    {
+      meta: {
+        imdb_id: 'tt0118688',
+        type: 'movie',
+        name: 'Batman & Robin',
+        releaseInfo: '1997',
+        genres: ['Action', 'Sci-Fi'],
+        writer: ['Bob Kane'],
+        country: 'United States',
+        imdbRating: '3.8'
+      },
+      signals: ['franchise:Batman', 'writer:Bob Kane']
+    },
+    {
+      meta: {
+        imdb_id: 'tt0468569',
+        type: 'movie',
+        name: 'The Dark Knight',
+        releaseInfo: '2008',
+        genres: ['Action', 'Crime', 'Drama'],
+        writer: ['Bob Kane', 'Christopher Nolan'],
+        country: 'United States',
+        imdbRating: '9.1'
+      },
+      signals: ['writer:Bob Kane']
+    },
+    {
+      meta: {
+        imdb_id: 'tt0114369',
+        type: 'movie',
+        name: 'Seven',
+        releaseInfo: '1995',
+        genres: ['Crime', 'Drama', 'Mystery'],
+        country: 'United States',
+        imdbRating: '8.6',
+        description: 'Two detectives hunt a sadistic serial killer murdering victims in the city.'
+      },
+      signals: ['genre:Crime:top']
+    },
+    {
+      meta: {
+        imdb_id: 'tt1856101',
+        type: 'movie',
+        name: 'Blade Runner 2049',
+        releaseInfo: '2017',
+        genres: ['Action', 'Drama', 'Mystery'],
+        country: 'United States',
+        imdbRating: '8.0'
+      },
+      signals: ['genre:Action:top']
+    }
+  ]
+
+  const ranked = rankSimilarCandidates(seed, candidates, { currentYear: 2026 })
+  const ids = ranked.map((x) => x.imdbId)
+  const top8 = ids.slice(0, 8)
+
+  assert.ok(top8.includes('tt0372784'), 'Batman Begins in top 8')
+  assert.ok(top8.includes('tt0468569'), 'The Dark Knight in top 8')
+  assert.ok(top8.includes('tt0114369'), 'non-Batman thriller Seven appears in top 8')
+  assert.ok(top8.includes('tt1856101'), 'non-Batman movie Blade Runner 2049 appears in top 8')
+  assert.ok(
+    ids.indexOf('tt0468569') < ids.indexOf('tt0112462'),
+    'The Dark Knight (9.1) must outrank Batman Forever (5.5)'
+  )
+  assert.ok(
+    ids.indexOf('tt0114369') < ids.indexOf('tt0118688'),
+    'Seven must outrank Batman & Robin (3.8)'
   )
 })
 

@@ -108,7 +108,9 @@ export function extractFranchiseInfo(title) {
     queries.push(rootRaw.replace(/^(the|a|an)\s+/i, '').trim())
   } else if (!hasSubtitle) {
     const words = fullNoArticle.split(/\s+/).filter(Boolean)
-    if (words.length >= 2 || (words.length === 1 && words[0].length >= 4)) {
+    if (words.length === 1 && words[0].length >= 4 && !GENERIC_SINGLE_TITLES.has(words[0])) {
+      queries.push(clean.replace(/^(the|a|an)\s+/i, '').trim())
+    } else if (words.length >= 2 || (words.length === 1 && words[0].length >= 4)) {
       queries.push(clean)
     }
   }
@@ -217,7 +219,7 @@ function scoreFranchiseLineage(
   const candNoArticle = candTitleNorm.replace(/^(the|a|an)\s+/, '').trim()
   const fr = seedProfile.franchise
   if (fr.fullNorm && (candTitleNorm === fr.fullNorm || candNoArticle === fr.fullNoArticle)) {
-    return 28
+    return 24
   }
   if (
     fr.fullNoArticle.length >= 4 &&
@@ -225,16 +227,16 @@ function scoreFranchiseLineage(
     (candTitleNorm.startsWith(`${fr.fullNorm} `) ||
       candNoArticle.startsWith(`${fr.fullNoArticle} `))
   ) {
-    return 34
+    return 24
   }
   if (
     fr.hasSubtitle &&
     fr.rootNorm.length >= 4 &&
     new RegExp(`\\b${escapeRegExp(fr.rootNorm)}\\b`).test(candTitleNorm)
   ) {
-    if (hasCreatorOrCast) return 30
+    if (hasCreatorOrCast) return 24
     if (countryMatch !== false && primaryGenreMatch && !GENERIC_SINGLE_TITLES.has(fr.rootNorm))
-      return 24
+      return 18
   }
   return 0
 }
@@ -244,7 +246,7 @@ function scoreQualityAndPopularity(candidateMeta, candYear, currentYear) {
   const rating = Number.parseFloat(candidateMeta?.imdbRating || candidateMeta?.rating || '')
   if (Number.isFinite(rating) && rating > 0) {
     if (rating >= 7.0) score += (rating - 6.5) * 4.5
-    else if (rating >= 5.5) score += (rating - 6.5) * 4.0
+    else if (rating >= 6.0) score += (rating - 6.5) * 4.0
     else score += (rating - 6.5) * 9.0
   } else {
     score -= 28
@@ -318,13 +320,18 @@ export function scoreSimilarCandidate(seedProfile, candidateMeta, ctx = {}) {
   const primaryGenreMatch = Boolean(
     seedProfile.primaryGenre && candGenreSet.has(seedProfile.primaryGenre)
   )
-  const franchiseBonus = scoreFranchiseLineage(
+  const candRating = Number.parseFloat(candidateMeta?.imdbRating || candidateMeta?.rating || '')
+  const rawFranchiseBonus = scoreFranchiseLineage(
     seedProfile,
     candidateMeta?.name || candidateMeta?.title || '',
     hasCreatorOrCast,
     countryMatch,
     primaryGenreMatch
   )
+  const franchiseBonus =
+    rawFranchiseBonus > 0 && Number.isFinite(candRating) && candRating < 6.0
+      ? rawFranchiseBonus * 0.35
+      : rawFranchiseBonus
   score += franchiseBonus
 
   if (sharedDirectors > 0) score += 22 + Math.min(sharedDirectors - 1, 1) * 10
@@ -384,6 +391,32 @@ export function scoreSimilarCandidate(seedProfile, candidateMeta, ctx = {}) {
   return Math.round(score * 100) / 100
 }
 
+function isFranchiseMatch(seedProfile, candidateMeta) {
+  const candTitleNorm = normTitle(candidateMeta?.name || candidateMeta?.title || '')
+  const candNoArticle = candTitleNorm.replace(/^(the|a|an)\s+/, '').trim()
+  const fr = seedProfile.franchise
+  if (fr.fullNorm && (candTitleNorm === fr.fullNorm || candNoArticle === fr.fullNoArticle)) {
+    return true
+  }
+  if (
+    fr.fullNoArticle.length >= 4 &&
+    !GENERIC_SINGLE_TITLES.has(fr.fullNoArticle) &&
+    (candTitleNorm.startsWith(`${fr.fullNorm} `) ||
+      candNoArticle.startsWith(`${fr.fullNoArticle} `))
+  ) {
+    return true
+  }
+  if (
+    fr.hasSubtitle &&
+    fr.rootNorm.length >= 4 &&
+    !GENERIC_SINGLE_TITLES.has(fr.rootNorm) &&
+    new RegExp(`\\b${escapeRegExp(fr.rootNorm)}\\b`).test(candTitleNorm)
+  ) {
+    return true
+  }
+  return false
+}
+
 export function rankSimilarCandidates(seed, candidates, ctx = {}) {
   const seedProfile = buildSeedProfile(seed)
   const ranked = []
@@ -397,8 +430,31 @@ export function rankSimilarCandidates(seed, candidates, ctx = {}) {
     if (score === null) continue
     const item = normalizeSimilarItem(meta, seedProfile.type)
     if (!item) continue
-    ranked.push({ item, score })
+    ranked.push({ item, score, franchise: isFranchiseMatch(seedProfile, meta) })
   }
   ranked.sort((a, b) => b.score - a.score || a.item.imdbId.localeCompare(b.item.imdbId))
-  return ranked.map((r) => r.item)
+
+  const maxFranchiseHead = Number.isInteger(ctx.maxFranchiseHead) ? ctx.maxFranchiseHead : 4
+  const head = []
+  const overflowFranchise = []
+  let franchiseKept = 0
+  let nonFranchiseKept = 0
+  for (const row of ranked) {
+    if (row.franchise) {
+      if (franchiseKept < maxFranchiseHead) {
+        franchiseKept++
+        head.push(row.item)
+      } else {
+        overflowFranchise.push(row.item)
+      }
+    } else {
+      nonFranchiseKept++
+      head.push(row.item)
+      if (nonFranchiseKept === 10 && overflowFranchise.length > 0) {
+        head.push(...overflowFranchise.splice(0))
+      }
+    }
+  }
+  if (overflowFranchise.length > 0) head.push(...overflowFranchise)
+  return head
 }

@@ -1,19 +1,91 @@
 // Bare + Node SSRF-guarded HTTP(S) client for external indexers, debrid APIs, catalog lookups,
 // and the local Range stream proxy. Every hop (initial URL and redirects) is checked via src/ssrf.js
-// with `agent: false`, and Authorization/Cookie headers are stripped on cross-origin redirects.
-import { request as httpRequest } from 'node:http'
+// (either `agent: false` or a guarded keep-alive agent built with `guardedLookup`), and
+// Authorization/Cookie headers are stripped on cross-origin redirects.
+import { Agent as HttpAgent, request as httpRequest } from 'node:http'
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https'
 import b4a from 'b4a'
 import { checkUrlHost, guardedLookup, privateUrlsAllowed } from '../ssrf.js'
 
-export function createGuardedHttpsAgent(allowPrivate = privateUrlsAllowed()) {
+const STALE_SOCKET_CODES = new Set([
+  'ECONNRESET',
+  'EPIPE',
+  'ECONNABORTED',
+  'ERR_SOCKET_CLOSED',
+  'CONNECTION_LOST'
+])
+
+function isStaleSocketError(err) {
+  if (!err) return false
+  if (STALE_SOCKET_CODES.has(err.code)) return true
+  const msg = String(err.message || '').toLowerCase()
+  return msg.includes('socket hang up') || msg.includes('socket hung up')
+}
+
+function tagReuseTracking(agent) {
+  if (!agent || typeof agent.reuseSocket !== 'function') return agent
+  const orig = agent.reuseSocket.bind(agent)
+  agent.reuseSocket = function reuseSocket(socket, req) {
+    if (req && req.reusedSocket === undefined) req.reusedSocket = true
+    return orig(socket, req)
+  }
+  return agent
+}
+
+export function createGuardedHttpAgent(allowPrivate = privateUrlsAllowed(), opts = {}) {
+  if (typeof HttpAgent !== 'function') return false
+  const { maxSockets = 10, maxFreeSockets, keepAliveMsecs = 15_000, timeout } = opts
+  return tagReuseTracking(
+    new HttpAgent({
+      keepAlive: true,
+      maxSockets,
+      keepAliveMsecs,
+      ...(maxFreeSockets !== undefined ? { maxFreeSockets } : {}),
+      ...(timeout !== undefined ? { timeout } : {}),
+      lookup: guardedLookup(allowPrivate)
+    })
+  )
+}
+
+export function createGuardedHttpsAgent(allowPrivate = privateUrlsAllowed(), opts = {}) {
   if (typeof HttpsAgent !== 'function') return false
-  return new HttpsAgent({
-    keepAlive: true,
-    maxSockets: 10,
-    keepAliveMsecs: 15_000,
-    lookup: guardedLookup(allowPrivate)
-  })
+  const { maxSockets = 10, maxFreeSockets, keepAliveMsecs = 15_000, timeout } = opts
+  return tagReuseTracking(
+    new HttpsAgent({
+      keepAlive: true,
+      maxSockets,
+      keepAliveMsecs,
+      ...(maxFreeSockets !== undefined ? { maxFreeSockets } : {}),
+      ...(timeout !== undefined ? { timeout } : {}),
+      lookup: guardedLookup(allowPrivate)
+    })
+  )
+}
+
+export function createGuardedAgentPool(allowPrivate = privateUrlsAllowed(), opts = {}) {
+  const http = createGuardedHttpAgent(allowPrivate, opts)
+  const https = createGuardedHttpsAgent(allowPrivate, opts)
+  return {
+    http,
+    https,
+    destroy() {
+      http?.destroy?.()
+      https?.destroy?.()
+    }
+  }
+}
+
+function selectRequestAgent(protocol, agent) {
+  if (!agent) return false
+  if (protocol === 'https:') {
+    if (typeof agent === 'object' && 'https' in agent) return agent.https || false
+    return agent
+  }
+  if (protocol === 'http:') {
+    if (typeof agent === 'object' && 'http' in agent) return agent.http || false
+    return false
+  }
+  return false
 }
 
 // Blend in with a normal desktop browser so external hosts see ordinary traffic.
@@ -122,7 +194,10 @@ export function httpFetch(url, opts = {}) {
     const baseHeaders = { 'user-agent': DEFAULT_UA, accept: '*/*', ...headers }
     const { payload, headers: reqHeaders } = encodeRequestBody(body, baseHeaders)
     const fn = u.protocol === 'https:' ? httpsRequest : httpRequest
+    const startedAt = Date.now()
     let settled = false
+    let gotResponse = false
+    let timedOut = false
     const done = (err, val) => {
       if (settled) return
       settled = true
@@ -130,11 +205,12 @@ export function httpFetch(url, opts = {}) {
       if (err) reject(err)
       else resolve(val)
     }
-    const reqAgent = u.protocol === 'https:' && agent ? agent : false
+    const reqAgent = selectRequestAgent(u.protocol, agent)
     const req = fn(
       u,
       { method, headers: reqHeaders, agent: reqAgent, lookup: guardedLookup(allowPrivate) },
       (res) => {
+        gotResponse = true
         const code = res.statusCode || 0
         if (REDIRECT_CODES.has(code) && res.headers.location && redirects < MAX_REDIRECTS) {
           res.resume?.()
@@ -149,7 +225,8 @@ export function httpFetch(url, opts = {}) {
               method: nextMethod,
               headers: nextHeaders,
               body: nextBody,
-              redirects: redirects + 1
+              redirects: redirects + 1,
+              _staleRetry: false
             })
           )
           return
@@ -181,12 +258,29 @@ export function httpFetch(url, opts = {}) {
       }
     )
     const timer = setTimeout(() => {
+      timedOut = true
       req.destroy(
         Object.assign(new Error(`Request timed out after ${timeoutMs} ms`), { status: 504 })
       )
     }, timeoutMs)
     timer.unref?.()
-    req.on('error', (err) => done(err))
+    req.on('error', (err) => {
+      const canRetryStale =
+        !gotResponse &&
+        !timedOut &&
+        Boolean(reqAgent) &&
+        req.reusedSocket === true &&
+        !opts._staleRetry &&
+        isStaleSocketError(err)
+      if (canRetryStale) {
+        const remainingMs = timeoutMs - (Date.now() - startedAt)
+        if (remainingMs > 0) {
+          done(null, httpFetch(url, { ...opts, timeoutMs: remainingMs, _staleRetry: true }))
+          return
+        }
+      }
+      done(err)
+    })
     if (payload) req.write(payload)
     req.end()
   })

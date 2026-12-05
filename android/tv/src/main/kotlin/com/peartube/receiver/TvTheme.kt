@@ -35,7 +35,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,8 +57,11 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.PlatformTextInputInterceptor
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -72,6 +74,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -505,22 +510,28 @@ fun TvBadge(
     )
 }
 
-private class TvTextFieldTap {
+private class TvTextFieldIme {
     /** A pointer press on the unfocused field: the focus it causes keeps the IME. */
-    var focusing = false
+    var tapFocusing = false
+
+    /** The next input session keeps the IME that it shows: set by a click or a focusing tap. */
+    var showOnStart = false
 }
 
 /**
  * The one text field for every TV screen. The field is always editable, so a hardware keyboard
  * types into it as soon as it has focus. Only the soft keyboard is gated:
- * - D-pad or programmatic focus does not show it. Compose requests the IME when a field gains
- *   focus; this field queues a hide right after that request.
+ * - D-pad or programmatic focus does not show it. On focus the field starts an input session,
+ *   which asks to show the IME. The interceptor queues a hide right after that request, in the
+ *   same step, unless a click or a tap came first. No hide waits on a dispatcher, so none can
+ *   arrive late.
  * - A click (D-pad center, Enter, or gamepad A from a remote or hardware keyboard) shows it.
  *   This also reopens it after Back closed it. The click never submits.
  * - Submit is a separate step: the IME action (Search, Done, Go).
  * - Leaving the field ends the input session, which hides the IME.
  * A pointer tap that focuses the field keeps the IME, like a tap on a phone.
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun TvTextField(
     value: String,
@@ -534,10 +545,19 @@ fun TvTextField(
     onSubmit: (() -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val tap = remember { TvTextFieldTap() }
-    val scope = rememberCoroutineScope()
-    val focusManager = LocalFocusManager.current
+    val ime = remember { TvTextFieldIme() }
     val keyboardController = LocalSoftwareKeyboardController.current
+    val sessionGate = remember(keyboardController) {
+        PlatformTextInputInterceptor { request, nextHandler ->
+            coroutineScope {
+                // Undispatched: the upstream session queues its show before it first suspends.
+                launch(start = CoroutineStart.UNDISPATCHED) { nextHandler.startInputMethod(request) }
+                if (!ime.showOnStart) keyboardController?.hide()
+                awaitCancellation()
+            }
+        }
+    }
+    val focusManager = LocalFocusManager.current
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
@@ -551,20 +571,32 @@ fun TvTextField(
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Initial)
-                        if (event.type == PointerEventType.Press && !focused) tap.focusing = true
+                        if (event.type == PointerEventType.Press && !focused) ime.tapFocusing = true
+                    }
+                }
+            }
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        // Final pass: the inner field has handled this event. A gesture that ended
+                        // (released or canceled) without focusing the field gives up the tap.
+                        val event = awaitPointerEvent(PointerEventPass.Final)
+                        if (event.changes.none { it.pressed }) ime.tapFocusing = false
                     }
                 }
             }
             .onFocusChanged {
                 val gained = it.hasFocus && !focused
+                val lost = !it.hasFocus && focused
                 focused = it.hasFocus
-                if (!gained) return@onFocusChanged
-                if (tap.focusing) {
-                    tap.focusing = false
-                } else {
-                    // The text field starts its input session (and requests the IME) in this
-                    // same focus pass. The launch runs after it, so this hide wins.
-                    scope.launch { keyboardController?.hide() }
+                if (lost) {
+                    ime.showOnStart = false
+                    ime.tapFocusing = false
+                }
+                if (gained) {
+                    // A click may come before this callback; do not clear the showOnStart it set.
+                    if (ime.tapFocusing) ime.showOnStart = true
+                    ime.tapFocusing = false
                 }
             }
             .onPreviewKeyEvent { ev ->
@@ -573,7 +605,10 @@ fun TvTextField(
                 if (native.flags and KeyEvent.FLAG_SOFT_KEYBOARD != 0) return@onPreviewKeyEvent false
                 if (isTvSelectKeyCode(native.keyCode)) {
                     // Consume down and up, so no Enter reaches the field's IME action.
-                    if (ev.type == KeyEventType.KeyDown) keyboardController?.show()
+                    if (ev.type == KeyEventType.KeyDown) {
+                        ime.showOnStart = true
+                        keyboardController?.show()
+                    }
                     return@onPreviewKeyEvent true
                 }
                 if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
@@ -600,30 +635,32 @@ fun TvTextField(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
-            singleLine = singleLine,
-            textStyle = TextStyle(color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.Medium),
-            cursorBrush = SolidColor(TvBrandHover),
-            visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-            keyboardOptions = KeyboardOptions(imeAction = imeAction, keyboardType = keyboardType),
-            keyboardActions = KeyboardActions(
-                onSearch = {
-                    keyboardController?.hide()
-                    onSubmit?.invoke()
-                },
-                onDone = {
-                    keyboardController?.hide()
-                    onSubmit?.invoke()
-                },
-                onGo = {
-                    keyboardController?.hide()
-                    onSubmit?.invoke()
-                },
-            ),
-            modifier = Modifier.fillMaxWidth(),
-        )
+        InterceptPlatformTextInput(sessionGate) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = singleLine,
+                textStyle = TextStyle(color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                cursorBrush = SolidColor(TvBrandHover),
+                visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+                keyboardOptions = KeyboardOptions(imeAction = imeAction, keyboardType = keyboardType),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        keyboardController?.hide()
+                        onSubmit?.invoke()
+                    },
+                    onDone = {
+                        keyboardController?.hide()
+                        onSubmit?.invoke()
+                    },
+                    onGo = {
+                        keyboardController?.hide()
+                        onSubmit?.invoke()
+                    },
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 

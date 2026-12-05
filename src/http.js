@@ -554,8 +554,10 @@ export function createApi(state) {
         }
         return res
       }
-      if (req.method === 'POST' && path === '/v1/external/resolve')
-        return state.external.resolveCandidate((await body(req)).candidateId)
+      if (req.method === 'POST' && path === '/v1/external/resolve') {
+        const b = await body(req)
+        return state.external.resolveCandidate(b.candidateId, { avoidProvider: b.avoidProvider })
+      }
       if (req.method === 'POST' && path === '/v1/external/refresh')
         return state.external.refreshStream((await body(req)).token)
       if (req.method === 'POST' && path === '/v1/external/play') {

@@ -1,4 +1,5 @@
-// Multi-signal similar shows & movies engine (Cinemeta zero-key + optional TMDB fusion).
+// Multi-signal similar shows & movies engine (Cinemeta zero-key + Wikidata film series +
+// optional TMDB fusion).
 // Strictly honors `isClearnetBlocked()` (p2pOnlyMetadata / privateRouting).
 import { CINEMETA_URL } from '../art.js'
 import { createGuardedHttpsAgent, httpJson } from './http-client.js'
@@ -11,11 +12,11 @@ import {
   normalizeSimilarItem,
   normList,
   normYear,
-  parseSignals,
   rankSimilarCandidates,
-  scoreSimilarCandidate,
-  STOP_WORDS
+  scoreSimilarCandidate
 } from './similar-score.js'
+import { buildWave1Jobs, collectHop2Queries, signalPriority } from './similar-jobs.js'
+import { createSeriesLookup, seriesOnlyResult } from './similar-series.js'
 
 export {
   buildSeedProfile,
@@ -27,135 +28,18 @@ export {
 
 const META_TTL_MS = 30 * 60_000
 const SIMILAR_TTL_MS = 30 * 60_000
+// A provisional result (built before a final film-series answer, or from degraded sources) is
+// kept briefly, so the next open picks up the series once the lookup cache holds it. Clients
+// get `provisional: true` and must not pin such a list.
+const SIMILAR_PARTIAL_TTL_MS = 60_000
+// End-to-end wait for the series lookup when the seed's own metadata cannot load. A late
+// answer still fills the lookup cache for the next open.
+const SERIES_FALLBACK_BUDGET_MS = 1000
+// Lookup result for seeds that never need the film series.
+const SERIES_NONE = Object.freeze({ members: Object.freeze([]), final: true })
 const TMDB_BASE = 'https://api.themoviedb.org/3'
 const PROLIFIC_CAST_THRESHOLD = 16
-
-function signalPriority(entry) {
-  let priority = 0
-  for (const s of entry.signals) {
-    if (s.startsWith('tmdb:rec:')) priority += 6
-    else if (s.startsWith('director:') || s.startsWith('writer:')) priority += 4
-    else if (s.startsWith('franchise:') || s.startsWith('tmdb:sim:')) priority += 3
-    else if (s.startsWith('cast:')) priority += 2
-  }
-  return priority
-}
-
-function buildWave1Jobs(base, mediaType, seedProfile, safeJson, safeGenreJson = safeJson) {
-  const searchJobs = []
-  for (const fq of seedProfile.franchise.queries) {
-    searchJobs.push({
-      kind: 'franchise',
-      q: fq,
-      promise: safeJson(`${base}/catalog/${mediaType}/top/search=${encodeURIComponent(fq)}.json`)
-    })
-  }
-  const seenCreator = new Set()
-  for (const d of seedProfile.directors.slice(0, 1)) {
-    seenCreator.add(d.toLowerCase())
-    searchJobs.push({
-      kind: 'director',
-      q: d,
-      promise: safeJson(`${base}/catalog/${mediaType}/top/search=${encodeURIComponent(d)}.json`)
-    })
-  }
-  let writerJobsAdded = 0
-  for (const w of seedProfile.writers.slice(0, 4)) {
-    if (writerJobsAdded >= 2) break
-    if (!seenCreator.has(w.toLowerCase())) {
-      seenCreator.add(w.toLowerCase())
-      writerJobsAdded++
-      searchJobs.push({
-        kind: 'writer',
-        q: w,
-        promise: safeJson(`${base}/catalog/${mediaType}/top/search=${encodeURIComponent(w)}.json`)
-      })
-    }
-  }
-  for (const c of seedProfile.cast.slice(0, 1)) {
-    searchJobs.push({
-      kind: 'cast',
-      q: c,
-      promise: safeJson(`${base}/catalog/${mediaType}/top/search=${encodeURIComponent(c)}.json`)
-    })
-  }
-
-  const genreJobs = []
-  const topGenres = seedProfile.genres.slice(0, 2)
-  for (let i = 0; i < topGenres.length; i++) {
-    const g = topGenres[i]
-    genreJobs.push({
-      genre: g,
-      list: 'top',
-      promise: safeGenreJson(`${base}/catalog/${mediaType}/top/genre=${encodeURIComponent(g)}.json`)
-    })
-    if (i === 0) {
-      genreJobs.push({
-        genre: g,
-        list: 'imdbRating',
-        promise: safeGenreJson(
-          `${base}/catalog/${mediaType}/imdbRating/genre=${encodeURIComponent(g)}.json`
-        )
-      })
-    }
-  }
-  return { searchJobs, genreJobs }
-}
-
-function collectHop2Queries(verifiedDirect, seedProfile, prolificCast) {
-  const seenQueries = new Set(
-    [
-      ...seedProfile.franchise.queries,
-      ...seedProfile.directors,
-      ...seedProfile.writers,
-      ...seedProfile.cast
-    ].map((x) => x.toLowerCase())
-  )
-
-  const writerCounts = new Map()
-  const stemCounts = new Map()
-
-  for (const entry of verifiedDirect) {
-    const sig = parseSignals(entry.signals)
-    const hasFranchise = [...entry.signals].some((s) => s.startsWith('franchise:'))
-    const isProlificCastOnly =
-      !sig.writerSearchHit &&
-      !sig.directorSearchHit &&
-      !hasFranchise &&
-      sig.castSearchNames.length > 0 &&
-      sig.castSearchNames.every((c) => prolificCast.has(c))
-    if (isProlificCastOnly) continue
-
-    for (const w of normList(entry.meta?.writer)) {
-      const k = w.toLowerCase()
-      if (!seenQueries.has(k)) writerCounts.set(w, (writerCounts.get(w) || 0) + 1)
-    }
-
-    const words = String(entry.meta?.name || '')
-      .split(/[:\-–—]/)[0]
-      .trim()
-      .split(/\s+/)
-    if (words.length >= 2) {
-      const twoWord = words.slice(0, 2).join(' ')
-      const k = twoWord.toLowerCase()
-      const nonStop = words.slice(0, 2).filter((w) => !STOP_WORDS.has(w.toLowerCase()))
-      if (
-        nonStop.length >= 2 &&
-        !seenQueries.has(k) &&
-        (!seedProfile.franchise.rootNorm || !k.includes(seedProfile.franchise.rootNorm))
-      ) {
-        stemCounts.set(twoWord, (stemCounts.get(twoWord) || 0) + 1)
-      }
-    }
-  }
-
-  const hop2Queries = new Map()
-  const topWriter = [...writerCounts.entries()].sort((a, b) => b[1] - a[1])[0]
-  if (topWriter && topWriter[1] >= 2) hop2Queries.set(topWriter[0], 'hop2-writer')
-  const topStem = [...stemCounts.entries()].sort((a, b) => b[1] - a[1])[0]
-  if (topStem && topStem[1] >= 2) hop2Queries.set(topStem[0], 'hop2-stem')
-  return hop2Queries
-}
+const SERIES_ENRICH_MAX = 6
 
 export function createSimilarEngine({
   getCinemetaUrl = () => CINEMETA_URL,
@@ -176,13 +60,25 @@ export function createSimilarEngine({
     return String(getCinemetaUrl() || CINEMETA_URL).replace(/\/+$/, '')
   }
 
-  async function safeJson(url, timeoutMs = 4500) {
-    const res = await httpJsonFn(url, { timeoutMs, allowPrivate, agent: httpsAgent }).catch(
-      () => null
-    )
+  // Every engine request passes the privacy gate when it is sent and on each redirect hop.
+  async function fetchJson(url, timeoutMs = 4500, headers = undefined) {
+    if (isClearnetBlocked()) return null
+    return httpJsonFn(url, {
+      timeoutMs,
+      allowPrivate,
+      agent: httpsAgent,
+      headers,
+      allowHop: () => !isClearnetBlocked()
+    }).catch(() => null)
+  }
+
+  async function safeJson(url, timeoutMs = 4500, headers = undefined) {
+    const res = await fetchJson(url, timeoutMs, headers)
     if (!res || res.status !== 200) return null
     return res.data
   }
+
+  const seriesLookup = createSeriesLookup({ fetchJson, isClearnetBlocked, getNow })
 
   async function safeGenreJson(url) {
     const hit = genreCache.get(url)
@@ -298,9 +194,31 @@ export function createSimilarEngine({
       return { items: [], source: 'p2p-only', note: 'Clearnet metadata disabled' }
     }
 
-    const seed = await fetchCinemetaMeta(base, imdbId, preferredType)
+    // Film series only (TV seeds skip it). Sent right after the seed fetch, each under the
+    // privacy gate; never awaited on the normal path, so a slow Wikidata answer cannot delay
+    // the result.
+    const startedAt = Date.now()
+    const seedPromise = fetchCinemetaMeta(base, imdbId, preferredType)
+    let seriesNow
+    const seriesPromise = (
+      preferredType === 'series' ? Promise.resolve(SERIES_NONE) : seriesLookup.lookup(imdbId)
+    ).then((res) => (seriesNow = res))
+    const seed = await seedPromise
     if (!seed) {
-      return { items: [], source: 'cinemeta', error: 'Title metadata not found' }
+      // No seed metadata (Cinemeta down or unknown title): series members alone still beat an
+      // empty list, which would push every client to its genre-row fallback. Wait for the
+      // lookup only within one end-to-end budget.
+      const left = SERIES_FALLBACK_BUDGET_MS - (Date.now() - startedAt)
+      if (!seriesNow && left > 0) {
+        let timer
+        await Promise.race([
+          seriesPromise,
+          new Promise((resolve) => (timer = setTimeout(resolve, left)))
+        ])
+        clearTimeout(timer)
+      }
+      const fallback = seriesOnlyResult(imdbId, seriesNow?.members)
+      return fallback || { items: [], source: 'cinemeta', error: 'Title metadata not found' }
     }
 
     const mediaType = seed.type === 'series' ? 'series' : 'movie'
@@ -323,6 +241,9 @@ export function createSimilarEngine({
       Promise.all(searchJobs.map((j) => j.promise)),
       tmdbPromise
     ])
+    // Provisional until the series lookup gave a final answer (TV seeds never need one).
+    const partial = mediaType === 'movie' && !seriesNow?.final
+    const seriesMembers = mediaType === 'movie' && seriesNow ? seriesNow.members : []
 
     const pool = new Map()
     const prolificCast = new Set()
@@ -368,13 +289,22 @@ export function createSimilarEngine({
       }
       for (const s of hit.signals) upsert(stub, s, idx)
     }
+    // Same-series members (Wikidata P179) carry `series:<shared-cast weight 0..1>`.
+    const seriesEntries = []
+    for (const [idx, m] of seriesMembers.entries()) {
+      const stub = { imdb_id: m.imdbId, type: mediaType, name: m.title || undefined, year: m.year }
+      const entry = upsert(stub, `series:${m.weight}:${m.order}`, idx)
+      if (entry) seriesEntries.push(entry)
+    }
 
     const unenriched = [...pool.values()]
       .filter((e) => !e.enriched && [...e.signals].some((s) => !s.startsWith('genre:')))
       .sort((a, b) => signalPriority(b) - signalPriority(a) || a.bestRank - b.bestRank)
 
-    // Reserve slots for non-franchise cast/creator hits so franchise results cannot starve
-    // shared-universe titles (e.g. Kevin Conroy -> Justice League Unlimited).
+    // Same-series titles enrich first: Cinemeta search hits carry no genres, so an entry that is
+    // never enriched cannot score. Then reserve slots for non-franchise cast/creator hits so
+    // franchise results cannot starve shared-universe titles (e.g. Kevin Conroy -> Justice
+    // League Unlimited).
     const toEnrich = []
     const pickedIds = new Set()
     const pickEntry = (entry) => {
@@ -382,12 +312,17 @@ export function createSimilarEngine({
       pickedIds.add(entry.id)
       toEnrich.push(entry)
     }
+    for (const entry of seriesEntries) {
+      if (toEnrich.length >= SERIES_ENRICH_MAX) break
+      if (!entry.enriched) pickEntry(entry)
+    }
+    const seriesPicked = toEnrich.length
     for (const entry of unenriched) {
       const hasFranchise = [...entry.signals].some((s) => s.startsWith('franchise:'))
-      if (!hasFranchise && toEnrich.length < 5) pickEntry(entry)
+      if (!hasFranchise && toEnrich.length < seriesPicked + 5) pickEntry(entry)
     }
     for (const entry of unenriched) {
-      if (toEnrich.length >= 12) break
+      if (toEnrich.length >= seriesPicked + 12) break
       pickEntry(entry)
     }
 
@@ -459,9 +394,27 @@ export function createSimilarEngine({
       [...pool.values()],
       { prolificCast, currentYear: new Date(getNow()).getFullYear() }
     ).slice(0, 100)
+    // Candidate sources failed (search, enrichment) but the series is known: series stubs carry
+    // no genres and cannot score. When no series member survived, put the series first and mark
+    // the list provisional, even when genre rows still produced a list. Read the lookup now: it
+    // may have answered while the slower genre catalogs ran.
+    const known = mediaType === 'movie' ? seriesNow?.members || [] : []
+    const fallback = ranked.some((item) => known.some((m) => m.imdbId === item.imdbId))
+      ? null
+      : seriesOnlyResult(imdbId, known)
+    if (fallback && !ranked.length) return fallback
+    if (fallback) {
+      return {
+        items: [...fallback.items, ...ranked].slice(0, 100),
+        partial: true,
+        source: 'cinemeta+wikidata',
+        seed: { imdbId, type: mediaType, title: seedProfile.title, genres: seedProfile.genres }
+      }
+    }
 
     return {
       items: ranked,
+      partial,
       source: tmdbHits.length > 0 ? 'cinemeta+tmdb' : 'cinemeta',
       seed: {
         imdbId,
@@ -496,18 +449,34 @@ export function createSimilarEngine({
 
     const cacheKey = `${cleanType || 'any'}:${imdbId}`
     let entry = similarCache.get(cacheKey)
-    if (!entry || getNow() - entry.at >= SIMILAR_TTL_MS) {
+    if (!entry || getNow() - entry.at >= entry.ttl) {
       const computed = await computeRankedSimilar(imdbId, cleanType)
+      // Privacy turned on while the lookup ran: discard the work and cache nothing.
+      if (isClearnetBlocked()) {
+        return {
+          items: [],
+          source: 'p2p-only',
+          note: 'Clearnet metadata disabled',
+          total: 0,
+          hasMore: false
+        }
+      }
       if (computed.error) {
         return {
           items: [],
           source: computed.source,
+          // Usually Cinemeta being unreachable: never final.
+          provisional: true,
           error: computed.error,
           total: 0,
           hasMore: false
         }
       }
-      entry = { ...computed, at: getNow() }
+      entry = {
+        ...computed,
+        at: getNow(),
+        ttl: computed.partial ? SIMILAR_PARTIAL_TTL_MS : SIMILAR_TTL_MS
+      }
       if (similarCache.size > 128) similarCache.clear()
       similarCache.set(cacheKey, entry)
     }
@@ -516,6 +485,7 @@ export function createSimilarEngine({
     return {
       items: page,
       source: entry.source,
+      ...(entry.partial ? { provisional: true } : {}),
       seed: entry.seed,
       total: entry.items.length,
       hasMore: safeSkip + page.length < entry.items.length

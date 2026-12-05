@@ -3899,18 +3899,18 @@ final class AppModel: ObservableObject {
             return Array(cached.prefix(max(0, limit)))
         }
         guard let api = try? await ensureLoopback() else { return [] }
+        // Keep a list only after a final engine answer (nil: engine not reached). A provisional
+        // list or a fallback built after a relay failure is shown but asked for again next open.
+        var engineProvisional: Bool?
         if !normImdb.isEmpty,
-           let sim = try? await api.similarCatalog(imdbId: normImdb, type: normType, limit: max(limit, 18)),
-           !sim.items.isEmpty {
-            if similarTitlesCache[cacheKey] == nil {
-                similarTitlesCacheOrder.append(cacheKey)
-                while similarTitlesCacheOrder.count > Self.similarTitlesCacheLimit {
-                    let evicted = similarTitlesCacheOrder.removeFirst()
-                    similarTitlesCache.removeValue(forKey: evicted)
+           let sim = try? await api.similarCatalog(imdbId: normImdb, type: normType, limit: max(limit, 18)) {
+            engineProvisional = sim.provisional
+            if !sim.items.isEmpty {
+                if SimilarTitlesLogic.canPinSimilar(hasImdb: true, engineProvisional: sim.provisional) {
+                    storeSimilarTitles(sim.items, forKey: cacheKey)
                 }
+                return Array(sim.items.prefix(max(0, limit)))
             }
-            similarTitlesCache[cacheKey] = sim.items
-            return Array(sim.items.prefix(max(0, limit)))
         }
         let specs = SimilarTitlesLogic.buildQuerySpecs(mediaType: normType, genres: genres)
         let batches: [(Int, [CatalogItem])] = await withTaskGroup(of: (Int, [CatalogItem]).self) { group in
@@ -3942,17 +3942,22 @@ final class AppModel: ObservableObject {
             sessionSeed: catalogSessionSeed,
             limit: max(limit, 18)
         )
-        if !normImdb.isEmpty && !ranked.isEmpty {
-            if similarTitlesCache[cacheKey] == nil {
-                similarTitlesCacheOrder.append(cacheKey)
-                while similarTitlesCacheOrder.count > Self.similarTitlesCacheLimit {
-                    let evicted = similarTitlesCacheOrder.removeFirst()
-                    similarTitlesCache.removeValue(forKey: evicted)
-                }
-            }
-            similarTitlesCache[cacheKey] = ranked
+        if !normImdb.isEmpty && !ranked.isEmpty &&
+            SimilarTitlesLogic.canPinSimilar(hasImdb: true, engineProvisional: engineProvisional) {
+            storeSimilarTitles(ranked, forKey: cacheKey)
         }
         return Array(ranked.prefix(max(0, limit)))
+    }
+
+    private func storeSimilarTitles(_ items: [CatalogItem], forKey cacheKey: String) {
+        if similarTitlesCache[cacheKey] == nil {
+            similarTitlesCacheOrder.append(cacheKey)
+            while similarTitlesCacheOrder.count > Self.similarTitlesCacheLimit {
+                let evicted = similarTitlesCacheOrder.removeFirst()
+                similarTitlesCache.removeValue(forKey: evicted)
+            }
+        }
+        similarTitlesCache[cacheKey] = items
     }
 
     func playAnyTitle(

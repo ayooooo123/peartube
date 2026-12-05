@@ -132,6 +132,7 @@ android {
     defaultConfig {
         applicationId = "com.peartube.receiver"
         minSdk = 29
+        manifestPlaceholders["appLabel"] = "PearTube"
         targetSdk = 34
         val (major, minor, patch) = appVersion.split(".").map { it.toInt() }
         versionCode = major * 10_000 + minor * 100 + patch
@@ -168,6 +169,7 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".dev"
+            manifestPlaceholders["appLabel"] = "PearTube dev"
             versionNameSuffix = "-dev"
         }
         release {
@@ -177,6 +179,7 @@ android {
             signingConfig = signingConfigs.findByName("release")
             if (providers.gradleProperty("peartube.dev").isPresent) {
                 applicationIdSuffix = ".dev"
+                manifestPlaceholders["appLabel"] = "PearTube dev"
                 versionNameSuffix = "-dev"
                 signingConfig = signingConfigs.getByName("debug")
             }

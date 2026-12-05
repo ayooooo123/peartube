@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "schema": [
     {
       "name": "frame",
@@ -1018,6 +1018,134 @@
           "array": true,
           "type": "@peartube/magnet-record",
           "version": 4
+        }
+      ]
+    },
+    {
+      "name": "pair-candidate-offer",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "sessionId",
+          "required": true,
+          "type": "fixed16",
+          "version": 5
+        },
+        {
+          "name": "ownerPub",
+          "required": true,
+          "type": "fixed32",
+          "version": 5
+        },
+        {
+          "name": "nonceO",
+          "required": true,
+          "type": "fixed32",
+          "version": 5
+        },
+        {
+          "name": "mac",
+          "required": true,
+          "type": "fixed32",
+          "version": 5
+        },
+        {
+          "name": "phoneName",
+          "required": true,
+          "type": "string",
+          "version": 5
+        }
+      ]
+    },
+    {
+      "name": "pair-candidate-offer-ack",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": 0,
+      "fields": [
+        {
+          "name": "accepted",
+          "required": false,
+          "type": "bool",
+          "version": 5
+        },
+        {
+          "name": "nonceC",
+          "required": true,
+          "type": "fixed32",
+          "version": 5
+        },
+        {
+          "name": "mac",
+          "required": true,
+          "type": "fixed32",
+          "version": 5
+        },
+        {
+          "name": "deviceName",
+          "required": true,
+          "type": "string",
+          "version": 5
+        },
+        {
+          "name": "error",
+          "required": true,
+          "type": "string",
+          "version": 5
+        }
+      ]
+    },
+    {
+      "name": "pair-candidate-deliver",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "sessionId",
+          "required": true,
+          "type": "fixed16",
+          "version": 5
+        },
+        {
+          "name": "nonce",
+          "required": true,
+          "type": "fixed24",
+          "version": 5
+        },
+        {
+          "name": "ciphertext",
+          "required": true,
+          "type": "buffer",
+          "version": 5
+        }
+      ]
+    },
+    {
+      "name": "pair-candidate-result",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": 0,
+      "fields": [
+        {
+          "name": "linked",
+          "required": false,
+          "type": "bool",
+          "version": 5
+        },
+        {
+          "name": "reason",
+          "required": true,
+          "type": "string",
+          "version": 5
+        },
+        {
+          "name": "rolledBack",
+          "required": false,
+          "type": "bool",
+          "version": 5
         }
       ]
     }

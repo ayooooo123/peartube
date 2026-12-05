@@ -239,6 +239,8 @@ export async function openPeerApi({
   const unsubAcqUnlock = node.onVaultUnlock?.(() => {
     acquirer.kick?.()
   })
+  const unsubPairChange = node.onPairChange?.(() => notify('pair'))
+  const unsubPairEvent = node.onPairEvent?.(() => notify('pair'))
   node.onAccountChange?.(() => {
     state.external?.syncFromAccount().catch(() => {})
   })
@@ -369,6 +371,8 @@ export async function openPeerApi({
     state.mirror = null
     mirrorHost = null
     unsubAcqUnlock?.()
+    unsubPairChange?.()
+    unsubPairEvent?.()
     acquirer.close()
     state.acquirer = null
     try {

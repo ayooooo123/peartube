@@ -26,7 +26,11 @@ const struct = (name, fields, more = {}) => ns.register({ name, fields, ...more 
 
 // kind: 0 request, 1 response, 2 error, 3 event. op: index into the protocol's op list. id: pairs a response or an
 // error with its request; 0 on an event. value: the op's struct, encoded.
-struct('frame', [req('kind', 'uint'), req('op', 'uint'), req('id', 'uint'), req('value', 'buffer')], { compact: true })
+struct(
+  'frame',
+  [req('kind', 'uint'), req('op', 'uint'), req('id', 'uint'), req('value', 'buffer')],
+  { compact: true }
+)
 struct('remote-error', [req('code', 'string'), req('message', 'string')])
 
 // ---- peartube/search/v2 ----
@@ -38,48 +42,73 @@ struct('search-hits', [list('hits', '@peartube/search-hit')])
 // ---- peartube-cast/v2 ----
 
 struct('cast-pair', [req('code', 'string')])
-struct('cast-paired', [req('deviceId', 'string'), req('name', 'string'), req('publicKey', 'fixed32'), req('token', 'string')])
+struct('cast-paired', [
+  req('deviceId', 'string'),
+  req('name', 'string'),
+  req('publicKey', 'fixed32'),
+  req('token', 'string')
+])
 struct('cast-subscribe', [req('token', 'string')])
-struct('cast-entry', [req('key', 'string'), req('id', 'string'), req('title', 'string'), req('size', 'uint'), req('sha256', 'string')])
+struct('cast-entry', [
+  req('key', 'string'),
+  req('id', 'string'),
+  req('title', 'string'),
+  req('size', 'uint'),
+  req('sha256', 'string')
+])
 // An argument counts only for the action that takes it. volume: -1 = leave as it is. muted: -1 = leave as it is,
 // 0 = off, 1 = on. stream: -1 = off.
-struct('cast-command', [
-  req('token', 'string'),
-  req('action', 'string'),
-  opt('entry', '@peartube/cast-entry'),
-  req('magnetUrl', 'string'),
-  req('startPositionMs', 'uint'),
-  req('positionMs', 'uint'),
-  req('deltaMs', 'int'),
+struct(
+  'cast-command',
+  [
+    req('token', 'string'),
+    req('action', 'string'),
+    opt('entry', '@peartube/cast-entry'),
+    req('magnetUrl', 'string'),
+    req('startPositionMs', 'uint'),
+    req('positionMs', 'uint'),
+    req('deltaMs', 'int'),
+    req('stream', 'int'),
+    req('volume', 'float64'),
+    req('muted', 'int')
+  ],
+  { flagsPosition: 0 }
+)
+struct('cast-track', [
   req('stream', 'int'),
-  req('volume', 'float64'),
-  req('muted', 'int')
-], { flagsPosition: 0 })
-struct('cast-track', [req('stream', 'int'), req('kind', 'string'), req('codec', 'string'), req('language', 'string'), req('title', 'string')]) // language, title: '' = none
+  req('kind', 'string'),
+  req('codec', 'string'),
+  req('language', 'string'),
+  req('title', 'string')
+]) // language, title: '' = none
 // mode, error, videoDecoder: '' = none. durationMs: 0 = unknown. audio, subtitle: -1 = off, -2 = unknown.
 // droppedFrames: -1 = not reported.
-struct('cast-state', [
-  list('tracks', '@peartube/cast-track'),
-  req('status', 'string'),
-  req('mode', 'string'),
-  opt('entry', '@peartube/cast-entry'),
-  req('positionMs', 'uint'),
-  req('durationMs', 'uint'),
-  req('playing', 'bool'),
-  req('buffering', 'bool'),
-  req('ended', 'bool'),
-  req('p2pPeers', 'uint'),
-  req('cachedBytes', 'uint'),
-  req('seeding', 'bool'),
-  req('volume', 'float64'),
-  req('muted', 'bool'),
-  req('audio', 'int'),
-  req('subtitle', 'int'),
-  req('error', 'string'),
-  req('updatedAt', 'uint'),
-  req('videoDecoder', 'string'),
-  req('droppedFrames', 'int')
-], { flagsPosition: 0 })
+struct(
+  'cast-state',
+  [
+    list('tracks', '@peartube/cast-track'),
+    req('status', 'string'),
+    req('mode', 'string'),
+    opt('entry', '@peartube/cast-entry'),
+    req('positionMs', 'uint'),
+    req('durationMs', 'uint'),
+    req('playing', 'bool'),
+    req('buffering', 'bool'),
+    req('ended', 'bool'),
+    req('p2pPeers', 'uint'),
+    req('cachedBytes', 'uint'),
+    req('seeding', 'bool'),
+    req('volume', 'float64'),
+    req('muted', 'bool'),
+    req('audio', 'int'),
+    req('subtitle', 'int'),
+    req('error', 'string'),
+    req('updatedAt', 'uint'),
+    req('videoDecoder', 'string'),
+    req('droppedFrames', 'int')
+  ],
+  { flagsPosition: 0 }
+)
 
 // ---- peartube/private-guard/v2 ----
 
@@ -87,13 +116,28 @@ struct('guard-hello', [req('role', 'string')]) // 'endpoint' | 'hop'
 struct('guard-ack', [req('status', 'uint')]) // 0 = refused, 1 = done
 struct('guard-register', [req('routeToken', 'fixed32'), req('ttlMs', 'uint')])
 struct('guard-key', [req('key', 'fixed32')])
-struct('guard-put-mutable', [req('publicKey', 'fixed32'), req('seq', 'uint'), req('signature', 'fixed64'), req('value', 'buffer')])
+struct('guard-put-mutable', [
+  req('publicKey', 'fixed32'),
+  req('seq', 'uint'),
+  req('signature', 'fixed64'),
+  req('value', 'buffer')
+])
 struct('guard-record', [req('seq', 'uint'), req('signature', 'fixed64'), req('value', 'buffer')])
 struct('guard-get-result', [opt('record', '@peartube/guard-record')], { flagsPosition: 0 }) // no record = not found
-struct('guard-rv-register', [req('topic', 'fixed32'), req('slotId', 'fixed16'), req('ttlMs', 'uint'), req('sealedCard', 'buffer')])
+struct('guard-rv-register', [
+  req('topic', 'fixed32'),
+  req('slotId', 'fixed16'),
+  req('ttlMs', 'uint'),
+  req('sealedCard', 'buffer')
+])
 struct('guard-rv-slot', [req('topic', 'fixed32'), req('slotId', 'fixed16')])
 struct('guard-cards', [list('cards', 'buffer')])
-struct('guard-dial', [req('guardKey', 'fixed32'), req('routeToken', 'fixed32'), req('udxId', 'uint'), req('bucket', 'string')])
+struct('guard-dial', [
+  req('guardKey', 'fixed32'),
+  req('routeToken', 'fixed32'),
+  req('udxId', 'uint'),
+  req('bucket', 'string')
+])
 struct('guard-open', [req('routeToken', 'fixed32'), req('udxId', 'uint')])
 struct('guard-ready', [req('status', 'uint'), req('udxId', 'uint')]) // 0 = failed, 1 = ready, 2 = not diverse (dial only)
 struct('guard-circuit-dead', [req('udxId', 'uint')])
@@ -102,7 +146,11 @@ struct('guard-circuit-dead', [req('udxId', 'uint')])
 
 struct('account-auth-hello', [req('nonce', 'fixed32')])
 struct('account-auth-challenge', [req('nonce', 'fixed32'), req('mac', 'fixed32')])
-struct('account-auth-confirm', [req('nonceA', 'fixed32'), req('nonceB', 'fixed32'), req('mac', 'fixed32')])
+struct('account-auth-confirm', [
+  req('nonceA', 'fixed32'),
+  req('nonceB', 'fixed32'),
+  req('mac', 'fixed32')
+])
 struct('account-auth-ack', [req('ok', 'bool')], { flagsPosition: 0 })
 
 // ---- peartube/pair/v1 ----
@@ -115,12 +163,16 @@ struct('pair-request', [
   req('channelWriterKey', 'fixed32'),
   req('accountWriterKey', 'fixed32')
 ])
-struct('pair-decision', [
-  req('approved', 'bool'),
-  req('nonce', 'fixed24'),
-  req('ciphertext', 'buffer'),
-  req('error', 'string')
-], { flagsPosition: 0 })
+struct(
+  'pair-decision',
+  [
+    req('approved', 'bool'),
+    req('nonce', 'fixed24'),
+    req('ciphertext', 'buffer'),
+    req('error', 'string')
+  ],
+  { flagsPosition: 0 }
+)
 
 // ---- peartube/magnet-index/v1 ----
 
@@ -150,5 +202,36 @@ struct('magnet-record', [
   req('updatedAt', 'uint')
 ])
 struct('magnet-hits', [list('records', '@peartube/magnet-record')])
+
+// ---- peartube/pair-candidate/v1 ----
+
+struct('pair-candidate-offer', [
+  req('sessionId', 'fixed16'),
+  req('ownerPub', 'fixed32'),
+  req('nonceO', 'fixed32'),
+  req('mac', 'fixed32'),
+  req('phoneName', 'string')
+])
+struct(
+  'pair-candidate-offer-ack',
+  [
+    req('accepted', 'bool'),
+    req('nonceC', 'fixed32'),
+    req('mac', 'fixed32'),
+    req('deviceName', 'string'),
+    req('error', 'string')
+  ],
+  { flagsPosition: 0 }
+)
+struct('pair-candidate-deliver', [
+  req('sessionId', 'fixed16'),
+  req('nonce', 'fixed24'),
+  req('ciphertext', 'buffer')
+])
+struct(
+  'pair-candidate-result',
+  [req('linked', 'bool'), req('reason', 'string'), req('rolledBack', 'bool')],
+  { flagsPosition: 0 }
+)
 
 Hyperschema.toDisk(schema)

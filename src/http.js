@@ -357,6 +357,11 @@ export function createApi(state) {
         const { wordCount = 12 } = await body(req)
         return n.generateRecoveryPhrase(wordCount)
       }
+      if (req.method === 'POST' && path === '/v1/identity/ensure-vault') {
+        const res = n.ensureVault()
+        srv.notify('update')
+        return res
+      }
       if (req.method === 'POST' && path === '/v1/identity/writers') {
         const { writer, role = 'writer', alias = '' } = await body(req)
         const res = await n.grantWriter(writer, { role, alias })
@@ -455,23 +460,34 @@ export function createApi(state) {
       if (req.method === 'GET' && path === '/v1/pair/status') return withQr(n.pairStatus())
       if (req.method === 'POST' && path === '/v1/pair/start') {
         const st = n.pairStart(await body(req))
+        srv.notify('pair')
         srv.notify('update')
         return withQr(st)
       }
       if (req.method === 'POST' && path === '/v1/pair/cancel') {
-        const st = n.pairCancel()
+        const { reason = 'cancelled' } = await body(req)
+        const st = n.pairCancel(reason)
+        srv.notify('pair')
         srv.notify('update')
         return st
+      }
+      if (req.method === 'POST' && path === '/v1/pair/accept') {
+        const res = await n.pairAccept(await body(req))
+        srv.notify('pair')
+        srv.notify('update')
+        return res
       }
       if (req.method === 'POST' && path === '/v1/pair/approve') {
         const { requestId = '' } = await body(req)
         const res = await n.pairApprove(requestId)
+        srv.notify('pair')
         srv.notify('update')
         return { ...res, pair: n.pairStatus() }
       }
       if (req.method === 'POST' && path === '/v1/pair/deny') {
-        const { requestId = '' } = await body(req)
-        const res = n.pairDeny(requestId)
+        const { requestId = '', reason = 'denied' } = await body(req)
+        const res = n.pairDeny(requestId, reason)
+        srv.notify('pair')
         srv.notify('update')
         return { ...res, pair: withQr(n.pairStatus()) }
       }
@@ -1267,6 +1283,7 @@ export function createApi(state) {
       status = err.status || 400
       payload = {
         error: err.message,
+        ...(err.code ? { code: err.code } : {}),
         ...(Array.isArray(err.formats) ? { formats: err.formats } : {}),
         ...(err.profile ? { profile: err.profile } : {})
       }

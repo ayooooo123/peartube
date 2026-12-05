@@ -1,0 +1,153 @@
+// Mutual-auth handshake (peartube/account-auth/v1) guarding isolated Account Autobee replication.
+import b4a from 'b4a'
+import { randomBytes } from 'node:crypto'
+import { ACCOUNT_AUTH } from '../../spec/protocols.js'
+import { computeAccountAuthMac } from '../account-apply.js'
+import { openChannel, serveChannel } from '../control-channel.js'
+import { bufEqual } from '../crypto-primitives.js'
+
+export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyChange }) {
+  const authPeers = new Set()
+  const pendingNonces = new WeakMap()
+  const servedConns = new WeakSet()
+
+  function attachReplicatedConn(conn) {
+    const { accountStore, accountWakeup, accountBee } = getSession()
+    if (!accountStore || !accountWakeup || conn.destroyed) return
+    if (!authPeers.has(conn)) {
+      authPeers.add(conn)
+      conn.once('close', () => {
+        authPeers.delete(conn)
+      })
+      ctx.replication.attachSecondaryStore(conn, accountStore, accountWakeup)
+    }
+    if (accountBee) {
+      for (const session of accountWakeup.getSessions(accountBee.key, {
+        discoveryKey: accountBee.discoveryKey
+      })) {
+        try {
+          session.broadcastLookup()
+        } catch (err) {
+          void err
+        }
+      }
+      accountBee.update().catch(() => {})
+    }
+    notifyChange()
+  }
+
+  function serveAuthOnConn(conn) {
+    if (servedConns.has(conn) || conn.destroyed) return
+    servedConns.add(conn)
+    serveChannel(conn, {
+      spec: ACCOUNT_AUTH,
+      label: 'AccountAuth',
+      handlers: {
+        hello({ nonce: nonceA }) {
+          const authKey = authKeyForSession()
+          const { accountStore } = getSession()
+          if (!authKey || !accountStore || !conn.remotePublicKey)
+            throw new Error('Account sync unavailable')
+          const nonceB = randomBytes(32)
+          pendingNonces.set(conn, { nonceA: b4a.from(nonceA), nonceB })
+          const mac = computeAccountAuthMac(authKey, {
+            role: 'resp',
+            initiatorPub: conn.remotePublicKey,
+            responderPub: ctx.net.swarm.keyPair.publicKey,
+            nonceA,
+            nonceB
+          })
+          return { nonce: nonceB, mac }
+        },
+        confirm({ nonceA, nonceB, mac }) {
+          const authKey = authKeyForSession()
+          const { accountStore } = getSession()
+          const saved = pendingNonces.get(conn)
+          pendingNonces.delete(conn)
+          if (!authKey || !accountStore || !saved || !conn.remotePublicKey) return { ok: false }
+          if (!bufEqual(saved.nonceA, nonceA) || !bufEqual(saved.nonceB, nonceB))
+            return { ok: false }
+          const expected = computeAccountAuthMac(authKey, {
+            role: 'init',
+            initiatorPub: conn.remotePublicKey,
+            responderPub: ctx.net.swarm.keyPair.publicKey,
+            nonceA,
+            nonceB
+          })
+          if (!bufEqual(expected, mac)) return { ok: false }
+          attachReplicatedConn(conn)
+          return { ok: true }
+        }
+      }
+    })
+  }
+
+  async function initiateAuthOnConn(conn, force = false) {
+    const rawAuthKey = authKeyForSession()
+    const { accountStore } = getSession()
+    if (
+      !rawAuthKey ||
+      !accountStore ||
+      conn.destroyed ||
+      authPeers.has(conn) ||
+      !conn.remotePublicKey
+    )
+      return
+    const authKey = b4a.from(rawAuthKey)
+    const localPub = ctx.net.swarm.keyPair.publicKey
+    const remotePub = conn.remotePublicKey
+    if (!force && b4a.compare(localPub, remotePub) <= 0) {
+      b4a.fill(authKey, 0)
+      return
+    }
+    let ctrl = null
+    try {
+      ctrl = await openChannel(
+        conn,
+        {
+          spec: ACCOUNT_AUTH,
+          label: 'AccountAuth',
+          refused: 'AccountAuth refused',
+          duplicate: 'AccountAuth already open',
+          timedOut: 'AccountAuth open timed out'
+        },
+        5_000
+      )
+      const nonceA = randomBytes(32)
+      const res = await ctrl.call('hello', { nonce: nonceA }, 5_000)
+      const expectedResp = computeAccountAuthMac(authKey, {
+        role: 'resp',
+        initiatorPub: localPub,
+        responderPub: remotePub,
+        nonceA,
+        nonceB: res.nonce
+      })
+      if (!bufEqual(expectedResp, res.mac)) {
+        ctrl.close()
+        return
+      }
+      const macA = computeAccountAuthMac(authKey, {
+        role: 'init',
+        initiatorPub: localPub,
+        responderPub: remotePub,
+        nonceA,
+        nonceB: res.nonce
+      })
+      const ack = await ctrl.call('confirm', { nonceA, nonceB: res.nonce, mac: macA }, 5_000)
+      if (ack?.ok) attachReplicatedConn(conn)
+      // ast-grep-ignore: js-no-empty-catch -- non-owner peers refuse or time out account auth
+    } catch {
+    } finally {
+      b4a.fill(authKey, 0)
+      ctrl?.close()
+    }
+  }
+
+  function onPeerConnection(conn) {
+    if (!getSession().accountStore) return
+    serveAuthOnConn(conn)
+    initiateAuthOnConn(conn).catch(() => {})
+  }
+
+  return { authPeers, serveAuthOnConn, initiateAuthOnConn, onPeerConnection }
+}

@@ -200,6 +200,7 @@ function attachNode(next, owner) {
   node.swarm.on('update', update)
   node.onAccountChange?.(() => send({ event: 'account' }))
   node.onPairChange?.((pair) => send({ event: 'pair', pair }))
+  node.onPairEvent?.((pairEvent) => send({ event: 'pairEvent', pairEvent }))
   if (suspended) node.suspend().catch(fatal)
 }
 
@@ -239,7 +240,8 @@ async function openReceiverNode(receiverOpts = null) {
     settings = null,
     normalizedSettings = null,
     vaultKey = null,
-    masterSeed = null
+    masterSeed = null,
+    guest = false
   } = receiverOpts || {}
   let opts = null
   const cleanSettings = normalizedSettings || (settings ? normalizeAppSettings(settings) : null)
@@ -271,6 +273,7 @@ async function openReceiverNode(receiverOpts = null) {
       storage: peerDir,
       masterSeed: seed,
       vaultKey: vaultKey || null,
+      guest: Boolean(guest),
       onchange: update,
       worklet: true,
       streamServer: !isHrpcClient(),
@@ -346,7 +349,8 @@ const methods = {
     settings,
     vaultKey = null,
     masterSeed = null,
-    useReceiverKey = false
+    useReceiverKey = false,
+    guest = false
   }) =>
     serial(async () => {
       const nextSettings = normalizeAppSettings(settings)
@@ -370,6 +374,7 @@ const methods = {
           vaultKey: vaultKey || carryVaultKey || null,
           bestEffortVaultKey: Boolean(!vaultKey && carryVaultKey),
           join: opts.join,
+          guest: Boolean(guest),
           sources: opts.sources,
           relayThrough: opts.relayThrough,
           bootstrap: opts.bootstrap,
@@ -463,7 +468,8 @@ const methods = {
     openAuth = false,
     settings = null,
     vaultKey = null,
-    masterSeed = null
+    masterSeed = null,
+    guest = false
   } = {}) =>
     serial(async () => {
       if (!castStorage) throw new Error('The app must send init with its cast storage first')
@@ -481,14 +487,12 @@ const methods = {
       if (nextPeer) castPeerStorage = nextPeer
       const c = await ensureCast()
       // Already inside serial: open the node here, so the controller's ensureNode (which queues) is never needed.
-      await openReceiverNode({ settings, normalizedSettings, vaultKey, masterSeed })
+      await openReceiverNode({ settings, normalizedSettings, vaultKey, masterSeed, guest })
       const info = await c.startLocalReceiver({
         name,
         openAuth,
         peerStorage: castPeerStorage,
-        onCommand: async (command) => {
-          send({ event: 'receiverCommand', command })
-        }
+        onCommand: async (command) => send({ event: 'receiverCommand', command })
       })
       return { ...info, apiUrl }
     })
@@ -507,26 +511,18 @@ const suspendState = new Suspendify({
   suspend: async () => {
     suspended = true
     await serialLan(moveLan).catch(() => {})
-    await serial(async () => {
-      await node?.suspend()
-    })
+    await serial(() => node?.suspend())
   },
   resume: async () => {
     suspended = false
-    await serial(async () => {
-      await node?.resume()
-    })
+    await serial(() => node?.resume())
     serialLan(moveLan).catch(fatal)
   }
 })
 // Start suspending immediately so swarm + RocksDB flock close well inside Bare's linger deadline;
 // Suspendify still serializes rapid suspend/resume transitions cleanly.
-Bare.on('suspend', () => {
-  suspendState.suspend(0).catch(fatal)
-})
-Bare.on('resume', () => {
-  suspendState.resume().catch(fatal)
-})
+Bare.on('suspend', () => suspendState.suspend(0).catch(fatal))
+Bare.on('resume', () => suspendState.resume().catch(fatal))
 
 function start({ ipc: channel }, ready) {
   bridge = createProtocolBridge(channel, {

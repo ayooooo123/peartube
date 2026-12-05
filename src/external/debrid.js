@@ -163,6 +163,8 @@ function torBoxClient(cfg, opts) {
 
 function allDebridClient(cfg, opts) {
   const base = (cfg.baseUrl || 'https://api.alldebrid.com/v4').replace(/\/+$/, '')
+  // Neutral app identifier AllDebrid requires on every call; does not name the client.
+  const agent = 'MediaMetadataLookup'
   const req = (path, init = {}) =>
     httpJson(`${base}${path}`, {
       ...init,
@@ -173,7 +175,7 @@ function allDebridClient(cfg, opts) {
 
   return {
     async testAccount() {
-      const res = await req('/user?agent=PearTube')
+      const res = await req(`/user?agent=${agent}`)
       if (res.status !== 200 || res.data?.status !== 'success')
         throw new Error(res.data?.error?.message || `AllDebrid HTTP ${res.status}`)
       return { ok: true, detail: res.data.data?.user?.username || 'AllDebrid ready' }
@@ -184,12 +186,12 @@ function allDebridClient(cfg, opts) {
     async resolveMagnet(magnet, sel = {}) {
       const up = await req('/magnet/upload', {
         method: 'POST',
-        body: new URLSearchParams({ agent: 'PearTube', 'magnets[]': magnet })
+        body: new URLSearchParams({ agent, 'magnets[]': magnet })
       })
       const m = up.data?.data?.magnets?.[0]
       if (!m || m.error)
         throw new Error(m?.error?.message || `AllDebrid upload failed (${up.status})`)
-      const st = await req(`/magnet/status?agent=PearTube&id=${encodeURIComponent(String(m.id))}`)
+      const st = await req(`/magnet/status?agent=${agent}&id=${encodeURIComponent(String(m.id))}`)
       const mag = Array.isArray(st.data?.data?.magnets)
         ? st.data.data.magnets[0]
         : st.data?.data?.magnets
@@ -206,7 +208,7 @@ function allDebridClient(cfg, opts) {
       if (!picked?.link) throw new Error('AllDebrid returned no playable file link')
       const un = await req('/link/unlock', {
         method: 'POST',
-        body: new URLSearchParams({ agent: 'PearTube', link: picked.link })
+        body: new URLSearchParams({ agent, link: picked.link })
       })
       const url = un.data?.data?.link
       if (!url) throw new Error(un.data?.error?.message || 'AllDebrid unlock failed')

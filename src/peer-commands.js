@@ -167,9 +167,10 @@ function buildHandlers(getState, { ensureHttpBridge = null } = {}) {
       requireFeature(S().external, 'External streaming').testTarget(params),
     'external.search': async (params = {}) =>
       requireFeature(S().external, 'External streaming').searchStreams(params),
-    'external.resolve': async ({ candidateId } = {}) => {
+    'external.resolve': async ({ candidateId, avoidProvider = '' } = {}) => {
       const res = await requireFeature(S().external, 'External streaming').resolveCandidate(
-        candidateId
+        candidateId,
+        { avoidProvider }
       )
       if (ensureHttpBridge && hasProxyStreamPath(res)) {
         const bridge = await ensureHttpBridge({ bindAll: false, needBlobServer: false })
@@ -221,9 +222,9 @@ function buildHandlers(getState, { ensureHttpBridge = null } = {}) {
       await st.onMetaSourcesChanged?.(meta.listSources())
       return { removed: true, sources: meta.listSources() }
     },
-    'meta.search': async ({ kind = '', q = '', limit = 20 } = {}) => {
+    'meta.search': async ({ kind = '', type = '', q = '', limit = 20 } = {}) => {
       const meta = requireFeature(S().node?.meta, 'Metadata')
-      const raw = meta.searchIndex ? await meta.searchIndex(kind, q, { limit }) : []
+      const raw = meta.searchIndex ? await meta.searchIndex(kind || type, q, { limit }) : []
       const list = Array.isArray(raw) ? raw : raw?.hits || []
       return {
         hits: list.map((h) => ({

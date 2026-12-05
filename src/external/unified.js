@@ -9,16 +9,19 @@ const HEX40 = /^[0-9a-f]{40}$/
 const ZERO_HASH = '0'.repeat(40)
 const TRACKER_SCHEMES = new Set(['http:', 'https:', 'udp:'])
 const IMDB_QUERY = /^(?:imdb:)?(tt\d{5,10})(?::s(\d{1,2})e(\d{1,3})|:(\d{1,2}):(\d{1,3}))?$/i
-const ACCENT_BASE = /[A-Za-z\u00C0-\u024F\u1E00-\u1EFF\u2C60-\u2C7F\uA720-\uA7FF\u0370-\u03FF\u1F00-\u1FFF]/
+const ACCENT_BASE =
+  /[A-Za-z\u00C0-\u024F\u1E00-\u1EFF\u2C60-\u2C7F\uA720-\uA7FF\u0370-\u03FF\u1F00-\u1FFF]/
 
-function foldText (s) {
-  return String(s || '').toLowerCase().normalize('NFKD')
-    .replace(/(.)[\u0300-\u036F]+/g, (all, base) => ACCENT_BASE.test(base) ? base : all)
+function foldText(s) {
+  return String(s || '')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/(.)[\u0300-\u036F]+/g, (all, base) => (ACCENT_BASE.test(base) ? base : all))
     .replace(/ı/g, 'i')
     .replace(/ς/g, 'σ')
 }
 
-export function clipUtf8 (s, maxBytes) {
+export function clipUtf8(s, maxBytes) {
   const text = String(s || '')
   if (b4a.byteLength(text) <= maxBytes) return text
   let out = ''
@@ -32,8 +35,10 @@ export function clipUtf8 (s, maxBytes) {
   return out
 }
 
-export function normalizeSearchRequest (req = {}) {
-  const rawType = String(req.type || req.mediaType || '').trim().toLowerCase()
+export function normalizeSearchRequest(req = {}) {
+  const rawType = String(req.type || req.mediaType || '')
+    .trim()
+    .toLowerCase()
   let explicitType = ''
   if (rawType === 'series' || rawType === 'show' || rawType === 'tv') explicitType = 'series'
   else if (rawType === 'movie') explicitType = 'movie'
@@ -46,19 +51,19 @@ export function normalizeSearchRequest (req = {}) {
   return { req: out, explicitType, queryText }
 }
 
-export function wordsForMagnet (q) {
+export function wordsForMagnet(q) {
   return foldText(q)
     .slice(0, 120)
     .split(/[^a-z0-9\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF]+/i)
-    .filter(w => w.length >= 2)
+    .filter((w) => w.length >= 2)
     .slice(0, 8)
 }
 
-export function hasMagnetQuery (parsed, queryText) {
+export function hasMagnetQuery(parsed, queryText) {
   return Boolean(parsed?.imdbId) || wordsForMagnet(queryText).length > 0
 }
 
-export function sanitizeTrackerUrl (raw) {
+export function sanitizeTrackerUrl(raw) {
   if (typeof raw !== 'string') return ''
   const s = raw.replace(/^tracker:/i, '').trim()
   if (!s || /\s/.test(s) || b4a.byteLength(s) > 256) return ''
@@ -74,7 +79,7 @@ export function sanitizeTrackerUrl (raw) {
   }
 }
 
-function collectCleanTrackers (candidate) {
+function collectCleanTrackers(candidate) {
   const rawList = [...(Array.isArray(candidate.trackers) ? candidate.trackers : [])]
   if (typeof candidate.magnet === 'string' && candidate.magnet.startsWith('magnet:?')) {
     try {
@@ -97,7 +102,7 @@ function collectCleanTrackers (candidate) {
   return clean
 }
 
-export function buildPublishRecords (candidates, parsed, req = {}) {
+export function buildPublishRecords(candidates, parsed, req = {}) {
   const records = []
   const reqTitle = String(req.title || '').trim()
   for (const c of candidates || []) {
@@ -107,10 +112,12 @@ export function buildPublishRecords (candidates, parsed, req = {}) {
     const releaseRaw = String(c.filename || c.releaseName || c.title || '').trim()
     const titleRaw = reqTitle || String(c.displayTitle || c.title || releaseRaw).trim()
     if (!titleRaw && !releaseRaw) continue
-    const fileIdx = Number.isInteger(c.fileIdx) && c.fileIdx >= 0 && c.fileIdx <= 4095 ? c.fileIdx : -1
+    const fileIdx =
+      Number.isInteger(c.fileIdx) && c.fileIdx >= 0 && c.fileIdx <= 4095 ? c.fileIdx : -1
     let mediaType = ''
     if (parsed?.imdbId) mediaType = parsed.type === 'series' ? 'series' : 'movie'
-    const quality = c.parsed?.resolution || c.quality || parseRelease(releaseRaw || titleRaw).resolution || ''
+    const quality =
+      c.parsed?.resolution || c.quality || parseRelease(releaseRaw || titleRaw).resolution || ''
     records.push({
       infoHash,
       fileIdx,
@@ -129,12 +136,12 @@ export function buildPublishRecords (candidates, parsed, req = {}) {
   return records
 }
 
-function normalizeFileIdx (val) {
+function normalizeFileIdx(val) {
   if (val === -1) return null
   return Number.isInteger(val) ? val : null
 }
 
-function candidateDedupeKey (item) {
+function candidateDedupeKey(item) {
   const hash = extractInfoHash(item.infoHash) || extractInfoHash(item.magnet)
   if (hash) {
     const idx = normalizeFileIdx(item.fileIdx)
@@ -144,14 +151,14 @@ function candidateDedupeKey (item) {
   return `url:${item.directUrl || item.id}`
 }
 
-function providerTypeOf (item) {
+function providerTypeOf(item) {
   if (item.providerType) return item.providerType
   if (item.kind === 'nzb') return 'usenet'
   if (item.kind === 'direct') return 'direct'
   return 'torrent'
 }
 
-function normalizeP2pHit (hit) {
+function normalizeP2pHit(hit) {
   const title = clipUtf8(hit.title || hit.displayTitle || hit.releaseName || '', 240)
   return {
     ...hit,
@@ -162,11 +169,12 @@ function normalizeP2pHit (hit) {
     playable: true,
     relays: Number(hit.relays) || 0,
     trackers: collectCleanTrackers(hit),
-    indexers: Array.isArray(hit.indexers) && hit.indexers.length ? [...hit.indexers] : ['PearTube P2P']
+    indexers:
+      Array.isArray(hit.indexers) && hit.indexers.length ? [...hit.indexers] : ['PearTube P2P']
   }
 }
 
-function normalizeExternalHit (hit) {
+function normalizeExternalHit(hit) {
   return {
     ...hit,
     fileIdx: normalizeFileIdx(hit.fileIdx),
@@ -179,7 +187,7 @@ function normalizeExternalHit (hit) {
   }
 }
 
-function mergeTwoCandidates (prev, next) {
+function mergeTwoCandidates(prev, next) {
   const indexers = [...prev.indexers]
   for (const ix of next.indexers || []) {
     if (ix && !indexers.includes(ix)) indexers.push(ix)
@@ -192,9 +200,10 @@ function mergeTwoCandidates (prev, next) {
   for (const cp of next.cachedProviders || []) {
     if (cp && !cachedProviders.includes(cp)) cachedProviders.push(cp)
   }
-  const sourceKind = prev.sourceKind === 'external-indexer' || next.sourceKind === 'external-indexer'
-    ? 'external-indexer'
-    : 'p2p-magnet'
+  const sourceKind =
+    prev.sourceKind === 'external-indexer' || next.sourceKind === 'external-indexer'
+      ? 'external-indexer'
+      : 'p2p-magnet'
   return {
     ...prev,
     fileIdx: normalizeFileIdx(prev.fileIdx ?? next.fileIdx),
@@ -218,7 +227,7 @@ function mergeTwoCandidates (prev, next) {
   }
 }
 
-export function mergeCandidateSources (p2pHits = [], externalHits = []) {
+export function mergeCandidateSources(p2pHits = [], externalHits = []) {
   const map = new Map()
   for (const hit of externalHits) {
     const norm = normalizeExternalHit(hit)
@@ -235,7 +244,7 @@ export function mergeCandidateSources (p2pHits = [], externalHits = []) {
   return [...map.values()]
 }
 
-export function sanitizePublicCandidate (candidate) {
+export function sanitizePublicCandidate(candidate) {
   const { magnet, magnetUrl, directUrl, torrentUrl, nzbUrl, headers, ...pub } = candidate
   void magnet
   void magnetUrl
@@ -254,13 +263,13 @@ export function sanitizePublicCandidate (candidate) {
   }
 }
 
-export function formatPearTubeHits (library = [], global = []) {
-  const lib = library.map(e => ({ ...e, sourceKind: 'peartube-library' }))
-  const glob = global.map(e => ({ ...e, sourceKind: 'peartube-global' }))
+export function formatPearTubeHits(library = [], global = []) {
+  const lib = library.map((e) => ({ ...e, sourceKind: 'peartube-library' }))
+  const glob = global.map((e) => ({ ...e, sourceKind: 'peartube-global' }))
   return [...lib, ...glob]
 }
 
-export function formatSearchResponse ({
+export function formatSearchResponse({
   parsed,
   query,
   library = [],
@@ -272,7 +281,7 @@ export function formatSearchResponse ({
   homeRelayConfigured = false
 }) {
   const warnings = (errors || [])
-    .map(e => e?.error ? `${e.indexer || 'Indexer'}: ${e.error}` : String(e || ''))
+    .map((e) => (e?.error ? `${e.indexer || 'Indexer'}: ${e.error}` : String(e || '')))
     .filter(Boolean)
   return {
     id: parsed.id,
@@ -295,7 +304,7 @@ export function formatSearchResponse ({
   }
 }
 
-export function formatPlayResponse (res) {
+export function formatPlayResponse(res) {
   if (!res || typeof res !== 'object') return res
   if (res.mode === 'peartube') {
     return {
@@ -312,73 +321,126 @@ export function formatPlayResponse (res) {
   }
 }
 
-export async function searchPearTube (node, parsed, queryText) {
+export async function searchPearTube(node, parsed, queryText) {
   if (!node) return { library: [], global: [] }
   const library = parsed.id ? await node.search(parsed.id).catch(() => []) : []
   let global = []
   if (!node.privateRouting && (parsed.id || queryText)) {
-    const gRes = await node.searchGlobal({ id: parsed.id || null, query: queryText || '' }).catch(() => null)
+    const gRes = await node
+      .searchGlobal({ id: parsed.id || null, query: queryText || '' })
+      .catch(() => null)
     if (Array.isArray(gRes?.hits)) global = gRes.hits
     else if (Array.isArray(gRes)) global = gRes
   }
   return { library, global }
 }
 
-export async function executeUnifiedSearch ({
+function withTimeout(promise, ms, fallback) {
+  let timer = null
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms)
+      timer.unref?.()
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
+export async function executeUnifiedSearch({
   rawReq = {},
   includePearTube = true,
   node,
   cfg,
-  allowPrivateUrls = false
+  allowPrivateUrls = false,
+  getCachedCandidatesForId = null
 }) {
   const { req, explicitType, queryText } = normalizeSearchRequest(rawReq)
   const parsed = parseCanonicalId(req)
   const priv = Boolean(node?.privateRouting)
   const canAskExternal = !(priv && !cfg.allowExternalOverClearnet)
-  const canUseP2p = !priv && !rawReq._skipP2pMagnets && cfg.shareMagnetIndex !== false && typeof node?.searchMagnets === 'function'
-  const hasIndexers = canAskExternal && cfg.indexers.some(i => i.enabled)
+  const canUseP2p =
+    !priv &&
+    !rawReq._skipP2pMagnets &&
+    cfg.shareMagnetIndex !== false &&
+    typeof node?.searchMagnets === 'function'
+  const hasIndexers = canAskExternal && cfg.indexers.some((i) => i.enabled)
 
   const [pt, p2pHits, ixRes] = await Promise.all([
-    includePearTube ? searchPearTube(node, parsed, queryText) : Promise.resolve({ library: [], global: [] }),
+    includePearTube
+      ? withTimeout(searchPearTube(node, parsed, queryText), 4_000, { library: [], global: [] })
+      : Promise.resolve({ library: [], global: [] }),
     canUseP2p && hasMagnetQuery(parsed, queryText)
-      ? node.searchMagnets({
-          query: queryText,
-          title: req.title || '',
-          id: parsed.id || null,
-          imdbId: parsed.imdbId,
-          mediaType: explicitType || (parsed.season !== null ? 'series' : ''),
-          season: parsed.season ?? 0,
-          episode: parsed.episode ?? 0
-        }).catch(() => [])
+      ? withTimeout(
+          node
+            .searchMagnets({
+              query: queryText,
+              title: req.title || '',
+              id: parsed.id || null,
+              imdbId: parsed.imdbId,
+              mediaType: explicitType || (parsed.season !== null ? 'series' : ''),
+              season: parsed.season ?? 0,
+              episode: parsed.episode ?? 0
+            })
+            .catch(() => []),
+          4_000,
+          []
+        )
       : Promise.resolve([]),
     hasIndexers
-      ? searchIndexers(cfg.indexers, {
-          imdbId: parsed.imdbId,
-          type: parsed.type,
-          title: req.title || '',
-          query: queryText,
-          year: req.year || null,
-          season: parsed.season,
-          episode: parsed.episode
-        }, { timeoutMs: 8_000, allowPrivate: allowPrivateUrls })
+      ? searchIndexers(
+          cfg.indexers,
+          {
+            imdbId: parsed.imdbId,
+            type: parsed.type,
+            title: req.title || '',
+            query: queryText,
+            year: req.year || null,
+            season: parsed.season,
+            episode: parsed.episode
+          },
+          { timeoutMs: 12_000, allowPrivate: allowPrivateUrls }
+        )
       : Promise.resolve({ candidates: [], errors: [] })
   ])
 
-  const merged = mergeCandidateSources(p2pHits, ixRes.candidates)
-  const withCache = canAskExternal && merged.length
-    ? await checkDebridCache(cfg.debrid, merged, { timeoutMs: 4_000, allowPrivate: allowPrivateUrls })
-    : merged
+  let extCandidates = ixRes.candidates
+  if (
+    !extCandidates.length &&
+    ixRes.errors.length &&
+    parsed.id &&
+    typeof getCachedCandidatesForId === 'function'
+  ) {
+    const fallback = getCachedCandidatesForId(parsed.id)
+    if (fallback.length) extCandidates = fallback
+  }
+
+  const merged = mergeCandidateSources(p2pHits, extCandidates)
+  const withCache =
+    canAskExternal && merged.length
+      ? await checkDebridCache(cfg.debrid, merged, {
+          timeoutMs: 4_000,
+          allowPrivate: allowPrivateUrls
+        })
+      : merged
   const ranked = rankCandidates(withCache, cfg.ranking)
   const meta = { ...parsed, title: req.title || queryText, year: req.year || null }
 
   if (!priv && cfg.shareMagnetIndex !== false && typeof node?.publishMagnets === 'function') {
     const toPublish = buildPublishRecords(
-      ranked.filter(c => c.sourceKind === 'external-indexer' && !c.rejected),
+      ranked.filter((c) => c.sourceKind === 'external-indexer' && !c.rejected),
       parsed,
       req
     )
     if (toPublish.length) {
-      await node.publishMagnets(toPublish, { strict: false }).catch(err => { void err })
+      await withTimeout(
+        node.publishMagnets(toPublish, { strict: false }).catch((err) => {
+          void err
+        }),
+        2_000,
+        null
+      )
     }
   }
 
@@ -391,11 +453,10 @@ export async function executeUnifiedSearch ({
       library: pt.library,
       global: pt.global,
       p2pCount: p2pHits.length,
-      externalCount: ixRes.candidates.length,
+      externalCount: extCandidates.length,
       candidates: ranked,
       errors: ixRes.errors,
       homeRelayConfigured: Boolean(cfg.homeRelay.enabled && cfg.homeRelay.url)
     })
   }
 }
-

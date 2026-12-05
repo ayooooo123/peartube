@@ -15,31 +15,41 @@ const MAX_TXT_BYTES = 900
 const SOCKET_BUFS = [8388608, 4194304, 2097152]
 
 // Stretches UDX kernel socket buffers wide so 512 KiB LAN bursts never gag on Android's 208 KiB rmem_default.
-export function tuneUdxSocket (sock) {
+export function tuneUdxSocket(sock) {
   if (!sock || sock._peartubeTuned || sock.closing) return
   sock._peartubeTuned = true
   for (const sz of SOCKET_BUFS) {
-    try { sock.setRecvBufferSize?.(sz); break } catch {}
+    try {
+      sock.setRecvBufferSize?.(sz)
+      break
+    } catch (err) {
+      void err
+    }
   }
   for (const sz of SOCKET_BUFS) {
-    try { sock.setSendBufferSize?.(sz); break } catch {}
+    try {
+      sock.setSendBufferSize?.(sz)
+      break
+    } catch (err) {
+      void err
+    }
   }
 }
 
-function toBase64Url (buf) {
+function toBase64Url(buf) {
   return b4a.toString(buf, 'base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
-function topicToken (topic) {
+function topicToken(topic) {
   return toBase64Url(createHash('sha256').update(TOPIC_PREFIX).update(topic).digest())
 }
 
-function txtStr (v) {
+function txtStr(v) {
   if (b4a.isBuffer(v)) return b4a.toString(v)
   return typeof v === 'string' || typeof v === 'number' ? String(v) : ''
 }
 
-function buildTxt (peerKeyHex, port, tokens) {
+function buildTxt(peerKeyHex, port, tokens) {
   const txt = { v: '1', peerKey: peerKeyHex, port: String(port), tc: String(tokens.length) }
   for (let i = 0; i < tokens.length; i += TOPICS_PER_TXT) {
     txt[`t${i / TOPICS_PER_TXT}`] = tokens.slice(i, i + TOPICS_PER_TXT).join(',')
@@ -47,7 +57,7 @@ function buildTxt (peerKeyHex, port, tokens) {
   return txt
 }
 
-function encodedTxtBytes (txt) {
+function encodedTxtBytes(txt) {
   let sum = 0
   for (const [k, v] of Object.entries(txt)) sum += b4a.byteLength(k) + b4a.byteLength(String(v)) + 2
   return sum
@@ -58,7 +68,7 @@ function encodedTxtBytes (txt) {
 // run) can still be answered for by a cache or a reflector, so no advertisement ever reuses one.
 export const adNonce = () => Math.random().toString(36).slice(2, 5).padEnd(3, '0')
 
-function createRecords (peerKeyHex, port, tokens, nonce = adNonce()) {
+function createRecords(peerKeyHex, port, tokens, nonce = adNonce()) {
   const sorted = tokens.slice().sort()
   const shards = []
   if (sorted.length === 0) {
@@ -67,7 +77,10 @@ function createRecords (peerKeyHex, port, tokens, nonce = adNonce()) {
     let cur = []
     for (const tok of sorted) {
       const next = [...cur, tok]
-      if (next.length > MAX_SHARD_TOPICS || encodedTxtBytes(buildTxt(peerKeyHex, port, next)) > MAX_TXT_BYTES) {
+      if (
+        next.length > MAX_SHARD_TOPICS ||
+        encodedTxtBytes(buildTxt(peerKeyHex, port, next)) > MAX_TXT_BYTES
+      ) {
         shards.push(cur)
         cur = [tok]
       } else {
@@ -88,7 +101,7 @@ function createRecords (peerKeyHex, port, tokens, nonce = adNonce()) {
   }))
 }
 
-function parseRecord (service) {
+function parseRecord(service) {
   const txt = service?.txt
   if (!txt || txtStr(txt.v) !== '1') return null
   const peerKeyHex = txtStr(txt.peerKey).toLowerCase()
@@ -103,7 +116,7 @@ function parseRecord (service) {
     if (!chunk) return null
     tokens.push(...chunk.split(','))
   }
-  if (tokens.length !== tc || tokens.some(t => !/^[A-Za-z0-9_-]{43}$/.test(t))) return null
+  if (tokens.length !== tc || tokens.some((t) => !/^[A-Za-z0-9_-]{43}$/.test(t))) return null
   let generation = null
   let shard = 0
   let totalShards = 1
@@ -116,12 +129,20 @@ function parseRecord (service) {
       totalShards = Math.max(1, Number(m[3]) || 1)
     }
   }
-  return { peerKeyHex, peerKey: b4a.from(peerKeyHex, 'hex'), port, tokens, generation, shard, totalShards }
+  return {
+    peerKeyHex,
+    peerKey: b4a.from(peerKeyHex, 'hex'),
+    port,
+    tokens,
+    generation,
+    shard,
+    totalShards
+  }
 }
 
-function serviceIPv4 (service) {
+function serviceIPv4(service) {
   if (Array.isArray(service?.addresses)) {
-    const addr = service.addresses.find(a => typeof a === 'string' && isIPv4(a))
+    const addr = service.addresses.find((a) => typeof a === 'string' && isIPv4(a))
     if (addr) return addr
   }
   const ref = service?.referer?.address
@@ -130,7 +151,10 @@ function serviceIPv4 (service) {
 
 // Refcounted bonjour-service wrapper so overlapping rebrowses share one open multicast socket.
 export class BonjourAdapter {
-  constructor ({ bonjour = null, createBonjour = onError => new Bonjour(undefined, onError) } = {}) {
+  constructor({
+    bonjour = null,
+    createBonjour = (onError) => new Bonjour(undefined, onError)
+  } = {}) {
     this._bonjour = bonjour
     this._owns = !bonjour
     this._create = createBonjour
@@ -138,7 +162,7 @@ export class BonjourAdapter {
     this._errors = new Map()
   }
 
-  advertise (record, handlers = {}) {
+  advertise(record, handlers = {}) {
     const bonjour = this._acquire(handlers.onError)
     let svc
     try {
@@ -153,7 +177,7 @@ export class BonjourAdapter {
         if (stopped) return
         stopped = true
         try {
-          await new Promise(resolve => svc.stop(resolve))
+          await new Promise((resolve) => svc.stop(resolve))
         } finally {
           this._release(handlers.onError)
         }
@@ -161,7 +185,7 @@ export class BonjourAdapter {
     }
   }
 
-  browse (query, handlers = {}) {
+  browse(query, handlers = {}) {
     const bonjour = this._acquire(handlers.onError)
     let browser
     try {
@@ -187,18 +211,19 @@ export class BonjourAdapter {
     }
   }
 
-  _acquire (onError) {
-    if (typeof onError === 'function') this._errors.set(onError, (this._errors.get(onError) || 0) + 1)
+  _acquire(onError) {
+    if (typeof onError === 'function')
+      this._errors.set(onError, (this._errors.get(onError) || 0) + 1)
     this._refs++
     if (!this._bonjour) {
-      this._bonjour = this._create(err => {
+      this._bonjour = this._create((err) => {
         for (const fn of this._errors.keys()) fn(err)
       })
     }
     return this._bonjour
   }
 
-  _release (onError) {
+  _release(onError) {
     if (typeof onError === 'function') {
       const n = this._errors.get(onError) || 0
       if (n <= 1) this._errors.delete(onError)
@@ -213,8 +238,8 @@ export class BonjourAdapter {
 }
 
 // Picks the first private IPv4 on Wi-Fi (wlan*), else Ethernet (en*/eth*), ignoring VPN/cellular tunnels.
-export function lanAddress (interfaces) {
-  const names = Object.keys(interfaces).filter(name => /^(wl|en|eth)/.test(name))
+export function lanAddress(interfaces) {
+  const names = Object.keys(interfaces).filter((name) => /^(wl|en|eth)/.test(name))
   for (const name of names.sort((a, b) => b.startsWith('wl') - a.startsWith('wl'))) {
     for (const { family, address, internal } of interfaces[name]) {
       if ((family === 'IPv4' || family === 4) && !internal && PRIVATE.test(address)) return address
@@ -223,33 +248,54 @@ export function lanAddress (interfaces) {
   return null
 }
 
+const STEADY_REBROWSE_MS = 60_000
+const FAST_REBROWSE_ROUNDS = 3
+const MAX_DIAL_BACKOFF_MS = 60_000
+
 // Stamps our real LAN address into TXT `h` so peers dial us directly instead of an mDNS reflector,
 // and restarts browse every `rebrowse` ms while keeping the shared multicast socket open.
-export function selfAddressAdapter (host, inner = new BonjourAdapter(), { rebrowse = 10_000 } = {}) {
+export function selfAddressAdapter(host, inner = new BonjourAdapter(), { rebrowse = 10_000 } = {}) {
   return {
-    advertise (record, handlers) {
+    advertise(record, handlers) {
       return inner.advertise({ ...record, txt: { ...record.txt, h: host } }, handlers)
     },
-    browse (query, handlers) {
-      const onService = service => {
+    browse(query, handlers) {
+      const onService = (service) => {
         const h = txtStr(service?.txt?.h)
         handlers.onService(isIPv4(h) ? { ...service, referer: null, addresses: [h] } : service)
       }
       const wrapped = { ...handlers, onService }
       let current = inner.browse(query, wrapped)
-      const timer = setInterval(async () => {
-        try {
-          const previous = current
-          current = inner.browse(query, wrapped)
-          await (await previous).stop()
-        } catch (err) {
-          handlers.onError?.(err)
-        }
-      }, rebrowse)
-      timer.unref?.()
+      let stopped = false
+      let rounds = 0
+      let timer = null
+      const schedule = () => {
+        if (stopped) return
+        rounds++
+        const delay =
+          rebrowse >= 5_000 && rounds > FAST_REBROWSE_ROUNDS
+            ? Math.max(rebrowse, STEADY_REBROWSE_MS)
+            : rebrowse
+        timer = setTimeout(async () => {
+          timer = null
+          if (stopped) return
+          try {
+            const previous = current
+            current = inner.browse(query, wrapped)
+            await (await previous).stop()
+          } catch (err) {
+            handlers.onError?.(err)
+          }
+          schedule()
+        }, delay)
+        timer.unref?.()
+      }
+      schedule()
       return {
-        async stop () {
-          clearInterval(timer)
+        async stop() {
+          stopped = true
+          if (timer) clearTimeout(timer)
+          timer = null
           await (await current).stop()
         }
       }
@@ -262,15 +308,24 @@ export function selfAddressAdapter (host, inner = new BonjourAdapter(), { rebrow
 // ~8% of the Pi receiver's JS thread went to mDNS while it streamed. BonjourAdapter refcounts its users, so the
 // socket still closes when the last one stops.
 const sharedBonjour = new Map()
-export function interfaceAdapter (host) {
-  const inner = sharedBonjour.get(host) ?? sharedBonjour.set(host, new BonjourAdapter({ createBonjour: onError => new Bonjour({ interface: host, bind: '0.0.0.0' }, onError) })).get(host)
+export function interfaceAdapter(host) {
+  const inner =
+    sharedBonjour.get(host) ??
+    sharedBonjour
+      .set(
+        host,
+        new BonjourAdapter({
+          createBonjour: (onError) => new Bonjour({ interface: host, bind: '0.0.0.0' }, onError)
+        })
+      )
+      .get(host)
   return selfAddressAdapter(host, inner)
 }
 
 // Zero-dependency LAN discovery directly over an isolated ephemeral HyperDHT + mDNS:
 // smaller public key dials first; if blocked one-way by a host firewall, the larger key dials after `dialAfter` ms.
 class LanDiscovery extends EventEmitter {
-  constructor ({ host, port = 0, keyPair, adapter, dialAfter = 3000 }) {
+  constructor({ host, port = 0, keyPair, adapter, dialAfter = 3000 }) {
     super()
     this.host = host
     this.port = port
@@ -281,7 +336,15 @@ class LanDiscovery extends EventEmitter {
     this.destroyed = false
     this.suspended = false
     this.connections = new Set()
-    this.dht = new HyperDHT({ host, port: port ? [port, port + 1] : [0, 0], bootstrap: [], ephemeral: false, firewalled: false, anyPort: !port, keyPair: this.keyPair })
+    this.dht = new HyperDHT({
+      host,
+      port: port ? [port, port + 1] : [0, 0],
+      bootstrap: [],
+      ephemeral: false,
+      firewalled: false,
+      anyPort: !port,
+      keyPair: this.keyPair
+    })
     this.server = null
     this._ready = false
     this._topics = new Map()
@@ -291,6 +354,7 @@ class LanDiscovery extends EventEmitter {
     this._directPeers = new Set()
     this._pending = new Map()
     this._timers = new Map()
+    this._retryAttempts = new Map()
     this._ads = []
     this._adSig = ''
     this._adQueue = Promise.resolve()
@@ -298,12 +362,12 @@ class LanDiscovery extends EventEmitter {
     this._opening = this._open()
   }
 
-  async _open () {
+  async _open() {
     await this.dht.fullyBootstrapped()
     if (this.destroyed) return
     tuneUdxSocket(this.dht.io?.serverSocket)
     tuneUdxSocket(this.dht.io?.clientSocket)
-    this.server = this.dht.createServer(conn => this._onIncoming(conn))
+    this.server = this.dht.createServer((conn) => this._onIncoming(conn))
     await this.server.listen(this.keyPair)
     if (this.destroyed) return
     const addr = this.dht.address() || this.dht.localAddress()
@@ -311,9 +375,9 @@ class LanDiscovery extends EventEmitter {
     this._browse = await this.adapter.browse(
       { type: SERVICE_TYPE, protocol: SERVICE_PROTOCOL },
       {
-        onService: s => this._onService(s),
-        onServiceDown: s => this._onServiceDown(s),
-        onError: err => this.emit('error', err)
+        onService: (s) => this._onService(s),
+        onServiceDown: (s) => this._onServiceDown(s),
+        onError: (err) => this.emit('error', err)
       }
     )
     if (this.destroyed) {
@@ -324,11 +388,11 @@ class LanDiscovery extends EventEmitter {
     await this._syncAds()
   }
 
-  ready () {
+  ready() {
     return this._opening
   }
 
-  join (topic) {
+  join(topic) {
     const buf = b4a.from(topic)
     const hex = b4a.toString(buf, 'hex')
     if (!this._topics.has(hex)) {
@@ -346,7 +410,7 @@ class LanDiscovery extends EventEmitter {
     return { topic: buf, destroy: () => this.leave(buf) }
   }
 
-  leave (topic) {
+  leave(topic) {
     const hex = b4a.toString(b4a.from(topic), 'hex')
     if (!this._topics.delete(hex)) return
     this._queueAds()
@@ -355,42 +419,48 @@ class LanDiscovery extends EventEmitter {
     }
   }
 
-  _queueAds () {
+  _queueAds() {
     if (!this._ready || this.destroyed) return
-    this._adQueue = this._adQueue.then(() => this._syncAds()).catch(err => this.emit('error', err))
+    this._adQueue = this._adQueue
+      .then(() => this._syncAds())
+      .catch((err) => this.emit('error', err))
   }
 
-  async _syncAds () {
+  async _syncAds() {
     if (!this._ready || this.destroyed || this.suspended) return
     const tokens = [...this._topics.values()]
     // The signature leaves out the name, so only a change of port or topics re-advertises (under a fresh name).
-    const sig = JSON.stringify([this.port, createRecords(this.peerKeyHex, this.port, tokens, '').map(r => r.txt)])
+    const sig = JSON.stringify([
+      this.port,
+      createRecords(this.peerKeyHex, this.port, tokens, '').map((r) => r.txt)
+    ])
     if (sig === this._adSig) return
     const records = createRecords(this.peerKeyHex, this.port, tokens)
     const prev = this._ads
     const next = []
     try {
-      for (const rec of records) next.push(await this.adapter.advertise(rec, { onError: err => this.emit('error', err) }))
+      for (const rec of records)
+        next.push(await this.adapter.advertise(rec, { onError: (err) => this.emit('error', err) }))
     } catch (err) {
-      await Promise.allSettled(next.map(h => h?.stop?.()))
+      await Promise.allSettled(next.map((h) => h?.stop?.()))
       throw err
     }
     if (this.destroyed) {
-      await Promise.allSettled(next.map(h => h?.stop?.()))
+      await Promise.allSettled(next.map((h) => h?.stop?.()))
       return
     }
     this._ads = next
     this._adSig = sig
-    await Promise.allSettled(prev.map(h => h?.stop?.()))
+    await Promise.allSettled(prev.map((h) => h?.stop?.()))
   }
 
-  _sharesTopic (tokens) {
+  _sharesTopic(tokens) {
     if (!tokens.length || !this._topics.size) return false
     const local = new Set(this._topics.values())
-    return tokens.some(t => local.has(t))
+    return tokens.some((t) => local.has(t))
   }
 
-  _sharedTopics (tokens) {
+  _sharedTopics(tokens) {
     if (!Array.isArray(tokens) || !tokens.length || !this._topics.size) return []
     const remote = new Set(tokens)
     const out = []
@@ -400,7 +470,7 @@ class LanDiscovery extends EventEmitter {
     return out
   }
 
-  _onService (service) {
+  _onService(service) {
     if (this.destroyed || this.suspended) return
     const rec = parseRecord(service)
     const host = serviceIPv4(service)
@@ -408,19 +478,28 @@ class LanDiscovery extends EventEmitter {
     const id = rec.peerKeyHex
     let state = this._peerShards.get(id)
     if (!state || state.generation !== rec.generation) {
-      const prevTokens = rec.totalShards > 1 ? (this._peers.get(id)?.tokens || []) : []
-      state = { generation: rec.generation, totalShards: rec.totalShards, shards: new Map(), prevTokens }
+      const prevTokens = rec.totalShards > 1 ? this._peers.get(id)?.tokens || [] : []
+      state = {
+        generation: rec.generation,
+        totalShards: rec.totalShards,
+        shards: new Map(),
+        prevTokens
+      }
       this._peerShards.set(id, state)
     }
     state.shards.set(rec.shard, rec.tokens)
     if (state.shards.size >= state.totalShards) state.prevTokens = []
     const tokens = [...new Set([...state.prevTokens, ...[...state.shards.values()].flat()])]
     const peer = { id, publicKey: rec.peerKey, host, port: rec.port, tokens }
+    const prev = this._peers.get(id)
+    if (!prev || prev.host !== peer.host || prev.port !== peer.port) {
+      this._retryAttempts.delete(id)
+    }
     this._peers.set(id, peer)
     this._consider(peer)
   }
 
-  _onServiceDown (service) {
+  _onServiceDown(service) {
     const rec = parseRecord(service)
     if (!rec || rec.peerKeyHex === this.peerKeyHex) return
     const id = rec.peerKeyHex
@@ -441,10 +520,11 @@ class LanDiscovery extends EventEmitter {
     }
     this._peerShards.delete(id)
     this._peers.delete(id)
+    this._retryAttempts.delete(id)
     this._clearPeerDial(id)
   }
 
-  _clearPeerDial (id) {
+  _clearPeerDial(id) {
     const timer = this._timers.get(id)
     if (timer) {
       clearTimeout(timer)
@@ -457,7 +537,7 @@ class LanDiscovery extends EventEmitter {
     }
   }
 
-  _consider (peer) {
+  _consider(peer) {
     if (this.destroyed || this.suspended) return
     if (!this._sharesTopic(peer.tokens)) {
       this._clearPeerDial(peer.id)
@@ -490,12 +570,17 @@ class LanDiscovery extends EventEmitter {
     }
   }
 
-  stats () {
-    return { peers: this._peers.size, connections: this.connections.size, topics: this._topics.size, direct: this._directPeers.size }
+  stats() {
+    return {
+      peers: this._peers.size,
+      connections: this.connections.size,
+      topics: this._topics.size,
+      direct: this._directPeers.size
+    }
   }
 
   // Mounts a known LAN peer straight by IP:port when Wi-Fi multicast gags on mDNS.
-  dialDirect (publicKey, host, port) {
+  dialDirect(publicKey, host, port) {
     if (this.destroyed || this.suspended || !isIPv4(String(host || '')) || !(port > 0)) return
     const pubBuf = typeof publicKey === 'string' ? b4a.from(publicKey, 'hex') : publicKey
     if (!pubBuf || pubBuf.byteLength !== 32) return
@@ -507,11 +592,15 @@ class LanDiscovery extends EventEmitter {
     this._dial({ id, publicKey: pubBuf, host, port: Number(port), tokens: [] })
   }
 
-  _dial (peer) {
+  _dial(peer) {
     // `connect` takes close DHT `nodes` to reach the peer (announce's `relayAddresses` is a different
     // thing, for nodes that forward to us). Passing both keeps older behaviour and adds the documented path.
     const address = { host: peer.host, port: peer.port }
-    const socket = this.dht.connect(peer.publicKey, { keyPair: this.keyPair, nodes: [address], relayAddresses: [address] })
+    const socket = this.dht.connect(peer.publicKey, {
+      keyPair: this.keyPair,
+      nodes: [address],
+      relayAddresses: [address]
+    })
     const entry = { socket, host: peer.host, port: peer.port }
     this._pending.set(peer.id, entry)
     socket.on('error', () => {})
@@ -529,7 +618,7 @@ class LanDiscovery extends EventEmitter {
     })
   }
 
-  _onIncoming (socket) {
+  _onIncoming(socket) {
     socket.on('error', () => {})
     const pub = socket.remotePublicKey
     if (this.destroyed || !pub) {
@@ -551,7 +640,7 @@ class LanDiscovery extends EventEmitter {
     this._acceptSocket(id, socket)
   }
 
-  _acceptSocket (id, socket) {
+  _acceptSocket(id, socket) {
     const timer = this._timers.get(id)
     if (timer) {
       clearTimeout(timer)
@@ -568,20 +657,34 @@ class LanDiscovery extends EventEmitter {
       return
     }
     tuneUdxSocket(socket.rawStream?.socket)
+    this._retryAttempts.delete(id)
     this._active.set(id, socket)
     this.connections.add(socket)
     socket.once('close', () => this._onSocketClosed(id, socket))
     const peer = this._peers.get(id)
-    this.emit('connection', socket, { publicKey: socket.remotePublicKey, lan: true, topics: this._sharedTopics(peer?.tokens) })
+    this.emit('connection', socket, {
+      publicKey: socket.remotePublicKey,
+      lan: true,
+      topics: this._sharedTopics(peer?.tokens)
+    })
   }
 
-  _onSocketClosed (id, socket) {
+  _onSocketClosed(id, socket) {
     this.connections.delete(socket)
-    if (this._active.get(id) === socket) this._active.delete(id)
+    const wasActive = this._active.get(id) === socket
+    if (wasActive) this._active.delete(id)
     if (this.destroyed || this.suspended) return
     const peer = this._peers.get(id)
     if (!peer || !this._sharesTopic(peer.tokens) || this._timers.has(id)) return
-    const wait = b4a.compare(this.keyPair.publicKey, peer.publicKey) < 0 ? 500 : this.dialAfter
+    let wait
+    if (wasActive) {
+      this._retryAttempts.delete(id)
+      wait = b4a.compare(this.keyPair.publicKey, peer.publicKey) < 0 ? 500 : this.dialAfter
+    } else {
+      const n = this._retryAttempts.get(id) || 0
+      this._retryAttempts.set(id, n + 1)
+      wait = Math.min(this.dialAfter * (1 << Math.min(n, 4)), MAX_DIAL_BACKOFF_MS)
+    }
     const t = setTimeout(() => {
       this._timers.delete(id)
       const latest = this._peers.get(id)
@@ -591,29 +694,37 @@ class LanDiscovery extends EventEmitter {
     this._timers.set(id, t)
   }
 
-  async destroy () {
+  async destroy() {
     if (this.destroyed) return
     this.destroyed = true
     for (const t of this._timers.values()) clearTimeout(t)
     this._timers.clear()
+    this._retryAttempts.clear()
     for (const p of this._pending.values()) p.socket.destroy()
     this._pending.clear()
     for (const s of this.connections) s.destroy()
     this.connections.clear()
     this._active.clear()
     await this._opening.catch(() => {})
-    await Promise.allSettled([
-      this._browse?.stop?.(),
-      ...this._ads.map(h => h?.stop?.())
-    ])
+    await Promise.allSettled([this._browse?.stop?.(), ...this._ads.map((h) => h?.stop?.())])
     this._ads = []
     await this.server?.close().catch(() => {})
     await this.dht.destroy({ force: true }).catch(() => {})
   }
 }
 
-export function createLan ({ host, port = 0, keyPair, adapter = selfAddressAdapter(host), dialAfter = 3000 }) {
+export function createLan({
+  host,
+  port = 0,
+  keyPair,
+  adapter = selfAddressAdapter(host),
+  dialAfter = 3000
+}) {
   const lan = new LanDiscovery({ host, port, keyPair, adapter, dialAfter })
-  lan.on('error', err => console.error(JSON.stringify({ msg: 'lan discovery error', error: err?.message || String(err) })))
+  lan.on('error', (err) =>
+    console.error(
+      JSON.stringify({ msg: 'lan discovery error', error: err?.message || String(err) })
+    )
+  )
   return lan
 }

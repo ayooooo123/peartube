@@ -15,19 +15,20 @@ const RANGE_CHUNK_BYTES = 512 * 1024
 // BareKit worklets on macOS/iOS (JSC/QuickJS) do not support dynamic `import()`, so
 // `worklet/worker.js` statically imports `peartube-torrent-bare` and registers it here at boot.
 let registeredTorrentAddon = null
-export function registerTorrentAddon (mod) {
+export function registerTorrentAddon(mod) {
   const resolved = mod?.createTorrentEngine ? mod : mod?.default
-  if (typeof resolved?.createTorrentEngine === 'function' && resolved.binding !== null) registeredTorrentAddon = resolved
+  if (typeof resolved?.createTorrentEngine === 'function' && resolved.binding !== null)
+    registeredTorrentAddon = resolved
 }
 
-function effectiveCacheMaxMb (cfg, cacheMaxGb) {
+function effectiveCacheMaxMb(cfg, cacheMaxGb) {
   const base = Number(cfg?.cacheMaxMb) || 2048
   const gb = Number(cacheMaxGb) || 0
   if (gb > 0) return Math.max(64, Math.min(base, Math.floor(gb * 1024)))
   return base
 }
 
-function buildEngineConfig (storage, cfg = {}, { privateRouting = false, cacheMaxGb = 0 } = {}) {
+function buildEngineConfig(storage, cfg = {}, { privateRouting = false, cacheMaxGb = 0 } = {}) {
   return {
     storageDir: join(storage, 'torrent-cache'),
     enabled: cfg.enabled !== false,
@@ -43,11 +44,7 @@ function buildEngineConfig (storage, cfg = {}, { privateRouting = false, cacheMa
   }
 }
 
-export function createEmbeddedTorrentResolver ({
-  storage,
-  getConfig = null,
-  getNode = null
-} = {}) {
+export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNode = null } = {}) {
   let engine = null
   let loading = null
   let closed = false
@@ -56,7 +53,7 @@ export function createEmbeddedTorrentResolver ({
   let pendingCfg = null
   let pendingOpts = null
 
-  function currentOpts () {
+  function currentOpts() {
     const node = getNode?.()
     const st = node?.status?.()
     const maxBytes = Number(st?.cacheMaxBytes) || 0
@@ -66,13 +63,13 @@ export function createEmbeddedTorrentResolver ({
     }
   }
 
-  async function ensureEngine (cfgOverride = null, optsOverride = null) {
+  async function ensureEngine(cfgOverride = null, optsOverride = null) {
     if (closed || unavailable) return null
     if (engine) return engine
     if (loading) return loading
     loading = (async () => {
       try {
-        const mod = registeredTorrentAddon || await import('peartube-torrent-bare')
+        const mod = registeredTorrentAddon || (await import('peartube-torrent-bare'))
         if (closed) return null
         const createFn = mod.createTorrentEngine || mod.default?.createTorrentEngine
         if (typeof createFn !== 'function') {
@@ -86,7 +83,11 @@ export function createEmbeddedTorrentResolver ({
         lastSig = JSON.stringify(engineCfg)
         return engine
       } catch (err) {
-        if (globalThis.Bare) console.error('[peartube-torrent-bare] load failed:', err?.stack || err?.message || String(err))
+        if (globalThis.Bare)
+          console.error(
+            '[peartube-torrent-bare] load failed:',
+            err?.stack || err?.message || String(err)
+          )
         unavailable = true
         return null
       } finally {
@@ -98,7 +99,7 @@ export function createEmbeddedTorrentResolver ({
 
   return {
     init: (cfg, opts) => ensureEngine(cfg, opts),
-    status () {
+    status() {
       if (closed || !engine) {
         const cfg = pendingCfg || getConfig?.() || {}
         const maxMb = effectiveCacheMaxMb(cfg, (pendingOpts || currentOpts()).cacheMaxGb)
@@ -115,21 +116,21 @@ export function createEmbeddedTorrentResolver ({
       return engine.status()
     },
     httpPort: () => (engine && !closed ? engine.httpPort : 0),
-    async resolveMagnet (magnet, opts = {}) {
+    async resolveMagnet(magnet, opts = {}) {
       const eng = await ensureEngine()
       if (!eng) {
         throw Object.assign(new Error('Embedded BitTorrent engine is unavailable'), { status: 501 })
       }
       return eng.resolveMagnet(magnet, opts)
     },
-    async readRange (sessionId, start, endInclusive, opts = {}) {
+    async readRange(sessionId, start, endInclusive, opts = {}) {
       const eng = await ensureEngine()
       if (!eng) {
         throw Object.assign(new Error('Embedded BitTorrent engine is unavailable'), { status: 501 })
       }
       return eng.readRange(sessionId, start, endInclusive, opts)
     },
-    async updateConfig (cfg, opts = null) {
+    async updateConfig(cfg, opts = null) {
       if (closed) return
       pendingCfg = cfg || null
       pendingOpts = opts || null
@@ -142,11 +143,11 @@ export function createEmbeddedTorrentResolver ({
       eng.updateConfig(nextCfg)
       lastSig = sig
     },
-    async releaseSession (sessionId) {
+    async releaseSession(sessionId) {
       if (!engine || closed || !sessionId) return
       await engine.releaseSession(sessionId).catch(() => {})
     },
-    async close () {
+    async close() {
       if (closed) return
       closed = true
       if (loading) await loading.catch(() => {})
@@ -158,20 +159,26 @@ export function createEmbeddedTorrentResolver ({
   }
 }
 
-export function isInternalExternalStreamUrl (url) {
+export function isInternalExternalStreamUrl(url) {
   return typeof url === 'string' && url.startsWith(INTERNAL_STREAM_PREFIX)
 }
 
-export function extractInternalStreamToken (url) {
+export function extractInternalStreamToken(url) {
   if (!isInternalExternalStreamUrl(url)) return ''
   return url.slice(INTERNAL_STREAM_PREFIX.length).split(/[?#]/)[0]
 }
 
-export function buildInternalStreamUrl (token) {
+export function buildInternalStreamUrl(token) {
   return `${INTERNAL_STREAM_PREFIX}${token}`
 }
 
-export function openLoopbackTorrentRequest ({ port, sessionId, method = 'GET', range = '', timeoutMs = 20_000 }) {
+export function openLoopbackTorrentRequest({
+  port,
+  sessionId,
+  method = 'GET',
+  range = '',
+  timeoutMs = 20_000
+}) {
   return new Promise((resolve, reject) => {
     let settled = false
     const done = (err, val) => {
@@ -183,26 +190,29 @@ export function openLoopbackTorrentRequest ({ port, sessionId, method = 'GET', r
     }
     const headers = { accept: '*/*', 'accept-encoding': 'identity' }
     if (range) headers.range = range
-    const req = httpRequest({
-      host: '127.0.0.1',
-      port,
-      path: `/stream/${encodeURIComponent(sessionId)}`,
-      method,
-      headers,
-      agent: false
-    }, res => {
-      done(null, { req, res, status: res.statusCode || 200, headers: res.headers })
-    })
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port,
+        path: `/stream/${encodeURIComponent(sessionId)}`,
+        method,
+        headers,
+        agent: false
+      },
+      (res) => {
+        done(null, { req, res, status: res.statusCode || 200, headers: res.headers })
+      }
+    )
     const timer = setTimeout(() => {
       req.destroy(Object.assign(new Error('Embedded torrent stream timed out'), { status: 504 }))
     }, timeoutMs)
     timer.unref?.()
-    req.on('error', err => done(err))
+    req.on('error', (err) => done(err))
     req.end()
   })
 }
 
-export function openTorrentAcquireStream ({ resolved, torrent, headers = {}, controller = null }) {
+export function openTorrentAcquireStream({ resolved, torrent, headers = {}, controller = null }) {
   const port = Number(resolved.httpPort || torrent?.httpPort?.() || 0)
   if (port > 0 && resolved.sessionId) {
     return new Promise((resolve, reject) => {
@@ -211,26 +221,33 @@ export function openTorrentAcquireStream ({ resolved, torrent, headers = {}, con
       if (headers.range) reqHeaders.range = headers.range
       let settled = false
       const onAbort = () => req.destroy(new Error('Cancelled'))
-      const req = httpRequest({
-        host: '127.0.0.1',
-        port,
-        path: `/stream/${encodeURIComponent(resolved.sessionId)}`,
-        method: 'GET',
-        headers: reqHeaders,
-        agent: false
-      }, res => {
-        if (settled) return
-        settled = true
-        if (controller && controller.onabort === onAbort) controller.onabort = null
-        if ((res.statusCode || 0) < 200 || (res.statusCode || 0) >= 300) {
-          res.resume?.()
-          reject(Object.assign(new Error(`Source answered ${res.statusCode}`), { status: res.statusCode }))
-          return
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port,
+          path: `/stream/${encodeURIComponent(resolved.sessionId)}`,
+          method: 'GET',
+          headers: reqHeaders,
+          agent: false
+        },
+        (res) => {
+          if (settled) return
+          settled = true
+          if (controller && controller.onabort === onAbort) controller.onabort = null
+          if ((res.statusCode || 0) < 200 || (res.statusCode || 0) >= 300) {
+            res.resume?.()
+            reject(
+              Object.assign(new Error(`Source answered ${res.statusCode}`), {
+                status: res.statusCode
+              })
+            )
+            return
+          }
+          resolve(res)
         }
-        resolve(res)
-      })
+      )
       if (controller) controller.onabort = onAbort
-      req.once('error', err => {
+      req.once('error', (err) => {
         if (settled) return
         settled = true
         if (controller && controller.onabort === onAbort) controller.onabort = null
@@ -253,34 +270,46 @@ export function openTorrentAcquireStream ({ resolved, torrent, headers = {}, con
     'accept-ranges': 'bytes',
     ...(m ? { 'content-range': `bytes ${start}-${end}/${total}` } : {})
   }
-  const stream = Readable.from((async function * () {
-    for (let pos = start; pos <= end;) {
-      if (controller?.aborted) throw new Error('Cancelled')
-      const chunkEnd = Math.min(end, pos + RANGE_CHUNK_BYTES - 1)
-      const buf = await torrent.readRange(resolved.sessionId, pos, chunkEnd, { controller })
-      if (!buf || buf.byteLength === 0) break
-      yield buf
-      pos += buf.byteLength
-    }
-  })())
+  const stream = Readable.from(
+    (async function* () {
+      for (let pos = start; pos <= end;) {
+        if (controller?.aborted) throw new Error('Cancelled')
+        const chunkEnd = Math.min(end, pos + RANGE_CHUNK_BYTES - 1)
+        const buf = await torrent.readRange(resolved.sessionId, pos, chunkEnd, { controller })
+        if (!buf || buf.byteLength === 0) break
+        yield buf
+        pos += buf.byteLength
+      }
+    })()
+  )
   stream.statusCode = m ? 206 : 200
   stream.headers = outHdrs
   return Promise.resolve(stream)
 }
 
-export async function runExternalConnectionTest ({ saved, torrent, allowPrivateUrls, kind, config: item = {}, id = '' }) {
+export async function runExternalConnectionTest({
+  saved,
+  torrent,
+  allowPrivateUrls,
+  kind,
+  config: item = {},
+  id = ''
+}) {
   if (kind === 'debrid') {
-    const existing = id ? saved.debrid.find(d => d.id === id) : null
+    const existing = id ? saved.debrid.find((d) => d.id === id) : null
     const merged = { ...existing, ...item, apiKey: item.apiKey || existing?.apiKey || '' }
-    return createDebridClient(merged, { timeoutMs: 10_000, allowPrivate: allowPrivateUrls }).testAccount()
+    return createDebridClient(merged, {
+      timeoutMs: 10_000,
+      allowPrivate: allowPrivateUrls
+    }).testAccount()
   }
   if (kind === 'indexer') {
-    const existing = id ? saved.indexers.find(i => i.id === id) : null
+    const existing = id ? saved.indexers.find((i) => i.id === id) : null
     const merged = { ...existing, ...item, apiKey: item.apiKey || existing?.apiKey || '' }
     return testIndexer(merged, { timeoutMs: 10_000, allowPrivate: allowPrivateUrls })
   }
   if (kind === 'usenet') {
-    const existing = id ? saved.usenet.servers.find(s => s.id === id) : null
+    const existing = id ? saved.usenet.servers.find((s) => s.id === id) : null
     const merged = { ...existing, ...item, password: item.password || existing?.password || '' }
     return testNntpServer(merged, { timeoutMs: 10_000 })
   }
@@ -293,8 +322,13 @@ export async function runExternalConnectionTest ({ saved, torrent, allowPrivateU
     const token = item.apiToken || saved.homeRelay.apiToken || ''
     if (!url) throw Object.assign(new Error('Home relay URL is required'), { status: 400 })
     const headers = token ? { authorization: `Bearer ${token}` } : {}
-    const res = await httpJson(`${url}/v1/status`, { headers, timeoutMs: 8_000, allowPrivate: allowPrivateUrls })
-    if (res.status !== 200 || !res.data?.tracker) throw new Error(`Home relay answered HTTP ${res.status}`)
+    const res = await httpJson(`${url}/v1/status`, {
+      headers,
+      timeoutMs: 8_000,
+      allowPrivate: allowPrivateUrls
+    })
+    if (res.status !== 200 || !res.data?.tracker)
+      throw new Error(`Home relay answered HTTP ${res.status}`)
     return { ok: true, detail: `Relay ready (channel ${String(res.data.tracker).slice(0, 12)}…)` }
   }
   throw Object.assign(new Error(`Unknown test target: ${kind}`), { status: 400 })
@@ -302,7 +336,7 @@ export async function runExternalConnectionTest ({ saved, torrent, allowPrivateU
 
 const REFRESH_COOLDOWN_MS = 5_000
 
-export async function refreshHttpTokenEntry ({ entry, cfg, allowPrivateUrls, force = false }) {
+export async function refreshHttpTokenEntry({ entry, cfg, allowPrivateUrls, force = false }) {
   if (!entry || entry.resolved?.kind !== 'http') return false
   const candidate = entry.meta?.candidate
   if (!candidate || candidate.kind === 'direct' || candidate.kind === 'nzb') return false
@@ -311,17 +345,21 @@ export async function refreshHttpTokenEntry ({ entry, cfg, allowPrivateUrls, for
   if (!force && entry.lastRefreshedAt && now - entry.lastRefreshedAt < REFRESH_COOLDOWN_MS) {
     return false
   }
-  const activeProviders = (cfg?.debrid || []).filter(d => d && d.enabled !== false && d.apiKey)
+  const activeProviders = (cfg?.debrid || []).filter((d) => d && d.enabled !== false && d.apiKey)
   if (!activeProviders.length) return false
 
   const preferredId = entry.resolved.providerId
   const ordered = preferredId
-    ? [...activeProviders].sort((a, b) => (a.id === preferredId ? -1 : 0) - (b.id === preferredId ? -1 : 0))
+    ? [...activeProviders].sort(
+        (a, b) => (a.id === preferredId ? -1 : 0) - (b.id === preferredId ? -1 : 0)
+      )
     : activeProviders
 
   const task = (async () => {
     try {
-      const fresh = await resolveWithDebrid(ordered, candidate, entry.meta, { allowPrivate: allowPrivateUrls })
+      const fresh = await resolveWithDebrid(ordered, candidate, entry.meta, {
+        allowPrivate: allowPrivateUrls
+      })
       if (!fresh?.url) return false
       const prevSize = Number(entry.resolved.sizeBytes) || 0
       const nextSize = Number(fresh.sizeBytes) || 0
@@ -344,17 +382,29 @@ export async function refreshHttpTokenEntry ({ entry, cfg, allowPrivateUrls, for
   return task
 }
 
-export async function resolveDebridWithTorrentFallback ({ cfg, candidate, meta, torrent, allowPrivateUrls }) {
+export async function resolveDebridWithTorrentFallback({
+  cfg,
+  candidate,
+  meta,
+  torrent,
+  allowPrivateUrls,
+  avoidProvider = ''
+}) {
   try {
-    const dRes = await resolveWithDebrid(cfg.debrid, candidate, meta, { allowPrivate: allowPrivateUrls })
+    const sel = avoidProvider ? { ...meta, avoidProvider } : meta
+    const dRes = await resolveWithDebrid(cfg.debrid, candidate, sel, {
+      allowPrivate: allowPrivateUrls
+    })
     return { kind: 'http', ...dRes }
   } catch (debridErr) {
     if (!cfg.torrent.enabled) throw debridErr
     try {
       return await torrent.resolveMagnet(candidate, meta)
     } catch (btErr) {
-      throw Object.assign(new Error(`${debridErr.message}; BitTorrent fallback failed: ${btErr.message}`), { status: btErr.status || debridErr.status || 502 })
+      throw Object.assign(
+        new Error(`${debridErr.message}; BitTorrent fallback failed: ${btErr.message}`),
+        { status: btErr.status || debridErr.status || 502 }
+      )
     }
   }
 }
-

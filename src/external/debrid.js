@@ -444,6 +444,14 @@ export async function resolveWithDebrid(providers, candidate, sel = {}, opts = {
         (a.type === candidate.providerHint ? -1 : 0) - (b.type === candidate.providerHint ? -1 : 0)
     )
   }
+  const avoid = String(sel.avoidProvider || '')
+    .trim()
+    .toLowerCase()
+  if (avoid) {
+    const isAvoided = (p) =>
+      String(p.type || '').toLowerCase() === avoid || String(p.id || '').toLowerCase() === avoid
+    ordered.sort((a, b) => (isAvoided(a) ? 1 : 0) - (isAvoided(b) ? 1 : 0))
+  }
 
   const errors = []
   for (const p of ordered) {

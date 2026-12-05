@@ -112,10 +112,7 @@ final class TvArtworkCache {
         let task = Task<UIImage?, Never> {
             var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 12)
             req.assumesHTTP3Capable = false
-            req.setValue(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                forHTTPHeaderField: "User-Agent"
-            )
+            req.setValue(tvBrowserUserAgent, forHTTPHeaderField: "User-Agent")
             guard let (data, response) = try? await URLSession.shared.data(for: req),
                   let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode),
@@ -193,6 +190,9 @@ final class TvRelayDiscovery: NSObject, ObservableObject, NetServiceBrowserDeleg
 
 // MARK: - Unified Relay + Cinemeta Media Client
 
+let tvBrowserUserAgent =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 actor TvMediaClient {
     private let session: URLSession
     private let cinemetaBase = "https://v3-cinemeta.strem.io"
@@ -204,8 +204,7 @@ actor TvMediaClient {
         config.waitsForConnectivity = false
         // Without an explicit user agent CFNetwork sends the bundle name; send a normal browser one.
         config.httpAdditionalHeaders = [
-            "User-Agent":
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            "User-Agent": tvBrowserUserAgent
         ]
         self.session = URLSession(configuration: config)
     }
@@ -643,10 +642,7 @@ actor TvMediaClient {
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.assumesHTTP3Capable = false
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            forHTTPHeaderField: "User-Agent"
-        )
+        req.setValue(tvBrowserUserAgent, forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await session.data(for: req),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else {

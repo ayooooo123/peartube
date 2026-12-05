@@ -4154,10 +4154,7 @@ pub fn resolve_album_art_with_ids(
             if let Ok(bytes) = curl_get(
                 &mb_url,
                 6,
-                &[
-                    "Accept: application/json",
-                    "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                ],
+                &["Accept: application/json"],
                 1024 * 1024,
             ) && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
                 && let Some(rgs) = val.get("release-groups").and_then(Value::as_array)
@@ -4323,7 +4320,10 @@ pub fn fetch_actor_headshot_bytes(name: &str) -> Result<Vec<u8>, String> {
     let summary_bytes = curl_get(
         &summary_url,
         4,
-        &["Accept: application/json", "Api-User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"],
+        &[
+            "Accept: application/json",
+            &format!("Api-User-Agent: {BROWSER_UA}"),
+        ],
         128 * 1024,
     )?;
     let val: Value = serde_json::from_slice(&summary_bytes).map_err(|e| format!("Wikipedia JSON: {e}"))?;

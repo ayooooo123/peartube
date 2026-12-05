@@ -789,7 +789,7 @@ object ExternalImageCache {
                     instanceFollowRedirects = false
                     setRequestProperty(
                         "User-Agent",
-                        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+                        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
                     )
                     setRequestProperty("Accept", "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8")
                 }
@@ -916,7 +916,7 @@ object ExternalDiscoveryApi {
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 7_000
     const val USER_AGENT =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private const val YT_CONSENT_COOKIE = "CONSENT=YES+cb.20210328-17-p0.en+FX+417"
     private val HANDLE_RE = Regex("^[A-Za-z0-9._-]{2,40}$")
     private val ARTWORK_SIZE_RE = Regex("/\\d+x\\d+bb(\\.[a-zA-Z0-9]+)$")
@@ -4515,8 +4515,8 @@ object ExternalDiscoveryApi {
                 readTimeout = READ_TIMEOUT_MS
                 instanceFollowRedirects = true
                 doOutput = true
-                setRequestProperty("User-Agent", headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: USER_AGENT)
-                headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }.forEach { (k, v) -> setRequestProperty(k, v) }
+                setRequestProperty("User-Agent", USER_AGENT)
+                headers.forEach { (k, v) -> setRequestProperty(k, v) }
             }
             val payloadBytes = body.toByteArray(Charsets.UTF_8)
             conn.outputStream.use { it.write(payloadBytes) }
@@ -4561,8 +4561,8 @@ object ExternalDiscoveryApi {
                     connectTimeout = CONNECT_TIMEOUT_MS
                     readTimeout = READ_TIMEOUT_MS
                     instanceFollowRedirects = false
-                    setRequestProperty("User-Agent", headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: USER_AGENT)
-                    headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }.forEach { (k, v) -> setRequestProperty(k, v) }
+                    setRequestProperty("User-Agent", USER_AGENT)
+                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
                 }
                 val code = conn.responseCode
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {

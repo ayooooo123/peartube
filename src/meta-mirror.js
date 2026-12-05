@@ -4,14 +4,14 @@ import { MAX_ART_BYTES, canonicalMetaId, foldPrefix3, foldText } from './meta-wi
 import { cleanText } from './protocol.js'
 import { encodeThumbHash, sniffArtHeader } from './meta-image.js'
 import { transcodeArtAndThumbHash } from './meta-transcode.js'
+import { BROWSER_UA } from './external/http-client.js'
 import { ingestImdbTsv as runIngestImdbTsv } from './meta-tsv.js'
 
 export { encodeThumbHash, sniffArtHeader }
 
 const DEFAULT_MB_URL = 'https://musicbrainz.org'
 const DEFAULT_CAA_URL = 'https://coverartarchive.org'
-// MusicBrainz asks for an identifiable application UA; keep it neutral and generic.
-const MB_USER_AGENT = 'MediaMetadataLookup/0.5 (media library client)'
+const MB_USER_AGENT = BROWSER_UA
 const MAX_JSON_BYTES = 8 * 1024 * 1024
 const MAX_LIST_IDS = 256
 const MAX_BUCKET_CAP = 48

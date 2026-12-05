@@ -473,9 +473,8 @@ internal object LocalStreamProxy {
             readTimeout = READ_TIMEOUT_MS
             instanceFollowRedirects = true
             setRequestProperty("Accept-Encoding", "identity")
-            if (target.userAgent.isNotBlank()) {
-                setRequestProperty("User-Agent", target.userAgent)
-            }
+            // A blank registered user agent must not fall back to the runtime default (Dalvik).
+            setRequestProperty("User-Agent", target.userAgent.ifBlank { ExternalDiscoveryApi.USER_AGENT })
             if (!range.isNullOrBlank()) {
                 setRequestProperty("Range", range)
             }

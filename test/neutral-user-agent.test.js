@@ -45,7 +45,8 @@ test('tracked sources contain no identifying user-agent or agent strings', () =>
         'src',
         'desktop/src',
         'android/app/src/main/kotlin',
-        'tvos/App'
+        'tvos/App',
+        'ios/App'
       ],
       {
         cwd: new URL('..', import.meta.url).pathname,
@@ -59,4 +60,65 @@ test('tracked sources contain no identifying user-agent or agent strings', () =>
     return
   }
   assert.fail(`files still send identifying agent strings: ${out}`)
+})
+
+test('every user-agent literal is a real client, not an invented one', () => {
+  // Any line mentioning a user agent (header set, map entry, const, or agent
+  // parameter) may only carry allowlisted values: a browser, VLC (media CDN),
+  // or a Google client (YouTube InnerTube). Values on continuation lines are
+  // covered because the UA const names are checked too.
+  const grepLines = (re) => {
+    try {
+      return execFileSync(
+        'git',
+        [
+          'grep',
+          '-iE',
+          re,
+          '--',
+          'src',
+          'desktop/src',
+          'android/app/src/main/kotlin',
+          'tvos/App',
+          'ios/App'
+        ],
+        {
+          cwd: new URL('..', import.meta.url).pathname,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore']
+        }
+      )
+        .split('\n')
+        .filter(Boolean)
+    } catch (err) {
+      assert.equal(err.status, 1, `git grep failed: ${err.message}`)
+      return []
+    }
+  }
+  const lines = new Set([
+    ...grepLines('user.?agent'),
+    ...grepLines('const[[:space:]]+agent[[:space:]]*='),
+    ...grepLines('agent=')
+  ])
+  const bad = []
+  const allowed = [/Mozilla\/5\.0/, /VLC\//, /com\.google\./, /Version\/26\.0 Safari/]
+  for (const line of lines) {
+    const literals = [...line.matchAll(/['"]([^'"]{8,})['"]/g)].map((m) => m[1])
+    for (const lit of literals) {
+      if (
+        lit.includes('=') || // query fragments like agent=X
+        /^user-?agent$/i.test(lit) || // the header key itself
+        /^\w*[Uu]ser[Aa]gent\w*$/.test(lit) || // streamUserAgent and friends
+        lit.startsWith('http') || // URLs
+        /^(Accept|Api-User-Agent|Content-Type|User-Agent)(:|$)/.test(lit) || // header prefixes
+        /^to$/.test(lit) ||
+        'accept,accept-encoding,accept-language,content-type,application/json,application/octet-stream,identity,text/html,*/*'
+          .split(',')
+          .includes(lit)
+      )
+        continue
+      if (!allowed.some((re) => re.test(lit))) bad.push(`${line.split(':')[0]}: ${lit}`)
+    }
+  }
+  assert.deepEqual(bad, [], `invented or unidentified user-agent literals: ${bad.join('; ')}`)
 })

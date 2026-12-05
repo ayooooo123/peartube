@@ -328,6 +328,16 @@ final class CatalogShelfLogicTests: XCTestCase {
         XCTAssertEqual(merged.count, Set(merged.map(CatalogShelfLogic.normalizedKey)).count)
     }
 
+    func testSimilarListsArePinnedOnlyAfterAFinalEngineAnswer() throws {
+        XCTAssertFalse(SimilarTitlesLogic.canPinSimilar(hasImdb: true, engineProvisional: true))
+        XCTAssertFalse(SimilarTitlesLogic.canPinSimilar(hasImdb: true, engineProvisional: nil))
+        XCTAssertTrue(SimilarTitlesLogic.canPinSimilar(hasImdb: true, engineProvisional: false))
+        XCTAssertTrue(SimilarTitlesLogic.canPinSimilar(hasImdb: false, engineProvisional: nil))
+        let json = #"{"items":[],"source":"cinemeta","provisional":true}"#
+        let parsed = try JSONDecoder().decode(CatalogBrowseResult.self, from: Data(json.utf8))
+        XCTAssertTrue(parsed.provisional)
+    }
+
     func testSimilarTitlesQuerySpecsCanonicalGenresAndRanking() {
         XCTAssertEqual(SimilarTitlesLogic.canonicalGenre(for: "Science Fiction"), "Sci-Fi")
         XCTAssertEqual(SimilarTitlesLogic.canonicalGenre(for: "Romance"), "Romance")

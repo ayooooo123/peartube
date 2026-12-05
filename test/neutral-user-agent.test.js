@@ -101,7 +101,15 @@ test('every user-agent literal is a real client, not an invented one', () => {
     ...grepLines('agent=')
   ])
   const bad = []
-  const allowed = [/Mozilla\/5\.0/, /VLC\//, /com\.google\./, /Version\/26\.0 Safari/]
+  const allowed = [
+    /Mozilla\/5\.0/,
+    /VLC\//,
+    /com\.google\./,
+    /Version\/26\.0 Safari/,
+    // Wikimedia's User-Agent policy requires a descriptive agent with a contact URL; this one
+    // names the feature, not the app (src/external/similar-series.js).
+    /^FilmSeriesMetadata\/\d+\.\d+ \(https:\/\/github\.com\/ayooooo123\)$/
+  ]
   for (const line of lines) {
     const literals = [...line.matchAll(/['"]([^'"]{8,})['"]/g)].map((m) => m[1])
     for (const lit of literals) {

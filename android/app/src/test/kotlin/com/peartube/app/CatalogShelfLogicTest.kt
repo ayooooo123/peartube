@@ -345,6 +345,21 @@ class CatalogShelfLogicTest {
     }
 
     @Test
+    fun similarListsArePinnedOnlyAfterAFinalEngineAnswer() {
+        // A provisional engine list (film-series lookup still pending) must be asked for again.
+        assertFalse(SimilarTitlesLogic.canPinSimilar(hasImdb = true, engineProvisional = true))
+        // Relay unreachable: the genre-row fallback is shown but not kept.
+        assertFalse(SimilarTitlesLogic.canPinSimilar(hasImdb = true, engineProvisional = null))
+        assertTrue(SimilarTitlesLogic.canPinSimilar(hasImdb = true, engineProvisional = false))
+        assertTrue(SimilarTitlesLogic.canPinSimilar(hasImdb = false, engineProvisional = null))
+        val parsed = CatalogBrowseResult.from(
+            org.json.JSONObject("""{"items":[],"source":"cinemeta","provisional":true}"""),
+            null,
+        )
+        assertTrue(parsed.provisional)
+    }
+
+    @Test
     fun similarTitlesBuildQuerySpecsNormalizesGenresAndHandlesFallbacks() {
         val multi = SimilarTitlesLogic.buildQuerySpecs(
             mediaType = "Series",

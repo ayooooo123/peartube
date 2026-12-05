@@ -592,6 +592,13 @@ enum SimilarTitlesLogic {
         let genre: String
     }
 
+    /// A Similar list may be kept for the session only after a final engine answer.
+    /// `engineProvisional` is nil when the engine was not reached (relay failure), true for a
+    /// provisional list, false for a final one. Titles without an IMDb ID never ask the engine.
+    static func canPinSimilar(hasImdb: Bool, engineProvisional: Bool?) -> Bool {
+        !hasImdb || engineProvisional == false
+    }
+
     private static let extraCinemetaGenres: [String: String] = [
         "romance": "Romance",
         "romantic": "Romance",

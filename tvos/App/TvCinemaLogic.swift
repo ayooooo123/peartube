@@ -305,6 +305,13 @@ enum TvSimilarTitlesLogic {
         let genre: String
     }
 
+    /// A Similar list may be kept for the session only after a final engine answer.
+    /// `engineProvisional` is nil when the relay was not reached, true for a provisional list,
+    /// false for a final one.
+    static func canPinSimilar(engineProvisional: Bool?) -> Bool {
+        engineProvisional == false
+    }
+
     private static let canonicalGenreMap: [String: String] = {
         var map: [String: String] = [:]
         for entry in TvShelfLogic.discoverGenres where !entry.id.isEmpty {

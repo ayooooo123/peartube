@@ -925,6 +925,8 @@ data class CatalogBrowseResult(
     val source: String = "",
     val note: String? = null,
     val error: String? = null,
+    /** Similar engine only: the list is not final (series lookup pending, sources degraded). */
+    val provisional: Boolean = false,
 ) {
     companion object {
         fun from(json: JSONObject, baseUrl: String?): CatalogBrowseResult {
@@ -937,6 +939,7 @@ data class CatalogBrowseResult(
                 source = extCleanString(json, "source"),
                 note = extCleanString(json, "note").takeIf { it.isNotEmpty() },
                 error = extCleanString(json, "error").takeIf { it.isNotEmpty() },
+                provisional = json.optBoolean("provisional", false),
             )
         }
     }

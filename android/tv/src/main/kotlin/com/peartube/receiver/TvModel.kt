@@ -3103,11 +3103,15 @@ class TvModel(
         similarTitlesJob?.cancel()
         similarTitlesJob = scope.launch {
             try {
-                val engineItems = loopbackApi.getSimilarCatalog(
+                val engine = loopbackApi.getSimilarCatalog(
                     imdbId = cleanImdb,
                     type = normType,
                     limit = 18,
-                ).getOrNull()?.items.orEmpty()
+                ).getOrNull()
+                val engineItems = engine?.items.orEmpty()
+                // Keep a list only after a final engine answer; a provisional list or a fallback
+                // built after a relay failure is shown but asked for again on the next open.
+                val pin = SimilarTitlesLogic.canPinSimilar(hasImdb = true, engineProvisional = engine?.provisional)
                 val ranked = if (engineItems.isNotEmpty()) {
                     engineItems
                 } else {
@@ -3144,7 +3148,7 @@ class TvModel(
                         )
                     }
                 }
-                if (ranked.isNotEmpty()) {
+                if (ranked.isNotEmpty() && pin) {
                     synchronized(detailCacheLock) {
                         similarTitlesCache[cacheKey] = ranked
                     }

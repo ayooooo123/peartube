@@ -497,6 +497,16 @@ object SimilarTitlesLogic {
         val list: String,
         val genre: String,
     )
+
+    /**
+     * A Similar list may be kept for the session only after a final engine answer.
+     * `engineProvisional` is null when the engine was not reached (relay failure), true when it
+     * answered with a provisional list, and false for a final answer. Titles without an IMDb ID
+     * never ask the engine, so their genre-row list is final.
+     */
+    fun canPinSimilar(hasImdb: Boolean, engineProvisional: Boolean?): Boolean =
+        !hasImdb || engineProvisional == false
+
     private val CANONICAL_GENRES: List<String> = listOf(
         "Action",
         "Adventure",

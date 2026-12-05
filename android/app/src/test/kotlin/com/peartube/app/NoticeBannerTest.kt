@@ -1,7 +1,6 @@
 package com.peartube.app
 
 import kotlinx.coroutines.flow.MutableStateFlow
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -33,33 +32,5 @@ class NoticeBannerTest {
 
         assertTrue(dismissNoticeState(state))
         assertNull(state.value)
-    }
-
-    @Test
-    fun routineVaultUnlockDoesNotEmitQueuedUpdatesNotice() {
-        val unlockedStatus = VaultStatus(
-            configured = true,
-            locked = false,
-            pendingCount = 0,
-        )
-        val pendingUpdates = List(223) { idx ->
-            JSONObject()
-                .put("ts", 1_764_040_000_000L + idx * 10_000L)
-                .put("record", JSONObject().put("type", "put").put("key", "music:state"))
-        }
-
-        val withPending = resolveRoutineVaultUnlockOutcome(
-            VaultUnlockResult(status = unlockedStatus, pending = pendingUpdates),
-        )
-        assertEquals(unlockedStatus, withPending.status)
-        assertTrue(withPending.clearError)
-        assertNull(withPending.noticeMessage)
-
-        val emptyPending = resolveRoutineVaultUnlockOutcome(
-            VaultUnlockResult(status = unlockedStatus, pending = emptyList()),
-        )
-        assertEquals(unlockedStatus, emptyPending.status)
-        assertTrue(emptyPending.clearError)
-        assertNull(emptyPending.noticeMessage)
     }
 }

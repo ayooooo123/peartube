@@ -6654,15 +6654,11 @@ class AppModel(private val app: Application) {
                                 throw firstErr
                             }
                         }
-                        val outcome = resolveRoutineVaultUnlockOutcome(unlocked)
                         pendingVaultLock = false
                         manualVaultLocked = false
                         promptedForCurrentLock = false
-                        updateVaultStatus(outcome.status)
-                        if (outcome.clearError) {
-                            vaultError.value = null
-                        }
-                        outcome.noticeMessage?.let { notice.value = it }
+                        updateVaultStatus(unlocked.status)
+                        vaultError.value = null
                         // Unblock the UI immediately; refresh catalog and account sync in the background.
                         vaultBusy.value = false
                         scope.launch {

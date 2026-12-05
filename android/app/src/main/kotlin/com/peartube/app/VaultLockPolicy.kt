@@ -51,20 +51,3 @@ internal fun shouldLockVaultOnForeground(
     nowMs = nowMs,
     graceMs = graceMs,
 ).shouldLock
-
-internal data class VaultUnlockUiOutcome(
-    val status: VaultStatus,
-    val clearError: Boolean = true,
-    val noticeMessage: String? = null,
-)
-
-/**
- * Routine biometric unlock reveals the main UI directly; do not emit an internal
- * queued-updates notice toast on success.
- */
-internal fun resolveRoutineVaultUnlockOutcome(unlocked: VaultUnlockResult): VaultUnlockUiOutcome =
-    VaultUnlockUiOutcome(
-        status = unlocked.status,
-        clearError = true,
-        noticeMessage = null,
-    )

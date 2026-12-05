@@ -92,8 +92,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.withResumed
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -662,6 +664,7 @@ fun App(model: AppModel, player: PlayerHost) {
                             .clip(RoundedCornerShape(14.dp))
                             .background(CardElevated)
                             .border(0.5.dp, GlassBorder.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                            .semantics { liveRegion = LiveRegionMode.Polite }
                             .clickable { model.dismissNotice() }
                             .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,

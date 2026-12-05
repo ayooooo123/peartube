@@ -16,8 +16,9 @@ function slice(from, to) {
 }
 
 // The web client's Similar loader with a scripted relay. `answers` is consumed one per engine
-// call: an object is the engine's JSON, null is a relay failure.
-function webClient(answers) {
+// call: an object is the engine's JSON, null is a relay failure. `browseDown` fails that many
+// genre-row calls before they recover.
+function webClient(answers, { browseDown = 0 } = {}) {
   const calls = []
   const genreRow = [{ id: 'tt9000001', title: 'Genre Pick' }]
   const ctx = {
@@ -27,7 +28,10 @@ function webClient(answers) {
     rankSimilarTitles: (_target, items) => items,
     api: async (url) => {
       calls.push(url)
-      if (url.startsWith('/v1/catalog/browse')) return { items: genreRow }
+      if (url.startsWith('/v1/catalog/browse')) {
+        if (browseDown-- > 0) throw new Error('relay unreachable')
+        return { items: genreRow }
+      }
       const next = answers.shift()
       if (!next) throw new Error('relay unreachable')
       return next
@@ -67,4 +71,11 @@ test('Web UI keeps a final Similar list for the session', async () => {
   await client.loadSimilarTitles(TARGET)
   assert.deepEqual(ids(await client.loadSimilarTitles(TARGET)), ['tt2379713'])
   assert.equal(client.engineCalls(), 1)
+})
+
+test('Web UI does not pin an empty list when the genre rows fail after an empty engine answer', async () => {
+  const client = webClient([{ items: [] }, { items: [] }], { browseDown: 1 })
+  assert.deepEqual(ids(await client.loadSimilarTitles(TARGET)), [])
+  assert.deepEqual(ids(await client.loadSimilarTitles(TARGET)), ['tt9000001'])
+  assert.equal(client.engineCalls(), 2)
 })

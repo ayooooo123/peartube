@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import test from 'node:test'
 import { httpFetch } from '../src/external/http-client.js'
-import { createSeriesLookup } from '../src/external/similar-series.js'
 import { createSimilarEngine, rankSimilarCandidates } from '../src/external/similar.js'
 
 // Recorded on 2026-12-05 from Cinemeta (v3-cinemeta.strem.io) and the Wikidata Query Service
@@ -473,56 +472,47 @@ for (const [label, timing] of [
   })
 }
 
-function countingLookup(answer) {
+// Engine over titles Cinemeta does not know (seed miss), with Wikidata answers scripted in
+// request order: { status, headers, delayMs }.
+function scriptedWikidataEngine(answer) {
   let now = Date.UTC(2026, 11, 5)
-  const calls = []
-  const lookup = createSeriesLookup({
-    fetchJson: (url) =>
-      new Promise((resolve) => {
-        const n = calls.length + 1
-        calls.push({ url, resolve: () => resolve(answer(n)) })
-      }),
-    getNow: () => now
-  })
-  return { lookup, calls, advance: (ms) => (now += ms) }
+  let count = 0
+  const httpJsonFn = async (url) => {
+    if (!isWikidata(url)) {
+      await sleep(2)
+      return { status: 404, data: null }
+    }
+    const { status = 200, headers = {}, delayMs = 0 } = answer(++count)
+    if (delayMs) await sleep(delayMs)
+    return { status, headers, data: status === 200 ? { results: { bindings: [] } } : null }
+  }
+  const engine = createSimilarEngine({ httpJsonFn, getNow: () => now })
+  return { engine, wikidataRequests: () => count, advance: (ms) => (now += ms) }
 }
 
+const UNKNOWN_IDS = ['tt0000001', 'tt0000002', 'tt0000003', 'tt0000004', 'tt0000005', 'tt0000006']
+
 test('a cold burst of distinct titles stays under the Wikidata rate limit without queueing', async () => {
-  const ok = { status: 200, headers: {}, data: { results: { bindings: [] } } }
-  const { lookup, calls, advance } = countingLookup(() => ok)
-  const ids = ['tt0000001', 'tt0000002', 'tt0000003', 'tt0000004', 'tt0000005', 'tt0000006']
-  const pending = ids.map((id) => lookup.lookup(id))
-  assert.equal(calls.length, 4, 'at most 4 new lookups per second')
-  for (const call of calls) call.resolve()
-  const results = await Promise.all(pending)
-  assert.deepEqual(
-    results.map((r) => r.final),
-    [true, true, true, true, false, false],
-    'skipped lookups stay provisional'
-  )
+  const { engine, wikidataRequests, advance } = scriptedWikidataEngine(() => ({}))
+  await Promise.all(UNKNOWN_IDS.map((id) => engine.similar(id, { type: 'movie' })))
+  assert.equal(wikidataRequests(), 4, 'at most 4 new lookups per second, the rest skipped')
   advance(1000)
-  const later = lookup.lookup('tt0000005')
-  assert.equal(calls.length, 5, 'the next second admits the skipped title')
-  calls[4].resolve()
-  assert.equal((await later).final, true)
+  await engine.similar(UNKNOWN_IDS[4], { type: 'movie' })
+  assert.equal(wikidataRequests(), 5, 'the next second admits a skipped title')
 })
 
 test('a shorter Retry-After never shortens a longer cooldown', async () => {
+  // Two outstanding lookups: the 120 s answer arrives first, the 10 s answer second.
   const answers = [
-    { status: 429, headers: { 'retry-after': '120' }, data: null },
-    { status: 429, headers: { 'retry-after': '10' }, data: null }
+    { status: 429, headers: { 'retry-after': '120' }, delayMs: 5 },
+    { status: 429, headers: { 'retry-after': '10' }, delayMs: 30 }
   ]
-  const { lookup, calls, advance } = countingLookup((n) => answers[n - 1])
-  const a = lookup.lookup('tt0000001')
-  const b = lookup.lookup('tt0000002')
-  calls[0].resolve()
-  await a
-  calls[1].resolve()
-  await b
+  const { engine, wikidataRequests, advance } = scriptedWikidataEngine((n) => answers[n - 1] || {})
+  await Promise.all(UNKNOWN_IDS.slice(0, 2).map((id) => engine.similar(id, { type: 'movie' })))
+  assert.equal(wikidataRequests(), 2)
   advance(30_000)
-  const c = lookup.lookup('tt0000003')
-  assert.equal(calls.length, 2, 'no request while the 120 s cooldown runs')
-  assert.equal((await c).final, false)
+  await engine.similar(UNKNOWN_IDS[2], { type: 'movie' })
+  assert.equal(wikidataRequests(), 2, 'no request while the 120 s cooldown runs')
 })
 
 test('a fast seed miss does not wait out a slow Wikidata lookup', async () => {

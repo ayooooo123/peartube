@@ -3548,7 +3548,8 @@ async function loadSimilarTitles (target) {
     for (const item of list) flat.push(item)
   }
   const ranked = rankSimilarTitles(target, flat, 18)
-  if (final) {
+  // An empty list usually means the genre rows failed too: never pin it.
+  if (final && ranked.length) {
     if (similarTitlesCache.size > 48) similarTitlesCache.clear()
     similarTitlesCache.set(cacheKey, ranked)
   }

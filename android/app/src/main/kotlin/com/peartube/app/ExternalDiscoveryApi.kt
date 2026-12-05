@@ -11,6 +11,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.ArtGetReq
+import com.peartube.shared.engineArtReq
 import com.peartube.shared.parseIpcArtUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -509,7 +511,10 @@ object ExternalImageCache {
         }
     }
 
-    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<ImageBitmap?>>()
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Loaded?>>()
+
+    /** Test hook: runs with the cache URL before each disk cache read. */
+    @Volatile internal var diskReadHook: ((String) -> Unit)? = null
     private val failedUrls = ConcurrentHashMap<String, Long>()
     private val diskWriteCounter = AtomicInteger(0)
     private const val NEGATIVE_TTL_MS = 10 * 60_000L
@@ -578,6 +583,7 @@ object ExternalImageCache {
             return path.startsWith("/v1/art/") ||
                 path.startsWith("/v1/poster/") ||
                 path.startsWith("/v1/backdrop/") ||
+                path.startsWith("/v1/logo/") ||
                 path.startsWith("/v1/discover/thumb/") ||
                 path.startsWith("/v1/providers/")
         }
@@ -586,8 +592,43 @@ object ExternalImageCache {
         return allowedDomains.any { domain -> host == domain || host.endsWith(".$domain") }
     }
 
+    /**
+     * The clearnet copy of a title's art, for a `/v1/<kind>/<tt>` request that the engine has no P2P bytes for.
+     * The request id is `<tt>` or `<tt>:<hash>`.
+     */
+    internal fun clearnetArtUrl(req: ArtGetReq): String? {
+        val tt = req.id.substringBefore(':')
+        return when (req.kind) {
+            "poster" -> "https://images.metahub.space/poster/medium/$tt/img"
+            "backdrop" -> "https://images.metahub.space/background/medium/$tt/img"
+            "logo" -> "https://images.metahub.space/logo/medium/$tt/img"
+            else -> null
+        }
+    }
+
     private fun cacheKey(url: String, maxWidthPx: Int, maxHeightPx: Int): String =
         "$url|$maxWidthPx|$maxHeightPx"
+
+    /**
+     * URL whose cache entry holds the bytes fetched for [requestUrl] that arrived from [servedUrl]. Clearnet bytes
+     * that stand in for a local P2P art URL are kept under the clearnet URL, so they never hide P2P art for that
+     * title when it arrives later.
+     */
+    internal fun diskCacheUrl(requestUrl: String, servedUrl: String): String =
+        if (isStandIn(requestUrl, servedUrl)) servedUrl else requestUrl
+
+    private fun isStandIn(requestUrl: String, servedUrl: String): Boolean =
+        isLoopbackUrl(requestUrl) && servedUrl.isNotEmpty() && !isLoopbackUrl(servedUrl)
+
+    /** A decoded image, and whether clearnet bytes stand in for a local P2P art URL. */
+    private class Fetched(val bitmap: Bitmap, val standIn: Boolean)
+
+    /** A loaded image as shared with concurrent callers of [load]. */
+    private class Loaded(val image: ImageBitmap, val standIn: Boolean)
+
+    // Privacy modes can turn on while a load runs: a clearnet stand-in reaches a caller only if they still allow it.
+    private fun publishable(loaded: Loaded?): ImageBitmap? =
+        loaded?.takeUnless { it.standIn && ExternalDiscoveryApi.isFailClosed() }?.image
 
     internal fun computeInSampleSize(
         srcWidth: Int,
@@ -697,16 +738,19 @@ object ExternalImageCache {
         val key = cacheKey(url, maxWidthPx, maxHeightPx)
         runCatching { synchronized(cache) { cache.get(key) } }.getOrNull()?.let { return it }
 
-        val deferred = CompletableDeferred<ImageBitmap?>()
+        val deferred = CompletableDeferred<Loaded?>()
         val existing = inFlight.putIfAbsent(key, deferred)
         if (existing != null) {
-            return existing.await()
+            return publishable(existing.await())
         }
-        var result: ImageBitmap? = null
+        var result: Loaded? = null
         try {
-            val bmp = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque)
-            result = if (bmp != null) putAndroidBitmap(key, bmp) else null
-            return result
+            val fetched = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque)
+            // A clearnet stand-in stays out of the memory cache, so P2P art that arrives later replaces it.
+            result = fetched?.let {
+                if (it.standIn) Loaded(it.bitmap.asImageBitmap(), true) else Loaded(putAndroidBitmap(key, it.bitmap), false)
+            }
+            return publishable(result)
         } finally {
             inFlight.remove(key, deferred)
             deferred.complete(result)
@@ -723,20 +767,31 @@ object ExternalImageCache {
         if (!isAllowedUrl(url)) return null
         if (ExternalDiscoveryApi.isFailClosed() && !isLoopbackUrl(url)) return null
         getCachedBitmap(url, maxWidthPx, maxHeightPx)?.let { return it }
-        val bmp = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque) ?: return null
-        val key = cacheKey(url, maxWidthPx, maxHeightPx)
-        putAndroidBitmap(key, bmp)
+        val fetched = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque) ?: return null
+        if (fetched.standIn) return fetched.bitmap.takeUnless { ExternalDiscoveryApi.isFailClosed() }
+        putAndroidBitmap(cacheKey(url, maxWidthPx, maxHeightPx), fetched.bitmap)
+        return fetched.bitmap
+    }
+
+    private fun readDisk(url: String, maxWidthPx: Int, maxHeightPx: Int, opaque: Boolean): Bitmap? {
+        diskReadHook?.invoke(url)
+        val file = diskFileFor(url)
+        if (file == null || !file.isFile || file.length() <= 0L) return null
+        val bmp = runCatching { decodeSampledBitmap(file.path, maxWidthPx, maxHeightPx, opaque) }.getOrNull()
+        if (bmp == null) runCatching { file.delete() }
         return bmp
     }
+
+    // Privacy modes can turn on while a fetch runs, so every network hop reads them live.
+    private fun blockedNow(url: String): Boolean = ExternalDiscoveryApi.isFailClosed() && !isLoopbackUrl(url)
 
     private suspend fun fetchAndDecodeBitmap(
         url: String,
         maxWidthPx: Int,
         maxHeightPx: Int,
         opaque: Boolean,
-    ): Bitmap? = withContext(Dispatchers.IO) {
-        val failClosed = ExternalDiscoveryApi.isFailClosed()
-        if (failClosed && !isLoopbackUrl(url)) return@withContext null
+    ): Fetched? = withContext(Dispatchers.IO) {
+        if (blockedNow(url)) return@withContext null
 
         val failedAt = failedUrls[url]
         if (failedAt != null && System.currentTimeMillis() - failedAt < NEGATIVE_TTL_MS) {
@@ -745,52 +800,56 @@ object ExternalImageCache {
 
         // Tier 2: Persistent disk cache
         val diskFile = diskFileFor(url)
-        if (diskFile != null && diskFile.isFile && diskFile.length() > 0L) {
-            val fromDisk = runCatching {
-                decodeSampledBitmap(diskFile.path, maxWidthPx, maxHeightPx, opaque)
-            }.getOrNull()
-            if (fromDisk != null) {
-                return@withContext fromDisk
-            } else {
-                runCatching { diskFile.delete() }
-            }
-        }
+        readDisk(url, maxWidthPx, maxHeightPx, opaque)?.let { return@withContext Fetched(it, standIn = false) }
 
         // Tier 2.5: Direct HRPC binary artwork fetch for local peer URLs (zero loopback HTTP).
+        // When this device holds no P2P bytes for a title's art (`/v1/poster/<tt>` and the like), the clearnet
+        // copy loads instead unless privacy modes block it.
+        var networkUrl = url
         val ipcArtReq = parseIpcArtUrl(url)
         val activeBridge = if (ipcArtReq != null) ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc } else null
         if (ipcArtReq != null && activeBridge != null) {
-            return@withContext try {
-                val res = activeBridge.artGet(ipcArtReq)
-                if (!res.found || res.bytes.isEmpty() || res.bytes.size > 5 * 1024 * 1024) {
-                    failedUrls[url] = System.currentTimeMillis()
-                    null
-                } else {
-                    val decoded = decodeSampledBitmap(res.bytes, maxWidthPx, maxHeightPx, opaque)
-                    if (decoded != null) {
-                        failedUrls.remove(url)
-                        writeDiskAtomic(diskFile, res.bytes)
-                    } else {
-                        failedUrls[url] = System.currentTimeMillis()
-                    }
-                    decoded
-                }
+            val ipcBytes = try {
+                val req = engineArtReq(ipcArtReq, activeBridge.supportsTitleArt)
+                activeBridge.artGet(req).takeIf { it.found && it.bytes.isNotEmpty() && it.bytes.size <= 5 * 1024 * 1024 }?.bytes
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                failedUrls[url] = System.currentTimeMillis()
                 null
             }
+            if (ipcBytes != null) {
+                val decoded = runCatching { decodeSampledBitmap(ipcBytes, maxWidthPx, maxHeightPx, opaque) }.getOrNull()
+                if (decoded != null) {
+                    failedUrls.remove(url)
+                    writeDiskAtomic(diskFile, ipcBytes)
+                } else {
+                    failedUrls[url] = System.currentTimeMillis()
+                }
+                return@withContext decoded?.let { Fetched(it, standIn = false) }
+            }
+            val fallback = clearnetArtUrl(ipcArtReq)?.takeUnless { blockedNow(it) }
+            if (fallback == null) {
+                failedUrls[url] = System.currentTimeMillis()
+                return@withContext null
+            }
+            networkUrl = fallback
         }
 
         // Network fetch with explicit hop-by-hop redirect enforcement
-        var currentUrl = url
+        var currentUrl = networkUrl
         var conn: HttpURLConnection? = null
         try {
             var redirects = 0
             while (true) {
                 if (!isAllowedUrl(currentUrl)) return@withContext null
-                if (failClosed && !isLoopbackUrl(currentUrl)) return@withContext null
+                if (blockedNow(currentUrl)) return@withContext null
+                // A clearnet stand-in that loaded before comes from its own disk entry. Privacy modes can turn on
+                // during that read, so check them again before the image is returned or a request starts.
+                if (isStandIn(url, currentUrl)) {
+                    val cached = readDisk(currentUrl, maxWidthPx, maxHeightPx, opaque)
+                    if (blockedNow(currentUrl)) return@withContext null
+                    if (cached != null) return@withContext Fetched(cached, standIn = true)
+                }
                 conn?.let { runCatching { it.disconnect() } }
                 conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
@@ -803,6 +862,9 @@ object ExternalImageCache {
                     )
                     setRequestProperty("Accept", "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8")
                 }
+                // Last check before the connection opens.
+                if (blockedNow(currentUrl)) return@withContext null
+                if (!isLoopbackUrl(currentUrl)) ExternalDiscoveryApi.clearnetRequestHook?.invoke(currentUrl)
                 val code = conn.responseCode
                 if (code in 300..399) {
                     val location = conn.getHeaderField("Location")?.trim().orEmpty()
@@ -816,7 +878,7 @@ object ExternalImageCache {
                         return@withContext null
                     }
                     val nextUrl = normalizeImageUrl(resolvedNext)
-                    if (failClosed && !isLoopbackUrl(nextUrl)) {
+                    if (blockedNow(nextUrl)) {
                         failedUrls[url] = System.currentTimeMillis()
                         return@withContext null
                     }
@@ -835,11 +897,9 @@ object ExternalImageCache {
                 break
             }
             val activeConn = conn ?: return@withContext null
-            val finalUrl = activeConn.url?.toString().orEmpty()
-            if (finalUrl.isNotEmpty()) {
-                if (!isAllowedUrl(finalUrl)) return@withContext null
-                if (failClosed && !isLoopbackUrl(finalUrl)) return@withContext null
-            }
+            val finalUrl = activeConn.url?.toString().orEmpty().ifEmpty { currentUrl }
+            if (!isAllowedUrl(finalUrl)) return@withContext null
+            if (blockedNow(finalUrl)) return@withContext null
             val bytes = activeConn.inputStream.use { input ->
                 val out = ByteArrayOutputStream()
                 val buf = ByteArray(16 * 1024)
@@ -853,14 +913,15 @@ object ExternalImageCache {
                 }
                 out.toByteArray()
             }
+            if (blockedNow(finalUrl)) return@withContext null
             val decoded = decodeSampledBitmap(bytes, maxWidthPx, maxHeightPx, opaque)
             if (decoded != null) {
                 failedUrls.remove(url)
-                writeDiskAtomic(diskFile, bytes)
+                writeDiskAtomic(diskFileFor(diskCacheUrl(url, finalUrl)), bytes)
             } else {
                 failedUrls[url] = System.currentTimeMillis()
             }
-            decoded
+            decoded?.let { Fetched(it, standIn = isStandIn(url, finalUrl)) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             null

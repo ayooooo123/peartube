@@ -277,11 +277,20 @@ fun isP2PMediaTarget(
     return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "peartube.ipc"
 }
 
-/** Parses a local `/v1/art/<hex>`, `/v1/discover/thumb/<id>`, or `/v1/providers/<p>/thumb/<id>` URL into [ArtGetReq]. */
+private val LEGACY_ART_PATH = Regex("^/v1/(poster|backdrop|logo)/(tt\\d{5,10})$")
+private val ART_HASH_QUERY = Regex("(?:^|&)hash=([0-9a-f]{64})(?:&|$)")
+
+/**
+ * Parses a local `/v1/art/<hex>`, `/v1/poster|backdrop|logo/<tt>[?hash=<hex>]`, `/v1/discover/thumb/<id>`, or
+ * `/v1/providers/<p>/thumb/<id>` URL into [ArtGetReq]. A title URL with a known art hash becomes the id
+ * `<tt>:<hash>`, so the engine tries that hash first.
+ */
 fun parseIpcArtUrl(rawUrl: String): ArtGetReq? {
     val trimmed = rawUrl.trim()
     if (trimmed.isEmpty()) return null
+    val query: String
     val path = if (trimmed.startsWith("/")) {
+        query = trimmed.substringAfter('?', "")
         trimmed.substringBefore('?')
     } else {
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
@@ -289,11 +298,17 @@ fun parseIpcArtUrl(rawUrl: String): ArtGetReq? {
         if (host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "peartube.ipc") {
             return null
         }
+        query = uri.rawQuery.orEmpty()
         uri.rawPath ?: return null
     }
     if (path.startsWith("/v1/art/")) {
         val id = decodeUrlPart(path.removePrefix("/v1/art/"))
         return if (id.isNotEmpty()) ArtGetReq("p2p", id, "") else null
+    }
+    LEGACY_ART_PATH.matchEntire(path)?.let { m ->
+        val hash = ART_HASH_QUERY.find(query)?.groupValues?.get(1)
+        val tt = m.groupValues[2]
+        return ArtGetReq(m.groupValues[1], if (hash != null) "$tt:$hash" else tt, "")
     }
     if (path.startsWith("/v1/discover/thumb/")) {
         val id = decodeUrlPart(path.removePrefix("/v1/discover/thumb/"))
@@ -311,6 +326,16 @@ fun parseIpcArtUrl(rawUrl: String): ArtGetReq? {
         }
     }
     return null
+}
+
+/**
+ * The [ArtGetReq] to send for [req]. An engine without title art ([EngineBridge.supportsTitleArt]) gets the P2P
+ * request for the title's known hash, so art that the engine holds still loads.
+ */
+fun engineArtReq(req: ArtGetReq, supportsTitleArt: Boolean): ArtGetReq {
+    if (supportsTitleArt || (req.kind != "poster" && req.kind != "backdrop" && req.kind != "logo")) return req
+    val hash = req.id.substringAfter(':', "")
+    return if (hash.isNotEmpty()) ArtGetReq("p2p", hash, "") else req
 }
 
 /** Pure route mapper from local `/v1/...` peer routes onto HRPC `controlCall` methods and JSON params. */

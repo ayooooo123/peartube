@@ -280,6 +280,68 @@ class PearTubeIpcTest {
     }
 
     @Test
+    fun titleArtUrlSendsTheHashRequestToAnEngineWithoutTitleArt() = runBlocking {
+        val hash = "7".repeat(64)
+        val url = "http://peartube.ipc/v1/poster/tt0133093?hash=$hash"
+
+        // Returns the art requests that one image load sends to an engine.
+        suspend fun requestsFor(titleArt: Boolean): List<ArtGetReq> {
+            val received = CopyOnWriteArrayList<ArtGetReq>()
+            val stopSignal = CompletableDeferred<Unit>()
+            lateinit var deliverToClient: (ByteArray) -> Unit
+            val transport = object : EngineTransport {
+                override val supportsBinaryRpc: Boolean = true
+                override val supportsTitleArt: Boolean = titleArt
+
+                override suspend fun sendBytes(data: ByteArray) {
+                    val dec = CompactDecoder(data, 4, data.size)
+                    if (dec.uint() != BareRpcWire.TYPE_REQUEST) return
+                    val id = dec.uint()
+                    val cmd = dec.uint()
+                    dec.uint() // stream
+                    val body = dec.buffer()
+                    if (cmd != PearTubeIpcCommands.ART_GET) return
+                    received += ArtGetReq.decode(body)
+                    val enc = CompactEncoder(64)
+                    enc.uint(BareRpcWire.TYPE_RESPONSE)
+                    enc.uint(id)
+                    enc.bool(false)
+                    enc.uint(0L)
+                    enc.buffer(ArtGetRes(true, "image/webp", "\"$hash\"", byteArrayOf(1, 2, 3)).encode())
+                    deliverToClient(BareRpcWire.frame(enc.toByteArray()))
+                }
+
+                override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
+                    deliverToClient = onBytes
+                    stopSignal.await()
+                }
+            }
+            val bridge = EngineBridge(transport = transport, onEvent = { _, _ -> })
+            val reader = launch(Dispatchers.IO) { bridge.read() }
+            ActiveEngineBridge.set(bridge)
+            try {
+                // The fake bytes are not an image, so the load returns null; the requests are what count here.
+                com.peartube.app.ExternalImageCache.loadBitmap(url)
+            } finally {
+                ActiveEngineBridge.clearIf(bridge)
+                com.peartube.app.ExternalImageCache.clearNegativeCache()
+                stopSignal.complete(Unit)
+                reader.join()
+            }
+            return received.toList()
+        }
+
+        // The JS engine gets the title request, which falls back when the hash is not on the device.
+        assertEquals(listOf(ArtGetReq("poster", "tt0133093:$hash", "")), requestsFor(titleArt = true))
+        // The Rust engine answers only P2P hash requests, so it gets the known hash.
+        assertEquals(listOf(ArtGetReq("p2p", hash, "")), requestsFor(titleArt = false))
+        // URLs that are not title art keep their request.
+        val thumb = ArtGetReq("discover-thumb", "abc", "")
+        assertEquals(thumb, engineArtReq(thumb, supportsTitleArt = false))
+        assertEquals(ArtGetReq("poster", "tt0133093", ""), engineArtReq(ArtGetReq("poster", "tt0133093", ""), false))
+    }
+
+    @Test
     fun routeMappingAndMediaClassificationRules() {
         assertTrue(isP2PMediaTarget("album:1:s01e01", "http://127.0.0.1:49343/?key=aaa"))
         assertTrue(isP2PMediaTarget("imdb:tt0133093", ""))
@@ -298,6 +360,31 @@ class PearTubeIpcTest {
         assertEquals("provider-thumb", provThumb!!.kind)
         assertEquals("youtube", provThumb.provider)
         assertEquals("abc123", provThumb.id)
+
+        // Title art goes over IPC too; a P2P miss maps to the clearnet copy of the same title.
+        val titlePoster = parseIpcArtUrl("http://peartube.ipc/v1/poster/tt0133093")
+        assertEquals(ArtGetReq("poster", "tt0133093", ""), titlePoster)
+        assertEquals(
+            "https://images.metahub.space/poster/medium/tt0133093/img",
+            com.peartube.app.ExternalImageCache.clearnetArtUrl(titlePoster!!),
+        )
+        assertEquals(ArtGetReq("logo", "tt0133093", ""), parseIpcArtUrl("http://127.0.0.1:8174/v1/logo/tt0133093"))
+        assertEquals(
+            "https://images.metahub.space/background/medium/tt0133093/img",
+            com.peartube.app.ExternalImageCache.clearnetArtUrl(ArtGetReq("backdrop", "tt0133093", "")),
+        )
+        assertNull(com.peartube.app.ExternalImageCache.clearnetArtUrl(p2pArt))
+        assertNull(parseIpcArtUrl("http://127.0.0.1:8174/v1/poster/tt0133093x"))
+        // A known art hash travels as `<tt>:<hash>`; the clearnet fallback still names only the title.
+        val hash = "7".repeat(64)
+        val hinted = parseIpcArtUrl("http://peartube.ipc/v1/poster/tt0133093?hash=$hash")
+        assertEquals(ArtGetReq("poster", "tt0133093:$hash", ""), hinted)
+        assertEquals(ArtGetReq("backdrop", "tt0133093:$hash", ""), parseIpcArtUrl("/v1/backdrop/tt0133093?hash=$hash"))
+        assertEquals(
+            "https://images.metahub.space/poster/medium/tt0133093/img",
+            com.peartube.app.ExternalImageCache.clearnetArtUrl(hinted!!),
+        )
+        assertEquals(ArtGetReq("poster", "tt0133093", ""), parseIpcArtUrl("/v1/poster/tt0133093?hash=nothex"))
 
         assertNull(parseIpcArtUrl("https://images.metahub.space/poster/medium/tt0133093/img"))
 

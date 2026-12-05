@@ -177,8 +177,10 @@ class MetaAndThumbHashTest {
         assertEquals(listOf("Action", "Sci-Fi"), card.genres)
         assertEquals(136, card.runtimeMin)
         assertEquals(specThumbHashBase64, card.thumbHash)
-        assertEquals("/v1/art/${"4".repeat(64)}", card.posterUrl)
-        assertEquals("/v1/art/${"5".repeat(64)}", card.backdropUrl)
+        // IMDb titles load art through /v1/<kind>/<tt>?hash=<hash>: the engine tries that hash on this device first
+        // and falls back to clearnet when the bytes are missing.
+        assertEquals("/v1/poster/tt0133093?hash=${"4".repeat(64)}", card.posterUrl)
+        assertEquals("/v1/backdrop/tt0133093?hash=${"5".repeat(64)}", card.backdropUrl)
         assertEquals(1735689600123L, card.updatedAt)
         assertEquals("a".repeat(64), card.source)
 
@@ -220,6 +222,14 @@ class MetaAndThumbHashTest {
         assertEquals(1, detail.items[0].season)
         assertEquals(1, detail.items[0].number)
         assertEquals(58, detail.items[0].runtimeMin)
+        assertEquals("/v1/backdrop/tt0903747?hash=${"5".repeat(64)}", detail.backdropUrl)
+
+        // A raw HRPC card (hashes only) gets the same title routes; non-IMDb records keep /v1/art/<hash>.
+        val rawCard = MetaCard.from(JSONObject().put("id", "imdb:tt0133093").put("posterHash", "4".repeat(64)))
+        assertEquals("/v1/poster/tt0133093?hash=${"4".repeat(64)}", rawCard.posterUrl)
+        assertNull(rawCard.backdropUrl)
+        val album = MetaCard.from(JSONObject().put("id", "mb:album-1").put("posterHash", "6".repeat(64)))
+        assertEquals("/v1/art/${"6".repeat(64)}", album.posterUrl)
         assertEquals("1396", detail.externalIds["tmdb"])
         assertEquals("81189", detail.externalIds["tvdb"])
 
@@ -256,7 +266,7 @@ class MetaAndThumbHashTest {
         assertEquals("imdb:tt0133093", hit.id)
         assertEquals(980, hit.score)
         assertEquals(specThumbHashBase64, hit.thumbHash)
-        assertEquals("/v1/art/${"4".repeat(64)}", hit.posterUrl)
+        assertEquals("/v1/poster/tt0133093?hash=${"4".repeat(64)}", hit.posterUrl)
 
         val sourcesJson = JSONObject()
             .put(
@@ -408,17 +418,19 @@ class MetaAndThumbHashTest {
             assertEquals(listOf("Action", "Sci-Fi"), meta.genres)
             assertEquals(listOf("Keanu Reeves", "Carrie-Anne Moss"), meta.cast)
             assertEquals("A hacker learns the truth about reality.", meta.description)
-            assertEquals("$baseUrl/v1/art/$posterHash", meta.posterUrl)
-            assertEquals("$baseUrl/v1/art/$backdropHash", meta.backdropUrl)
+            assertEquals("$baseUrl/v1/poster/tt0133093?hash=$posterHash", meta.posterUrl)
+            assertEquals("$baseUrl/v1/backdrop/tt0133093?hash=$backdropHash", meta.backdropUrl)
             assertEquals("Chapter 1", meta.episodes[1 to 1]?.name)
             assertEquals(specThumbHashBase64, ThumbHash.thumbHashFor("imdb:tt0133093"))
             assertTrue(ExternalImageCache.isAllowedUrl("$baseUrl/v1/art/$posterHash"))
+            assertTrue(ExternalImageCache.isAllowedUrl("$baseUrl/v1/poster/tt0133093"))
+            assertTrue(ExternalImageCache.isAllowedUrl("$baseUrl/v1/logo/tt0133093"))
 
             // 2. P2P cinema discover hit
             val cinema = ExternalDiscoveryApi.discoverCinema("Popular")
             assertEquals(1, cinema.movies.size)
             assertEquals("The Matrix", cinema.movies[0].title)
-            assertEquals("$baseUrl/v1/art/$posterHash", cinema.movies[0].posterUrl)
+            assertEquals("$baseUrl/v1/poster/tt0133093?hash=$posterHash", cinema.movies[0].posterUrl)
 
             // 3. P2P music discover & search in fail-closed mode
             val music = ExternalDiscoveryApi.discoverMusic("featured")
@@ -636,6 +648,79 @@ class MetaAndThumbHashTest {
             assertNull(followed)
             assertEquals("Expected loopback-to-loopback redirect to follow hop1 -> target", 3, loopbackHits.get())
         } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun clearnetStandInBytesKeepTheirOwnCacheKeySoLaterP2pArtIsNotHidden() {
+        val local = "http://127.0.0.1:8174/v1/poster/tt0133093"
+        val metahub = "https://images.metahub.space/poster/medium/tt0133093/img"
+        // Clearnet bytes that stand in for a local title URL go under the clearnet URL, never the local one.
+        assertEquals(metahub, ExternalImageCache.diskCacheUrl(local, metahub))
+        // P2P bytes, reached directly or through a local /v1/art redirect, stay under the local URL.
+        assertEquals(local, ExternalImageCache.diskCacheUrl(local, local))
+        assertEquals(local, ExternalImageCache.diskCacheUrl(local, "http://127.0.0.1:8174/v1/art/${"a".repeat(64)}"))
+        // A plain clearnet image keeps its own URL.
+        assertEquals(metahub, ExternalImageCache.diskCacheUrl(metahub, metahub))
+    }
+
+    @Test
+    fun catalogArtHashLinksGetTheTitleFallback() {
+        val hash = "7".repeat(64)
+        val base = "http://127.0.0.1:8174"
+        // Catalog detail JSON keeps /v1/art/<hash>; the app keeps the hash and adds the title fallback.
+        val detail = CatalogTitleDetail.from(
+            JSONObject()
+                .put("imdbId", "tt0133093")
+                .put("poster", "/v1/art/$hash")
+                .put("backdrop", "https://images.metahub.space/background/medium/tt0133093/img"),
+            base,
+        )
+        assertEquals("$base/v1/poster/tt0133093?hash=$hash", detail.poster)
+        assertEquals("https://images.metahub.space/background/medium/tt0133093/img", detail.backdrop)
+        assertEquals("/v1/backdrop/tt0133093?hash=$hash", titleArtUrl("/v1/art/$hash", "backdrop", "imdb:tt0133093"))
+        // No IMDb id, or art that is not local: no change.
+        assertEquals("$base/v1/art/$hash", titleArtUrl("$base/v1/art/$hash", "poster", "mb:album-1"))
+        assertEquals("https://example.com/v1/art/$hash", titleArtUrl("https://example.com/v1/art/$hash", "poster", "tt0133093"))
+    }
+
+    @Test
+    fun privacyTurnedOnDuringStandInDiskReadStopsTheClearnetRequest() = runBlocking {
+        val metahub = "https://images.metahub.space/poster/medium/tt0133093/img"
+        val server = LoopbackStubServer { path, _ ->
+            if (path == "/v1/poster/tt0133093") StubResponse(code = 302, headers = mapOf("Location" to metahub))
+            else StubResponse(code = 404)
+        }
+        val tempDir = java.nio.file.Files.createTempDirectory("pt-stand-in-test").toFile()
+        val prevDir = ExternalImageCache.diskDirectory()
+        val clearnet = java.util.Collections.synchronizedList(mutableListOf<String>())
+        try {
+            val baseUrl = "http://127.0.0.1:${server.port}"
+            ExternalImageCache.setDiskDirectoryForTesting(tempDir)
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = baseUrl, failClosed = false)
+            // The hook records each clearnet request and stops it before any network traffic.
+            ExternalDiscoveryApi.clearnetRequestHook = {
+                clearnet.add(it)
+                throw java.io.IOException("test: no clearnet traffic")
+            }
+
+            // Control: with privacy modes off, the stand-in request reaches clearnet.
+            assertNull(ExternalImageCache.loadBitmap("$baseUrl/v1/poster/tt0133093"))
+            assertEquals(listOf(metahub), clearnet.toList())
+
+            // Privacy modes turn on while the stand-in's disk entry is read: no clearnet request may start.
+            clearnet.clear()
+            ExternalImageCache.clearNegativeCache()
+            ExternalImageCache.diskReadHook = {
+                if (it == metahub) ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = baseUrl, failClosed = true)
+            }
+            assertNull(ExternalImageCache.loadBitmap("$baseUrl/v1/poster/tt0133093"))
+            assertEquals(emptyList<String>(), clearnet.toList())
+        } finally {
+            ExternalImageCache.diskReadHook = null
+            ExternalImageCache.setDiskDirectoryForTesting(prevDir)
+            tempDir.deleteRecursively()
             server.stop()
         }
     }

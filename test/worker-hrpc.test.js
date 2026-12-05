@@ -95,7 +95,16 @@ test('protocol bridge auto-detects HRPC and serves all 8 commands including stre
     settings: { view: () => ({ replicate: false, cacheMaxGb: 4 }) },
     node: {
       meta: {
-        getArt: async (id) => (id === artHex ? { mime: 'image/webp', bytes: artBytes } : null)
+        getCard: async (id) =>
+          ({
+            'imdb:tt0133093': { id, posterHash: artHex },
+            'imdb:tt0000002': { id, posterHash: 'd'.repeat(64) }
+          })[id] || null,
+        getArt: async (id) =>
+          id === artHex || id === 'd'.repeat(64) ? { mime: 'image/webp', bytes: artBytes } : null,
+        getLocalCard: async (id) => peerState.node.meta.getCard(id),
+        // Bytes for tt0000002's poster exist only on peers, never on this device.
+        getLocalArt: async (id) => (id === artHex ? { mime: 'image/webp', bytes: artBytes } : null)
       }
     },
     mirror: {
@@ -190,6 +199,23 @@ test('protocol bridge auto-detects HRPC and serves all 8 commands including stre
   assert.equal(art.found, true)
   assert.equal(art.mime, 'image/webp')
   assert.ok(b4a.equals(art.bytes, artBytes))
+
+  // 6b. artGet by IMDb title: local P2P bytes when this device holds them; a miss tells the app to use clearnet.
+  const titleArt = await client.artGet({ kind: 'poster', id: 'tt0133093', provider: '' })
+  assert.equal(titleArt.found, true)
+  assert.equal(titleArt.etag, `"${artHex}"`)
+  assert.ok(b4a.equals(titleArt.bytes, artBytes))
+  const missingTitleArt = await client.artGet({ kind: 'poster', id: 'tt0000002', provider: '' })
+  assert.equal(missingTitleArt.found, false)
+  // The app passes the hash it already knows as `<tt>:<hash>`. It loads from this device even when the title's
+  // card is only on peers.
+  const hintedTitleArt = await client.artGet({
+    kind: 'poster',
+    id: `tt0000003:${artHex}`,
+    provider: ''
+  })
+  assert.equal(hintedTitleArt.found, true)
+  assert.equal(hintedTitleArt.etag, `"${artHex}"`)
 
   // 7. controlStream (search.sources)
   const searchStream = client.controlStream({

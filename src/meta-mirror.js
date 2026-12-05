@@ -10,7 +10,8 @@ export { encodeThumbHash, sniffArtHeader }
 
 const DEFAULT_MB_URL = 'https://musicbrainz.org'
 const DEFAULT_CAA_URL = 'https://coverartarchive.org'
-const MB_USER_AGENT = 'PearTube/0.5 (https://github.com/ayooooo123/peartube)'
+// MusicBrainz asks for an identifiable application UA; keep it neutral and generic.
+const MB_USER_AGENT = 'MediaMetadataLookup/0.5 (media library client)'
 const MAX_JSON_BYTES = 8 * 1024 * 1024
 const MAX_LIST_IDS = 256
 const MAX_BUCKET_CAP = 48

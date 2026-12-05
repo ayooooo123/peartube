@@ -1,10 +1,10 @@
 // InnerTube YouTube search + channel browsing, plus native Rumble video playback
 // via Rumble's public oEmbed and embedJS endpoints (no HTML scraping or challenge bypass).
 import { acquireIdFor, asText, parseYoutubeFeedXml } from './discover-feeds.js'
+import { BROWSER_UA } from './external/http-client.js'
 import { extractYoutubeVideoId, fetchYoutubeInnerTubePlayer } from './discover-platforms.js'
 
-const YT_WEB_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+const YT_WEB_UA = BROWSER_UA
 const YT_WEB_CLIENT = { clientName: 'WEB', clientVersion: '2.20260101.00.00', hl: 'en', gl: 'US' }
 const YT_VIDEOS_TAB_PARAMS = 'EgZ2aWRlb3PyBgQKAjoA'
 const YT_STREAMS_TAB_PARAMS = 'EgdzdHJlYW1z8gYECgJ6AA=='

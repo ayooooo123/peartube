@@ -17,8 +17,10 @@ export function createGuardedHttpsAgent(allowPrivate = privateUrlsAllowed()) {
 }
 
 // Blend in with a normal desktop browser so external hosts see ordinary traffic.
-const DEFAULT_UA =
+// Shared across discovery/art fetch paths; bump the Chrome version here once.
+export const BROWSER_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+const DEFAULT_UA = BROWSER_UA
 const MAX_REDIRECTS = 6
 const REDIRECT_CODES = new Set([301, 302, 303, 307, 308])
 const ALLOWED_PROXY_HEADERS = new Set([

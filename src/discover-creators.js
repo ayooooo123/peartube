@@ -1,5 +1,6 @@
 // Multi-platform creator channel search helpers for Discover browse (Rumble, Odysee, PeerTube).
 import { asText } from './discover-feeds.js'
+import { BROWSER_UA } from './external/http-client.js'
 
 const TIMEOUT_MS = 12_000
 const ODYSEE_SEARCH_BASE = 'https://lighthouse.odysee.tv/search'
@@ -149,8 +150,7 @@ export async function searchRumbleCreatorsViaUbit({
           maxBytes: 128 * 1024,
           headers: {
             accept: 'application/json',
-            'user-agent':
-              'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            'user-agent': BROWSER_UA
           }
         }).catch(() => null)
         if (r && r.status >= 200 && r.status < 300) {

@@ -112,7 +112,7 @@ final class TvArtworkCache {
         let task = Task<UIImage?, Never> {
             var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 12)
             req.assumesHTTP3Capable = false
-            req.setValue("PearTubeTV/1.0", forHTTPHeaderField: "User-Agent")
+            req.setValue("MediaClient/1.0", forHTTPHeaderField: "User-Agent")
             guard let (data, response) = try? await URLSession.shared.data(for: req),
                   let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode),
@@ -635,7 +635,7 @@ actor TvMediaClient {
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.assumesHTTP3Capable = false
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("PearTubeTV/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("MediaClient/1.0", forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await session.data(for: req),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else {

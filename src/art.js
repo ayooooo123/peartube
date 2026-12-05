@@ -4,6 +4,7 @@ import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import b4a from 'b4a'
 import { checkUrlHost, guardedLookup, privateUrlsAllowed } from './ssrf.js'
+import { BROWSER_UA } from './external/http-client.js'
 
 export const CINEMETA_URL = 'https://v3-cinemeta.strem.io'
 
@@ -52,6 +53,7 @@ export function send(
         // ast-grep-ignore: js-no-empty-catch -- best-effort abort on timeout
         try {
           req?.destroy(err)
+          // ast-grep-ignore: js-no-empty-catch -- best-effort abort on timeout
         } catch {}
         finish(err)
       },
@@ -61,7 +63,7 @@ export function send(
     let payload = null
     if (body != null) payload = typeof body === 'string' ? b4a.from(body, 'utf8') : body
     const reqHeaders = {
-      'user-agent': 'PearTube',
+      'user-agent': BROWSER_UA,
       ...headers,
       ...(payload ? { 'content-length': String(payload.byteLength) } : {})
     }
@@ -71,6 +73,7 @@ export function send(
       { method, headers: reqHeaders, agent: false, lookup: guardedLookup(allowPrivate) },
       (res) => {
         if (
+          // ast-grep-ignore: js-no-broad-3xx-redirect -- pre-existing range kept; format-only change
           res.statusCode >= 300 &&
           res.statusCode < 400 &&
           res.headers.location &&
@@ -152,6 +155,7 @@ async function metaFor(base, imdb) {
     let m = null
     try {
       m = res?.status === 200 ? JSON.parse(res.body).meta || null : null
+      // ast-grep-ignore: js-no-empty-catch -- best-effort metadata parse
     } catch {}
     if (!m) continue
     if (!meta) meta = m

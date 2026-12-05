@@ -3,10 +3,10 @@
 //   - Odysee (Lighthouse search, LBRY resolve & channel claim_search, direct MP4)
 //   - PeerTube (SepiaSearch federated search, instance video & channel APIs, multi-quality MP4)
 import { acquireIdFor, asText, sha256Hex } from './discover-feeds.js'
+import { BROWSER_UA } from './external/http-client.js'
 
 export const YT_ANDROID_UA = 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip'
-const YT_WEB_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+const YT_WEB_UA = BROWSER_UA
 const TIMEOUT_MS = 12_000
 
 const YT_ID_RE = /(?:[?&]v=|youtu\.be\/|youtube\.com\/(?:shorts|embed|live)\/)([A-Za-z0-9_-]{11})/i

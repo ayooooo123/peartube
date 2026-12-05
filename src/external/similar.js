@@ -1,4 +1,5 @@
-// Multi-signal similar shows & movies engine (Cinemeta zero-key + optional TMDB fusion).
+// Multi-signal similar shows & movies engine (Cinemeta zero-key + Wikidata film series +
+// optional TMDB fusion).
 // Strictly honors `isClearnetBlocked()` (p2pOnlyMetadata / privateRouting).
 import { CINEMETA_URL } from '../art.js'
 import { createGuardedHttpsAgent, httpJson } from './http-client.js'
@@ -16,6 +17,7 @@ import {
   scoreSimilarCandidate,
   STOP_WORDS
 } from './similar-score.js'
+import { fetchSeriesMembers } from './similar-series.js'
 
 export {
   buildSeedProfile,
@@ -29,6 +31,7 @@ const META_TTL_MS = 30 * 60_000
 const SIMILAR_TTL_MS = 30 * 60_000
 const TMDB_BASE = 'https://api.themoviedb.org/3'
 const PROLIFIC_CAST_THRESHOLD = 16
+const SERIES_ENRICH_MAX = 6
 
 function signalPriority(entry) {
   let priority = 0
@@ -176,10 +179,13 @@ export function createSimilarEngine({
     return String(getCinemetaUrl() || CINEMETA_URL).replace(/\/+$/, '')
   }
 
-  async function safeJson(url, timeoutMs = 4500) {
-    const res = await httpJsonFn(url, { timeoutMs, allowPrivate, agent: httpsAgent }).catch(
-      () => null
-    )
+  async function safeJson(url, timeoutMs = 4500, headers = undefined) {
+    const res = await httpJsonFn(url, {
+      timeoutMs,
+      allowPrivate,
+      agent: httpsAgent,
+      headers
+    }).catch(() => null)
     if (!res || res.status !== 200) return null
     return res.data
   }
@@ -318,10 +324,12 @@ export function createSimilarEngine({
     const tmdbPromise = tmdbKey
       ? resolveTmdbCollaborative(seed, mediaType, tmdbKey)
       : Promise.resolve([])
+    const seriesPromise = fetchSeriesMembers(safeJson, imdbId, seedProfile.year)
     // Overlap slow genre catalog downloads with fast search -> enrichment -> 2-hop discovery.
-    const [searchResults, tmdbHits] = await Promise.all([
+    const [searchResults, tmdbHits, seriesMembers] = await Promise.all([
       Promise.all(searchJobs.map((j) => j.promise)),
-      tmdbPromise
+      tmdbPromise,
+      seriesPromise
     ])
 
     const pool = new Map()
@@ -368,13 +376,22 @@ export function createSimilarEngine({
       }
       for (const s of hit.signals) upsert(stub, s, idx)
     }
+    // Same-series members (Wikidata P179) carry `series:<shared-cast weight 0..1>`.
+    const seriesEntries = []
+    for (const [idx, m] of seriesMembers.entries()) {
+      const stub = { imdb_id: m.imdbId, type: mediaType, year: m.year }
+      const entry = upsert(stub, `series:${m.weight}`, idx)
+      if (entry) seriesEntries.push(entry)
+    }
 
     const unenriched = [...pool.values()]
       .filter((e) => !e.enriched && [...e.signals].some((s) => !s.startsWith('genre:')))
       .sort((a, b) => signalPriority(b) - signalPriority(a) || a.bestRank - b.bestRank)
 
-    // Reserve slots for non-franchise cast/creator hits so franchise results cannot starve
-    // shared-universe titles (e.g. Kevin Conroy -> Justice League Unlimited).
+    // Same-series titles enrich first: Cinemeta search hits carry no genres, so an entry that is
+    // never enriched cannot score. Then reserve slots for non-franchise cast/creator hits so
+    // franchise results cannot starve shared-universe titles (e.g. Kevin Conroy -> Justice
+    // League Unlimited).
     const toEnrich = []
     const pickedIds = new Set()
     const pickEntry = (entry) => {
@@ -382,12 +399,17 @@ export function createSimilarEngine({
       pickedIds.add(entry.id)
       toEnrich.push(entry)
     }
+    for (const entry of seriesEntries) {
+      if (toEnrich.length >= SERIES_ENRICH_MAX) break
+      if (!entry.enriched) pickEntry(entry)
+    }
+    const seriesPicked = toEnrich.length
     for (const entry of unenriched) {
       const hasFranchise = [...entry.signals].some((s) => s.startsWith('franchise:'))
-      if (!hasFranchise && toEnrich.length < 5) pickEntry(entry)
+      if (!hasFranchise && toEnrich.length < seriesPicked + 5) pickEntry(entry)
     }
     for (const entry of unenriched) {
-      if (toEnrich.length >= 12) break
+      if (toEnrich.length >= seriesPicked + 12) break
       pickEntry(entry)
     }
 

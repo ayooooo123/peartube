@@ -158,6 +158,7 @@ export function parseSignals(signals) {
   let directorSearchHit = false
   let hop2WriterHit = false
   let hop2StemHit = false
+  let seriesWeight = null
   let tmdbRecRank = null
   let tmdbSimRank = null
   const castSearchNames = []
@@ -167,7 +168,10 @@ export function parseSignals(signals) {
     else if (s.startsWith('director:')) directorSearchHit = true
     else if (s.startsWith('cast:')) castSearchNames.push(s.slice(5).toLowerCase())
     else if (s.startsWith('hop2-writer:')) hop2WriterHit = true
-    else if (s.startsWith('hop2-stem:')) hop2StemHit = true
+    else if (s.startsWith('series:')) {
+      const w = Number(s.slice(7))
+      if (Number.isFinite(w) && (seriesWeight === null || w > seriesWeight)) seriesWeight = w
+    } else if (s.startsWith('hop2-stem:')) hop2StemHit = true
     else if (s.startsWith('tmdb:rec:')) {
       const rank = Number(s.slice(9))
       if (Number.isFinite(rank) && (tmdbRecRank === null || rank < tmdbRecRank)) tmdbRecRank = rank
@@ -183,7 +187,8 @@ export function parseSignals(signals) {
     hop2StemHit,
     tmdbRecRank,
     tmdbSimRank,
-    castSearchNames
+    castSearchNames,
+    seriesWeight
   }
 }
 
@@ -297,7 +302,13 @@ export function scoreSimilarCandidate(seedProfile, candidateMeta, ctx = {}) {
   const sharedWriters = candWriters.filter((x) => seedProfile.writerSet.has(x)).length
   const sharedDirectors = candDirectors.filter((x) => seedProfile.directorSet.has(x)).length
 
-  if (inter === 0 && sharedWriters === 0 && sharedDirectors === 0 && sig.tmdbRecRank === null) {
+  if (
+    inter === 0 &&
+    sharedWriters === 0 &&
+    sharedDirectors === 0 &&
+    sig.tmdbRecRank === null &&
+    sig.seriesWeight === null
+  ) {
     return null
   }
 
@@ -321,12 +332,18 @@ export function scoreSimilarCandidate(seedProfile, candidateMeta, ctx = {}) {
     seedProfile.primaryGenre && candGenreSet.has(seedProfile.primaryGenre)
   )
   const candRating = Number.parseFloat(candidateMeta?.imdbRating || candidateMeta?.rating || '')
-  const rawFranchiseBonus = scoreFranchiseLineage(
-    seedProfile,
-    candidateMeta?.name || candidateMeta?.title || '',
-    hasCreatorOrCast,
-    countryMatch,
-    primaryGenreMatch
+  // A curated film-series link (Wikidata P179) counts like a title-lineage match, so a series
+  // whose titles share no words (Casino Royale -> Quantum of Solace) still ranks as one.
+  // Members sharing more cast with the seed earn up to 32.
+  const rawFranchiseBonus = Math.max(
+    sig.seriesWeight === null ? 0 : 16 + 16 * Math.min(Math.max(sig.seriesWeight, 0), 1),
+    scoreFranchiseLineage(
+      seedProfile,
+      candidateMeta?.name || candidateMeta?.title || '',
+      hasCreatorOrCast,
+      countryMatch,
+      primaryGenreMatch
+    )
   )
   const franchiseBonus =
     rawFranchiseBonus > 0 && Number.isFinite(candRating) && candRating < 6.0
@@ -430,7 +447,8 @@ export function rankSimilarCandidates(seed, candidates, ctx = {}) {
     if (score === null) continue
     const item = normalizeSimilarItem(meta, seedProfile.type)
     if (!item) continue
-    ranked.push({ item, score, franchise: isFranchiseMatch(seedProfile, meta) })
+    const seriesMember = [...(cand?.signals || [])].some((s) => s.startsWith('series:'))
+    ranked.push({ item, score, franchise: seriesMember || isFranchiseMatch(seedProfile, meta) })
   }
   ranked.sort((a, b) => b.score - a.score || a.item.imdbId.localeCompare(b.item.imdbId))
 

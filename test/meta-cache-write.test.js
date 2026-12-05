@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import b4a from 'b4a'
@@ -354,6 +354,11 @@ test(
     assert.ok(await node.meta.getDetail('imdb:tt0000003'))
 
     // Default budget scales up under seedFullMetadata.
+    assert.equal(
+      typeof nodeDefault.meta.cacheLimits,
+      'function',
+      'node.meta.cacheLimits must be exposed'
+    )
     const baseLim = nodeDefault.meta.cacheLimits()
     nodeDefault.meta.setSeedFull(true)
     const seedLim = nodeDefault.meta.cacheLimits()
@@ -363,6 +368,16 @@ test(
     )
   }
 )
+
+async function pollUntil(fn, ms = 15_000) {
+  const end = Date.now() + ms
+  while (Date.now() < end) {
+    const v = await fn()
+    if (v) return v
+    await new Promise((resolve) => setTimeout(resolve, 150))
+  }
+  return null
+}
 
 test(
   'signed Autobee removeKey tombstones persist (0600, bounded) and suppress lagging peer across openPeerApi restart',
@@ -428,18 +443,16 @@ test(
 
     // Peer B subscribes via production peer-commands (persisting metaSources in settings.json).
     const commands = createPeerCommands(() => peerApi.state)
+    assert.equal(commands.has('meta.sources.add'), true, 'HRPC meta.sources.add must exist')
     await commands.dispatchControl('meta.sources.add', { key: ch.key })
     await nodeB.connectPeer(originA.peerKey)
     await nodeB.connectPeer(laggingL.peerKey)
 
-    const synced = await until(
-      async () => {
-        const c = await nodeB.meta.getCard('imdb:tt0111161')
-        return c?.source === ch.key ? c : null
-      },
-      15_000,
-      'Peer B syncs signed card from Origin A'
-    )
+    const synced = await pollUntil(async () => {
+      const c = await nodeB.meta.getCard('imdb:tt0111161')
+      return c?.source === ch.key ? c : null
+    }, 15_000)
+    assert.ok(synced, 'Peer B must sync signed card from Origin A')
     assert.equal(synced.title, 'The Shawshank Redemption')
 
     // Origin A deletes both card and detail from the signed catalog.
@@ -447,18 +460,19 @@ test(
     await originA.meta.removeKey(ch.key, 'detail/imdb:tt0111161')
 
     // 1. Same-process suppression: Peer B suppresses the deleted card & detail even with Lagging Peer L connected.
-    await until(
+    const suppressed = await pollUntil(
       async () =>
         (await nodeB.meta.getCard('imdb:tt0111161')) === null &&
         (await nodeB.meta.getDetail('imdb:tt0111161')) === null,
-      15_000,
-      'Peer B applies signed removal tombstones'
+      15_000
     )
+    assert.ok(suppressed, 'Peer B must apply signed removal tombstones')
     assert.equal(await nodeB.meta.getCard('imdb:tt0111161'), null)
     assert.equal(await nodeB.meta.getDetail('imdb:tt0111161'), null)
 
     // Verify meta-tombstones.json was persisted with mode 0600.
     const tombPath = join(dirB, 'meta-tombstones.json')
+    assert.equal(existsSync(tombPath), true, 'meta-tombstones.json must be persisted on disk')
     assert.equal(statSync(tombPath).mode & 0o777, 0o600)
     const persisted = JSON.parse(readFileSync(tombPath, 'utf8'))
     assert.ok(persisted.includes('card/imdb:tt0111161'))
@@ -488,11 +502,8 @@ test(
     )
 
     await nodeB.connectPeer(laggingL.peerKey)
-    const liveCard = await until(
-      () => nodeB.meta.getCard('imdb:tt0068646'),
-      15_000,
-      'restarted Peer B queries non-tombstoned card from Lagging Peer L'
-    )
+    const liveCard = await pollUntil(() => nodeB.meta.getCard('imdb:tt0068646'), 15_000)
+    assert.ok(liveCard, 'restarted Peer B must query non-tombstoned card from Lagging Peer L')
     assert.equal(liveCard.title, 'The Godfather')
 
     assert.equal(

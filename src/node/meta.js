@@ -281,7 +281,10 @@ export async function createMeta(ctx) {
       (a, b) => Number(Boolean(b.bee.writable)) - Number(Boolean(a.bee.writable))
     )
 
-  async function localGetArt(hashHex) {
+  // `localOnly` reads return only what this device already holds and never wait on peers for missing blocks.
+  const readOpts = (localOnly) => (localOnly ? { wait: false } : { timeout: READ_TIMEOUT_MS })
+
+  async function localGetArt(hashHex, { localOnly = false } = {}) {
     const hash = String(hashHex || '')
       .trim()
       .toLowerCase()
@@ -290,20 +293,20 @@ export async function createMeta(ctx) {
     if (diskHit) return diskHit
     let mismatchErr = null
     for (const src of orderedSources()) {
-      await applied(src.bee)
+      if (!localOnly) await applied(src.bee)
       const artNode = await src.bee.view
-        .get(b4a.from(`art/${hash}`), { timeout: READ_TIMEOUT_MS })
+        .get(b4a.from(`art/${hash}`), readOpts(localOnly))
         .catch(() => null)
       if (!artNode) continue
       const ptr = decodeArtPtr(artNode.value)
       const shardNode = await src.bee.view
-        .get(b4a.from(`shard/${pad5(ptr.shardId)}`), { timeout: READ_TIMEOUT_MS })
+        .get(b4a.from(`shard/${pad5(ptr.shardId)}`), readOpts(localOnly))
         .catch(() => null)
       if (!shardNode) continue
       const shardEntry = decodeShardEntry(shardNode.value)
       const bytes = await withShardCore(src, shardEntry.coreKey, (core) => {
         const blobs = new Hyperblobs(core, { blockSize: ART_BLOB_BLOCK_SIZE })
-        return blobs.get(ptr, { timeout: READ_TIMEOUT_MS })
+        return blobs.get(ptr, readOpts(localOnly))
       }).catch(() => null)
       if (!bytes || bytes.byteLength === 0) continue
       if (artHashHex(bytes) !== hash) {
@@ -349,13 +352,13 @@ export async function createMeta(ctx) {
     return { removed: true, key }
   }
 
-  async function localGetCard(id) {
+  async function localGetCard(id, { localOnly = false } = {}) {
     const cid = canonicalMetaId(id)
     if (!cid) return null
     for (const src of orderedSources()) {
-      await applied(src.bee)
+      if (!localOnly) await applied(src.bee)
       const n = await src.bee.view
-        .get(b4a.from(`card/${cid}`), { timeout: READ_TIMEOUT_MS })
+        .get(b4a.from(`card/${cid}`), readOpts(localOnly))
         .catch(() => null)
       if (n) return { ...decodeCard(n.value), source: src.key }
     }
@@ -365,13 +368,13 @@ export async function createMeta(ctx) {
 
   const cacheLocal = (input) => cacheLocalMeta(artCache, cardCache, input)
 
-  async function localGetDetail(id) {
+  async function localGetDetail(id, { localOnly = false } = {}) {
     const cid = canonicalMetaId(id)
     if (!cid) return null
     for (const src of orderedSources()) {
-      await applied(src.bee)
+      if (!localOnly) await applied(src.bee)
       const n = await src.bee.view
-        .get(b4a.from(`detail/${cid}`), { timeout: READ_TIMEOUT_MS })
+        .get(b4a.from(`detail/${cid}`), readOpts(localOnly))
         .catch(() => null)
       if (n) return { ...decodeDetail(n.value), source: src.key }
     }
@@ -405,6 +408,10 @@ export async function createMeta(ctx) {
     (await localGetDetail(id)) || (isBootstrappingSource() ? null : peerMesh.queryDetail(id))
   const getArt = async (hashHex) =>
     (await localGetArt(hashHex)) || (isBootstrappingSource() ? null : peerMesh.queryArt(hashHex))
+  const LOCAL_ONLY = { localOnly: true }
+  const getLocalCard = (id) => localGetCard(id, LOCAL_ONLY)
+  const getLocalDetail = (id) => localGetDetail(id, LOCAL_ONLY)
+  const getLocalArt = (hashHex) => localGetArt(hashHex, LOCAL_ONLY)
 
   async function listCards(metaKey) {
     const src = requireSource(metaKey)
@@ -469,6 +476,9 @@ export async function createMeta(ctx) {
     getCard,
     getDetail,
     getArt,
+    getLocalCard,
+    getLocalDetail,
+    getLocalArt,
     getList,
     listCards,
     searchIndex,

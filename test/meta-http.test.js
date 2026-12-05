@@ -119,6 +119,16 @@ function makeMockMeta () {
     async getArt (hashHex) {
       return artStore.get(hashHex) || null
     },
+    // Records and bytes that this device holds; the mock holds everything unless a test overrides these.
+    async getLocalCard (id) {
+      return this.getCard(id)
+    },
+    async getLocalDetail (id) {
+      return this.getDetail(id)
+    },
+    async getLocalArt (hashHex) {
+      return this.getArt(hashHex)
+    },
     async getList (kind, slug) {
       return lists.get(`${kind}/${slug}`) || null
     },
@@ -260,17 +270,15 @@ test('legacy /v1/poster and /v1/backdrop prefer P2P and fail closed under privac
   assert.ok(metaHttp, 'src/meta-http.js must exist')
   const { base, state, meta, clearnetCalls, setP2pOnlySetting } = await startServer(t)
 
-  // 1. P2P hit serves the verified P2P bytes with zero clearnet lookups.
+  // 1. P2P hit redirects to /v1/art/:hash with zero clearnet lookups.
   const p2pPoster = await fetch(`${base}/v1/poster/tt0133093`, { redirect: 'manual' })
-  assert.equal(p2pPoster.status, 200)
-  assert.equal(p2pPoster.headers.get('content-type'), 'image/webp')
+  assert.equal(p2pPoster.status, 302)
+  assert.equal(p2pPoster.headers.get('location'), `/v1/art/${POSTER_HASH}`)
   assert.equal(p2pPoster.headers.get('cache-control'), 'public, max-age=86400')
-  assert.equal(p2pPoster.headers.get('etag'), `"${POSTER_HASH}"`)
-  assert.deepEqual(b4a.from(await p2pPoster.arrayBuffer()), WEBP_BYTES)
 
   const p2pBackdrop = await fetch(`${base}/v1/backdrop/tt0133093`, { redirect: 'manual' })
-  assert.equal(p2pBackdrop.status, 200)
-  assert.equal(p2pBackdrop.headers.get('etag'), `"${BACKDROP_HASH}"`)
+  assert.equal(p2pBackdrop.status, 302)
+  assert.equal(p2pBackdrop.headers.get('location'), `/v1/art/${BACKDROP_HASH}`)
   assert.deepEqual(clearnetCalls.poster, [], 'zero clearnet poster calls on P2P hit')
   assert.deepEqual(clearnetCalls.backdrop, [], 'zero clearnet backdrop calls on P2P hit')
 
@@ -296,8 +304,8 @@ test('legacy /v1/poster and /v1/backdrop prefer P2P and fail closed under privac
 
   // P2P hits still succeed under privateRouting!
   const privP2p = await fetch(`${base}/v1/poster/tt0133093`, { redirect: 'manual' })
-  assert.equal(privP2p.status, 200)
-  assert.deepEqual(b4a.from(await privP2p.arrayBuffer()), WEBP_BYTES)
+  assert.equal(privP2p.status, 302)
+  assert.equal(privP2p.headers.get('location'), `/v1/art/${POSTER_HASH}`)
   state.node.privateRouting = false
 
   // 4. p2pOnlyMetadata fallback setting (when node.meta is absent) fails closed with 404 and zero clearnet calls.
@@ -516,16 +524,16 @@ test('real createNode + createApi end-to-end metadata HTTP integration (no mocks
   assert.equal(search.hits[0].id, 'imdb:tt0133093')
   assert.equal(search.hits[0].posterUrl, `/v1/art/${posterArt.hash}`)
 
-  // /v1/poster serves the exact verified P2P bytes; /v1/backdrop reads detail.backdropHash.
-  const posterRes = await fetch(`${base}/v1/poster/tt0133093`, { redirect: 'manual' })
-  assert.equal(posterRes.status, 200)
-  assert.deepEqual(b4a.from(await posterRes.arrayBuffer()), posterBytes)
-  const artBytes = b4a.from(await (await fetch(`${base}/v1/art/${posterArt.hash}`)).arrayBuffer())
+  // /v1/poster resolves P2P first -> /v1/art/:hash serves exact verified bytes; /v1/backdrop reads detail.backdropHash!
+  const posterRedir = await fetch(`${base}/v1/poster/tt0133093`, { redirect: 'manual' })
+  assert.equal(posterRedir.status, 302)
+  assert.equal(posterRedir.headers.get('location'), `/v1/art/${posterArt.hash}`)
+  const artBytes = b4a.from(await (await fetch(`${base}${posterRedir.headers.get('location')}`)).arrayBuffer())
   assert.deepEqual(artBytes, posterBytes)
 
-  const backdropRes = await fetch(`${base}/v1/backdrop/tt0133093`, { redirect: 'manual' })
-  assert.equal(backdropRes.status, 200)
-  assert.equal(backdropRes.headers.get('etag'), `"${backdropArt.hash}"`)
+  const backdropRedir = await fetch(`${base}/v1/backdrop/tt0133093`, { redirect: 'manual' })
+  assert.equal(backdropRedir.status, 302)
+  assert.equal(backdropRedir.headers.get('location'), `/v1/art/${backdropArt.hash}`)
   assert.deepEqual(clearnetHits, [], 'zero clearnet calls when P2P metadata serves poster and backdrop')
 
   // Toggling p2pOnlyMetadata on blocks clearnet misses, and toggling it back off re-enables clearnet fallback.
@@ -617,25 +625,48 @@ test('legacy /v1/poster/:tt rejects active MIME, empty base64, and non-http sche
   assert.equal(spaceRedirRes.headers.get('location'), 'https://example.com/a b.jpg')
 })
 
-test('legacy /v1/poster/:tt falls back to clearnet when the card names art whose bytes never arrive', async t => {
+test('legacy /v1/poster/:tt goes straight to clearnet when the card names art that is not on this device', async t => {
   const { base, state, meta, clearnetCalls } = await startServer(t)
-  // The card has a posterHash, but the peers that seed the bytes are offline, so the art lookup never settles.
-  meta.getArt = () => new Promise(() => {})
+  // The card names a posterHash, but the bytes are not local and the peers that seed them are offline.
+  meta.getLocalArt = async () => null
+  const peerReads = []
+  meta.getArt = hash => {
+    peerReads.push(hash)
+    return new Promise(() => {})
+  }
 
-  const card = await (await fetch(`${base}/v1/meta/card/imdb:tt0133093`)).json()
-  assert.equal(card.posterHash, POSTER_HASH)
-
-  const started = Date.now()
   const res = await fetch(`${base}/v1/poster/tt0133093`, { redirect: 'manual' })
-  const elapsedMs = Date.now() - started
   assert.equal(res.status, 302)
   assert.equal(res.headers.get('location'), 'https://images.metahub.space/poster/medium/tt0133093/img')
-  assert.ok(elapsedMs < 6_000, `fallback answered in ${elapsedMs} ms, inside the app's 8 s image read timeout`)
   assert.deepEqual(clearnetCalls.poster, ['tt0133093'])
+  assert.deepEqual(peerReads, [], 'clearnet mode never waits on peers for title art')
 
-  // Privacy modes have no clearnet fallback, so a P2P miss stays a miss.
-  meta.getArt = async () => null
+  // Privacy modes have no clearnet fallback, so they keep the card's hash redirect and let /v1/art wait on peers.
   state.node.privateRouting = true
-  assert.equal((await fetch(`${base}/v1/poster/tt0133093`, { redirect: 'manual' })).status, 404)
+  const priv = await fetch(`${base}/v1/poster/tt0133093`, { redirect: 'manual' })
+  assert.equal(priv.status, 302)
+  assert.equal(priv.headers.get('location'), `/v1/art/${POSTER_HASH}`)
   assert.deepEqual(clearnetCalls.poster, ['tt0133093'])
+})
+
+test('legacy /v1/poster/:tt checks privacy again when the clearnet lookup returns', async t => {
+  let flip = () => {}
+  const { base, state } = await startServer(t, {
+    posterUrl: async tt => {
+      flip()
+      return `https://images.metahub.space/poster/medium/${tt}/img`
+    }
+  })
+  // Private routing turns on while the clearnet lookup for a title with no P2P card runs.
+  flip = () => { state.node.privateRouting = true }
+  const res = await fetch(`${base}/v1/poster/tt0000001`, { redirect: 'manual' })
+  assert.equal(res.status, 404)
+  assert.equal(res.headers.get('location'), null, 'no public redirect after privacy turned on')
+
+  // A title whose card names a hash gets the P2P redirect after the flip, never the clearnet one.
+  state.node.privateRouting = false
+  state.node.meta.getLocalArt = async () => null
+  const withCard = await fetch(`${base}/v1/poster/tt0133093`, { redirect: 'manual' })
+  assert.equal(withCard.status, 302)
+  assert.equal(withCard.headers.get('location'), `/v1/art/${POSTER_HASH}`)
 })

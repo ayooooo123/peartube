@@ -652,6 +652,19 @@ class MetaAndThumbHashTest {
     }
 
     @Test
+    fun clearnetStandInBytesKeepTheirOwnCacheKeySoLaterP2pArtIsNotHidden() {
+        val local = "http://127.0.0.1:8174/v1/poster/tt0133093"
+        val metahub = "https://images.metahub.space/poster/medium/tt0133093/img"
+        // Clearnet bytes that stand in for a local title URL go under the clearnet URL, never the local one.
+        assertEquals(metahub, ExternalImageCache.diskCacheUrl(local, metahub))
+        // P2P bytes, reached directly or through a local /v1/art redirect, stay under the local URL.
+        assertEquals(local, ExternalImageCache.diskCacheUrl(local, local))
+        assertEquals(local, ExternalImageCache.diskCacheUrl(local, "http://127.0.0.1:8174/v1/art/${"a".repeat(64)}"))
+        // A plain clearnet image keeps its own URL.
+        assertEquals(metahub, ExternalImageCache.diskCacheUrl(metahub, metahub))
+    }
+
+    @Test
     fun resolveAlbumArtUrlHitsDiskCacheBeforeMetaSearchAndDeduplicatesConcurrentCalls() = runBlocking {
         val tempDir = java.nio.file.Files.createTempDirectory("pt-album-art-test").toFile()
         val prevDir = ExternalImageCache.diskDirectory()

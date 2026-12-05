@@ -99,7 +99,10 @@ test('protocol bridge auto-detects HRPC and serves all 8 commands including stre
           'imdb:tt0133093': { id, posterHash: artHex },
           'imdb:tt0000002': { id, posterHash: 'd'.repeat(64) }
         })[id] || null,
-        getArt: async (id) => (id === artHex ? { mime: 'image/webp', bytes: artBytes } : null)
+        getArt: async (id) => (id === artHex || id === 'd'.repeat(64) ? { mime: 'image/webp', bytes: artBytes } : null),
+        getLocalCard: async (id) => peerState.node.meta.getCard(id),
+        // Bytes for tt0000002's poster exist only on peers, never on this device.
+        getLocalArt: async (id) => (id === artHex ? { mime: 'image/webp', bytes: artBytes } : null)
       }
     },
     mirror: {
@@ -195,7 +198,7 @@ test('protocol bridge auto-detects HRPC and serves all 8 commands including stre
   assert.equal(art.mime, 'image/webp')
   assert.ok(b4a.equals(art.bytes, artBytes))
 
-  // 6b. artGet by IMDb title: P2P bytes when reachable; a miss (bytes not reachable) tells the app to use clearnet.
+  // 6b. artGet by IMDb title: local P2P bytes when this device holds them; a miss tells the app to use clearnet.
   const titleArt = await client.artGet({ kind: 'poster', id: 'tt0133093', provider: '' })
   assert.equal(titleArt.found, true)
   assert.equal(titleArt.etag, `"${artHex}"`)

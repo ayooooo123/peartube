@@ -5,11 +5,6 @@ const HEX64_LOWER = /^[0-9a-f]{64}$/
 const IMDB_TT = /^tt\d{5,10}$/
 const ART_HASH_PATH = /^\/v1\/art\/([0-9a-f]{64})$/
 const LEGACY_ART_PATH = /^\/v1\/(poster|backdrop|logo)\/(tt\d{5,10})$/
-// Art that is not on this device waits on the peers that seed it. When clearnet art is allowed, a title's
-// poster stops waiting after these budgets and falls back to clearnet, so offline seeders cost a short delay
-// and not a missing poster.
-const P2P_CARD_WAIT_MS = 2_000
-const P2P_ART_WAIT_MS = 3_000
 const LEGACY_ART_CACHE_CONTROL = 'public, max-age=86400'
 const META_CARD_PATH = /^\/v1\/meta\/card\/(.+)$/
 const META_DETAIL_PATH = /^\/v1\/meta\/detail\/(.+)$/
@@ -96,31 +91,38 @@ export function serializeDetail(detail, source = undefined) {
   }
 }
 
-function within(promise, ms) {
-  if (!Number.isFinite(ms)) return Promise.resolve(promise).catch(() => null)
-  let timer
-  return Promise.race([
-    Promise.resolve(promise).catch(() => null),
-    new Promise((resolve) => {
-      timer = setTimeout(resolve, ms, null)
-    })
-  ]).finally(() => clearTimeout(timer))
+async function settle(call) {
+  try {
+    return (await call()) || null
+  } catch (err) {
+    void err
+    return null
+  }
 }
 
-// P2P bytes for an IMDb title's poster, backdrop, or logo, or null when the title has no P2P art or its bytes
-// do not arrive in time. `wait: true` drops the time budgets, for privacy modes that have no clearnet fallback.
-export async function legacyP2pArt(meta, kind, tt, { wait = false } = {}) {
-  if (!meta?.getCard || !meta.getArt || !IMDB_TT.test(tt)) return null
-  const cardWait = wait ? Infinity : P2P_CARD_WAIT_MS
-  const card = await within(meta.getCard(`imdb:${tt}`), cardWait)
+// The art hash that an IMDb title's card names for `kind`. `local: true` reads only the records that this
+// device holds and never waits on peers.
+async function titleArtHash(meta, kind, tt, local) {
+  const getCard = local ? meta?.getLocalCard : meta?.getCard
+  const getDetail = local ? meta?.getLocalDetail : meta?.getDetail
+  if (!getCard || !IMDB_TT.test(tt)) return ''
+  const card = await settle(() => getCard.call(meta, `imdb:${tt}`))
   let hash = card?.[`${kind}Hash`] || ''
-  if (kind === 'backdrop' && !hash && meta.getDetail) {
-    const detail = await within(meta.getDetail(`imdb:${tt}`), cardWait)
+  if (kind === 'backdrop' && !hash && getDetail) {
+    const detail = await settle(() => getDetail.call(meta, `imdb:${tt}`))
     hash = detail?.backdropHash || ''
   }
   if (kind === 'backdrop' && !hash) hash = card?.posterHash || ''
-  if (!HEX64_LOWER.test(hash)) return null
-  const art = await within(meta.getArt(hash), wait ? Infinity : P2P_ART_WAIT_MS)
+  return HEX64_LOWER.test(hash) ? hash : ''
+}
+
+// P2P bytes for an IMDb title's poster, backdrop, or logo, or null. `local: true` returns only bytes that this
+// device already holds, so a title whose seeders are offline costs no wait when clearnet art can stand in.
+export async function titleArt(meta, kind, tt, { local }) {
+  const hash = await titleArtHash(meta, kind, tt, local)
+  const getArt = local ? meta?.getLocalArt : meta?.getArt
+  if (!hash || !getArt) return null
+  const art = await settle(() => getArt.call(meta, hash))
   return art?.bytes?.byteLength ? { ...art, hash } : null
 }
 
@@ -170,26 +172,29 @@ export async function handleLegacyArtRequest(req, res, url, state, cors) {
   const match = url.pathname.match(LEGACY_ART_PATH)
   if (!match) return false
   const [, kind, tt] = match
-  const clearnetBlocked = isClearnetMetaBlocked(state)
-  const p2pArt = await legacyP2pArt(state.node?.meta, kind, tt, { wait: clearnetBlocked })
-  if (p2pArt) {
-    res.writeHead(200, {
-      ...cors,
-      'content-type': p2pArt.mime || 'image/webp',
-      'content-length': String(p2pArt.bytes.byteLength),
-      'cache-control': LEGACY_ART_CACHE_CONTROL,
-      'x-content-type-options': 'nosniff',
-      etag: `"${p2pArt.hash}"`
-    })
-    res.end(p2pArt.bytes)
-    return true
-  }
+  const meta = state.node?.meta
   const missingStatus = url.searchParams?.get('optional') === '1' ? 204 : 404
-  if (clearnetBlocked) {
-    res.writeHead(missingStatus, cors)
+  // Privacy modes have no clearnet fallback: point at the card's art and let /v1/art wait on the peers.
+  const sendP2pArt = async () => {
+    const hash = await titleArtHash(meta, kind, tt, false)
+    res.writeHead(
+      hash ? 302 : missingStatus,
+      hash ? { ...cors, location: `/v1/art/${hash}`, 'cache-control': LEGACY_ART_CACHE_CONTROL } : cors
+    )
     res.end()
     return true
   }
+  if (isClearnetMetaBlocked(state)) return sendP2pArt()
+  // Clearnet is allowed: point at the P2P art only when this device already holds the bytes, so a title
+  // whose seeders are offline gets the clearnet copy at once and not a blank poster.
+  const local = await titleArt(meta, kind, tt, { local: true })
+  if (local) {
+    res.writeHead(302, { ...cors, location: `/v1/art/${local.hash}`, 'cache-control': LEGACY_ART_CACHE_CONTROL })
+    res.end()
+    return true
+  }
+  // Privacy settings can change while this request runs, so check them again around the clearnet lookup.
+  if (isClearnetMetaBlocked(state)) return sendP2pArt()
   const lookups = { poster: state.posterUrl, backdrop: state.backdropUrl, logo: state.logoUrl }
   const lookup = lookups[kind]
   let art = null
@@ -201,6 +206,7 @@ export async function handleLegacyArtRequest(req, res, url, state, cors) {
       art = null
     }
   }
+  if (isClearnetMetaBlocked(state)) return sendP2pArt()
   const parsedData = parseSafeDataImage(art)
   if (parsedData) {
     res.writeHead(200, {

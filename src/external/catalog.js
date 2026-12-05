@@ -165,8 +165,10 @@ export function createCatalogService({
           genres: Array.isArray(detail?.genres) ? detail.genres : [],
           description: detail?.overview || '',
           cast: Array.isArray(detail?.cast) ? detail.cast : [],
-          poster: `/v1/poster/${imdbId}`,
-          backdrop: `/v1/backdrop/${imdbId}`,
+          poster: card?.posterHash ? `/v1/art/${card.posterHash}` : `/v1/poster/${imdbId}`,
+          backdrop: detail?.backdropHash
+            ? `/v1/art/${detail.backdropHash}`
+            : `/v1/backdrop/${imdbId}`,
           episodes: Array.isArray(detail?.episodes) ? detail.episodes : []
         }
       }

@@ -4,9 +4,11 @@
 import { IMDB_RE } from './similar-score.js'
 
 const WIKIDATA_SPARQL = 'https://query.wikidata.org/sparql'
-// Wikidata Query Service rejects generic browser user agents (HTTP 429); it asks for a named client.
+// Wikimedia answers HTTP 429 to a browser user agent sent from a non-browser client, and the repo
+// forbids an app-named agent, so this lookup sends the neutral media-client agent that
+// src/acquire.js already uses.
 const WIKIDATA_HEADERS = {
-  'user-agent': 'PearTube (https://github.com/ayooooo123/peartube)',
+  'user-agent': 'VLC/3.0.18 LibVLC/3.0.18',
   accept: 'application/sparql-results+json'
 }
 

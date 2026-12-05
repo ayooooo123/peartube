@@ -16,7 +16,9 @@ export function createGuardedHttpsAgent(allowPrivate = privateUrlsAllowed()) {
   })
 }
 
-const DEFAULT_UA = 'PearTube/1.0'
+// Blend in with a normal desktop browser so external hosts see ordinary traffic.
+const DEFAULT_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 const MAX_REDIRECTS = 6
 const REDIRECT_CODES = new Set([301, 302, 303, 307, 308])
 const ALLOWED_PROXY_HEADERS = new Set([

@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.ArtGetReq
+import com.peartube.shared.engineArtReq
 import com.peartube.shared.parseIpcArtUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -799,7 +800,8 @@ object ExternalImageCache {
         val activeBridge = if (ipcArtReq != null) ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc } else null
         if (ipcArtReq != null && activeBridge != null) {
             val ipcBytes = try {
-                activeBridge.artGet(ipcArtReq).takeIf { it.found && it.bytes.isNotEmpty() && it.bytes.size <= 5 * 1024 * 1024 }?.bytes
+                val req = engineArtReq(ipcArtReq, activeBridge.supportsTitleArt)
+                activeBridge.artGet(req).takeIf { it.found && it.bytes.isNotEmpty() && it.bytes.size <= 5 * 1024 * 1024 }?.bytes
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {

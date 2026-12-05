@@ -27,6 +27,12 @@ class EngineClosedException(cause: Throwable? = null) : Exception(cause)
 interface EngineTransport {
     val supportsBinaryRpc: Boolean get() = false
 
+    /**
+     * Whether the engine answers `artGet` for the title kinds `poster`, `backdrop` and `logo`. The JS engine does.
+     * The Rust engine answers only `p2p`, `discover-thumb` and `provider-thumb`.
+     */
+    val supportsTitleArt: Boolean get() = false
+
     /** Sends one newline-terminated line (legacy NDJSON / unit-test fakes). */
     suspend fun send(line: ByteArray) {}
 
@@ -82,6 +88,8 @@ class EngineBridge(
     }
 
     val isBinaryRpc: Boolean get() = binaryMode
+
+    val supportsTitleArt: Boolean get() = transport.supportsTitleArt
 
     init {
         if (binaryMode) {

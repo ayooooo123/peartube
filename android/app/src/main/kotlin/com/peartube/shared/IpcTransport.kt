@@ -12,6 +12,7 @@ class IpcTransport(
     private val worklet: () -> Worklet?,
 ) : EngineTransport {
     override val supportsBinaryRpc: Boolean = true
+    override val supportsTitleArt: Boolean = true
 
     override suspend fun sendBytes(data: ByteArray) {
         val ipc = ready.await() ?: throw EngineClosedException()

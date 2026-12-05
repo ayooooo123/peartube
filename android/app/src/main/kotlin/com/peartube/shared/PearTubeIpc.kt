@@ -328,6 +328,16 @@ fun parseIpcArtUrl(rawUrl: String): ArtGetReq? {
     return null
 }
 
+/**
+ * The [ArtGetReq] to send for [req]. An engine without title art ([EngineBridge.supportsTitleArt]) gets the P2P
+ * request for the title's known hash, so art that the engine holds still loads.
+ */
+fun engineArtReq(req: ArtGetReq, supportsTitleArt: Boolean): ArtGetReq {
+    if (supportsTitleArt || (req.kind != "poster" && req.kind != "backdrop" && req.kind != "logo")) return req
+    val hash = req.id.substringAfter(':', "")
+    return if (hash.isNotEmpty()) ArtGetReq("p2p", hash, "") else req
+}
+
 /** Pure route mapper from local `/v1/...` peer routes onto HRPC `controlCall` methods and JSON params. */
 fun mapLoopbackRouteToHrpc(
     method: String,

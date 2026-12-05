@@ -3,7 +3,6 @@ import Hyperblobs from 'hyperblobs'
 import Hypercore from 'hypercore'
 import hypercoreCrypto from 'hypercore-crypto'
 import b4a from 'b4a'
-import { join } from 'node:path'
 import { HEX64, ROLES, cleanText, formatMetaUri, str } from '../protocol.js'
 import {
   ART_BLOB_BLOCK_SIZE,
@@ -33,28 +32,35 @@ import {
   registerKnownMetaCores,
   seedMetaSource
 } from './meta-helpers.js'
-import { cacheLocalMeta, createArtDiskCache, createCardDiskCache } from './meta-cache.js'
+import { cacheLocalMeta } from './meta-cache.js'
+import { createMetaCaches } from './meta-tombstones.js'
 import { createShardManager } from './meta-shards.js'
 import { createMetaPeerMesh } from '../meta-peer.js'
 
 export { makeMetaApply } from './meta-helpers.js'
 
 const READ_TIMEOUT_MS = 10_000
+const swallow = (err) => {
+  void err
+}
 
 export async function createMeta(ctx) {
   const isWorklet = Boolean(ctx.opts.worklet)
   const maxOpenShards = isWorklet ? 4 : 16
-  const defaultCacheBytes = isWorklet ? 64 * 1024 * 1024 : 256 * 1024 * 1024
-  const artCacheMax = Math.max(1024, Number(ctx.opts.artCacheMaxBytes) || defaultCacheBytes)
-  const artCache = createArtDiskCache(join(ctx.opts.storage, 'art-cache'), artCacheMax)
-  const cardCache = createCardDiskCache(
-    join(ctx.opts.storage, 'meta-card-cache'),
-    isWorklet ? 2000 : 8000
-  )
-
   let p2pOnly = Boolean(ctx.opts.p2pOnlyMetadata)
   let globalSeedFull = Boolean(ctx.opts.seedFullMetadata)
+  const {
+    artCache,
+    cardCache,
+    detailCache,
+    applyLimits: applyCacheLimits,
+    limits: cacheLimits,
+    removedMeta,
+    createApplyHooks
+  } = createMetaCaches(ctx, () => globalSeedFull)
   const sources = new Map() // metaKeyHex -> SourceState
+  let peerMesh = null
+  const metaApplyHooks = createApplyHooks(() => peerMesh)
 
   function sourceView(src) {
     return {
@@ -99,7 +105,7 @@ export async function createMeta(ctx) {
     }
     const bee = new Autobee(scopedNs, keyPair ? null : b4a.from(key, 'hex'), {
       ...(keyPair ? { keyPair } : {}),
-      apply: makeMetaApply(() => b4a.toString(bee.key, 'hex')),
+      apply: makeMetaApply(() => b4a.toString(bee.key, 'hex'), metaApplyHooks),
       update: (_view, changes) => {
         mirrorMetaLanding(ctx, src, changes, globalSeedFull)
         if (src.seedFull || globalSeedFull)
@@ -230,6 +236,7 @@ export async function createMeta(ctx) {
     const src = sources.get(k)
     if (!src) return { removed: false }
     sources.delete(k)
+    removedMeta.clearSource(k)
     await closeSourceRecord(src)
     ctx.update()
     return { removed: true }
@@ -352,36 +359,30 @@ export async function createMeta(ctx) {
     return { removed: true, key }
   }
 
-  async function localGetCard(id, { localOnly = false } = {}) {
-    const cid = canonicalMetaId(id)
-    if (!cid) return null
+  async function sourceGetRecord(prefix, cid, decode, { localOnly = false } = {}) {
     for (const src of orderedSources()) {
       if (!localOnly) await applied(src.bee)
       const n = await src.bee.view
-        .get(b4a.from(`card/${cid}`), readOpts(localOnly))
+        .get(b4a.from(`${prefix}/${cid}`), readOpts(localOnly))
         .catch(() => null)
-      if (n) return { ...decodeCard(n.value), source: src.key }
-    }
-    const cached = cardCache.get(cid)
-    return cached ? { ...cached, source: 'local-cache' } : null
-  }
-
-  const cacheLocal = (input) => cacheLocalMeta(artCache, cardCache, input)
-
-  async function localGetDetail(id, { localOnly = false } = {}) {
-    const cid = canonicalMetaId(id)
-    if (!cid) return null
-    for (const src of orderedSources()) {
-      if (!localOnly) await applied(src.bee)
-      const n = await src.bee.view
-        .get(b4a.from(`detail/${cid}`), readOpts(localOnly))
-        .catch(() => null)
-      if (n) return { ...decodeDetail(n.value), source: src.key }
+      if (n) return { ...decode(n.value), source: src.key }
     }
     return null
   }
 
-  const peerMesh = createMetaPeerMesh({
+  async function localGetRecord(prefix, id, decode, diskCache, opts = {}) {
+    const cid = canonicalMetaId(id)
+    if (!cid) return null
+    const fromSource = await sourceGetRecord(prefix, cid, decode, opts)
+    if (fromSource) return fromSource
+    const cached = diskCache.get(cid)
+    return cached ? { ...cached, source: 'local-cache' } : null
+  }
+
+  const localGetCard = (id, opts) => localGetRecord('card', id, decodeCard, cardCache, opts)
+  const localGetDetail = (id, opts) => localGetRecord('detail', id, decodeDetail, detailCache, opts)
+
+  peerMesh = createMetaPeerMesh({
     peerConnections: () => ctx.net.peerConns,
     connListeners: ctx.net.connListeners,
     allowConn: (conn) => !ctx.replication.isSearchOnlyConn?.(conn),
@@ -390,6 +391,12 @@ export async function createMeta(ctx) {
     localGetArt,
     artCache
   })
+
+  function cacheLocal(input) {
+    const res = cacheLocalMeta(artCache, cardCache, detailCache, input)
+    peerMesh.invalidateRecord(res.id)
+    return res
+  }
 
   function isBootstrappingSource() {
     const now = Date.now()
@@ -402,10 +409,36 @@ export async function createMeta(ctx) {
     return false
   }
 
-  const getCard = async (id) =>
-    (await localGetCard(id)) || (isBootstrappingSource() ? null : peerMesh.queryCard(id))
-  const getDetail = async (id) =>
-    (await localGetDetail(id)) || (isBootstrappingSource() ? null : peerMesh.queryDetail(id))
+  async function getRecord(id, { prefix, decode, diskCache, getMem, queryPeer }) {
+    const cid = canonicalMetaId(id)
+    if (!cid) return null
+    const fromSource = await sourceGetRecord(prefix, cid, decode)
+    if (fromSource) return fromSource
+    const diskHit = diskCache.get(cid)
+    if (diskHit) return { ...diskHit, source: 'local-cache' }
+    if (removedMeta.has(`${prefix}/${cid}`, sources)) return null
+    const memHit = getMem(cid)
+    if (memHit) return memHit
+    return isBootstrappingSource() ? null : queryPeer(cid)
+  }
+
+  const getCard = (id) =>
+    getRecord(id, {
+      prefix: 'card',
+      decode: decodeCard,
+      diskCache: cardCache,
+      getMem: peerMesh.getCachedCard,
+      queryPeer: peerMesh.queryCard
+    })
+  const getDetail = (id) =>
+    getRecord(id, {
+      prefix: 'detail',
+      decode: decodeDetail,
+      diskCache: detailCache,
+      getMem: peerMesh.getCachedDetail,
+      queryPeer: peerMesh.queryDetail
+    })
+
   const getArt = async (hashHex) =>
     (await localGetArt(hashHex)) || (isBootstrappingSource() ? null : peerMesh.queryArt(hashHex))
   const LOCAL_ONLY = { localOnly: true }
@@ -430,17 +463,12 @@ export async function createMeta(ctx) {
     return out
   }
 
-  async function publishSearchSnapshot(metaKey, opts = {}) {
-    return buildAndPublishSnapshot(ctx, requireSource(metaKey), appendMeta, opts)
-  }
-
-  async function getList(kind, slug) {
-    return querySnapshotList(ctx, sources, { kind, slug, timeoutMs: READ_TIMEOUT_MS })
-  }
-
-  async function searchIndex(kind, query, { limit = 20 } = {}) {
-    return querySnapshotSearch(ctx, sources, { kind, query, limit, timeoutMs: READ_TIMEOUT_MS })
-  }
+  const publishSearchSnapshot = (metaKey, opts = {}) =>
+    buildAndPublishSnapshot(ctx, requireSource(metaKey), appendMeta, opts)
+  const getList = (kind, slug) =>
+    querySnapshotList(ctx, sources, { kind, slug, timeoutMs: READ_TIMEOUT_MS })
+  const searchIndex = (kind, query, { limit = 20 } = {}) =>
+    querySnapshotSearch(ctx, sources, { kind, query, limit, timeoutMs: READ_TIMEOUT_MS })
 
   for (const spec of Array.isArray(ctx.opts.metaSources) ? ctx.opts.metaSources : []) {
     await addSource(spec)
@@ -483,24 +511,18 @@ export async function createMeta(ctx) {
     listCards,
     searchIndex,
     peerStats: () => peerMesh.stats(),
+    cacheLimits,
     isP2pOnly: () => p2pOnly,
-    setP2pOnly: (on) => {
-      p2pOnly = Boolean(on)
-      return p2pOnly
-    },
+    setP2pOnly: (on) => (p2pOnly = Boolean(on)),
     isSeedFull: () => globalSeedFull,
     setSeedFull: (on) => {
       globalSeedFull = Boolean(on)
+      applyCacheLimits()
       for (const src of sources.values()) {
         if (src.seedFull || globalSeedFull) {
-          seedMetaSource(ctx, src, globalSeedFull).catch((err) => {
-            void err
-          })
+          seedMetaSource(ctx, src, globalSeedFull).catch(swallow)
         } else {
-          for (const c of src.seedCores.values())
-            c.close().catch((err) => {
-              void err
-            })
+          for (const c of src.seedCores.values()) c.close().catch(swallow)
           src.seedCores.clear()
         }
       }

@@ -2443,6 +2443,59 @@ impl PearTube {
                 this.external_catalog.detail_loading = false;
                 match outcome {
                     Ok(detail) => {
+                        if !this.is_p2p_only_metadata()
+                            && detail.source != "p2p"
+                            && !detail.imdb_id.trim().is_empty()
+                        {
+                            let rating_x10 = detail
+                                .rating
+                                .trim()
+                                .parse::<f32>()
+                                .ok()
+                                .filter(|v| *v > 0.0)
+                                .map(|v| (v * 10.0).round().clamp(1.0, 100.0) as u16);
+                            let runtime_min = detail
+                                .runtime
+                                .split_whitespace()
+                                .find_map(|tok| tok.parse::<u16>().ok())
+                                .filter(|&m| m > 0);
+                            let items = detail
+                                .episodes
+                                .iter()
+                                .take(512)
+                                .filter(|e| e.episode > 0)
+                                .map(|e| peartube::api::MetaDetailItemWriteback {
+                                    label: e.title.clone(),
+                                    sub_id: if !e.id.trim().is_empty() {
+                                        e.id.clone()
+                                    } else {
+                                        format!(
+                                            "imdb:{}:s{:02}e{:02}",
+                                            detail.imdb_id, e.season, e.episode
+                                        )
+                                    },
+                                    season: e.season.min(u16::MAX as u32) as u16,
+                                    number: e.episode.min(u16::MAX as u32) as u16,
+                                    runtime_min: 0,
+                                })
+                                .collect();
+                            peartube::api::enqueue_meta_detail_writeback(
+                                this.api_client().as_ref(),
+                                peartube::api::MetaDetailWriteback {
+                                    imdb: detail.imdb_id.clone(),
+                                    kind: Some(detail.media_type.clone()),
+                                    title: detail.title.clone(),
+                                    year: detail.year.and_then(|y| u16::try_from(y).ok()),
+                                    rating_x10,
+                                    runtime_min,
+                                    genres: detail.genres.clone(),
+                                    synopsis: detail.description.clone(),
+                                    cast: detail.cast.clone(),
+                                    directors: detail.director.clone(),
+                                    items,
+                                },
+                            );
+                        }
                         let first_season = detail
                             .episodes
                             .iter()

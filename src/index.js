@@ -110,6 +110,10 @@ async function openNode(
     p2pOnlyMetadata = false,
     seedFullMetadata = false,
     artCacheMaxBytes = null,
+    cardCacheMax = null,
+    detailCacheMax = null,
+    detailCacheMaxBytes = null,
+    tombstoneMax = null,
     shareMagnetIndex = true,
     magnetIndexIdleMs = undefined,
     onchange = null
@@ -146,6 +150,10 @@ async function openNode(
     p2pOnlyMetadata,
     seedFullMetadata,
     artCacheMaxBytes,
+    cardCacheMax,
+    detailCacheMax,
+    detailCacheMaxBytes,
+    tombstoneMax,
     onchange
   }
 

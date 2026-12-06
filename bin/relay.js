@@ -140,7 +140,8 @@ state.discover = createDiscover({
 })
 state.external = createExternalStreaming({
   storage, getNode: () => state.node, getAcquirer: () => state.acquirer, embeddedTorrent: true,
-  getCinemetaUrl: () => cfg('cinemetaUrl'), isClearnetMetaBlocked: () => Boolean(state.node?.privateRouting || cfg('p2pOnlyMetadata')), onchange: () => api.notify('update')
+  // The saved Private Routing setting keeps both privacy gates closed while a reopen has cleared state.node.
+  getCinemetaUrl: () => cfg('cinemetaUrl'), isPrivateRoutingConfigured: () => Boolean(cfg('privateRouting')), isClearnetMetaBlocked: () => Boolean(cfg('privateRouting') || state.node?.privateRouting || cfg('p2pOnlyMetadata')), onchange: () => api.notify('update')
 })
 // The HTTPS listener lives here, not in http.js: the apps' worklet imports http.js and must not bundle TLS.
 const apiHttps = state.tls?.cert && state.tls?.key ? createHttpsServer({ cert: state.tls.cert, key: state.tls.key }, (req, res) => api.emit('request', req, res)) : null

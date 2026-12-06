@@ -112,12 +112,20 @@ fun TvRootScreen(model: TvModel) {
     val videoQueue by model.videoQueue.collectAsState()
     val externalPlayBusy by model.externalPlayBusy.collectAsState()
     val musicState by model.musicState.collectAsState()
+    val topLevelNavTick by model.topLevelNavTick.collectAsState()
     val musicExpanded = musicState.isActive && musicState.expanded
     val view = LocalView.current
     val tabFocusRequesters = remember { TvTab.entries.associateWith { FocusRequester() } }
     var quickMenu by remember { mutableStateOf<TvQuickActionMenu?>(null) }
     var quickMenuReturnFocus by remember { mutableStateOf<FocusRequester?>(null) }
     var tabSelectTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(topLevelNavTick) {
+        if (topLevelNavTick > 0L && quickMenu != null) {
+            quickMenu = null
+            quickMenuReturnFocus = null
+        }
+    }
 
     val contentFocusRequester = remember { FocusRequester() }
     var lastOverlay by remember { mutableStateOf(navState.overlay) }

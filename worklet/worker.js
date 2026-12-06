@@ -20,7 +20,7 @@ import { logger } from '#logger'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createNode, followedSources, idleStatus } from '../src/index.js'
-import { API_PORT, parseUri } from '../src/protocol.js'
+import { parseUri } from '../src/protocol.js'
 import { nodeOptions, normalizeAppSettings } from '../src/app-settings.js'
 import { openPeerApi } from '../src/peer-api.js'
 import { createMediaSessionManager } from '../src/media-session.js'
@@ -33,9 +33,14 @@ import {
   resolvePeerStorage
 } from '../src/cast.js'
 import {
+  createDebouncedUpdate,
   createQueue,
   ipv4s,
   noteFor,
+  openOrRecoverPeerApi,
+  receiverNodeExtra,
+  recoverExternalLegacyDirs,
+  rememberLegacyDirs,
   resolveSingleStore,
   withDownload as formatDownload,
   withTimeout
@@ -57,6 +62,7 @@ let apiUrl = null
 let cast = null
 let castStorage = null
 let castPeerStorage = null
+const extraLegacyDirs = []
 // Who opened `node`: 'app' (start) or 'receiver' (a cast call before any start, as on a TV box).
 let nodeOwner = null
 const serial = createQueue()
@@ -64,20 +70,11 @@ const serialLan = createQueue()
 
 // Any peer can publish a title with a lone surrogate, which serde_json rejects.
 const send = (msg) => bridge?.send(msg)
-let updateTimer = null
-let lastUpdateAt = 0
-const update = () => {
-  if (!node) return
-  peerApi?.notify('update')
-  if (updateTimer) return
-  const delay = Date.now() - lastUpdateAt < 3000 ? 1500 : 200
-  updateTimer = setTimeout(() => {
-    updateTimer = null
-    if (!node) return
-    lastUpdateAt = Date.now()
-    send({ event: 'update' })
-  }, delay)
-}
+const update = createDebouncedUpdate({
+  hasNode: () => Boolean(node),
+  notifyApi: () => peerApi?.notify('update'),
+  emit: () => send({ event: 'update' })
+})
 const sendCast = () => {
   peerApi?.notify('cast')
   if (cast) send({ event: 'cast', cast: cast.status() })
@@ -86,10 +83,7 @@ const sendCast = () => {
 // The old swarm's listener goes first: closing it fires 'update' per connection.
 // A closed tracker stops calling onchange on its own.
 async function close() {
-  if (updateTimer) {
-    clearTimeout(updateTimer)
-    updateTimer = null
-  }
+  update.cancel()
   const open = node
   const openMedia = mediaSessions
   const openApi = peerApi
@@ -206,17 +200,25 @@ function attachNode(next, owner) {
 
 const isHrpcClient = () => bridge?.getMode() === 'hrpc'
 
+const externalCtx = () => ({
+  peerApi,
+  castStorage,
+  castPeerStorage,
+  lastTrackersDir,
+  lastDefaultFolder,
+  extraLegacyDirs
+})
+
 async function openNodePeerApi(storage) {
-  if (peerApi) return peerApi
-  peerApi = await openPeerApi({
+  peerApi = await openOrRecoverPeerApi({
+    ...externalCtx(),
+    openPeerApi,
     node,
     storage,
-    preferredPort: API_PORT,
     listen: !isHrpcClient(),
     getCast: () => cast,
     extraStatus: (url) => ({ lan: lanNote, apiUrl: url, lanStats: node?.lanStats?.() ?? null }),
     onSourcesChanged: (list) => send({ event: 'sources', sources: followedSources(list) }),
-    allowPrivateUrls: true,
     onchange: update
   })
   apiUrl = peerApi.url
@@ -253,20 +255,7 @@ async function openReceiverNode(receiverOpts = null) {
     )
   }
   const seed = opts ? opts.masterSeed : masterSeed || null
-  const extra = opts
-    ? {
-        tracker: opts.tracker,
-        mnemonic: opts.mnemonic,
-        join: opts.join,
-        sources: opts.sources,
-        relayThrough: opts.relayThrough,
-        bootstrap: opts.bootstrap,
-        privateRouting: opts.privateRouting,
-        metaSources: opts.metaSources,
-        p2pOnlyMetadata: opts.p2pOnlyMetadata,
-        seedFullMetadata: opts.seedFullMetadata
-      }
-    : { join: Boolean(seed) }
+  const extra = receiverNodeExtra(opts, seed)
   // Under the receiver's saved key, so the senders that paired with this TV find it again after a restart.
   attachNode(
     await createNode({
@@ -337,10 +326,14 @@ async function current() {
 const methods = {
   // Sent once, right after the host spawns the worklet: where this device keeps its TV pairings, so casting works
   // before (and between) node starts.
-  init: async ({ castStorage: castDir }) => {
-    castStorage = castDir
-    return { ok: true }
-  },
+  init: ({ castStorage: castDir, peerStorage = null, legacyExternalStorageDirs = [] } = {}) =>
+    serial(async () => {
+      if (castDir) castStorage = castDir
+      if (peerStorage) castPeerStorage = peerStorage
+      rememberLegacyDirs(extraLegacyDirs, peerStorage, legacyExternalStorageDirs)
+      await recoverExternalLegacyDirs(externalCtx())
+      return { ok: true }
+    }),
   // `settings` is the app's settings.json as saved; `trackersDir` and `defaultFolder` say where this platform keeps
   // its node folders.
   start: ({
@@ -350,9 +343,13 @@ const methods = {
     vaultKey = null,
     masterSeed = null,
     useReceiverKey = false,
-    guest = false
+    guest = false,
+    peerStorage = null,
+    legacyExternalStorageDirs = []
   }) =>
     serial(async () => {
+      if (peerStorage) castPeerStorage = peerStorage
+      rememberLegacyDirs(extraLegacyDirs, peerStorage, legacyExternalStorageDirs)
       const nextSettings = normalizeAppSettings(settings)
       const opts = nodeOptions(
         { ...nextSettings, masterSeed: masterSeed || settings?.masterSeed },
@@ -484,7 +481,10 @@ const methods = {
       ) {
         await close()
       }
-      if (nextPeer) castPeerStorage = nextPeer
+      if (nextPeer) {
+        castPeerStorage = nextPeer
+        rememberLegacyDirs(extraLegacyDirs, nextPeer)
+      }
       const c = await ensureCast()
       // Already inside serial: open the node here, so the controller's ensureNode (which queues) is never needed.
       await openReceiverNode({ settings, normalizedSettings, vaultKey, masterSeed, guest })

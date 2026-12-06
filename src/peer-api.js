@@ -61,6 +61,8 @@ function listenHost(srv, preferredPort, host = '127.0.0.1') {
 export async function openPeerApi({
   node,
   storage,
+  externalStorage = storage,
+  legacyExternalStorageDirs = [],
   preferredPort = API_PORT,
   listen = true,
   getCast = () => null,
@@ -228,6 +230,8 @@ export async function openPeerApi({
 
   state.external = createExternalStreaming({
     storage,
+    configStorage: externalStorage || storage,
+    legacyConfigStorageDirs: legacyExternalStorageDirs,
     getNode: () => state.node,
     getAcquirer: () => state.acquirer,
     getCinemetaUrl: () => cfg('cinemetaUrl') || CINEMETA_URL,

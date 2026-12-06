@@ -2201,6 +2201,9 @@ class TvModel(
     private val _navState = MutableStateFlow(TvNavState())
     val navState: StateFlow<TvNavState> = _navState.asStateFlow()
 
+    private val _topLevelNavTick = MutableStateFlow(0L)
+    val topLevelNavTick: StateFlow<Long> = _topLevelNavTick.asStateFlow()
+
     private val _libraryFilter = MutableStateFlow(TvLibraryFilter.Movies)
     val libraryFilter: StateFlow<TvLibraryFilter> = _libraryFilter.asStateFlow()
 
@@ -2504,6 +2507,7 @@ class TvModel(
 
     fun selectTab(tab: TvTab) {
         _navState.value = TvStateLogic.selectTab(_navState.value, tab)
+        _topLevelNavTick.value += 1L
         when (tab) {
             TvTab.Discover -> {
                 if (_discoverType.value == "videos") {
@@ -2523,6 +2527,36 @@ class TvModel(
             TvTab.Account -> refreshAccountDetails()
             else -> {}
         }
+    }
+
+    /**
+     * Navigates to a top-level tab from an overlay or remote command, exiting any full-screen
+     * video playback or expanded music player that would otherwise keep [TvRootScreen] hidden.
+     */
+    fun openTabFromOverlay(tab: TvTab) {
+        closeSourcesPicker()
+        if (_activePlayback.value != null || remoteVideoSnapshot != null) {
+            remoteVideoController?.stop()
+        }
+        if (_activePlayback.value != null) {
+            clearActivePlayback()
+        }
+        if (_musicState.value.expanded) {
+            minimizeMusicPlayer()
+        }
+        selectTab(tab)
+    }
+
+    internal fun seedOverlayNavStateForTest(
+        navState: TvNavState = _navState.value,
+        activePlayback: TvActivePlayback? = _activePlayback.value,
+        musicState: TvMusicPlayerState = _musicState.value,
+        externalSearchState: TvExternalSearchState = _externalSearchState.value,
+    ) {
+        _navState.value = navState
+        _activePlayback.value = activePlayback
+        _musicState.value = musicState
+        _externalSearchState.value = externalSearchState
     }
 
     fun setLibraryFilter(filter: TvLibraryFilter) {
@@ -6228,27 +6262,15 @@ class TvModel(
                 }
             }
             "home" -> {
-                if (hasVideo) {
-                    videoCtrl?.stop()
-                }
-                if (_musicState.value.expanded) {
-                    minimizeMusicPlayer()
-                }
-                selectTab(TvTab.Home)
+                openTabFromOverlay(TvTab.Home)
             }
             "tab" -> {
                 val targetTab = TvRemoteHttpCodec.resolveTab(cmd.value) ?: return
-                if (_musicState.value.expanded) {
-                    minimizeMusicPlayer()
-                }
-                selectTab(targetTab)
+                openTabFromOverlay(targetTab)
             }
             "search" -> {
                 val q = cmd.query.ifBlank { cmd.value }.trim()
-                if (_musicState.value.expanded) {
-                    minimizeMusicPlayer()
-                }
-                selectTab(TvTab.Search)
+                openTabFromOverlay(TvTab.Search)
                 if (q.isNotEmpty()) {
                     submitSearch(q)
                 }

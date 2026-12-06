@@ -197,8 +197,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 TvBanner(text = err, isError = true)
                 TvFocusButton("Open Provider Settings", onClick = {
-                    model.closeSourcesPicker()
-                    model.selectTab(TvTab.Providers)
+                    model.openTabFromOverlay(TvTab.Providers)
                 })
             }
         }
@@ -301,8 +300,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                             fontSize = 13.sp,
                         )
                         TvFocusButton("Configure Providers", primary = true, onClick = {
-                            model.closeSourcesPicker()
-                            model.selectTab(TvTab.Providers)
+                            model.openTabFromOverlay(TvTab.Providers)
                         })
                     }
                 }

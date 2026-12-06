@@ -42,11 +42,13 @@ jobs:
       # XcodeGen writes the Info.plist files that the project reads from ios/build (gitignored).
       - run: brew install xcodegen
       - run: node ios/project.mjs
+      # prepare.mjs builds ios/native for aarch64-apple-ios-sim only, so link arm64 only (the generic simulator
+      # destination also asks for x86_64).
       - name: Build PearTube for the iOS simulator, unsigned
         run: >-
           xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug
           -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
-          CODE_SIGNING_ALLOWED=NO build
+          ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
 
   # Pure SwiftUI: no bare-kit, no Rust.
   tvos:

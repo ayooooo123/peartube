@@ -60,15 +60,21 @@ export function createNodeRuntime(ctx) {
       contributingPeers
     )
     const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')
-    return {
-      tracker: ctx.channel.usePrimary() || ctx.channel.hasEntries() ? ctx.channel.primaryKey : '',
-      channel: ctx.channel.primaryKey,
-      writer: writerHex,
-      writable: Boolean(
+    const isGuest = Boolean(ctx.channel.isGuest)
+    const showPrimary = !isGuest && (ctx.channel.usePrimary() || ctx.channel.hasEntries())
+    const writable =
+      !isGuest &&
+      Boolean(
         ctx.channel.channel.writable ||
         writerHex === ctx.channel.primaryKey ||
         (ctx.identity.idVault && ctx.identity.idVault.channelKey === ctx.channel.primaryKey)
-      ),
+      )
+    return {
+      guest: isGuest,
+      tracker: showPrimary ? ctx.channel.primaryKey : '',
+      channel: isGuest ? '' : ctx.channel.primaryKey,
+      writer: writerHex,
+      writable,
       blobs: ctx.blobs.blobsKey,
       blobBytes,
       cachedBytes,
@@ -83,7 +89,9 @@ export function createNodeRuntime(ctx) {
       inflightBlocks,
       rtt,
       retransmits,
-      sources: ctx.sources.listSources(),
+      sources: isGuest
+        ? ctx.sources.listSources().filter((s) => !s.primary)
+        : ctx.sources.listSources(),
       reciprocity
     }
   }

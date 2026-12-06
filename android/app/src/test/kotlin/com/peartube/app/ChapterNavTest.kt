@@ -216,4 +216,34 @@ class ChapterNavTest {
         store.clear()
         assertEquals(emptyMap<String, Long>(), store.current())
     }
+
+    @Test
+    fun aSealFailureAtLockKeepsTheMarksSealedUntilTheNextUnlock() {
+        val key = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val disk = mutableListOf<Map<String, Long>>()
+        var failWrites = true
+        val store = com.peartube.shared.SealedFurthestStore(key = { key }) { map ->
+            if (failWrites) false else { disk += map; true }
+        }
+        store.load(mapOf("a" to 10_000L))
+        // Cross the end of a chapter, seek back, and lock while every disk write fails.
+        store.raise("a", 545_000L)
+        store.raise("a", 60_000L)
+        assertFalse("the lock reports the failed write", store.lock())
+        assertTrue("nothing reached disk", disk.isEmpty())
+        assertNull("no map in plain form while locked", store.current())
+        val held = store.heldWhileLocked
+        assertTrue("the queued mark is kept while locked", held != null)
+        assertFalse("only sealed bytes stay in memory", String(held!!, Charsets.ISO_8859_1).contains("545000"))
+        assertEquals(mapOf("a" to 545_000L), com.peartube.shared.SealedFurthest.open(held, key))
+
+        // A second lock with the disk still failing keeps the same marks.
+        assertFalse(store.lock())
+        // Unlock with the disk working again: the mark is back and reaches the sealed file.
+        failWrites = false
+        assertEquals(mapOf("a" to 545_000L), store.load(mapOf("a" to 10_000L)))
+        assertNull(store.heldWhileLocked)
+        assertTrue(store.flush())
+        assertEquals(mapOf("a" to 545_000L), disk.last())
+    }
 }

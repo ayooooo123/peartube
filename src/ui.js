@@ -2661,7 +2661,6 @@ function renderPreview (url, r) {
     const source = { url, page: isPage, ...(isPage && audioOnly ? { audio: true } : {}) }
     await act($('confirmAdd'), async () => {
       await api('/v1/acquire', { body: { id, title: finalTitle, private: privOnly, source, ...(music ? { music } : {}) } })
-      if (isPage && !audioOnly) rememberEntrySource(id, url)
       p.hidden = true
       $('addInput').value = ''
       say('addMsg', 'Adding “' + finalTitle + '”.')
@@ -11190,9 +11189,9 @@ function chapterTag (title) {
 // chapter-nav:end
 
 // chapter-frames:begin
-// Where a library entry came from: the Discover YouTube page it was added from, kept in this browser only
-// (entry id, which is the acquire id, to the page URL). With it the player can ask the relay for the storyboard
-// of that video; entries added elsewhere or before have no source and keep the fallback tiles.
+// Where a library entry came from: the Discover YouTube page it was added from, kept in this browser only. Only a
+// Discover clip id counts: the relay makes it from the page URL (clip:<16 hex>), so it names that source alone. A
+// shared catalog id (imdb:, a show) can hold files from other sources, so those entries keep the fallback tiles.
 const ENTRY_SOURCE_KEY = 'peartube-entry-source'
 const ENTRY_SOURCE_MAX = 500
 function entrySources () {
@@ -11207,8 +11206,9 @@ function isYoutubePageUrl (url) {
     return u.protocol === 'https:' && ['www.youtube.com', 'youtube.com', 'm.youtube.com', 'youtu.be'].includes(u.hostname)
   } catch { return false }
 }
+const SOURCE_ID_RE = /^clip:[0-9a-f]{16}$/
 function rememberEntrySource (acquireId, url) {
-  if (typeof acquireId !== 'string' || !acquireId || !isYoutubePageUrl(url)) return
+  if (typeof acquireId !== 'string' || !SOURCE_ID_RE.test(acquireId.toLowerCase()) || !isYoutubePageUrl(url)) return
   const all = entrySources()
   const id = acquireId.toLowerCase()
   delete all[id]
@@ -11218,7 +11218,7 @@ function rememberEntrySource (acquireId, url) {
   try { localStorage.setItem(ENTRY_SOURCE_KEY, JSON.stringify(all)) } catch {}
 }
 function entrySourceUrl (entry) {
-  const id = entry && typeof entry.id === 'string' ? entry.id.toLowerCase() : ''
+  const id = entry && typeof entry.id === 'string' && SOURCE_ID_RE.test(entry.id.toLowerCase()) ? entry.id.toLowerCase() : ''
   const url = id ? entrySources()[id] : ''
   return isYoutubePageUrl(url) ? url : ''
 }
@@ -11276,26 +11276,39 @@ function releaseChapterSheets (p) {
 const chapterFrameSource = {
   frameFor (p, ch) { return storyboardFrame(p && p.storyboard, chapterFrameTime(ch)) }
 }
+// Puts the frame into one tile once its sheet is there. The sheet is scaled so one cell fills the tile.
+function fillChapterFrame (p, el, ch, onReady) {
+  if (el.querySelector('img')) return
+  const f = chapterFrameSource.frameFor(p, ch)
+  if (!f) return
+  el.style.aspectRatio = f.w + ' / ' + f.h
+  const src = chapterSheetUrl(p, f.url, onReady)
+  if (!src) return
+  const img = document.createElement('img')
+  img.alt = ''
+  img.decoding = 'async'
+  img.src = src
+  img.style.cssText = 'position:absolute;max-width:none;height:auto;width:' + (f.cols * 100) + '%;left:' + (-f.col * 100) + '%;top:' + (-f.row * 100) + '%'
+  img.onerror = () => img.remove()
+  el.insertBefore(img, el.querySelector('.p-ch-at'))
+}
+// When the storyboard or a sheet arrives: only the images of the tiles on screen change, so the focused chapter
+// button and the scroll of the strip stay where the user left them.
+function paintChapterFrames (p, root, list) {
+  for (const el of root.querySelectorAll('.p-ch-frame[data-ch]')) {
+    const ch = list[Number(el.dataset.ch)]
+    if (ch) fillChapterFrame(p, el, ch, () => paintChapterFrames(p, root, list))
+  }
+}
 // chapter-frames:end
 function refreshChapterFrames (p) {
-  if (player !== p) return
-  p.chapterUiKey = ''
-  updateChapterUi(p, p.currentMediaTime())
+  if (player === p) paintChapterFrames(p, $('playerModal'), playerChapters(p))
 }
 function chapterFrameEl (p, ch, done) {
-  const el = h('div', { class: 'p-ch-frame' }, h('span', { class: 'p-ch-num' }, String(ch.index + 1)))
-  const f = chapterFrameSource.frameFor(p, ch)
-  const src = f ? chapterSheetUrl(p, f.url, () => refreshChapterFrames(p)) : null
-  if (f) el.style.aspectRatio = f.w + ' / ' + f.h
-  if (src) {
-    // The sheet is scaled so one cell fills the tile; the layout never waits for it to load.
-    const img = h('img', { alt: '', decoding: 'async', src })
-    img.style.cssText = 'position:absolute;max-width:none;height:auto;width:' + (f.cols * 100) + '%;left:' + (-f.col * 100) + '%;top:' + (-f.row * 100) + '%'
-    img.onerror = () => img.remove()
-    el.append(img)
-  }
+  const el = h('div', { class: 'p-ch-frame', 'data-ch': String(ch.index) }, h('span', { class: 'p-ch-num' }, String(ch.index + 1)))
   el.append(h('span', { class: 'p-ch-at' }, fmtClock(ch.start)))
   if (done) el.append(h('span', { class: 'p-ch-check', 'aria-label': 'Watched' }, '✓'))
+  fillChapterFrame(p, el, ch, () => refreshChapterFrames(p))
   return el
 }
 function playerChapters (p) {

@@ -66,14 +66,21 @@ object SealedFurthest {
 /**
  * The sealed map of one device and the raises that have not reached disk yet. [raise] is cheap and safe from any
  * thread. [load], [flush] and [lock] touch disk through [write], so run them in order on one serial context.
- * A failed write keeps the raises pending for the next flush; [lock] writes them before it forgets both maps.
+ * A failed write keeps the raises pending for the next flush. [lock] writes them before it forgets both maps; if
+ * that write fails, it keeps the raises only as AES-GCM bytes under [key] (never as plain values while locked), and
+ * the next [load] opens them again.
  */
 class SealedFurthestStore(
     private val limit: Int = Int.MAX_VALUE,
+    private val key: () -> SecretKey? = { runCatching { SealedFurthest.keystoreKey() }.getOrNull() },
     private val write: (Map<String, Long>) -> Boolean,
 ) {
     private var saved: Map<String, Long>? = null
     private var pending: Map<String, Long> = emptyMap()
+    private var held: ByteArray? = null
+
+    /** The raises a failed lock kept, sealed; null when none. Only the ciphertext stays in memory while locked. */
+    val heldWhileLocked: ByteArray? @Synchronized get() = held?.copyOf()
 
     /** False before the post-unlock [load] and after [lock]. */
     val loaded: Boolean @Synchronized get() = saved != null
@@ -86,10 +93,16 @@ class SealedFurthestStore(
         pending = pending + (key to ms)
     }
 
-    /** After an unlock: [disk] is what the sealed file holds. Returns [current]. */
-    @Synchronized fun load(disk: Map<String, Long>): Map<String, Long> {
-        saved = disk
-        return SealedFurthest.merge(disk, pending)
+    /** After an unlock: [disk] is what the sealed file holds. The raises a failed lock sealed are pending again. Returns [current]. */
+    fun load(disk: Map<String, Long>): Map<String, Long> {
+        val bytes = synchronized(this) { held }
+        val kept = bytes?.let { b -> key()?.let { SealedFurthest.open(b, it) } }.orEmpty()
+        synchronized(this) {
+            if (bytes != null && held === bytes) held = null
+            saved = disk
+            pending = SealedFurthest.merge(kept, pending)
+            return SealedFurthest.merge(disk, pending)
+        }
     }
 
     /** True once every raise so far is on disk. False before [load] or when the write fails. */
@@ -121,15 +134,28 @@ class SealedFurthestStore(
     @Synchronized fun clear() {
         if (saved != null) saved = emptyMap()
         pending = emptyMap()
+        held = null
     }
 
-    /** Before or at a vault lock: write what is pending, then forget both maps. */
+    /**
+     * Before or at a vault lock: write what is pending, then forget both maps. When that write fails, the raises
+     * stay only as sealed bytes in memory until the next [load]; with no key they are lost, never kept in plain form.
+     */
     fun lock(): Boolean {
         val ok = flush()
+        val left: Map<String, Long>
+        val before: ByteArray?
         synchronized(this) {
+            left = pending
+            before = held
             saved = null
             pending = emptyMap()
         }
-        return ok
+        if (ok || left.isEmpty()) return ok
+        val k = key()
+        val prior = before?.let { b -> k?.let { SealedFurthest.open(b, it) } }.orEmpty()
+        val sealed = k?.let { runCatching { SealedFurthest.seal(SealedFurthest.merge(prior, left), it) }.getOrNull() }
+        synchronized(this) { held = sealed }
+        return false
     }
 }

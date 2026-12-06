@@ -49,6 +49,54 @@ function pageFunction(name) {
   return page.slice(at, page.indexOf('\n}\n', at) + 2)
 }
 
+// Just enough of a DOM element for the tile code: children in order, two selectors, and insertBefore.
+class FakeEl {
+  constructor(tag, className = '') {
+    this.tagName = tag.toUpperCase()
+    this.className = className
+    this.children = []
+    this.dataset = {}
+    this.style = {}
+    this.parent = null
+  }
+  append(...nodes) {
+    for (const n of nodes) this.insertBefore(n, null)
+  }
+  insertBefore(node, ref) {
+    const at = ref ? this.children.indexOf(ref) : -1
+    this.children.splice(at < 0 ? this.children.length : at, 0, node)
+    node.parent = this
+  }
+  remove() {
+    if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1)
+  }
+  querySelector(sel) {
+    if (sel === 'img') return this.children.find((c) => c.tagName === 'IMG') || null
+    if (sel.startsWith('.')) return this.children.find((c) => c.className === sel.slice(1)) || null
+    throw new Error('unsupported selector ' + sel)
+  }
+}
+
+async function startRelay(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-web-frames-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const discover = createDiscover({
+    storage: dir,
+    fetchBytes: fakeYoutube([]),
+    allowPrivateUrls: true
+  })
+  const srv = createApi({
+    node: null,
+    discover,
+    apiToken: TOKEN,
+    p2pOnlyMetadata: () => false,
+    fallbackStatus: { peers: 0 }
+  })
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => srv.close(resolve)))
+  return `http://127.0.0.1:${srv.address().port}`
+}
+
 function pageFrames(base, requests) {
   const begin = page.indexOf('// chapter-frames:begin')
   const end = page.indexOf('// chapter-frames:end')
@@ -57,6 +105,7 @@ function pageFrames(base, requests) {
   const ctx = {
     out: {},
     URL,
+    document: { createElement: (tag) => new FakeEl(tag) },
     localStorage: {
       getItem: (k) => (store.has(k) ? store.get(k) : null),
       setItem: (k, v) => store.set(k, String(v))
@@ -71,31 +120,14 @@ function pageFrames(base, requests) {
     ['authHeaders', 'api', 'isRelayThumbPath'].map(pageFunction).join('\n') +
       `\nlet token = ${JSON.stringify(TOKEN)}\n` +
       page.slice(begin, end) +
-      '\nObject.assign(globalThis.out, { rememberEntrySource, entrySourceUrl, loadEntryStoryboard, chapterSheetUrl, releaseChapterSheets, chapterFrameSource, storyboardFrame })',
+      '\nObject.assign(globalThis.out, { rememberEntrySource, entrySourceUrl, loadEntryStoryboard, chapterSheetUrl, releaseChapterSheets, chapterFrameSource, storyboardFrame, paintChapterFrames: typeof paintChapterFrames === "function" ? paintChapterFrames : null })',
     ctx
   )
   return ctx.out
 }
 
 test('a library entry added from Discover YouTube gets storyboard frames from a relay behind a token', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'peartube-web-frames-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const calls = []
-  const discover = createDiscover({
-    storage: dir,
-    fetchBytes: fakeYoutube(calls),
-    allowPrivateUrls: true
-  })
-  const srv = createApi({
-    node: null,
-    discover,
-    apiToken: TOKEN,
-    p2pOnlyMetadata: () => false,
-    fallbackStatus: { peers: 0 }
-  })
-  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => srv.close(resolve)))
-  const base = `http://127.0.0.1:${srv.address().port}`
+  const base = await startRelay(t)
   const requests = []
   const web = pageFrames(base, requests)
 
@@ -175,8 +207,74 @@ test('a library entry added from Discover YouTube gets storyboard frames from a 
 
 test('the browser keeps at most 500 entry sources, dropping the oldest', () => {
   const web = pageFrames('http://127.0.0.1:9', [])
-  for (let i = 0; i < 501; i++) web.rememberEntrySource(`clip:${i}`, `${VIDEO_URL}&n=${i}`)
-  assert.equal(web.entrySourceUrl({ id: 'clip:0' }), '')
-  assert.equal(web.entrySourceUrl({ id: 'clip:1' }), `${VIDEO_URL}&n=1`)
-  assert.equal(web.entrySourceUrl({ id: 'clip:500' }), `${VIDEO_URL}&n=500`)
+  const id = (i) => `clip:${String(i).padStart(16, '0')}`
+  for (let i = 0; i < 501; i++) web.rememberEntrySource(id(i), `${VIDEO_URL}&n=${i}`)
+  assert.equal(web.entrySourceUrl({ id: id(0) }), '')
+  assert.equal(web.entrySourceUrl({ id: id(1) }), `${VIDEO_URL}&n=1`)
+  assert.equal(web.entrySourceUrl({ id: id(500) }), `${VIDEO_URL}&n=500`)
+})
+
+test('a shared catalog id never takes a storyboard source, so another file of that title keeps the fallback', () => {
+  const web = pageFrames('http://127.0.0.1:9', [])
+  // A YouTube page added under the IMDb match of a film already in the library.
+  web.rememberEntrySource('imdb:tt0111161', VIDEO_URL)
+  assert.equal(
+    web.entrySourceUrl({ id: 'imdb:tt0111161' }),
+    '',
+    'the film file asks for no storyboard'
+  )
+  web.rememberEntrySource('tvdb:123:s01e01', VIDEO_URL)
+  assert.equal(web.entrySourceUrl({ id: 'tvdb:123:s01e01' }), '')
+  const clip = acquireIdFor('youtube', VIDEO_URL)
+  web.rememberEntrySource(clip, VIDEO_URL)
+  assert.equal(
+    web.entrySourceUrl({ id: clip }),
+    VIDEO_URL,
+    'the Discover clip id names its page alone'
+  )
+})
+
+test('arriving frames fill the chapter tiles in place: the tiles and their controls stay', async (t) => {
+  const base = await startRelay(t)
+  const web = pageFrames(base, [])
+  assert.equal(
+    typeof web.paintChapterFrames,
+    'function',
+    'the page paints frames into the tiles on screen'
+  )
+  const entry = { id: acquireIdFor('youtube', VIDEO_URL) }
+  web.rememberEntrySource(entry.id, VIDEO_URL)
+  const p = { entry }
+  await web.loadEntryStoryboard(p, () => {})
+  const list = [
+    { index: 0, start: 0, end: 120 },
+    { index: 1, start: 120, end: 480 }
+  ]
+  const tiles = list.map((ch) => {
+    const el = new FakeEl('div', 'p-ch-frame')
+    el.dataset.ch = String(ch.index)
+    el.append(new FakeEl('span', 'p-ch-num'), new FakeEl('span', 'p-ch-at'))
+    return el
+  })
+  const before = tiles.map((el) => [...el.children])
+  const root = { querySelectorAll: (sel) => (sel === '.p-ch-frame[data-ch]' ? tiles : []) }
+  web.paintChapterFrames(p, root, list)
+  assert.ok(
+    tiles.every((el) => !el.querySelector('img')),
+    'no image before the sheet loads'
+  )
+  for (let i = 0; i < 300 && !tiles.every((el) => el.querySelector('img')); i++)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  tiles.forEach((el, i) => {
+    const img = el.querySelector('img')
+    assert.ok(img, `tile ${i} shows its frame once the sheet is there`)
+    assert.match(img.src, /^blob:/)
+    assert.deepEqual(
+      el.children,
+      [before[i][0], img, before[i][1]],
+      'only the image is added; the number and time labels are the same nodes'
+    )
+  })
+  assert.match(tiles[1].querySelector('img').style.cssText, /width:500%;left:-200%;top:-200%/)
+  web.releaseChapterSheets(p)
 })

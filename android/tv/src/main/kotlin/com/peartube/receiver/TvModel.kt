@@ -1563,7 +1563,7 @@ class TvModel(
      * [sealedFurthestLoaded] is true only between the post-unlock load and the next lock.
      */
     private val sealedFurthestFile = File(castDir, SealedFurthest.FILE_NAME)
-    private val sealedFurthest = SealedFurthestStore(CHAPTER_FURTHEST_MAX, ::writeSealedFurthest)
+    private val sealedFurthest = SealedFurthestStore(CHAPTER_FURTHEST_MAX, write = ::writeSealedFurthest)
     @Volatile private var sealedFurthestLoaded = false
     private var sealedFurthestLoad: Job? = null
 

@@ -37,6 +37,9 @@ export function createExternalStreaming({
   getAcquirer,
   getCinemetaUrl,
   isClearnetMetaBlocked = () => false,
+  // The saved Private Routing setting. It stays true while a reopen has closed the node, so the
+  // privacy gates do not open in the gap before the new node exists.
+  isPrivateRoutingConfigured = () => false,
   nativeTorrentResolver = null,
   embeddedTorrent = false,
   allowPrivateUrls = privateUrlsAllowed(),
@@ -48,10 +51,11 @@ export function createExternalStreaming({
     (embeddedTorrent
       ? createEmbeddedTorrentResolver({ storage, getConfig: () => store.get().torrent, getNode })
       : null)
+  const isPrivateRouting = () =>
+    Boolean(isPrivateRoutingConfigured() || getNode?.()?.privateRouting)
   // Live privacy gate for external providers (debrid, indexers and addons, Usenet, the HTTP
   // BitTorrent engine, the home relay). httpFetch checks it before every send.
-  const externalAllowed = () =>
-    !(getNode?.()?.privateRouting && !store.get().allowExternalOverClearnet)
+  const externalAllowed = () => !(isPrivateRouting() && !store.get().allowExternalOverClearnet)
   const torrent = createTorrentAdapter({
     getConfig: () => store.get().torrent,
     nativeResolver: resolver,
@@ -86,8 +90,6 @@ export function createExternalStreaming({
       )
     }
   }
-
-  const isPrivateRouting = () => Boolean(getNode?.()?.privateRouting)
 
   function maskView(view) {
     if (!isPrivateRouting()) return view

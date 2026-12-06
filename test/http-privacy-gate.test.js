@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { createCatalogService } from '../src/external/catalog.js'
 import { closeDebridAgents, resolveWithDebrid } from '../src/external/debrid.js'
 import { httpFetch } from '../src/external/http-client.js'
+import { createExternalStreaming } from '../src/external/manager.js'
+import { createTorrentAdapter } from '../src/external/torrent.js'
 
 const TEST_HASH = 'da4fc99a1204b3e505129668216adb42af37bec3'
 
@@ -92,4 +97,63 @@ test('Private Routing that turns on during a pooled debrid request stops the sta
     /blocked by privacy policy/
   )
   assert.deepEqual(seen, ['/torrents/createtorrent', '/torrents/mylist'])
+})
+
+test('Private Routing saved during a reopen keeps the provider gate closed while the node is gone', async (t) => {
+  // The relay saves the setting, then closes the node (state.node is null) before it opens the
+  // new one. A redirect that arrives in that gap must not be followed.
+  let savedPrivateRouting = false
+  let node = { privateRouting: false }
+  const hits = []
+  const srv = await listen((req, res) => {
+    hits.push(req.url)
+    if (req.url === '/user/me') {
+      savedPrivateRouting = true
+      node = null
+      res.writeHead(302, { location: '/user/me/again' })
+      res.end()
+      return
+    }
+    json(res, { success: true, data: { email: 'user@example.invalid' } })
+  })
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-privacy-reopen-'))
+  const external = createExternalStreaming({
+    storage: dir,
+    getNode: () => node,
+    isPrivateRoutingConfigured: () => savedPrivateRouting,
+    allowPrivateUrls: true
+  })
+  t.after(async () => {
+    await external.close()
+    closeDebridAgents()
+    await srv.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  await assert.rejects(
+    external.testTarget({
+      kind: 'debrid',
+      config: { type: 'torbox', apiKey: 'k', baseUrl: srv.base, enabled: true }
+    }),
+    { status: 451 }
+  )
+  assert.deepEqual(hits, ['/user/me'])
+})
+
+test('the HTTP torrent engine adapter surfaces a privacy refusal', async (t) => {
+  const hits = []
+  const srv = await listen((req, res) => {
+    hits.push(req.url)
+    json(res, { hash: TEST_HASH })
+  })
+  t.after(srv.close)
+  const torrent = createTorrentAdapter({
+    getConfig: () => ({ enabled: true, engineUrl: srv.base }),
+    allowPrivate: true,
+    allowSend: () => false
+  })
+  await assert.rejects(torrent.resolveMagnet({ infoHash: TEST_HASH, title: 'Feature Film 2025' }), {
+    status: 451
+  })
+  await assert.rejects(torrent.testConnection(), { status: 451 })
+  assert.deepEqual(hits, [])
 })

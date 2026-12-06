@@ -78,7 +78,13 @@ export function createTorrentAdapter({
         allowPrivate,
         allowSend
       }).catch((err) => {
-        if (err?.code === 'ERR_SSRF' || err?.status === 400 || err?.status === 403) throw err
+        if (
+          err?.code === 'ERR_SSRF' ||
+          err?.status === 400 ||
+          err?.status === 403 ||
+          err?.status === 451
+        )
+          throw err
         return null
       })
       if (res && res.status >= 200 && res.status < 300) {
@@ -167,7 +173,11 @@ export function createTorrentAdapter({
       timeoutMs: 12_000,
       allowPrivate,
       allowSend
-    }).catch(() => null)
+    }).catch((err) => {
+      // A privacy refusal must reach the caller, not turn into a guessed stream URL.
+      if (err?.status === 451) throw err
+      return null
+    })
 
     const hash = addRes?.data?.hash || candidate.infoHash
     const idx = fileIdx !== undefined ? fileIdx + 1 : 1

@@ -426,6 +426,33 @@ enum SealedFurthest {
               let plain = try? ChaChaPoly.open(box, using: key) else { return nil }
         return try? JSONDecoder().decode([String: FurthestPosition].self, from: plain)
     }
+
+    /// Folds [other] into [store]; per key the further position wins.
+    static func merge(_ store: [String: FurthestPosition], _ other: [String: FurthestPosition]) -> [String: FurthestPosition] {
+        var out = store
+        for (k, record) in other {
+            out = ChapterNav.recordFurthest(out, key: k, positionMs: record.ms, now: record.updatedAt)
+        }
+        return out
+    }
+
+    /// The plaintext-to-sealed step of the vault migration. `sealed` is true only when the merged map was sealed and
+    /// written; only then may the caller delete the plaintext file. No key yet, or a failed write, keeps it for a retry.
+    static func migrate(
+        _ memory: [String: FurthestPosition],
+        plaintext: [String: FurthestPosition],
+        key: SymmetricKey?,
+        write: (Data) throws -> Void
+    ) -> (store: [String: FurthestPosition], sealed: Bool) {
+        let store = merge(memory, plaintext)
+        guard let key, let data = try? seal(store, key: key) else { return (store, false) }
+        do {
+            try write(data)
+            return (store, true)
+        } catch {
+            return (store, false)
+        }
+    }
 }
 
 /// Chapter navigation logic for the seek bar, Now card, filmstrip, and See all sheet.

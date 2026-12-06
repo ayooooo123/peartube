@@ -401,4 +401,24 @@ final class PlaybackContinuityTests: XCTestCase {
         XCTAssertNil(SealedFurthest.key(vmkHex: "zz" + String(repeating: "ab", count: 31)))
         XCTAssertNil(SealedFurthest.key(vmkHex: "abcd"))
     }
+
+    func testFurthestMigrationKeepsPlaintextUntilTheSealedCopyIsWritten() throws {
+        let memory = ["a": FurthestPosition(ms: 10_000, updatedAt: 1)]
+        let plaintext = ["a": FurthestPosition(ms: 50_000, updatedAt: 2), "b": FurthestPosition(ms: 7_000, updatedAt: 3)]
+        struct WriteFailed: Error {}
+
+        let noKey = SealedFurthest.migrate(memory, plaintext: plaintext, key: nil) { _ in XCTFail("nothing to write without a key") }
+        XCTAssertFalse(noKey.sealed, "no key yet: the plaintext file must stay")
+        XCTAssertEqual(noKey.store["a"]?.ms, 50_000)
+
+        let key = try XCTUnwrap(SealedFurthest.key(vmkHex: String(repeating: "ab", count: 32)))
+        let failed = SealedFurthest.migrate(memory, plaintext: plaintext, key: key) { _ in throw WriteFailed() }
+        XCTAssertFalse(failed.sealed, "a failed write must keep the plaintext file")
+
+        var written: Data?
+        let done = SealedFurthest.migrate(memory, plaintext: plaintext, key: key) { written = $0 }
+        XCTAssertTrue(done.sealed)
+        XCTAssertEqual(SealedFurthest.open(try XCTUnwrap(written), key: key), done.store)
+        XCTAssertEqual(done.store["b"]?.ms, 7_000)
+    }
 }

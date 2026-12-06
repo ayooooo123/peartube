@@ -191,6 +191,29 @@ final class TvPlaybackContinuityTests: XCTestCase {
         XCTAssertEqual(TvChapterNav.snapTarget(navChapters, fromMs: 61_000, forward: false), 0)
     }
 
+    func testScrubSnapsOnAPressStepsOnAHoldAndPreviewsNeighbours() {
+        let snap = { (from: Double, forward: Bool, held: Bool) in
+            TvChapterNav.scrubTarget(self.navChapters, fromMs: from, forward: forward, held: held, stepMs: 10_000, durationMs: 1_000_000)
+        }
+        XCTAssertEqual(snap(30_000, true, false), 60_000, "a press snaps to the next start")
+        XCTAssertEqual(snap(700_000, true, false), 700_000, "past the last start a press stays")
+        XCTAssertEqual(snap(30_000, false, false), 0)
+        XCTAssertEqual(snap(60_000, true, true), 70_000, "a hold steps finely")
+        XCTAssertEqual(snap(995_000, true, true), 1_000_000, "a hold stops at the end")
+        XCTAssertEqual(snap(5_000, false, true), 0)
+
+        let mid = TvChapterNav.previewIndices(navChapters, targetMs: 60_000)
+        XCTAssertEqual(mid?.prev, 0)
+        XCTAssertEqual(mid?.current, 1)
+        XCTAssertEqual(mid?.next, 2)
+        let first = TvChapterNav.previewIndices(navChapters, targetMs: 0)
+        XCTAssertNil(first?.prev)
+        XCTAssertEqual(first?.next, 1)
+        XCTAssertNil(TvChapterNav.previewIndices(navChapters, targetMs: 650_000)?.next, "the last chapter has no right neighbour")
+        XCTAssertNil(TvChapterNav.previewIndices([], targetMs: 0))
+        XCTAssertNil(TvFallbackFrameSource().frame(for: navChapters[0], durationMs: 1_000_000), "tvOS tiles fall back")
+    }
+
     func testFurthestPositionOnlyRises() {
         var store = TvChapterNav.recordFurthest([:], key: "a", positionMs: 50_000, now: 1)
         store = TvChapterNav.recordFurthest(store, key: "a", positionMs: 20_000, now: 2)

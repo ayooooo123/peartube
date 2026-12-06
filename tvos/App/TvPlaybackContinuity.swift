@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 struct TvPlayerChapter: Equatable, Identifiable, Hashable {
@@ -479,4 +480,41 @@ enum TvChapterNav {
         }
         return next
     }
+
+    /// A scrub press on the HUD seek bar. A single press snaps to the next or previous chapter start (the
+    /// start, or 0, when there is none further back); presses in quick succession (a hold) step finely.
+    static func scrubTarget(
+        _ chapters: [TvPlayerChapter],
+        fromMs: Double,
+        forward: Bool,
+        held: Bool,
+        stepMs: Double,
+        durationMs: Double
+    ) -> Double {
+        if held { return min(max(0, fromMs + (forward ? stepMs : -stepMs)), durationMs) }
+        return snapTarget(chapters, fromMs: fromMs, forward: forward) ?? (forward ? fromMs : 0)
+    }
+
+    /// The chapter a scrub preview shows large, with its neighbours (nil at either end) on each side.
+    static func previewIndices(_ chapters: [TvPlayerChapter], targetMs: Double) -> (prev: Int?, current: Int, next: Int?)? {
+        let idx = shownIndex(chapters, positionMs: targetMs)
+        guard chapters.indices.contains(idx) else { return nil }
+        return (prev: idx > 0 ? idx - 1 : nil, current: idx, next: idx + 1 < chapters.count ? idx + 1 : nil)
+    }
+}
+
+/// One frame for a chapter tile; a tile with no frame shows its fallback (the chapter number on a tint).
+struct TvChapterFrame {
+    let image: CGImage
+}
+
+/// Where chapter tiles get their frames. The rail and the scrub preview read only this seam, so a storyboard
+/// or a decoded frame can answer later without view changes.
+protocol TvChapterFrameSource {
+    func frame(for chapter: TvPlayerChapter, durationMs: Double) -> TvChapterFrame?
+}
+
+/// tvOS has no YouTube playback path yet, so every tile falls back.
+struct TvFallbackFrameSource: TvChapterFrameSource {
+    func frame(for chapter: TvPlayerChapter, durationMs: Double) -> TvChapterFrame? { nil }
 }

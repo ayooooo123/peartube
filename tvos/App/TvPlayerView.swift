@@ -14,12 +14,15 @@ struct TvPlayerView: View {
     var onControllerAttach: (TvPlayerController?) -> Void = { _ in }
     /// Furthest position ever reached in this title; chapter watched marks read it.
     var furthestMs: Int64 = 0
+    /// Frames for chapter tiles in the rail and the scrub preview; tvOS has the fallback only for now.
+    var frameSource: any TvChapterFrameSource = TvFallbackFrameSource()
 
     private enum PlayerFocusTarget: Hashable {
         case skipPrimary
         case skipDismiss
         case upNextPlayNow
         case upNextCancel
+        case scrubBar
     }
 
     @StateObject private var controller = TvPlayerController()
@@ -36,12 +39,17 @@ struct TvPlayerView: View {
     @State private var upNextCountdown: Int? = nil
     @State private var upNextTask: Task<Void, Never>?
     @State private var showChapterRail = false
+    /// Design C chapter-snap scrub on the HUD seek bar: a target that commits only on Select.
+    @State private var scrubPendingMs: Double? = nil
+    @State private var scrubLastPressAt: Date? = nil
+    @State private var scrubHeldPresses = 0
 
     private var chapters: [TvPlayerChapter] {
         TvPlaybackContinuity.normalizeChapters(controller.chapters, durationMs: Double(controller.durationMs))
     }
 
-    /// With two or more chapters, Down on the hidden HUD opens the chapter rail.
+    /// With two or more chapters, Down on the hidden stage or the HUD transport opens the chapter rail, and
+    /// ◀/▶ on the HUD seek bar snaps chapter by chapter.
     private var hasChapters: Bool { chapters.count >= 2 && controller.durationMs > 0 }
 
     private var isEpisode: Bool {
@@ -171,24 +179,10 @@ struct TvPlayerView: View {
 
                     // Bottom timeline + transport & secondary controls
                     VStack(spacing: 18) {
-                        let dur = max(1, controller.durationMs)
-                        TvSegmentedSeekBar(
-                            fraction: Double(controller.positionMs) / Double(dur),
-                            pendingFraction: nil,
-                            segments: TvChapterNav.segments(chapters, durationMs: Double(controller.durationMs))
-                        )
-                        .frame(height: 8)
-
-                        HStack {
-                            Text("\(TvClockLogic.formatClock(controller.positionMs)) / \(TvClockLogic.formatClock(controller.durationMs))")
-                                .font(.system(size: 22, weight: .semibold))
-                                .foregroundStyle(.white)
-                            Spacer()
-                            let remaining = max(0, controller.durationMs - controller.positionMs)
-                            Text("-\(TvClockLogic.formatClock(remaining))")
-                                .font(.system(size: 22, weight: .medium))
-                                .foregroundStyle(TvColor.dim)
+                        if let pending = scrubPendingMs {
+                            scrubPreview(targetMs: pending)
                         }
+                        scrubBar
 
                         HStack(spacing: 16) {
                             Button(controller.isPlaying ? "Pause" : "Play") {
@@ -235,6 +229,12 @@ struct TvPlayerView: View {
                                 closePlayer()
                             }
                             .buttonStyle(TvActionPillButtonStyle(compact: true))
+                        }
+                        .onMoveCommand { direction in
+                            // Design C: Down from the transport bar opens the chapter rail.
+                            guard direction == .down, hasChapters else { return }
+                            hudAutoHideTask?.cancel()
+                            showChapterRail = true
                         }
                     }
                     .padding(.horizontal, 80)
@@ -342,6 +342,7 @@ struct TvPlayerView: View {
                     positionMs: Double(controller.positionMs),
                     durationMs: Double(controller.durationMs),
                     furthestMs: Double(max(furthestMs, controller.positionMs)),
+                    frameSource: frameSource,
                     clock: clock,
                     onSeek: { ms in
                         showChapterRail = false
@@ -388,6 +389,8 @@ struct TvPlayerView: View {
                 playNextEpisodeNow()
             } else if quickSeekVisible {
                 commitQuickSeekNow()
+            } else if scrubPendingMs != nil {
+                commitScrub()
             } else {
                 controller.togglePlayPause()
                 hudVisible = true
@@ -395,7 +398,9 @@ struct TvPlayerView: View {
             }
         }
         .onExitCommand {
-            if showChapterRail {
+            if scrubPendingMs != nil {
+                cancelScrub()
+            } else if showChapterRail {
                 showChapterRail = false
             } else if showInfoSheet {
                 showInfoSheet = false
@@ -434,6 +439,10 @@ struct TvPlayerView: View {
                     }
                 }
             }
+        }
+        .onChange(of: focusedTarget) { _, target in
+            // Leaving the seek bar cancels a pending scrub.
+            if target != .scrubBar, scrubPendingMs != nil { cancelScrub() }
         }
         .onChange(of: hudVisible) { _, visible in
             if !visible, activeSkipPrompt != nil {
@@ -559,10 +568,148 @@ struct TvPlayerView: View {
         hudAutoHideTask?.cancel()
         hudAutoHideTask = Task {
             try? await Task.sleep(nanoseconds: 4_500_000_000)
-            if !Task.isCancelled && controller.isPlaying && !showInfoSheet && !showChapterRail {
+            if !Task.isCancelled && controller.isPlaying && !showInfoSheet && !showChapterRail && scrubPendingMs == nil {
                 hudVisible = false
             }
         }
+    }
+
+    /// The HUD seek bar. Focused, ◀/▶ snap to chapter starts (or step finely on a hold, or without chapters),
+    /// Select plays from the pending target, and Menu or leaving the bar cancels it.
+    private var scrubBar: some View {
+        let dur = max(1, controller.durationMs)
+        let focused = focusedTarget == .scrubBar
+        return Button {
+            // Select plays from the pending target; with none it plays or pauses, like the Apple TV bar.
+            if scrubPendingMs != nil {
+                commitScrub()
+            } else {
+                controller.togglePlayPause()
+                scheduleHudAutoHide()
+            }
+        } label: {
+            VStack(spacing: 12) {
+                TvSegmentedSeekBar(
+                    fraction: Double(controller.positionMs) / Double(dur),
+                    pendingFraction: scrubPendingMs.map { $0 / Double(dur) },
+                    segments: TvChapterNav.segments(chapters, durationMs: Double(controller.durationMs))
+                )
+                .frame(height: focused ? 12 : 8)
+                HStack {
+                    Text("\(TvClockLogic.formatClock(controller.positionMs)) / \(TvClockLogic.formatClock(controller.durationMs))")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    if focused {
+                        Text(scrubPendingMs != nil
+                             ? "◀▶ Chapter    Hold Fine seek    Select Play from here    Menu Cancel"
+                             : (hasChapters ? "◀▶ Chapter    Hold Fine seek    ▼ All chapters" : "◀▶ Seek"))
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(TvColor.pearl)
+                    } else {
+                        Text("-\(TvClockLogic.formatClock(max(0, controller.durationMs - controller.positionMs)))")
+                            .font(.system(size: 22, weight: .medium))
+                            .foregroundStyle(TvColor.dim)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(focused ? Color.white.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(focused ? TvColor.pearl.opacity(0.85) : .clear, lineWidth: 2)
+            )
+        }
+        .buttonStyle(.plain)
+        .focused($focusedTarget, equals: .scrubBar)
+        .onMoveCommand { direction in
+            switch direction {
+            case .left: scrubPress(forward: false)
+            case .right: scrubPress(forward: true)
+            default: break
+            }
+        }
+    }
+
+    /// Design C scrub preview: the target chapter's tile large, its neighbours small on each side.
+    private func scrubPreview(targetMs: Double) -> some View {
+        let durMs = Double(controller.durationMs)
+        let posMs = Double(controller.positionMs)
+        let delta = targetMs - posMs
+        return HStack(alignment: .center, spacing: 18) {
+            if let ids = TvChapterNav.previewIndices(chapters, targetMs: targetMs) {
+                if let prev = ids.prev {
+                    TvChapterFrameTile(index: prev, frame: frameSource.frame(for: chapters[prev], durationMs: durMs), tint: TvColor.surface)
+                        .frame(width: 200, height: 112)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .opacity(0.6)
+                }
+                TvChapterFrameTile(index: ids.current, frame: frameSource.frame(for: chapters[ids.current], durationMs: durMs), tint: TvColor.brand.opacity(0.35))
+                    .frame(width: 400, height: 225)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(TvColor.pearl, lineWidth: 4))
+                if let next = ids.next {
+                    TvChapterFrameTile(index: next, frame: frameSource.frame(for: chapters[next], durationMs: durMs), tint: TvColor.surface)
+                        .frame(width: 200, height: 112)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .opacity(0.6)
+                }
+                let ch = chapters[ids.current]
+                let lenMin = max(1, Int((TvChapterNav.endMs(ch, durationMs: durMs) - ch.startMs) / 60_000))
+                let move = TvClockLogic.formatClock(Int64(abs(delta)))
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Chapter \(ids.current + 1) · \(ch.title)")
+                        .font(.system(size: 28, weight: .heavy))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text("\(lenMin) min · \(move) \(delta >= 0 ? "ahead of" : "before") where you were")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(TvColor.dim)
+                    Text("\(TvClockLogic.formatClock(Int64(targetMs))) · was \(TvClockLogic.formatClock(controller.positionMs))")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(TvColor.pearl)
+                }
+                .padding(.leading, 12)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(18)
+        .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .transition(.opacity)
+    }
+
+    private func scrubPress(forward: Bool) {
+        hudAutoHideTask?.cancel()
+        let dur = Double(controller.durationMs)
+        guard dur > 0 else { return }
+        // tvOS reports no key repeat, so presses less than 0.3 s apart count as a hold.
+        let now = Date()
+        let held = scrubLastPressAt.map { now.timeIntervalSince($0) < 0.3 } ?? false
+        scrubHeldPresses = held ? scrubHeldPresses + 1 : 0
+        scrubLastPressAt = now
+        let step = Double(TvClockLogic.seekStepMs(repeatCount: scrubHeldPresses))
+        guard hasChapters else {
+            controller.seekBy(deltaMs: Int64(forward ? step : -step))
+            scheduleHudAutoHide()
+            return
+        }
+        let from = scrubPendingMs ?? Double(controller.positionMs)
+        scrubPendingMs = TvChapterNav.scrubTarget(chapters, fromMs: from, forward: forward, held: held, stepMs: step, durationMs: dur)
+    }
+
+    private func commitScrub() {
+        guard let target = scrubPendingMs else { return }
+        scrubPendingMs = nil
+        scrubHeldPresses = 0
+        controller.seekTo(positionMs: Int64(target))
+        scheduleHudAutoHide()
+    }
+
+    private func cancelScrub() {
+        scrubPendingMs = nil
+        scrubHeldPresses = 0
+        scheduleHudAutoHide()
     }
 
     private func closePlayer() {
@@ -842,12 +989,37 @@ private struct TvSegmentedSeekBar: View {
     }
 }
 
-/// Design C: a D-pad rail of chapter cards. Frames always fall back on tvOS (chapter number on a tint).
+/// A chapter tile: the frame from the frame source, else the fallback (the chapter number on a tint).
+private struct TvChapterFrameTile: View {
+    let index: Int
+    let frame: TvChapterFrame?
+    let tint: Color
+
+    var body: some View {
+        ZStack {
+            tint
+            if let frame {
+                Image(decorative: frame.image, scale: 1)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Text("\(index + 1)")
+                    .font(.system(size: 44, weight: .heavy, design: .rounded))
+                    .minimumScaleFactor(0.5)
+                    .foregroundStyle(TvColor.pearl)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Design C: a D-pad rail of chapter cards, framed through the frame source.
 private struct TvChapterRailOverlay: View {
     let chapters: [TvPlayerChapter]
     let positionMs: Double
     let durationMs: Double
     let furthestMs: Double
+    let frameSource: any TvChapterFrameSource
     @ObservedObject var clock: TvClockTicker
     let onSeek: (Double) -> Void
     let onDismiss: () -> Void
@@ -940,11 +1112,11 @@ private struct TvChapterRailOverlay: View {
         let end = TvChapterNav.endMs(ch, durationMs: durationMs)
         return VStack(alignment: .leading, spacing: 10) {
             ZStack(alignment: .topTrailing) {
-                (isCurrent ? TvColor.brand.opacity(0.35) : TvColor.surface)
-                Text("\(idx + 1)")
-                    .font(.system(size: 44, weight: .heavy, design: .rounded))
-                    .foregroundStyle(TvColor.pearl)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                TvChapterFrameTile(
+                    index: idx,
+                    frame: frameSource.frame(for: ch, durationMs: durationMs),
+                    tint: isCurrent ? TvColor.brand.opacity(0.35) : TvColor.surface
+                )
                 if watched {
                     Image(systemName: "checkmark")
                         .font(.system(size: 20, weight: .bold))

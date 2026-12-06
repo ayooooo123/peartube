@@ -71,6 +71,7 @@ import com.peartube.app.saveExternalStream
 import com.peartube.app.searchExternalStreams
 import com.peartube.app.testExternalTarget
 import com.peartube.app.updateExternalConfig
+import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SimilarTitlesLogic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -1556,6 +1557,11 @@ class TvModel(
     val chapterFurthest: StateFlow<Map<String, Long>> = _chapterFurthest.asStateFlow()
     private var chapterFurthestDirty = false
 
+    /** With a vault the map lives sealed on this device ([SealedFurthest]); true only after the post-unlock load. */
+    @Volatile private var sealedFurthestLoaded = false
+    private var sealedFurthestLoad: Job? = null
+    private val sealedFurthestFile = File(castDir, SealedFurthest.FILE_NAME)
+
     private val _recentlyWatched = MutableStateFlow(loadRecentlyWatched())
     val recentlyWatched: StateFlow<List<TvRecentWatchItem>> = _recentlyWatched.asStateFlow()
 
@@ -1800,6 +1806,7 @@ class TvModel(
     init {
         TvImageCache.init(appContext)
         updateLocalMetaConfig()
+        scope.launch { _vaultStatus.collect(::followVaultForChapterFurthest) }
 
         scope.launch {
             worker.info.collect { recInfo ->
@@ -4903,7 +4910,10 @@ class TvModel(
         _recentlyWatched.value = emptyList()
         saveRecentlyWatched(emptyList())
         _chapterFurthest.value = emptyMap()
-        scope.launch(diskIo) { runCatching { chapterFurthestFile.delete() } }
+        scope.launch(diskIo) {
+            runCatching { chapterFurthestFile.delete() }
+            runCatching { sealedFurthestFile.delete() }
+        }
         _notice.value = "Watch history cleared"
     }
 
@@ -6396,7 +6406,6 @@ class TvModel(
             runCatching {
                 snapshot.withoutMnemonic().forDisk(true).save(castDir)
                 if (watchHistoryFile.exists()) watchHistoryFile.delete()
-                if (chapterFurthestFile.exists()) chapterFurthestFile.delete()
             }
         }
     }
@@ -6451,12 +6460,21 @@ class TvModel(
         chapterFurthestDirty = true
     }
 
-    /** Writes the furthest positions to disk, only while no vault is configured (like watch history). */
+    /**
+     * Writes the furthest positions to disk: a plain file without a vault (like watch history), the sealed file
+     * while a vault is unlocked and loaded, and nothing while it is locked.
+     */
     fun persistChapterFurthest() {
-        if (!chapterFurthestDirty || _vaultStatus.value.configured) return
+        if (!chapterFurthestDirty) return
+        val vault = _vaultStatus.value
+        if (vault.configured && (vault.locked || !sealedFurthestLoaded)) return
         chapterFurthestDirty = false
         val snapshot = _chapterFurthest.value
         scope.launch(diskIo) {
+            if (vault.configured) {
+                writeSealedFurthest(snapshot)
+                return@launch
+            }
             runCatching {
                 castDir.mkdirs()
                 val out = JSONObject()
@@ -6470,6 +6488,46 @@ class TvModel(
             }
         }
     }
+
+    /**
+     * Lock drops the map from memory. Unlock loads the sealed file, folds in any plaintext file, and seals the
+     * result; the plaintext file goes only after that write succeeds, so a failure keeps it for the next unlock.
+     */
+    private fun followVaultForChapterFurthest(vault: VaultStatus) {
+        if (!vault.configured) return
+        if (vault.locked) {
+            sealedFurthestLoad?.cancel()
+            sealedFurthestLoad = null
+            sealedFurthestLoaded = false
+            chapterFurthestDirty = false
+            _chapterFurthest.value = emptyMap()
+            return
+        }
+        if (sealedFurthestLoaded || sealedFurthestLoad?.isActive == true) return
+        sealedFurthestLoad = scope.launch {
+            val (sealed, plain) = withContext(diskIo) { readSealedFurthest() to loadChapterFurthest() }
+            if (_vaultStatus.value.locked) return@launch
+            val merged = LinkedHashMap(SealedFurthest.merge(SealedFurthest.merge(sealed, plain), _chapterFurthest.value))
+            while (merged.size > CHAPTER_FURTHEST_MAX) merged.remove(merged.keys.first())
+            _chapterFurthest.value = merged
+            sealedFurthestLoaded = true
+            val sealedOk = withContext(diskIo) { writeSealedFurthest(merged) }
+            if (sealedOk) withContext(diskIo) { runCatching { chapterFurthestFile.delete() } }
+        }
+    }
+
+    private fun readSealedFurthest(): Map<String, Long> = runCatching {
+        if (!sealedFurthestFile.isFile) return@runCatching emptyMap()
+        SealedFurthest.open(sealedFurthestFile.readBytes(), SealedFurthest.keystoreKey()) ?: emptyMap()
+    }.getOrDefault(emptyMap())
+
+    /** True once [map] is sealed on disk (written to a temporary file, then renamed over the old one). */
+    private fun writeSealedFurthest(map: Map<String, Long>): Boolean = runCatching {
+        castDir.mkdirs()
+        val tmp = File(castDir, SealedFurthest.FILE_NAME + ".tmp")
+        tmp.writeBytes(SealedFurthest.seal(map, SealedFurthest.keystoreKey()))
+        check(tmp.renameTo(sealedFurthestFile)) { "rename failed" }
+    }.isSuccess
 
     private fun loadChapterFurthest(): Map<String, Long> = runCatching {
         if (!chapterFurthestFile.isFile) return@runCatching emptyMap()

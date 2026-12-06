@@ -1334,6 +1334,13 @@ data class WatchProgress(
         /** The next record for [entryKey]: the resume point moves freely, the furthest position only rises. */
         fun next(prev: WatchProgress?, entryKey: String, id: String, positionMs: Long, durationMs: Long, now: Long) =
             WatchProgress(entryKey, id, positionMs, durationMs, now, maxOf(prev?.furthestMs ?: 0L, positionMs))
+
+        /** Raises each record's furthest position from [furthest] (the sealed device-local copy); resume points stay. */
+        fun withFurthest(history: Map<String, WatchProgress>, furthest: Map<String, Long>): Map<String, WatchProgress> =
+            history.mapValues { (k, p) ->
+                val f = furthest[k] ?: 0L
+                if (f > p.furthestMs) p.copy(furthestMs = f) else p
+            }
     }
 }
 

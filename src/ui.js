@@ -11140,13 +11140,14 @@ function chapterList (chapters, durSec) {
   }
   return out
 }
-// Seek bar gaps as fractions of the whole: one at each chapter start after the first, and one at each end
-// that leaves uncovered time before the next start. One chapter needs no gaps.
+// Seek bar gaps as fractions of the whole: one at each chapter start above 0 (a late first start too), and one
+// at each end that leaves uncovered time before the next start. One chapter needs no gaps. Phone, TV, iOS and
+// desktop cut the bar at the same bounds.
 function chapterGaps (list, durSec) {
   if (!(durSec > 0) || list.length < 2) return []
   const at = []
   list.forEach((ch, i) => {
-    if (i > 0) at.push(ch.start / durSec)
+    if (ch.start > 0) at.push(ch.start / durSec)
     const next = list[i + 1]
     if (ch.end < durSec && (!next || ch.end < next.start)) at.push(ch.end / durSec)
   })
@@ -11184,38 +11185,13 @@ function chapterTag (title) {
   if (SKIP_CREDITS_RE.test(t)) return 'Credits'
   return ''
 }
-// A frame a little into the chapter skips the fade at its first second.
-function chapterFrameTime (ch) { return ch.start + Math.min(5, (ch.end - ch.start) / 4) }
-// One cell of a storyboard sprite sheet: sheet URL, grid cell, and the pixel crop inside the sheet.
-function storyboardFrame (sb, tSec) {
-  if (!sb || !(sb.intervalMs > 0) || !(sb.count > 0) || !(sb.cols > 0) || !(sb.rows > 0) || !Array.isArray(sb.sheets)) return null
-  const per = sb.cols * sb.rows
-  const idx = Math.min(sb.count - 1, Math.max(0, Math.floor((tSec * 1000) / sb.intervalMs)))
-  const sheet = Math.floor(idx / per)
-  if (!sb.sheets[sheet]) return null
-  const cell = idx % per
-  const col = cell % sb.cols
-  const row = Math.floor(cell / sb.cols)
-  return { url: sb.sheets[sheet], col, row, cols: sb.cols, x: col * sb.width, y: row * sb.height, w: sb.width, h: sb.height }
-}
 // chapter-nav:end
 
-// The frame source for a chapter tile: storyboard sprites today (Discover YouTube). A relay chapter sheet or a
-// one-frame decode answers here later. Null means the tile keeps its fallback (the chapter number on a tint).
-const chapterFrameSource = {
-  frameFor (p, ch) { return storyboardFrame(p && p.entry && p.entry.storyboard, chapterFrameTime(ch)) }
-}
+// Web chapter tiles show the fallback only (the chapter number on a tint). Storyboard frames reach the phone
+// and iOS players, which open Discover YouTube videos by URL; the web plays library entries, which carry no
+// source URL to ask for a storyboard, so web YouTube frames are out of scope here.
 function chapterFrameEl (p, ch, done) {
   const el = h('div', { class: 'p-ch-frame' }, h('span', { class: 'p-ch-num' }, String(ch.index + 1)))
-  const f = chapterFrameSource.frameFor(p, ch)
-  if (f) {
-    el.style.aspectRatio = f.w + ' / ' + f.h
-    // The sheet is scaled so one cell fills the tile; the layout never waits for it to load.
-    const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src: f.url })
-    img.style.cssText = 'position:absolute;max-width:none;height:auto;width:' + (f.cols * 100) + '%;left:' + (-f.col * 100) + '%;top:' + (-f.row * 100) + '%'
-    img.onerror = () => img.remove()
-    el.append(img)
-  }
   el.append(h('span', { class: 'p-ch-at' }, fmtClock(ch.start)))
   if (done) el.append(h('span', { class: 'p-ch-check', 'aria-label': 'Watched' }, '✓'))
   return el

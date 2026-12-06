@@ -1,4 +1,4 @@
-// The web player's chapter logic (seek bar segments, current chapter, watched marks, tags, storyboard crops)
+// The web player's chapter logic (seek bar segments, current chapter, watched marks, tags)
 // lives inside the page string. This test runs that exact code, sliced from the served page, in a VM.
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -21,7 +21,7 @@ function loadChapterNav() {
       '\n' +
       page.slice(begin, end) +
       // Names a base page lacks fail by assertion, not at load.
-      '\nObject.assign(globalThis.out, { chapterList, currentChapterIndex, chapterWatched, chapterTag, storyboardFrame })' +
+      '\nObject.assign(globalThis.out, { chapterList, currentChapterIndex, chapterWatched, chapterTag })' +
       '\nfor (const n of ["chapterGaps", "shownChapterIndex", "storedFurthest"]) { try { globalThis.out[n] = eval(n) } catch {} }',
     { out: ctx }
   )
@@ -98,7 +98,7 @@ test('chapterList keeps a stored end shorter than the gap, and leaves a last cha
   )
 })
 
-test('chapterGaps marks each later start and each end that leaves uncovered time', () => {
+test('chapterGaps marks every bound: a late first start, each later start, and each end before uncovered time', () => {
   const { chapterList, chapterGaps } = loadChapterNav()
   assert.equal(typeof chapterGaps, 'function', 'the page defines chapterGaps')
   assert.deepEqual(plain(chapterGaps(chapterList(RAW, 600), 600)), [0.05, 0.5, 0.9])
@@ -110,6 +110,18 @@ test('chapterGaps marks each later start and each end that leaves uncovered time
     60
   )
   assert.deepEqual(plain(chapterGaps(spaced, 60)), [10 / 60, 20 / 60, 30 / 60])
+  const late = chapterList(
+    [
+      { title: 'A', startSec: 5, endSec: 10 },
+      { title: 'B', startSec: 20, endSec: 30 }
+    ],
+    40
+  )
+  assert.deepEqual(
+    plain(chapterGaps(late, 40)),
+    [5 / 40, 10 / 40, 20 / 40, 30 / 40],
+    'the same bounds as phone and TV'
+  )
   assert.deepEqual(plain(chapterGaps(chapterList([{ title: 'Only', startSec: 0 }], 600), 600)), [])
   assert.deepEqual(plain(chapterGaps(chapterList(RAW, 600), 0)), [], 'no duration, no gaps')
 })
@@ -178,35 +190,4 @@ test('chapterTag reuses the skip classifiers', () => {
   assert.equal(chapterTag('Previously on'), 'Recap')
   assert.equal(chapterTag('End credits'), 'Credits')
   assert.equal(chapterTag('The storm'), '')
-})
-
-test('storyboardFrame crops the cell for a time and clamps to the last frame', () => {
-  const { storyboardFrame } = loadChapterNav()
-  const sb = {
-    width: 160,
-    height: 90,
-    cols: 5,
-    rows: 5,
-    count: 60,
-    intervalMs: 10000,
-    sheets: ['/s0', '/s1', '/s2']
-  }
-  assert.deepEqual(
-    { ...storyboardFrame(sb, 0) },
-    { url: '/s0', col: 0, row: 0, cols: 5, x: 0, y: 0, w: 160, h: 90 }
-  )
-  assert.deepEqual(
-    { ...storyboardFrame(sb, 72) },
-    { url: '/s0', col: 2, row: 1, cols: 5, x: 320, y: 90, w: 160, h: 90 },
-    'frame 7 is row 1, column 2'
-  )
-  assert.deepEqual(
-    { ...storyboardFrame(sb, 265) },
-    { url: '/s1', col: 1, row: 0, cols: 5, x: 160, y: 0, w: 160, h: 90 },
-    'frame 26 is on the second sheet'
-  )
-  assert.equal(storyboardFrame(sb, 99999).url, '/s2', 'past the end clamps to frame 59')
-  assert.equal(storyboardFrame({ ...sb, sheets: ['/s0'] }, 300), null, 'a missing sheet falls back')
-  assert.equal(storyboardFrame(null, 10), null)
-  assert.equal(storyboardFrame({ ...sb, intervalMs: 0 }, 10), null)
 })

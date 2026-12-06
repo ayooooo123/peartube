@@ -1801,15 +1801,19 @@ final class AppModel: ObservableObject {
         guard let storage, force || Date().timeIntervalSince(furthestSaved) > 5 else { return }
         if !vault.configured {
             try? storage.save(furthestPositions, name: "furthest-positions.json")
-        } else if let key = furthestSealKey, !vault.locked, let sealed = try? SealedFurthest.seal(furthestPositions, key: key) {
-            try? sealed.write(
-                to: storage.privateFiles.appendingPathComponent(SealedFurthest.fileName),
-                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-            )
+        } else if let key = furthestSealKey, !vault.locked {
+            try? writeSealedFurthest(SealedFurthest.seal(furthestPositions, key: key), storage: storage)
         } else {
             return
         }
         furthestSaved = Date()
+    }
+
+    private func writeSealedFurthest(_ sealed: Data, storage: AppStorage) throws {
+        try sealed.write(
+            to: storage.privateFiles.appendingPathComponent(SealedFurthest.fileName),
+            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        )
     }
 
     /// Called after a biometric unlock: merge the sealed records into memory (the further position wins per key).
@@ -1817,9 +1821,21 @@ final class AppModel: ObservableObject {
         guard let storage, let key = furthestSealKey,
               let data = try? Data(contentsOf: storage.privateFiles.appendingPathComponent(SealedFurthest.fileName)),
               let sealed = SealedFurthest.open(data, key: key) else { return }
-        for (k, record) in sealed {
-            furthestPositions = ChapterNav.recordFurthest(furthestPositions, key: k, positionMs: record.ms, now: record.updatedAt)
+        furthestPositions = SealedFurthest.merge(furthestPositions, sealed)
+    }
+
+    /// Moves a plaintext furthest-positions file under the vault-derived key. The plaintext file goes only after
+    /// its sealed replacement is on disk; with no key yet, or after a failed write, it stays for the next unlock.
+    private func sealPlaintextFurthestIfNeeded() {
+        guard let storage, vault.configured, !vault.locked,
+              FileManager.default.fileExists(atPath: storage.privateFiles.appendingPathComponent("furthest-positions.json").path)
+        else { return }
+        let plaintext = storage.load("furthest-positions.json", fallback: [String: FurthestPosition]())
+        let result = SealedFurthest.migrate(furthestPositions, plaintext: plaintext, key: furthestSealKey) { data in
+            try writeSealedFurthest(data, storage: storage)
         }
+        furthestPositions = result.store
+        if result.sealed { storage.remove("furthest-positions.json") }
     }
     func clearHistory() {
         let keys = Array(history.keys)
@@ -4502,6 +4518,7 @@ final class AppModel: ObservableObject {
                 ])
                 vault = VaultStatus(res.object("status"))
                 furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
+                sealPlaintextFurthestIfNeeded()
             } catch {
                 VaultKeychain.deleteKey()
                 throw error
@@ -4539,6 +4556,7 @@ final class AppModel: ObservableObject {
             vault = VaultStatus(res.object("status"))
             furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
             loadSealedFurthest()
+            sealPlaintextFurthestIfNeeded()
             let pendingCount = res.objects("pending").count
             await migrateLocalStateToAccountStoreIfNeeded()
             await pullAccountSync()
@@ -4640,13 +4658,9 @@ final class AppModel: ObservableObject {
 
         storage.remove("watch-history.json")
         storage.remove("recent-watches.json")
-        // Furthest positions never sync, so the account store has no record for them. Fold the plaintext records in,
-        // then keep them sealed on this device under the vault-derived key.
-        for (key, record) in storage.load("furthest-positions.json", fallback: [String: FurthestPosition]()) {
-            furthestPositions = ChapterNav.recordFurthest(furthestPositions, key: key, positionMs: record.ms, now: record.updatedAt)
-        }
-        persistFurthest(force: true)
-        storage.remove("furthest-positions.json")
+        // Furthest positions never sync, so the account store has no record for them; they stay on this device,
+        // sealed under the vault-derived key.
+        sealPlaintextFurthestIfNeeded()
         storage.remove("visited-shelves.json")
         storage.remove("music-state.json")
         settings.mnemonic = ""

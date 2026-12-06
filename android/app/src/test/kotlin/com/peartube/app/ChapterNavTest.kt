@@ -157,4 +157,27 @@ class ChapterNavTest {
         assertEquals("deep in a chapter goes to its start", 30_000L, chapterSnapTarget(chapters, 120_000L, forward = false))
         assertEquals("just after a start goes to the previous chapter", 0L, chapterSnapTarget(chapters, 31_000L, forward = false))
     }
+
+    @Test
+    fun vaultLockKeepsWatchedMarksThroughTheSealedFileButNotTheResumePoint() {
+        val key = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        // Watch through chapter 4 (ends at 540 s), then rewind into chapter 2.
+        var p = WatchProgress.next(null, "k", "id", 545_000L, 600_000L, 1L)
+        p = WatchProgress.next(p, "k", "id", 60_000L, 600_000L, 2L)
+        assertEquals(545_000L, p.furthestMs)
+        val sealed = com.peartube.shared.SealedFurthest.seal(mapOf("k" to p.furthestMs), key)
+        assertFalse("the key is not readable at rest", String(sealed, Charsets.ISO_8859_1).contains("\"k\""))
+
+        // Lock or restart: the account brings back the resume point only.
+        val fromAccount = mapOf("k" to WatchProgress("k", "id", 60_000L, 600_000L, 2L))
+        assertFalse(isChapterWatched(chapters[2], fromAccount.getValue("k").furthestMs, 600_000L))
+        val reopened = com.peartube.shared.SealedFurthest.open(sealed, key)!!
+        val restored = WatchProgress.withFurthest(fromAccount, reopened).getValue("k")
+        assertTrue("chapter 3 stays watched", isChapterWatched(chapters[2], restored.furthestMs, 600_000L))
+        assertEquals("resume point unchanged", 60_000L, restored.positionMs)
+
+        val other = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        assertNull("another key cannot open the file", com.peartube.shared.SealedFurthest.open(sealed, other))
+        assertNull("damaged bytes read as nothing", com.peartube.shared.SealedFurthest.open(sealed.copyOf(sealed.size - 1), key))
+    }
 }

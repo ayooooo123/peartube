@@ -27,6 +27,7 @@ import com.peartube.shared.CatalogShelfSpec
 import com.peartube.shared.MediaOpenReq
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
+import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SimilarTitlesLogic
 import com.peartube.shared.formatBytes
 import com.peartube.shared.isP2PMediaTarget
@@ -1198,6 +1199,14 @@ class AppModel(private val app: Application) {
         loadOnboardingCompleted() || settings.value.hasSources || watchHistory.value.isNotEmpty() || vaultStatus.value.configured,
     )
     private val historyWrites = Channel<Map<String, WatchProgress>>(Channel.CONFLATED)
+
+    /**
+     * Furthest positions while a vault is set up, from the sealed file ([SealedFurthest]): null while locked and
+     * until the post-unlock load. The account carries the resume point only, so this is the one durable copy.
+     */
+    @Volatile private var vaultFurthest: Map<String, Long>? = null
+    private val sealedFurthestFile = AtomicFile(File(dataDir, SealedFurthest.FILE_NAME))
+    private val furthestWrites = Channel<Unit>(Channel.CONFLATED)
     private val accountSyncTriggers = Channel<Unit>(Channel.CONFLATED)
     private val lastWatchSyncAt = ConcurrentHashMap<String, Long>()
     private var lastMusicSyncAt = 0L
@@ -2260,6 +2269,40 @@ class AppModel(private val app: Application) {
         json.keys().asSequence().associateWith { WatchProgress.from(json.getJSONObject(it)) }
     }.getOrDefault(emptyMap())
 
+    private fun historyFurthest(history: Map<String, WatchProgress>): Map<String, Long> =
+        buildMap { for ((k, p) in history) if (p.furthestMs > 0L) put(k, p.furthestMs) }
+
+    /** The sealed furthest positions; an absent or unreadable file reads as empty. Call off the main thread. */
+    private fun readSealedFurthest(): Map<String, Long> = runCatching {
+        if (!sealedFurthestFile.baseFile.isFile) return@runCatching emptyMap()
+        SealedFurthest.open(sealedFurthestFile.readFully(), SealedFurthest.keystoreKey()) ?: emptyMap()
+    }.getOrDefault(emptyMap())
+
+    /** True once [map] is sealed on disk. Call off the main thread. */
+    private fun writeSealedFurthest(map: Map<String, Long>): Boolean {
+        var stream: java.io.FileOutputStream? = null
+        return try {
+            val bytes = SealedFurthest.seal(map, SealedFurthest.keystoreKey())
+            stream = sealedFurthestFile.startWrite()
+            stream.write(bytes)
+            sealedFurthestFile.finishWrite(stream)
+            true
+        } catch (_: Exception) {
+            stream?.let(sealedFurthestFile::failWrite)
+            false
+        }
+    }
+
+    /** After an unlock: raise the watched marks from the sealed file; the resume points stay as they are. */
+    private suspend fun loadVaultFurthest() {
+        val sealed = withContext(Dispatchers.IO) { readSealedFurthest() }
+        if (!vaultStatus.value.configured || vaultStatus.value.locked) return
+        val merged = SealedFurthest.merge(sealed, vaultFurthest ?: emptyMap())
+        vaultFurthest = merged
+        watchHistory.value = WatchProgress.withFurthest(watchHistory.value, merged)
+        furthestWrites.trySend(Unit)
+    }
+
     fun recordWatchProgress(entry: Entry, positionMs: Long, durationMs: Long?, forceSync: Boolean = false) {
         if (positionMs <= 0) return
         val now = System.currentTimeMillis()
@@ -2270,6 +2313,8 @@ class AppModel(private val app: Application) {
             watchHistory.value = watchHistory.value + (entry.key to progress)
             if (!vaulted) {
                 historyWrites.trySend(watchHistory.value)
+            } else {
+                furthestWrites.trySend(Unit)
             }
             updateRecentWatchProgress(entry, positionMs, durationMs ?: 0L, forcePersist = forceSync)
         }
@@ -5371,6 +5416,19 @@ class AppModel(private val app: Application) {
             }
         }
         scope.launch(Dispatchers.IO) {
+            // At most one sealed write per 5 s; nothing is written before the post-unlock load or while locked.
+            for (unit in furthestWrites) {
+                val base = vaultFurthest ?: continue
+                if (!vaultStatus.value.configured || vaultStatus.value.locked) continue
+                val next = SealedFurthest.merge(base, historyFurthest(watchHistory.value))
+                if (next != base && !vaultStatus.value.locked) {
+                    vaultFurthest = next
+                    writeSealedFurthest(next)
+                }
+                delay(5_000L)
+            }
+        }
+        scope.launch(Dispatchers.IO) {
             for (history in historyWrites) {
                 if (vaultStatus.value.configured) continue
                 val json = JSONObject()
@@ -6746,6 +6804,7 @@ class AppModel(private val app: Application) {
         }
         promptedForCurrentLock = false
         if (next.configured && !next.locked) {
+            if (vaultFurthest == null) scope.launch { loadVaultFurthest() }
             if (hasLegacyPlaintextPersonalFiles()) {
                 scope.launch { migrateAndScrubPlaintextPersonalFiles() }
             }
@@ -6759,6 +6818,7 @@ class AppModel(private val app: Application) {
         // Clear personal browsing/history state from RAM while locked; keep active
         // MusicPlayerController, TransferService, and Cast sessions running cleanly.
         watchHistory.value = emptyMap()
+        vaultFurthest = null
         visitedShelves.value = emptyList()
         discoverCreators.value = emptyList()
         _recentWatches.value = emptyList()
@@ -6830,9 +6890,17 @@ class AppModel(private val app: Application) {
             if (scrubbedInMemory != settings.value) {
                 settings.value = scrubbedInMemory
             }
+            // The furthest positions go into the sealed file first: the plaintext history file (their only copy, as
+            // the account carries resume points only) goes once they are sealed, else it stays for the next unlock.
+            val furthestSealed = withContext(Dispatchers.IO) {
+                val merged = SealedFurthest.merge(vaultFurthest ?: readSealedFurthest(), historyFurthest(mergedWatch))
+                writeSealedFurthest(merged).also { ok -> if (ok) vaultFurthest = merged }
+            }
             withContext(Dispatchers.IO) {
-                runCatching { historyFile.delete() }
-                runCatching { File(dataDir, "watch-history.json").delete() }
+                if (furthestSealed) {
+                    runCatching { historyFile.delete() }
+                    runCatching { File(dataDir, "watch-history.json").delete() }
+                }
                 runCatching { visitedShelvesFile.delete() }
                 runCatching { File(dataDir, "visited-shelves.json").delete() }
                 runCatching { recentWatchesFile.delete() }
@@ -9509,7 +9577,13 @@ class AppModel(private val app: Application) {
         var changed = false
         for (remoteProg in plan.put) {
             // The account carries the resume point only; the local furthest position stays.
-            val prog = remoteProg.copy(furthestMs = maxOf(remoteProg.furthestMs, current[remoteProg.entryKey]?.furthestMs ?: 0L))
+            val prog = remoteProg.copy(
+                furthestMs = maxOf(
+                    remoteProg.furthestMs,
+                    current[remoteProg.entryKey]?.furthestMs ?: 0L,
+                    vaultFurthest?.get(remoteProg.entryKey) ?: 0L,
+                ),
+            )
             if (current[prog.entryKey] != prog) {
                 current[prog.entryKey] = prog
                 changed = true

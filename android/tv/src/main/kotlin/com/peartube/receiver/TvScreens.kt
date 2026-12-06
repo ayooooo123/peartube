@@ -380,6 +380,7 @@ fun TvRootScreen(model: TvModel) {
 private data class TvBackdropTarget(
     val backdropUrl: String,
     val fallbackPosterUrl: String = "",
+    val legacyCacheUrls: List<String> = emptyList(),
     val title: String = "",
     val seed: Long = 0L,
 )
@@ -513,6 +514,7 @@ private fun stageForRecentWatch(
         remainingMs = item.remainingMs,
         backdropUrl = backdrop,
         fallbackPosterUrl = fallbackPoster,
+        legacyCacheUrls = TvImageCache.legacyLoopbackUrlsFor(item),
         logoUrl = if (item.imdbId.isNotBlank()) TvImageCache.resolveLogoUrl(item.imdbId, apiUrl, failClosed) else "",
         seed = item.id.hashCode().toLong(),
     )
@@ -540,6 +542,9 @@ private fun TvRecentWatchCard(
         failClosed,
     ) {
         TvImageCache.resolveRecentWatchImageUrls(item, apiUrl, failClosed)
+    }
+    val legacyCacheUrls = remember(item.thumbnailUrl, item.backdropUrl) {
+        TvImageCache.legacyLoopbackUrlsFor(item)
     }
     val badgeText = item.remainingMs?.let { "${TvClockLogic.formatDurationShort(it)} left" }
         ?: when {
@@ -582,6 +587,7 @@ private fun TvRecentWatchCard(
             TvPosterImage(
                 url = imageUrl,
                 fallbackUrl = fallbackImageUrl,
+                legacyCacheUrls = legacyCacheUrls,
                 fallbackTitle = item.title,
                 monogram = item.title.take(2).uppercase(Locale.ROOT),
                 seed = item.id.hashCode().toLong(),
@@ -951,6 +957,7 @@ private fun TvHomeScreen(
         TvFullBleedBackdrop(
             backdropUrl = settledStage.backdropUrl,
             fallbackPosterUrl = settledStage.fallbackPosterUrl,
+            legacyCacheUrls = settledStage.legacyCacheUrls,
             fallbackTitle = settledStage.title,
             seed = settledStage.seed,
         )
@@ -1310,10 +1317,19 @@ private fun TvLibraryScreen(
         runCatching { initialLibraryFocus.requestFocus() }
     }
 
+    val historyLegacyCacheUrls = remember(filter, effectiveHistoryBackdropItem) {
+        if (filter == TvLibraryFilter.History && effectiveHistoryBackdropItem != null) {
+            TvImageCache.legacyLoopbackUrlsFor(effectiveHistoryBackdropItem)
+        } else {
+            emptyList()
+        }
+    }
+
     val settledBackdrop = rememberDebouncedBackdrop(
         TvBackdropTarget(
             backdropUrl = backdropUrl,
             fallbackPosterUrl = fallbackBackdropUrl,
+            legacyCacheUrls = historyLegacyCacheUrls,
             title = focusedTile?.title.orEmpty(),
             seed = focusedTile?.seed ?: 3L,
         ),
@@ -1324,6 +1340,7 @@ private fun TvLibraryScreen(
         TvFullBleedBackdrop(
             backdropUrl = settledBackdrop.backdropUrl,
             fallbackPosterUrl = settledBackdrop.fallbackPosterUrl,
+            legacyCacheUrls = settledBackdrop.legacyCacheUrls,
             fallbackTitle = settledBackdrop.title,
             seed = settledBackdrop.seed,
             bottomScrimAlpha = 0.98f,
@@ -2155,10 +2172,14 @@ private fun TvWatchHistoryScreen(
         runCatching { firstFocus.requestFocus() }
     }
 
+    val activeLegacyCacheUrls = remember(activeItem) {
+        activeItem?.let(TvImageCache::legacyLoopbackUrlsFor) ?: emptyList()
+    }
     val settledBackdrop = rememberDebouncedBackdrop(
         TvBackdropTarget(
             backdropUrl = backdropUrl,
             fallbackPosterUrl = fallbackBackdropUrl,
+            legacyCacheUrls = activeLegacyCacheUrls,
             title = activeItem?.title ?: "Watch History",
             seed = activeItem?.id?.hashCode()?.toLong() ?: 19L,
         ),
@@ -2169,6 +2190,7 @@ private fun TvWatchHistoryScreen(
         TvFullBleedBackdrop(
             backdropUrl = settledBackdrop.backdropUrl,
             fallbackPosterUrl = settledBackdrop.fallbackPosterUrl,
+            legacyCacheUrls = settledBackdrop.legacyCacheUrls,
             fallbackTitle = settledBackdrop.title,
             seed = settledBackdrop.seed,
             bottomScrimAlpha = 0.98f,

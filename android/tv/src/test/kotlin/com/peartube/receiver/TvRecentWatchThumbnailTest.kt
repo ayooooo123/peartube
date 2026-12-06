@@ -1,17 +1,259 @@
 package com.peartube.receiver
 
+import android.app.Application
+import androidx.compose.ui.graphics.ImageBitmap
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.ArtGetReq
+import com.peartube.shared.ArtGetRes
+import com.peartube.shared.BareRpcWire
+import com.peartube.shared.CompactDecoder
+import com.peartube.shared.CompactEncoder
+import com.peartube.shared.EngineBridge
+import com.peartube.shared.EngineTransport
+import com.peartube.shared.PearTubeIpcCommands
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.net.ServerSocket
+import java.nio.file.Files
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29], application = Application::class)
 class TvRecentWatchThumbnailTest {
+
+    private val samplePngBytes: ByteArray = Base64.getDecoder().decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+    )
 
     @After
     fun tearDown() {
+        ExternalDiscoveryApi.clearnetRequestHook = null
+        ExternalImageCache.diskReadHook = null
+        ExternalImageCache.clearNegativeCache()
         ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = null, failClosed = false)
+    }
+
+    private fun startMockHrpcBridge(
+        supportsTitleArt: Boolean = false,
+        handler: (ArtGetReq) -> ArtGetRes,
+    ): Triple<EngineBridge, CopyOnWriteArrayList<ArtGetReq>, suspend () -> Unit> {
+        val received = CopyOnWriteArrayList<ArtGetReq>()
+        val stopSignal = CompletableDeferred<Unit>()
+        lateinit var deliverToClient: (ByteArray) -> Unit
+        val transport = object : EngineTransport {
+            override val supportsBinaryRpc: Boolean = true
+            override val supportsTitleArt: Boolean = supportsTitleArt
+
+            override suspend fun sendBytes(data: ByteArray) {
+                val dec = CompactDecoder(data, 4, data.size)
+                if (dec.uint() != BareRpcWire.TYPE_REQUEST) return
+                val id = dec.uint()
+                val cmd = dec.uint()
+                dec.uint()
+                val body = dec.buffer()
+                if (cmd != PearTubeIpcCommands.ART_GET) return
+                val req = ArtGetReq.decode(body)
+                received += req
+                val res = handler(req)
+                val enc = CompactEncoder(64 + res.bytes.size)
+                enc.uint(BareRpcWire.TYPE_RESPONSE)
+                enc.uint(id)
+                enc.bool(false)
+                enc.uint(0L)
+                enc.buffer(res.encode())
+                deliverToClient(BareRpcWire.frame(enc.toByteArray()))
+            }
+
+            override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
+                deliverToClient = onBytes
+                stopSignal.await()
+            }
+        }
+        val bridge = EngineBridge(transport = transport, onEvent = { _, _ -> })
+        val scopeJob = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { bridge.read() }
+        ActiveEngineBridge.set(bridge)
+        val stop: suspend () -> Unit = {
+            ActiveEngineBridge.clearIf(bridge)
+            stopSignal.complete(Unit)
+            scopeJob.join()
+        }
+        return Triple(bridge, received, stop)
+    }
+
+    @Test
+    fun legacyRawDiskCachedThumbnailRecoversRealBitmapAcrossIpcRebaseEvenInFailClosedMode() = runBlocking {
+        val tempDir = Files.createTempDirectory("pt-tv-legacy-bitmap-test").toFile()
+        val prevDir = ExternalImageCache.diskDirectory()
+        val token = "0123456789abcdef0123"
+        val oldPortUrl = "http://127.0.0.1:41234/v1/discover/thumb/$token"
+        val item = TvRecentWatchItem(
+            id = "ext:https://rumble.com/v12345-demo.html",
+            kind = "external_video",
+            title = "Rumble Demo",
+            mediaType = "video",
+            externalUrl = "https://rumble.com/v12345-demo.html",
+            source = "rumble",
+            thumbnailUrl = oldPortUrl,
+        )
+        try {
+            ExternalImageCache.setDiskDirectoryForTesting(tempDir)
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = true)
+
+            // Pre-upgrade build wrote bytes under sha256(oldPortUrl).img.
+            File(tempDir, "${ExternalImageCache.sha256Hex(oldPortUrl)}.img").writeBytes(samplePngBytes)
+
+            val (primary, fallback) = TvImageCache.resolveRecentWatchImageUrls(item, "http://peartube.ipc", failClosed = true)
+            val legacyUrls = TvImageCache.legacyLoopbackUrlsFor(item)
+            assertEquals("http://peartube.ipc/v1/discover/thumb/$token", primary)
+            assertEquals("", fallback)
+            assertEquals(listOf(oldPortUrl), legacyUrls)
+
+            val (_, received, stop) = startMockHrpcBridge(supportsTitleArt = false) {
+                ArtGetRes(false, "", "", ByteArray(0))
+            }
+            try {
+                val loaded = ExternalImageCache.load(
+                    rawUrl = primary,
+                    maxWidthPx = TvImageCache.THUMB_16_9_MAX_W,
+                    maxHeightPx = TvImageCache.THUMB_16_9_MAX_H,
+                    opaque = false,
+                    legacyCacheUrls = legacyUrls,
+                )
+                assertNotNull("Expected real ImageBitmap recovered from pre-upgrade raw disk file", loaded)
+                assertEquals(1, loaded?.width)
+                assertEquals(1, loaded?.height)
+                assertEquals("Disk hit must not call engine artGet", emptyList<ArtGetReq>(), received.toList())
+                assertTrue("Canonical file must be migrated on disk", ExternalImageCache.diskFileFor(primary)?.isFile == true)
+            } finally {
+                stop()
+            }
+        } finally {
+            ExternalImageCache.setDiskDirectoryForTesting(prevDir)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun coldStartVirtualIpcLoadAutomaticallyRetriesWhenBridgeAttaches() = runBlocking {
+        val tempDir = Files.createTempDirectory("pt-tv-bridge-retry-test").toFile()
+        val prevDir = ExternalImageCache.diskDirectory()
+        val token = "fedcba0123456789abcd"
+        val ipcUrl = "http://peartube.ipc/v1/discover/thumb/$token"
+        try {
+            ExternalImageCache.setDiskDirectoryForTesting(tempDir)
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = false)
+            assertNull("Precondition: no active binary bridge", ActiveEngineBridge.current())
+
+            val firstMiss = CompletableDeferred<Unit>()
+            val recoveredBitmap = CompletableDeferred<ImageBitmap>()
+            val results = CopyOnWriteArrayList<ImageBitmap?>()
+
+            val job = launch(Dispatchers.IO) {
+                TvImageCache.loadImageResolvingBridgeAttach(
+                    primaryUrl = ipcUrl,
+                    maxWidthPx = TvImageCache.THUMB_16_9_MAX_W,
+                    maxHeightPx = TvImageCache.THUMB_16_9_MAX_H,
+                    opaque = false,
+                ) { bmp ->
+                    results += bmp
+                    if (bmp == null && !firstMiss.isCompleted) {
+                        firstMiss.complete(Unit)
+                    } else if (bmp != null && !recoveredBitmap.isCompleted) {
+                        recoveredBitmap.complete(bmp)
+                    }
+                }
+            }
+
+            // Wait for the cold-start miss before attaching the HRPC bridge.
+            withTimeout(5_000L) { firstMiss.await() }
+            assertEquals(listOf<ImageBitmap?>(null), results.toList())
+
+            // Attach the HRPC bridge; ActiveEngineBridge.epoch must automatically drive the retry.
+            val (_, received, stop) = startMockHrpcBridge(supportsTitleArt = false) { req ->
+                if (req == ArtGetReq("discover-thumb", token, "")) {
+                    ArtGetRes(true, "image/png", "", samplePngBytes)
+                } else {
+                    ArtGetRes(false, "", "", ByteArray(0))
+                }
+            }
+            try {
+                val bmp = withTimeout(5_000L) { recoveredBitmap.await() }
+                job.join()
+                assertEquals(1, bmp.width)
+                assertEquals(1, bmp.height)
+                assertEquals(listOf(ArtGetReq("discover-thumb", token, "")), received.toList())
+            } finally {
+                stop()
+            }
+        } finally {
+            ExternalImageCache.setDiskDirectoryForTesting(prevDir)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failClosedPreservesCachedP2pHashForPinnedRustEngine() = runBlocking {
+        val posterHash = "b".repeat(64)
+        val backdropHash = "c".repeat(64)
+        val server = ServerSocket(0)
+        val body = """{"id":"imdb:tt0133093","kind":"movie","title":"The Matrix","posterHash":"$posterHash","backdropHash":"$backdropHash","posterUrl":"/v1/art/$posterHash","backdropUrl":"/v1/art/$backdropHash"}"""
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                try {
+                    server.accept().use { sock ->
+                        val reader = sock.getInputStream().bufferedReader()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val out = sock.getOutputStream()
+                        val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\n\r\n$body"
+                        out.write(resp.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val baseUrl = "http://127.0.0.1:${server.localPort}"
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = baseUrl, failClosed = true)
+            // Populate cached P2P art hashes from local meta.card in fail-closed mode.
+            val resolvedPoster = ExternalDiscoveryApi.resolveImdbPosterUrl("tt0133093")
+            assertEquals("$baseUrl/v1/poster/tt0133093?hash=$posterHash", resolvedPoster)
+
+            // TV resolvers must preserve the cached ?hash=<64hex> in fail-closed mode when rawUrl is blank
+            // so pinned Rust (which only handles p2p hash artGet) can still serve locally held P2P artwork.
+            assertEquals(
+                "http://peartube.ipc/v1/poster/tt0133093?hash=$posterHash",
+                TvImageCache.resolvePosterUrl(null, "tt0133093", "http://peartube.ipc", failClosed = true),
+            )
+            assertEquals(
+                "http://peartube.ipc/v1/backdrop/tt0133093?hash=$backdropHash",
+                TvImageCache.resolveBackdropUrl(null, "tt0133093", "http://peartube.ipc", failClosed = true),
+            )
+        } finally {
+            runCatching { server.close() }
+            serverThread.join(1_000)
+        }
     }
 
     @Test
@@ -55,7 +297,6 @@ class TvRecentWatchThumbnailTest {
         assertEquals("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", fallback)
         assertTrue(ExternalImageCache.isAllowedUrl(fallback))
 
-        // Short links, shorts, and live URLs resolve the same canonical YouTube thumbnail fallback.
         assertEquals(
             "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
             TvImageCache.youtubeThumbnailFallbackUrl("https://youtu.be/dQw4w9WgXcQ?si=abc"),
@@ -70,7 +311,6 @@ class TvRecentWatchThumbnailTest {
         )
         assertEquals("", TvImageCache.youtubeThumbnailFallbackUrl("https://rumble.com/v12345-example.html"))
 
-        // Fail-closed privacy mode keeps the local IPC route only and never emits a clearnet URL.
         val (fcPrimary, fcFallback) = TvImageCache.resolveRecentWatchImageUrls(
             item = ytItem,
             apiUrl = "http://peartube.ipc",
@@ -79,7 +319,6 @@ class TvRecentWatchThumbnailTest {
         assertEquals("http://peartube.ipc/v1/discover/thumb/$token", fcPrimary)
         assertEquals("", fcFallback)
 
-        // A persisted clearnet thumbnail URL is dropped in fail-closed mode.
         val clearnetThumbItem = ytItem.copy(thumbnailUrl = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
         assertEquals(
             "" to "",
@@ -97,7 +336,6 @@ class TvRecentWatchThumbnailTest {
         val ipc = "http://peartube.ipc"
         ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = ipc, failClosed = false)
 
-        // Catalog item without explicit backdropUrl: primary backdrop + poster fallback.
         val catalogItem = TvRecentWatchItem(
             id = "cat:tt0133093",
             kind = "catalog",
@@ -113,7 +351,6 @@ class TvRecentWatchThumbnailTest {
         assertEquals("https://images.metahub.space/background/large/tt0133093/img", primary)
         assertEquals("$ipc/v1/poster/tt0133093", fallback)
 
-        // Legacy persisted /v1/art/<hash> backdrop upgrades to /v1/backdrop/<tt>?hash=<hash> with poster fallback.
         val legacyHashItem = catalogItem.copy(
             backdropUrl = "http://127.0.0.1:41234/v1/art/$hash",
         )
@@ -125,7 +362,6 @@ class TvRecentWatchThumbnailTest {
         assertEquals("$ipc/v1/backdrop/tt0133093?hash=$hash", hashPrimary)
         assertEquals("$ipc/v1/poster/tt0133093", hashFallback)
 
-        // Legacy persisted /v1/art/<hash> in thumbnailUrl also upgrades to title art route and keeps fallback.
         val legacyThumbItem = catalogItem.copy(
             thumbnailUrl = "http://127.0.0.1:41234/v1/art/$hash",
         )
@@ -137,7 +373,6 @@ class TvRecentWatchThumbnailTest {
         assertEquals("$ipc/v1/backdrop/tt0133093?hash=$hash", thumbPrimary)
         assertEquals("https://images.metahub.space/background/large/tt0133093/img", thumbFallback)
 
-        // Hero backdrop helper preserves poster fallback for catalog titles and YT fallback for external videos.
         val (heroBackdrop, heroFallback) = TvImageCache.resolveRecentWatchBackdropUrls(
             item = catalogItem,
             apiUrl = ipc,

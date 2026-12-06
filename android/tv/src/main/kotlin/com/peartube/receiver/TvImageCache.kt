@@ -35,7 +35,9 @@ import com.peartube.app.imdbHeroBackdropUrl
 import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
 import com.peartube.app.titleArtUrl
+import com.peartube.shared.ActiveEngineBridge
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.net.URI
 import java.util.Locale
@@ -178,6 +180,70 @@ object TvImageCache {
         return primary to fallback
     }
 
+    /**
+     * Pre-rebase loopback URLs persisted on [item] so [ExternalImageCache] can recover and migrate
+     * pre-upgrade raw-origin disk cache files after rebasing onto `http://peartube.ipc` or a new port.
+     */
+    fun legacyLoopbackUrlsFor(item: TvRecentWatchItem): List<String> =
+        listOf(item.thumbnailUrl.trim(), item.backdropUrl.trim())
+            .filter { it.isNotEmpty() && ExternalImageCache.isLoopbackUrl(it) }
+            .distinct()
+
+    /**
+     * Loads [primaryUrl] (falling back to [fallbackUrl] on miss), and when a virtual `peartube.ipc`
+     * artwork load misses before [ActiveEngineBridge] attaches, waits on [ActiveEngineBridge.epoch]
+     * and automatically retries once a binary HRPC bridge attaches.
+     */
+    internal suspend fun loadImageResolvingBridgeAttach(
+        primaryUrl: String,
+        fallbackUrl: String = "",
+        legacyCacheUrls: List<String> = emptyList(),
+        maxWidthPx: Int = POSTER_MAX_W,
+        maxHeightPx: Int = POSTER_MAX_H,
+        opaque: Boolean = true,
+        loader: (suspend (url: String, legacyUrls: List<String>) -> ImageBitmap?)? = null,
+        onResult: (ImageBitmap?) -> Unit,
+    ) {
+        suspend fun fetchUrl(targetUrl: String): ImageBitmap? {
+            if (targetUrl.isBlank()) return null
+            if (loader != null) return loader.invoke(targetUrl, legacyCacheUrls)
+            return ExternalImageCache.load(
+                rawUrl = targetUrl,
+                maxWidthPx = maxWidthPx,
+                maxHeightPx = maxHeightPx,
+                opaque = opaque,
+                legacyCacheUrls = legacyCacheUrls,
+            )
+        }
+
+        suspend fun attempt(): ImageBitmap? {
+            val primaryLoaded = fetchUrl(primaryUrl)
+            if (primaryLoaded != null) return primaryLoaded
+            return if (fallbackUrl.isNotBlank() && fallbackUrl != primaryUrl) {
+                fetchUrl(fallbackUrl)
+            } else {
+                null
+            }
+        }
+
+        val epochBefore = ActiveEngineBridge.epoch.value
+        val initial = attempt()
+        onResult(initial)
+        if (initial != null) return
+        val needsIpcBridge = ExternalImageCache.isVirtualIpcUrl(primaryUrl) ||
+            ExternalImageCache.isVirtualIpcUrl(fallbackUrl)
+        if (!needsIpcBridge) return
+        if (ActiveEngineBridge.current()?.isBinaryRpc != true) {
+            ActiveEngineBridge.epoch.first { ActiveEngineBridge.current()?.isBinaryRpc == true }
+        } else if (ActiveEngineBridge.epoch.value == epochBefore) {
+            return
+        }
+        val retried = attempt()
+        if (retried != null) {
+            onResult(retried)
+        }
+    }
+
     fun resolvePosterUrl(
         rawUrl: String?,
         imdbOrId: String?,
@@ -190,6 +256,12 @@ object TvImageCache {
             return explicit
         }
         val tt = extractImdbId(imdbOrId) ?: return ""
+        val cached = ExternalDiscoveryApi.cachedImdbPosterUrl(tt)
+            ?.let { titleArtUrl(resolveLoopbackImageUrl(it, apiUrl), "poster", tt) }
+            ?.takeIf { it.isNotEmpty() && (!failClosed || ExternalImageCache.isLoopbackUrl(it)) }
+        if (!cached.isNullOrEmpty()) {
+            return cached
+        }
         val base = apiUrl?.trim()?.trimEnd('/').orEmpty()
         if (failClosed) {
             return if (base.isNotEmpty()) "$base/v1/poster/$tt" else ""
@@ -208,6 +280,12 @@ object TvImageCache {
             return explicit
         }
         val tt = extractImdbId(imdbOrId) ?: return ""
+        val cached = ExternalDiscoveryApi.cachedImdbBackdropUrl(tt)
+            ?.let { titleArtUrl(resolveLoopbackImageUrl(it, apiUrl), "backdrop", tt) }
+            ?.takeIf { it.isNotEmpty() && (!failClosed || ExternalImageCache.isLoopbackUrl(it)) }
+        if (!cached.isNullOrEmpty()) {
+            return cached
+        }
         val base = apiUrl?.trim()?.trimEnd('/').orEmpty()
         if (failClosed) {
             return if (base.isNotEmpty()) "$base/v1/backdrop/$tt" else ""
@@ -249,15 +327,13 @@ fun TvClearLogo(
         )
     }
     LaunchedEffect(logoUrl, metaEpoch) {
-        image = if (logoUrl.isNotBlank()) {
-            ExternalImageCache.load(
-                rawUrl = logoUrl,
-                maxWidthPx = TvImageCache.LOGO_MAX_W,
-                maxHeightPx = TvImageCache.LOGO_MAX_H,
-                opaque = false,
-            )
-        } else {
-            null
+        TvImageCache.loadImageResolvingBridgeAttach(
+            primaryUrl = logoUrl,
+            maxWidthPx = TvImageCache.LOGO_MAX_W,
+            maxHeightPx = TvImageCache.LOGO_MAX_H,
+            opaque = false,
+        ) { loaded ->
+            image = loaded
         }
     }
     val loaded = image
@@ -295,6 +371,7 @@ fun TvPosterImage(
     modifier: Modifier = Modifier,
     thumbLookupKey: String = "",
     fallbackUrl: String = "",
+    legacyCacheUrls: List<String> = emptyList(),
     contentScale: ContentScale = ContentScale.Crop,
     maxWidthPx: Int = TvImageCache.POSTER_MAX_W,
     maxHeightPx: Int = TvImageCache.POSTER_MAX_H,
@@ -328,26 +405,16 @@ fun TvPosterImage(
         }
     }
 
-    LaunchedEffect(url, fallbackUrl, metaEpoch, maxWidthPx, maxHeightPx, opaque) {
-        val primaryLoaded = if (url.isNotBlank()) {
-            ExternalImageCache.load(
-                rawUrl = url,
-                maxWidthPx = maxWidthPx,
-                maxHeightPx = maxHeightPx,
-                opaque = opaque,
-            )
-        } else {
-            null
-        }
-        image = primaryLoaded ?: if (fallbackUrl.isNotBlank() && fallbackUrl != url) {
-            ExternalImageCache.load(
-                rawUrl = fallbackUrl,
-                maxWidthPx = maxWidthPx,
-                maxHeightPx = maxHeightPx,
-                opaque = opaque,
-            )
-        } else {
-            null
+    LaunchedEffect(url, fallbackUrl, legacyCacheUrls, metaEpoch, maxWidthPx, maxHeightPx, opaque) {
+        TvImageCache.loadImageResolvingBridgeAttach(
+            primaryUrl = url,
+            fallbackUrl = fallbackUrl,
+            legacyCacheUrls = legacyCacheUrls,
+            maxWidthPx = maxWidthPx,
+            maxHeightPx = maxHeightPx,
+            opaque = opaque,
+        ) { loaded ->
+            image = loaded
         }
     }
 

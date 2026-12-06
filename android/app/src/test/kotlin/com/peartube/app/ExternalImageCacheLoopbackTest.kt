@@ -11,29 +11,94 @@ import com.peartube.shared.EngineTransport
 import com.peartube.shared.PearTubeIpcCommands
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.ServerSocket
+import java.net.URL
 import java.nio.file.Files
+import java.util.Base64
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class ExternalImageCacheLoopbackTest {
+
+    private val samplePngBytes: ByteArray = Base64.getDecoder().decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+    )
 
     @After
     fun tearDown() {
         ExternalDiscoveryApi.clearnetRequestHook = null
         ExternalImageCache.diskReadHook = null
+        ExternalImageCache.connectionFactoryForTesting = null
         ExternalImageCache.clearNegativeCache()
         ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = null, failClosed = false)
     }
 
+    private fun startMockHrpcBridge(
+        supportsTitleArt: Boolean = false,
+        handler: (ArtGetReq) -> ArtGetRes,
+    ): Triple<EngineBridge, CopyOnWriteArrayList<ArtGetReq>, suspend () -> Unit> {
+        val received = CopyOnWriteArrayList<ArtGetReq>()
+        val stopSignal = CompletableDeferred<Unit>()
+        lateinit var deliverToClient: (ByteArray) -> Unit
+        val transport = object : EngineTransport {
+            override val supportsBinaryRpc: Boolean = true
+            override val supportsTitleArt: Boolean = supportsTitleArt
+
+            override suspend fun sendBytes(data: ByteArray) {
+                val dec = CompactDecoder(data, 4, data.size)
+                if (dec.uint() != BareRpcWire.TYPE_REQUEST) return
+                val id = dec.uint()
+                val cmd = dec.uint()
+                dec.uint()
+                val body = dec.buffer()
+                if (cmd != PearTubeIpcCommands.ART_GET) return
+                val req = ArtGetReq.decode(body)
+                received += req
+                val res = handler(req)
+                val enc = CompactEncoder(64 + res.bytes.size)
+                enc.uint(BareRpcWire.TYPE_RESPONSE)
+                enc.uint(id)
+                enc.bool(false)
+                enc.uint(0L)
+                enc.buffer(res.encode())
+                deliverToClient(BareRpcWire.frame(enc.toByteArray()))
+            }
+
+            override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
+                deliverToClient = onBytes
+                stopSignal.await()
+            }
+        }
+        val bridge = EngineBridge(transport = transport, onEvent = { _, _ -> })
+        val scopeJob = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { bridge.read() }
+        ActiveEngineBridge.set(bridge)
+        val stop: suspend () -> Unit = {
+            ActiveEngineBridge.clearIf(bridge)
+            stopSignal.complete(Unit)
+            scopeJob.join()
+        }
+        return Triple(bridge, received, stop)
+    }
+
     @Test
-    fun loopbackDiskCacheKeyCollapsesEphemeralPortAndVirtualIpcOrigins() = runBlocking {
+    fun legacyRawDiskCacheIsRecoveredAndMigratedAcrossPortAndIpcRebase() {
         val tempDir = Files.createTempDirectory("pt-loopback-disk-test").toFile()
         val prevDir = ExternalImageCache.diskDirectory()
         val token = "0123456789abcdef0123"
@@ -42,8 +107,6 @@ class ExternalImageCacheLoopbackTest {
         val ipcUrl = "http://peartube.ipc/v1/discover/thumb/$token"
         try {
             ExternalImageCache.setDiskDirectoryForTesting(tempDir)
-            // Seed a non-empty file under the canonical key written for oldPortUrl via a real loopback fetch,
-            // or directly verify that all three origins resolve to the same disk cache file.
             val canonicalOld = ExternalImageCache.diskFileFor(oldPortUrl)
             val canonicalNew = ExternalImageCache.diskFileFor(newPortUrl)
             val canonicalIpc = ExternalImageCache.diskFileFor(ipcUrl)
@@ -51,12 +114,238 @@ class ExternalImageCacheLoopbackTest {
             assertEquals(canonicalOld, canonicalNew)
             assertEquals(canonicalOld, canonicalIpc)
 
-            // Distinct paths must still map to distinct disk cache files.
+            // Seed a pre-upgrade disk cache file written under the old raw loopback URL hash.
+            val legacyFile = File(tempDir, "${ExternalImageCache.sha256Hex(oldPortUrl)}.img")
+            legacyFile.writeBytes(samplePngBytes)
+            assertFalse("Canonical file must not exist before recovery", canonicalIpc?.exists() == true)
+
+            // Rebased IPC lookup with legacy candidate recovers bytes and migrates them to canonical file.
+            val recovered = ExternalImageCache.readDiskBytes(ipcUrl, legacyCacheUrls = listOf(oldPortUrl))
+            assertNotNull(recovered)
+            assertArrayEquals(samplePngBytes, recovered)
+            assertTrue("Canonical file must be migrated on disk", canonicalIpc?.isFile == true)
+            assertArrayEquals(samplePngBytes, canonicalIpc?.readBytes())
+
+            // Legacy /v1/art/<64hex> file also recovers when upgraded to /v1/backdrop/<tt>?hash=<64hex>.
+            val artHash = "a".repeat(64)
+            val legacyArtUrl = "http://127.0.0.1:41234/v1/art/$artHash"
+            val upgradedTitleUrl = "http://peartube.ipc/v1/backdrop/tt0133093?hash=$artHash"
+            File(tempDir, "${ExternalImageCache.sha256Hex(legacyArtUrl)}.img").writeBytes(samplePngBytes)
+            val recoveredArt = ExternalImageCache.readDiskBytes(upgradedTitleUrl, legacyCacheUrls = listOf(legacyArtUrl))
+            assertArrayEquals(samplePngBytes, recoveredArt)
+
+            // An unrelated legacy URL must never satisfy a different target path.
             val otherUrl = "http://peartube.ipc/v1/discover/thumb/fedcba98765432109876"
-            assert(canonicalIpc != ExternalImageCache.diskFileFor(otherUrl))
+            assertNull(ExternalImageCache.readDiskBytes(otherUrl, legacyCacheUrls = listOf(oldPortUrl)))
         } finally {
             ExternalImageCache.setDiskDirectoryForTesting(prevDir)
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun concurrentWritesFromAliasedOriginsUseUniqueTempFilesWithoutCorruption() {
+        val tempDir = Files.createTempDirectory("pt-atomic-write-test").toFile()
+        val prevDir = ExternalImageCache.diskDirectory()
+        val token = "abcdef0123456789abcd"
+        val aliases = listOf(
+            "http://127.0.0.1:41001/v1/discover/thumb/$token",
+            "http://127.0.0.1:41002/v1/discover/thumb/$token",
+            "http://127.0.0.1:41003/v1/discover/thumb/$token",
+            "http://localhost:42001/v1/discover/thumb/$token",
+            "http://localhost:42002/v1/discover/thumb/$token",
+            "http://peartube.ipc/v1/discover/thumb/$token",
+            "http://127.0.0.1:41004/v1/discover/thumb/$token",
+            "http://127.0.0.1:41005/v1/discover/thumb/$token",
+        )
+        val payloads = aliases.indices.map { idx -> ByteArray(16_384) { ((idx + 1) * 17).toByte() } }
+        val pool = Executors.newFixedThreadPool(aliases.size)
+        val ready = CountDownLatch(aliases.size)
+        val go = CountDownLatch(1)
+        val done = CountDownLatch(aliases.size)
+        val errors = CopyOnWriteArrayList<Throwable>()
+        try {
+            ExternalImageCache.setDiskDirectoryForTesting(tempDir)
+            for (i in aliases.indices) {
+                val url = aliases[i]
+                val payload = payloads[i]
+                pool.execute {
+                    ready.countDown()
+                    go.await(5, TimeUnit.SECONDS)
+                    try {
+                        repeat(10) {
+                            ExternalImageCache.writeDiskAtomic(ExternalImageCache.diskFileFor(url), payload)
+                        }
+                    } catch (e: Exception) {
+                        errors += e
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS))
+            go.countDown()
+            assertTrue(done.await(15, TimeUnit.SECONDS))
+            assertTrue("Concurrent atomic writes failed: $errors", errors.isEmpty())
+
+            val target = ExternalImageCache.diskFileFor(aliases.first())
+            assertNotNull(target)
+            val finalBytes = target?.readBytes() ?: ByteArray(0)
+            assertTrue(
+                "Final bytes must match one complete payload without tearing (len=${finalBytes.size})",
+                payloads.any { it.contentEquals(finalBytes) },
+            )
+            val leftovers = tempDir.listFiles { f -> f.name.endsWith(".tmp") }.orEmpty()
+            assertEquals("No leftover .tmp files allowed", 0, leftovers.size)
+        } finally {
+            pool.shutdownNow()
+            ExternalImageCache.setDiskDirectoryForTesting(prevDir)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failClosedToggleMidFetchDisconnectsActiveClearnetHttpAndDiscardsBytes() = runBlocking {
+        val tempDir = Files.createTempDirectory("pt-midfetch-abort-test").toFile()
+        val prevDir = ExternalImageCache.diskDirectory()
+        val server = ServerSocket(0)
+        val requestStarted = CountDownLatch(1)
+        val releaseServer = CountDownLatch(1)
+        val serverThread = Thread {
+            try {
+                server.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val out = sock.getOutputStream()
+                    val header = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 4096\r\n\r\n"
+                    out.write(header.toByteArray(Charsets.US_ASCII))
+                    out.write(samplePngBytes)
+                    out.flush()
+                    requestStarted.countDown()
+                    // Hold the remaining body bytes open until the test finishes or client disconnects.
+                    releaseServer.await(10, TimeUnit.SECONDS)
+                }
+            } catch (_: Exception) {
+                requestStarted.countDown()
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            ExternalImageCache.setDiskDirectoryForTesting(tempDir)
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = false)
+            ExternalImageCache.connectionFactoryForTesting = { _ ->
+                URL("http://127.0.0.1:${server.localPort}/poster.png").openConnection() as HttpURLConnection
+            }
+
+            val clearnetUrl = "https://images.metahub.space/poster/medium/tt0133093/img"
+            val loadDeferred = async(Dispatchers.IO) { ExternalImageCache.loadBitmap(clearnetUrl) }
+            assertTrue("Server must receive request before toggle", requestStarted.await(5, TimeUnit.SECONDS))
+
+            val startAbortNs = System.nanoTime()
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = true)
+            val result = loadDeferred.await()
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startAbortNs)
+
+            assertNull("Mid-fetch fail-closed toggle must discard in-flight clearnet response", result)
+            assertTrue("Expected immediate disconnect instead of 8s readTimeout (elapsed=${elapsedMs}ms)", elapsedMs < 3_000L)
+            assertEquals("No bytes may be written to disk after fail-closed abort", 0, tempDir.listFiles().orEmpty().size)
+        } finally {
+            releaseServer.countDown()
+            runCatching { server.close() }
+            serverThread.join(2_000)
+            ExternalImageCache.connectionFactoryForTesting = null
+            ExternalImageCache.setDiskDirectoryForTesting(prevDir)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failClosedBlocksLiveUncachedDiscoverThumbOverHrpcAndLoopbackHttp() = runBlocking {
+        val tempDir = Files.createTempDirectory("pt-failclosed-discover-test").toFile()
+        val prevDir = ExternalImageCache.diskDirectory()
+        val token = "0123456789abcdef0123"
+        val httpHits = AtomicInteger(0)
+        val server = ServerSocket(0)
+        val acceptThread = Thread {
+            while (!server.isClosed) {
+                try {
+                    server.accept().use { sock ->
+                        httpHits.incrementAndGet()
+                        val out = sock.getOutputStream()
+                        out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            ExternalImageCache.setDiskDirectoryForTesting(tempDir)
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = true)
+
+            // 1. Over binary HRPC: uncached /v1/discover/thumb/<token> must NOT issue live ART_GET in fail-closed mode.
+            val (_, received, stop) = startMockHrpcBridge(supportsTitleArt = false) {
+                ArtGetRes(true, "image/png", "", samplePngBytes)
+            }
+            try {
+                assertNull(ExternalImageCache.loadBitmap("http://peartube.ipc/v1/discover/thumb/$token"))
+                assertEquals("Fail-closed must not call engine artGet for uncached discover-thumb", emptyList<ArtGetReq>(), received.toList())
+            } finally {
+                stop()
+            }
+
+            // 2. Over loopback HTTP: uncached /v1/discover/thumb/<token> must NOT hit local HTTP proxy either.
+            val base = "http://127.0.0.1:${server.localPort}"
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = base, failClosed = true)
+            assertNull(ExternalImageCache.loadBitmap("$base/v1/discover/thumb/$token"))
+            assertEquals("Fail-closed must not hit loopback HTTP for uncached discover-thumb", 0, httpHits.get())
+
+            // 3. Already-cached local disk entry for the same token remains readable in fail-closed mode.
+            ExternalImageCache.writeDiskAtomic(ExternalImageCache.diskFileFor("$base/v1/discover/thumb/$token"), samplePngBytes)
+            assertArrayEquals(samplePngBytes, ExternalImageCache.readDiskBytes("http://peartube.ipc/v1/discover/thumb/$token"))
+        } finally {
+            runCatching { server.close() }
+            acceptThread.join(1_000)
+            ExternalImageCache.setDiskDirectoryForTesting(prevDir)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun hashlessTitleArtOnPinnedRustInPrivateModeFailsClosedWhileKnownP2pHashStillQueriesP2p() = runBlocking {
+        val clearnetCalls = Collections.synchronizedList(mutableListOf<String>())
+        val hash = "7".repeat(64)
+        ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = true)
+        ExternalDiscoveryApi.clearnetRequestHook = { url ->
+            clearnetCalls.add(url)
+            throw java.io.IOException("test: fail-closed must never dial clearnet")
+        }
+
+        val (_, received, stop) = startMockHrpcBridge(supportsTitleArt = false) { req ->
+            if (req.kind == "p2p" && req.id == hash) {
+                ArtGetRes(true, "image/png", "\"$hash\"", samplePngBytes)
+            } else {
+                ArtGetRes(false, "", "", ByteArray(0))
+            }
+        }
+        try {
+            // Hashless /v1/poster/<tt> on pinned Rust in private mode fails cleanly with zero clearnet traffic.
+            assertNull(ExternalImageCache.loadBitmap("http://peartube.ipc/v1/poster/tt0133093"))
+            assertEquals(emptyList<String>(), clearnetCalls.toList())
+
+            // With ?hash=<64hex>, pinned Rust receives ArtGetReq("p2p", hash, "") and still never dials clearnet.
+            received.clear()
+            ExternalImageCache.clearNegativeCache()
+            ExternalImageCache.loadBitmap("http://peartube.ipc/v1/poster/tt0133093?hash=$hash")
+            assertEquals(listOf(ArtGetReq("p2p", hash, "")), received.toList())
+            assertEquals(emptyList<String>(), clearnetCalls.toList())
+        } finally {
+            stop()
         }
     }
 
@@ -70,15 +359,12 @@ class ExternalImageCacheLoopbackTest {
         }
         assertNull("Precondition: no active binary bridge", ActiveEngineBridge.current())
 
-        // Without an active HRPC bridge, http://peartube.ipc/v1/poster/<tt> must fall back to clearnet
-        // instead of attempting a doomed DNS lookup on the virtual host peartube.ipc.
         assertNull(ExternalImageCache.loadBitmap("http://peartube.ipc/v1/poster/tt0133093"))
         assertEquals(
             listOf("https://images.metahub.space/poster/medium/tt0133093/img"),
             clearnetCalls.toList(),
         )
 
-        // In fail-closed mode, clearnet must remain blocked and no clearnet request may fire.
         clearnetCalls.clear()
         ExternalImageCache.clearNegativeCache()
         ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = true)
@@ -90,48 +376,18 @@ class ExternalImageCacheLoopbackTest {
     fun virtualIpcDiscoverThumbBeforeBridgeAttachDoesNotPoisonNegativeCache() = runBlocking {
         val token = "0123456789abcdef0123"
         val url = "http://peartube.ipc/v1/discover/thumb/$token"
+        ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = false)
         assertNull("Precondition: no active binary bridge", ActiveEngineBridge.current())
 
-        // Cold-start miss before EngineBridge attaches must not write a 10-minute negative cache entry.
         assertNull(ExternalImageCache.loadBitmap(url))
 
-        val received = CopyOnWriteArrayList<ArtGetReq>()
-        val stopSignal = CompletableDeferred<Unit>()
-        lateinit var deliverToClient: (ByteArray) -> Unit
-        val transport = object : EngineTransport {
-            override val supportsBinaryRpc: Boolean = true
-            override suspend fun sendBytes(data: ByteArray) {
-                val dec = CompactDecoder(data, 4, data.size)
-                if (dec.uint() != BareRpcWire.TYPE_REQUEST) return
-                val id = dec.uint()
-                val cmd = dec.uint()
-                dec.uint()
-                val body = dec.buffer()
-                if (cmd != PearTubeIpcCommands.ART_GET) return
-                received += ArtGetReq.decode(body)
-                val enc = CompactEncoder(64)
-                enc.uint(BareRpcWire.TYPE_RESPONSE)
-                enc.uint(id)
-                enc.bool(false)
-                enc.uint(0L)
-                enc.buffer(ArtGetRes(false, "", "", ByteArray(0)).encode())
-                deliverToClient(BareRpcWire.frame(enc.toByteArray()))
-            }
-
-            override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
-                deliverToClient = onBytes
-                stopSignal.await()
-            }
+        val (_, received, stop) = startMockHrpcBridge(supportsTitleArt = false) {
+            ArtGetRes(false, "", "", ByteArray(0))
         }
-        val bridge = EngineBridge(transport = transport, onEvent = { _, _ -> })
-        val reader = launch(Dispatchers.IO) { bridge.read() }
-        ActiveEngineBridge.set(bridge)
         try {
             ExternalImageCache.loadBitmap(url)
         } finally {
-            ActiveEngineBridge.clearIf(bridge)
-            stopSignal.complete(Unit)
-            reader.join()
+            stop()
         }
         assertEquals(listOf(ArtGetReq("discover-thumb", token, "")), received.toList())
     }

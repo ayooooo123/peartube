@@ -6,6 +6,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -239,13 +242,20 @@ data class EventMsg(
  */
 object ActiveEngineBridge {
     private val ref = AtomicReference<EngineBridge?>(null)
+    private val _epoch = MutableStateFlow(0L)
+
+    /** Monotonic signal incremented whenever a bridge attaches or detaches, so UI loaders retry cold-start IPC art. */
+    val epoch: StateFlow<Long> = _epoch.asStateFlow()
 
     fun set(bridge: EngineBridge) {
         ref.set(bridge)
+        _epoch.value = _epoch.value + 1L
     }
 
     fun clearIf(bridge: EngineBridge) {
-        ref.compareAndSet(bridge, null)
+        if (ref.compareAndSet(bridge, null)) {
+            _epoch.value = _epoch.value + 1L
+        }
     }
 
     fun current(): EngineBridge? = ref.get()

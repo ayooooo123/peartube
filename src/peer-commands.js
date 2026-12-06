@@ -8,6 +8,7 @@ import {
   getMetaCardSerialized,
   getMetaDetailSerialized,
   getMetaListSerialized,
+  getMetaSegmentsSerialized,
   isClearnetMetaBlocked,
   listMetaSources,
   searchMetaSerialized,
@@ -255,6 +256,7 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
       getMetaDetailSerialized(requireFeature(S().node?.meta, 'Metadata'), id),
     'meta.list': async ({ kind, slug } = {}) =>
       getMetaListSerialized(requireFeature(S().node?.meta, 'Metadata'), kind, slug),
+    'meta.segments': async (params = {}) => getMetaSegmentsSerialized(S(), params),
     'meta.cache': async (params = {}) => {
       const st = S()
       return cacheLocalMetaPayload(st, params, {

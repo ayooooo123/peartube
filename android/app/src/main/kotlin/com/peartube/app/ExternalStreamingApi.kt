@@ -3,6 +3,7 @@ package com.peartube.app
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -1361,6 +1362,43 @@ suspend fun LoopbackApi.getCatalogTitle(
             if (e is CancellationException) throw e
             Result.failure(e)
         }
+    }
+}
+
+private val SEGMENTS_IMDB_RE = Regex("^tt\\d{5,12}$", RegexOption.IGNORE_CASE)
+internal const val SEGMENTS_HRPC_TIMEOUT_MS = 9_500
+internal const val SEGMENTS_OUTER_TIMEOUT_MS = 10_000L
+
+/**
+ * Fetches IntroDB / P2P skip segments for an episode or movie via `/v1/meta/segments` (`meta.segments`).
+ * Fails open returning null on invalid parameters, timeout, or transport errors so playback never blocks.
+ */
+suspend fun LoopbackApi.fetchSegments(
+    imdbId: String,
+    season: Int? = null,
+    episode: Int? = null,
+    isMovie: Boolean = false,
+): MediaSegments? {
+    val cleanImdb = imdbId.trim().removePrefix("imdb:").substringBefore(':').trim().lowercase(Locale.ROOT)
+    if (!SEGMENTS_IMDB_RE.matches(cleanImdb)) return null
+    val query = if (isMovie) {
+        "imdbId=${URLEncoder.encode(cleanImdb, "UTF-8")}&isMovie=1"
+    } else {
+        if (season == null || episode == null || season < 1 || episode < 1) return null
+        "imdbId=${URLEncoder.encode(cleanImdb, "UTF-8")}&season=$season&episode=$episode"
+    }
+    return try {
+        withTimeoutOrNull(SEGMENTS_OUTER_TIMEOUT_MS) {
+            requestJson(
+                method = "GET",
+                path = "/v1/meta/segments?$query",
+                readTimeoutMs = SEGMENTS_HRPC_TIMEOUT_MS,
+            ).getOrNull()?.let(MediaSegments::fromJson)
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
     }
 }
 

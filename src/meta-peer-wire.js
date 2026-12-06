@@ -8,6 +8,7 @@ export const META_QUERY_VER = 1
 export const KIND_CARD = 1
 export const KIND_DETAIL = 2
 export const KIND_ART = 3
+export const KIND_SEGMENTS = 4
 export const STATUS_NOT_FOUND = 0
 export const STATUS_OK = 1
 export const STATUS_BUSY = 2

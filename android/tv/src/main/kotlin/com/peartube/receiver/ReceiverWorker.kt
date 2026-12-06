@@ -50,6 +50,8 @@ import kotlin.time.Duration.Companion.seconds
 import java.io.File
 import java.util.concurrent.Executors
 
+class StaleNodeStartException : IllegalStateException("Stale node start aborted")
+
 data class TvReceiverInfo(
     val deviceId: String = "",
     val name: String = "PearTube TV",
@@ -365,7 +367,9 @@ class ReceiverWorkletSession(
         storageDirOverride: String? = null,
         keepCurrentStorage: Boolean = false,
         skipAutoMigrate: Boolean = false,
+        shouldProceed: () -> Boolean = { true },
     ): Pair<Status, TvReceiverInfo> = startLock.withLock {
+        if (!shouldProceed()) throw StaleNodeStartException()
         startNodeAndReceiverLocked(
             settings = settings,
             name = name,
@@ -569,7 +573,16 @@ class ReceiverWorkletSession(
         val params = JSONObject().put("mode", mode)
         if (deviceName.isNotBlank()) params.put("deviceName", deviceName)
         if (ttlMs != null && ttlMs > 0L) params.put("ttlMs", ttlMs)
-        return PairStatus.from(call("pairStart", params) as? JSONObject)
+        return if (mode.equals("candidate", ignoreCase = true)) {
+            // Serialize candidate host start with startLock so any already-running startNodeAndReceiver
+            // finishes first, and any queued stale reopen observes the bumped Linking epoch inside
+            // startLock and aborts before tearing down the live candidate node.
+            startLock.withLock {
+                PairStatus.from(call("pairStart", params) as? JSONObject)
+            }
+        } else {
+            PairStatus.from(call("pairStart", params) as? JSONObject)
+        }
     }
 
     suspend fun pairCancel(reason: String = "cancelled"): PairStatus =
@@ -884,6 +897,7 @@ class ReceiverWorker(private val appContext: Context) {
         storageDirOverride: String? = null,
         keepCurrentStorage: Boolean = false,
         skipAutoMigrate: Boolean = false,
+        shouldProceed: () -> Boolean = { true },
     ): Pair<Status, TvReceiverInfo> = session.startNodeAndReceiver(
         settings = settings,
         name = name,
@@ -894,6 +908,7 @@ class ReceiverWorker(private val appContext: Context) {
         storageDirOverride = storageDirOverride,
         keepCurrentStorage = keepCurrentStorage,
         skipAutoMigrate = skipAutoMigrate,
+        shouldProceed = shouldProceed,
     )
 
     suspend fun start(
@@ -1012,4 +1027,44 @@ class ReceiverWorker(private val appContext: Context) {
     fun resume() {
         scope.launch(lifecycle) { session.resume() }
     }
+
+    internal fun asLinkingEngine(): TvLinkingEngine = session.asLinkingEngine()
+}
+
+internal fun ReceiverWorkletSession.asLinkingEngine(): TvLinkingEngine = object : TvLinkingEngine {
+    override suspend fun pairStart(deviceName: String, ttlMs: Long?, mode: String): PairStatus =
+        this@asLinkingEngine.pairStart(deviceName = deviceName, ttlMs = ttlMs, mode = mode)
+
+    override suspend fun pairCancel(reason: String): PairStatus =
+        this@asLinkingEngine.pairCancel(reason = reason)
+
+    override suspend fun startNodeAndReceiver(
+        settings: Settings,
+        name: String,
+        openAuth: Boolean,
+        vaultKey: String?,
+        guest: Boolean,
+        storageDirOverride: String?,
+        keepCurrentStorage: Boolean,
+        skipAutoMigrate: Boolean,
+        shouldProceed: () -> Boolean,
+    ): Pair<Status, TvReceiverInfo> = this@asLinkingEngine.startNodeAndReceiver(
+        settings = settings,
+        name = name,
+        openAuth = openAuth,
+        vaultKey = vaultKey,
+        guest = guest,
+        storageDirOverride = storageDirOverride,
+        keepCurrentStorage = keepCurrentStorage,
+        skipAutoMigrate = skipAutoMigrate,
+        shouldProceed = shouldProceed,
+    )
+
+    override suspend fun status(): Status = this@asLinkingEngine.status()
+    override suspend fun identity(revealMnemonic: Boolean): IdentityInfo = this@asLinkingEngine.identity(revealMnemonic)
+    override suspend fun accountSyncStatus(): AccountSyncStatus = this@asLinkingEngine.accountSyncStatus()
+    override suspend fun accountState(): AccountState = this@asLinkingEngine.accountState()
+    override suspend fun search(id: String?): List<Entry> = this@asLinkingEngine.search(id)
+    override suspend fun openUri(uri: String): OpenUriResult = this@asLinkingEngine.openUri(uri)
+    override suspend fun vaultStatus(): VaultStatus = this@asLinkingEngine.vaultStatus()
 }

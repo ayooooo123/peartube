@@ -5,10 +5,12 @@ import com.peartube.app.AccountState
 import com.peartube.app.AccountSyncStatus
 import com.peartube.app.Entry
 import com.peartube.app.IdentityInfo
+import com.peartube.app.OpenUriResult
 import com.peartube.app.PairEvent
 import com.peartube.app.PairStatus
 import com.peartube.app.Settings
 import com.peartube.app.Status
+import com.peartube.app.VaultStatus
 import com.peartube.app.WatchProgress
 import com.peartube.app.parseCandidatePairUri
 import kotlinx.coroutines.CancellationException
@@ -261,7 +263,8 @@ data class TvRemoteNetworkPrefDecision(
 
 enum class TvFinishingSettlement {
     Committing,
-    Committed,
+    CommittedFinishing,
+    Completed,
     FailedOrCancelled,
 }
 
@@ -1033,18 +1036,20 @@ class TvCandidateLinkingController(
     private val host: TvCandidateLinkingHost,
     private val finishingTimeoutMs: Long = TvFirstRunLogic.FINISHING_TIMEOUT_MS,
     private val awaitFinishingTimeout: suspend () -> Unit = { delay(finishingTimeoutMs) },
+    private val onFinishingWatchdogFinished: () -> Unit = {},
 ) {
     val state: StateFlow<TvFirstRunState> = stateFlow.asStateFlow()
 
     private val rpcMutex = Mutex()
     private val settlementLock = Any()
     private val attemptSettlement = HashMap<Long, TvFinishingSettlement>()
+    private var postCommitAttemptId: Long? = null
     private var startJob: Job? = null
     private var finishingTimeoutJob: Job? = null
     private var finalizeLinkJob: Job? = null
 
-    fun startLinkCandidate() {
-        if (synchronized(settlementLock) { isCommitWinnerInFlightLocked(stateFlow.value) }) return
+    fun startLinkCandidate(): Boolean {
+        if (synchronized(settlementLock) { isCommitWinnerInFlightLocked(stateFlow.value) }) return false
         if (host.isVaultLocked()) {
             val startedLocked = synchronized(settlementLock) {
                 val cur = stateFlow.value
@@ -1056,15 +1061,15 @@ class TvCandidateLinkingController(
                 stateFlow.value = TvFirstRunLogic.startLinking(cur, vaultLocked = true)
                 true
             }
-            if (!startedLocked) return
+            if (!startedLocked) return false
             cancelInFlightJobs()
             host.onVaultLockedRequired()
-            return
+            return true
         }
         host.onBeforeStartLinking()
         val myAttemptId = synchronized(settlementLock) {
             val cur = stateFlow.value
-            if (isCommitWinnerInFlightLocked(cur)) return
+            if (isCommitWinnerInFlightLocked(cur)) return false
             if (attemptSettlement[cur.activeAttemptId] == null) {
                 attemptSettlement[cur.activeAttemptId] = TvFinishingSettlement.FailedOrCancelled
             }
@@ -1135,6 +1140,7 @@ class TvCandidateLinkingController(
                 }
             }
         }
+        return true
     }
 
     fun cancelLinkCandidate(): Boolean {
@@ -1232,9 +1238,10 @@ class TvCandidateLinkingController(
     }
 
     private fun isCommitWinnerInFlightLocked(cur: TvFirstRunState): Boolean {
-        if (cur.accountMode != TvAccountMode.Linking) return false
+        if (postCommitAttemptId != null) return true
         val settlement = attemptSettlement[cur.activeAttemptId]
-        return settlement == TvFinishingSettlement.Committing || settlement == TvFinishingSettlement.Committed
+        return settlement == TvFinishingSettlement.Committing ||
+            settlement == TvFinishingSettlement.CommittedFinishing
     }
 
     private fun cancelInFlightJobs() {
@@ -1249,38 +1256,43 @@ class TvCandidateLinkingController(
     private fun startFinishingTimeoutWatchdog(attemptId: Long, sessionId: String) {
         if (finishingTimeoutJob?.isActive == true) return
         finishingTimeoutJob = scope.launch {
-            awaitFinishingTimeout()
-            val wonTimeout = synchronized(settlementLock) {
-                if (!isSessionActive(attemptId, sessionId)) return@synchronized false
-                val cur = stateFlow.value
-                val curStep = cur.activeStep
-                if (curStep !is TvFirstRunStep.Finishing || curStep.failure != null) return@synchronized false
-                if (attemptSettlement[attemptId] != null) return@synchronized false
-                attemptSettlement[attemptId] = TvFinishingSettlement.FailedOrCancelled
-                // Immediately terminal: do not block on pairCancel during S4 deliver, close the session
-                // so any late progress/linked event is unconditionally ignored, and never fabricate rolledBack = true.
-                stateFlow.value = TvFirstRunLogic.onFinishingFailed(
-                    state = cur,
-                    step = "timeout",
-                    reason = "timeout",
-                    rolledBack = false,
-                    timedOut = true,
-                    attemptId = attemptId,
-                    sessionId = sessionId,
-                    closeSession = true,
-                )
-                true
+            try {
+                awaitFinishingTimeout()
+                val wonTimeout = synchronized(settlementLock) {
+                    if (!isSessionActive(attemptId, sessionId)) return@synchronized false
+                    val cur = stateFlow.value
+                    val curStep = cur.activeStep
+                    if (curStep !is TvFirstRunStep.Finishing || curStep.failure != null) return@synchronized false
+                    if (attemptSettlement[attemptId] != null) return@synchronized false
+                    attemptSettlement[attemptId] = TvFinishingSettlement.FailedOrCancelled
+                    // Immediately terminal: do not block on pairCancel during S4 deliver, close the session
+                    // so any late progress/linked event is unconditionally ignored, and never fabricate rolledBack = true.
+                    stateFlow.value = TvFirstRunLogic.onFinishingFailed(
+                        state = cur,
+                        step = "timeout",
+                        reason = "timeout",
+                        rolledBack = false,
+                        timedOut = true,
+                        attemptId = attemptId,
+                        sessionId = sessionId,
+                        closeSession = true,
+                    )
+                    true
+                }
+                if (!wonTimeout) return@launch
+                finalizeLinkJob?.cancel()
+                finalizeLinkJob = null
+                finishingTimeoutJob = null
+            } finally {
+                onFinishingWatchdogFinished()
             }
-            if (!wonTimeout) return@launch
-            finalizeLinkJob?.cancel()
-            finalizeLinkJob = null
-            finishingTimeoutJob = null
         }
     }
 
     private fun finalizeCandidateLink(attemptId: Long, sessionId: String, event: PairEvent) {
         if (finalizeLinkJob?.isActive == true) return
         finalizeLinkJob = scope.launch {
+            var enteredPostCommit = false
             try {
                 if (!isSessionActive(attemptId, sessionId)) return@launch
                 val expectedChannel = event.channelKey.trim().lowercase(Locale.ROOT)
@@ -1351,13 +1363,14 @@ class TvCandidateLinkingController(
                         if (!isSessionActive(attemptId, sessionId)) return false
                         if (attemptSettlement[attemptId] != null) return false
                         attemptSettlement[attemptId] = TvFinishingSettlement.Committing
+                        postCommitAttemptId = attemptId
                         true
                     }
 
                     override fun markCommitted() {
                         synchronized(settlementLock) {
                             if (attemptSettlement[attemptId] == TvFinishingSettlement.Committing) {
-                                attemptSettlement[attemptId] = TvFinishingSettlement.Committed
+                                attemptSettlement[attemptId] = TvFinishingSettlement.CommittedFinishing
                             }
                         }
                     }
@@ -1367,33 +1380,52 @@ class TvCandidateLinkingController(
                             if (attemptSettlement[attemptId] == TvFinishingSettlement.Committing) {
                                 attemptSettlement[attemptId] = TvFinishingSettlement.FailedOrCancelled
                             }
+                            if (postCommitAttemptId == attemptId) {
+                                postCommitAttemptId = null
+                            }
                         }
                     }
                 }
                 // Durably commit store pin + channel key + pending S6 guard BEFORE showing S5 or writing `tracker`.
                 // Disk I/O runs outside `settlementLock`; once `tryBeginCommit()` succeeds, timeout/cancel/restart
-                // defer to this winning commit.
+                // defer to this winning commit until `onLinkedVerified` finishes exiting.
                 val committed = host.persistLinkedChoice(done, summary, commitGate)
                 if (!committed) return@launch
+                enteredPostCommit = true
                 finishingTimeoutJob?.cancel()
                 finishingTimeoutJob = null
                 synchronized(settlementLock) {
+                    attemptSettlement[attemptId] = TvFinishingSettlement.CommittedFinishing
+                    postCommitAttemptId = attemptId
                     stateFlow.value = done
                 }
-                host.onLinkedVerified(
-                    verifiedChannelKey = verification.verifiedChannelKey,
-                    settings = finalSettings,
-                    status = latestStatus,
-                    identity = latestIdentity,
-                    syncStatus = latestSync,
-                    entries = entries,
-                    newState = done,
-                )
+                try {
+                    host.onLinkedVerified(
+                        verifiedChannelKey = verification.verifiedChannelKey,
+                        settings = finalSettings,
+                        status = latestStatus,
+                        identity = latestIdentity,
+                        syncStatus = latestSync,
+                        entries = entries,
+                        newState = done,
+                    )
+                } finally {
+                    synchronized(settlementLock) {
+                        attemptSettlement[attemptId] = TvFinishingSettlement.Completed
+                        if (postCommitAttemptId == attemptId) {
+                            postCommitAttemptId = null
+                        }
+                    }
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                if (enteredPostCommit) return@launch
                 finishingTimeoutJob?.cancel()
                 finishingTimeoutJob = null
                 synchronized(settlementLock) {
+                    if (postCommitAttemptId == attemptId) {
+                        postCommitAttemptId = null
+                    }
                     if (!isSessionActive(attemptId, sessionId)) return@launch
                     if (attemptSettlement[attemptId] == TvFinishingSettlement.Committing) {
                         attemptSettlement[attemptId] = TvFinishingSettlement.FailedOrCancelled
@@ -1436,6 +1468,7 @@ interface TvRemoteAccountSyncHost {
         vaultKey: String?,
         storageDirOverride: String?,
         skipAutoMigrate: Boolean,
+        shouldProceed: () -> Boolean,
     ): Pair<Status, String?>
     fun onNodeReopened(status: Status, apiUrl: String?)
     fun onRefreshRequested()
@@ -1581,7 +1614,11 @@ class TvRemoteAccountSyncCoordinator(
         host.onNetworkPrefsAppliedLocally(next)
         val effectiveVaultKey = unlockVaultKey?.takeIf { it.isNotBlank() } ?: host.sessionVaultKey()
         if (!host.isVaultConfigured() || !effectiveVaultKey.isNullOrBlank()) {
-            if (!isTokenCurrent(snapshotToken)) return
+            val shouldProceedGuard: () -> Boolean = {
+                isTokenCurrent(snapshotToken) &&
+                    !TvFirstRunLogic.shouldDeferRemoteNetworkReopen(host.currentFirstRunState())
+            }
+            if (!shouldProceedGuard()) return
             runCatching {
                 host.reopenNodeForNetworkPrefs(
                     settings = next,
@@ -1589,6 +1626,7 @@ class TvRemoteAccountSyncCoordinator(
                     vaultKey = effectiveVaultKey,
                     storageDirOverride = reopenOpts.storageDirOverride,
                     skipAutoMigrate = reopenOpts.skipAutoMigrate,
+                    shouldProceed = shouldProceedGuard,
                 )
             }.onSuccess { (st, resolvedApi) ->
                 if (!isTokenCurrent(snapshotToken)) return
@@ -1597,4 +1635,221 @@ class TvRemoteAccountSyncCoordinator(
             }
         }
     }
+}
+
+/**
+ * Worker/session boundary shared between [TvModel] (via [ReceiverWorker]) and unit tests
+ * (via [ReceiverWorkletSession]) so production wiring and worker `startLock` serialization are
+ * tested directly without mock lifecycle stubs.
+ */
+internal interface TvLinkingEngine {
+    suspend fun pairStart(deviceName: String, ttlMs: Long?, mode: String): PairStatus
+    suspend fun pairCancel(reason: String): PairStatus
+    suspend fun startNodeAndReceiver(
+        settings: Settings,
+        name: String,
+        openAuth: Boolean,
+        vaultKey: String?,
+        guest: Boolean,
+        storageDirOverride: String?,
+        keepCurrentStorage: Boolean,
+        skipAutoMigrate: Boolean,
+        shouldProceed: () -> Boolean,
+    ): Pair<Status, TvReceiverInfo>
+    suspend fun status(): Status
+    suspend fun identity(revealMnemonic: Boolean = false): IdentityInfo
+    suspend fun accountSyncStatus(): AccountSyncStatus
+    suspend fun accountState(): AccountState
+    suspend fun search(id: String? = null): List<Entry>
+    suspend fun openUri(uri: String): OpenUriResult
+    suspend fun vaultStatus(): VaultStatus
+}
+
+internal interface TvLinkingAndSyncStateCallbacks {
+    fun currentSettings(): Settings
+    fun currentStatus(): Status?
+    fun currentWatchHistory(): Map<String, WatchProgress>
+    fun isVaultLocked(): Boolean
+    fun isVaultConfigured(): Boolean
+    fun sessionVaultKey(): String?
+    fun guestDataSummary(): TvGuestDataSummary
+    fun defaultDeviceName(): String
+    fun onBeforeStartLinkingUi() {}
+    fun onVaultLockedRequired() {}
+    fun onPairStatusUpdated(status: PairStatus) {}
+    fun onAccountSyncStatusUpdated(status: AccountSyncStatus) {}
+    fun onSettingsUpdated(next: Settings)
+    fun onWatchHistoryUpdated(next: Map<String, WatchProgress>)
+    fun onNetworkPrefsAppliedLocally(next: Settings)
+    fun onNodeStatusAndApiUpdated(status: Status, apiUrl: String?)
+    fun onRefreshRequested() {}
+    suspend fun persistLinkedChoice(
+        newState: TvFirstRunState,
+        guestDataSummary: TvGuestDataSummary,
+        commitGate: TvFinishingCommitGate,
+    ): Boolean {
+        if (!commitGate.tryBeginCommit()) return false
+        commitGate.markCommitted()
+        return true
+    }
+    suspend fun onLinkedStateApplied(
+        verifiedChannelKey: String,
+        settings: Settings,
+        status: Status,
+        identity: IdentityInfo,
+        syncStatus: AccountSyncStatus,
+        entries: List<Entry>,
+        newState: TvFirstRunState,
+    )
+    fun onVaultStatusUpdated(status: VaultStatus) {}
+    fun onPostLinkExternalRefresh() {}
+}
+
+/**
+ * Shared production wiring between [TvCandidateLinkingController], [TvRemoteAccountSyncCoordinator],
+ * and [TvLinkingEngine] (`ReceiverWorker` / `ReceiverWorkletSession`). Used directly by [TvModel]
+ * and unit tests so epoch bumps, `startLock` pre-start guards, post-commit sync, and `openUri`
+ * interleavings run through the exact same production code path.
+ */
+internal class TvLinkingAndSyncWiring(
+    scope: CoroutineScope,
+    private val firstRunState: MutableStateFlow<TvFirstRunState>,
+    private val engine: TvLinkingEngine,
+    private val callbacks: TvLinkingAndSyncStateCallbacks,
+    finishingTimeoutMs: Long = TvFirstRunLogic.FINISHING_TIMEOUT_MS,
+    awaitFinishingTimeout: suspend () -> Unit = { delay(finishingTimeoutMs) },
+    onFinishingWatchdogFinished: () -> Unit = {},
+) {
+    val syncCoordinator: TvRemoteAccountSyncCoordinator = TvRemoteAccountSyncCoordinator(
+        host = object : TvRemoteAccountSyncHost {
+            override fun currentFirstRunState(): TvFirstRunState = firstRunState.value
+            override fun currentSettings(): Settings = callbacks.currentSettings()
+            override fun currentStatus(): Status? = callbacks.currentStatus()
+            override fun currentWatchHistory(): Map<String, WatchProgress> = callbacks.currentWatchHistory()
+            override fun isVaultLocked(): Boolean = callbacks.isVaultLocked()
+            override fun isVaultConfigured(): Boolean = callbacks.isVaultConfigured()
+            override fun sessionVaultKey(): String? = callbacks.sessionVaultKey()
+            override fun guestDataSummary(): TvGuestDataSummary = callbacks.guestDataSummary()
+            override fun defaultDeviceName(): String = callbacks.defaultDeviceName()
+            override suspend fun fetchAccountSyncStatus(): AccountSyncStatus = engine.accountSyncStatus()
+            override fun onAccountSyncStatusUpdated(status: AccountSyncStatus) =
+                callbacks.onAccountSyncStatusUpdated(status)
+            override suspend fun fetchAccountState(): AccountState = engine.accountState()
+            override fun onSettingsUpdated(next: Settings) = callbacks.onSettingsUpdated(next)
+            override suspend fun openChannelUri(uri: String) {
+                engine.openUri(uri)
+            }
+            override fun onWatchHistoryUpdated(next: Map<String, WatchProgress>) =
+                callbacks.onWatchHistoryUpdated(next)
+            override fun onNetworkPrefsAppliedLocally(next: Settings) =
+                callbacks.onNetworkPrefsAppliedLocally(next)
+            override suspend fun reopenNodeForNetworkPrefs(
+                settings: Settings,
+                deviceName: String,
+                vaultKey: String?,
+                storageDirOverride: String?,
+                skipAutoMigrate: Boolean,
+                shouldProceed: () -> Boolean,
+            ): Pair<Status, String?> {
+                val (st, rec) = engine.startNodeAndReceiver(
+                    settings = settings,
+                    name = deviceName,
+                    openAuth = true,
+                    vaultKey = vaultKey,
+                    guest = false,
+                    storageDirOverride = storageDirOverride,
+                    keepCurrentStorage = false,
+                    skipAutoMigrate = skipAutoMigrate,
+                    shouldProceed = shouldProceed,
+                )
+                return st to (rec.apiUrl ?: st.apiUrl)
+            }
+            override fun onNodeReopened(status: Status, apiUrl: String?) =
+                callbacks.onNodeStatusAndApiUpdated(status, apiUrl)
+            override fun onRefreshRequested() = callbacks.onRefreshRequested()
+        },
+    )
+
+    val linkingController: TvCandidateLinkingController = TvCandidateLinkingController(
+        scope = scope,
+        stateFlow = firstRunState,
+        finishingTimeoutMs = finishingTimeoutMs,
+        awaitFinishingTimeout = awaitFinishingTimeout,
+        onFinishingWatchdogFinished = onFinishingWatchdogFinished,
+        host = object : TvCandidateLinkingHost {
+            override fun isVaultLocked(): Boolean = callbacks.isVaultLocked()
+            override fun defaultDeviceName(): String = callbacks.defaultDeviceName()
+            override fun currentSettings(): Settings = callbacks.currentSettings()
+            override fun currentStatus(): Status? = callbacks.currentStatus()
+            override fun guestDataSummary(): TvGuestDataSummary = callbacks.guestDataSummary()
+            override fun onBeforeStartLinking() {
+                syncCoordinator.bumpAccountEpoch()
+                syncCoordinator.deferredAccountSyncAfterLink = false
+                callbacks.onBeforeStartLinkingUi()
+            }
+            override fun onVaultLockedRequired() = callbacks.onVaultLockedRequired()
+            override fun onPairStatusUpdated(status: PairStatus) = callbacks.onPairStatusUpdated(status)
+            override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus =
+                engine.pairStart(deviceName = deviceName, ttlMs = ttlMs, mode = "candidate")
+            override suspend fun pairCancel(reason: String): PairStatus = engine.pairCancel(reason)
+            override suspend fun reopenLinkedNode(
+                settings: Settings,
+                deviceName: String,
+                keepCurrentStorage: Boolean,
+                skipAutoMigrate: Boolean,
+            ): Pair<Status, String?> {
+                val (started, recInfo) = engine.startNodeAndReceiver(
+                    settings = settings,
+                    name = deviceName,
+                    openAuth = true,
+                    vaultKey = callbacks.sessionVaultKey(),
+                    guest = false,
+                    storageDirOverride = null,
+                    keepCurrentStorage = keepCurrentStorage,
+                    skipAutoMigrate = skipAutoMigrate,
+                    shouldProceed = { true },
+                )
+                val resolvedApi = recInfo.apiUrl ?: started.apiUrl
+                callbacks.onNodeStatusAndApiUpdated(started, resolvedApi)
+                return started to resolvedApi
+            }
+            override suspend fun fetchStatus(): Status = engine.status()
+            override suspend fun fetchIdentity(): IdentityInfo = engine.identity()
+            override suspend fun fetchAccountSyncStatus(): AccountSyncStatus = engine.accountSyncStatus()
+            override suspend fun fetchLibraryEntries(): List<Entry> = engine.search()
+            override suspend fun persistLinkedChoice(
+                newState: TvFirstRunState,
+                guestDataSummary: TvGuestDataSummary,
+                commitGate: TvFinishingCommitGate,
+            ): Boolean = callbacks.persistLinkedChoice(newState, guestDataSummary, commitGate)
+            override suspend fun onLinkedVerified(
+                verifiedChannelKey: String,
+                settings: Settings,
+                status: Status,
+                identity: IdentityInfo,
+                syncStatus: AccountSyncStatus,
+                entries: List<Entry>,
+                newState: TvFirstRunState,
+            ) {
+                syncCoordinator.bumpAccountEpoch()
+                callbacks.onLinkedStateApplied(
+                    verifiedChannelKey = verifiedChannelKey,
+                    settings = settings,
+                    status = status,
+                    identity = identity,
+                    syncStatus = syncStatus,
+                    entries = entries,
+                    newState = newState,
+                )
+                runCatching { engine.vaultStatus() }.onSuccess(callbacks::onVaultStatusUpdated)
+                syncCoordinator.deferredAccountSyncAfterLink = false
+                runCatching { syncCoordinator.syncFromAccount() }
+                if (syncCoordinator.deferredAccountSyncAfterLink) {
+                    syncCoordinator.deferredAccountSyncAfterLink = false
+                    runCatching { syncCoordinator.syncFromAccount() }
+                }
+                callbacks.onPostLinkExternalRefresh()
+            }
+        },
+    )
 }

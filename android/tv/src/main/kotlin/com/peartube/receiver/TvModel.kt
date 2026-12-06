@@ -2212,29 +2212,38 @@ class TvModel(
     private var preLinkStandaloneItemCount: Int = 0
     private var preLinkWasStandalone: Boolean = false
 
-    private val remoteAccountSyncCoordinator by lazy {
-        TvRemoteAccountSyncCoordinator(
-            host = object : TvRemoteAccountSyncHost {
-                override fun currentFirstRunState(): TvFirstRunState = _firstRunState.value
+    private val linkingAndSyncWiring by lazy {
+        TvLinkingAndSyncWiring(
+            scope = scope,
+            firstRunState = _firstRunState,
+            engine = worker.asLinkingEngine(),
+            callbacks = object : TvLinkingAndSyncStateCallbacks {
                 override fun currentSettings(): Settings = _settings.value
                 override fun currentStatus(): Status? = _status.value
                 override fun currentWatchHistory(): Map<String, WatchProgress> = _watchHistory.value
-                override fun isVaultLocked(): Boolean = _vaultStatus.value.locked
+                override fun isVaultLocked(): Boolean =
+                    _vaultStatus.value.configured && _vaultStatus.value.locked
                 override fun isVaultConfigured(): Boolean = _vaultStatus.value.configured
                 override fun sessionVaultKey(): String? = sessionVaultKey
                 override fun guestDataSummary(): TvGuestDataSummary = this@TvModel.guestDataSummary()
                 override fun defaultDeviceName(): String = defaultTvName()
-                override suspend fun fetchAccountSyncStatus(): AccountSyncStatus = worker.accountSyncStatus()
+                override fun onBeforeStartLinkingUi() {
+                    snapshotPreLinkGuestData()
+                    _pairError.value = null
+                }
+                override fun onVaultLockedRequired() {
+                    _vaultError.value = null
+                    _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.VaultUnlock)
+                }
+                override fun onPairStatusUpdated(status: PairStatus) {
+                    _pairStatus.value = status
+                }
                 override fun onAccountSyncStatusUpdated(status: AccountSyncStatus) {
                     _accountSyncStatus.value = status
                 }
-                override suspend fun fetchAccountState(): AccountState = worker.accountState()
                 override fun onSettingsUpdated(next: Settings) {
                     _settings.value = next
                     saveSettingsToDisk(next)
-                }
-                override suspend fun openChannelUri(uri: String) {
-                    worker.openUri(uri)
                 }
                 override fun onWatchHistoryUpdated(next: Map<String, WatchProgress>) {
                     _watchHistory.value = next
@@ -2245,101 +2254,13 @@ class TvModel(
                     saveSettingsToDisk(next)
                     updateLocalMetaConfig()
                 }
-                override suspend fun reopenNodeForNetworkPrefs(
-                    settings: Settings,
-                    deviceName: String,
-                    vaultKey: String?,
-                    storageDirOverride: String?,
-                    skipAutoMigrate: Boolean,
-                ): Pair<Status, String?> {
-                    val (st, rec) = worker.startNodeAndReceiver(
-                        settings = settings,
-                        name = deviceName,
-                        openAuth = true,
-                        vaultKey = vaultKey,
-                        storageDirOverride = storageDirOverride,
-                        skipAutoMigrate = skipAutoMigrate,
-                    )
-                    return st to (rec.apiUrl ?: st.apiUrl)
-                }
-                override fun onNodeReopened(status: Status, apiUrl: String?) {
+                override fun onNodeStatusAndApiUpdated(status: Status, apiUrl: String?) {
                     _status.value = status
                     handleApiUrlCandidate(apiUrl)
                 }
                 override fun onRefreshRequested() {
                     refreshCore()
                 }
-            },
-        )
-    }
-
-    private val candidateLinkingController by lazy {
-        TvCandidateLinkingController(
-            scope = scope,
-            stateFlow = _firstRunState,
-            host = object : TvCandidateLinkingHost {
-                override fun isVaultLocked(): Boolean =
-                    _vaultStatus.value.configured && _vaultStatus.value.locked
-
-                override fun defaultDeviceName(): String = defaultTvName()
-
-                override fun currentSettings(): Settings = _settings.value
-
-                override fun currentStatus(): Status? = _status.value
-
-                override fun guestDataSummary(): TvGuestDataSummary = this@TvModel.guestDataSummary()
-
-                override fun onBeforeStartLinking() {
-                    remoteAccountSyncCoordinator.bumpAccountEpoch()
-                    remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = false
-                    snapshotPreLinkGuestData()
-                    _pairError.value = null
-                }
-
-                override fun onVaultLockedRequired() {
-                    _vaultError.value = null
-                    _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.VaultUnlock)
-                }
-
-                override fun onPairStatusUpdated(status: PairStatus) {
-                    _pairStatus.value = status
-                }
-
-                override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus =
-                    worker.pairStart(mode = "candidate", deviceName = deviceName, ttlMs = ttlMs)
-
-                override suspend fun pairCancel(reason: String): PairStatus =
-                    worker.pairCancel(reason)
-
-                override suspend fun reopenLinkedNode(
-                    settings: Settings,
-                    deviceName: String,
-                    keepCurrentStorage: Boolean,
-                    skipAutoMigrate: Boolean,
-                ): Pair<Status, String?> {
-                    val (started, recInfo) = worker.startNodeAndReceiver(
-                        settings = settings,
-                        name = deviceName,
-                        openAuth = true,
-                        vaultKey = sessionVaultKey,
-                        guest = false,
-                        keepCurrentStorage = keepCurrentStorage,
-                        skipAutoMigrate = skipAutoMigrate,
-                    )
-                    _status.value = started
-                    val resolvedApi = recInfo.apiUrl ?: started.apiUrl
-                    handleApiUrlCandidate(resolvedApi)
-                    return started to resolvedApi
-                }
-
-                override suspend fun fetchStatus(): Status = worker.status()
-
-                override suspend fun fetchIdentity(): IdentityInfo = worker.identity()
-
-                override suspend fun fetchAccountSyncStatus(): AccountSyncStatus = worker.accountSyncStatus()
-
-                override suspend fun fetchLibraryEntries(): List<Entry> = worker.search()
-
                 override suspend fun persistLinkedChoice(
                     newState: TvFirstRunState,
                     guestDataSummary: TvGuestDataSummary,
@@ -2361,8 +2282,7 @@ class TvModel(
                         }
                     }
                 }
-
-                override suspend fun onLinkedVerified(
+                override suspend fun onLinkedStateApplied(
                     verifiedChannelKey: String,
                     settings: Settings,
                     status: Status,
@@ -2371,7 +2291,6 @@ class TvModel(
                     entries: List<Entry>,
                     newState: TvFirstRunState,
                 ) {
-                    remoteAccountSyncCoordinator.bumpAccountEpoch()
                     _settings.value = settings
                     saveSettingsToDisk(settings)
                     _status.value = status
@@ -2379,21 +2298,23 @@ class TvModel(
                     _accountSyncStatus.value = syncStatus
                     _entries.value = entries
                     _catalog.value = withContext(Dispatchers.Default) { LibraryCatalog.build(entries) }
-                    runCatching { worker.vaultStatus() }.onSuccess { vst ->
-                        _vaultStatus.value = vst
-                        if (vst.configured) scrubLocalPersonalFiles()
-                    }
-                    remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = false
-                    runCatching { syncFromAccountInternal() }
-                    if (remoteAccountSyncCoordinator.deferredAccountSyncAfterLink) {
-                        remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = false
-                        runCatching { syncFromAccountInternal() }
-                    }
+                }
+                override fun onVaultStatusUpdated(status: VaultStatus) {
+                    _vaultStatus.value = status
+                    if (status.configured) scrubLocalPersonalFiles()
+                }
+                override fun onPostLinkExternalRefresh() {
                     loadExternalConfig()
                 }
             },
         )
     }
+
+    private val remoteAccountSyncCoordinator: TvRemoteAccountSyncCoordinator
+        get() = linkingAndSyncWiring.syncCoordinator
+
+    private val candidateLinkingController: TvCandidateLinkingController
+        get() = linkingAndSyncWiring.linkingController
 
     private val _navState = MutableStateFlow(TvNavState())
     val navState: StateFlow<TvNavState> = _navState.asStateFlow()

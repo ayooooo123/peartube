@@ -445,14 +445,14 @@ class MusicPreviewPlayer(
     }
 }
 
-private val IMDB_TT_RE = Regex("^tt[0-9]+$")
-private val IMDB_ENTRY_RE = Regex("^imdb:(tt[0-9]+)(?::.*)?$")
+private val IMDB_TT_RE = Regex("^(tt[0-9]+)(?::[a-zA-Z0-9_-]+)*$", RegexOption.IGNORE_CASE)
+private val IMDB_ENTRY_RE = Regex("^imdb:(tt[0-9]+)(?::[a-zA-Z0-9_-]+)*$", RegexOption.IGNORE_CASE)
 
 fun extractImdbId(raw: String?): String? {
     val trimmed = raw?.trim().orEmpty()
     if (trimmed.isEmpty()) return null
-    if (IMDB_TT_RE.matches(trimmed)) return trimmed
-    return IMDB_ENTRY_RE.matchEntire(trimmed)?.groupValues?.getOrNull(1)
+    val match = IMDB_TT_RE.matchEntire(trimmed) ?: IMDB_ENTRY_RE.matchEntire(trimmed)
+    return match?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT)
 }
 
 fun imdbPosterUrl(imdb: String?): String? {
@@ -579,6 +579,29 @@ object ExternalImageCache {
         }
         val host = runCatching { URI(trimmed).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return false
         return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]" || host == "peartube.ipc"
+    }
+
+    internal fun isVirtualIpcUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
+            return false
+        }
+        return runCatching { URI(trimmed).host?.lowercase(Locale.ROOT) }.getOrNull() == "peartube.ipc"
+    }
+
+    /**
+     * Canonical disk-cache key for [url]. Local loopback URLs (`127.0.0.1:<port>`, `localhost:<port>`,
+     * `[::1]:<port>`, and `peartube.ipc`) collapse to a single host-independent origin so cached artwork
+     * survives ephemeral loopback port changes and JS-HTTP <-> Rust-IPC upgrades.
+     */
+    internal fun diskCacheKey(url: String): String {
+        val trimmed = url.trim()
+        if (!isLoopbackUrl(trimmed)) return trimmed
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return trimmed
+        val path = uri.rawPath.orEmpty()
+        if (path.isEmpty()) return trimmed
+        val query = uri.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+        return "http://peartube.ipc$path$query"
     }
 
     fun isAllowedUrl(rawUrl: String): Boolean {
@@ -780,11 +803,21 @@ object ExternalImageCache {
 
     private fun readDisk(url: String, maxWidthPx: Int, maxHeightPx: Int, opaque: Boolean): Bitmap? {
         diskReadHook?.invoke(url)
-        val file = diskFileFor(url)
-        if (file == null || !file.isFile || file.length() <= 0L) return null
-        val bmp = runCatching { decodeSampledBitmap(file.path, maxWidthPx, maxHeightPx, opaque) }.getOrNull()
-        if (bmp == null) runCatching { file.delete() }
-        return bmp
+        val canonical = diskFileFor(url) ?: return null
+        val trimmed = url.trim()
+        val legacy = if (diskCacheKey(trimmed) != trimmed) {
+            diskCacheDir?.let { File(it, "${sha256Hex(trimmed)}.img") }
+        } else {
+            null
+        }
+        val candidates = if (legacy != null) listOf(canonical, legacy) else listOf(canonical)
+        for (file in candidates) {
+            if (!file.isFile || file.length() <= 0L) continue
+            val bmp = runCatching { decodeSampledBitmap(file.path, maxWidthPx, maxHeightPx, opaque) }.getOrNull()
+            if (bmp != null) return bmp
+            runCatching { file.delete() }
+        }
+        return null
     }
 
     // Privacy modes can turn on while a fetch runs, so every network hop reads them live.
@@ -837,6 +870,13 @@ object ExternalImageCache {
                 failedUrls[url] = System.currentTimeMillis()
                 return@withContext null
             }
+            networkUrl = fallback
+        } else if (isVirtualIpcUrl(url)) {
+            // `peartube.ipc` is a virtual non-DNS host; never open an HTTP socket to it when the HRPC bridge
+            // is not attached (cold-start race or ABI v1 fallback). Fall back to clearnet title art if allowed,
+            // otherwise return null without poisoning the 10-minute negative cache.
+            val fallback = ipcArtReq?.let(::clearnetArtUrl)?.takeUnless { blockedNow(it) }
+                ?: return@withContext null
             networkUrl = fallback
         }
 
@@ -938,9 +978,9 @@ object ExternalImageCache {
         }
     }
 
-    private fun diskFileFor(url: String): File? {
+    internal fun diskFileFor(url: String): File? {
         val dir = diskCacheDir ?: return null
-        return File(dir, "${sha256Hex(url)}.img")
+        return File(dir, "${sha256Hex(diskCacheKey(url))}.img")
     }
 
     private fun writeDiskAtomic(target: File?, bytes: ByteArray) {

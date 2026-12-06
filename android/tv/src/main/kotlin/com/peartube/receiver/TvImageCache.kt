@@ -37,6 +37,7 @@ import com.peartube.app.imdbPosterUrl
 import com.peartube.app.titleArtUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.net.URI
 import java.util.Locale
 
 /**
@@ -75,10 +76,106 @@ object TvImageCache {
         return if (clean.startsWith("/")) "$base$clean" else "$base/$clean"
     }
 
+    private val YT_VIDEO_ID_RE = Regex("^[A-Za-z0-9_-]{11}$")
+
     internal fun isStaleLoopbackUrl(url: String): Boolean {
         val afterScheme = url.substringAfter("://", "")
         val hostPort = afterScheme.substringBefore('/').lowercase(Locale.ROOT)
-        return hostPort.startsWith("127.0.0.1:") || hostPort.startsWith("localhost:") || hostPort.startsWith("[::1]:")
+        return hostPort.startsWith("127.0.0.1:") ||
+            hostPort.startsWith("localhost:") ||
+            hostPort.startsWith("[::1]:") ||
+            hostPort == "peartube.ipc"
+    }
+
+    internal fun extractYouTubeVideoId(externalUrl: String?): String? {
+        val clean = externalUrl?.trim().orEmpty()
+        if (clean.isEmpty()) return null
+        val uri = runCatching { URI(clean) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase(Locale.ROOT).orEmpty().removePrefix("www.")
+        val path = uri.path.orEmpty().trim('/')
+        val candidate = when {
+            host == "youtu.be" -> path.substringBefore('/')
+            host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" -> when {
+                path == "watch" -> uri.rawQuery.orEmpty()
+                    .split('&')
+                    .firstOrNull { it.startsWith("v=") }
+                    ?.removePrefix("v=")
+                    ?.substringBefore('&')
+                    .orEmpty()
+                path.startsWith("shorts/") -> path.removePrefix("shorts/").substringBefore('/')
+                path.startsWith("live/") -> path.removePrefix("live/").substringBefore('/')
+                path.startsWith("embed/") -> path.removePrefix("embed/").substringBefore('/')
+                else -> ""
+            }
+            else -> ""
+        }
+        return candidate.takeIf { YT_VIDEO_ID_RE.matches(it) }
+    }
+
+    /**
+     * Allowlisted clearnet YouTube thumbnail fallback for persisted Recently Watched external videos
+     * whose ephemeral `/v1/discover/thumb/<token>` mapping was wiped when the engine restarted.
+     */
+    fun youtubeThumbnailFallbackUrl(externalUrl: String?): String {
+        val videoId = extractYouTubeVideoId(externalUrl) ?: return ""
+        return "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+    }
+
+    /**
+     * Resolves `(primaryUrl, fallbackUrl)` for a Recently Watched card so cards recover when an
+     * ephemeral `/v1/discover/thumb/<token>` expires after restart or a title lacks backdrop art.
+     * In fail-closed mode, clearnet URLs are never returned.
+     */
+    fun resolveRecentWatchImageUrls(
+        item: TvRecentWatchItem,
+        apiUrl: String?,
+        failClosed: Boolean,
+    ): Pair<String, String> {
+        val rawExtThumb = if (item.thumbnailUrl.isNotBlank()) {
+            val resolved = resolveLoopbackImageUrl(item.thumbnailUrl, apiUrl)
+            if (item.imdbId.isNotBlank()) titleArtUrl(resolved, "backdrop", item.imdbId) else resolved
+        } else {
+            ""
+        }
+        val extThumb = rawExtThumb.takeIf { !failClosed || ExternalImageCache.isLoopbackUrl(it) }.orEmpty()
+        val backdrop = if (item.imdbId.isNotBlank()) {
+            resolveBackdropUrl(item.backdropUrl, item.imdbId, apiUrl, failClosed)
+        } else {
+            ""
+        }
+        val poster = if (item.imdbId.isNotBlank()) {
+            resolvePosterUrl(null, item.imdbId, apiUrl, failClosed)
+        } else {
+            ""
+        }
+        val ytFallback = if (!failClosed) youtubeThumbnailFallbackUrl(item.externalUrl) else ""
+        val primary = extThumb.ifBlank { backdrop }.ifBlank { poster }.ifBlank { ytFallback }
+        val fallback = when {
+            extThumb.isNotBlank() -> backdrop.ifBlank { poster }.ifBlank { ytFallback }
+            backdrop.isNotBlank() -> poster
+            else -> ""
+        }.takeUnless { it == primary }.orEmpty()
+        return primary to fallback
+    }
+
+    /**
+     * Resolves `(backdropUrl, fallbackPosterUrl)` for hero stages and Watch History full-bleed backdrops.
+     */
+    fun resolveRecentWatchBackdropUrls(
+        item: TvRecentWatchItem,
+        apiUrl: String?,
+        failClosed: Boolean,
+    ): Pair<String, String> {
+        val (cardPrimary, cardFallback) = resolveRecentWatchImageUrls(item, apiUrl, failClosed)
+        if (item.imdbId.isBlank()) return cardPrimary to cardFallback
+        val backdrop = resolveBackdropUrl(item.backdropUrl, item.imdbId, apiUrl, failClosed)
+        val poster = resolvePosterUrl(null, item.imdbId, apiUrl, failClosed)
+        val primary = backdrop.ifBlank { cardPrimary }
+        val fallback = cardPrimary.takeIf { it.isNotBlank() && it != primary }
+            ?: poster.takeIf { it.isNotBlank() && it != primary }
+            ?: cardFallback.takeIf { it.isNotBlank() && it != primary }
+            ?: ""
+        return primary to fallback
     }
 
     fun resolvePosterUrl(
@@ -197,15 +294,17 @@ fun TvPosterImage(
     seed: Long,
     modifier: Modifier = Modifier,
     thumbLookupKey: String = "",
+    fallbackUrl: String = "",
     contentScale: ContentScale = ContentScale.Crop,
     maxWidthPx: Int = TvImageCache.POSTER_MAX_W,
     maxHeightPx: Int = TvImageCache.POSTER_MAX_H,
     opaque: Boolean = true,
 ) {
     val metaEpoch by ExternalDiscoveryApi.localMetaEpoch.collectAsState()
-    var image by remember(url, metaEpoch, maxWidthPx, maxHeightPx) {
+    var image by remember(url, fallbackUrl, metaEpoch, maxWidthPx, maxHeightPx) {
         mutableStateOf<ImageBitmap?>(
-            if (url.isNotBlank()) ExternalImageCache.get(url, maxWidthPx, maxHeightPx) else null,
+            (if (url.isNotBlank()) ExternalImageCache.get(url, maxWidthPx, maxHeightPx) else null)
+                ?: (if (fallbackUrl.isNotBlank() && fallbackUrl != url) ExternalImageCache.get(fallbackUrl, maxWidthPx, maxHeightPx) else null),
         )
     }
     var thumbPreview by remember(url, thumbLookupKey) {
@@ -229,16 +328,26 @@ fun TvPosterImage(
         }
     }
 
-    LaunchedEffect(url, metaEpoch, maxWidthPx, maxHeightPx, opaque) {
-        if (url.isNotBlank()) {
-            image = ExternalImageCache.load(
+    LaunchedEffect(url, fallbackUrl, metaEpoch, maxWidthPx, maxHeightPx, opaque) {
+        val primaryLoaded = if (url.isNotBlank()) {
+            ExternalImageCache.load(
                 rawUrl = url,
                 maxWidthPx = maxWidthPx,
                 maxHeightPx = maxHeightPx,
                 opaque = opaque,
             )
         } else {
-            image = null
+            null
+        }
+        image = primaryLoaded ?: if (fallbackUrl.isNotBlank() && fallbackUrl != url) {
+            ExternalImageCache.load(
+                rawUrl = fallbackUrl,
+                maxWidthPx = maxWidthPx,
+                maxHeightPx = maxHeightPx,
+                opaque = opaque,
+            )
+        } else {
+            null
         }
     }
 

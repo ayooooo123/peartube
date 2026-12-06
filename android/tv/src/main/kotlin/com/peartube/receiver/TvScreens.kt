@@ -494,16 +494,7 @@ private fun stageForRecentWatch(
     apiUrl: String?,
     failClosed: Boolean,
 ): TvStagePreview {
-    val thumbUrl = if (item.thumbnailUrl.isNotBlank()) {
-        TvImageCache.resolveLoopbackImageUrl(item.thumbnailUrl, apiUrl)
-    } else {
-        ""
-    }
-    val backdrop = when {
-        item.imdbId.isNotBlank() -> TvImageCache.resolveBackdropUrl(item.backdropUrl, item.imdbId, apiUrl, failClosed)
-        thumbUrl.isNotBlank() -> thumbUrl
-        else -> ""
-    }
+    val (backdrop, fallbackPoster) = TvImageCache.resolveRecentWatchBackdropUrls(item, apiUrl, failClosed)
     val progressLabel = when {
         item.positionMs > 0L && item.durationMs > 0L -> "${clock(item.positionMs)} / ${clock(item.durationMs)}"
         item.positionMs > 0L -> "Watched to ${clock(item.positionMs)}"
@@ -521,7 +512,7 @@ private fun stageForRecentWatch(
         runtimeMs = item.durationMs.takeIf { it > 0L },
         remainingMs = item.remainingMs,
         backdropUrl = backdrop,
-        fallbackPosterUrl = thumbUrl.ifBlank { TvImageCache.resolvePosterUrl(null, item.imdbId, apiUrl, failClosed) },
+        fallbackPosterUrl = fallbackPoster,
         logoUrl = if (item.imdbId.isNotBlank()) TvImageCache.resolveLogoUrl(item.imdbId, apiUrl, failClosed) else "",
         seed = item.id.hashCode().toLong(),
     )
@@ -540,15 +531,15 @@ private fun TvRecentWatchCard(
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val imageUrl = remember(item.thumbnailUrl, item.backdropUrl, item.imdbId, apiUrl, failClosed) {
-        val extThumb = if (item.thumbnailUrl.isNotBlank()) {
-            TvImageCache.resolveLoopbackImageUrl(item.thumbnailUrl, apiUrl)
-        } else ""
-        when {
-            extThumb.isNotBlank() -> extThumb
-            item.imdbId.isNotBlank() -> TvImageCache.resolveBackdropUrl(item.backdropUrl, item.imdbId, apiUrl, failClosed)
-            else -> ""
-        }
+    val (imageUrl, fallbackImageUrl) = remember(
+        item.thumbnailUrl,
+        item.backdropUrl,
+        item.imdbId,
+        item.externalUrl,
+        apiUrl,
+        failClosed,
+    ) {
+        TvImageCache.resolveRecentWatchImageUrls(item, apiUrl, failClosed)
     }
     val badgeText = item.remainingMs?.let { "${TvClockLogic.formatDurationShort(it)} left" }
         ?: when {
@@ -590,6 +581,7 @@ private fun TvRecentWatchCard(
         ) {
             TvPosterImage(
                 url = imageUrl,
+                fallbackUrl = fallbackImageUrl,
                 fallbackTitle = item.title,
                 monogram = item.title.take(2).uppercase(Locale.ROOT),
                 seed = item.id.hashCode().toLong(),
@@ -1288,18 +1280,15 @@ private fun TvLibraryScreen(
         if (ch != null && ch in 'A'..'Z') ch else if (focusedTile != null) '#' else null
     }
     val effectiveHistoryBackdropItem = focusedHistoryItem ?: recentlyWatched.firstOrNull()
-    val backdropUrl = remember(filter, focusedTile?.imdb, effectiveHistoryBackdropItem, apiUrl, failClosed) {
+    val (backdropUrl, fallbackBackdropUrl) = remember(filter, focusedTile?.imdb, effectiveHistoryBackdropItem, apiUrl, failClosed) {
         if (filter == TvLibraryFilter.History) {
-            val h = effectiveHistoryBackdropItem
-            val extThumb = h?.thumbnailUrl?.takeIf { it.isNotBlank() }
-                ?.let { TvImageCache.resolveLoopbackImageUrl(it, apiUrl) }.orEmpty()
-            when {
-                h != null && h.imdbId.isNotBlank() -> TvImageCache.resolveBackdropUrl(h.backdropUrl, h.imdbId, apiUrl, failClosed)
-                extThumb.isNotBlank() -> extThumb
-                else -> ""
-            }
+            effectiveHistoryBackdropItem?.let {
+                TvImageCache.resolveRecentWatchBackdropUrls(it, apiUrl, failClosed)
+            } ?: ("" to "")
         } else {
-            focusedTile?.let { TvImageCache.resolveBackdropUrl(null, it.imdb, apiUrl, failClosed) }.orEmpty()
+            val primary = focusedTile?.let { TvImageCache.resolveBackdropUrl(null, it.imdb, apiUrl, failClosed) }.orEmpty()
+            val fallback = focusedTile?.let { TvImageCache.resolvePosterUrl(null, it.imdb, apiUrl, failClosed) }.orEmpty()
+            primary to fallback.takeUnless { it == primary }.orEmpty()
         }
     }
 
@@ -1324,6 +1313,7 @@ private fun TvLibraryScreen(
     val settledBackdrop = rememberDebouncedBackdrop(
         TvBackdropTarget(
             backdropUrl = backdropUrl,
+            fallbackPosterUrl = fallbackBackdropUrl,
             title = focusedTile?.title.orEmpty(),
             seed = focusedTile?.seed ?: 3L,
         ),
@@ -1333,6 +1323,7 @@ private fun TvLibraryScreen(
     Box(Modifier.fillMaxSize()) {
         TvFullBleedBackdrop(
             backdropUrl = settledBackdrop.backdropUrl,
+            fallbackPosterUrl = settledBackdrop.fallbackPosterUrl,
             fallbackTitle = settledBackdrop.title,
             seed = settledBackdrop.seed,
             bottomScrimAlpha = 0.98f,
@@ -2153,15 +2144,10 @@ private fun TvWatchHistoryScreen(
     val failClosed = settings.privateRouting || settings.p2pOnlyMetadata
     var focusedItem by remember { mutableStateOf<TvRecentWatchItem?>(null) }
     val activeItem = focusedItem ?: recentlyWatched.firstOrNull()
-    val backdropUrl = remember(activeItem, apiUrl, failClosed) {
-        val extThumb = activeItem?.thumbnailUrl?.takeIf { it.isNotBlank() }
-            ?.let { TvImageCache.resolveLoopbackImageUrl(it, apiUrl) }.orEmpty()
-        when {
-            activeItem != null && activeItem.imdbId.isNotBlank() ->
-                TvImageCache.resolveBackdropUrl(activeItem.backdropUrl, activeItem.imdbId, apiUrl, failClosed)
-            extThumb.isNotBlank() -> extThumb
-            else -> ""
-        }
+    val (backdropUrl, fallbackBackdropUrl) = remember(activeItem, apiUrl, failClosed) {
+        activeItem?.let {
+            TvImageCache.resolveRecentWatchBackdropUrls(it, apiUrl, failClosed)
+        } ?: ("" to "")
     }
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
@@ -2172,6 +2158,7 @@ private fun TvWatchHistoryScreen(
     val settledBackdrop = rememberDebouncedBackdrop(
         TvBackdropTarget(
             backdropUrl = backdropUrl,
+            fallbackPosterUrl = fallbackBackdropUrl,
             title = activeItem?.title ?: "Watch History",
             seed = activeItem?.id?.hashCode()?.toLong() ?: 19L,
         ),
@@ -2181,6 +2168,7 @@ private fun TvWatchHistoryScreen(
     Box(Modifier.fillMaxSize()) {
         TvFullBleedBackdrop(
             backdropUrl = settledBackdrop.backdropUrl,
+            fallbackPosterUrl = settledBackdrop.fallbackPosterUrl,
             fallbackTitle = settledBackdrop.title,
             seed = settledBackdrop.seed,
             bottomScrimAlpha = 0.98f,
@@ -4100,6 +4088,9 @@ private fun TvWideResumeCard(
     val backdropUrl = remember(item.tile.imdb, apiUrl, failClosed) {
         TvImageCache.resolveBackdropUrl(null, item.tile.imdb, apiUrl, failClosed)
     }
+    val fallbackPosterUrl = remember(item.tile.imdb, apiUrl, failClosed) {
+        TvImageCache.resolvePosterUrl(null, item.tile.imdb, apiUrl, failClosed)
+    }
     var focused by remember { mutableStateOf(false) }
     val remMs = (item.progress.durationMs - item.progress.positionMs).takeIf { item.progress.durationMs > 0L && it > 0L }
     val sub = buildList {
@@ -4142,6 +4133,7 @@ private fun TvWideResumeCard(
         ) {
             TvPosterImage(
                 url = backdropUrl,
+                fallbackUrl = fallbackPosterUrl,
                 fallbackTitle = item.tile.title,
                 monogram = item.tile.monogramText,
                 seed = item.tile.seed,

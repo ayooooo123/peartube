@@ -549,6 +549,7 @@ test('late legacy recovery produces strictly newer updatedAt even when primary t
   assert.equal(peerStore.importFromSync(store.exportForSync()), true)
   assert.equal(peerStore.get().updatedAt, futureAt)
 
+  assert.equal(typeof store.recoverLegacyStorage, 'function')
   assert.equal(store.recoverLegacyStorage([usbDir]), true)
   assert.equal(store.get().debrid[0].apiKey, 'tb-future-clock-key')
   assert.ok(store.get().updatedAt > futureAt)

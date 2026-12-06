@@ -12,23 +12,28 @@ import org.junit.Test
 class TvPlayerLifecycleTest {
     /**
      * Simulates `NativePlayer` playback outcomes backed by per-handle suspension scopes
-     * (matching `peartube-media`'s `AndroidPlayerScope`).
+     * (matching `peartube-media`'s `AndroidPlayerScope`) and native `startPaused` open.
      *
-     * Opening a handle starts with `playing = true` and `suspended = false` (matching
-     * `Player::open_inner`). Tests assert observable playback outcomes (`isOutputActive` and
-     * `isActuallyPlaying`), not only which JNI calls occurred.
+     * Tracks `everPlayedHandles` so tests prove a restored paused session NEVER autoplays
+     * even transiently before pause applies.
      */
     private class FakeNativePlayer : TvNativePlayerOps {
         private val openHandles = mutableSetOf<Long>()
         private val suspendedHandles = mutableSetOf<Long>()
         private val playingHandles = mutableSetOf<Long>()
+        private val everPlayedHandles = mutableSetOf<Long>()
         val log = mutableListOf<String>()
 
-        fun open(handle: Long) {
+        fun open(handle: Long, startPaused: Boolean = false) {
             openHandles.add(handle)
             suspendedHandles.remove(handle)
-            playingHandles.add(handle)
-            log.add("open:$handle")
+            if (startPaused) {
+                playingHandles.remove(handle)
+            } else {
+                playingHandles.add(handle)
+                everPlayedHandles.add(handle)
+            }
+            log.add("open:$handle:paused=$startPaused")
         }
 
         fun close(handle: Long) {
@@ -44,6 +49,8 @@ class TvPlayerLifecycleTest {
         fun isActuallyPlaying(handle: Long): Boolean =
             isOutputActive(handle) && handle in playingHandles
 
+        fun wasEverPlaying(handle: Long): Boolean = handle in everPlayedHandles
+
         override fun pause(handle: Long) {
             playingHandles.remove(handle)
             log.add("pause:$handle")
@@ -52,6 +59,9 @@ class TvPlayerLifecycleTest {
         override fun play(handle: Long) {
             if (handle in openHandles) {
                 playingHandles.add(handle)
+                if (handle !in suspendedHandles) {
+                    everPlayedHandles.add(handle)
+                }
             }
             log.add("play:$handle")
         }
@@ -68,6 +78,7 @@ class TvPlayerLifecycleTest {
             suspendedHandles.remove(handle)
             if (handle in openHandles) {
                 playingHandles.add(handle)
+                everPlayedHandles.add(handle)
             }
             log.add("resume:$handle")
         }
@@ -85,8 +96,10 @@ class TvPlayerLifecycleTest {
         val lifecycle = TvPlayerLifecycle(player)
 
         // 1. Open first stream -> playback starts.
-        player.open(101L)
-        lifecycle.onStreamOpened(101L, sessionId = 1L)
+        val startPaused1 = lifecycle.shouldOpenPaused(1L)
+        assertFalse(startPaused1)
+        player.open(101L, startPaused = startPaused1)
+        lifecycle.onStreamOpened(101L, sessionId = 1L, openedPaused = startPaused1)
         assertTrue("first stream starts playing", player.isActuallyPlaying(101L))
 
         // 2. User pauses playback -> output active, playback paused.
@@ -109,14 +122,15 @@ class TvPlayerLifecycleTest {
         assertFalse(lifecycle.suspendedByStop)
 
         // 5. Back -> closes stream 101 cleanly.
-        lifecycle.onStreamClosing(preservePauseForRecreation = false)
+        lifecycle.onStreamClosing(preserveIntentForRecreation = false, clearRetainedIntent = true)
         player.close(101L)
         assertEquals(0L, lifecycle.activeHandle)
 
         // 6. Open fresh stream 202 -> starts playing cleanly.
-        player.open(202L)
-        val startedPaused = lifecycle.onStreamOpened(202L, sessionId = 2L)
-        assertFalse("fresh stream must not start paused", startedPaused)
+        val startPaused2 = lifecycle.shouldOpenPaused(2L)
+        assertFalse("fresh stream must not start paused", startPaused2)
+        player.open(202L, startPaused = startPaused2)
+        lifecycle.onStreamOpened(202L, sessionId = 2L, openedPaused = startPaused2)
         assertTrue("fresh stream output must be active", player.isOutputActive(202L))
         assertTrue("fresh stream must actually start playing", player.isActuallyPlaying(202L))
     }
@@ -142,41 +156,44 @@ class TvPlayerLifecycleTest {
     }
 
     @Test
-    fun activityRecreationKeepsUserPauseWhenSameRetainedSessionReopens() {
+    fun activityRecreationOpensPausedSessionWithStartPausedAndNeverAutoplays() {
         val player = FakeNativePlayer()
-        val firstActivity = TvPlayerLifecycle(player)
+        var appIntent: TvSessionPauseIntent? = null
+        val firstActivity = TvPlayerLifecycle(player, onIntentUpdated = { appIntent = it })
 
         // Playing session 42, then user pauses before Activity relaunch.
-        player.open(101L)
-        firstActivity.onStreamOpened(101L, sessionId = 42L)
+        player.open(101L, startPaused = false)
+        firstActivity.onStreamOpened(101L, sessionId = 42L, openedPaused = false)
         firstActivity.onUserPause()
         assertFalse(player.isActuallyPlaying(101L))
 
         // onStop -> onSaveInstanceState -> onDestroy -> Compose onDispose closeStream.
         firstActivity.onActivityStop()
-        val savedPausedSession = firstActivity.pausedSessionIdForRecreation()
-        assertEquals(42L, savedPausedSession)
-        val retainedOnDestroy = firstActivity.onActivityDestroy(preservePause = true)
-        assertEquals(42L, retainedOnDestroy)
+        val savedIntent = firstActivity.intentForSaveInstanceState()
+        assertEquals(42L, savedIntent?.sessionId)
+        assertEquals(true, savedIntent?.paused)
+        firstActivity.onActivityDestroy(preserveIntent = true)
         assertFalse("onDestroy must not restart dying handle", player.log.contains("resume:101"))
-        val retainedOnDispose = firstActivity.onStreamClosing(preservePauseForRecreation = true)
-        assertEquals(42L, retainedOnDispose)
+        firstActivity.onStreamClosing(preserveIntentForRecreation = true)
         player.close(101L)
 
-        // Recreated Activity restores retained paused session and reopens same session 42.
-        // Calling onStreamClosing() before a handle is active must not wipe restored pause state.
-        val secondActivity = TvPlayerLifecycle(player)
-        secondActivity.restoreRetainedPausedSession(savedPausedSession)
-        secondActivity.onStreamClosing(preservePauseForRecreation = false, clearRetainedPause = false)
-        player.open(202L)
-        val startedPaused = secondActivity.onStreamOpened(202L, sessionId = 42L)
+        // Recreated Activity restores retained intent and queries shouldOpenPaused BEFORE native open.
+        val secondActivity = TvPlayerLifecycle(player, onIntentUpdated = { appIntent = it })
+        secondActivity.restoreRetainedIntent(savedIntent = savedIntent, appIntent = appIntent)
+        // Calling onStreamClosing() before a handle is active must not wipe restored intent.
+        secondActivity.onStreamClosing(preserveIntentForRecreation = false, clearRetainedIntent = false)
 
-        assertTrue("reopened retained session must report startedPaused", startedPaused)
+        val startPaused = secondActivity.shouldOpenPaused(42L)
+        assertTrue("reopened paused session must open natively paused", startPaused)
+        player.open(202L, startPaused = startPaused)
+        secondActivity.onStreamOpened(202L, sessionId = 42L, openedPaused = startPaused)
+
         assertTrue("recreated Activity must preserve userPaused", secondActivity.userPaused)
         assertTrue("recreated stream output must be active", player.isOutputActive(202L))
+        assertFalse("recreated paused stream must not be playing", player.isActuallyPlaying(202L))
         assertFalse(
-            "paused retained session must stay paused after Activity recreation",
-            player.isActuallyPlaying(202L),
+            "recreated paused stream must NEVER have autoplayed before pause applied",
+            player.wasEverPlaying(202L),
         )
 
         // Pressing Play on the recreated Activity resumes playback.
@@ -186,34 +203,116 @@ class TvPlayerLifecycleTest {
     }
 
     @Test
-    fun activityRecreationStartsPlayingWhenRetainedSessionWasPlayingOrDifferentSessionOpens() {
+    fun laterRemotePlayWhileStoppedBeatsOlderSavedPauseAcrossRecreation() {
         val player = FakeNativePlayer()
+        var appIntent: TvSessionPauseIntent? = null
+        val firstActivity = TvPlayerLifecycle(player, onIntentUpdated = { appIntent = it })
 
-        // Case 1: session 42 was playing before recreation -> resumes playing.
-        val playingActivity = TvPlayerLifecycle(player)
-        player.open(101L)
-        playingActivity.onStreamOpened(101L, sessionId = 42L)
-        playingActivity.onActivityStop()
-        val savedPlaying = playingActivity.onActivityDestroy(preservePause = true)
-        assertEquals(0L, savedPlaying)
-        playingActivity.onStreamClosing(preservePauseForRecreation = true)
+        // 1. User pauses session 42, TV stops, Android snapshots savedInstanceState (paused=true, seq=N).
+        player.open(101L, startPaused = false)
+        firstActivity.onStreamOpened(101L, sessionId = 42L, openedPaused = false)
+        firstActivity.onUserPause()
+        firstActivity.onActivityStop()
+        val olderSavedPause = firstActivity.intentForSaveInstanceState()
+        assertEquals(true, olderSavedPause?.paused)
+
+        // 2. While stopped (AFTER onSaveInstanceState), a remote Play command arrives (paused=false, seq=N+1).
+        firstActivity.onUserPlay()
+        val newerAppPlay = appIntent
+        assertEquals(false, newerAppPlay?.paused)
+        assertTrue(
+            "newer remote Play must have strictly higher sequence than older saved Pause",
+            (newerAppPlay?.sequence ?: 0L) > (olderSavedPause?.sequence ?: 0L),
+        )
+        assertFalse("remote Play while stopped must stay suspended until foreground", player.isActuallyPlaying(101L))
+
+        // 3. Activity destroys and recreates with stale savedInstanceState vs newer process-wide appIntent.
+        firstActivity.onActivityDestroy(preserveIntent = true)
+        firstActivity.onStreamClosing(preserveIntentForRecreation = true)
         player.close(101L)
 
-        val recreatedPlaying = TvPlayerLifecycle(player)
-        recreatedPlaying.restoreRetainedPausedSession(savedPlaying)
-        player.open(202L)
-        val startedPaused1 = recreatedPlaying.onStreamOpened(202L, sessionId = 42L)
-        assertFalse(startedPaused1)
+        val secondActivity = TvPlayerLifecycle(player, onIntentUpdated = { appIntent = it })
+        secondActivity.restoreRetainedIntent(savedIntent = olderSavedPause, appIntent = appIntent)
+
+        val startPaused = secondActivity.shouldOpenPaused(42L)
+        assertFalse("newer remote Play must beat older saved Pause", startPaused)
+        player.open(202L, startPaused = startPaused)
+        secondActivity.onStreamOpened(202L, sessionId = 42L, openedPaused = startPaused)
+        assertFalse(secondActivity.userPaused)
+        assertTrue("recreated session must start playing when remote Play was latest", player.isActuallyPlaying(202L))
+    }
+
+    @Test
+    fun laterRemotePauseWhileStoppedBeatsOlderSavedPlayAcrossRecreation() {
+        val player = FakeNativePlayer()
+        var appIntent: TvSessionPauseIntent? = null
+        val firstActivity = TvPlayerLifecycle(player, onIntentUpdated = { appIntent = it })
+
+        // 1. Session 42 is playing, TV stops, Android snapshots savedInstanceState (paused=false, seq=N).
+        player.open(101L, startPaused = false)
+        firstActivity.onStreamOpened(101L, sessionId = 42L, openedPaused = false)
+        firstActivity.onActivityStop()
+        val olderSavedPlay = firstActivity.intentForSaveInstanceState()
+        assertEquals(false, olderSavedPlay?.paused)
+
+        // 2. While stopped, a remote Pause command arrives (paused=true, seq=N+1).
+        firstActivity.onUserPause()
+        val newerAppPause = appIntent
+        assertEquals(true, newerAppPause?.paused)
+        assertTrue((newerAppPause?.sequence ?: 0L) > (olderSavedPlay?.sequence ?: 0L))
+
+        // 3. Activity recreates -> newer remote Pause wins and stream opens natively paused.
+        firstActivity.onActivityDestroy(preserveIntent = true)
+        firstActivity.onStreamClosing(preserveIntentForRecreation = true)
+        player.close(101L)
+
+        val secondActivity = TvPlayerLifecycle(player, onIntentUpdated = { appIntent = it })
+        secondActivity.restoreRetainedIntent(savedIntent = olderSavedPlay, appIntent = appIntent)
+
+        val startPaused = secondActivity.shouldOpenPaused(42L)
+        assertTrue("newer remote Pause must beat older saved Play", startPaused)
+        player.open(202L, startPaused = startPaused)
+        secondActivity.onStreamOpened(202L, sessionId = 42L, openedPaused = startPaused)
+        assertTrue(secondActivity.userPaused)
+        assertFalse(player.wasEverPlaying(202L))
+        assertFalse(player.isActuallyPlaying(202L))
+    }
+
+    @Test
+    fun activityRecreationStartsPlayingWhenRetainedSessionWasPlayingOrDifferentSessionOpens() {
+        val player = FakeNativePlayer()
+        var appIntent: TvSessionPauseIntent? = null
+
+        // Case 1: session 42 was playing before recreation -> resumes playing.
+        val playingActivity = TvPlayerLifecycle(player, onIntentUpdated = { appIntent = it })
+        player.open(101L, startPaused = false)
+        playingActivity.onStreamOpened(101L, sessionId = 42L, openedPaused = false)
+        playingActivity.onActivityStop()
+        val savedPlaying = playingActivity.intentForSaveInstanceState()
+        playingActivity.onActivityDestroy(preserveIntent = true)
+        playingActivity.onStreamClosing(preserveIntentForRecreation = true)
+        player.close(101L)
+
+        val recreatedPlaying = TvPlayerLifecycle(player, onIntentUpdated = { appIntent = it })
+        recreatedPlaying.restoreRetainedIntent(savedIntent = savedPlaying, appIntent = appIntent)
+        val startPaused1 = recreatedPlaying.shouldOpenPaused(42L)
+        assertFalse(startPaused1)
+        player.open(202L, startPaused = startPaused1)
+        recreatedPlaying.onStreamOpened(202L, sessionId = 42L, openedPaused = startPaused1)
         assertTrue("playing session resumes playing after recreation", player.isActuallyPlaying(202L))
-        recreatedPlaying.onStreamClosing(preservePauseForRecreation = false)
+        recreatedPlaying.onStreamClosing(preserveIntentForRecreation = false, clearRetainedIntent = true)
         player.close(202L)
 
         // Case 2: paused session 42 was saved, but a different fresh session 99 opens -> starts playing.
-        val recreatedNewStream = TvPlayerLifecycle(player)
-        recreatedNewStream.restoreRetainedPausedSession(42L)
-        player.open(303L)
-        val startedPaused2 = recreatedNewStream.onStreamOpened(303L, sessionId = 99L)
-        assertFalse(startedPaused2)
+        val recreatedNewStream = TvPlayerLifecycle(player, onIntentUpdated = { appIntent = it })
+        recreatedNewStream.restoreRetainedIntent(
+            savedIntent = TvSessionPauseIntent(sessionId = 42L, paused = true, sequence = TvPlayerLifecycle.nextIntentSequence()),
+            appIntent = null,
+        )
+        val startPaused2 = recreatedNewStream.shouldOpenPaused(99L)
+        assertFalse(startPaused2)
+        player.open(303L, startPaused = startPaused2)
+        recreatedNewStream.onStreamOpened(303L, sessionId = 99L, openedPaused = startPaused2)
         assertTrue("different fresh session must start playing", player.isActuallyPlaying(303L))
     }
 

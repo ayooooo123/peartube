@@ -30,7 +30,7 @@ class ReceiverApp : Application() {
         private set
     lateinit var remoteServer: TvRemoteServer
         private set
-    @Volatile var retainedPausedSessionId: Long = 0L
+    @Volatile internal var latestPlaybackIntent: TvSessionPauseIntent? = null
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var multicastLock: WifiManager.MulticastLock? = null
     private var highPerfWifiLock: WifiManager.WifiLock? = null

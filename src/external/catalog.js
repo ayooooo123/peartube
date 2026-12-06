@@ -355,8 +355,12 @@ export function createCatalogService({
           continue
         }
         // Cinemeta answers a title it does not know with 200 and {}, { meta: null } or a meta without a name: a miss.
-        // Anything else that is not a usable meta (an error envelope, a meta that is not an object, or one without a
-        // valid IMDb id) is a malformed reply, so it counts as a failure.
+        // Anything else that is not a usable meta (an error envelope, with or without a meta, a meta that is not an
+        // object, or one without a valid IMDb id) is a malformed reply, so it counts as a failure.
+        if (d.error != null) {
+          failure = 'error reply: ' + JSON.stringify(d.error).slice(0, 120)
+          continue
+        }
         if (!('meta' in d)) {
           if (Object.keys(d).length) failure = 'malformed reply: ' + JSON.stringify(d).slice(0, 120)
           continue

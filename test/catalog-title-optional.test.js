@@ -37,7 +37,8 @@ test('GET /v1/catalog/title: 204 for an unknown title with optional=1, 502 when 
       tt0000221: { meta: 'The Matrix' },
       tt0000222: { meta: [{ name: 'The Matrix' }] },
       tt0000223: { meta: { id: 'not-an-imdb-id', name: 'The Matrix' } },
-      tt0000224: [{ meta: { id: 'tt0000224', name: 'The Matrix' } }]
+      tt0000224: [{ meta: { id: 'tt0000224', name: 'The Matrix' } }],
+      tt0000225: { error: 'upstream timeout', meta: null }
     }
     const id = Object.keys(replies).find((key) => req.url.includes(key))
     if (id) {
@@ -84,7 +85,7 @@ test('GET /v1/catalog/title: 204 for an unknown title with optional=1, 502 when 
     const miss = await fetch(base + id + '?optional=1')
     assert.equal(miss.status, 204, id + ' is a miss')
   }
-  for (const id of ['tt0000220', 'tt0000221', 'tt0000222', 'tt0000223', 'tt0000224']) {
+  for (const id of ['tt0000220', 'tt0000221', 'tt0000222', 'tt0000223', 'tt0000224', 'tt0000225']) {
     const malformed = await fetch(base + id + '?optional=1')
     assert.equal(malformed.status, 502, id + ' is malformed')
     assert.match((await malformed.json()).error, /Title metadata source failed/)

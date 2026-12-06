@@ -1,5 +1,13 @@
 import b4a from 'b4a'
 import { canonicalMetaId } from './meta-wire.js'
+import {
+  emptySegmentsResponse,
+  fetchIntroDbSegments,
+  formatSegmentsResponse,
+  hasSegmentsData,
+  parseSegmentsRequest,
+  segmentsCacheKey
+} from './meta-segments.js'
 
 const HEX64_LOWER = /^[0-9a-f]{64}$/
 const IMDB_TT = /^tt\d{5,10}$/
@@ -139,6 +147,13 @@ export function isClearnetMetaBlocked(state) {
   if (state?.node?.privateRouting) return true
   if (state?.node?.meta?.isP2pOnly) return Boolean(state.node.meta.isP2pOnly())
   return Boolean(state?.p2pOnlyMetadata?.())
+}
+
+// Segment lookups obey p2pOnlyMetadata exclusively; privateRouting only governs P2P video block sharing.
+export function isP2pOnlyMetadata(state) {
+  if (state?.node?.meta?.isP2pOnly) return Boolean(state.node.meta.isP2pOnly())
+  if (typeof state?.p2pOnlyMetadata === 'function') return Boolean(state.p2pOnlyMetadata())
+  return Boolean(state?.settings?.get?.('p2pOnlyMetadata'))
 }
 
 export async function handleArtRequest(req, res, url, state, cors) {
@@ -420,6 +435,51 @@ export async function getMetaListSerialized(meta, rawKind, rawSlug) {
   }
 }
 
+export async function getMetaSegmentsSerialized(
+  state,
+  params = {},
+  { fetchSegments = fetchIntroDbSegments } = {}
+) {
+  const req = parseSegmentsRequest(params)
+  const key = segmentsCacheKey(req)
+  const meta = state?.node?.meta
+
+  const localHit = meta?.getLocalSegments ? await meta.getLocalSegments(key) : null
+  if (localHit) {
+    const source = hasSegmentsData(localHit) ? 'p2p' : 'none'
+    return formatSegmentsResponse(localHit, req, source)
+  }
+
+  const peerHit = meta?.getSegments ? await meta.getSegments(key) : null
+  if (peerHit && hasSegmentsData(peerHit)) {
+    return formatSegmentsResponse(peerHit, req, 'p2p')
+  }
+
+  if (isP2pOnlyMetadata(state)) {
+    return emptySegmentsResponse(req, 'none')
+  }
+
+  const upstream = await fetchSegments(req, state?.introDbOpts || {})
+  if (upstream.found) {
+    if (meta?.putSegments) {
+      try {
+        meta.putSegments(upstream.record)
+      } catch (err) {
+        void err
+      }
+    }
+    return formatSegmentsResponse(upstream.record, req, 'introdb')
+  }
+  if (upstream.cacheNegative && meta?.putSegments) {
+    try {
+      meta.putSegments(upstream.record)
+    } catch (err) {
+      void err
+    }
+  }
+  return emptySegmentsResponse(req, 'none')
+}
+
 export async function handleMetaApiRoute(req, url, state, { body, requireNode, srv }) {
   const path = url.pathname
   if (!path.startsWith('/v1/meta/')) return undefined
@@ -446,6 +506,14 @@ export async function handleMetaApiRoute(req, url, state, { body, requireNode, s
       kind: url.searchParams.get('kind') || '',
       q: url.searchParams.get('q') || '',
       limit: url.searchParams.get('limit')
+    })
+  }
+  if (req.method === 'GET' && path === '/v1/meta/segments') {
+    return getMetaSegmentsSerialized(state, {
+      imdbId: url.searchParams.get('imdbId') || url.searchParams.get('imdb_id') || '',
+      season: url.searchParams.get('season'),
+      episode: url.searchParams.get('episode'),
+      isMovie: url.searchParams.get('isMovie') ?? url.searchParams.get('is_movie')
     })
   }
   const cardMatch = req.method === 'GET' && path.match(META_CARD_PATH)

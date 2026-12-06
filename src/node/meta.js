@@ -36,6 +36,7 @@ import { cacheLocalMeta } from './meta-cache.js'
 import { createMetaCaches } from './meta-tombstones.js'
 import { createShardManager } from './meta-shards.js'
 import { createMetaPeerMesh } from '../meta-peer.js'
+import { createMetaSegmentsStore } from '../meta-segments.js'
 
 export { makeMetaApply } from './meta-helpers.js'
 
@@ -49,18 +50,11 @@ export async function createMeta(ctx) {
   const maxOpenShards = isWorklet ? 4 : 16
   let p2pOnly = Boolean(ctx.opts.p2pOnlyMetadata)
   let globalSeedFull = Boolean(ctx.opts.seedFullMetadata)
-  const {
-    artCache,
-    cardCache,
-    detailCache,
-    applyLimits: applyCacheLimits,
-    limits: cacheLimits,
-    removedMeta,
-    createApplyHooks
-  } = createMetaCaches(ctx, () => globalSeedFull)
+  const caches = createMetaCaches(ctx, () => globalSeedFull)
+  const { artCache, cardCache, detailCache, segmentsCache, removedMeta } = caches
   const sources = new Map() // metaKeyHex -> SourceState
   let peerMesh = null
-  const metaApplyHooks = createApplyHooks(() => peerMesh)
+  const metaApplyHooks = caches.createApplyHooks(() => peerMesh)
 
   function sourceView(src) {
     return {
@@ -381,6 +375,7 @@ export async function createMeta(ctx) {
 
   const localGetCard = (id, opts) => localGetRecord('card', id, decodeCard, cardCache, opts)
   const localGetDetail = (id, opts) => localGetRecord('detail', id, decodeDetail, detailCache, opts)
+  const segStore = createMetaSegmentsStore(segmentsCache, () => peerMesh)
 
   peerMesh = createMetaPeerMesh({
     peerConnections: () => ctx.net.peerConns,
@@ -389,7 +384,9 @@ export async function createMeta(ctx) {
     localGetCard,
     localGetDetail,
     localGetArt,
-    artCache
+    localGetSegments: segStore.getLocalSegments,
+    artCache,
+    segmentsCache
   })
 
   function cacheLocal(input) {
@@ -504,6 +501,7 @@ export async function createMeta(ctx) {
     getCard,
     getDetail,
     getArt,
+    ...segStore,
     getLocalCard,
     getLocalDetail,
     getLocalArt,
@@ -511,13 +509,13 @@ export async function createMeta(ctx) {
     listCards,
     searchIndex,
     peerStats: () => peerMesh.stats(),
-    cacheLimits,
+    cacheLimits: caches.limits,
     isP2pOnly: () => p2pOnly,
     setP2pOnly: (on) => (p2pOnly = Boolean(on)),
     isSeedFull: () => globalSeedFull,
     setSeedFull: (on) => {
       globalSeedFull = Boolean(on)
-      applyCacheLimits()
+      caches.applyLimits()
       for (const src of sources.values()) {
         if (src.seedFull || globalSeedFull) {
           seedMetaSource(ctx, src, globalSeedFull).catch(swallow)

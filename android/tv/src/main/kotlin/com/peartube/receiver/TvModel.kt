@@ -42,6 +42,7 @@ import com.peartube.app.PlaybackFailureKind
 import com.peartube.app.Settings
 import com.peartube.app.SourceSpec
 import com.peartube.app.Status
+import com.peartube.app.MediaSegments
 import com.peartube.app.StreamRecoveryAction
 import com.peartube.app.TrackRow
 import com.peartube.app.VaultStatus
@@ -54,6 +55,7 @@ import com.peartube.shared.IpcByteSource
 import com.peartube.shared.isP2PMediaTarget
 import com.peartube.app.browseCatalog
 import com.peartube.app.buildRelatedDiscoverQueueItems
+import com.peartube.app.fetchSegments
 import com.peartube.app.findIn
 import com.peartube.app.getCatalogTitle
 import com.peartube.app.getSimilarCatalog
@@ -1704,6 +1706,9 @@ class TvModel(
     private val _videoQueue = MutableStateFlow(TvVideoQueueState())
     val videoQueue: StateFlow<TvVideoQueueState> = _videoQueue.asStateFlow()
 
+    private val _activePlaybackSegments = MutableStateFlow<MediaSegments?>(null)
+    val activePlaybackSegments: StateFlow<MediaSegments?> = _activePlaybackSegments.asStateFlow()
+
     private val _musicState = MutableStateFlow(TvMusicPlayerState())
     val musicState: StateFlow<TvMusicPlayerState> = _musicState.asStateFlow()
 
@@ -1746,6 +1751,7 @@ class TvModel(
     private var externalSourcesJob: Job? = null
     private var prewarmJob: Job? = null
     private var seriesQueuePopulateJob: Job? = null
+    private var segmentsFetchJob: Job? = null
     private var lastPrewarmedKey: String? = null
     private val watchedDiscoverUrls = LinkedHashSet<String>()
     private var musicHandle: Long = 0L
@@ -2776,6 +2782,7 @@ class TvModel(
             entry = synthEntry,
             external = session,
         )
+        clearActivePlaybackSegments()
         syncStreamingFlag()
     }
 
@@ -3830,6 +3837,49 @@ class TvModel(
         }
     }
 
+    private fun clearActivePlaybackSegments() {
+        segmentsFetchJob?.cancel()
+        segmentsFetchJob = null
+        _activePlaybackSegments.value = null
+    }
+
+    private fun loadSegmentsForActivePlayback(playback: TvActivePlayback?) {
+        clearActivePlaybackSegments()
+        if (playback == null || playback.kind == TvPlaybackKind.Cast) return
+        val ext = playback.external
+        if (ext != null && ext.isDiscoverVideo) return
+        val entry = playback.entry
+        val imdb = listOf(
+            ext?.imdbId.orEmpty(),
+            ext?.id.orEmpty(),
+            entry?.id.orEmpty(),
+        ).firstNotNullOfOrNull { raw ->
+            TvRecentWatchLogic.normalizeImdbId(raw).takeIf { it.startsWith("tt", ignoreCase = true) && it.length > 2 }
+        }.orEmpty()
+        if (imdb.isEmpty()) return
+        val parsedSe = TvStateLogic.parseSeasonEpisodeFromTitle(playback.title)
+            ?: entry?.title?.let(TvStateLogic::parseSeasonEpisodeFromTitle)
+        val season = ext?.season ?: entry?.season ?: parsedSe?.first
+        val episode = ext?.episode ?: entry?.episode ?: parsedSe?.second
+        val isSeries = (season != null && episode != null) ||
+            ext?.mediaType.equals("series", ignoreCase = true) ||
+            entry?.isEpisode == true
+        val isMovie = !isSeries
+        if (!isMovie && (season == null || episode == null || season < 1 || episode < 1)) return
+        val sessionId = playback.sessionId
+        segmentsFetchJob = scope.launch {
+            val fetched = loopbackApi.fetchSegments(
+                imdbId = imdb,
+                season = if (isMovie) null else season,
+                episode = if (isMovie) null else episode,
+                isMovie = isMovie,
+            )
+            if (_activePlayback.value?.sessionId == sessionId) {
+                _activePlaybackSegments.value = fetched
+            }
+        }
+    }
+
     private fun playLibraryEntryInternal(
         entry: Entry,
         titleOverride: String? = null,
@@ -3871,7 +3921,7 @@ class TvModel(
                 watchedAtMs = System.currentTimeMillis(),
             ),
         )
-        _activePlayback.value = TvActivePlayback(
+        val localPlayback = TvActivePlayback(
             kind = TvPlaybackKind.Local,
             title = displayTitle,
             streamUrl = entry.streamUrl,
@@ -3880,6 +3930,8 @@ class TvModel(
             entry = entry,
             external = null,
         )
+        _activePlayback.value = localPlayback
+        loadSegmentsForActivePlayback(localPlayback)
         syncStreamingFlag()
         val parsedSe = if (entry.season != null && entry.episode != null) {
             entry.season to entry.episode
@@ -4211,6 +4263,7 @@ class TvModel(
             external = null,
             castCommandSeq = cmd.seq,
         )
+        clearActivePlaybackSegments()
         syncStreamingFlag()
     }
 
@@ -4246,6 +4299,7 @@ class TvModel(
 
     fun clearActivePlayback() {
         cancelPlaybackRecovery()
+        clearActivePlaybackSegments()
         seriesQueuePopulateJob?.cancel()
         seriesQueuePopulateJob = null
         localRetryAttempt = 0
@@ -4500,10 +4554,26 @@ class TvModel(
         if (result.isPearTube) {
             val ptEntry = result.entry
             if (ptEntry != null && ptEntry.streamUrl.isNotBlank()) {
-                if (fromQueue) {
-                    playLibraryEntryInternal(ptEntry, fallbackTitle, resumeIfPartial = resumeIfPartial)
+                val parsedPtSe = if (season != null && episode != null) {
+                    season to episode
                 } else {
-                    playLibraryEntry(ptEntry, fallbackTitle)
+                    TvStateLogic.parseSeasonEpisodeFromTitle(fallbackTitle)
+                        ?: TvStateLogic.parseSeasonEpisodeFromTitle(ptEntry.title)
+                        ?: TvStateLogic.parseSeasonEpisodeFromTitle(result.filename)
+                }
+                val effPtSeason = ptEntry.season ?: parsedPtSe?.first ?: season
+                val effPtEpisode = ptEntry.episode ?: parsedPtSe?.second ?: episode
+                val enrichedEntry = ptEntry.copy(
+                    season = effPtSeason,
+                    episode = effPtEpisode,
+                    baseTitle = ptEntry.baseTitle.ifBlank {
+                        TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { ptEntry.title })
+                    },
+                )
+                if (fromQueue) {
+                    playLibraryEntryInternal(enrichedEntry, fallbackTitle, resumeIfPartial = resumeIfPartial)
+                } else {
+                    playLibraryEntry(enrichedEntry, fallbackTitle)
                 }
                 return
             }
@@ -4628,7 +4698,7 @@ class TvModel(
                 ),
             )
         }
-        _activePlayback.value = TvActivePlayback(
+        val externalPlayback = TvActivePlayback(
             kind = TvPlaybackKind.External,
             title = cleanTitle,
             streamUrl = streamUrl,
@@ -4637,6 +4707,10 @@ class TvModel(
             entry = synthEntry,
             external = session,
         )
+        _activePlayback.value = externalPlayback
+        if (!isRecovery) {
+            loadSegmentsForActivePlayback(externalPlayback)
+        }
         syncStreamingFlag()
         if (!isRecovery && effSeason != null && effEpisode != null) {
             val baseShowTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { cleanTitle })

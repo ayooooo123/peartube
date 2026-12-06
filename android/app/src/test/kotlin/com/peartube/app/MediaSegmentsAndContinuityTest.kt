@@ -1,0 +1,224 @@
+package com.peartube.app
+
+import com.peartube.app.player.Chapter
+import com.peartube.shared.mapLoopbackRouteToHrpc
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MediaSegmentsAndContinuityTest {
+
+    @Test
+    fun parsesNormalizedSegmentsJsonAndRejectsInvalidSpans() {
+        val raw = JSONObject(
+            """
+            {
+              "imdbId": "TT0903747",
+              "season": 1,
+              "episode": 2,
+              "isMovie": false,
+              "source": "introdb",
+              "intro": { "startMs": 135000, "endMs": 215000 },
+              "recap": { "startMs": 5000, "endMs": 5000 },
+              "outro": { "startMs": 2500000, "endMs": 2680000 },
+              "postCredits": { "startMs": -10, "endMs": 2690000 },
+              "noIntro": false,
+              "noRecap": true,
+              "noOutro": false
+            }
+            """.trimIndent(),
+        )
+        val parsed = MediaSegments.fromJson(raw)
+        assertEquals("tt0903747", parsed.imdbId)
+        assertEquals(1, parsed.season)
+        assertEquals(2, parsed.episode)
+        assertFalse(parsed.isMovie)
+        assertEquals("introdb", parsed.source)
+        assertEquals(MediaSegmentSpan(135_000L, 215_000L), parsed.intro)
+        assertNull(parsed.recap)
+        assertEquals(MediaSegmentSpan(2_500_000L, 2_680_000L), parsed.outro)
+        assertNull(parsed.postCredits)
+        assertFalse(parsed.noIntro)
+        assertTrue(parsed.noRecap)
+        assertFalse(parsed.noOutro)
+        assertTrue(parsed.hasAnySegmentOrFlag)
+    }
+
+    @Test
+    fun mapsSegmentsRouteToHrpcAndEnforcesBoundedTimeout() {
+        val mapped = mapLoopbackRouteToHrpc(
+            method = "GET",
+            rawPath = "/v1/meta/segments?imdbId=tt0903747&season=1&episode=3",
+        )
+        assertNotNull(mapped)
+        assertEquals("meta.segments", mapped?.first)
+        assertEquals("tt0903747", mapped?.second?.optString("imdbId"))
+        assertEquals("1", mapped?.second?.optString("season"))
+        assertEquals("3", mapped?.second?.optString("episode"))
+        assertTrue(LoopbackApi.shouldEnforceHrpcReadTimeout("meta.segments"))
+    }
+
+    @Test
+    fun introDbSegmentsTakePrecedenceOverChaptersAndSuppressColdOpenFallback() {
+        val dur = 45L * 60_000L
+        val segments = MediaSegments(
+            imdbId = "tt0903747",
+            season = 1,
+            episode = 1,
+            source = "introdb",
+            intro = MediaSegmentSpan(startMs = 180_000L, endMs = 240_000L),
+            recap = MediaSegmentSpan(startMs = 0L, endMs = 30_000L),
+        )
+
+        // Recap fires inside verified recap span
+        val recap = detectSkipIntroPrompt(10_000L, dur, emptyList(), isEpisode = true, segments = segments)
+        assertEquals(SkipPromptKind.Recap, recap?.kind)
+        assertEquals(30_000L, recap?.targetMs)
+
+        // During cold open (50s, before 180s intro): NO bogus 0..95s fallback should appear!
+        assertNull(detectSkipIntroPrompt(50_000L, dur, emptyList(), isEpisode = true, segments = segments))
+
+        // Inside verified intro span (even past 95s cold open!)
+        val intro = detectSkipIntroPrompt(185_000L, dur, emptyList(), isEpisode = true, segments = segments)
+        assertEquals(SkipPromptKind.Intro, intro?.kind)
+        assertEquals("Skip Intro", intro?.label)
+        assertEquals(240_000L, intro?.targetMs)
+        assertEquals("segment:intro:180000:240000", intro?.key)
+
+        // Confirmed noIntro suppresses bogus timer and chapter fallbacks
+        val noIntroSegs = MediaSegments(imdbId = "tt0903747", season = 1, episode = 2, noIntro = true)
+        val introChapters = listOf(Chapter(title = "Main Titles", startMs = 10_000L, endMs = 70_000L))
+        assertNull(detectSkipIntroPrompt(20_000L, dur, introChapters, isEpisode = true, segments = noIntroSegs))
+    }
+
+    @Test
+    fun recapChapterDoesNotSuppressIntroFallbackAndBroadenedRegexMatchesCommonTitles() {
+        val dur = 45L * 60_000L
+        val recapOnly = listOf(
+            Chapter(title = "Previously On", startMs = 0L, endMs = 30_000L),
+            Chapter(title = "Act One", startMs = 30_000L, endMs = dur),
+        )
+        // Inside recap -> Skip Recap
+        val recap = detectSkipIntroPrompt(10_000L, dur, recapOnly, isEpisode = true)
+        assertEquals(SkipPromptKind.Recap, recap?.kind)
+        // Right after recap ends (40s < 95s) -> fallback Skip Intro MUST still show
+        val afterRecap = detectSkipIntroPrompt(40_000L, dur, recapOnly, isEpisode = true)
+        assertNotNull(afterRecap)
+        assertEquals(SkipPromptKind.Intro, afterRecap?.kind)
+        assertEquals("fallback:intro", afterRecap?.key)
+
+        // Broadened INTRO_CHAPTER_REGEX matches Main Titles, Show Open, Titles, and 5s title cards
+        for (title in listOf("Main Titles", "Main Title", "Titles", "Show Open", "Opening Titles", "Opening Theme")) {
+            val chaps = listOf(
+                Chapter(title = "Cold Open", startMs = 0L, endMs = 120_000L),
+                Chapter(title = title, startMs = 120_000L, endMs = 125_000L), // 5s title card (>= 4s min)
+                Chapter(title = "Main", startMs = 125_000L, endMs = dur),
+            )
+            val hit = detectSkipIntroPrompt(121_000L, dur, chaps, isEpisode = true)
+            assertNotNull("Expected intro match for chapter title '$title'", hit)
+            assertEquals(SkipPromptKind.Intro, hit?.kind)
+            assertEquals(125_000L, hit?.targetMs)
+        }
+    }
+
+    @Test
+    fun creditsDetectionHonorsIntroDbOutroNoOutroWidenedWindowAndLatePreviewChapter() {
+        val dur = 50L * 60_000L // 50 min episode (10% = 300s -> capped at 240s = 4 min)
+
+        // 1. Verified IntroDB outro triggers at exact startMs and does not trigger before it
+        val segsWithOutro = MediaSegments(
+            imdbId = "tt0903747",
+            season = 1,
+            episode = 1,
+            source = "introdb",
+            outro = MediaSegmentSpan(startMs = dur - 150_000L, endMs = dur),
+        )
+        assertNull(
+            detectSkipCreditsOrNextPrompt(
+                positionMs = dur - 180_000L,
+                durationMs = dur,
+                chapters = emptyList(),
+                isEpisode = true,
+                isExternalVideo = false,
+                hasNext = true,
+                nextTitle = "Show · S01E02",
+                segments = segsWithOutro,
+            ),
+        )
+        val segPrompt = detectSkipCreditsOrNextPrompt(
+            positionMs = dur - 140_000L,
+            durationMs = dur,
+            chapters = emptyList(),
+            isEpisode = true,
+            isExternalVideo = false,
+            hasNext = true,
+            nextTitle = "Show · S01E02",
+            segments = segsWithOutro,
+        )
+        assertNotNull(segPrompt)
+        assertEquals(SkipPromptKind.CreditsNextEpisode, segPrompt?.kind)
+        assertTrue(segPrompt?.actionIsNext == true)
+        assertEquals("segment:outro:${dur - 150_000L}", segPrompt?.key)
+
+        // 2. Confirmed noOutro suppresses fallback credits prompt
+        val segsNoOutro = MediaSegments(imdbId = "tt0903747", season = 1, episode = 1, noOutro = true)
+        assertNull(
+            detectSkipCreditsOrNextPrompt(
+                positionMs = dur - 30_000L,
+                durationMs = dur,
+                chapters = emptyList(),
+                isEpisode = true,
+                isExternalVideo = false,
+                hasNext = true,
+                nextTitle = "Show · S01E02",
+                segments = segsNoOutro,
+            ),
+        )
+
+        // 3. Widened fallback window for 50-min chapterless episode: capped at 240s (4 min)
+        assertNull(
+            detectSkipCreditsOrNextPrompt(
+                positionMs = dur - 260_000L,
+                durationMs = dur,
+                chapters = emptyList(),
+                isEpisode = true,
+                isExternalVideo = false,
+                hasNext = true,
+                nextTitle = "Show · S01E02",
+            ),
+        )
+        val widened = detectSkipCreditsOrNextPrompt(
+            positionMs = dur - 200_000L,
+            durationMs = dur,
+            chapters = emptyList(),
+            isEpisode = true,
+            isExternalVideo = false,
+            hasNext = true,
+            nextTitle = "Show · S01E02",
+        )
+        assertNotNull(widened)
+        assertEquals(SkipPromptKind.CreditsNextEpisode, widened?.kind)
+        assertEquals("fallback:next-episode", widened?.key)
+
+        // 4. Very late Preview chapter (last 15s) does NOT suppress widened credits fallback at -120s
+        val latePreviewChaps = listOf(
+            Chapter(title = "Main", startMs = 0L, endMs = dur - 15_000L),
+            Chapter(title = "Next Episode Preview", startMs = dur - 15_000L, endMs = dur),
+        )
+        val beforeLatePreview = detectSkipCreditsOrNextPrompt(
+            positionMs = dur - 120_000L,
+            durationMs = dur,
+            chapters = latePreviewChaps,
+            isEpisode = true,
+            isExternalVideo = false,
+            hasNext = true,
+            nextTitle = "Show · S01E02",
+        )
+        assertNotNull(beforeLatePreview)
+        assertEquals("fallback:next-episode", beforeLatePreview?.key)
+    }
+}

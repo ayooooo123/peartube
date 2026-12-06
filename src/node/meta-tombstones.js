@@ -1,7 +1,12 @@
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { HEX64 } from '../protocol.js'
-import { createArtDiskCache, createCardDiskCache, createDetailDiskCache } from './meta-cache.js'
+import {
+  createArtDiskCache,
+  createCardDiskCache,
+  createDetailDiskCache,
+  createSegmentsDiskCache
+} from './meta-cache.js'
 
 const DEFAULT_TOMBSTONE_MAX = 5000
 
@@ -148,6 +153,10 @@ export function createMetaCaches(ctx, isSeedFull) {
   const seedDetailMax = isWorklet ? 5_000 : 20_000
   const baseDetailBytes = isWorklet ? 32 * 1024 * 1024 : 128 * 1024 * 1024
   const seedDetailBytes = isWorklet ? 128 * 1024 * 1024 : 512 * 1024 * 1024
+  const baseSegmentsMax = isWorklet ? 2000 : 8000
+  const seedSegmentsMax = isWorklet ? 10_000 : 32_000
+  const baseSegmentsBytes = isWorklet ? 4 * 1024 * 1024 : 16 * 1024 * 1024
+  const seedSegmentsBytes = isWorklet ? 16 * 1024 * 1024 : 64 * 1024 * 1024
 
   const desiredArtMax = () => {
     if (explicitArtMax > 0) return Math.max(1024, explicitArtMax)
@@ -165,6 +174,8 @@ export function createMetaCaches(ctx, isSeedFull) {
     if (explicitDetailBytes > 0) return Math.max(512, Math.floor(explicitDetailBytes))
     return isSeedFull() ? seedDetailBytes : baseDetailBytes
   }
+  const desiredSegmentsMax = () => (isSeedFull() ? seedSegmentsMax : baseSegmentsMax)
+  const desiredSegmentsBytes = () => (isSeedFull() ? seedSegmentsBytes : baseSegmentsBytes)
 
   const artCache = createArtDiskCache(join(ctx.opts.storage, 'art-cache'), desiredArtMax())
   const cardCache = createCardDiskCache(join(ctx.opts.storage, 'meta-card-cache'), desiredCardMax())
@@ -172,6 +183,11 @@ export function createMetaCaches(ctx, isSeedFull) {
     join(ctx.opts.storage, 'meta-detail-cache'),
     desiredDetailMax(),
     desiredDetailBytes()
+  )
+  const segmentsCache = createSegmentsDiskCache(
+    join(ctx.opts.storage, 'meta-segments-cache'),
+    desiredSegmentsMax(),
+    desiredSegmentsBytes()
   )
   const removedMeta = createTombstoneStore(
     join(ctx.opts.storage, 'meta-tombstones.json'),
@@ -183,6 +199,8 @@ export function createMetaCaches(ctx, isSeedFull) {
     cardCache.setMaxEntries(desiredCardMax())
     detailCache.setMaxEntries(desiredDetailMax())
     detailCache.setMaxBytes(desiredDetailBytes())
+    segmentsCache.setMaxEntries(desiredSegmentsMax())
+    segmentsCache.setMaxBytes(desiredSegmentsBytes())
   }
 
   function limits() {
@@ -190,7 +208,9 @@ export function createMetaCaches(ctx, isSeedFull) {
       artMaxBytes: artCache.getMaxBytes(),
       cardMaxEntries: cardCache.getMaxEntries(),
       detailMaxEntries: detailCache.getMaxEntries(),
-      detailMaxBytes: detailCache.getMaxBytes()
+      detailMaxBytes: detailCache.getMaxBytes(),
+      segmentsMaxEntries: segmentsCache.getMaxEntries(),
+      segmentsMaxBytes: segmentsCache.getMaxBytes()
     }
   }
 
@@ -209,5 +229,14 @@ export function createMetaCaches(ctx, isSeedFull) {
     }
   }
 
-  return { artCache, cardCache, detailCache, applyLimits, limits, removedMeta, createApplyHooks }
+  return {
+    artCache,
+    cardCache,
+    detailCache,
+    segmentsCache,
+    applyLimits,
+    limits,
+    removedMeta,
+    createApplyHooks
+  }
 }

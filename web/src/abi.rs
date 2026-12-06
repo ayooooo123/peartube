@@ -276,17 +276,48 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             .unwrap_or((0, 0));
 
         // Container chapters in seconds. A chapter whose end equals its start has no stored end; the page
-        // infers it from the next start or the duration, the same rule as the native players.
-        let chapters_json: Vec<_> = demuxer
-            .chapters()
-            .iter()
-            .take(512)
-            .map(|c| {
-                let start = c.start.seconds();
-                let end = c.end.seconds();
-                json!({ "title": c.title, "start": start, "end": (end > start).then_some(end) })
-            })
-            .collect();
+        // infers it from the next start or the duration, the same rule as the native players. Matroska keeps
+        // its typed tree off the shared trait, so its flat `chapter:N:start_ms|end_ms|title` keys are the source.
+        let typed = demuxer.chapters();
+        let chapters_json: Vec<_> = if !typed.is_empty() {
+            typed
+                .iter()
+                .take(512)
+                .map(|c| {
+                    let start = c.start.seconds();
+                    let end = c.end.seconds();
+                    json!({ "title": c.title, "start": start, "end": (end > start).then_some(end) })
+                })
+                .collect()
+        } else {
+            let mut flat: std::collections::BTreeMap<u32, (Option<f64>, Option<f64>, Option<&str>)> =
+                std::collections::BTreeMap::new();
+            for (key, value) in demuxer.metadata() {
+                let Some(rest) = key.strip_prefix("chapter:") else { continue };
+                let Some((idx, field)) = rest.split_once(':') else { continue };
+                let Ok(idx) = idx.parse::<u32>() else { continue };
+                if flat.len() >= 512 && !flat.contains_key(&idx) {
+                    continue;
+                }
+                let slot = flat.entry(idx).or_default();
+                match field {
+                    "start_ms" => slot.0 = value.parse::<f64>().ok().map(|ms| ms / 1000.0),
+                    "end_ms" => slot.1 = value.parse::<f64>().ok().map(|ms| ms / 1000.0),
+                    "title" => slot.2 = Some(value.as_str()),
+                    _ => {}
+                }
+            }
+            flat.into_values()
+                .filter_map(|(start, end, title)| {
+                    let start = start?;
+                    Some(json!({
+                        "title": title.unwrap_or(""),
+                        "start": start,
+                        "end": end.filter(|e| *e > start),
+                    }))
+                })
+                .collect()
+        };
         let manifest = json!({
             "container": container,
             "duration": duration_secs,

@@ -231,6 +231,11 @@ test('HTTP: storyboard egress is checked against the privacy modes at request ti
   const allowed = await fetch(`${base}${sheet}`)
   assert.equal(allowed.status, 200, 'the sheet loads again once the mode is off')
   assert.equal(sheetCalls(calls), 1)
+  const again = await post({ url, storyboardOnly: true })
+  assert.ok(
+    again.storyboard.sheets.length > 0,
+    'the storyboardOnly follow-up answers once the mode is off'
+  )
 })
 
 test('IPC: storyboard egress is checked against the privacy modes at request time', async (t) => {
@@ -255,4 +260,9 @@ test('IPC: storyboard egress is checked against the privacy modes at request tim
   state.node = null
   const allowed = await commands.getArt({ kind: 'discover-thumb', id })
   assert.equal(allowed.found, true, 'the sheet loads again once private routing is off')
+  const again = await commands.dispatchControl('discover.watch', { url, storyboardOnly: true })
+  assert.ok(
+    again.storyboard.sheets.length > 0,
+    'the storyboardOnly follow-up answers once private routing is off'
+  )
 })

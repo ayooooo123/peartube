@@ -406,6 +406,7 @@ fun mapLoopbackRouteToHrpc(
         "GET" to "/v1/meta/sources" -> return "meta.sources.list" to JSONObject()
         "POST" to "/v1/meta/sources" -> return "meta.sources.add" to payload
         "GET" to "/v1/meta/search" -> return "meta.search" to parseQueryParams(queryStr)
+        "GET" to "/v1/meta/segments" -> return "meta.segments" to parseQueryParams(queryStr)
         "POST" to "/v1/meta/cache" -> return "meta.cache" to payload
         "GET" to "/v1/chromecast/devices" -> return "chromecast.devices" to JSONObject()
         "POST" to "/v1/chromecast/discover" -> return "chromecast.discover" to payload

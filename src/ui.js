@@ -9754,17 +9754,17 @@ function fillMetaCard (box) {
   const peers = Number(pm && (pm.peers ?? pm.connectedPeers)) || 0
   const peerHits = Number(pm && (pm.peerHits ?? pm.hits)) || 0
   const priv = Boolean(st.privateRouting)
-  const p2pOnly = priv || Boolean(setting('p2pOnlyMetadata') ? sval('p2pOnlyMetadata') : (ms && ms.p2pOnlyMetadata))
+  const p2pOnly = Boolean(setting('p2pOnlyMetadata') ? sval('p2pOnlyMetadata') : (ms && ms.p2pOnlyMetadata))
   const seedFull = Boolean(setting('seedFullMetadata') ? sval('seedFullMetadata') : (ms && ms.seedFullMetadata))
   const autoMirror = Boolean(sval('autoMirrorMetadata'))
   const list = (ms && ms.sources) || []
-  const p2pNote = priv ? 'Enforced by private routing' : envNote('p2pOnlyMetadata')
+  const p2pNote = envNote('p2pOnlyMetadata') || (priv ? 'Independent of private routing; enable to block clearnet metadata and IntroDB lookups' : '')
   let mirrorNote = envNote('autoMirrorMetadata')
   if (priv) mirrorNote = 'Off with private routing'
   else if (p2pOnly) mirrorNote = 'Off in P2P-only mode'
   const rows = [
     h('div', { class: 'meta', style: 'margin:8px 0 10px' }, 'Peer metadata mesh: ' + peers + ' connected peers · ' + peerHits + ' peer hits'),
-    h('div', { style: 'margin-top:8px' }, switchRow('P2P-only metadata', p2pOnly, on => saveSettings({ p2pOnlyMetadata: on }).then(() => { if (S.metaSources) S.metaSources.p2pOnlyMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { disabled: priv, note: p2pNote, fk: 'p2pOnlyMetadata' })),
+    h('div', { style: 'margin-top:8px' }, switchRow('P2P-only metadata', p2pOnly, on => saveSettings({ p2pOnlyMetadata: on }).then(() => { if (S.metaSources) S.metaSources.p2pOnlyMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { note: p2pNote, fk: 'p2pOnlyMetadata' })),
     h('div', { style: 'margin-top:8px' }, switchRow('Seed full metadata catalog', seedFull, on => saveSettings({ seedFullMetadata: on }).then(() => { if (S.metaSources) S.metaSources.seedFullMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { note: envNote('seedFullMetadata'), fk: 'seedFullMetadata' })),
     h('div', { style: 'margin-top:8px' }, switchRow('Auto-mirror library metadata', autoMirror, on => saveSettings({ autoMirrorMetadata: on }).catch(err => { renderMetaCard(); throw err }), { disabled: priv || p2pOnly, note: mirrorNote, fk: 'autoMirrorMetadata' })),
     list.length

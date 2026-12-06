@@ -16,6 +16,7 @@ import {
   KIND_ART,
   KIND_CARD,
   KIND_DETAIL,
+  KIND_SEGMENTS,
   META_QUERY_PROTOCOL,
   META_QUERY_VER,
   STATUS_BAD,
@@ -31,11 +32,13 @@ import {
   peekReqId,
   verifyPeerArtPayload
 } from './meta-peer-wire.js'
+import { createPeerSegmentsHelpers } from './meta-segments-store.js'
 
 export {
   KIND_ART,
   KIND_CARD,
   KIND_DETAIL,
+  KIND_SEGMENTS,
   META_QUERY_PROTOCOL,
   META_QUERY_VER,
   STATUS_BAD,
@@ -69,14 +72,13 @@ export function createMetaPeerMesh({
   localGetCard,
   localGetDetail,
   localGetArt,
+  localGetSegments = null,
   artCache,
+  segmentsCache = null,
   allowConn = null
 }) {
   let closed = false
-  let requestsServed = 0
-  let cacheHits = 0
-  let peerHits = 0
-  let rejectedCorrupt = 0
+  const counters = { requestsServed: 0, cacheHits: 0, peerHits: 0, rejectedCorrupt: 0 }
   const paired = new Map()
   const channels = new Map()
   const inflightArt = new Map()
@@ -88,6 +90,17 @@ export function createMetaPeerMesh({
   const lru = createLru(LRU_MAX, LRU_TTL_MS)
   const isAllowedConn = (conn) => !allowConn || Boolean(allowConn(conn))
   const allowRequest = (peerKey) => limiter.allow(peerKey)
+
+  const peerSegments = createPeerSegmentsHelpers({
+    localGetSegments,
+    segmentsCache,
+    lru,
+    queryPeers,
+    sendRes,
+    timeoutMs: CARD_TIMEOUT_MS,
+    peerTag,
+    counters
+  })
 
   function sendRes(state, fields) {
     if (closed || state.closed || state.conn.destroyed) return
@@ -110,7 +123,7 @@ export function createMetaPeerMesh({
       return
     }
     const payload = req.kind === KIND_CARD ? encodeCard(val) : encodeDetail(val)
-    requestsServed++
+    counters.requestsServed++
     sendRes(state, { reqId: req.reqId, status: STATUS_OK, payload })
   }
 
@@ -138,7 +151,7 @@ export function createMetaPeerMesh({
         sendRes(state, { reqId: req.reqId, status: STATUS_NOT_FOUND })
         return
       }
-      requestsServed++
+      counters.requestsServed++
       sendRes(state, {
         reqId: req.reqId,
         status: STATUS_OK,
@@ -171,6 +184,7 @@ export function createMetaPeerMesh({
     let work = null
     if (req.kind === KIND_CARD || req.kind === KIND_DETAIL) work = serveCardOrDetail(state, req)
     else if (req.kind === KIND_ART) work = serveArt(state, req, peerKey)
+    else if (req.kind === KIND_SEGMENTS) work = peerSegments.serveSegments(state, req)
     else {
       sendRes(state, { reqId: req.reqId, status: STATUS_BAD })
       return
@@ -393,7 +407,7 @@ export function createMetaPeerMesh({
     if (!cid) return null
     const hit = lru.get(`${prefix}/${cid}`)
     if (!hit) return null
-    cacheHits++
+    counters.cacheHits++
     return { ...hit }
   }
 
@@ -410,23 +424,23 @@ export function createMetaPeerMesh({
     const cacheKey = `${prefix}/${cid}`
     const hit = lru.get(cacheKey)
     if (hit) {
-      cacheHits++
+      counters.cacheHits++
       return { ...hit }
     }
     return queryPeers(kind, cid, CARD_TIMEOUT_MS, (res, peerHex) => {
       try {
         const dec = decode(res.payload)
         if (dec.id !== cid) {
-          rejectedCorrupt++
+          counters.rejectedCorrupt++
           return null
         }
         const out = { ...dec, source: peerTag(peerHex) }
         lru.set(cacheKey, out)
-        peerHits++
+        counters.peerHits++
         return { ...out }
       } catch (err) {
         void err
-        rejectedCorrupt++
+        counters.rejectedCorrupt++
         return null
       }
     })
@@ -449,12 +463,12 @@ export function createMetaPeerMesh({
       (res, peerHex) => {
         const verified = verifyPeerArtPayload(res, hash)
         if (!verified) {
-          rejectedCorrupt++
+          counters.rejectedCorrupt++
           return null
         }
         const { bytes, mime, mimeCode, width, height } = verified
         artCache?.put(hash, bytes, { mimeCode, width, height })
-        peerHits++
+        counters.peerHits++
         return { bytes, mime, width, height, hash, cached: false, source: peerTag(peerHex) }
       },
       3
@@ -464,7 +478,7 @@ export function createMetaPeerMesh({
   function stats() {
     let peers = 0
     for (const conn of paired.keys()) if (!conn.destroyed && isAllowedConn(conn)) peers++
-    return { peers, requestsServed, cacheHits, peerHits, rejectedCorrupt }
+    return { peers, ...counters }
   }
 
   function close() {
@@ -500,6 +514,7 @@ export function createMetaPeerMesh({
     queryCard,
     queryDetail,
     queryArt,
+    ...peerSegments,
     stats,
     close
   }

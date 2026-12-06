@@ -89,8 +89,8 @@ jobs:
       - run: sh desktop/bundle.sh --engine js
       - run: sh desktop/bundle.sh --receiver --engine js
 
-  # Every Kotlin unit test of the phone and TV apps. Gradle's task graph for :app:testDebugUnitTest and
-  # :tv:testDebugUnitTest has no cargo, NDK or worklet task, so this job needs neither Rust nor bare-kit.
+  # Every Kotlin unit test of the phone app. Gradle's task graph for :app:testDebugUnitTest has no cargo, NDK or
+  # worklet task, so this job needs neither Rust nor bare-kit.
   android-unit:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -108,7 +108,10 @@ jobs:
           key: gradle-unit-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
       - name: Kotlin unit tests
         working-directory: android
-        run: ./gradlew --console=plain :app:testDebugUnitTest :tv:testDebugUnitTest
+        run: ./gradlew --console=plain :app:testDebugUnitTest
+      - name: TV Kotlin unit tests
+        working-directory: android
+        run: ./gradlew --console=plain :tv:testDebugUnitTest
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

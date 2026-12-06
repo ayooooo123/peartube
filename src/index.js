@@ -28,6 +28,7 @@ import { createMagnetIndex } from './magnet-index.js'
 export function idleStatus() {
   const bucket = () => ({ peers: 0, rxBytes: 0, txBytes: 0, downBps: 0, upBps: 0 })
   return {
+    guest: false,
     tracker: '',
     channel: '',
     writer: '',
@@ -88,6 +89,7 @@ async function openNode(
     accountKey = null,
     accountAuthKey = null,
     join: joinOpt = false,
+    guest: guestOpt = false,
     sources: initialSources = [],
     allowedPeers = null,
     streamHost = '127.0.0.1',
@@ -131,6 +133,7 @@ async function openNode(
     accountKey,
     accountAuthKey,
     join: joinOpt,
+    guest: Boolean(guestOpt),
     sources: initialSources,
     allowedPeers,
     streamHost,
@@ -184,6 +187,7 @@ async function openNode(
     masterSeed: masterSeedOpt,
     vaultKey,
     bestEffortVaultKey,
+    guest: Boolean(guestOpt),
     onUpdate: () => ctx.update()
   })
   ctx.replication = createReplication(ctx)
@@ -245,24 +249,35 @@ async function openNode(
   }
 
   async function identity() {
+    const isGuest = Boolean(ctx.channel.isGuest)
     const [ep, role, rawWriters] = await Promise.all([
       ctx.channel.currentChannelEpoch(),
       ctx.channel.localRole(),
       ctx.channel.listWriters()
     ])
-    const [access, writers] = [
-      ctx.identity.epochAccess(ep, ctx.channel.primaryKey),
-      await overlayDeviceNames(ctx, rawWriters)
-    ]
+    const access = isGuest ? null : ctx.identity.epochAccess(ep, ctx.channel.primaryKey)
+    const writers = isGuest ? [] : await overlayDeviceNames(ctx, rawWriters)
     return {
-      channel: ctx.channel.primaryKey,
+      channel: isGuest ? '' : ctx.channel.primaryKey,
+      founded: ctx.identity.foundedKey() || '',
       writer: b4a.toString(ctx.channel.channel.local.key, 'hex'),
       role,
-      writable: Boolean(ctx.channel.channel.writable || role === 'owner'),
+      writable: !isGuest && Boolean(ctx.channel.channel.writable || role === 'owner'),
       ...ctx.identity.vaultIdentityFields(),
+      guest: isGuest,
       writers,
       epoch: ep,
       ...(access ? { epochKey: access.epochKey, accessUri: access.accessUri } : {})
+    }
+  }
+
+  function ensureVault() {
+    const v = ctx.identity.ensureVaultPersisted()
+    return {
+      channelKey: v.channelKey,
+      accountKey: v.accountKey,
+      ownerPublicKey: v.ownerPublicKey,
+      reopenNeeded: Boolean(ctx.channel.isGuest || ctx.channel.primaryKey !== v.channelKey)
     }
   }
 
@@ -447,6 +462,7 @@ async function openNode(
     adoptOwned: ctx.blobs.adoptOwned,
     keepCopy: ctx.blobs.keepCopy,
     identity,
+    ensureVault,
     reopenVaultKey: ctx.identity.reopenVaultKey,
     vaultStatus: ctx.identity.vaultStatus,
     setupVault: ctx.identity.setupVault,
@@ -471,7 +487,9 @@ async function openNode(
     pairApprove: ctx.pairing.approve,
     pairDeny: ctx.pairing.deny,
     pairJoin: ctx.pairing.join,
+    pairAccept: ctx.pairing.accept,
     onPairChange: ctx.pairing.onChange,
+    onPairEvent: ctx.pairing.onEvent,
     grantWriter: ctx.channel.grantWriter,
     renameWriter: (writerKey, name) => renameDevice(ctx, writerKey, name),
     revokeWriter: (writerKey, opts) => revokeDevice(ctx, writerKey, opts),

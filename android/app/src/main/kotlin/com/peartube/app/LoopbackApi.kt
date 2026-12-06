@@ -1640,7 +1640,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     }
 
     internal companion object {
-        private val HRPC_BOUNDED_META_METHODS = setOf("meta.search", "meta.list")
+        private val HRPC_BOUNDED_META_METHODS = setOf("meta.search", "meta.list", "meta.segments")
 
         internal fun shouldEnforceHrpcReadTimeout(hrpcMethod: String): Boolean =
             hrpcMethod in HRPC_BOUNDED_META_METHODS

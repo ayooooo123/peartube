@@ -33,6 +33,8 @@ import { resolveUsenetCandidate } from './usenet.js'
 
 export function createExternalStreaming({
   storage,
+  configStorage = storage,
+  legacyConfigStorageDirs = [],
   getNode,
   getAcquirer,
   getCinemetaUrl,
@@ -42,7 +44,9 @@ export function createExternalStreaming({
   allowPrivateUrls = privateUrlsAllowed(),
   onchange = null
 }) {
-  const store = createExternalStore(storage)
+  const store = createExternalStore(configStorage || storage, {
+    legacyStorageDirs: legacyConfigStorageDirs
+  })
   const resolver =
     nativeTorrentResolver ||
     (embeddedTorrent
@@ -499,6 +503,17 @@ export function createExternalStreaming({
     })
   }
 
+  async function recoverFromLegacyStorage(dirs = []) {
+    const recovered = store.recoverLegacyStorage(dirs)
+    if (recovered) {
+      sessions.clearPrewarm()
+      await applyNodeState()
+      await pushConfigToAccountSync()
+      onchange?.()
+    }
+    return recovered
+  }
+
   async function close() {
     sessions.clearAll()
     await torrent.close?.()
@@ -509,6 +524,7 @@ export function createExternalStreaming({
     updateConfig,
     applyNodeState,
     syncFromAccount,
+    recoverFromLegacyStorage,
     capabilities,
     testTarget,
     searchStreams,

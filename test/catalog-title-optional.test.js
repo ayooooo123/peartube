@@ -27,6 +27,23 @@ test('GET /v1/catalog/title: 204 for an unknown title with optional=1, 502 when 
       res.writeHead(200, { 'content-type': 'text/html' })
       return res.end('<html>captive portal</html>')
     }
+    // 200 replies, keyed by id: the first three are how Cinemeta answers a title it does not know (checked
+    // against the live service), the rest are malformed envelopes.
+    const replies = {
+      tt0000210: {},
+      tt0000211: { meta: null },
+      tt0000212: { meta: { id: 'tt0000212', type: 'movie' } },
+      tt0000220: { error: 'rate limited' },
+      tt0000221: { meta: 'The Matrix' },
+      tt0000222: { meta: [{ name: 'The Matrix' }] },
+      tt0000223: { meta: { id: 'not-an-imdb-id', name: 'The Matrix' } },
+      tt0000224: [{ meta: { id: 'tt0000224', name: 'The Matrix' } }]
+    }
+    const id = Object.keys(replies).find((key) => req.url.includes(key))
+    if (id) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      return res.end(JSON.stringify(replies[id]))
+    }
     res.writeHead(404)
     res.end()
   })
@@ -62,6 +79,16 @@ test('GET /v1/catalog/title: 204 for an unknown title with optional=1, 502 when 
 
   const garbage = await fetch(base + 'tt0000200?optional=1')
   assert.equal(garbage.status, 502)
+
+  for (const id of ['tt0000210', 'tt0000211', 'tt0000212']) {
+    const miss = await fetch(base + id + '?optional=1')
+    assert.equal(miss.status, 204, id + ' is a miss')
+  }
+  for (const id of ['tt0000220', 'tt0000221', 'tt0000222', 'tt0000223', 'tt0000224']) {
+    const malformed = await fetch(base + id + '?optional=1')
+    assert.equal(malformed.status, 502, id + ' is malformed')
+    assert.match((await malformed.json()).error, /Title metadata source failed/)
+  }
 
   // Nothing listens: the lookup throws, which is a failure, not an absent title.
   const dead = createServer()

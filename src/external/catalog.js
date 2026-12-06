@@ -9,6 +9,7 @@ const CATALOG_TTL_MS = 10 * 60_000
 const DETAIL_TTL_MS = 15 * 60_000
 const IMDB_RE = /^tt\d{5,10}$/
 const MAX_WRITE_THROUGH_ART_BYTES = 256 * 1024
+const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 
 function parseRatingX10(raw) {
   const n = Number(raw)
@@ -348,14 +349,30 @@ export function createCatalogService({
           continue
         }
         if (res.status === 404) continue
-        if (res.status !== 200 || !res.data || typeof res.data !== 'object') {
-          failure = `HTTP ${res.status}${res.data ? '' : ', no JSON body'}`
+        const d = res.data
+        if (res.status !== 200 || !isPlainObject(d)) {
+          failure = `HTTP ${res.status}${d ? ', not a JSON object' : ', no JSON body'}`
           continue
         }
-        const m = res.data.meta
-        if (!m || !m.name) continue
+        // Cinemeta answers a title it does not know with 200 and {}, { meta: null } or a meta without a name: a miss.
+        // Anything else that is not a usable meta (an error envelope, a meta that is not an object, or one without a
+        // valid IMDb id) is a malformed reply, so it counts as a failure.
+        if (!('meta' in d)) {
+          if (Object.keys(d).length) failure = 'malformed reply: ' + JSON.stringify(d).slice(0, 120)
+          continue
+        }
+        const m = d.meta
+        if (m === null) continue
+        if (!isPlainObject(m)) {
+          failure = 'malformed reply: meta is not an object'
+          continue
+        }
+        if (!m.name) continue
         const normalized = normalizeCatalogItem(m, t)
-        if (!normalized) continue
+        if (!normalized) {
+          failure = 'malformed reply: meta has no valid IMDb id'
+          continue
+        }
         const enriched = {
           ...normalized,
           cast: Array.isArray(m.cast) ? m.cast.slice(0, 12) : [],

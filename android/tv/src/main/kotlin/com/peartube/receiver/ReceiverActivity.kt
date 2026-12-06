@@ -83,6 +83,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.peartube.app.BufferingStallTracker
 import com.peartube.app.ERROR_BANNER_AUTO_DISMISS_MS
+import com.peartube.app.MediaSegments
 import com.peartube.app.NOTICE_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.SkipPrompt
 import com.peartube.app.detectSkipCreditsOrNextPrompt
@@ -108,9 +109,13 @@ import kotlin.math.roundToInt
 
 class ReceiverActivity : ComponentActivity() {
     private lateinit var player: PlayerHost
-    @Volatile internal var activePlayerHandle: Long = 0L
-    @Volatile internal var userPaused: Boolean = false
-    @Volatile internal var suspendedByStop: Boolean = false
+    internal val playerLifecycle = TvPlayerLifecycle()
+    internal val activePlayerHandle: Long
+        get() = playerLifecycle.activeHandle
+    internal val userPaused: Boolean
+        get() = playerLifecycle.userPaused
+    internal val suspendedByStop: Boolean
+        get() = playerLifecycle.suspendedByStop
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -228,11 +233,7 @@ class ReceiverActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        val h = activePlayerHandle
-        if (h != 0L && suspendedByStop && !userPaused) {
-            suspendedByStop = false
-            runCatching { NativePlayer.resume(h) }
-        }
+        playerLifecycle.onActivityStart()
     }
 
     override fun onResume() {
@@ -262,21 +263,14 @@ class ReceiverActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        val h = activePlayerHandle
-        if (h != 0L) {
-            runCatching { NativePlayer.pause(h) }
-            runCatching { NativePlayer.suspend(h) }
-            suspendedByStop = true
-        }
+        playerLifecycle.onActivityStop()
         super.onStop()
     }
 
     override fun onDestroy() {
         val app = application as ReceiverApp
         app.model.remoteKeyInjector = null
-        activePlayerHandle = 0L
-        userPaused = false
-        suspendedByStop = false
+        playerLifecycle.onActivityDestroy()
         player.destroy()
         super.onDestroy()
     }
@@ -556,6 +550,7 @@ private fun TvAppRoot(
     val scope = rememberCoroutineScope()
     val info by worker.info.collectAsState()
     val activePlayback by model.activePlayback.collectAsState()
+    val activeSegmentsState by model.activePlaybackSegments.collectAsState()
     val videoQueue by model.videoQueue.collectAsState()
     val navState by model.navState.collectAsState()
     val externalPlayBusy by model.externalPlayBusy.collectAsState()
@@ -568,7 +563,7 @@ private fun TvAppRoot(
     var state by remember { mutableStateOf(PlayerState()) }
     var openError by remember { mutableStateOf<String?>(null) }
     var recoveryTriggeredForSession by remember { mutableStateOf<Long?>(null) }
-    var pendingSeekMs by remember { mutableStateOf<Long?>(null) }
+    var promptReadiness by remember { mutableStateOf(TvPromptReadinessState()) }
     var hudVisible by remember { mutableStateOf(true) }
     var hudTouches by remember { mutableIntStateOf(0) }
     var quickSeekTargetMs by remember(handle) { mutableStateOf<Long?>(null) }
@@ -615,20 +610,23 @@ private fun TvAppRoot(
         val h = handle
         if (h == 0L) return
         val act = activity as? ReceiverActivity
-        act?.userPaused = false
-        if (act?.suspendedByStop == true) {
-            act.suspendedByStop = false
-            runCatching { NativePlayer.resume(h) }
+        if (act != null && act.activePlayerHandle == h) {
+            act.playerLifecycle.onUserPlay()
+        } else {
+            NativePlayer.play(h)
         }
-        NativePlayer.play(h)
         syncStateSoon()
     }
 
     fun pauseActiveStream() {
         val h = handle
         if (h == 0L) return
-        (activity as? ReceiverActivity)?.userPaused = true
-        NativePlayer.pause(h)
+        val act = activity as? ReceiverActivity
+        if (act != null && act.activePlayerHandle == h) {
+            act.playerLifecycle.onUserPause()
+        } else {
+            NativePlayer.pause(h)
+        }
         syncStateSoon()
     }
 
@@ -644,12 +642,20 @@ private fun TvAppRoot(
         quickSeekTapCount = 0
     }
 
+    fun issueUserSeek(targetMs: Long, targetHandle: Long = handle) {
+        if (targetHandle == 0L || targetHandle != handle) return
+        val clamped = state.durationMs?.takeIf { it > 0L }?.let { targetMs.coerceIn(0L, it) }
+            ?: targetMs.coerceAtLeast(0L)
+        promptReadiness = TvStateLogic.onUserSeek(promptReadiness, latestHolder.snap ?: state)
+        NativePlayer.seek(targetHandle, clamped)
+        syncStateSoon()
+    }
+
     fun commitQuickSeekNow() {
         val target = quickSeekTargetMs ?: return
         quickSeekCommitJob?.cancel()
         if (handle != 0L) {
-            NativePlayer.seek(handle, target)
-            syncStateSoon()
+            issueUserSeek(target)
         }
         clearQuickSeekUi()
     }
@@ -677,8 +683,7 @@ private fun TvAppRoot(
         quickSeekCommitJob = scope.launch {
             delay(280)
             if (handle == h) {
-                NativePlayer.seek(h, clamped)
-                syncStateSoon()
+                issueUserSeek(clamped, h)
             }
         }
         quickSeekHideJob?.cancel()
@@ -727,14 +732,10 @@ private fun TvAppRoot(
         }
         handle = 0L
         loadedPlayback = null
-        (activity as? ReceiverActivity)?.apply {
-            activePlayerHandle = 0L
-            userPaused = false
-            suspendedByStop = false
-        }
+        (activity as? ReceiverActivity)?.playerLifecycle?.onStreamClosing()
         overlaySheet = null
         upNextCountdown = null
-        pendingSeekMs = null
+        promptReadiness = TvPromptReadinessState()
         state = PlayerState()
         model.clearRemoteVideoSnapshot()
         if (h != 0L) {
@@ -785,6 +786,7 @@ private fun TvAppRoot(
                 if (h == 0L) return
                 val clamped = state.durationMs?.takeIf { it > 0L }?.let { positionMs.coerceIn(0L, it) }
                     ?: positionMs.coerceAtLeast(0L)
+                promptReadiness = TvStateLogic.onUserSeek(promptReadiness, latestHolder.snap ?: state)
                 NativePlayer.seek(h, clamped)
                 val next = state.copy(positionMs = clamped)
                 state = next
@@ -796,6 +798,7 @@ private fun TvAppRoot(
                 if (h == 0L) return
                 val raw = (state.positionMs + deltaMs).coerceAtLeast(0L)
                 val clamped = state.durationMs?.takeIf { it > 0L }?.let { raw.coerceAtMost(it) } ?: raw
+                promptReadiness = TvStateLogic.onUserSeek(promptReadiness, latestHolder.snap ?: state)
                 NativePlayer.seek(h, clamped)
                 val next = state.copy(positionMs = clamped)
                 state = next
@@ -850,13 +853,15 @@ private fun TvAppRoot(
             if (handle != 0L) closeStream(clearModelPlayback = false, reportCastIdle = true)
             return@LaunchedEffect
         }
-        closeStream(clearModelPlayback = false, reportCastIdle = true)
+        if (handle != 0L) {
+            closeStream(clearModelPlayback = false, reportCastIdle = true)
+        }
         worker.isStreaming = true
         openError = null
         recoveryTriggeredForSession = null
         overlaySheet = null
         touchHud()
-        pendingSeekMs = play.startPositionMs.takeIf { it > 0L }
+        promptReadiness = TvPromptReadinessState(pendingSeekMs = play.startPositionMs.takeIf { it > 0L })
         host.open()
         (activity as? ReceiverActivity)?.ensureComposeFocus()
         var openFailureMsg: String? = null
@@ -865,16 +870,22 @@ private fun TvAppRoot(
             val entry = play.entry
             if (bridge != null && entry != null && isP2PMediaTarget(entry.key, play.streamUrl, entry.locked, entry.sourceKind)) {
                 NativePlayer.openWithSource(
-                    entry.size.takeIf { it > 0L } ?: -1L,
-                    null,
-                    null,
-                    "auto",
-                    "exact",
-                    false,
-                    IpcByteSource(bridge, entry.key),
+                    knownSize = entry.size.takeIf { it > 0L } ?: -1L,
+                    extensionHint = null,
+                    soundfont = null,
+                    audioMode = "auto",
+                    frameRateMode = "exact",
+                    preferFel12Bit = false,
+                    source = IpcByteSource(bridge, entry.key),
                 )
             } else {
-                NativePlayer.openWithOptions(play.streamUrl, null, "auto", "exact", false)
+                NativePlayer.openWithOptions(
+                    url = play.streamUrl,
+                    soundfont = null,
+                    audioMode = "auto",
+                    frameRateMode = "exact",
+                    preferFel12Bit = false,
+                )
             }
         }
             .onFailure {
@@ -885,11 +896,7 @@ private fun TvAppRoot(
         if (opened != 0L) {
             loadedPlayback = play
             handle = opened
-            (activity as? ReceiverActivity)?.apply {
-                activePlayerHandle = opened
-                userPaused = false
-                suspendedByStop = false
-            }
+            (activity as? ReceiverActivity)?.playerLifecycle?.onStreamOpened(opened)
             runCatching { worker.setPlayerActive(true) }
         } else {
             loadedPlayback = null
@@ -969,12 +976,16 @@ private fun TvAppRoot(
     val isDiscoverPlayback = currentExternal?.isDiscoverVideo == true
     val hasNextQueueItem = currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext
     val nextQueuedTitle = videoQueue.nextItem?.title.orEmpty()
+    val activeSegments = TvStateLogic.segmentsForSession(activeSegmentsState, currentPlay?.sessionId)
+    val isPromptReady = TvStateLogic.isPromptReady(promptReadiness, state)
     val activeSkipPrompt = remember(
         handle,
         currentPlay?.sessionId,
         state.positionMs,
         state.durationMs,
+        isPromptReady,
         normalizedChapters,
+        activeSegments,
         isEpisodePlayback,
         isDiscoverPlayback,
         hasNextQueueItem,
@@ -988,7 +999,7 @@ private fun TvAppRoot(
         externalPlayBusy,
         quickSeekTargetMs,
     ) {
-        if (handle == 0L || currentPlay == null ||
+        if (handle == 0L || currentPlay == null || !isPromptReady ||
             upNextCountdown != null || overlaySheet != null || navState.overlay != TvOverlay.None ||
             state.error != null || playbackRecovery.active || externalPlayBusy || quickSeekTargetMs != null
         ) {
@@ -1002,12 +1013,14 @@ private fun TvAppRoot(
                 isExternalVideo = isDiscoverPlayback,
                 hasNext = hasNextQueueItem,
                 nextTitle = nextQueuedTitle,
+                segments = activeSegments,
             )?.takeIf { it.key !in dismissedSkipKeys }
             credits ?: detectSkipIntroPrompt(
                 positionMs = state.positionMs,
                 durationMs = state.durationMs,
                 chapters = normalizedChapters,
                 isEpisode = isEpisodePlayback,
+                segments = activeSegments,
             )?.takeIf { it.key !in dismissedSkipKeys }
         }
     }
@@ -1052,14 +1065,11 @@ private fun TvAppRoot(
                     toggleActiveStreamPlayPause()
                 }
                 "seek" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.positionMs != null) {
-                    NativePlayer.seek(handle, cmd.positionMs.coerceAtLeast(0L))
-                    syncStateSoon()
+                    issueUserSeek(cmd.positionMs.coerceAtLeast(0L))
                 }
                 "skip" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.deltaMs != null) {
                     val next = (state.positionMs + cmd.deltaMs).coerceAtLeast(0L)
-                    val clamped = state.durationMs?.let { next.coerceAtMost(it) } ?: next
-                    NativePlayer.seek(handle, clamped)
-                    syncStateSoon()
+                    issueUserSeek(next)
                 }
                 "selectAudio" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.stream != null) {
                     NativePlayer.selectAudio(handle, cmd.stream)
@@ -1092,13 +1102,17 @@ private fun TvAppRoot(
         if (h == 0L) return@LaunchedEffect
         var ticks = 0
         var lastAppliedPromptKey: String? = null
+        var lastAppliedSegments: MediaSegments? = null
         val stallTracker = BufferingStallTracker()
         val canAutoMigrateOnStall = curPlay.kind == TvPlaybackKind.External &&
             curPlay.external?.isDiscoverVideo != true &&
             curPlay.external?.hasSearchTarget == true
         while (handle == h) {
             val uiOpen = hudVisible || overlaySheet != null
-            val fast = uiOpen || pendingSeekMs != null || state.buffering
+            val fast = uiOpen ||
+                promptReadiness.pendingSeekMs != null ||
+                !promptReadiness.hasPresentedFrame ||
+                state.buffering
             if (fast || ticks % 4 == 0) {
                 val snap = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
                 if (snap != null) {
@@ -1115,6 +1129,18 @@ private fun TvAppRoot(
                     }
                     snap.displayAspect?.let { host.fit(it) }
                     snap.videoFps?.let { host.matchFrameRate(it) }
+                    val nowUptimeMs = SystemClock.uptimeMillis()
+                    val readinessStep = TvStateLogic.advancePromptReadiness(
+                        current = promptReadiness,
+                        snap = snap,
+                        nowUptimeMs = nowUptimeMs,
+                    )
+                    val readinessChanged = readinessStep.state != promptReadiness
+                    promptReadiness = readinessStep.state
+                    readinessStep.seekToMs?.let { seekTarget ->
+                        stallTracker.notifySeek(nowUptimeMs)
+                        NativePlayer.seek(h, seekTarget)
+                    }
                     val snapChapters = normalizePlaybackChapters(
                         containerChapters = snap.chapters,
                         discoverChapters = curPlay.external?.discoverChapters.orEmpty(),
@@ -1125,29 +1151,40 @@ private fun TvAppRoot(
                         curPlay.external?.mediaType.equals("series", ignoreCase = true)
                     val snapIsDiscover = curPlay.external?.isDiscoverVideo == true
                     val snapQueue = model.videoQueue.value
+                    val snapSegments = TvStateLogic.segmentsForSession(model.activePlaybackSegments.value, curPlay.sessionId)
                     val snapHasNext = curPlay.kind != TvPlaybackKind.Cast && snapQueue.hasNext
                     val snapNextTitle = snapQueue.nextItem?.title.orEmpty()
-                    val snapPromptKey = (
-                        detectSkipCreditsOrNextPrompt(
-                            positionMs = snap.positionMs,
-                            durationMs = snap.durationMs,
-                            chapters = snapChapters,
-                            isEpisode = snapIsEpisode,
-                            isExternalVideo = snapIsDiscover,
-                            hasNext = snapHasNext,
-                            nextTitle = snapNextTitle,
-                        )?.takeIf { it.key !in dismissedSkipKeys }
-                            ?: detectSkipIntroPrompt(
+                    val snapPromptKey = if (!readinessStep.promptReady) {
+                        null
+                    } else {
+                        (
+                            detectSkipCreditsOrNextPrompt(
                                 positionMs = snap.positionMs,
                                 durationMs = snap.durationMs,
                                 chapters = snapChapters,
                                 isEpisode = snapIsEpisode,
+                                isExternalVideo = snapIsDiscover,
+                                hasNext = snapHasNext,
+                                nextTitle = snapNextTitle,
+                                segments = snapSegments,
                             )?.takeIf { it.key !in dismissedSkipKeys }
-                        )?.key
+                                ?: detectSkipIntroPrompt(
+                                    positionMs = snap.positionMs,
+                                    durationMs = snap.durationMs,
+                                    chapters = snapChapters,
+                                    isEpisode = snapIsEpisode,
+                                    segments = snapSegments,
+                                )?.takeIf { it.key !in dismissedSkipKeys }
+                            )?.key
+                    }
                     val visibleChange = uiOpen ||
+                        readinessChanged ||
                         snapPromptKey != latestActivePromptKey ||
                         snapPromptKey != lastAppliedPromptKey ||
+                        snapSegments != lastAppliedSegments ||
                         snap.durationMs != state.durationMs ||
+                        snap.videoWidth != state.videoWidth ||
+                        snap.chapters.size != state.chapters.size ||
                         snap.playing != state.playing ||
                         snap.buffering != state.buffering ||
                         snap.error != state.error ||
@@ -1157,35 +1194,31 @@ private fun TvAppRoot(
                         snap.tracks.size != state.tracks.size
                     if (visibleChange) {
                         lastAppliedPromptKey = snapPromptKey
+                        lastAppliedSegments = snapSegments
                         state = snap
                     }
-                    val seek = pendingSeekMs
-                    if (seek != null && snap.durationMs != null) {
-                        pendingSeekMs = null
-                        stallTracker.notifySeek(SystemClock.uptimeMillis())
-                        NativePlayer.seek(h, seek)
-                    }
-                    if (canAutoMigrateOnStall &&
+                    val canCheckStall = canAutoMigrateOnStall &&
                         snap.error == null &&
                         !playbackRecovery.active &&
                         !playbackRecovery.exhausted &&
                         recoveryTriggeredForSession != curPlay.sessionId
-                    ) {
-                        val isPaused = (activity as? ReceiverActivity)?.userPaused == true
-                        val isSeeking = pendingSeekMs != null || quickSeekTargetMs != null
-                        val stallReason = stallTracker.onSample(
-                            nowMs = SystemClock.uptimeMillis(),
-                            buffering = snap.buffering,
-                            positionMs = snap.positionMs,
-                            paused = isPaused,
-                            seeking = isSeeking,
-                            ended = snap.ended,
-                        )
-                        if (stallReason != null) {
-                            recoveryTriggeredForSession = curPlay.sessionId
-                            val resumePos = snap.positionMs.takeIf { it > 0L } ?: curPlay.startPositionMs
-                            model.recoverFromPlaybackError(curPlay, stallReason, resumePos)
-                        }
+                    val isPaused = (activity as? ReceiverActivity)?.playerLifecycle?.isPlaybackPausedForStallCheck == true
+                    val stallReason = TvPlayerLifecycle.sampleBufferingStall(
+                        nowMs = SystemClock.uptimeMillis(),
+                        pendingSeekMs = null,
+                        durationMs = snap.durationMs,
+                        quickSeekTargetMs = quickSeekTargetMs,
+                        buffering = snap.buffering,
+                        positionMs = snap.positionMs,
+                        paused = isPaused,
+                        ended = snap.ended,
+                        canAutoMigrateOnStall = canCheckStall,
+                        stallTracker = stallTracker,
+                    ) { _ -> }
+                    if (stallReason != null) {
+                        recoveryTriggeredForSession = curPlay.sessionId
+                        val resumePos = snap.positionMs.takeIf { it > 0L } ?: curPlay.startPositionMs
+                        model.recoverFromPlaybackError(curPlay, stallReason, resumePos)
                     }
                     if (curPlay.entry != null && curPlay.kind == TvPlaybackKind.Local && ticks % 20 == 0 && snap.positionMs > 0L) {
                         model.recordWatchProgress(curPlay.entry, snap.positionMs, snap.durationMs ?: 0L)
@@ -1308,14 +1341,59 @@ private fun TvAppRoot(
         skipPillPrimaryFocused = false
         skipPillDismissFocused = false
         if (prompt.actionIsNext) {
-            upNextCountdown = null
-            model.playNextInVideoQueue()
+            val expectedHandle = handle
+            val expectedSessionId = currentPlay?.sessionId
+            val expectedNextKey = videoQueue.nextItem?.prewarmDedupeKey
+            val freshSnap = if (expectedHandle != 0L) {
+                runCatching { PlayerState.parse(NativePlayer.state(expectedHandle)) }.getOrNull()
+            } else {
+                null
+            }
+            if (freshSnap != null && handle == expectedHandle) {
+                latestHolder.snap = freshSnap
+                state = freshSnap
+            }
+            val liveQueue = model.videoQueue.value
+            val liveSessionId = model.activePlayback.value?.sessionId
+            val liveSegments = TvStateLogic.segmentsForSession(
+                model.activePlaybackSegments.value,
+                expectedSessionId,
+            )
+            val confirmed = TvStateLogic.shouldConfirmCreditsAdvance(
+                prompt = prompt,
+                expectedHandle = expectedHandle,
+                liveHandle = handle,
+                expectedSessionId = expectedSessionId,
+                liveSessionId = liveSessionId,
+                expectedNextKey = expectedNextKey,
+                liveQueue = liveQueue,
+                freshSnap = freshSnap,
+                discoverChapters = currentExternal?.discoverChapters.orEmpty(),
+                isEpisode = isEpisodePlayback,
+                isDiscoverVideo = isDiscoverPlayback,
+                isCast = currentPlay?.kind == TvPlaybackKind.Cast,
+                liveSegments = liveSegments,
+            )
+            if (confirmed) {
+                upNextCountdown = null
+                model.playNextInVideoQueue()
+            } else if (!hudVisible) {
+                runCatching { stageFocus.requestFocus() }
+            }
         } else {
-            val seekTarget = prompt.targetMs ?: return
+            val livePos = latestHolder.snap?.positionMs ?: state.positionMs
+            val liveDur = latestHolder.snap?.durationMs ?: state.durationMs
+            val seekTarget = if (prompt.key == "fallback:intro") {
+                liveDur?.let { (livePos + 85_000L).coerceAtMost((it - 30_000L).coerceAtLeast(livePos)) }
+                    ?: (livePos + 85_000L)
+            } else {
+                prompt.targetMs ?: return
+            }
             if (handle != 0L) {
-                val clamped = state.durationMs?.let { seekTarget.coerceIn(0L, it) } ?: seekTarget.coerceAtLeast(0L)
-                NativePlayer.seek(handle, clamped)
-                syncStateSoon()
+                val clamped = liveDur?.let { seekTarget.coerceIn(0L, it) } ?: seekTarget.coerceAtLeast(0L)
+                if (clamped > livePos) {
+                    issueUserSeek(clamped)
+                }
             }
             if (!hudVisible) {
                 runCatching { stageFocus.requestFocus() }
@@ -1453,8 +1531,7 @@ private fun TvAppRoot(
                         } else {
                             touchHud()
                             val stepMs = TvClockLogic.seekStepMs(ev.nativeKeyEvent.repeatCount)
-                            NativePlayer.seek(handle, (state.positionMs - stepMs).coerceAtLeast(0L))
-                            syncStateSoon()
+                            issueUserSeek((state.positionMs - stepMs).coerceAtLeast(0L))
                         }
                         return@onPreviewKeyEvent true
                     }
@@ -1464,9 +1541,7 @@ private fun TvAppRoot(
                         } else {
                             touchHud()
                             val stepMs = TvClockLogic.seekStepMs(ev.nativeKeyEvent.repeatCount)
-                            val next = state.positionMs + stepMs
-                            NativePlayer.seek(handle, state.durationMs?.let { next.coerceAtMost(it) } ?: next)
-                            syncStateSoon()
+                            issueUserSeek(state.positionMs + stepMs)
                         }
                         return@onPreviewKeyEvent true
                     }
@@ -1801,8 +1876,7 @@ private fun TvAppRoot(
                         durationMs = state.durationMs,
                         chapters = normalizedChapters,
                         onSeek = { targetMs ->
-                            NativePlayer.seek(handle, targetMs)
-                            syncStateSoon()
+                            issueUserSeek(targetMs)
                         },
                         onInteraction = ::touchHud,
                     )
@@ -1827,17 +1901,14 @@ private fun TvAppRoot(
                                 label = "-10s",
                                 onInteraction = ::touchHud,
                                 onClick = {
-                                    NativePlayer.seek(handle, (state.positionMs - 10_000L).coerceAtLeast(0L))
-                                    syncStateSoon()
+                                    issueUserSeek((state.positionMs - 10_000L).coerceAtLeast(0L))
                                 },
                             )
                             TvHudButton(
                                 label = "+10s",
                                 onInteraction = ::touchHud,
                                 onClick = {
-                                    val next = state.positionMs + 10_000L
-                                    NativePlayer.seek(handle, state.durationMs?.let { next.coerceAtMost(it) } ?: next)
-                                    syncStateSoon()
+                                    issueUserSeek(state.positionMs + 10_000L)
                                 },
                             )
                             if (currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext) {
@@ -1901,18 +1972,38 @@ private fun TvAppRoot(
                             )
                         }
                         if (currentPlay?.kind != TvPlaybackKind.Cast) {
-                            val targetId = currentExternal?.id?.ifBlank { currentPlay?.entry?.id.orEmpty() }
+                            val curQueueItem = videoQueue.currentItem
+                            val targetId = currentExternal?.id?.takeIf { it.isNotBlank() }
+                                ?: curQueueItem?.externalId?.takeIf { it.isNotBlank() }
                                 ?: currentPlay?.entry?.id.orEmpty()
+                            val targetImdb = currentExternal?.imdbId?.takeIf { it.isNotBlank() }
+                                ?: curQueueItem?.imdbId?.takeIf { it.isNotBlank() }
+                                ?: TvRecentWatchLogic.normalizeImdbId(targetId)
+                                    .takeIf { it.length >= 7 && it.startsWith("tt") && it.drop(2).all(Char::isDigit) }
+                                    .orEmpty()
+                            val targetSeason = currentExternal?.season ?: currentPlay?.entry?.season ?: curQueueItem?.season
+                            val targetEpisode = currentExternal?.episode ?: currentPlay?.entry?.episode ?: curQueueItem?.episode
+                            val targetType = if (isEpisodePlayback || (targetSeason != null && targetEpisode != null)) {
+                                "series"
+                            } else {
+                                currentExternal?.mediaType?.ifBlank { curQueueItem?.mediaType.orEmpty() }?.ifBlank { "movie" } ?: "movie"
+                            }
                             TvHudButton(
                                 label = "Sources / Versions",
                                 onInteraction = ::touchHud,
                                 onClick = {
                                     model.openSourcesPicker(
                                         id = targetId,
-                                        title = currentPlay?.entry?.baseTitle?.ifBlank { currentPlay.title } ?: currentPlay?.title.orEmpty(),
-                                        year = currentExternal?.year ?: currentPlay?.entry?.year?.toIntOrNull(),
-                                        season = currentPlay?.entry?.season,
-                                        episode = currentPlay?.entry?.episode,
+                                        imdbId = targetImdb,
+                                        type = targetType,
+                                        title = currentPlay?.entry?.baseTitle?.ifBlank { curQueueItem?.showTitle.orEmpty() }
+                                            ?.ifBlank { currentPlay.title }
+                                            ?: currentPlay?.title.orEmpty(),
+                                        year = currentExternal?.year ?: currentPlay?.entry?.year?.toIntOrNull() ?: curQueueItem?.year,
+                                        season = targetSeason,
+                                        episode = targetEpisode,
+                                        replacePlaybackSessionId = currentPlay?.sessionId,
+                                        replaceQueueItem = curQueueItem,
                                     )
                                 },
                             )
@@ -1965,90 +2056,195 @@ private fun TvAppRoot(
         }
 
         activeSkipPrompt?.let { prompt ->
-            val pillLabel = if (prompt.actionIsNext && prompt.subtitle.isNotBlank()) {
-                "${prompt.label} · ${prompt.subtitle}"
-            } else {
-                prompt.label
-            }
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(
-                        end = 44.dp,
-                        bottom = if (showHud) 176.dp else 44.dp,
-                    ),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
+            if (prompt.actionIsNext && videoQueue.nextItem != null) {
+                val nextItem = videoQueue.nextItem
+                Column(
                     modifier = Modifier
-                        .widthIn(max = 520.dp)
-                        .clip(CircleShape)
-                        .background(
-                            when {
-                                skipPillPrimaryFocused -> TvPearl
-                                prompt.actionIsNext -> TvPearl.copy(alpha = 0.92f)
-                                else -> TvCard.copy(alpha = 0.92f)
-                            },
+                        .align(Alignment.BottomEnd)
+                        .padding(
+                            end = 44.dp,
+                            bottom = if (showHud) 176.dp else 44.dp,
                         )
-                        .border(
-                            width = if (skipPillPrimaryFocused) 2.5.dp else 1.5.dp,
-                            color = if (skipPillPrimaryFocused) TvWhite else TvPearl.copy(alpha = 0.85f),
-                            shape = CircleShape,
-                        )
-                        .focusRequester(skipPillFocus)
-                        .tvClickable(
-                            onFocusChange = { skipPillPrimaryFocused = it },
-                            onClick = { triggerSkipPrompt(prompt) },
-                        )
-                        .padding(horizontal = 24.dp, vertical = 13.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        .widthIn(min = 340.dp, max = 480.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(TvCard.copy(alpha = 0.95f))
+                        .border(2.dp, TvAccent, RoundedCornerShape(20.dp))
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (skipPillPrimaryFocused) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TvBadge("UP NEXT", color = TvAccent, background = TvAccentSoft)
                         Text(
-                            text = "OK",
-                            color = TvPearl,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(TvPearlInk)
-                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                            text = prompt.label,
+                            color = TvDim,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
                         )
                     }
                     Text(
-                        text = pillLabel,
-                        color = if (skipPillPrimaryFocused || prompt.actionIsNext) TvPearlInk else TvWhite,
-                        fontSize = 16.sp,
+                        text = nextItem?.title?.ifBlank { prompt.subtitle } ?: prompt.subtitle.ifBlank { "Next Episode" },
+                        color = TvWhite,
+                        fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    nextItem?.subtitle?.takeIf { it.isNotBlank() }?.let { sub ->
+                        Text(
+                            text = sub,
+                            color = TvDim,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (skipPillPrimaryFocused) TvPearl else TvPearl.copy(alpha = 0.92f))
+                                .border(
+                                    width = if (skipPillPrimaryFocused) 2.5.dp else 1.5.dp,
+                                    color = if (skipPillPrimaryFocused) TvWhite else TvPearl.copy(alpha = 0.85f),
+                                    shape = CircleShape,
+                                )
+                                .focusRequester(skipPillFocus)
+                                .tvClickable(
+                                    onFocusChange = { skipPillPrimaryFocused = it },
+                                    onClick = { triggerSkipPrompt(prompt) },
+                                )
+                                .padding(horizontal = 22.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (skipPillPrimaryFocused) {
+                                Text(
+                                    text = "OK",
+                                    color = TvPearl,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(TvPearlInk)
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                            Text(
+                                text = "Play Now",
+                                color = TvPearlInk,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (skipPillDismissFocused) TvPearl else TvCard.copy(alpha = 0.86f))
+                                .border(
+                                    width = if (skipPillDismissFocused) 2.dp else 1.dp,
+                                    color = if (skipPillDismissFocused) TvWhite else TvWhite.copy(alpha = 0.24f),
+                                    shape = CircleShape,
+                                )
+                                .tvClickable(
+                                    onFocusChange = { skipPillDismissFocused = it },
+                                    onClick = { dismissSkipPrompt(prompt) },
+                                )
+                                .padding(horizontal = 16.dp, vertical = 11.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Dismiss",
+                                color = if (skipPillDismissFocused) TvPearlInk else TvDim,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
-                Box(
+            } else {
+                Row(
                     modifier = Modifier
-                        .clip(CircleShape)
-                        .background(if (skipPillDismissFocused) TvPearl else TvCard.copy(alpha = 0.86f))
-                        .border(
-                            width = if (skipPillDismissFocused) 2.dp else 1.dp,
-                            color = if (skipPillDismissFocused) TvWhite else TvWhite.copy(alpha = 0.24f),
-                            shape = CircleShape,
-                        )
-                        .tvClickable(
-                            onFocusChange = { skipPillDismissFocused = it },
-                            onClick = { dismissSkipPrompt(prompt) },
-                        )
-                        .padding(horizontal = 16.dp, vertical = 13.dp),
-                    contentAlignment = Alignment.Center,
+                        .align(Alignment.BottomEnd)
+                        .padding(
+                            end = 44.dp,
+                            bottom = if (showHud) 176.dp else 44.dp,
+                        ),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "Dismiss",
-                        color = if (skipPillDismissFocused) TvPearlInk else TvDim,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
+                    Row(
+                        modifier = Modifier
+                            .widthIn(max = 520.dp)
+                            .clip(CircleShape)
+                            .background(if (skipPillPrimaryFocused) TvPearl else TvCard.copy(alpha = 0.92f))
+                            .border(
+                                width = if (skipPillPrimaryFocused) 2.5.dp else 1.5.dp,
+                                color = if (skipPillPrimaryFocused) TvWhite else TvPearl.copy(alpha = 0.85f),
+                                shape = CircleShape,
+                            )
+                            .focusRequester(skipPillFocus)
+                            .tvClickable(
+                                onFocusChange = { skipPillPrimaryFocused = it },
+                                onClick = { triggerSkipPrompt(prompt) },
+                            )
+                            .padding(horizontal = 24.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (skipPillPrimaryFocused) {
+                            Text(
+                                text = "OK",
+                                color = TvPearl,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(TvPearlInk)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                        Text(
+                            text = prompt.label,
+                            color = if (skipPillPrimaryFocused) TvPearlInk else TvWhite,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (skipPillDismissFocused) TvPearl else TvCard.copy(alpha = 0.86f))
+                            .border(
+                                width = if (skipPillDismissFocused) 2.dp else 1.dp,
+                                color = if (skipPillDismissFocused) TvWhite else TvWhite.copy(alpha = 0.24f),
+                                shape = CircleShape,
+                            )
+                            .tvClickable(
+                                onFocusChange = { skipPillDismissFocused = it },
+                                onClick = { dismissSkipPrompt(prompt) },
+                            )
+                            .padding(horizontal = 16.dp, vertical = 13.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Dismiss",
+                            color = if (skipPillDismissFocused) TvPearlInk else TvDim,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -2235,9 +2431,8 @@ private fun TvAppRoot(
                                                 primary = active,
                                                 onInteraction = ::touchHud,
                                                 onClick = {
-                                                    NativePlayer.seek(handle, chap.startMs)
+                                                    issueUserSeek(chap.startMs)
                                                     overlaySheet = null
-                                                    syncStateSoon()
                                                 },
                                                 modifier = Modifier
                                                     .fillMaxWidth()

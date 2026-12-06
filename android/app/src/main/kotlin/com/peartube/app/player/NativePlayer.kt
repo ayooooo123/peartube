@@ -54,6 +54,7 @@ object NativePlayer {
     @JvmStatic external fun selectSubtitle(handle: Long, stream: Int)
     @JvmStatic external fun suspend(handle: Long)
     @JvmStatic external fun resume(handle: Long)
+    @JvmStatic external fun resumePaused(handle: Long)
     @JvmStatic external fun setBackgroundAudio(handle: Long, enabled: Boolean)
     @JvmStatic external fun state(handle: Long): String
 
@@ -111,6 +112,10 @@ data class PlayerState(
     val videoChroma: String? = null,
     val audioOutput: String? = null,
     val droppedFrames: Long = 0,
+    val presentedFrames: Long = 0,
+    val presentedSeekGeneration: Long = 0,
+    val requestedSeekGeneration: Long = 0,
+    val lastPresentedPtsMs: Long? = null,
     /** One pixel's width over its height when not square (anamorphic video). */
     val videoPixelAspect: Pair<Int, Int>? = null,
 ) {
@@ -161,6 +166,14 @@ data class PlayerState(
                 videoChroma = json.optText("videoChroma"),
                 audioOutput = json.optText("audioOutput"),
                 droppedFrames = json.optLong("droppedFrames", 0L),
+                presentedFrames = json.optLong("presentedFrames", 0L),
+                presentedSeekGeneration = json.optLong("presentedSeekGeneration", 0L),
+                requestedSeekGeneration = json.optLong("requestedSeekGeneration", 0L),
+                lastPresentedPtsMs = if (!json.has("lastPresentedPtsMs") || json.isNull("lastPresentedPtsMs")) {
+                    null
+                } else {
+                    json.optLong("lastPresentedPtsMs")
+                },
                 videoPixelAspect = json.optJSONArray("videoPixelAspect")?.let { it.getInt(0) to it.getInt(1) },
             )
         }

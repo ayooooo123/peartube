@@ -47,6 +47,7 @@ data class TvPersistedAccountChoice(
     val hasKeptGuestData: Boolean = false,
     val hasPendingGuestImport: Boolean = false,
     val linkedStorageDir: String = "",
+    val linkedChannelKey: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("mode", mode?.wireName.orEmpty())
@@ -54,6 +55,7 @@ data class TvPersistedAccountChoice(
         .put("hasKeptGuestData", hasKeptGuestData)
         .put("hasPendingGuestImport", hasPendingGuestImport)
         .put("linkedStorageDir", linkedStorageDir)
+        .put("linkedChannelKey", linkedChannelKey)
 
     companion object {
         private const val FILE_NAME = "tv-account-mode.json"
@@ -71,6 +73,7 @@ data class TvPersistedAccountChoice(
                 hasKeptGuestData = json.optBoolean("hasKeptGuestData", false),
                 hasPendingGuestImport = json.optBoolean("hasPendingGuestImport", false),
                 linkedStorageDir = json.optString("linkedStorageDir").trim(),
+                linkedChannelKey = json.optString("linkedChannelKey").trim(),
             )
         }
 
@@ -208,6 +211,7 @@ data class TvFirstRunState(
     val hasKeptGuestData: Boolean = false,
     val hasPendingGuestImport: Boolean = false,
     val linkedStorageDir: String = "",
+    val linkedChannelKey: String = "",
     val resumeLinkAfterVaultUnlock: Boolean = false,
     val activeAttemptId: Long = 0L,
     val activeSessionId: String = "",
@@ -236,6 +240,26 @@ data class TvNodeReopenOptions(
     val skipAutoMigrate: Boolean = false,
     val deferReopen: Boolean = false,
 )
+
+data class TvRemoteNetworkPrefDecision(
+    val applyNow: Boolean,
+    val schedulePostLinkResync: Boolean,
+    val reopenOptions: TvNodeReopenOptions,
+)
+
+enum class TvFinishingSettlement {
+    Committed,
+    TimedOut,
+    Cancelled,
+}
+
+/**
+ * Atomic mutual-exclusion gate between S4 timeout/cancel and committing `TvPersistedAccountChoice`
+ * to disk so strictly ONE winner can ever settle an attempt.
+ */
+interface TvFinishingCommitGate {
+    fun commitChoiceIfActive(writeChoice: () -> Unit): Boolean
+}
 
 object TvFirstRunLogic {
     const val FINISHING_TIMEOUT_MS: Long = 60_000L
@@ -313,6 +337,43 @@ object TvFirstRunLogic {
         deferReopen = shouldDeferRemoteNetworkReopen(state),
     )
 
+    /**
+     * Ensures cold start boots with the durably persisted `linkedChannelKey` even if the process
+     * died between committing `TvPersistedAccountChoice` and flushing `settings.json`.
+     */
+    fun resolveBootSettings(settings: Settings, state: TvFirstRunState): Settings {
+        val pinned = state.linkedChannelKey.trim()
+        if (state.accountMode == TvAccountMode.Linked && pinned.isNotEmpty() && settings.tracker != pinned) {
+            return settings.copy(tracker = pinned, mnemonic = "")
+        }
+        return settings
+    }
+
+    /**
+     * Decides whether an incoming remote network-preference merge should apply now or discard its
+     * payload and schedule a fresh post-link account sync so stale Account A prefs can never
+     * overwrite newly verified Account B.
+     */
+    fun decideRemoteNetworkPrefsMerge(
+        state: TvFirstRunState,
+        hasPendingGuestData: Boolean = false,
+    ): TvRemoteNetworkPrefDecision {
+        val reopenOpts = resolveNodeReopenOptions(state, hasPendingGuestData = hasPendingGuestData)
+        return if (reopenOpts.deferReopen) {
+            TvRemoteNetworkPrefDecision(
+                applyNow = false,
+                schedulePostLinkResync = true,
+                reopenOptions = reopenOpts,
+            )
+        } else {
+            TvRemoteNetworkPrefDecision(
+                applyNow = true,
+                schedulePostLinkResync = false,
+                reopenOptions = reopenOpts,
+            )
+        }
+    }
+
     fun initialState(
         persisted: TvPersistedAccountChoice,
         settings: Settings,
@@ -333,6 +394,7 @@ object TvFirstRunLogic {
             hasKeptGuestData = persisted.hasKeptGuestData,
             hasPendingGuestImport = persisted.hasPendingGuestImport,
             linkedStorageDir = persisted.linkedStorageDir,
+            linkedChannelKey = persisted.linkedChannelKey,
         )
     }
 
@@ -366,6 +428,7 @@ object TvFirstRunLogic {
     fun startNewChannelSucceeded(
         state: TvFirstRunState,
         storageDir: String = "",
+        channelKey: String = "",
     ): TvFirstRunState =
         state.copy(
             accountMode = TvAccountMode.Standalone,
@@ -374,6 +437,7 @@ object TvFirstRunLogic {
             hasKeptGuestData = false,
             hasPendingGuestImport = false,
             linkedStorageDir = storageDir.trim().ifBlank { state.linkedStorageDir },
+            linkedChannelKey = channelKey.trim(),
             resumeLinkAfterVaultUnlock = false,
             activeAttemptId = state.activeAttemptId + 1L,
             activeSessionId = "",
@@ -774,6 +838,7 @@ object TvFirstRunLogic {
         deviceName: String,
         guestDataSummary: TvGuestDataSummary,
         linkedStorageDir: String = "",
+        linkedChannelKey: String = "",
         attemptId: Long = state.activeAttemptId,
         sessionId: String = state.activeSessionId,
     ): TvFirstRunState {
@@ -791,6 +856,7 @@ object TvFirstRunLogic {
             accountName = cleanAccount,
             hasPendingGuestImport = guestDataSummary.hasAny,
             linkedStorageDir = linkedStorageDir.trim().ifBlank { state.linkedStorageDir },
+            linkedChannelKey = linkedChannelKey.trim().ifBlank { state.linkedChannelKey },
             activeSessionId = "",
             activeStep = TvFirstRunStep.Linked(
                 accountName = cleanAccount,
@@ -892,14 +958,16 @@ interface TvCandidateLinkingHost {
     suspend fun fetchAccountSyncStatus(): AccountSyncStatus
     suspend fun fetchLibraryEntries(): List<Entry>
     /**
-     * Durably persists the exact committed `linkedStorageDir` and any pending S6 guest-data snapshot
-     * BEFORE transitioning UI to S5 `Linked` and BEFORE writing the new `tracker` setting.
-     * Implementations MUST throw on persistence failure so S4 fails instead of advancing.
+     * Durably persists the exact committed `linkedStorageDir`, `linkedChannelKey`, and any pending S6
+     * guest-data snapshot BEFORE transitioning UI to S5 `Linked` and BEFORE writing `tracker`.
+     * Implementations MUST write/rename `TvPersistedAccountChoice` inside
+     * `commitGate.commitChoiceIfActive { ... }` and throw on persistence failure.
      */
     suspend fun persistLinkedChoice(
         newState: TvFirstRunState,
         guestDataSummary: TvGuestDataSummary,
-    ) {}
+        commitGate: TvFinishingCommitGate,
+    ): Boolean = commitGate.commitChoiceIfActive {}
     suspend fun onLinkedVerified(
         verifiedChannelKey: String,
         settings: Settings,
@@ -926,21 +994,28 @@ class TvCandidateLinkingController(
     val state: StateFlow<TvFirstRunState> = stateFlow.asStateFlow()
 
     private val rpcMutex = Mutex()
+    private val settlementLock = Any()
+    private val attemptSettlement = HashMap<Long, TvFinishingSettlement>()
     private var startJob: Job? = null
     private var finishingTimeoutJob: Job? = null
     private var finalizeLinkJob: Job? = null
 
     fun startLinkCandidate() {
         if (host.isVaultLocked()) {
+            markCurrentAttemptCancelled()
             cancelInFlightJobs()
             stateFlow.value = TvFirstRunLogic.startLinking(stateFlow.value, vaultLocked = true)
             host.onVaultLockedRequired()
             return
         }
         host.onBeforeStartLinking()
+        markCurrentAttemptCancelled()
         cancelInFlightJobs()
         val next = TvFirstRunLogic.startLinking(stateFlow.value, vaultLocked = false)
         val myAttemptId = next.activeAttemptId
+        synchronized(settlementLock) {
+            attemptSettlement.clear()
+        }
         stateFlow.value = next
 
         startJob = scope.launch {
@@ -1006,6 +1081,7 @@ class TvCandidateLinkingController(
     }
 
     fun cancelLinkCandidate() {
+        markCurrentAttemptCancelled()
         cancelInFlightJobs()
         val cancelled = TvFirstRunLogic.cancelLinking(stateFlow.value)
         val cancelEpoch = cancelled.activeAttemptId
@@ -1091,6 +1167,15 @@ class TvCandidateLinkingController(
         return sessionId.isBlank() || cur.activeSessionId.isBlank() || cur.activeSessionId == sessionId
     }
 
+    private fun markCurrentAttemptCancelled() {
+        synchronized(settlementLock) {
+            val curAttempt = stateFlow.value.activeAttemptId
+            if (attemptSettlement[curAttempt] == null) {
+                attemptSettlement[curAttempt] = TvFinishingSettlement.Cancelled
+            }
+        }
+    }
+
     private fun cancelInFlightJobs() {
         startJob?.cancel()
         startJob = null
@@ -1104,25 +1189,30 @@ class TvCandidateLinkingController(
         if (finishingTimeoutJob?.isActive == true) return
         finishingTimeoutJob = scope.launch {
             delay(finishingTimeoutMs)
-            if (!isSessionActive(attemptId, sessionId)) return@launch
-            val curStep = stateFlow.value.activeStep
-            if (curStep is TvFirstRunStep.Finishing && curStep.failure == null) {
-                finalizeLinkJob?.cancel()
-                finalizeLinkJob = null
-                finishingTimeoutJob = null
-                // Immediately terminal: do not block on pairCancel during S4 deliver, close the session
-                // so any late progress/linked event is unconditionally ignored, and never fabricate rolledBack = true.
-                stateFlow.value = TvFirstRunLogic.onFinishingFailed(
-                    state = stateFlow.value,
-                    step = "timeout",
-                    reason = "timeout",
-                    rolledBack = false,
-                    timedOut = true,
-                    attemptId = attemptId,
-                    sessionId = sessionId,
-                    closeSession = true,
-                )
+            val wonTimeout = synchronized(settlementLock) {
+                if (!isSessionActive(attemptId, sessionId)) return@synchronized false
+                val curStep = stateFlow.value.activeStep
+                if (curStep !is TvFirstRunStep.Finishing || curStep.failure != null) return@synchronized false
+                if (attemptSettlement[attemptId] != null) return@synchronized false
+                attemptSettlement[attemptId] = TvFinishingSettlement.TimedOut
+                true
             }
+            if (!wonTimeout) return@launch
+            finalizeLinkJob?.cancel()
+            finalizeLinkJob = null
+            finishingTimeoutJob = null
+            // Immediately terminal: do not block on pairCancel during S4 deliver, close the session
+            // so any late progress/linked event is unconditionally ignored, and never fabricate rolledBack = true.
+            stateFlow.value = TvFirstRunLogic.onFinishingFailed(
+                state = stateFlow.value,
+                step = "timeout",
+                reason = "timeout",
+                rolledBack = false,
+                timedOut = true,
+                attemptId = attemptId,
+                sessionId = sessionId,
+                closeSession = true,
+            )
         }
     }
 
@@ -1189,13 +1279,25 @@ class TvCandidateLinkingController(
                     deviceName = selfAlias,
                     guestDataSummary = summary,
                     linkedStorageDir = committedStorageDir,
+                    linkedChannelKey = verification.verifiedChannelKey,
                     attemptId = attemptId,
                     sessionId = sessionId,
                 )
                 if (done.accountMode != TvAccountMode.Linked) return@launch
-                // Durably commit store pin + pending S6 guard BEFORE showing S5 or writing `tracker`.
-                host.persistLinkedChoice(done, summary)
-                if (!isSessionActive(attemptId, sessionId)) return@launch
+                val commitGate = object : TvFinishingCommitGate {
+                    override fun commitChoiceIfActive(writeChoice: () -> Unit): Boolean =
+                        synchronized(settlementLock) {
+                            if (!isSessionActive(attemptId, sessionId)) return false
+                            if (attemptSettlement[attemptId] != null) return false
+                            writeChoice()
+                            attemptSettlement[attemptId] = TvFinishingSettlement.Committed
+                            true
+                        }
+                }
+                // Durably commit store pin + channel key + pending S6 guard atomically against timeout
+                // BEFORE showing S5 or writing `tracker`.
+                val committed = host.persistLinkedChoice(done, summary, commitGate)
+                if (!committed) return@launch
                 finishingTimeoutJob?.cancel()
                 finishingTimeoutJob = null
                 stateFlow.value = done

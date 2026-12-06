@@ -831,7 +831,7 @@ private fun TvAppRoot(
                 worker.ensureStarted(
                     name = model.defaultTvName(),
                     openAuth = true,
-                    settings = model.settings.value,
+                    settings = model.bootSettings(model.settings.value),
                     forceRefreshStorage = true,
                     guest = model.shouldBootAsGuest(),
                     storageDirOverride = model.linkedStorageDirOrNull(),

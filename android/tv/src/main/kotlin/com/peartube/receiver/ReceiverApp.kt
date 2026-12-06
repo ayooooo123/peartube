@@ -68,7 +68,7 @@ class ReceiverApp : Application() {
         remoteServer.start(tvName)
         val castDir = File(noBackupFilesDir, "cast")
         appScope.launch {
-            val savedSettings = Settings.scrubMnemonic(castDir)
+            val savedSettings = model.bootSettings(Settings.scrubMnemonic(castDir))
             val bootGuest = model.shouldBootAsGuest()
             runCatching {
                 worker.ensureStarted(
@@ -93,7 +93,7 @@ class ReceiverApp : Application() {
                     worker.ensureStarted(
                         tvName,
                         openAuth = true,
-                        settings = savedSettings,
+                        settings = model.bootSettings(savedSettings),
                         forceRefreshStorage = true,
                         guest = model.shouldBootAsGuest(),
                         storageDirOverride = model.linkedStorageDirOrNull(),
@@ -114,7 +114,7 @@ class ReceiverApp : Application() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 appScope.launch {
                     delay(1200)
-                    val savedSettings = Settings.scrubMnemonic(castDir)
+                    val savedSettings = model.bootSettings(Settings.scrubMnemonic(castDir))
                     runCatching {
                         worker.ensureStarted(
                             tvName,

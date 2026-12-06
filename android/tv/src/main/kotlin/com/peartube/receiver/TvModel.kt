@@ -2209,7 +2209,7 @@ class TvModel(
     private var preLinkSourcesSnapshot: List<SourceSpec> = emptyList()
     private var preLinkStandaloneItemCount: Int = 0
     private var preLinkWasStandalone: Boolean = false
-    private var deferredRemoteNetworkPrefs: Pair<AccountNetworkPrefs, String?>? = null
+    @Volatile private var deferredAccountSyncAfterLink: Boolean = false
 
     private val candidateLinkingController by lazy {
         TvCandidateLinkingController(
@@ -2228,7 +2228,7 @@ class TvModel(
                 override fun guestDataSummary(): TvGuestDataSummary = this@TvModel.guestDataSummary()
 
                 override fun onBeforeStartLinking() {
-                    deferredRemoteNetworkPrefs = null
+                    deferredAccountSyncAfterLink = false
                     snapshotPreLinkGuestData()
                     _pairError.value = null
                 }
@@ -2280,11 +2280,12 @@ class TvModel(
                 override suspend fun persistLinkedChoice(
                     newState: TvFirstRunState,
                     guestDataSummary: TvGuestDataSummary,
-                ) {
-                    withContext(diskIo) {
-                        if (guestDataSummary.hasAny) {
-                            writeKeptGuestSnapshotToDisk()
-                        }
+                    commitGate: TvFinishingCommitGate,
+                ): Boolean = withContext(diskIo) {
+                    if (guestDataSummary.hasAny) {
+                        writeKeptGuestSnapshotToDisk()
+                    }
+                    commitGate.commitChoiceIfActive {
                         writeAccountChoiceToDisk(newState)
                     }
                 }
@@ -2309,8 +2310,12 @@ class TvModel(
                         _vaultStatus.value = vst
                         if (vst.configured) scrubLocalPersonalFiles()
                     }
+                    deferredAccountSyncAfterLink = false
                     runCatching { syncFromAccountInternal() }
-                    replayDeferredRemoteNetworkPrefs()
+                    if (deferredAccountSyncAfterLink) {
+                        deferredAccountSyncAfterLink = false
+                        runCatching { syncFromAccountInternal() }
+                    }
                     loadExternalConfig()
                 }
             },
@@ -2534,6 +2539,11 @@ class TvModel(
     init {
         TvImageCache.init(appContext)
         loadKeptGuestSnapshotFromDisk()
+        val reconciledBootSettings = TvFirstRunLogic.resolveBootSettings(_settings.value, _firstRunState.value)
+        if (reconciledBootSettings != _settings.value) {
+            _settings.value = reconciledBootSettings
+            saveSettingsToDisk(reconciledBootSettings)
+        }
         updateLocalMetaConfig()
 
         scope.launch {
@@ -2576,11 +2586,13 @@ class TvModel(
                         }
                     }
                     ReceiverEvent.Account -> {
-                        if (!applyingRemoteSync &&
-                            !TvFirstRunLogic.shouldDeferRemoteNetworkReopen(_firstRunState.value)
-                        ) {
-                            syncFromAccount()
-                            loadExternalConfig()
+                        if (!applyingRemoteSync) {
+                            if (TvFirstRunLogic.shouldDeferRemoteNetworkReopen(_firstRunState.value)) {
+                                deferredAccountSyncAfterLink = true
+                            } else {
+                                syncFromAccount()
+                                loadExternalConfig()
+                            }
                         }
                     }
                     is ReceiverEvent.Pair -> {
@@ -6644,6 +6656,9 @@ class TvModel(
     fun linkedStorageDirOrNull(): String? =
         _firstRunState.value.linkedStorageDir.takeIf { it.isNotBlank() }
 
+    fun bootSettings(base: Settings = _settings.value): Settings =
+        TvFirstRunLogic.resolveBootSettings(base, _firstRunState.value)
+
     fun shouldSkipAutoMigrate(): Boolean =
         TvFirstRunLogic.shouldSkipAutoMigrate(
             state = _firstRunState.value,
@@ -6694,6 +6709,7 @@ class TvModel(
                 val done = TvFirstRunLogic.startNewChannelSucceeded(
                     state = _firstRunState.value,
                     storageDir = started.storageDir,
+                    channelKey = started.channel,
                 )
                 _firstRunState.value = done
                 persistAccountChoice(done)
@@ -6715,7 +6731,7 @@ class TvModel(
     }
 
     fun cancelLinkCandidate() {
-        deferredRemoteNetworkPrefs = null
+        deferredAccountSyncAfterLink = false
         candidateLinkingController.cancelLinkCandidate()
     }
 
@@ -6848,6 +6864,7 @@ class TvModel(
             hasKeptGuestData = state.hasKeptGuestData,
             hasPendingGuestImport = state.hasPendingGuestImport,
             linkedStorageDir = state.linkedStorageDir,
+            linkedChannelKey = state.linkedChannelKey,
         )
         TvPersistedAccountChoice.save(castDir, choice)
     }
@@ -7009,9 +7026,19 @@ class TvModel(
     }
 
     private suspend fun syncFromAccountInternal(unlockVaultKey: String? = null) {
+        if (TvFirstRunLogic.shouldDeferRemoteNetworkReopen(_firstRunState.value)) {
+            deferredAccountSyncAfterLink = true
+            return
+        }
         runCatching { worker.accountSyncStatus() }.onSuccess { _accountSyncStatus.value = it }
         if (_vaultStatus.value.locked) return
         val remote = runCatching { worker.accountState() }.getOrNull() ?: return
+        // Re-check after awaiting accountState(): if linking started while reading Account A,
+        // discard Account A's payload completely and schedule a fresh read from Account B after S4.
+        if (TvFirstRunLogic.shouldDeferRemoteNetworkReopen(_firstRunState.value)) {
+            deferredAccountSyncAfterLink = true
+            return
+        }
         applyingRemoteSync = true
         try {
             val ownKey = _status.value?.channel?.takeIf { it.isNotBlank() } ?: _settings.value.tracker
@@ -7046,21 +7073,18 @@ class TvModel(
         }
     }
 
-    private suspend fun replayDeferredRemoteNetworkPrefs() {
-        val pending = deferredRemoteNetworkPrefs ?: return
-        deferredRemoteNetworkPrefs = null
-        runCatching { mergeRemoteNetworkPrefs(pending.first, pending.second) }
-    }
-
     private suspend fun mergeRemoteNetworkPrefs(prefs: AccountNetworkPrefs, unlockVaultKey: String? = null) {
-        val reopenOpts = TvFirstRunLogic.resolveNodeReopenOptions(
+        val decision = TvFirstRunLogic.decideRemoteNetworkPrefsMerge(
             state = _firstRunState.value,
             hasPendingGuestData = guestDataSummary().hasAny,
         )
-        if (reopenOpts.deferReopen) {
-            deferredRemoteNetworkPrefs = prefs to unlockVaultKey
+        if (!decision.applyNow) {
+            if (decision.schedulePostLinkResync) {
+                deferredAccountSyncAfterLink = true
+            }
             return
         }
+        val reopenOpts = decision.reopenOptions
         val cur = _settings.value
         if (cur.privateRouting == prefs.privateRouting &&
             cur.relayThrough == prefs.relayThrough &&

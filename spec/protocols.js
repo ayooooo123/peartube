@@ -70,6 +70,9 @@ export const PAIR = {
   ops: [request('request', 'pair-request', 'pair-decision')]
 }
 
+// QR-only candidate pairing (peartube/pair-candidate/v1).
+// Wire field caps enforced by both JS and Rust handlers:
+//   phoneName, deviceName <= 128 UTF-8 bytes; error, reason <= 256 UTF-8 bytes; ciphertext <= 4096 bytes.
 export const PAIR_CANDIDATE = {
   protocol: 'peartube/pair-candidate/v1',
   ops: [

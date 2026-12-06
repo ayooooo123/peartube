@@ -1,7 +1,8 @@
-// Host (TV candidate) side of peartube/pair-candidate/v1:
-// Guards locked vault before QR generation, runs commit-reveal (`offer` with H(nonceO) -> `ack`
-// with nonceC -> `reveal` with nonceO -> 4-digit SAS), verifies delivered `channelKey`, switches
-// seed with atomic rollback, and emits UI progress events.
+// Host (TV candidate) side of QR-only peartube/pair-candidate/v1:
+// Guards locked vault before QR generation, pins TV Noise public key (pk) with 256-bit candidateSecret,
+// caps valid offers at 1 per session with a 30s unrevealed timeout, runs commit-reveal (`offer` with
+// H(nonceO) -> `ack` with fresh nonceC -> `reveal` with nonceO -> 4-digit SAS), enforces strict wire
+// field byte caps, verifies delivered `channelKey`, switches seed with atomic rollback, and emits UI events.
 import b4a from 'b4a'
 import { randomBytes } from 'node:crypto'
 import { PAIR_CANDIDATE } from '../../spec/protocols.js'
@@ -9,13 +10,18 @@ import { serveChannel } from '../control-channel.js'
 import { bufEqual } from '../crypto-primitives.js'
 import { cleanName } from '../protocol.js'
 import {
+  PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES,
+  PAIR_CANDIDATE_MAX_ERROR_BYTES,
+  PAIR_CANDIDATE_MAX_NAME_BYTES,
+  PAIR_CANDIDATE_MAX_VALID_OFFERS,
+  PAIR_CANDIDATE_REVEAL_TIMEOUT_MS,
   PAIR_DEFAULT_TTL_MS,
+  capUtf8Bytes,
   computePairCandidateAckMac,
   computePairCandidateOfferMac,
   computePairNonceCommit,
   computePairSasCode,
   createPairCandidateInvite,
-  deriveCandidateShortSession,
   derivePairCandidateKeys
 } from '../pairing.js'
 import {
@@ -30,7 +36,13 @@ const ZERO_32 = b4a.alloc(32)
 const MAX_BAD_MACS = 5
 
 function rejectOffer(error) {
-  return { accepted: false, nonceC: ZERO_32, mac: ZERO_32, deviceName: '', error }
+  return {
+    accepted: false,
+    nonceC: ZERO_32,
+    mac: ZERO_32,
+    deviceName: '',
+    error: capUtf8Bytes(error, PAIR_CANDIDATE_MAX_ERROR_BYTES)
+  }
 }
 
 export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLink = null } = {}) {
@@ -39,6 +51,8 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
 
   function zeroizePeer(peer) {
     if (!peer) return
+    clearTimeout(peer.revealTimer)
+    peer.revealTimer = null
     zeroizeBuf(peer.nonceOCommit)
     zeroizeBuf(peer.nonceO)
     zeroizeBuf(peer.nonceC)
@@ -48,8 +62,6 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     if (!cur) return
     zeroizeBuf(cur.candidateSecret)
     zeroizeKeys(cur.qrKeys)
-    zeroizeBuf(cur.shortSecret)
-    zeroizeKeys(cur.shortKeys)
     zeroizePeer(cur.peer)
     cur.peer = null
   }
@@ -57,11 +69,7 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
   function leaveTopics(cur) {
     if (!cur) return
     if (cur.qrKeys?.pairTopic) ctx.net.leaveLanTopic('pair-cand:host')
-    if (cur.shortKeys?.pairTopic) ctx.net.leaveLanTopic('pair-cand:host-short')
-    if (!ctx.life.closing) {
-      cur.qrTopicSession?.destroy?.().catch(() => {})
-      cur.shortTopicSession?.destroy?.().catch(() => {})
-    }
+    if (!ctx.life.closing) cur.qrTopicSession?.destroy?.().catch(() => {})
   }
 
   function unpairAll() {
@@ -83,10 +91,11 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     active = null
     clearTimeout(cur.timer)
     unpairAll()
+    const cleanReason = capUtf8Bytes(reason, PAIR_CANDIDATE_MAX_ERROR_BYTES)
     const peer = cur.peer
     if (closePeer && peer?.control && !peer.control.closed) {
       try {
-        peer.control.emit('result', { linked: false, reason, rolledBack })
+        peer.control.emit('result', { linked: false, reason: cleanReason, rolledBack })
         // ast-grep-ignore: js-no-empty-catch -- peer control channel may already be closing
       } catch {}
       try {
@@ -97,19 +106,15 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     leaveTopics(cur)
     zeroizeActive(cur)
     if (emitFailed) {
-      emitEvent({ type: 'failed', sessionId: cur.sessionIdHex, step, reason, rolledBack })
+      emitEvent({
+        type: 'failed',
+        sessionId: cur.sessionIdHex,
+        step,
+        reason: cleanReason,
+        rolledBack
+      })
     }
     notify()
-  }
-
-  function matchSession(cur, sessionId) {
-    if (bufEqual(sessionId, cur.sessionId)) {
-      return { matchedSessionId: cur.sessionId, matchedKeys: cur.qrKeys }
-    }
-    if (cur.shortSessionId && bufEqual(sessionId, cur.shortSessionId)) {
-      return { matchedSessionId: cur.shortSessionId, matchedKeys: cur.shortKeys }
-    }
-    return null
   }
 
   function handleOffer(conn, req, control) {
@@ -124,16 +129,24 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       })
       return rejectOffer('vault_locked')
     }
+    if (
+      typeof req.phoneName !== 'string' ||
+      b4a.byteLength(req.phoneName) > PAIR_CANDIDATE_MAX_NAME_BYTES
+    ) {
+      return rejectOffer('name_too_long')
+    }
     if (!conn.remotePublicKey || !bufEqual(req.ownerPub, conn.remotePublicKey)) {
       return rejectOffer('invalid_peer')
     }
-    const matched = matchSession(cur, req.sessionId)
-    if (!matched) return rejectOffer('invalid_session')
+    if (!bufEqual(req.sessionId, cur.sessionId)) return rejectOffer('invalid_session')
 
     const localPub = ctx.net.swarm.keyPair.publicKey
-    const phoneName = cleanName(req.phoneName, 'PearTube Phone')
-    const expectedMac = computePairCandidateOfferMac(matched.matchedKeys.inviteAuthKey, {
-      sessionId: matched.matchedSessionId,
+    const phoneName = capUtf8Bytes(
+      cleanName(req.phoneName, 'PearTube Phone'),
+      PAIR_CANDIDATE_MAX_NAME_BYTES
+    )
+    const expectedMac = computePairCandidateOfferMac(cur.qrKeys.inviteAuthKey, {
+      sessionId: cur.sessionId,
       ownerPub: conn.remotePublicKey,
       candidatePub: localPub,
       nonceOCommit: req.nonceOCommit,
@@ -152,27 +165,40 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       return rejectOffer('auth_failed')
     }
 
-    if (cur.peer) {
-      const p = cur.peer
-      const replaceable =
-        p.control?.closed ||
-        p.conn.destroyed ||
-        p.conn.destroying ||
-        bufEqual(p.ownerPub, conn.remotePublicKey)
-      if (!replaceable) return rejectOffer('busy')
-      zeroizePeer(p)
-      cur.peer = null
+    // Security cap: at most 1 valid offer per session (same or different ownerPub). Any 2nd valid offer
+    // immediately invalidates the session and zeroizes secrets to prevent online nonceC/SAS grinding.
+    if (cur.validOffers >= PAIR_CANDIDATE_MAX_VALID_OFFERS) {
+      endActive('offer_limit_exceeded', {
+        closePeer: true,
+        emitFailed: true,
+        step: 'offer',
+        rolledBack: false
+      })
+      return rejectOffer('offer_limit_exceeded')
     }
+    cur.validOffers += 1
 
     const nonceC = randomBytes(32)
-    const ackMac = computePairCandidateAckMac(matched.matchedKeys.inviteAuthKey, {
-      sessionId: matched.matchedSessionId,
+    const ackMac = computePairCandidateAckMac(cur.qrKeys.inviteAuthKey, {
+      sessionId: cur.sessionId,
       candidatePub: localPub,
       ownerPub: conn.remotePublicKey,
       nonceOCommit: req.nonceOCommit,
       nonceC,
       deviceName: cur.deviceName
     })
+
+    const revealTimer = setTimeout(() => {
+      if (active === cur && cur.peer && !cur.peer.revealed) {
+        endActive('reveal_timeout', {
+          closePeer: true,
+          emitFailed: true,
+          step: 'reveal',
+          rolledBack: false
+        })
+      }
+    }, cur.revealTimeoutMs)
+    revealTimer.unref?.()
 
     cur.peer = {
       conn,
@@ -182,10 +208,11 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       nonceO: null,
       nonceC,
       revealed: false,
+      revealTimer,
       phoneName,
       sasCode: '',
-      matchedSessionId: matched.matchedSessionId,
-      matchedKeys: matched.matchedKeys
+      matchedSessionId: cur.sessionId,
+      matchedKeys: cur.qrKeys
     }
     cur.state = 'offered'
     cur.sasCode = ''
@@ -210,6 +237,8 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     if (peer.revealed || !bufEqual(req.sessionId, peer.matchedSessionId)) {
       return { ok: false, error: 'invalid_session' }
     }
+    clearTimeout(peer.revealTimer)
+    peer.revealTimer = null
     if (ctx.identity.isVaultLocked()) {
       endActive('vault_locked', {
         closePeer: false,
@@ -265,6 +294,15 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     if (!peer.revealed || !peer.nonceO) {
       return { linked: false, reason: 'not_revealed', rolledBack: false }
     }
+    if (!req.ciphertext || req.ciphertext.byteLength > PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES) {
+      endActive('ciphertext_too_large', {
+        closePeer: false,
+        emitFailed: true,
+        step: 'decrypt',
+        rolledBack: false
+      })
+      return { linked: false, reason: 'ciphertext_too_large', rolledBack: false }
+    }
     if (ctx.identity.isVaultLocked()) {
       endActive('vault_locked', {
         closePeer: false,
@@ -310,36 +348,23 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       return { linked: false, reason, rolledBack }
     }
 
+    const emitStage = (stage) => {
+      cur.state = stage
+      emitEvent({
+        type: stage,
+        sessionId: cur.sessionIdHex,
+        channelKey: parsed.expectedChannelKey,
+        accountKey: parsed.derivedAccountKey
+      })
+      notify()
+    }
+
     try {
-      cur.state = 'reopening'
-      emitEvent({
-        type: 'reopening',
-        sessionId: cur.sessionIdHex,
-        channelKey: parsed.expectedChannelKey,
-        accountKey: parsed.derivedAccountKey
-      })
-      notify()
-
-      cur.state = 'verifying'
-      emitEvent({
-        type: 'verifying',
-        sessionId: cur.sessionIdHex,
-        channelKey: parsed.expectedChannelKey,
-        accountKey: parsed.derivedAccountKey
-      })
-      notify()
-
+      emitStage('reopening')
+      emitStage('verifying')
       await verifySwitchedIdentity(ctx, { cur, info: parsed, verifyCandidateLink, emitEvent })
       if (ctx.identity.isVaultLocked()) throw lockedVaultError()
-
-      cur.state = 'refreshing'
-      emitEvent({
-        type: 'refreshing',
-        sessionId: cur.sessionIdHex,
-        channelKey: parsed.expectedChannelKey,
-        accountKey: parsed.derivedAccountKey
-      })
-      notify()
+      emitStage('refreshing')
 
       tx.commit()
       const reopenNeeded = Boolean(
@@ -358,7 +383,10 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       return { linked: true, reason: '', rolledBack: false }
     } catch (err) {
       tx.rollback()
-      const reason = err?.code || err?.message || 'verification_failed'
+      const reason = capUtf8Bytes(
+        err?.code || err?.message || 'verification_failed',
+        PAIR_CANDIDATE_MAX_ERROR_BYTES
+      )
       endActive(reason, { closePeer: false, emitFailed: true, step: 'verifying', rolledBack: true })
       return { linked: false, reason, rolledBack: true }
     }
@@ -371,21 +399,12 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       label: 'DevicePairCandidate',
       onClose() {
         if (active?.peer?.conn !== conn) return
-        zeroizePeer(active.peer)
-        active.peer = null
-        active.phoneConnected = null
-        active.sasCode = ''
-        if (active.state === 'sas' || active.state === 'offered') {
-          active.state = 'waiting'
-          emitEvent({
-            type: 'failed',
-            sessionId: active.sessionIdHex,
-            step: 'connection',
-            reason: 'disconnected',
-            rolledBack: false
-          })
-          notify()
-        }
+        endActive('disconnected', {
+          closePeer: false,
+          emitFailed: true,
+          step: 'connection',
+          rolledBack: false
+        })
       },
       handlers: {
         offer: (req, control) => handleOffer(conn, req, control),
@@ -395,7 +414,7 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       events: {
         result(res) {
           if (active?.peer?.conn !== conn) return
-          const reason = res?.reason || 'denied'
+          const reason = capUtf8Bytes(res?.reason || 'denied', PAIR_CANDIDATE_MAX_ERROR_BYTES)
           endActive(reason, {
             closePeer: false,
             emitFailed: true,
@@ -423,10 +442,19 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     }
   })
 
-  function start({ ttlMs = PAIR_DEFAULT_TTL_MS, deviceName = '', verifyLink = null } = {}) {
+  function start({
+    ttlMs = PAIR_DEFAULT_TTL_MS,
+    revealTimeoutMs = PAIR_CANDIDATE_REVEAL_TIMEOUT_MS,
+    deviceName = '',
+    verifyLink = null
+  } = {}) {
     if (ctx.identity.isVaultLocked()) throw lockedVaultError()
     endActive('replaced', { closePeer: true, emitFailed: false })
     const boundedTtl = Math.min(Math.max(1_000, Number(ttlMs) || PAIR_DEFAULT_TTL_MS), 15 * 60_000)
+    const boundedRevealMs = Math.min(
+      Math.max(100, Number(revealTimeoutMs) || PAIR_CANDIDATE_REVEAL_TIMEOUT_MS),
+      120_000
+    )
     const lanEp =
       ctx.net.lan?.port && ctx.net.lan?.host
         ? { host: ctx.net.lan.host, port: ctx.net.lan.port }
@@ -437,17 +465,10 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       lanPort: lanEp?.port || 0
     })
     const qrKeys = derivePairCandidateKeys(invite.candidateSecret)
-    const shortInfo = deriveCandidateShortSession(invite.shortCode)
-    const shortKeys = derivePairCandidateKeys(shortInfo.candidateSecret)
     const expiresAt = Date.now() + boundedTtl
 
     const qrTopicSession = ctx.net.swarm.join(qrKeys.pairTopic, { server: true, client: false })
-    const shortTopicSession = ctx.net.swarm.join(shortKeys.pairTopic, {
-      server: true,
-      client: false
-    })
     ctx.net.joinLanTopic('pair-cand:host', qrKeys.pairTopic)
-    ctx.net.joinLanTopic('pair-cand:host-short', shortKeys.pairTopic)
 
     const timer = setTimeout(() => {
       endActive('expired', {
@@ -464,19 +485,16 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       sessionIdHex: invite.sessionIdHex,
       candidateSecret: invite.candidateSecret,
       qrKeys,
-      shortSessionId: shortInfo.sessionId,
-      shortSecret: shortInfo.candidateSecret,
-      shortKeys,
       qrTopicSession,
-      shortTopicSession,
       qrPayload: invite.qrPayload,
-      shortCode: invite.shortCode,
       expiresAt,
-      deviceName: cleanName(deviceName, 'PearTube TV'),
+      revealTimeoutMs: boundedRevealMs,
+      deviceName: capUtf8Bytes(cleanName(deviceName, 'PearTube TV'), PAIR_CANDIDATE_MAX_NAME_BYTES),
       verifyLink: typeof verifyLink === 'function' ? verifyLink : null,
       state: 'waiting',
       phoneConnected: null,
       sasCode: '',
+      validOffers: 0,
       badMacs: 0,
       timer,
       peer: null
@@ -493,7 +511,6 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       mode: 'candidate',
       sessionId: active.sessionIdHex,
       qrPayload: active.qrPayload,
-      shortCode: active.shortCode,
       expiresAt: active.expiresAt,
       state: active.state,
       phoneConnected: active.phoneConnected ? { ...active.phoneConnected } : null,

@@ -1,5 +1,5 @@
-// Tests for TV First-Run Guest Boot (`opts.guest = true`) and Reverse-Direction
-// Candidate QR Pairing (`peartube/pair-candidate/v1`, commit-reveal + phone-only SAS approval).
+// Tests for TV First-Run Guest Boot (`opts.guest = true`) and QR-Only Reverse-Direction
+// Candidate Pairing (`peartube/pair-candidate/v1`, commit-reveal + phone-only SAS approval).
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
@@ -38,8 +38,13 @@ try {
 
 const { PAIR_CANDIDATE } = protocolsMod
 const {
-  CANDIDATE_SHORT_ALPHABET,
+  PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES,
+  PAIR_CANDIDATE_MAX_ERROR_BYTES,
+  PAIR_CANDIDATE_MAX_NAME_BYTES,
+  PAIR_CANDIDATE_MAX_VALID_OFFERS,
+  PAIR_CANDIDATE_REVEAL_TIMEOUT_MS,
   PAIR_DEFAULT_TTL_MS,
+  computePairCandidateAckMac,
   computePairCandidateOfferMac,
   computePairNonceCommit,
   computePairRequestMac,
@@ -49,14 +54,49 @@ const {
   derivePairKeys,
   derivePairSessionKey,
   encryptPairPayload,
-  generateCandidateShortCode,
-  normalizeCandidateShortCode,
   parsePairCandidateInvite
 } = pairingMod
 
 const PHRASE_PHONE =
   'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 const PHRASE_TV_OLD = 'zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong'
+
+// Frozen deterministic :cand:v1 golden vectors for byte-for-byte JS <-> Rust parity (peartube-native PR 2).
+export const PAIR_CANDIDATE_GOLDEN_VECTORS = Object.freeze({
+  inputs: Object.freeze({
+    sessionIdHex: '11'.repeat(16),
+    candidateSecretHex: '22'.repeat(32),
+    candidatePubHex: '33'.repeat(32),
+    ownerPubHex: '44'.repeat(32),
+    nonceOHex: '55'.repeat(32),
+    nonceCHex: '66'.repeat(32),
+    payloadNonceHex: '77'.repeat(24),
+    phoneName: 'Owner Phone',
+    deviceName: 'Living Room TV',
+    lanHost: '192.168.1.42',
+    lanPort: 45123,
+    payload: Object.freeze({
+      masterSeed: 'aa'.repeat(32),
+      channelKey: 'bb'.repeat(32),
+      accountKey: 'cc'.repeat(32),
+      inviterName: 'Owner Phone'
+    })
+  }),
+  expected: Object.freeze({
+    qrPayload:
+      'peartube://pair/ERERERERERERERERERERESIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi?m=c&pk=3333333333333333333333333333333333333333333333333333333333333333&lan=192.168.1.42%3A45123',
+    pairTopicHex: '3c58686152ba73202690f71e36dda7ec2ba74d7ff8945504f279d488d89c9a36',
+    inviteAuthKeyHex: 'a09531f69094f17a98e887a98cbef06b478cf4d0a53aa3fd91211d2f1b0fabfc',
+    inviteEncKeyHex: '56a025b20d5f803138194e221bf8aa2a80f61c62dfc767fe403291715c68326f',
+    nonceOCommitHex: 'd653ac4d41878c5f395ab8e7508f4e74f31e7c47753d313e5828c1761eb0cca1',
+    offerMacHex: '9ac02745e9110afab90eae5d5afd313aed9c9954f7ffa44dfe65302db4dcef76',
+    ackMacHex: 'debc2286c12ba00fdb2fd32ab5391287edc2985a833a27d88a4f462171835a37',
+    sasCode: '4926',
+    sessionKeyHex: 'd6bf07b674e92a849876909035d8687c8b485376473c2ff72586489782dff1ae',
+    ciphertextHex:
+      '62197eca184ef25e769f1af0db66471865205e6191130a59a3e28a1a7bfbd661bcd0ccd8a8acd02e26eae6b2501c81ab8dd2bec018ae09579a95158d23ed4160488b9b3ba2fd69877ed518c2a53ac6de1282f51bf3f74b123e8799cf06f7f7eb3265c868c95959b6821dbe69c6895661f4a0805e5f23e3b71afb6e277dfa2bb6d95add99a51c3754d746ac7bd7bd96e4aea3d00552894e02e7a68f765519c163cde027982143a30b33217dafaf8612a352f27c09746539bafc9c2f0e0bfb1cb7bd1dccdb6466b44a2e7350b377d23759559f5e7beee5de5eb6aca6cb9a88f24d33e6aba2542eb3d61176a683543c6d5640ca4347c0c925270051d4e790c200a8cb87ccad672dde49335964e2bc11378249485f6d9e6dd4a214aff6681d'
+  })
+})
 
 function requireCandidateModules() {
   assert.ok(PAIR_CANDIDATE, 'PAIR_CANDIDATE must be exported from spec/protocols.js')
@@ -65,27 +105,15 @@ function requireCandidateModules() {
     PAIR_CANDIDATE.ops.map((o) => o.name),
     ['offer', 'reveal', 'deliver', 'result']
   )
-  assert.equal(
-    typeof createPairCandidateInvite,
-    'function',
-    'createPairCandidateInvite must be exported'
-  )
-  assert.equal(
-    typeof parsePairCandidateInvite,
-    'function',
-    'parsePairCandidateInvite must be exported'
-  )
-  assert.equal(
-    typeof derivePairCandidateKeys,
-    'function',
-    'derivePairCandidateKeys must be exported'
-  )
-  assert.equal(typeof computePairNonceCommit, 'function', 'computePairNonceCommit must be exported')
-  assert.equal(
-    typeof generateCandidateShortCode,
-    'function',
-    'generateCandidateShortCode must be exported'
-  )
+  assert.equal(typeof createPairCandidateInvite, 'function')
+  assert.equal(typeof parsePairCandidateInvite, 'function')
+  assert.equal(typeof derivePairCandidateKeys, 'function')
+  assert.equal(typeof computePairNonceCommit, 'function')
+  assert.equal(PAIR_CANDIDATE_MAX_VALID_OFFERS, 1)
+  assert.equal(PAIR_CANDIDATE_REVEAL_TIMEOUT_MS, 30_000)
+  assert.equal(PAIR_CANDIDATE_MAX_NAME_BYTES, 128)
+  assert.equal(PAIR_CANDIDATE_MAX_ERROR_BYTES, 256)
+  assert.equal(PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES, 4096)
   assert.ok(candHostMod?.createCandidateHost, 'src/node/pair-candidate-host.js must exist')
   assert.ok(candDialerMod?.createCandidateDialer, 'src/node/pair-candidate-dialer.js must exist')
 }
@@ -135,7 +163,13 @@ async function noisePair(hostKeyPair, dialerKeyPair) {
 }
 
 // Test-only wire helper: executes offer -> reveal -> deliver with a custom payload over PAIR_CANDIDATE.
-async function sendRawCandidateDeliver(dialerNode, tvNode, qrPayload, payloadObj) {
+async function sendRawCandidateDeliver(
+  dialerNode,
+  tvNode,
+  qrPayload,
+  payloadObj,
+  rawCiphertext = null
+) {
   const parsed = parsePairCandidateInvite(qrPayload)
   const keys = derivePairCandidateKeys(parsed.candidateSecret)
   const conn = await dialerNode.connectPeer(tvNode.peerKey)
@@ -170,6 +204,13 @@ async function sendRawCandidateDeliver(dialerNode, tvNode, qrPayload, payloadObj
     assert.equal(ack.accepted, true)
     const rev = await ctrl.call('reveal', { sessionId: parsed.sessionId, nonceO }, 5_000)
     assert.equal(rev.ok, true)
+    if (rawCiphertext) {
+      return await ctrl.call(
+        'deliver',
+        { sessionId: parsed.sessionId, nonce: b4a.alloc(24, 1), ciphertext: rawCiphertext },
+        10_000
+      )
+    }
     const sessionKey = derivePairSessionKey(keys.inviteEncKey, {
       sessionId: parsed.sessionId,
       candidatePub: tvPub,
@@ -286,98 +327,131 @@ test(
   }
 )
 
-test('2. Candidate QR payload & 8-char short code carry zero seed bytes, use unambiguous alphabet, and round-trip cleanly', () => {
+test('2. QR-only candidate invite enforces pk-pinning, rejects short codes/missing pk, carries zero seed bytes, and matches :cand:v1 golden vectors', () => {
   requireCandidateModules()
   const seedHex = b4a.toString(mnemonicToMasterSeed(PHRASE_PHONE), 'hex')
-  const tvKey = 'cd'.repeat(32)
+  const { inputs, expected } = PAIR_CANDIDATE_GOLDEN_VECTORS
 
-  assert.doesNotMatch(CANDIDATE_SHORT_ALPHABET, /[0O1IL]/)
-  for (let i = 0; i < 200; i++) {
-    const code = generateCandidateShortCode()
-    assert.match(code, /^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/)
-    assert.doesNotMatch(code, /[0O1IL]/)
-    assert.equal(normalizeCandidateShortCode(code.toLowerCase().replace('-', ' ')), code)
-  }
-  for (const bad of ['0ABC-DEFG', 'OABC-DEFG', '1ABC-DEFG', 'IABC-DEFG', 'LABC-DEFG']) {
-    assert.equal(normalizeCandidateShortCode(bad), null)
-  }
+  // Reject missing pk on create and parse, plus unpinned short codes and v1 URIs without m=c.
+  assert.throws(() => createPairCandidateInvite({ peerKey: '' }), /peer key \(pk\)/i)
+  assert.throws(() => createPairCandidateInvite({ peerKey: 'not-hex' }), /peer key \(pk\)/i)
+  assert.throws(() => parsePairCandidateInvite('ABCD-EFGH'), /pk-pinned/i)
+  assert.throws(() => parsePairCandidateInvite('PT-AAAA-BBBB'), /pk-pinned/i)
 
-  const sid = b4a.alloc(16, 0x22)
-  const sec = b4a.alloc(32, 0x44)
+  const sid = b4a.from(inputs.sessionIdHex, 'hex')
+  const sec = b4a.from(inputs.candidateSecretHex, 'hex')
+  const candPub = b4a.from(inputs.candidatePubHex, 'hex')
+  const ownerPub = b4a.from(inputs.ownerPubHex, 'hex')
+  const nonceO = b4a.from(inputs.nonceOHex, 'hex')
+  const nonceC = b4a.from(inputs.nonceCHex, 'hex')
+  const payloadNonce = b4a.from(inputs.payloadNonceHex, 'hex')
+
   const inv = createPairCandidateInvite({
     sessionId: sid,
     candidateSecret: sec,
-    peerKey: tvKey,
-    lanHost: '192.168.1.42',
-    lanPort: 45123
+    peerKey: inputs.candidatePubHex,
+    lanHost: inputs.lanHost,
+    lanPort: inputs.lanPort
   })
-  assert.ok(inv.qrPayload.startsWith('peartube://pair/'))
-  assert.ok(inv.qrPayload.includes('?m=c&'))
-  assert.ok(inv.qrPayload.includes(`pk=${tvKey}`))
-  assert.ok(inv.qrPayload.includes('lan=192.168.1.42%3A45123'))
+  assert.equal(inv.qrPayload, expected.qrPayload)
+  assert.equal(inv.shortCode, undefined, 'PR 1 QR-only invite must not emit shortCode')
   assert.equal(inv.qrPayload.includes(seedHex), false)
   assert.equal(inv.qrPayload.includes('abandon'), false)
-  assert.equal(inv.shortCode.includes(seedHex.slice(0, 8)), false)
 
   const parsedUri = parseUri(inv.qrPayload)
   assert.equal(parsedUri.action, 'pair')
   assert.equal(parsedUri.mode, 'candidate')
-  assert.equal(parsedUri.peerKey, tvKey)
-  assert.equal(parsedUri.lanHost, '192.168.1.42')
-  assert.equal(parsedUri.lanPort, 45123)
+  assert.equal(parsedUri.peerKey, inputs.candidatePubHex)
+  assert.equal(parsedUri.lanHost, inputs.lanHost)
+  assert.equal(parsedUri.lanPort, inputs.lanPort)
 
   const fromQr = parsePairCandidateInvite(inv.qrPayload)
   assert.equal(fromQr.via, 'qr')
   assert.ok(b4a.equals(fromQr.sessionId, sid))
   assert.ok(b4a.equals(fromQr.candidateSecret, sec))
-  assert.equal(fromQr.peerKey, tvKey)
+  assert.equal(fromQr.peerKey, inputs.candidatePubHex)
 
-  const fromShort = parsePairCandidateInvite(inv.shortCode.toLowerCase())
-  assert.equal(fromShort.via, 'shortCode')
-  assert.equal(fromShort.shortCode, inv.shortCode)
-  assert.equal(fromShort.sessionId.byteLength, 16)
-  assert.equal(fromShort.candidateSecret.byteLength, 32)
+  // Missing pk in a candidate URI must be rejected.
+  const tokenPart = inv.qrPayload.split('peartube://pair/')[1].split('?')[0]
+  assert.throws(
+    () => parsePairCandidateInvite(`peartube://pair/${tokenPart}?m=c`),
+    /peer key \(pk\)/i
+  )
+  assert.throws(
+    () => parsePairCandidateInvite(`peartube://pair/${tokenPart}?pk=${inputs.candidatePubHex}`),
+    /m=c/
+  )
 
-  const v1Uri = `peartube://pair/${inv.qrPayload.split('peartube://pair/')[1].split('?')[0]}?pk=${tvKey}`
-  assert.throws(() => parsePairCandidateInvite(v1Uri), /m=c/)
+  // Verify every deterministic :cand:v1 cryptographic vector byte-for-byte (for Rust parity).
+  const keys = derivePairCandidateKeys(sec)
+  assert.equal(b4a.toString(keys.pairTopic, 'hex'), expected.pairTopicHex)
+  assert.equal(b4a.toString(keys.inviteAuthKey, 'hex'), expected.inviteAuthKeyHex)
+  assert.equal(b4a.toString(keys.inviteEncKey, 'hex'), expected.inviteEncKeyHex)
 
-  const candKeys = derivePairCandidateKeys(sec)
-  const v1Keys = derivePairKeys(sec)
-  const pubA = b4a.alloc(32, 0xaa)
-  const pubB = b4a.alloc(32, 0xbb)
-  const nC = b4a.alloc(32, 0xcc)
-  const nO = b4a.alloc(32, 0xdd)
-  const candSas = computePairSasCode(candKeys.inviteAuthKey, {
+  const nonceOCommit = computePairNonceCommit(nonceO)
+  assert.equal(b4a.toString(nonceOCommit, 'hex'), expected.nonceOCommitHex)
+
+  const offerMac = computePairCandidateOfferMac(keys.inviteAuthKey, {
     sessionId: sid,
-    candidatePub: pubA,
-    ownerPub: pubB,
-    nonceC: nC,
-    nonceO: nO
+    ownerPub,
+    candidatePub: candPub,
+    nonceOCommit,
+    phoneName: inputs.phoneName
   })
+  assert.equal(b4a.toString(offerMac, 'hex'), expected.offerMacHex)
+
+  const ackMac = computePairCandidateAckMac(keys.inviteAuthKey, {
+    sessionId: sid,
+    candidatePub: candPub,
+    ownerPub,
+    nonceOCommit,
+    nonceC,
+    deviceName: inputs.deviceName
+  })
+  assert.equal(b4a.toString(ackMac, 'hex'), expected.ackMacHex)
+
+  const sasCode = computePairSasCode(keys.inviteAuthKey, {
+    sessionId: sid,
+    candidatePub: candPub,
+    ownerPub,
+    nonceC,
+    nonceO
+  })
+  assert.equal(sasCode, expected.sasCode)
+
+  const v1Keys = derivePairKeys(sec)
   const v1Sas = computePairSasCode(v1Keys.inviteAuthKey, {
     sessionId: sid,
-    candidatePub: pubA,
-    inviterPub: pubB,
-    nonceC: nC
+    candidatePub: candPub,
+    inviterPub: ownerPub,
+    nonceC
   })
-  assert.match(candSas, /^\d{4}$/)
-  assert.match(v1Sas, /^\d{4}$/)
-  assert.notEqual(candSas, v1Sas)
+  assert.notEqual(sasCode, v1Sas)
+
+  const sessionKey = derivePairSessionKey(keys.inviteEncKey, {
+    sessionId: sid,
+    candidatePub: candPub,
+    nonceC,
+    nonceO
+  })
+  assert.equal(b4a.toString(sessionKey, 'hex'), expected.sessionKeyHex)
+
+  const enc = encryptPairPayload(sessionKey, inputs.payload, payloadNonce)
+  assert.equal(b4a.toString(enc.ciphertext, 'hex'), expected.ciphertextHex)
 })
 
 test(
-  '3. End-to-end peartube/pair-candidate/v1 (QR + short code + HTTP): commit-reveal & phone-only SAS approval links guest TV cleanly',
+  '3. End-to-end QR-only peartube/pair-candidate/v1 + HTTP: commit-reveal & phone-only SAS approval links guest TV cleanly',
   { timeout: 90_000 },
   async () => {
     requireCandidateModules()
     const testnet = await createTestnet(3)
     const dirTv = mkdtempSync(join(tmpdir(), 'pt-cand-tv-'))
     const dirPhone = mkdtempSync(join(tmpdir(), 'pt-cand-phone-'))
-    const dirTvShort = mkdtempSync(join(tmpdir(), 'pt-cand-tv-short-'))
     let tv = null
     let phone = null
-    let tvShort = null
     let tvSrv = null
+    let phoneSrv = null
     try {
       phone = await createNode({
         storage: dirPhone,
@@ -406,15 +480,21 @@ test(
       tv.onPairEvent((ev) => tvEvents.push(ev))
 
       tvSrv = createApi({ node: tv, apiToken: 'tv-tok' })
-      await new Promise((resolve) => tvSrv.listen(0, '127.0.0.1', resolve))
-      const base = `http://127.0.0.1:${tvSrv.address().port}`
-      const auth = { authorization: 'Bearer tv-tok', 'content-type': 'application/json' }
+      phoneSrv = createApi({ node: phone, apiToken: 'phone-tok' })
+      await Promise.all([
+        new Promise((resolve) => tvSrv.listen(0, '127.0.0.1', resolve)),
+        new Promise((resolve) => phoneSrv.listen(0, '127.0.0.1', resolve))
+      ])
+      const tvBase = `http://127.0.0.1:${tvSrv.address().port}`
+      const phoneBase = `http://127.0.0.1:${phoneSrv.address().port}`
+      const tvAuth = { authorization: 'Bearer tv-tok', 'content-type': 'application/json' }
+      const phoneAuth = { authorization: 'Bearer phone-tok', 'content-type': 'application/json' }
 
       const beforeStart = Date.now()
       const started = await (
-        await fetch(`${base}/v1/pair/start`, {
+        await fetch(`${tvBase}/v1/pair/start`, {
           method: 'POST',
-          headers: auth,
+          headers: tvAuth,
           body: JSON.stringify({ mode: 'candidate', deviceName: 'Living Room TV' })
         })
       ).json()
@@ -422,16 +502,23 @@ test(
       assert.equal(started.mode, 'candidate')
       assert.ok(started.qrPayload.startsWith('peartube://pair/'))
       assert.ok(started.qrPayload.includes('m=c'))
+      assert.ok(started.qrPayload.includes(`pk=${tv.peerKey}`))
+      assert.equal(started.shortCode, undefined)
       assert.ok(started.qrSvg.includes('<svg'))
-      assert.match(started.shortCode, /^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/)
       assert.ok(started.expiresAt >= beforeStart + PAIR_DEFAULT_TTL_MS - 5_000)
 
-      // Phone scans QR -> commit-reveal -> both compute matching 4-digit SAS.
-      const accepted = await phone.pairAccept({
-        uri: started.qrPayload,
-        phoneName: 'Owner Phone',
-        timeoutMs: 20_000
-      })
+      // Phone scans QR via HTTP /v1/pair/accept -> commit-reveal -> matching 4-digit SAS.
+      const accepted = await (
+        await fetch(`${phoneBase}/v1/pair/accept`, {
+          method: 'POST',
+          headers: phoneAuth,
+          body: JSON.stringify({
+            uri: started.qrPayload,
+            phoneName: 'Owner Phone',
+            timeoutMs: 20_000
+          })
+        })
+      ).json()
       assert.equal(accepted.mode, 'candidate')
       assert.match(accepted.sasCode, /^\d{4}$/)
       assert.equal(accepted.deviceName, 'Living Room TV')
@@ -446,15 +533,21 @@ test(
       assert.equal(tvSasEv.code, accepted.sasCode)
       assert.equal(tv.pairStatus().sasCode, accepted.sasCode)
 
-      // Phone-only approval triggers deliver -> TV verifies & links.
-      const approved = await phone.pairApprove(accepted.requestId)
+      // Phone-only approval via HTTP /v1/pair/approve triggers deliver -> TV verifies & links.
+      const approved = await (
+        await fetch(`${phoneBase}/v1/pair/approve`, {
+          method: 'POST',
+          headers: phoneAuth,
+          body: JSON.stringify({ requestId: accepted.requestId })
+        })
+      ).json()
       assert.equal(approved.linked, true)
       assert.equal(approved.approved, true)
       assert.equal(approved.reason, '')
       assert.equal(approved.rolledBack, false)
 
       const types = tvEvents.map((e) => e.type)
-      for (const expected of [
+      for (const exp of [
         'phoneConnected',
         'sas',
         'reopening',
@@ -462,10 +555,7 @@ test(
         'refreshing',
         'linked'
       ]) {
-        assert.ok(
-          types.includes(expected),
-          `TV must emit ${expected} event (got: ${types.join(', ')})`
-        )
+        assert.ok(types.includes(exp), `TV must emit ${exp} event (got: ${types.join(', ')})`)
       }
       assert.ok(types.indexOf('phoneConnected') < types.indexOf('sas'))
       assert.ok(types.indexOf('reopening') < types.indexOf('verifying'))
@@ -517,44 +607,12 @@ test(
         { label: 'Migrated guest clip visible in linked channel' }
       )
       assert.equal(migratedEntry[0].title, 'TV Guest Clip')
-
-      // Verify 8-char short code end-to-end via HTTP /v1/pair/accept & /v1/pair/approve.
-      tvShort = await createNode({ storage: dirTvShort, guest: true, bootstrap: testnet.bootstrap })
-      const phoneSrv = createApi({ node: phone, apiToken: 'phone-tok' })
-      await new Promise((resolve) => phoneSrv.listen(0, '127.0.0.1', resolve))
-      try {
-        const phoneBase = `http://127.0.0.1:${phoneSrv.address().port}`
-        const phoneAuth = { authorization: 'Bearer phone-tok', 'content-type': 'application/json' }
-        const startedShort = tvShort.pairStart({ mode: 'candidate', deviceName: 'Bedroom TV' })
-        const acceptedShort = await (
-          await fetch(`${phoneBase}/v1/pair/accept`, {
-            method: 'POST',
-            headers: phoneAuth,
-            body: JSON.stringify({
-              code: startedShort.shortCode,
-              phoneName: 'Owner Phone',
-              timeoutMs: 25_000
-            })
-          })
-        ).json()
-        assert.equal(acceptedShort.sasCode, tvShort.pairStatus().sasCode)
-        const resShort = await (
-          await fetch(`${phoneBase}/v1/pair/approve`, {
-            method: 'POST',
-            headers: phoneAuth,
-            body: JSON.stringify({ requestId: acceptedShort.requestId })
-          })
-        ).json()
-        assert.equal(resShort.linked, true)
-      } finally {
-        await new Promise((resolve) => phoneSrv.close(() => resolve()))
-      }
     } finally {
       if (tvSrv) await new Promise((resolve) => tvSrv.close(() => resolve()))
-      await Promise.allSettled([tv?.close(), phone?.close(), tvShort?.close(), testnet.destroy()])
+      if (phoneSrv) await new Promise((resolve) => phoneSrv.close(() => resolve()))
+      await Promise.allSettled([tv?.close(), phone?.close(), testnet.destroy()])
       rmSync(dirTv, { recursive: true, force: true })
       rmSync(dirPhone, { recursive: true, force: true })
-      rmSync(dirTvShort, { recursive: true, force: true })
     }
   }
 )
@@ -677,7 +735,7 @@ test(
       assert.equal(resTampered.accepted, false)
       assert.equal(resTampered.error, 'auth_failed')
 
-      // (d) v1-labeled MAC replay (both v1 key derivation and v1 label with cand key)
+      // (d) v1-labeled MAC replay
       const v1Keys = derivePairKeys(parsed.candidateSecret)
       const v1Mac = computePairRequestMac(v1Keys.inviteAuthKey, {
         sessionId: parsed.sessionId,
@@ -721,8 +779,8 @@ test(
       assert.equal(resV1Label.accepted, false)
       assert.equal(resV1Label.error, 'auth_failed')
 
-      // (e) Commit-reveal integrity: valid offer accepted without showing SAS; skipping reveal is rejected;
-      //     tampered nonceO not matching nonceOCommit is rejected BEFORE SAS is shown!
+      // (e) Commit-reveal integrity: valid offer accepted without showing SAS; skipping reveal rejected;
+      //     tampered nonceO not matching nonceOCommit rejected BEFORE SAS is shown.
       const validOfferMac = computePairCandidateOfferMac(realKeys.inviteAuthKey, {
         sessionId: parsed.sessionId,
         ownerPub,
@@ -745,8 +803,7 @@ test(
       assert.equal(tv.pairStatus().sasCode, '', 'SAS must NOT be shown before reveal succeeds')
       assert.equal(
         tvEvents.some((e) => e.type === 'sas'),
-        false,
-        'sas event must NOT fire before reveal'
+        false
       )
 
       const skipRevealRes = await ctrl.call(
@@ -768,8 +825,7 @@ test(
       assert.equal(badRevealRes.error, 'commit_mismatch')
       assert.equal(
         tvEvents.some((e) => e.type === 'sas'),
-        false,
-        'tampered reveal must NEVER show SAS'
+        false
       )
       assert.equal(tv.pairStatus().active, false)
       assert.equal(tv.status().channel, oldChannel)
@@ -871,7 +927,6 @@ test(
       tv.setupVault({ passphrase: 'tv-vault-passphrase', iterations: 10_000 })
       tv.lockVault()
 
-      // (a) Locked TV rejects pairStart(candidate) immediately with vault_locked before QR.
       assert.throws(
         () => tv.pairStart({ mode: 'candidate' }),
         (err) => err?.code === 'vault_locked' && /vault_locked/.test(err.message)
@@ -889,7 +944,7 @@ test(
       assert.equal(httpRes.status, 423)
       assert.equal((await httpRes.json()).code, 'vault_locked')
 
-      // (b) Pre-switch mid-flow lock: returns linked:false, reason:vault_locked, rolledBack:false.
+      // Pre-switch mid-flow lock
       tv.unlockVault({ passphrase: 'tv-vault-passphrase' })
       const started1 = tv.pairStart({ mode: 'candidate', deviceName: 'Vault TV' })
       const accepted1 = await phone.pairAccept({
@@ -903,9 +958,7 @@ test(
       assert.equal(res1.reason, 'vault_locked')
       assert.equal(res1.rolledBack, false)
 
-      // (c) Post-switch mid-flow lock (inside verifyLink AFTER switchMasterSeed wrote vault.enc!):
-      //     Must restore vault.enc on disk even while locked, keep idVault=null (no epochKey leak),
-      //     and recover the ORIGINAL TV channelKey/seed after unlocking again!
+      // Post-switch mid-flow lock (inside verifyLink AFTER switchMasterSeed wrote vault.enc)
       tv.unlockVault({ passphrase: 'tv-vault-passphrase' })
       const started2 = tv.pairStart({
         mode: 'candidate',
@@ -925,29 +978,19 @@ test(
       assert.equal(res2.reason, 'vault_locked')
       assert.equal(res2.rolledBack, true)
 
-      // While STILL locked after rollback, identity() must NOT leak epochKey!
       assert.equal(tv.vaultStatus().locked, true)
-      assert.equal(
-        tv.vaultStatus().channelKey,
-        oldChannel,
-        'restored vault.enc metadata must hold old TV channel'
-      )
+      assert.equal(tv.vaultStatus().channelKey, oldChannel)
       const lockedId = await tv.identity()
       assert.equal(lockedId.vaultLocked, true)
-      assert.equal(
-        lockedId.epochKey,
-        undefined,
-        'locked rollback must never leak epochKey in identity()'
-      )
+      assert.equal(lockedId.epochKey, undefined)
       assert.equal(lockedId.accessUri, undefined)
 
-      // After unlocking again, TV must still have its ORIGINAL channelKey/seed, NOT the phone's!
       tv.unlockVault({ passphrase: 'tv-vault-passphrase' })
       assert.equal(tv.status().channel, oldChannel)
       assert.equal((await tv.identity()).channel, oldChannel)
       assert.equal(tv.vaultStatus().channelKey, oldChannel)
 
-      // Also verify locked Phone rejects pairAccept immediately with vault_locked.
+      // Locked Phone rejects pairAccept immediately with vault_locked
       phone.setupVault({ passphrase: 'phone-vault-passphrase', iterations: 10_000 })
       phone.lockVault()
       const s3 = tv.pairStart({ mode: 'candidate', deviceName: 'Vault TV' })
@@ -992,7 +1035,6 @@ test(
       const tvEvents = []
       tv.onPairEvent((ev) => tvEvents.push(ev))
 
-      // (a) Direct Protomux deliver with mismatched channelKey (no production overridePayload!).
       const started = tv.pairStart({ mode: 'candidate', deviceName: 'Mismatch TV' })
       const phoneSeedHex = b4a.toString(mnemonicToMasterSeed(PHRASE_PHONE), 'hex')
       const phoneDerived = deriveIdentityFromSeed(phoneSeedHex)
@@ -1005,14 +1047,13 @@ test(
         })
         assert.equal(res.linked, false)
         assert.equal(res.reason, 'channel_mismatch')
-        assert.equal(res.rolledBack, false, 'pre-switch channel_mismatch must not claim rolledBack')
+        assert.equal(res.rolledBack, false)
       } finally {
         phoneDerived.zeroize()
       }
       assert.equal(
         tvEvents.some((e) => e.type === 'reopening'),
-        false,
-        'pre-switch channel_mismatch must reject before switchMasterSeed/reopening'
+        false
       )
       assert.ok(
         tvEvents.some(
@@ -1022,7 +1063,6 @@ test(
       assert.equal(tv.status().channel, oldChannel)
       assert.equal(readFileSync(join(dirTv, 'identity.json'), 'utf8'), oldIdentityFile)
 
-      // (b) Guest TV verification hook fails AFTER switchMasterSeed -> rolls back and removes identity.json.
       guestTv = await createNode({ storage: dirGuest, guest: true, bootstrap: testnet.bootstrap })
       const guestEvents = []
       guestTv.onPairEvent((ev) => guestEvents.push(ev))
@@ -1049,11 +1089,7 @@ test(
             e.rolledBack === true
         )
       )
-      assert.equal(
-        existsSync(join(dirGuest, 'identity.json')),
-        false,
-        'rollback must remove newly written identity.json for guest TV'
-      )
+      assert.equal(existsSync(join(dirGuest, 'identity.json')), false)
       assert.equal((await guestTv.identity()).guest, true)
       assert.equal((await guestTv.identity()).mnemonicSet, false)
     } finally {
@@ -1066,7 +1102,7 @@ test(
 )
 
 test(
-  '8. pairCancel invalidates old QR and short code immediately so scanning an old code fails cleanly',
+  '8. pairCancel invalidates old QR immediately so scanning an old QR fails cleanly',
   { timeout: 60_000 },
   async () => {
     requireCandidateModules()
@@ -1100,7 +1136,6 @@ test(
 
       const freshSession = tv.pairStart({ mode: 'candidate', deviceName: 'Cancel TV' })
       assert.notEqual(freshSession.sessionId, oldSession.sessionId)
-      assert.notEqual(freshSession.shortCode, oldSession.shortCode)
       await assert.rejects(
         () =>
           phone.pairAccept({
@@ -1110,16 +1145,8 @@ test(
           }),
         /invalid_session/i
       )
-      await assert.rejects(
-        () =>
-          phone.pairAccept({
-            code: oldSession.shortCode,
-            phoneName: 'Owner Phone',
-            timeoutMs: 3_000
-          }),
-        /Timed out|Could not reach|invalid_session/i
-      )
 
+      // Positive control: fresh QR succeeds cleanly.
       const acc = await phone.pairAccept({
         uri: freshSession.qrPayload,
         phoneName: 'Owner Phone',
@@ -1137,17 +1164,16 @@ test(
 )
 
 test(
-  '9. Short-code pairAccept never leaks offers to pre-existing unrelated peers in peerConns serving PAIR_CANDIDATE',
+  '9. MAX_VALID_OFFERS=1: a 2nd valid offer (same or different ownerPub) is rejected and kills/zeroizes the active session',
   { timeout: 60_000 },
   async () => {
     requireCandidateModules()
     const testnet = await createTestnet(3)
-    const dirTv = mkdtempSync(join(tmpdir(), 'pt-cand-noleak-tv-'))
-    const dirPhone = mkdtempSync(join(tmpdir(), 'pt-cand-noleak-phone-'))
-    const dirStranger = mkdtempSync(join(tmpdir(), 'pt-cand-noleak-stranger-'))
+    const dirTv = mkdtempSync(join(tmpdir(), 'pt-cand-maxoffer-tv-'))
+    const dirPhone = mkdtempSync(join(tmpdir(), 'pt-cand-maxoffer-phone-'))
     let tv = null
     let phone = null
-    let stranger = null
+    let ctrl = null
     try {
       tv = await createNode({ storage: dirTv, guest: true, bootstrap: testnet.bootstrap })
       phone = await createNode({
@@ -1155,64 +1181,255 @@ test(
         mnemonic: PHRASE_PHONE,
         bootstrap: testnet.bootstrap
       })
-      stranger = await createNode({
-        storage: dirStranger,
-        mnemonic: generateMnemonic(12),
-        bootstrap: testnet.bootstrap
-      })
+      const tvEvents = []
+      tv.onPairEvent((ev) => tvEvents.push(ev))
 
-      // Stranger serves PAIR_CANDIDATE and counts every incoming offer on the pre-existing connection.
-      let strangerOfferCount = 0
-      const attachProbe = (conn) => {
-        serveChannel(conn, {
+      const started = tv.pairStart({ mode: 'candidate', deviceName: 'One-Offer TV' })
+      const parsed = parsePairCandidateInvite(started.qrPayload)
+      const keys = derivePairCandidateKeys(parsed.candidateSecret)
+      const conn = await phone.connectPeer(tv.peerKey)
+      ctrl = await openChannel(
+        conn,
+        {
           spec: PAIR_CANDIDATE,
-          label: 'StrangerProbe',
-          handlers: {
-            offer() {
-              strangerOfferCount++
-              return {
-                accepted: false,
-                nonceC: b4a.alloc(32),
-                mac: b4a.alloc(32),
-                deviceName: '',
-                error: 'invalid_session'
-              }
-            }
-          }
-        })
-      }
-      stranger.onConnection(attachProbe)
-      for (const c of stranger.peerConnections()) attachProbe(c)
+          label: 'DevicePairCandidate',
+          refused: 'refused',
+          duplicate: 'duplicate',
+          timedOut: 'timedOut'
+        },
+        10_000
+      )
 
-      // Pre-connect Phone to Stranger so Stranger is in Phone's ctx.net.peerConns BEFORE short-code pairing.
-      await phone.connectPeer(stranger.peerKey)
-      assert.ok(phone.peerConnections().size >= 1)
+      const ownerPub = phone.swarm.keyPair.publicKey
+      const tvPub = conn.remotePublicKey
 
-      const started = tv.pairStart({ mode: 'candidate', deviceName: 'Real TV' })
-      const accepted = await phone.pairAccept({
-        code: started.shortCode,
-        phoneName: 'Owner Phone',
-        timeoutMs: 25_000
+      // 1st valid offer succeeds.
+      const c1 = computePairNonceCommit(randomBytes(32))
+      const m1 = computePairCandidateOfferMac(keys.inviteAuthKey, {
+        sessionId: parsed.sessionId,
+        ownerPub,
+        candidatePub: tvPub,
+        nonceOCommit: c1,
+        phoneName: 'Phone 1'
       })
-      assert.equal(accepted.sasCode, tv.pairStatus().sasCode)
-      const linked = await phone.pairApprove(accepted.requestId)
-      assert.equal(linked.linked, true)
-      assert.equal(
-        strangerOfferCount,
-        0,
-        'short-code pairing must send 0 offers to pre-existing unrelated peers in peerConns'
+      const ack1 = await ctrl.call(
+        'offer',
+        { sessionId: parsed.sessionId, ownerPub, nonceOCommit: c1, mac: m1, phoneName: 'Phone 1' },
+        5_000
+      )
+      assert.equal(ack1.accepted, true)
+      assert.equal(tv.pairStatus().active, true)
+
+      // 2nd valid offer on the same session must be rejected AND invalidate the active session immediately.
+      const c2 = computePairNonceCommit(randomBytes(32))
+      const m2 = computePairCandidateOfferMac(keys.inviteAuthKey, {
+        sessionId: parsed.sessionId,
+        ownerPub,
+        candidatePub: tvPub,
+        nonceOCommit: c2,
+        phoneName: 'Phone 1 Retry'
+      })
+      // Either structured offer_limit_exceeded or channel close after host endActive is an immediate abort.
+      let ack2 = null
+      try {
+        ack2 = await ctrl.call(
+          'offer',
+          {
+            sessionId: parsed.sessionId,
+            ownerPub,
+            nonceOCommit: c2,
+            mac: m2,
+            phoneName: 'Phone 1 Retry'
+          },
+          5_000
+        )
+      } catch (err) {
+        assert.match(err.message, /closed/i)
+      }
+      if (ack2) {
+        assert.equal(ack2.accepted, false)
+        assert.equal(ack2.error, 'offer_limit_exceeded')
+      }
+      assert.equal(tv.pairStatus().active, false, '2nd valid offer must end the active session')
+      assert.ok(
+        tvEvents.some((e) => e.type === 'failed' && e.reason === 'offer_limit_exceeded'),
+        'host must emit failed(offer_limit_exceeded)'
       )
     } finally {
-      await Promise.allSettled([tv?.close(), phone?.close(), stranger?.close(), testnet.destroy()])
+      ctrl?.close()
+      await Promise.allSettled([tv?.close(), phone?.close(), testnet.destroy()])
       rmSync(dirTv, { recursive: true, force: true })
       rmSync(dirPhone, { recursive: true, force: true })
-      rmSync(dirStranger, { recursive: true, force: true })
     }
   }
 )
 
 test(
-  '10. Stale guest:true on an already-seeded node never hides the existing seed or channel',
+  '10. Wire field byte caps (phoneName/deviceName/ciphertext) and unrevealed peer timeout are strictly enforced',
+  { timeout: 60_000 },
+  async () => {
+    requireCandidateModules()
+    const testnet = await createTestnet(3)
+    const dirTv = mkdtempSync(join(tmpdir(), 'pt-cand-caps-tv-'))
+    const dirPhone = mkdtempSync(join(tmpdir(), 'pt-cand-caps-phone-'))
+    let tv = null
+    let phone = null
+    let ctrl = null
+    let fakeCtrlHost = null
+    try {
+      tv = await createNode({ storage: dirTv, guest: true, bootstrap: testnet.bootstrap })
+      phone = await createNode({
+        storage: dirPhone,
+        mnemonic: PHRASE_PHONE,
+        bootstrap: testnet.bootstrap
+      })
+      const tvEvents = []
+      tv.onPairEvent((ev) => tvEvents.push(ev))
+
+      // (a) Oversize phoneName (> 128 bytes) rejected cleanly by host.
+      const s1 = tv.pairStart({ mode: 'candidate', deviceName: 'Caps TV', revealTimeoutMs: 250 })
+      const p1 = parsePairCandidateInvite(s1.qrPayload)
+      const k1 = derivePairCandidateKeys(p1.candidateSecret)
+      const conn = await phone.connectPeer(tv.peerKey)
+      ctrl = await openChannel(
+        conn,
+        {
+          spec: PAIR_CANDIDATE,
+          label: 'DevicePairCandidate',
+          refused: 'refused',
+          duplicate: 'duplicate',
+          timedOut: 'timedOut'
+        },
+        10_000
+      )
+      const ownerPub = phone.swarm.keyPair.publicKey
+      const tvPub = conn.remotePublicKey
+      const c1 = computePairNonceCommit(randomBytes(32))
+      const resBigName = await ctrl.call(
+        'offer',
+        {
+          sessionId: p1.sessionId,
+          ownerPub,
+          nonceOCommit: c1,
+          mac: b4a.alloc(32),
+          phoneName: 'A'.repeat(PAIR_CANDIDATE_MAX_NAME_BYTES + 1)
+        },
+        5_000
+      )
+      assert.equal(resBigName.accepted, false)
+      assert.equal(resBigName.error, 'name_too_long')
+
+      // (b) Accepted-but-unrevealed peer times out after revealTimeoutMs and closes session cleanly.
+      const validMac = computePairCandidateOfferMac(k1.inviteAuthKey, {
+        sessionId: p1.sessionId,
+        ownerPub,
+        candidatePub: tvPub,
+        nonceOCommit: c1,
+        phoneName: 'Slow Phone'
+      })
+      const offerAck = await ctrl.call(
+        'offer',
+        {
+          sessionId: p1.sessionId,
+          ownerPub,
+          nonceOCommit: c1,
+          mac: validMac,
+          phoneName: 'Slow Phone'
+        },
+        5_000
+      )
+      assert.equal(offerAck.accepted, true)
+      await waitFor(() => !tv.pairStatus().active, {
+        timeoutMs: 3_000,
+        label: 'unrevealed offer times out and closes session'
+      })
+      assert.ok(tvEvents.some((e) => e.type === 'failed' && e.reason === 'reveal_timeout'))
+      ctrl.close()
+      ctrl = null
+
+      // (c) Oversize ciphertext (> 4096 bytes) rejected cleanly by host.
+      const s2 = tv.pairStart({ mode: 'candidate', deviceName: 'Caps TV' })
+      const bigCtRes = await sendRawCandidateDeliver(
+        phone,
+        tv,
+        s2.qrPayload,
+        null,
+        b4a.alloc(PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES + 1, 0xab)
+      )
+      assert.equal(bigCtRes.linked, false)
+      assert.equal(bigCtRes.reason, 'ciphertext_too_large')
+      assert.equal(bigCtRes.rolledBack, false)
+
+      // (d) Oversize deviceName (> 128 bytes) in TV offer-ack rejected cleanly by dialer.
+      const fakeKeyPair = NoiseSecretStream.keyPair()
+      const dialerKeyPair = NoiseSecretStream.keyPair()
+      const dirFakeDialer = mkdtempSync(join(tmpdir(), 'pt-cand-bigdev-'))
+      try {
+        const dialerId = createIdentity({ storage: dirFakeDialer, mnemonic: PHRASE_PHONE })
+        const [sa, sb] = await noisePair(fakeKeyPair, dialerKeyPair)
+        const inv = createPairCandidateInvite({
+          peerKey: b4a.toString(fakeKeyPair.publicKey, 'hex')
+        })
+        fakeCtrlHost = serveChannel(sa, {
+          spec: PAIR_CANDIDATE,
+          label: 'BigDevHost',
+          handlers: {
+            offer() {
+              return {
+                accepted: true,
+                nonceC: randomBytes(32),
+                mac: b4a.alloc(32),
+                deviceName: 'T'.repeat(PAIR_CANDIDATE_MAX_NAME_BYTES + 1),
+                error: ''
+              }
+            }
+          }
+        })
+        const dialer = candDialerMod.createCandidateDialer(
+          {
+            identity: dialerId,
+            net: {
+              swarm: {
+                keyPair: dialerKeyPair,
+                join: () => ({
+                  refresh: () => Promise.resolve(),
+                  destroy: () => Promise.resolve()
+                }),
+                joinPeer: () => {}
+              },
+              lan: null,
+              peerConns: new Set([sb]),
+              connListeners: new Set(),
+              joinLanTopic: () => {},
+              leaveLanTopic: () => {}
+            },
+            life: { closing: false },
+            update: () => {}
+          },
+          { notify: () => {}, emitEvent: () => {} }
+        )
+        await assert.rejects(
+          () => dialer.accept({ uri: inv.qrPayload, phoneName: 'Phone', timeoutMs: 5_000 }),
+          (err) => err?.code === 'name_too_long'
+        )
+        dialer.close()
+        sa.destroy()
+        sb.destroy()
+      } finally {
+        fakeCtrlHost?.()
+        rmSync(dirFakeDialer, { recursive: true, force: true })
+      }
+    } finally {
+      ctrl?.close()
+      await Promise.allSettled([tv?.close(), phone?.close(), testnet.destroy()])
+      rmSync(dirTv, { recursive: true, force: true })
+      rmSync(dirPhone, { recursive: true, force: true })
+    }
+  }
+)
+
+test(
+  '11. Stale guest:true on an already-seeded node never hides the existing seed or channel',
   { timeout: 60_000 },
   async () => {
     requireCandidateModules()
@@ -1227,7 +1444,6 @@ test(
       await node1.close()
       node1 = null
 
-      // Reopen the SAME already-seeded storage directory with a stale guest: true flag.
       node2 = await createNode({ storage: dir, guest: true, bootstrap: [] })
       assert.equal(node2.status().guest, false, 'stale guest:true must not hide an existing seed')
       assert.equal(node2.status().channel, originalChannel)
@@ -1244,7 +1460,7 @@ test(
 )
 
 test(
-  '11. Buffer zeroization and topic-leave verification on cancel, phone deny, and TTL timeout',
+  '12. Buffer zeroization and topic-leave verification on cancel, phone deny, and TTL timeout',
   { timeout: 30_000 },
   async () => {
     requireCandidateModules()
@@ -1328,29 +1544,23 @@ test(
     let sa = null
     let sb = null
     try {
-      // (a) pairCancel leaves both QR & short-code topics AND zeroizes all 6 host secret/key buffers.
+      // (a) pairCancel leaves QR topic AND zeroizes all 3 host secret/key buffers.
       zeroedBufs.length = 0
       hostTopics.length = 0
       hostLanLeft.length = 0
       host.start({ deviceName: 'Zero TV' })
-      assert.equal(hostTopics.length, 2, 'host must join both QR and short-code topics')
+      assert.equal(hostTopics.length, 1, 'QR-only host must join exactly 1 pair topic')
       host.cancel('user_cancelled')
       assert.equal(
         hostTopics.every((t) => t.destroyed),
-        true,
-        'pairCancel must destroy both QR and short-code swarm topic sessions'
+        true
       )
       assert.ok(hostLanLeft.includes('pair-cand:host'))
-      assert.ok(hostLanLeft.includes('pair-cand:host-short'))
       assert.ok(
-        zeroedBufs.length >= 6,
-        `expected >=6 zeroized host buffers on cancel, got ${zeroedBufs.length}`
+        zeroedBufs.length >= 3,
+        `expected >=3 zeroized host buffers on cancel, got ${zeroedBufs.length}`
       )
-      assert.equal(
-        zeroedBufs.every(allZero),
-        true,
-        'every zeroized buffer must contain only 0 bytes'
-      )
+      assert.equal(zeroedBufs.every(allZero), true)
 
       // (b) Phone deny destroys dialer & host topics AND zeroizes all secret/key/nonce buffers.
       zeroedBufs.length = 0
@@ -1382,12 +1592,12 @@ test(
       )
       assert.ok(dialerLanLeft.includes('pair-cand:dial'))
       assert.ok(
-        zeroedBufs.length >= 12,
-        `expected >=12 zeroized buffers across host+dialer on deny, got ${zeroedBufs.length}`
+        zeroedBufs.length >= 10,
+        `expected >=10 zeroized buffers across host+dialer on deny, got ${zeroedBufs.length}`
       )
       assert.equal(zeroedBufs.every(allZero), true)
 
-      // (c) TTL timeout destroys both topics AND zeroizes all host secret/key buffers.
+      // (c) TTL timeout destroys topic AND zeroizes all host secret/key buffers.
       zeroedBufs.length = 0
       hostTopics.length = 0
       hostLanLeft.length = 0
@@ -1398,10 +1608,9 @@ test(
         true
       )
       assert.ok(hostLanLeft.includes('pair-cand:host'))
-      assert.ok(hostLanLeft.includes('pair-cand:host-short'))
       assert.ok(
-        zeroedBufs.length >= 6,
-        `expected >=6 zeroized host buffers on timeout, got ${zeroedBufs.length}`
+        zeroedBufs.length >= 3,
+        `expected >=3 zeroized host buffers on timeout, got ${zeroedBufs.length}`
       )
       assert.equal(zeroedBufs.every(allZero), true)
     } finally {

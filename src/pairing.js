@@ -8,11 +8,11 @@ import { hmacSha256, sha256 } from './crypto-primitives.js'
 import { HEX64, cleanName, parseUri } from './protocol.js'
 
 export const PAIR_DEFAULT_TTL_MS = 5 * 60 * 1000
-// Unambiguous alphabet for 8-char candidate short codes (excludes 0, O, 1, I, L).
-export const CANDIDATE_SHORT_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'
-const CANDIDATE_SHORT_SET = new Set(CANDIDATE_SHORT_ALPHABET)
-const CANDIDATE_SHORT_LIMIT =
-  Math.floor(256 / CANDIDATE_SHORT_ALPHABET.length) * CANDIDATE_SHORT_ALPHABET.length
+export const PAIR_CANDIDATE_REVEAL_TIMEOUT_MS = 30 * 1000
+export const PAIR_CANDIDATE_MAX_VALID_OFFERS = 1
+export const PAIR_CANDIDATE_MAX_NAME_BYTES = 128
+export const PAIR_CANDIDATE_MAX_ERROR_BYTES = 256
+export const PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES = 4096
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
 const CROCKFORD_MAP = new Map()
 for (let i = 0; i < CROCKFORD.length; i++) CROCKFORD_MAP.set(CROCKFORD[i], i)
@@ -106,42 +106,20 @@ export function createPairInvite({
   }
 }
 
-export function generateCandidateShortCode() {
-  let raw = ''
-  while (raw.length < 8) {
-    const chunk = randomBytes(16)
-    for (let i = 0; i < chunk.byteLength && raw.length < 8; i++) {
-      const b = chunk[i]
-      if (b < CANDIDATE_SHORT_LIMIT)
-        raw += CANDIDATE_SHORT_ALPHABET[b % CANDIDATE_SHORT_ALPHABET.length]
-    }
+export function capUtf8Bytes(str, maxBytes) {
+  const text = String(str || '').toWellFormed()
+  if (b4a.byteLength(text) <= maxBytes) return text
+  let out = ''
+  for (const ch of text) {
+    if (b4a.byteLength(out + ch) > maxBytes) break
+    out += ch
   }
-  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}`
-}
-
-export function normalizeCandidateShortCode(raw) {
-  const clean = String(raw || '')
-    .toUpperCase()
-    .replace(/[\s-]+/g, '')
-  if (clean.length !== 8) return null
-  for (let i = 0; i < clean.length; i++) {
-    if (!CANDIDATE_SHORT_SET.has(clean[i])) return null
-  }
-  return `${clean.slice(0, 4)}-${clean.slice(4, 8)}`
-}
-
-export function deriveCandidateShortSession(shortCode) {
-  const canonical = normalizeCandidateShortCode(shortCode)
-  if (!canonical) throw new Error('Invalid 8-character PearTube pairing code')
-  const sessionId = sha256('peartube:pair-cand-short-sid:v1:', canonical).subarray(0, 16)
-  const candidateSecret = sha256('peartube:pair-cand-short-sec:v1:', canonical)
-  return { shortCode: canonical, sessionId, candidateSecret }
+  return out
 }
 
 export function createPairCandidateInvite({
   sessionId = null,
   candidateSecret = null,
-  shortCode = null,
   peerKey = '',
   lanHost = '',
   lanPort = 0
@@ -151,15 +129,15 @@ export function createPairCandidateInvite({
   if (sid.byteLength !== 16 || sec.byteLength !== 32) {
     throw new Error('Candidate pairing sessionId must be 16 bytes and candidateSecret 32 bytes')
   }
-  const code = shortCode ? normalizeCandidateShortCode(shortCode) : generateCandidateShortCode()
-  if (!code) throw new Error('Invalid 8-character PearTube pairing code')
-  const payload = b4a.concat([sid, sec])
-  const token = bytesToBase64Url(payload)
   const pk = String(peerKey || '')
     .trim()
     .toLowerCase()
-  const q = ['m=c']
-  if (HEX64.test(pk)) q.push(`pk=${pk}`)
+  if (!HEX64.test(pk)) {
+    throw new Error('Candidate pairing requires a 64-hex peer key (pk)')
+  }
+  const payload = b4a.concat([sid, sec])
+  const token = bytesToBase64Url(payload)
+  const q = ['m=c', `pk=${pk}`]
   if (lanHost && lanPort > 0) q.push(`lan=${encodeURIComponent(`${lanHost}:${Number(lanPort)}`)}`)
   const qrPayload = `peartube://pair/${token}?${q.join('&')}`
   return {
@@ -167,43 +145,36 @@ export function createPairCandidateInvite({
     sessionId: sid,
     candidateSecret: sec,
     sessionIdHex: b4a.toString(sid, 'hex'),
-    qrPayload,
-    shortCode: code
+    peerKey: pk,
+    qrPayload
   }
 }
 
 export function parsePairCandidateInvite(raw) {
   const trimmed = String(raw || '').trim()
-  if (!trimmed) throw new Error('Candidate pairing link or short code required')
-  if (/^peartube:/i.test(trimmed)) {
-    const parsed = parseUri(trimmed)
-    if (parsed.action !== 'pair' || parsed.mode !== 'candidate') {
-      throw new Error('Expected a candidate peartube://pair/?m=c link')
-    }
-    const bytes = base64UrlToBytes(parsed.token)
-    if (!bytes || bytes.byteLength !== 48)
-      throw new Error('Malformed peartube://pair candidate payload')
-    return {
-      mode: 'candidate',
-      via: 'qr',
-      sessionId: bytes.subarray(0, 16),
-      candidateSecret: bytes.subarray(16, 48),
-      peerKey: parsed.peerKey,
-      lanHost: parsed.lanHost,
-      lanPort: parsed.lanPort,
-      shortCode: ''
-    }
+  if (!trimmed) throw new Error('Candidate pairing QR link required')
+  if (!/^peartube:/i.test(trimmed)) {
+    throw new Error('Candidate pairing requires a pk-pinned peartube://pair/?m=c QR link')
   }
-  const derived = deriveCandidateShortSession(trimmed)
+  const parsed = parseUri(trimmed)
+  if (parsed.action !== 'pair' || parsed.mode !== 'candidate') {
+    throw new Error('Expected a candidate peartube://pair/?m=c link')
+  }
+  if (!HEX64.test(parsed.peerKey || '')) {
+    throw new Error('Candidate pairing link must include a 64-hex peer key (pk)')
+  }
+  const bytes = base64UrlToBytes(parsed.token)
+  if (!bytes || bytes.byteLength !== 48) {
+    throw new Error('Malformed peartube://pair candidate payload')
+  }
   return {
     mode: 'candidate',
-    via: 'shortCode',
-    sessionId: derived.sessionId,
-    candidateSecret: derived.candidateSecret,
-    peerKey: '',
-    lanHost: '',
-    lanPort: 0,
-    shortCode: derived.shortCode
+    via: 'qr',
+    sessionId: bytes.subarray(0, 16),
+    candidateSecret: bytes.subarray(16, 48),
+    peerKey: parsed.peerKey,
+    lanHost: parsed.lanHost,
+    lanPort: parsed.lanPort
   }
 }
 

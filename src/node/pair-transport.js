@@ -1,10 +1,14 @@
-// Shared transport, topic-matching, and secret-zeroization helpers for device pairing protocols
+// Shared transport, verification, and secret-zeroization helpers for device pairing protocols
 // (peartube/pair/v1 and peartube/pair-candidate/v1).
 import b4a from 'b4a'
 import sodium from 'sodium-native'
 import { openChannel } from '../control-channel.js'
 import { deriveIdentityFromSeed } from '../mnemonic.js'
-import { decryptPairPayload, derivePairSessionKey } from '../pairing.js'
+import {
+  PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES,
+  decryptPairPayload,
+  derivePairSessionKey
+} from '../pairing.js'
 import { HEX64, cleanName } from '../protocol.js'
 
 export function zeroizeBuf(buf) {
@@ -32,111 +36,11 @@ export function isConnClosedErr(err, conn) {
   return /connection closed/i.test(err?.message || '')
 }
 
-function hasTopic(topics, wanted) {
-  if (!wanted || !topics) return false
-  for (const t of topics) {
-    if (b4a.equals(t, wanted)) return true
-  }
-  return false
-}
-
-function findTopicConn(
-  ctx,
-  { pairTopic, topicSess, lanTopicName, timeoutMs, skipConns, unreachableMessage }
-) {
-  const swarm = ctx.net.swarm
-  const lan = ctx.net.lan
-  const connByKey = (keyBuf) => {
-    for (const c of ctx.net.peerConns) {
-      if (isUsableConn(c, keyBuf, skipConns)) return c
-    }
-    return null
-  }
-  if (swarm.peers) {
-    for (const peerInfo of swarm.peers.values()) {
-      if (!hasTopic(peerInfo?.topics, pairTopic)) continue
-      const open = connByKey(peerInfo.publicKey)
-      if (open) return Promise.resolve(open)
-    }
-  }
-  return new Promise((resolve, reject) => {
-    const peerTopicUnsubs = []
-    const accept = (conn) => {
-      if (!isUsableConn(conn, null, skipConns)) return
-      settle(null, conn)
-    }
-    const watchPeerInfo = (conn, peerInfo) => {
-      if (!peerInfo?.on) return
-      const onTopic = (topic) => {
-        if (!b4a.equals(topic, pairTopic)) return
-        accept(conn || connByKey(peerInfo.publicKey))
-      }
-      peerInfo.on('topic', onTopic)
-      peerTopicUnsubs.push(() => peerInfo.off?.('topic', onTopic))
-    }
-    const onSwarmConn = (conn, peerInfo) => {
-      if (hasTopic(peerInfo?.topics, pairTopic)) accept(conn)
-      else watchPeerInfo(conn, peerInfo)
-    }
-    const onLanConn = (conn, info) => {
-      if (hasTopic(info?.topics, pairTopic)) accept(conn)
-    }
-    const onPeerTopic = (conn, topic) => {
-      if (b4a.equals(topic, pairTopic)) accept(conn)
-    }
-    const retryTimer = setInterval(() => {
-      topicSess?.refresh?.({ client: true }).catch(() => {})
-    }, 1500)
-    retryTimer.unref?.()
-    const timer = setTimeout(() => settle(new Error(unreachableMessage)), timeoutMs)
-    timer.unref?.()
-    const settle = (err, conn) => {
-      clearInterval(retryTimer)
-      clearTimeout(timer)
-      swarm.off?.('connection', onSwarmConn)
-      swarm.off?.('peer-topic', onPeerTopic)
-      lan?.off?.('connection', onLanConn)
-      lan?.off?.('peer-topic', onPeerTopic)
-      for (const unsub of peerTopicUnsubs) unsub()
-      peerTopicUnsubs.length = 0
-      if (err) reject(err)
-      else resolve(conn)
-    }
-    swarm.on?.('connection', onSwarmConn)
-    swarm.on?.('peer-topic', onPeerTopic)
-    lan?.on?.('connection', onLanConn)
-    lan?.on?.('peer-topic', onPeerTopic)
-    if (swarm.peers) {
-      for (const peerInfo of swarm.peers.values()) watchPeerInfo(null, peerInfo)
-    }
-    ctx.net.joinLanTopic(lanTopicName, pairTopic)
-  })
-}
-
 export async function findPairConn(
   ctx,
-  {
-    invite,
-    pairTopic,
-    topicSess,
-    lanTopicName,
-    timeoutMs,
-    skipConns,
-    unreachableMessage,
-    topicOnly = false
-  }
+  { invite, pairTopic, topicSess, lanTopicName, timeoutMs, skipConns, unreachableMessage }
 ) {
   const targetKey = invite.peerKey ? b4a.from(invite.peerKey, 'hex') : null
-  if (topicOnly && !targetKey) {
-    return findTopicConn(ctx, {
-      pairTopic,
-      topicSess,
-      lanTopicName,
-      timeoutMs,
-      skipConns,
-      unreachableMessage
-    })
-  }
   for (const conn of ctx.net.peerConns) {
     if (isUsableConn(conn, targetKey, skipConns)) return conn
   }
@@ -186,7 +90,6 @@ export async function openPairProtoChannel(ctx, opts) {
     duplicate,
     timedOut,
     unreachableMessage,
-    topicOnly = false,
     events = {},
     onClose = null
   } = opts
@@ -201,8 +104,7 @@ export async function openPairProtoChannel(ctx, opts) {
       lanTopicName,
       timeoutMs: Math.min(30_000, remaining),
       skipConns,
-      unreachableMessage,
-      topicOnly
+      unreachableMessage
     })
     if (conn.destroyed || conn.destroying) {
       skipConns.add(conn)
@@ -236,6 +138,9 @@ export async function openPairProtoChannel(ctx, opts) {
 }
 
 export function decryptAndValidateDeliver(localPub, peer, req) {
+  if (!req.ciphertext || req.ciphertext.byteLength > PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES) {
+    return { ok: false, step: 'decrypt', reason: 'ciphertext_too_large' }
+  }
   const sessionKey = derivePairSessionKey(peer.matchedKeys.inviteEncKey, {
     sessionId: peer.matchedSessionId,
     candidatePub: localPub,

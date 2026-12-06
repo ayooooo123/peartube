@@ -252,12 +252,13 @@ export function createDevicePairing(
   function start({
     mode = 'inviter',
     ttlMs = PAIR_DEFAULT_TTL_MS,
+    revealTimeoutMs = undefined,
     deviceName = '',
     verifyLink = null
   } = {}) {
     if (mode === 'candidate') {
       endActive('Replaced by a candidate pairing session')
-      return candHost.start({ ttlMs, deviceName, verifyLink })
+      return candHost.start({ ttlMs, revealTimeoutMs, deviceName, verifyLink })
     }
     if (ctx.identity.isVaultLocked()) {
       throw new Error('Unlock your vault before adding a device')

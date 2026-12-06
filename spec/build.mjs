@@ -204,6 +204,7 @@ struct('magnet-record', [
 struct('magnet-hits', [list('records', '@peartube/magnet-record')])
 
 // ---- peartube/pair-candidate/v1 ----
+// Field byte caps enforced at handler boundary: phoneName/deviceName <= 128 B, error/reason <= 256 B, ciphertext <= 4096 B.
 
 struct('pair-candidate-offer', [
   req('sessionId', 'fixed16'),

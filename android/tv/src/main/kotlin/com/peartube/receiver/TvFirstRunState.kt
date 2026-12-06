@@ -1,5 +1,7 @@
 package com.peartube.receiver
 
+import com.peartube.app.AccountNetworkPrefs
+import com.peartube.app.AccountState
 import com.peartube.app.AccountSyncStatus
 import com.peartube.app.Entry
 import com.peartube.app.IdentityInfo
@@ -7,6 +9,7 @@ import com.peartube.app.PairEvent
 import com.peartube.app.PairStatus
 import com.peartube.app.Settings
 import com.peartube.app.Status
+import com.peartube.app.WatchProgress
 import com.peartube.app.parseCandidatePairUri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -20,7 +23,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.File
+import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 enum class TvAccountMode(val wireName: String) {
     Unset("unset"),
@@ -241,6 +247,12 @@ data class TvNodeReopenOptions(
     val deferReopen: Boolean = false,
 )
 
+data class TvAccountSyncToken(
+    val epoch: Long = 0L,
+    val channelKey: String = "",
+    val storageDir: String = "",
+)
+
 data class TvRemoteNetworkPrefDecision(
     val applyNow: Boolean,
     val schedulePostLinkResync: Boolean,
@@ -248,17 +260,25 @@ data class TvRemoteNetworkPrefDecision(
 )
 
 enum class TvFinishingSettlement {
+    Committing,
     Committed,
-    TimedOut,
-    Cancelled,
+    FailedOrCancelled,
 }
 
 /**
- * Atomic mutual-exclusion gate between S4 timeout/cancel and committing `TvPersistedAccountChoice`
- * to disk so strictly ONE winner can ever settle an attempt.
+ * Atomic commit-reservation gate separating short mutual-exclusion state transitions from disk I/O.
+ *
+ * State machine per attempt:
+ * - absent (`Pending`) -> `Committing` (reserved before disk I/O) -> `Committed` (after disk write succeeds)
+ * - absent (`Pending`) -> `FailedOrCancelled` (timeout / cancel / restart before reservation)
+ * - `Committing` -> `FailedOrCancelled` (if the disk write itself throws)
+ *
+ * Blocking disk I/O NEVER runs while holding `settlementLock`.
  */
 interface TvFinishingCommitGate {
-    fun commitChoiceIfActive(writeChoice: () -> Unit): Boolean
+    fun tryBeginCommit(): Boolean
+    fun markCommitted()
+    fun markCommitFailed()
 }
 
 object TvFirstRunLogic {
@@ -349,16 +369,33 @@ object TvFirstRunLogic {
         return settings
     }
 
+    fun isAccountSyncTokenValid(
+        snapshot: TvAccountSyncToken,
+        current: TvAccountSyncToken,
+    ): Boolean =
+        snapshot.epoch == current.epoch &&
+            snapshot.channelKey.equals(current.channelKey, ignoreCase = true) &&
+            snapshot.storageDir == current.storageDir
+
     /**
      * Decides whether an incoming remote network-preference merge should apply now or discard its
      * payload and schedule a fresh post-link account sync so stale Account A prefs can never
-     * overwrite newly verified Account B.
+     * overwrite newly verified Account B — even if Account A resumes after Account B reaches Linked.
      */
     fun decideRemoteNetworkPrefsMerge(
         state: TvFirstRunState,
+        snapshotToken: TvAccountSyncToken,
+        currentToken: TvAccountSyncToken,
         hasPendingGuestData: Boolean = false,
     ): TvRemoteNetworkPrefDecision {
         val reopenOpts = resolveNodeReopenOptions(state, hasPendingGuestData = hasPendingGuestData)
+        if (!isAccountSyncTokenValid(snapshotToken, currentToken)) {
+            return TvRemoteNetworkPrefDecision(
+                applyNow = false,
+                schedulePostLinkResync = reopenOpts.deferReopen,
+                reopenOptions = reopenOpts,
+            )
+        }
         return if (reopenOpts.deferReopen) {
             TvRemoteNetworkPrefDecision(
                 applyNow = false,
@@ -960,14 +997,19 @@ interface TvCandidateLinkingHost {
     /**
      * Durably persists the exact committed `linkedStorageDir`, `linkedChannelKey`, and any pending S6
      * guest-data snapshot BEFORE transitioning UI to S5 `Linked` and BEFORE writing `tracker`.
-     * Implementations MUST write/rename `TvPersistedAccountChoice` inside
-     * `commitGate.commitChoiceIfActive { ... }` and throw on persistence failure.
+     * Implementations MUST call `commitGate.tryBeginCommit()` before writing `TvPersistedAccountChoice`
+     * (outside the settlement lock, under `NonCancellable`), then call `commitGate.markCommitted()` on
+     * success or `commitGate.markCommitFailed()` and rethrow on failure.
      */
     suspend fun persistLinkedChoice(
         newState: TvFirstRunState,
         guestDataSummary: TvGuestDataSummary,
         commitGate: TvFinishingCommitGate,
-    ): Boolean = commitGate.commitChoiceIfActive {}
+    ): Boolean {
+        if (!commitGate.tryBeginCommit()) return false
+        commitGate.markCommitted()
+        return true
+    }
     suspend fun onLinkedVerified(
         verifiedChannelKey: String,
         settings: Settings,
@@ -990,6 +1032,7 @@ class TvCandidateLinkingController(
     private val stateFlow: MutableStateFlow<TvFirstRunState>,
     private val host: TvCandidateLinkingHost,
     private val finishingTimeoutMs: Long = TvFirstRunLogic.FINISHING_TIMEOUT_MS,
+    private val awaitFinishingTimeout: suspend () -> Unit = { delay(finishingTimeoutMs) },
 ) {
     val state: StateFlow<TvFirstRunState> = stateFlow.asStateFlow()
 
@@ -1001,22 +1044,36 @@ class TvCandidateLinkingController(
     private var finalizeLinkJob: Job? = null
 
     fun startLinkCandidate() {
+        if (synchronized(settlementLock) { isCommitWinnerInFlightLocked(stateFlow.value) }) return
         if (host.isVaultLocked()) {
-            markCurrentAttemptCancelled()
+            val startedLocked = synchronized(settlementLock) {
+                val cur = stateFlow.value
+                if (isCommitWinnerInFlightLocked(cur)) return@synchronized false
+                if (attemptSettlement[cur.activeAttemptId] == null) {
+                    attemptSettlement[cur.activeAttemptId] = TvFinishingSettlement.FailedOrCancelled
+                }
+                attemptSettlement.keys.retainAll { it >= cur.activeAttemptId }
+                stateFlow.value = TvFirstRunLogic.startLinking(cur, vaultLocked = true)
+                true
+            }
+            if (!startedLocked) return
             cancelInFlightJobs()
-            stateFlow.value = TvFirstRunLogic.startLinking(stateFlow.value, vaultLocked = true)
             host.onVaultLockedRequired()
             return
         }
         host.onBeforeStartLinking()
-        markCurrentAttemptCancelled()
-        cancelInFlightJobs()
-        val next = TvFirstRunLogic.startLinking(stateFlow.value, vaultLocked = false)
-        val myAttemptId = next.activeAttemptId
-        synchronized(settlementLock) {
-            attemptSettlement.clear()
+        val myAttemptId = synchronized(settlementLock) {
+            val cur = stateFlow.value
+            if (isCommitWinnerInFlightLocked(cur)) return
+            if (attemptSettlement[cur.activeAttemptId] == null) {
+                attemptSettlement[cur.activeAttemptId] = TvFinishingSettlement.FailedOrCancelled
+            }
+            attemptSettlement.keys.retainAll { it >= cur.activeAttemptId }
+            val next = TvFirstRunLogic.startLinking(cur, vaultLocked = false)
+            stateFlow.value = next
+            next.activeAttemptId
         }
-        stateFlow.value = next
+        cancelInFlightJobs()
 
         startJob = scope.launch {
             rpcMutex.withLock {
@@ -1080,18 +1137,25 @@ class TvCandidateLinkingController(
         }
     }
 
-    fun cancelLinkCandidate() {
-        markCurrentAttemptCancelled()
+    fun cancelLinkCandidate(): Boolean {
+        val cancelEpoch = synchronized(settlementLock) {
+            val cur = stateFlow.value
+            if (isCommitWinnerInFlightLocked(cur)) return false
+            if (attemptSettlement[cur.activeAttemptId] == null) {
+                attemptSettlement[cur.activeAttemptId] = TvFinishingSettlement.FailedOrCancelled
+            }
+            val cancelled = TvFirstRunLogic.cancelLinking(cur)
+            stateFlow.value = cancelled
+            cancelled.activeAttemptId
+        }
         cancelInFlightJobs()
-        val cancelled = TvFirstRunLogic.cancelLinking(stateFlow.value)
-        val cancelEpoch = cancelled.activeAttemptId
-        stateFlow.value = cancelled
         scope.launch {
             rpcMutex.withLock {
                 if (stateFlow.value.activeAttemptId != cancelEpoch) return@withLock
                 runCatching { host.pairCancel("cancelled") }.onSuccess(host::onPairStatusUpdated)
             }
         }
+        return true
     }
 
     fun reportSasMismatch() {
@@ -1167,13 +1231,10 @@ class TvCandidateLinkingController(
         return sessionId.isBlank() || cur.activeSessionId.isBlank() || cur.activeSessionId == sessionId
     }
 
-    private fun markCurrentAttemptCancelled() {
-        synchronized(settlementLock) {
-            val curAttempt = stateFlow.value.activeAttemptId
-            if (attemptSettlement[curAttempt] == null) {
-                attemptSettlement[curAttempt] = TvFinishingSettlement.Cancelled
-            }
-        }
+    private fun isCommitWinnerInFlightLocked(cur: TvFirstRunState): Boolean {
+        if (cur.accountMode != TvAccountMode.Linking) return false
+        val settlement = attemptSettlement[cur.activeAttemptId]
+        return settlement == TvFinishingSettlement.Committing || settlement == TvFinishingSettlement.Committed
     }
 
     private fun cancelInFlightJobs() {
@@ -1188,31 +1249,32 @@ class TvCandidateLinkingController(
     private fun startFinishingTimeoutWatchdog(attemptId: Long, sessionId: String) {
         if (finishingTimeoutJob?.isActive == true) return
         finishingTimeoutJob = scope.launch {
-            delay(finishingTimeoutMs)
+            awaitFinishingTimeout()
             val wonTimeout = synchronized(settlementLock) {
                 if (!isSessionActive(attemptId, sessionId)) return@synchronized false
-                val curStep = stateFlow.value.activeStep
+                val cur = stateFlow.value
+                val curStep = cur.activeStep
                 if (curStep !is TvFirstRunStep.Finishing || curStep.failure != null) return@synchronized false
                 if (attemptSettlement[attemptId] != null) return@synchronized false
-                attemptSettlement[attemptId] = TvFinishingSettlement.TimedOut
+                attemptSettlement[attemptId] = TvFinishingSettlement.FailedOrCancelled
+                // Immediately terminal: do not block on pairCancel during S4 deliver, close the session
+                // so any late progress/linked event is unconditionally ignored, and never fabricate rolledBack = true.
+                stateFlow.value = TvFirstRunLogic.onFinishingFailed(
+                    state = cur,
+                    step = "timeout",
+                    reason = "timeout",
+                    rolledBack = false,
+                    timedOut = true,
+                    attemptId = attemptId,
+                    sessionId = sessionId,
+                    closeSession = true,
+                )
                 true
             }
             if (!wonTimeout) return@launch
             finalizeLinkJob?.cancel()
             finalizeLinkJob = null
             finishingTimeoutJob = null
-            // Immediately terminal: do not block on pairCancel during S4 deliver, close the session
-            // so any late progress/linked event is unconditionally ignored, and never fabricate rolledBack = true.
-            stateFlow.value = TvFirstRunLogic.onFinishingFailed(
-                state = stateFlow.value,
-                step = "timeout",
-                reason = "timeout",
-                rolledBack = false,
-                timedOut = true,
-                attemptId = attemptId,
-                sessionId = sessionId,
-                closeSession = true,
-            )
         }
     }
 
@@ -1285,22 +1347,39 @@ class TvCandidateLinkingController(
                 )
                 if (done.accountMode != TvAccountMode.Linked) return@launch
                 val commitGate = object : TvFinishingCommitGate {
-                    override fun commitChoiceIfActive(writeChoice: () -> Unit): Boolean =
+                    override fun tryBeginCommit(): Boolean = synchronized(settlementLock) {
+                        if (!isSessionActive(attemptId, sessionId)) return false
+                        if (attemptSettlement[attemptId] != null) return false
+                        attemptSettlement[attemptId] = TvFinishingSettlement.Committing
+                        true
+                    }
+
+                    override fun markCommitted() {
                         synchronized(settlementLock) {
-                            if (!isSessionActive(attemptId, sessionId)) return false
-                            if (attemptSettlement[attemptId] != null) return false
-                            writeChoice()
-                            attemptSettlement[attemptId] = TvFinishingSettlement.Committed
-                            true
+                            if (attemptSettlement[attemptId] == TvFinishingSettlement.Committing) {
+                                attemptSettlement[attemptId] = TvFinishingSettlement.Committed
+                            }
                         }
+                    }
+
+                    override fun markCommitFailed() {
+                        synchronized(settlementLock) {
+                            if (attemptSettlement[attemptId] == TvFinishingSettlement.Committing) {
+                                attemptSettlement[attemptId] = TvFinishingSettlement.FailedOrCancelled
+                            }
+                        }
+                    }
                 }
-                // Durably commit store pin + channel key + pending S6 guard atomically against timeout
-                // BEFORE showing S5 or writing `tracker`.
+                // Durably commit store pin + channel key + pending S6 guard BEFORE showing S5 or writing `tracker`.
+                // Disk I/O runs outside `settlementLock`; once `tryBeginCommit()` succeeds, timeout/cancel/restart
+                // defer to this winning commit.
                 val committed = host.persistLinkedChoice(done, summary, commitGate)
                 if (!committed) return@launch
                 finishingTimeoutJob?.cancel()
                 finishingTimeoutJob = null
-                stateFlow.value = done
+                synchronized(settlementLock) {
+                    stateFlow.value = done
+                }
                 host.onLinkedVerified(
                     verifiedChannelKey = verification.verifiedChannelKey,
                     settings = finalSettings,
@@ -1314,15 +1393,207 @@ class TvCandidateLinkingController(
                 if (e is CancellationException) throw e
                 finishingTimeoutJob?.cancel()
                 finishingTimeoutJob = null
-                if (!isSessionActive(attemptId, sessionId)) return@launch
-                stateFlow.value = TvFirstRunLogic.onFinishingFailed(
-                    state = stateFlow.value,
-                    step = "refreshing",
-                    reason = e.message ?: "reopen_failed",
-                    rolledBack = false,
-                    attemptId = attemptId,
-                    sessionId = sessionId,
+                synchronized(settlementLock) {
+                    if (!isSessionActive(attemptId, sessionId)) return@launch
+                    if (attemptSettlement[attemptId] == TvFinishingSettlement.Committing) {
+                        attemptSettlement[attemptId] = TvFinishingSettlement.FailedOrCancelled
+                    }
+                    stateFlow.value = TvFirstRunLogic.onFinishingFailed(
+                        state = stateFlow.value,
+                        step = "refreshing",
+                        reason = e.message ?: "reopen_failed",
+                        rolledBack = false,
+                        attemptId = attemptId,
+                        sessionId = sessionId,
+                        closeSession = true,
+                    )
+                }
+            }
+        }
+    }
+}
+
+interface TvRemoteAccountSyncHost {
+    fun currentFirstRunState(): TvFirstRunState
+    fun currentSettings(): Settings
+    fun currentStatus(): Status?
+    fun currentWatchHistory(): Map<String, WatchProgress>
+    fun isVaultLocked(): Boolean
+    fun isVaultConfigured(): Boolean
+    fun sessionVaultKey(): String?
+    fun guestDataSummary(): TvGuestDataSummary
+    fun defaultDeviceName(): String
+    suspend fun fetchAccountSyncStatus(): AccountSyncStatus
+    fun onAccountSyncStatusUpdated(status: AccountSyncStatus)
+    suspend fun fetchAccountState(): AccountState
+    fun onSettingsUpdated(next: Settings)
+    suspend fun openChannelUri(uri: String)
+    fun onWatchHistoryUpdated(next: Map<String, WatchProgress>)
+    fun onNetworkPrefsAppliedLocally(next: Settings)
+    suspend fun reopenNodeForNetworkPrefs(
+        settings: Settings,
+        deviceName: String,
+        vaultKey: String?,
+        storageDirOverride: String?,
+        skipAutoMigrate: Boolean,
+    ): Pair<Status, String?>
+    fun onNodeReopened(status: Status, apiUrl: String?)
+    fun onRefreshRequested()
+}
+
+/**
+ * Epoch- and account-identity-scoped remote account sync coordinator shared between [TvModel]
+ * and unit tests. Captures a monotonic epoch + channelKey + storageDir token before any suspension
+ * and re-validates after every suspend point (including `accountState`, `openUri`, and before
+ * applying network preferences or reopening the node) so an in-flight Account A sync that resumes
+ * after S4 completes linking to Account B is discarded and never overwrites Account B.
+ */
+class TvRemoteAccountSyncCoordinator(
+    private val host: TvRemoteAccountSyncHost,
+) {
+    private val accountEpoch = AtomicLong(0L)
+    private val activeSyncCount = AtomicInteger(0)
+    @Volatile var deferredAccountSyncAfterLink: Boolean = false
+
+    val isApplyingRemoteSync: Boolean
+        get() = activeSyncCount.get() > 0
+
+    fun bumpAccountEpoch(): Long = accountEpoch.incrementAndGet()
+
+    fun currentToken(): TvAccountSyncToken {
+        val state = host.currentFirstRunState()
+        val status = host.currentStatus()
+        val settings = host.currentSettings()
+        val channelKey = state.linkedChannelKey.trim()
+            .ifBlank { status?.channel?.trim().orEmpty() }
+            .ifBlank { settings.tracker.trim() }
+        val storageDir = state.linkedStorageDir.trim()
+            .ifBlank { status?.storageDir?.trim().orEmpty() }
+        return TvAccountSyncToken(
+            epoch = accountEpoch.get(),
+            channelKey = channelKey,
+            storageDir = storageDir,
+        )
+    }
+
+    fun isTokenCurrent(snapshot: TvAccountSyncToken): Boolean =
+        TvFirstRunLogic.isAccountSyncTokenValid(snapshot, currentToken())
+
+    suspend fun syncFromAccount(unlockVaultKey: String? = null) {
+        val snapshotToken = currentToken()
+        if (TvFirstRunLogic.shouldDeferRemoteNetworkReopen(host.currentFirstRunState())) {
+            deferredAccountSyncAfterLink = true
+            return
+        }
+        runCatching { host.fetchAccountSyncStatus() }.onSuccess { syncSt ->
+            if (!isTokenCurrent(snapshotToken)) return
+            host.onAccountSyncStatusUpdated(syncSt)
+        }
+        if (!isTokenCurrent(snapshotToken)) return
+        if (host.isVaultLocked()) return
+        val remote = runCatching { host.fetchAccountState() }.getOrNull() ?: return
+        if (!isTokenCurrent(snapshotToken)) {
+            if (TvFirstRunLogic.shouldDeferRemoteNetworkReopen(host.currentFirstRunState())) {
+                deferredAccountSyncAfterLink = true
+            }
+            return
+        }
+        if (TvFirstRunLogic.shouldDeferRemoteNetworkReopen(host.currentFirstRunState())) {
+            deferredAccountSyncAfterLink = true
+            return
+        }
+        activeSyncCount.incrementAndGet()
+        try {
+            val ownKey = host.currentStatus()?.channel?.takeIf { it.isNotBlank() } ?: host.currentSettings().tracker
+            val (nextSettings, addedSources, sourcesChanged) = TvStateLogic.mergeRemoteSources(
+                current = host.currentSettings(),
+                ownChannelKey = ownKey,
+                remoteSources = remote.sources,
+            )
+            if (sourcesChanged) {
+                if (!isTokenCurrent(snapshotToken)) return
+                host.onSettingsUpdated(nextSettings)
+                for (added in addedSources) {
+                    if (!isTokenCurrent(snapshotToken)) return
+                    val querySuffix = if (added.alias.isNotBlank()) {
+                        "?name=${URLEncoder.encode(added.alias, "UTF-8")}"
+                    } else ""
+                    runCatching { host.openChannelUri("peartube://channel/${added.key}$querySuffix") }
+                    if (!isTokenCurrent(snapshotToken)) return
+                }
+                host.onRefreshRequested()
+            }
+
+            if (!isTokenCurrent(snapshotToken)) return
+            val (mergedWatch, watchChanged) = TvStateLogic.mergeWatchHistory(
+                host.currentWatchHistory(),
+                remote.watchHistory,
+            )
+            if (watchChanged) {
+                if (!isTokenCurrent(snapshotToken)) return
+                host.onWatchHistoryUpdated(mergedWatch)
+            }
+
+            remote.networkPrefs?.let { prefs ->
+                mergeRemoteNetworkPrefs(
+                    prefs = prefs,
+                    unlockVaultKey = unlockVaultKey,
+                    snapshotToken = snapshotToken,
                 )
+            }
+        } finally {
+            activeSyncCount.decrementAndGet()
+        }
+    }
+
+    suspend fun mergeRemoteNetworkPrefs(
+        prefs: AccountNetworkPrefs,
+        unlockVaultKey: String? = null,
+        snapshotToken: TvAccountSyncToken = currentToken(),
+    ) {
+        val decision = TvFirstRunLogic.decideRemoteNetworkPrefsMerge(
+            state = host.currentFirstRunState(),
+            snapshotToken = snapshotToken,
+            currentToken = currentToken(),
+            hasPendingGuestData = host.guestDataSummary().hasAny,
+        )
+        if (!decision.applyNow) {
+            if (decision.schedulePostLinkResync) {
+                deferredAccountSyncAfterLink = true
+            }
+            return
+        }
+        val reopenOpts = decision.reopenOptions
+        val cur = host.currentSettings()
+        if (cur.privateRouting == prefs.privateRouting &&
+            cur.relayThrough == prefs.relayThrough &&
+            cur.bootstrap == prefs.bootstrap
+        ) {
+            return
+        }
+        if (!isTokenCurrent(snapshotToken)) return
+        // Preserve hardware-local cacheMaxGb & lanDiscovery
+        val next = cur.copy(
+            privateRouting = prefs.privateRouting,
+            relayThrough = prefs.relayThrough,
+            bootstrap = prefs.bootstrap,
+        )
+        host.onNetworkPrefsAppliedLocally(next)
+        val effectiveVaultKey = unlockVaultKey?.takeIf { it.isNotBlank() } ?: host.sessionVaultKey()
+        if (!host.isVaultConfigured() || !effectiveVaultKey.isNullOrBlank()) {
+            if (!isTokenCurrent(snapshotToken)) return
+            runCatching {
+                host.reopenNodeForNetworkPrefs(
+                    settings = next,
+                    deviceName = host.defaultDeviceName(),
+                    vaultKey = effectiveVaultKey,
+                    storageDirOverride = reopenOpts.storageDirOverride,
+                    skipAutoMigrate = reopenOpts.skipAutoMigrate,
+                )
+            }.onSuccess { (st, resolvedApi) ->
+                if (!isTokenCurrent(snapshotToken)) return
+                host.onNodeReopened(st, resolvedApi)
+                host.onRefreshRequested()
             }
         }
     }

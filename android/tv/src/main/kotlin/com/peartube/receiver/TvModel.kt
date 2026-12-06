@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
 import com.peartube.app.AccountNetworkPrefs
+import com.peartube.app.AccountState
 import com.peartube.app.AccountSyncStatus
 import com.peartube.app.AcquireJob
 import com.peartube.app.CatalogBrowseItem
@@ -82,6 +83,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -2209,7 +2211,67 @@ class TvModel(
     private var preLinkSourcesSnapshot: List<SourceSpec> = emptyList()
     private var preLinkStandaloneItemCount: Int = 0
     private var preLinkWasStandalone: Boolean = false
-    @Volatile private var deferredAccountSyncAfterLink: Boolean = false
+
+    private val remoteAccountSyncCoordinator by lazy {
+        TvRemoteAccountSyncCoordinator(
+            host = object : TvRemoteAccountSyncHost {
+                override fun currentFirstRunState(): TvFirstRunState = _firstRunState.value
+                override fun currentSettings(): Settings = _settings.value
+                override fun currentStatus(): Status? = _status.value
+                override fun currentWatchHistory(): Map<String, WatchProgress> = _watchHistory.value
+                override fun isVaultLocked(): Boolean = _vaultStatus.value.locked
+                override fun isVaultConfigured(): Boolean = _vaultStatus.value.configured
+                override fun sessionVaultKey(): String? = sessionVaultKey
+                override fun guestDataSummary(): TvGuestDataSummary = this@TvModel.guestDataSummary()
+                override fun defaultDeviceName(): String = defaultTvName()
+                override suspend fun fetchAccountSyncStatus(): AccountSyncStatus = worker.accountSyncStatus()
+                override fun onAccountSyncStatusUpdated(status: AccountSyncStatus) {
+                    _accountSyncStatus.value = status
+                }
+                override suspend fun fetchAccountState(): AccountState = worker.accountState()
+                override fun onSettingsUpdated(next: Settings) {
+                    _settings.value = next
+                    saveSettingsToDisk(next)
+                }
+                override suspend fun openChannelUri(uri: String) {
+                    worker.openUri(uri)
+                }
+                override fun onWatchHistoryUpdated(next: Map<String, WatchProgress>) {
+                    _watchHistory.value = next
+                    if (!_vaultStatus.value.configured) saveLocalWatchHistory(next)
+                }
+                override fun onNetworkPrefsAppliedLocally(next: Settings) {
+                    _settings.value = next
+                    saveSettingsToDisk(next)
+                    updateLocalMetaConfig()
+                }
+                override suspend fun reopenNodeForNetworkPrefs(
+                    settings: Settings,
+                    deviceName: String,
+                    vaultKey: String?,
+                    storageDirOverride: String?,
+                    skipAutoMigrate: Boolean,
+                ): Pair<Status, String?> {
+                    val (st, rec) = worker.startNodeAndReceiver(
+                        settings = settings,
+                        name = deviceName,
+                        openAuth = true,
+                        vaultKey = vaultKey,
+                        storageDirOverride = storageDirOverride,
+                        skipAutoMigrate = skipAutoMigrate,
+                    )
+                    return st to (rec.apiUrl ?: st.apiUrl)
+                }
+                override fun onNodeReopened(status: Status, apiUrl: String?) {
+                    _status.value = status
+                    handleApiUrlCandidate(apiUrl)
+                }
+                override fun onRefreshRequested() {
+                    refreshCore()
+                }
+            },
+        )
+    }
 
     private val candidateLinkingController by lazy {
         TvCandidateLinkingController(
@@ -2228,7 +2290,8 @@ class TvModel(
                 override fun guestDataSummary(): TvGuestDataSummary = this@TvModel.guestDataSummary()
 
                 override fun onBeforeStartLinking() {
-                    deferredAccountSyncAfterLink = false
+                    remoteAccountSyncCoordinator.bumpAccountEpoch()
+                    remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = false
                     snapshotPreLinkGuestData()
                     _pairError.value = null
                 }
@@ -2285,8 +2348,17 @@ class TvModel(
                     if (guestDataSummary.hasAny) {
                         writeKeptGuestSnapshotToDisk()
                     }
-                    commitGate.commitChoiceIfActive {
-                        writeAccountChoiceToDisk(newState)
+                    if (!commitGate.tryBeginCommit()) return@withContext false
+                    withContext(NonCancellable) {
+                        try {
+                            writeAccountChoiceToDisk(newState)
+                            commitGate.markCommitted()
+                            true
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            commitGate.markCommitFailed()
+                            throw e
+                        }
                     }
                 }
 
@@ -2299,6 +2371,7 @@ class TvModel(
                     entries: List<Entry>,
                     newState: TvFirstRunState,
                 ) {
+                    remoteAccountSyncCoordinator.bumpAccountEpoch()
                     _settings.value = settings
                     saveSettingsToDisk(settings)
                     _status.value = status
@@ -2310,10 +2383,10 @@ class TvModel(
                         _vaultStatus.value = vst
                         if (vst.configured) scrubLocalPersonalFiles()
                     }
-                    deferredAccountSyncAfterLink = false
+                    remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = false
                     runCatching { syncFromAccountInternal() }
-                    if (deferredAccountSyncAfterLink) {
-                        deferredAccountSyncAfterLink = false
+                    if (remoteAccountSyncCoordinator.deferredAccountSyncAfterLink) {
+                        remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = false
                         runCatching { syncFromAccountInternal() }
                     }
                     loadExternalConfig()
@@ -2527,7 +2600,6 @@ class TvModel(
     private val watchedDiscoverUrls = LinkedHashSet<String>()
     private var musicHandle: Long = 0L
     private var musicPollJob: Job? = null
-    @Volatile private var applyingRemoteSync = false
     @Volatile private var sessionVaultKey: String? = null
     @Volatile private var sessionVaultPassphrase: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -2586,9 +2658,9 @@ class TvModel(
                         }
                     }
                     ReceiverEvent.Account -> {
-                        if (!applyingRemoteSync) {
+                        if (!remoteAccountSyncCoordinator.isApplyingRemoteSync) {
                             if (TvFirstRunLogic.shouldDeferRemoteNetworkReopen(_firstRunState.value)) {
-                                deferredAccountSyncAfterLink = true
+                                remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = true
                             } else {
                                 syncFromAccount()
                                 loadExternalConfig()
@@ -6711,6 +6783,7 @@ class TvModel(
                     storageDir = started.storageDir,
                     channelKey = started.channel,
                 )
+                remoteAccountSyncCoordinator.bumpAccountEpoch()
                 _firstRunState.value = done
                 persistAccountChoice(done)
                 _navState.value = TvStateLogic.selectTab(_navState.value, TvTab.Home)
@@ -6731,8 +6804,9 @@ class TvModel(
     }
 
     fun cancelLinkCandidate() {
-        deferredAccountSyncAfterLink = false
-        candidateLinkingController.cancelLinkCandidate()
+        if (candidateLinkingController.cancelLinkCandidate()) {
+            remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = false
+        }
     }
 
     fun reportSasMismatch() {
@@ -7026,98 +7100,7 @@ class TvModel(
     }
 
     private suspend fun syncFromAccountInternal(unlockVaultKey: String? = null) {
-        if (TvFirstRunLogic.shouldDeferRemoteNetworkReopen(_firstRunState.value)) {
-            deferredAccountSyncAfterLink = true
-            return
-        }
-        runCatching { worker.accountSyncStatus() }.onSuccess { _accountSyncStatus.value = it }
-        if (_vaultStatus.value.locked) return
-        val remote = runCatching { worker.accountState() }.getOrNull() ?: return
-        // Re-check after awaiting accountState(): if linking started while reading Account A,
-        // discard Account A's payload completely and schedule a fresh read from Account B after S4.
-        if (TvFirstRunLogic.shouldDeferRemoteNetworkReopen(_firstRunState.value)) {
-            deferredAccountSyncAfterLink = true
-            return
-        }
-        applyingRemoteSync = true
-        try {
-            val ownKey = _status.value?.channel?.takeIf { it.isNotBlank() } ?: _settings.value.tracker
-            val (nextSettings, addedSources, sourcesChanged) = TvStateLogic.mergeRemoteSources(
-                current = _settings.value,
-                ownChannelKey = ownKey,
-                remoteSources = remote.sources,
-            )
-            if (sourcesChanged) {
-                _settings.value = nextSettings
-                saveSettingsToDisk(nextSettings)
-                for (added in addedSources) {
-                    val querySuffix = if (added.alias.isNotBlank()) {
-                        "?name=${URLEncoder.encode(added.alias, "UTF-8")}"
-                    } else ""
-                    runCatching { worker.openUri("peartube://channel/${added.key}$querySuffix") }
-                }
-                refreshCore()
-            }
-
-            val (mergedWatch, watchChanged) = TvStateLogic.mergeWatchHistory(_watchHistory.value, remote.watchHistory)
-            if (watchChanged) {
-                _watchHistory.value = mergedWatch
-                if (!_vaultStatus.value.configured) saveLocalWatchHistory(mergedWatch)
-            }
-
-            remote.networkPrefs?.let { prefs ->
-                mergeRemoteNetworkPrefs(prefs, unlockVaultKey)
-            }
-        } finally {
-            applyingRemoteSync = false
-        }
-    }
-
-    private suspend fun mergeRemoteNetworkPrefs(prefs: AccountNetworkPrefs, unlockVaultKey: String? = null) {
-        val decision = TvFirstRunLogic.decideRemoteNetworkPrefsMerge(
-            state = _firstRunState.value,
-            hasPendingGuestData = guestDataSummary().hasAny,
-        )
-        if (!decision.applyNow) {
-            if (decision.schedulePostLinkResync) {
-                deferredAccountSyncAfterLink = true
-            }
-            return
-        }
-        val reopenOpts = decision.reopenOptions
-        val cur = _settings.value
-        if (cur.privateRouting == prefs.privateRouting &&
-            cur.relayThrough == prefs.relayThrough &&
-            cur.bootstrap == prefs.bootstrap
-        ) {
-            return
-        }
-        // Preserve hardware-local cacheMaxGb & lanDiscovery
-        val next = cur.copy(
-            privateRouting = prefs.privateRouting,
-            relayThrough = prefs.relayThrough,
-            bootstrap = prefs.bootstrap,
-        )
-        _settings.value = next
-        saveSettingsToDisk(next)
-        updateLocalMetaConfig()
-        val effectiveVaultKey = unlockVaultKey?.takeIf { it.isNotBlank() } ?: sessionVaultKey
-        if (!_vaultStatus.value.configured || !effectiveVaultKey.isNullOrBlank()) {
-            runCatching {
-                worker.startNodeAndReceiver(
-                    settings = next,
-                    name = defaultTvName(),
-                    openAuth = true,
-                    vaultKey = effectiveVaultKey,
-                    storageDirOverride = reopenOpts.storageDirOverride,
-                    skipAutoMigrate = reopenOpts.skipAutoMigrate,
-                )
-            }.onSuccess { (st, rec) ->
-                _status.value = st
-                handleApiUrlCandidate(rec.apiUrl ?: st.apiUrl)
-                refreshCore()
-            }
-        }
+        remoteAccountSyncCoordinator.syncFromAccount(unlockVaultKey)
     }
 
     fun setupPassphraseVault(passphrase: String) {

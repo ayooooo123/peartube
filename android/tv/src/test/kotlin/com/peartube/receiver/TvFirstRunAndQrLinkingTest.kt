@@ -1,21 +1,24 @@
 package com.peartube.receiver
 
 import com.peartube.app.AccountNetworkPrefs
+import com.peartube.app.AccountState
 import com.peartube.app.AccountSyncStatus
 import com.peartube.app.Entry
 import com.peartube.app.IdentityInfo
 import com.peartube.app.PairEvent
 import com.peartube.app.PairStatus
 import com.peartube.app.Settings
+import com.peartube.app.SourceSpec
 import com.peartube.app.Status
 import com.peartube.app.TrafficRoutes
+import com.peartube.app.WatchProgress
 import com.peartube.shared.EngineTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -651,19 +654,20 @@ class TvFirstRunAndQrLinkingTest {
                     assertFalse(trackerWritten)
                     lifecycleOrder += "persistLinkedChoice"
                     persistedState = newState
-                    return commitGate.commitChoiceIfActive {
-                        TvPersistedAccountChoice.save(
-                            castDir,
-                            TvPersistedAccountChoice(
-                                mode = newState.accountMode,
-                                accountName = newState.accountName,
-                                hasKeptGuestData = newState.hasKeptGuestData,
-                                hasPendingGuestImport = newState.hasPendingGuestImport,
-                                linkedStorageDir = newState.linkedStorageDir,
-                                linkedChannelKey = newState.linkedChannelKey,
-                            ),
-                        )
-                    }
+                    if (!commitGate.tryBeginCommit()) return false
+                    TvPersistedAccountChoice.save(
+                        castDir,
+                        TvPersistedAccountChoice(
+                            mode = newState.accountMode,
+                            accountName = newState.accountName,
+                            hasKeptGuestData = newState.hasKeptGuestData,
+                            hasPendingGuestImport = newState.hasPendingGuestImport,
+                            linkedStorageDir = newState.linkedStorageDir,
+                            linkedChannelKey = newState.linkedChannelKey,
+                        ),
+                    )
+                    commitGate.markCommitted()
+                    return true
                 }
                 override suspend fun onLinkedVerified(
                     verifiedChannelKey: String,
@@ -807,9 +811,9 @@ class TvFirstRunAndQrLinkingTest {
                     guestDataSummary: TvGuestDataSummary,
                     commitGate: TvFinishingCommitGate,
                 ): Boolean {
-                    return commitGate.commitChoiceIfActive {
-                        throw IOException("disk_full")
-                    }
+                    if (!commitGate.tryBeginCommit()) return false
+                    commitGate.markCommitFailed()
+                    throw IOException("disk_full")
                 }
                 override suspend fun onLinkedVerified(
                     verifiedChannelKey: String,
@@ -855,9 +859,11 @@ class TvFirstRunAndQrLinkingTest {
         val expectedAccount = "c".repeat(64)
         val qr = "peartube://pair/${"A".repeat(64)}?m=c&pk=${"e".repeat(64)}"
         try {
-            // Case 1: Timeout fires while persistLinkedChoice is blocked writing snapshot -> choice file MUST NOT be written.
+            // Case 1: Timeout fires deterministically while persistLinkedChoice is blocked writing snapshot ->
+            // tryBeginCommit() MUST return false and choice file MUST NOT be written.
             val castDirTimeout = File(tempRoot, "cast-timeout").apply { mkdirs() }
             val persistEntered = CompletableDeferred<Unit>()
+            val fireTimeout1 = CompletableDeferred<Unit>()
             val snapshotWriteGate = CompletableDeferred<Unit>()
             val gateAttemptedAfterTimeout = CompletableDeferred<Boolean>()
             var writeChoiceInvoked = false
@@ -886,30 +892,26 @@ class TvFirstRunAndQrLinkingTest {
                     newState: TvFirstRunState,
                     guestDataSummary: TvGuestDataSummary,
                     commitGate: TvFinishingCommitGate,
-                ): Boolean {
-                    // Simulate blocking disk I/O that ignores coroutine cancellation until it reaches commitGate.
+                ): Boolean = withContext(Dispatchers.IO + NonCancellable) {
                     persistEntered.complete(Unit)
-                    withContext(Dispatchers.IO) {
-                        while (!snapshotWriteGate.isCompleted) {
-                            Thread.sleep(5L)
-                        }
-                        val committed = commitGate.commitChoiceIfActive {
-                            writeChoiceInvoked = true
-                            TvPersistedAccountChoice.save(
-                                castDirTimeout,
-                                TvPersistedAccountChoice(
-                                    mode = newState.accountMode,
-                                    accountName = newState.accountName,
-                                    hasPendingGuestImport = newState.hasPendingGuestImport,
-                                    linkedStorageDir = newState.linkedStorageDir,
-                                    linkedChannelKey = newState.linkedChannelKey,
-                                ),
-                            )
-                        }
-                        gateAttemptedAfterTimeout.complete(committed)
-                        committed
+                    snapshotWriteGate.await()
+                    val reserved = commitGate.tryBeginCommit()
+                    if (reserved) {
+                        writeChoiceInvoked = true
+                        TvPersistedAccountChoice.save(
+                            castDirTimeout,
+                            TvPersistedAccountChoice(
+                                mode = newState.accountMode,
+                                accountName = newState.accountName,
+                                hasPendingGuestImport = newState.hasPendingGuestImport,
+                                linkedStorageDir = newState.linkedStorageDir,
+                                linkedChannelKey = newState.linkedChannelKey,
+                            ),
+                        )
+                        commitGate.markCommitted()
                     }
-                    return false
+                    gateAttemptedAfterTimeout.complete(reserved)
+                    reserved
                 }
                 override suspend fun onLinkedVerified(
                     verifiedChannelKey: String,
@@ -923,7 +925,12 @@ class TvFirstRunAndQrLinkingTest {
                     verifiedAfterTimeout++
                 }
             }
-            val timeoutController = TvCandidateLinkingController(this, timeoutFlow, timeoutHost, finishingTimeoutMs = 30L)
+            val timeoutController = TvCandidateLinkingController(
+                scope = this,
+                stateFlow = timeoutFlow,
+                host = timeoutHost,
+                awaitFinishingTimeout = { fireTimeout1.await() },
+            )
             timeoutController.startLinkCandidate()
             withTimeout(2_000L) {
                 timeoutFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
@@ -938,6 +945,7 @@ class TvFirstRunAndQrLinkingTest {
                 ),
             )
             persistEntered.await()
+            fireTimeout1.complete(Unit)
             val timedOut = withTimeout(2_000L) {
                 timeoutFlow.first { (it.activeStep as? TvFirstRunStep.Finishing)?.failure?.timedOut == true }
             }
@@ -948,9 +956,14 @@ class TvFirstRunAndQrLinkingTest {
             assertNull(TvPersistedAccountChoice.load(castDirTimeout).mode)
             assertEquals(0, verifiedAfterTimeout)
 
-            // Case 2: Mirror race — commitGate wins first and holds the lock past the timeout deadline;
-            // timeout MUST do nothing once commit succeeds.
+            // Case 2: Mirror race (fully deterministic, no sleep!) — commitGate reserves Committing first,
+            // watchdog fires while disk write is still paused OUTSIDE settlementLock (proving watchdog does
+            // not block on disk I/O and does nothing), then disk write completes and UI reaches S5 Linked.
             val castDirCommit = File(tempRoot, "cast-commit").apply { mkdirs() }
+            val commitReserved = CompletableDeferred<Unit>()
+            val fireTimeout2 = CompletableDeferred<Unit>()
+            val timeoutReturned = CompletableDeferred<Unit>()
+            val releaseDiskWrite = CompletableDeferred<Unit>()
             val commitFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
             val commitHost = object : TvCandidateLinkingHost {
                 override fun isVaultLocked() = false
@@ -976,9 +989,10 @@ class TvFirstRunAndQrLinkingTest {
                     guestDataSummary: TvGuestDataSummary,
                     commitGate: TvFinishingCommitGate,
                 ): Boolean = withContext(Dispatchers.IO) {
-                    commitGate.commitChoiceIfActive {
-                        // Hold the atomic settlement lock past finishingTimeoutMs (25ms).
-                        Thread.sleep(60L)
+                    if (!commitGate.tryBeginCommit()) return@withContext false
+                    withContext(NonCancellable) {
+                        commitReserved.complete(Unit)
+                        releaseDiskWrite.await()
                         TvPersistedAccountChoice.save(
                             castDirCommit,
                             TvPersistedAccountChoice(
@@ -988,6 +1002,8 @@ class TvFirstRunAndQrLinkingTest {
                                 linkedChannelKey = newState.linkedChannelKey,
                             ),
                         )
+                        commitGate.markCommitted()
+                        true
                     }
                 }
                 override suspend fun onLinkedVerified(
@@ -1000,7 +1016,15 @@ class TvFirstRunAndQrLinkingTest {
                     newState: TvFirstRunState,
                 ) {}
             }
-            val commitController = TvCandidateLinkingController(this, commitFlow, commitHost, finishingTimeoutMs = 25L)
+            val commitController = TvCandidateLinkingController(
+                scope = this,
+                stateFlow = commitFlow,
+                host = commitHost,
+                awaitFinishingTimeout = {
+                    fireTimeout2.await()
+                    timeoutReturned.complete(Unit)
+                },
+            )
             commitController.startLinkCandidate()
             withTimeout(2_000L) {
                 commitFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
@@ -1014,10 +1038,16 @@ class TvFirstRunAndQrLinkingTest {
                     reopenNeeded = true,
                 ),
             )
+            withTimeout(2_000L) { commitReserved.await() }
+            // Fire timeout while disk I/O is still blocked — watchdog MUST evaluate immediately without blocking and NOT fail S4.
+            fireTimeout2.complete(Unit)
+            withTimeout(2_000L) { timeoutReturned.await() }
+            assertNull((commitFlow.value.activeStep as? TvFirstRunStep.Finishing)?.failure)
+
+            releaseDiskWrite.complete(Unit)
             val committed = withTimeout(2_000L) {
                 commitFlow.first { it.activeStep is TvFirstRunStep.Linked }
             }
-            delay(50L)
             assertEquals(TvAccountMode.Linked, commitFlow.value.accountMode)
             assertTrue(commitFlow.value.activeStep is TvFirstRunStep.Linked)
             assertEquals(TvAccountMode.Linked, TvPersistedAccountChoice.load(castDirCommit).mode)
@@ -1028,10 +1058,387 @@ class TvFirstRunAndQrLinkingTest {
     }
 
     @Test
-    fun inFlightPreS4AccountAPrefsAreDiscardedAndNeverOverwriteAccountBAfterS4() {
+    fun cancelAndRestartRespectCommitReservationWinnerAndSupersedeOldPendingAttempt(): Unit = runBlocking {
+        val tempRoot = Files.createTempDirectory("pt-tv-cancel-restart-").toFile()
+        val expectedChannel = "a".repeat(64)
+        val expectedAccount = "c".repeat(64)
+        val qr1 = "peartube://pair/${"A".repeat(64)}?m=c&pk=${"e".repeat(64)}"
+        val qr2 = "peartube://pair/${"B".repeat(64)}?m=c&pk=${"f".repeat(64)}"
+        try {
+            // 1. cancelLinkCandidate AFTER Committing is reserved -> commit wins on both disk and UI,
+            // finalizer is NOT cancelled, old UI is NOT restored.
+            run {
+                val castDir = File(tempRoot, "cancel-after-commit").apply { mkdirs() }
+                val reserved = CompletableDeferred<Unit>()
+                val releaseDisk = CompletableDeferred<Unit>()
+                var verifiedCalls = 0
+                val flow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
+                val host = object : TvCandidateLinkingHost {
+                    override fun isVaultLocked() = false
+                    override fun defaultDeviceName() = "Living Room TV"
+                    override fun currentSettings() = Settings()
+                    override fun currentStatus() = fakeStatus("", guest = true, storageDir = "/data/tv/store")
+                    override fun guestDataSummary() = TvGuestDataSummary()
+                    override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
+                        PairStatus(active = true, mode = "candidate", sessionId = "sess-c1", qrPayload = qr1, expiresAt = 999_999L)
+                    override suspend fun pairCancel(reason: String) = PairStatus()
+                    override suspend fun reopenLinkedNode(
+                        settings: Settings,
+                        deviceName: String,
+                        keepCurrentStorage: Boolean,
+                        skipAutoMigrate: Boolean,
+                    ) = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store") to "http://127.0.0.1:18500"
+                    override suspend fun fetchStatus() = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store")
+                    override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
+                    override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
+                    override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+                    override suspend fun persistLinkedChoice(
+                        newState: TvFirstRunState,
+                        guestDataSummary: TvGuestDataSummary,
+                        commitGate: TvFinishingCommitGate,
+                    ): Boolean = withContext(Dispatchers.IO) {
+                        if (!commitGate.tryBeginCommit()) return@withContext false
+                        withContext(NonCancellable) {
+                            reserved.complete(Unit)
+                            releaseDisk.await()
+                            TvPersistedAccountChoice.save(
+                                castDir,
+                                TvPersistedAccountChoice(
+                                    mode = newState.accountMode,
+                                    accountName = newState.accountName,
+                                    linkedStorageDir = newState.linkedStorageDir,
+                                    linkedChannelKey = newState.linkedChannelKey,
+                                ),
+                            )
+                            commitGate.markCommitted()
+                            true
+                        }
+                    }
+                    override suspend fun onLinkedVerified(
+                        verifiedChannelKey: String,
+                        settings: Settings,
+                        status: Status,
+                        identity: IdentityInfo,
+                        syncStatus: AccountSyncStatus,
+                        entries: List<Entry>,
+                        newState: TvFirstRunState,
+                    ) {
+                        verifiedCalls++
+                    }
+                }
+                val controller = TvCandidateLinkingController(this, flow, host)
+                controller.startLinkCandidate()
+                withTimeout(2_000L) {
+                    flow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
+                }
+                controller.handlePairEvent(
+                    PairEvent(
+                        type = "linked",
+                        sessionId = "sess-c1",
+                        channelKey = expectedChannel,
+                        accountKey = expectedAccount,
+                        reopenNeeded = true,
+                    ),
+                )
+                withTimeout(2_000L) { reserved.await() }
+                // Attempt cancel while Committing is in flight -> MUST be refused and keep Finishing intact.
+                assertFalse(controller.cancelLinkCandidate())
+                assertEquals(TvAccountMode.Linking, flow.value.accountMode)
+                assertTrue(flow.value.activeStep is TvFirstRunStep.Finishing)
+
+                releaseDisk.complete(Unit)
+                val linked = withTimeout(2_000L) { flow.first { it.activeStep is TvFirstRunStep.Linked } }
+                assertEquals(TvAccountMode.Linked, linked.accountMode)
+                assertEquals(TvAccountMode.Linked, TvPersistedAccountChoice.load(castDir).mode)
+                assertEquals(1, verifiedCalls)
+            }
+
+            // 2. cancelLinkCandidate BEFORE Committing -> cancel wins, persistLinkedChoice never writes to disk.
+            run {
+                val castDir = File(tempRoot, "cancel-before-commit").apply { mkdirs() }
+                val persistEntered = CompletableDeferred<Unit>()
+                val releaseSnapshot = CompletableDeferred<Unit>()
+                val tryCommitResult = CompletableDeferred<Boolean>()
+                var wroteDisk = false
+                var verifiedCalls = 0
+                val flow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
+                val host = object : TvCandidateLinkingHost {
+                    override fun isVaultLocked() = false
+                    override fun defaultDeviceName() = "Living Room TV"
+                    override fun currentSettings() = Settings()
+                    override fun currentStatus() = fakeStatus("", guest = true, storageDir = "/data/tv/store")
+                    override fun guestDataSummary() = TvGuestDataSummary(watchedCount = 1)
+                    override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
+                        PairStatus(active = true, mode = "candidate", sessionId = "sess-c2", qrPayload = qr1, expiresAt = 999_999L)
+                    override suspend fun pairCancel(reason: String) = PairStatus()
+                    override suspend fun reopenLinkedNode(
+                        settings: Settings,
+                        deviceName: String,
+                        keepCurrentStorage: Boolean,
+                        skipAutoMigrate: Boolean,
+                    ) = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store") to "http://127.0.0.1:18500"
+                    override suspend fun fetchStatus() = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store")
+                    override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
+                    override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
+                    override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+                    override suspend fun persistLinkedChoice(
+                        newState: TvFirstRunState,
+                        guestDataSummary: TvGuestDataSummary,
+                        commitGate: TvFinishingCommitGate,
+                    ): Boolean = withContext(Dispatchers.IO + NonCancellable) {
+                        persistEntered.complete(Unit)
+                        releaseSnapshot.await()
+                        val reserved = commitGate.tryBeginCommit()
+                        if (reserved) {
+                            wroteDisk = true
+                            TvPersistedAccountChoice.save(castDir, TvPersistedAccountChoice(mode = TvAccountMode.Linked))
+                            commitGate.markCommitted()
+                        }
+                        tryCommitResult.complete(reserved)
+                        reserved
+                    }
+                    override suspend fun onLinkedVerified(
+                        verifiedChannelKey: String,
+                        settings: Settings,
+                        status: Status,
+                        identity: IdentityInfo,
+                        syncStatus: AccountSyncStatus,
+                        entries: List<Entry>,
+                        newState: TvFirstRunState,
+                    ) {
+                        verifiedCalls++
+                    }
+                }
+                val controller = TvCandidateLinkingController(this, flow, host)
+                controller.startLinkCandidate()
+                withTimeout(2_000L) {
+                    flow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
+                }
+                controller.handlePairEvent(
+                    PairEvent(
+                        type = "linked",
+                        sessionId = "sess-c2",
+                        channelKey = expectedChannel,
+                        accountKey = expectedAccount,
+                        reopenNeeded = true,
+                    ),
+                )
+                withTimeout(2_000L) { persistEntered.await() }
+                assertTrue(controller.cancelLinkCandidate())
+                assertEquals(TvAccountMode.Guest, flow.value.accountMode)
+                assertNull(flow.value.activeStep)
+
+                releaseSnapshot.complete(Unit)
+                assertFalse(withTimeout(2_000L) { tryCommitResult.await() })
+                assertFalse(wroteDisk)
+                assertNull(TvPersistedAccountChoice.load(castDir).mode)
+                assertEquals(0, verifiedCalls)
+            }
+
+            // 3. startLinkCandidate AFTER Committing is reserved -> commit wins, finalizer is NOT cancelled, attempt does NOT reset.
+            run {
+                val castDir = File(tempRoot, "restart-after-commit").apply { mkdirs() }
+                val reserved = CompletableDeferred<Unit>()
+                val releaseDisk = CompletableDeferred<Unit>()
+                var pairStartCalls = 0
+                var verifiedCalls = 0
+                val flow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
+                val host = object : TvCandidateLinkingHost {
+                    override fun isVaultLocked() = false
+                    override fun defaultDeviceName() = "Living Room TV"
+                    override fun currentSettings() = Settings()
+                    override fun currentStatus() = fakeStatus("", guest = true, storageDir = "/data/tv/store")
+                    override fun guestDataSummary() = TvGuestDataSummary()
+                    override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus {
+                        pairStartCalls++
+                        return PairStatus(active = true, mode = "candidate", sessionId = "sess-r1-$pairStartCalls", qrPayload = qr1, expiresAt = 999_999L)
+                    }
+                    override suspend fun pairCancel(reason: String) = PairStatus()
+                    override suspend fun reopenLinkedNode(
+                        settings: Settings,
+                        deviceName: String,
+                        keepCurrentStorage: Boolean,
+                        skipAutoMigrate: Boolean,
+                    ) = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store") to "http://127.0.0.1:18500"
+                    override suspend fun fetchStatus() = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store")
+                    override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
+                    override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
+                    override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+                    override suspend fun persistLinkedChoice(
+                        newState: TvFirstRunState,
+                        guestDataSummary: TvGuestDataSummary,
+                        commitGate: TvFinishingCommitGate,
+                    ): Boolean = withContext(Dispatchers.IO) {
+                        if (!commitGate.tryBeginCommit()) return@withContext false
+                        withContext(NonCancellable) {
+                            reserved.complete(Unit)
+                            releaseDisk.await()
+                            TvPersistedAccountChoice.save(
+                                castDir,
+                                TvPersistedAccountChoice(
+                                    mode = newState.accountMode,
+                                    accountName = newState.accountName,
+                                    linkedStorageDir = newState.linkedStorageDir,
+                                    linkedChannelKey = newState.linkedChannelKey,
+                                ),
+                            )
+                            commitGate.markCommitted()
+                            true
+                        }
+                    }
+                    override suspend fun onLinkedVerified(
+                        verifiedChannelKey: String,
+                        settings: Settings,
+                        status: Status,
+                        identity: IdentityInfo,
+                        syncStatus: AccountSyncStatus,
+                        entries: List<Entry>,
+                        newState: TvFirstRunState,
+                    ) {
+                        verifiedCalls++
+                    }
+                }
+                val controller = TvCandidateLinkingController(this, flow, host)
+                controller.startLinkCandidate()
+                withTimeout(2_000L) {
+                    flow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
+                }
+                val attemptBeforeRestart = flow.value.activeAttemptId
+                controller.handlePairEvent(
+                    PairEvent(
+                        type = "linked",
+                        sessionId = "sess-r1-1",
+                        channelKey = expectedChannel,
+                        accountKey = expectedAccount,
+                        reopenNeeded = true,
+                    ),
+                )
+                withTimeout(2_000L) { reserved.await() }
+                // Restart while Committing is in flight -> MUST no-op and NOT advance attemptId or reset to ShowQr.
+                controller.startLinkCandidate()
+                assertEquals(attemptBeforeRestart, flow.value.activeAttemptId)
+                assertTrue(flow.value.activeStep is TvFirstRunStep.Finishing)
+
+                releaseDisk.complete(Unit)
+                val linked = withTimeout(2_000L) { flow.first { it.activeStep is TvFirstRunStep.Linked } }
+                assertEquals(TvAccountMode.Linked, linked.accountMode)
+                assertEquals(TvAccountMode.Linked, TvPersistedAccountChoice.load(castDir).mode)
+                assertEquals(1, pairStartCalls)
+                assertEquals(1, verifiedCalls)
+            }
+
+            // 4. startLinkCandidate BEFORE Committing -> old attempt is atomically superseded so an in-flight
+            // old finalizer cannot commit after the new attempt begins.
+            run {
+                val castDir = File(tempRoot, "restart-before-commit").apply { mkdirs() }
+                val oldPersistEntered = CompletableDeferred<Unit>()
+                val releaseOldWriter = CompletableDeferred<Unit>()
+                val oldTryCommitResult = CompletableDeferred<Boolean>()
+                var oldWroteDisk = false
+                var pairStartCalls = 0
+                val flow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
+                val host = object : TvCandidateLinkingHost {
+                    override fun isVaultLocked() = false
+                    override fun defaultDeviceName() = "Living Room TV"
+                    override fun currentSettings() = Settings()
+                    override fun currentStatus() = fakeStatus("", guest = true, storageDir = "/data/tv/store")
+                    override fun guestDataSummary() = TvGuestDataSummary(watchedCount = 1)
+                    override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus {
+                        pairStartCalls++
+                        return PairStatus(
+                            active = true,
+                            mode = "candidate",
+                            sessionId = "sess-r2-$pairStartCalls",
+                            qrPayload = if (pairStartCalls == 1) qr1 else qr2,
+                            expiresAt = 999_999L,
+                        )
+                    }
+                    override suspend fun pairCancel(reason: String) = PairStatus()
+                    override suspend fun reopenLinkedNode(
+                        settings: Settings,
+                        deviceName: String,
+                        keepCurrentStorage: Boolean,
+                        skipAutoMigrate: Boolean,
+                    ) = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store") to "http://127.0.0.1:18500"
+                    override suspend fun fetchStatus() = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store")
+                    override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
+                    override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
+                    override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+                    override suspend fun persistLinkedChoice(
+                        newState: TvFirstRunState,
+                        guestDataSummary: TvGuestDataSummary,
+                        commitGate: TvFinishingCommitGate,
+                    ): Boolean = withContext(Dispatchers.IO + NonCancellable) {
+                        oldPersistEntered.complete(Unit)
+                        releaseOldWriter.await()
+                        val reserved = commitGate.tryBeginCommit()
+                        if (reserved) {
+                            oldWroteDisk = true
+                            TvPersistedAccountChoice.save(castDir, TvPersistedAccountChoice(mode = TvAccountMode.Linked))
+                            commitGate.markCommitted()
+                        }
+                        oldTryCommitResult.complete(reserved)
+                        reserved
+                    }
+                    override suspend fun onLinkedVerified(
+                        verifiedChannelKey: String,
+                        settings: Settings,
+                        status: Status,
+                        identity: IdentityInfo,
+                        syncStatus: AccountSyncStatus,
+                        entries: List<Entry>,
+                        newState: TvFirstRunState,
+                    ) {}
+                }
+                val controller = TvCandidateLinkingController(this, flow, host)
+                controller.startLinkCandidate()
+                withTimeout(2_000L) {
+                    flow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
+                }
+                val oldAttemptId = flow.value.activeAttemptId
+                controller.handlePairEvent(
+                    PairEvent(
+                        type = "linked",
+                        sessionId = "sess-r2-1",
+                        channelKey = expectedChannel,
+                        accountKey = expectedAccount,
+                        reopenNeeded = true,
+                    ),
+                )
+                withTimeout(2_000L) { oldPersistEntered.await() }
+
+                // Restart BEFORE old finalizer reserves commit -> atomically marks old attempt FailedOrCancelled and advances attemptId.
+                controller.startLinkCandidate()
+                val restartedWaiting = withTimeout(2_000L) {
+                    flow.first {
+                        val step = it.activeStep as? TvFirstRunStep.ShowQr
+                        step?.subState == TvLinkQrSubState.Waiting && it.activeAttemptId > oldAttemptId
+                    }
+                }
+                assertEquals("sess-r2-2", restartedWaiting.activeSessionId)
+
+                // Now let the blocked old writer try to commit -> MUST be rejected cleanly!
+                releaseOldWriter.complete(Unit)
+                assertFalse(withTimeout(2_000L) { oldTryCommitResult.await() })
+                assertFalse(oldWroteDisk)
+                assertNull(TvPersistedAccountChoice.load(castDir).mode)
+                assertEquals("sess-r2-2", flow.value.activeSessionId)
+                assertEquals(TvLinkQrSubState.Waiting, (flow.value.activeStep as TvFirstRunStep.ShowQr).subState)
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun inFlightAccountASyncSuspendedInOpenUriIsDiscardedAfterS4LinksAccountB(): Unit = runBlocking {
         val channelA = "1".repeat(64)
         val channelB = "2".repeat(64)
-        val committedStoreB = "/data/tv/linked-account-b"
+        val accountBKey = "c".repeat(64)
+        val storeA = "/data/tv/standalone-account-a"
+        val storeB = "/data/tv/linked-account-b"
+        val qr = "peartube://pair/${"A".repeat(64)}?m=c&pk=${"e".repeat(64)}"
+
         val accountAPrefs = AccountNetworkPrefs(
             privateRouting = true,
             relayThrough = listOf("relay-account-a.example"),
@@ -1043,67 +1450,191 @@ class TvFirstRunAndQrLinkingTest {
             bootstrap = listOf("bootstrap-b.example"),
         )
 
-        var currentSettings = Settings(tracker = channelA)
-        var deferredAccountSyncAfterLink = false
-        var reopenCalls = 0
-        var lastReopenStore: String? = null
-        var lastReopenSkipAutoMigrate: Boolean? = null
-
-        fun applyRemoteNetworkPrefs(state: TvFirstRunState, prefs: AccountNetworkPrefs) {
-            val decision = TvFirstRunLogic.decideRemoteNetworkPrefsMerge(
-                state = state,
-                hasPendingGuestData = true,
-            )
-            if (!decision.applyNow) {
-                if (decision.schedulePostLinkResync) deferredAccountSyncAfterLink = true
-                return
-            }
-            currentSettings = currentSettings.copy(
-                privateRouting = prefs.privateRouting,
-                relayThrough = prefs.relayThrough,
-                bootstrap = prefs.bootstrap,
-            )
-            reopenCalls++
-            lastReopenStore = decision.reopenOptions.storageDirOverride
-            lastReopenSkipAutoMigrate = decision.reopenOptions.skipAutoMigrate
-        }
-
-        // 1. TV enters Linking/S4 while an in-flight Account A sync tries to merge Account A prefs.
-        val s4State = TvFirstRunState(
-            accountMode = TvAccountMode.Linking,
-            priorModeBeforeLinking = TvAccountMode.Standalone,
-            activeStep = TvFirstRunStep.Finishing(sessionId = "sess-ab", stage = TvLinkingFinishStage.CheckingChannel),
+        val stateFlow = MutableStateFlow(
+            TvFirstRunState(
+                accountMode = TvAccountMode.Standalone,
+                priorModeBeforeLinking = TvAccountMode.Standalone,
+                linkedStorageDir = storeA,
+                linkedChannelKey = channelA,
+            ),
         )
-        applyRemoteNetworkPrefs(s4State, accountAPrefs)
+        var currentSettings = Settings(tracker = channelA)
+        var currentStatus: Status? = fakeStatus(channelA, guest = false, storageDir = storeA)
+        var currentWatchHistory: Map<String, WatchProgress> = emptyMap()
+        var currentSyncStatus = AccountSyncStatus(open = true, accountKey = "a".repeat(64))
+        var activeAccountIsB = false
 
-        // Account A's prefs MUST be discarded (NOT applied, NOT queued for replay); only resync flag is set.
-        assertTrue(deferredAccountSyncAfterLink)
-        assertEquals(0, reopenCalls)
-        assertEquals(emptyList<String>(), currentSettings.relayThrough)
+        val openUriAEntered = CompletableDeferred<Unit>()
+        val openUriAGate = CompletableDeferred<Unit>()
+        val accountBSyncDone = CompletableDeferred<Unit>()
+        val reopenRecords = mutableListOf<Triple<Settings, String?, Boolean>>()
+        val appliedPrefsRecords = mutableListOf<Settings>()
+
+        val syncCoordinator = TvRemoteAccountSyncCoordinator(
+            host = object : TvRemoteAccountSyncHost {
+                override fun currentFirstRunState(): TvFirstRunState = stateFlow.value
+                override fun currentSettings(): Settings = currentSettings
+                override fun currentStatus(): Status? = currentStatus
+                override fun currentWatchHistory(): Map<String, WatchProgress> = currentWatchHistory
+                override fun isVaultLocked(): Boolean = false
+                override fun isVaultConfigured(): Boolean = false
+                override fun sessionVaultKey(): String? = null
+                override fun guestDataSummary(): TvGuestDataSummary = TvGuestDataSummary(watchedCount = 2)
+                override fun defaultDeviceName(): String = "Living Room TV"
+                override suspend fun fetchAccountSyncStatus(): AccountSyncStatus = currentSyncStatus
+                override fun onAccountSyncStatusUpdated(status: AccountSyncStatus) {
+                    currentSyncStatus = status
+                }
+                override suspend fun fetchAccountState(): AccountState = if (!activeAccountIsB) {
+                    AccountState(
+                        sources = listOf(SourceSpec(key = "3".repeat(64), alias = "Source A")),
+                        watchHistory = mapOf(
+                            "vid-a" to WatchProgress("vid-a", "id-a", 12_000L, 60_000L, 1_000L),
+                        ),
+                        networkPrefs = accountAPrefs,
+                    )
+                } else {
+                    AccountState(
+                        sources = emptyList(),
+                        watchHistory = mapOf(
+                            "vid-b" to WatchProgress("vid-b", "id-b", 30_000L, 90_000L, 2_000L),
+                        ),
+                        networkPrefs = accountBPrefs,
+                    )
+                }
+                override fun onSettingsUpdated(next: Settings) {
+                    currentSettings = next
+                }
+                override suspend fun openChannelUri(uri: String) {
+                    if (!openUriAEntered.isCompleted) {
+                        openUriAEntered.complete(Unit)
+                        openUriAGate.await()
+                    }
+                }
+                override fun onWatchHistoryUpdated(next: Map<String, WatchProgress>) {
+                    currentWatchHistory = next
+                }
+                override fun onNetworkPrefsAppliedLocally(next: Settings) {
+                    currentSettings = next
+                    appliedPrefsRecords += next
+                }
+                override suspend fun reopenNodeForNetworkPrefs(
+                    settings: Settings,
+                    deviceName: String,
+                    vaultKey: String?,
+                    storageDirOverride: String?,
+                    skipAutoMigrate: Boolean,
+                ): Pair<Status, String?> {
+                    reopenRecords += Triple(settings, storageDirOverride, skipAutoMigrate)
+                    val st = fakeStatus(settings.tracker, guest = false, storageDir = storageDirOverride.orEmpty())
+                    return st to st.apiUrl
+                }
+                override fun onNodeReopened(status: Status, apiUrl: String?) {
+                    currentStatus = status
+                }
+                override fun onRefreshRequested() {}
+            },
+        )
+
+        val linkController = TvCandidateLinkingController(
+            scope = this,
+            stateFlow = stateFlow,
+            host = object : TvCandidateLinkingHost {
+                override fun isVaultLocked() = false
+                override fun defaultDeviceName() = "Living Room TV"
+                override fun currentSettings() = currentSettings
+                override fun currentStatus() = currentStatus
+                override fun guestDataSummary() = TvGuestDataSummary(watchedCount = 2)
+                override fun onBeforeStartLinking() {
+                    syncCoordinator.bumpAccountEpoch()
+                    syncCoordinator.deferredAccountSyncAfterLink = false
+                }
+                override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
+                    PairStatus(active = true, mode = "candidate", sessionId = "sess-ab", qrPayload = qr, expiresAt = 999_999L)
+                override suspend fun pairCancel(reason: String) = PairStatus()
+                override suspend fun reopenLinkedNode(
+                    settings: Settings,
+                    deviceName: String,
+                    keepCurrentStorage: Boolean,
+                    skipAutoMigrate: Boolean,
+                ): Pair<Status, String?> {
+                    activeAccountIsB = true
+                    currentStatus = fakeStatus(channelB, guest = false, storageDir = storeB)
+                    currentSyncStatus = AccountSyncStatus(open = true, accountKey = accountBKey)
+                    return fakeStatus(channelB, guest = false, storageDir = storeB) to "http://127.0.0.1:18500"
+                }
+                override suspend fun fetchStatus() = fakeStatus(channelB, guest = false, storageDir = storeB)
+                override suspend fun fetchIdentity() = IdentityInfo(channel = channelB)
+                override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = accountBKey)
+                override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+                override suspend fun onLinkedVerified(
+                    verifiedChannelKey: String,
+                    settings: Settings,
+                    status: Status,
+                    identity: IdentityInfo,
+                    syncStatus: AccountSyncStatus,
+                    entries: List<Entry>,
+                    newState: TvFirstRunState,
+                ) {
+                    syncCoordinator.bumpAccountEpoch()
+                    currentSettings = settings
+                    currentStatus = status
+                    currentSyncStatus = syncStatus
+                    syncCoordinator.deferredAccountSyncAfterLink = false
+                    syncCoordinator.syncFromAccount()
+                    accountBSyncDone.complete(Unit)
+                }
+            },
+        )
+
+        // 1. Start Account A sync while on Account A; let it pass initial guards and suspend inside openChannelUri.
+        val accountASyncJob = launch {
+            syncCoordinator.syncFromAccount()
+        }
+        withTimeout(2_000L) { openUriAEntered.await() }
+
+        // 2. While Account A's sync coroutine is suspended in openChannelUri, run full S4 linking to Account B.
+        linkController.startLinkCandidate()
+        withTimeout(2_000L) {
+            stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
+        }
+        linkController.handlePairEvent(
+            PairEvent(
+                type = "linked",
+                sessionId = "sess-ab",
+                channelKey = channelB,
+                accountKey = accountBKey,
+                inviterName = "Phone B",
+                reopenNeeded = true,
+            ),
+        )
+        withTimeout(2_000L) {
+            stateFlow.first { it.activeStep is TvFirstRunStep.Linked }
+        }
+        withTimeout(2_000L) { accountBSyncDone.await() }
+        // Account B's fresh post-link sync has already run and applied Account B's prefs on Account B's pinned store.
+        assertEquals(1, reopenRecords.size)
+        assertEquals(storeB, reopenRecords[0].second)
+        assertEquals(true, reopenRecords[0].third)
+        assertEquals(listOf("relay-account-b.example"), currentSettings.relayThrough)
+        assertEquals(listOf("bootstrap-b.example"), currentSettings.bootstrap)
         assertFalse(currentSettings.privateRouting)
 
-        // 2. S4 settles into Account B and triggers a fresh sync reading Account B's prefs.
-        val settledAccountB = TvFirstRunLogic.onFinishingAllStepsPassed(
-            state = s4State,
-            accountName = "Phone B",
-            deviceName = "Living Room TV",
-            guestDataSummary = TvGuestDataSummary(watchedCount = 2),
-            linkedStorageDir = committedStoreB,
-            linkedChannelKey = channelB,
-        )
-        currentSettings = currentSettings.copy(tracker = settledAccountB.linkedChannelKey)
-        assertTrue(deferredAccountSyncAfterLink)
-        deferredAccountSyncAfterLink = false
-        applyRemoteNetworkPrefs(settledAccountB, accountBPrefs)
+        // 3. Now resume Account A's suspended openChannelUri AFTER Account B is already Linked!
+        openUriAGate.complete(Unit)
+        withTimeout(2_000L) { accountASyncJob.join() }
 
-        // Account B's prefs win cleanly with the pinned store and skipAutoMigrate = true; Account A never overwrites B.
-        assertEquals(1, reopenCalls)
-        assertEquals(committedStoreB, lastReopenStore)
-        assertEquals(true, lastReopenSkipAutoMigrate)
+        // Account A's captured watch history and network prefs MUST be completely discarded!
         assertEquals(channelB, currentSettings.tracker)
         assertEquals(listOf("relay-account-b.example"), currentSettings.relayThrough)
         assertEquals(listOf("bootstrap-b.example"), currentSettings.bootstrap)
         assertFalse(currentSettings.privateRouting)
+        assertFalse(currentWatchHistory.containsKey("vid-a"))
+        assertTrue(currentWatchHistory.containsKey("vid-b"))
+        // Account B's pinned store was NEVER reopened with Account A's prefs.
+        assertEquals(1, reopenRecords.size)
+        assertEquals(1, appliedPrefsRecords.size)
+        assertEquals(listOf("relay-account-b.example"), appliedPrefsRecords[0].relayThrough)
     }
 
     @Test

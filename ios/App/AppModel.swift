@@ -352,6 +352,10 @@ final class AppModel: ObservableObject {
     @Published var pendingAutoAdvanceItem: VideoQueueItem?
     @Published var pendingAutoAdvanceSeconds = 0
     @Published var activeDiscoverChapters: [DiscoverVideoChapter] = []
+    @Published var activeDiscoverStoryboard: DiscoverStoryboard?
+    /// Furthest positions by entry key (library, ext:, and disc: keys). Chapter watched marks read them;
+    /// resume never does. Saved beside watch history and under the same vault rules.
+    @Published var furthestPositions: [String: FurthestPosition] = [:]
     private var watchedDiscoverUrls: Set<String> = []
     private var seriesQueueHydrationTask: Task<Void, Never>?
     @Published var showMusicPlayer = false
@@ -401,6 +405,9 @@ final class AppModel: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private static let onboardingDefaultsKey = "peartube.onboarding.completed"
     private var historySaved = Date.distantPast
+    private var furthestSaved = Date.distantPast
+    /// Seals furthest positions at rest while a vault is set up; present only between a biometric unlock and a lock.
+    private var furthestSealKey: SymmetricKey?
     private var evidenceSaved = Date.distantPast
     private var tickCount = 0
     private var applyingRemoteAccountSync = false
@@ -470,6 +477,8 @@ final class AppModel: ObservableObject {
         genreEnrichmentInFlight = []
         genreEnrichmentAttempted = []
         becauseYouWatchedTask?.cancel()
+        furthestPositions = [:]
+        furthestSealKey = nil
         if vault.configured {
             storage?.remove("recent-watches.json")
         }
@@ -520,6 +529,7 @@ final class AppModel: ObservableObject {
                 }
             }
             history = storage.load("watch-history.json", fallback: [String: WatchProgress]())
+            furthestPositions = storage.load("furthest-positions.json", fallback: [String: FurthestPosition]())
             recentWatches = storage.load("recent-watches.json", fallback: [RecentWatchItem]())
             let prefs = storage.load("ui-state.json", fallback: UIPreferences())
             room = prefs.lastRoom
@@ -1111,6 +1121,7 @@ final class AppModel: ObservableObject {
         activeExternalSaveBusy = false
         activeExternalSaved = false
         activeDiscoverChapters = []
+        activeDiscoverStoryboard = nil
     }
 
     // MARK: - Unified Video Playback Queue
@@ -1744,6 +1755,7 @@ final class AppModel: ObservableObject {
         let mediaID = player.entry?.mediaID ?? session.object("state").object("entry").string("id")
         let playback = player.entry == nil ? remoteState : player.state
         guard !key.isEmpty, playback.positionMs > 0 else { return }
+        furthestPositions = ChapterNav.recordFurthest(furthestPositions, key: key, positionMs: playback.positionMs, now: Date().timeIntervalSince1970 * 1000)
 
         // Keep library watch-history.json strictly for library entry keys (never ext: / disc:).
         if !key.hasPrefix("ext:") && !key.hasPrefix("disc:") {
@@ -1758,6 +1770,7 @@ final class AppModel: ObservableObject {
                 do { try storage?.save(history, name: "watch-history.json"); historySaved = Date() } catch { self.error = error.localizedDescription }
             }
         }
+        persistFurthest(force: force)
 
         // Update unified Recently Watched across library, external catalog, and Discover videos.
         let posMs = Int64(max(0, playback.positionMs))
@@ -1781,6 +1794,49 @@ final class AppModel: ObservableObject {
             }
         }
     }
+
+    /// Without a vault, furthest positions go to a plain file like watch history. With one, they go to a file sealed
+    /// under a key derived from the vault master key; while that key is absent (locked) nothing is written.
+    private func persistFurthest(force: Bool) {
+        guard let storage, force || Date().timeIntervalSince(furthestSaved) > 5 else { return }
+        if !vault.configured {
+            try? storage.save(furthestPositions, name: "furthest-positions.json")
+        } else if let key = furthestSealKey, !vault.locked {
+            try? writeSealedFurthest(SealedFurthest.seal(furthestPositions, key: key), storage: storage)
+        } else {
+            return
+        }
+        furthestSaved = Date()
+    }
+
+    private func writeSealedFurthest(_ sealed: Data, storage: AppStorage) throws {
+        try sealed.write(
+            to: storage.privateFiles.appendingPathComponent(SealedFurthest.fileName),
+            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        )
+    }
+
+    /// Called after a biometric unlock: merge the sealed records into memory (the further position wins per key).
+    private func loadSealedFurthest() {
+        guard let storage, let key = furthestSealKey,
+              let data = try? Data(contentsOf: storage.privateFiles.appendingPathComponent(SealedFurthest.fileName)),
+              let sealed = SealedFurthest.open(data, key: key) else { return }
+        furthestPositions = SealedFurthest.merge(furthestPositions, sealed)
+    }
+
+    /// Moves a plaintext furthest-positions file under the vault-derived key. The plaintext file goes only after
+    /// its sealed replacement is on disk; with no key yet, or after a failed write, it stays for the next unlock.
+    private func sealPlaintextFurthestIfNeeded() {
+        guard let storage, vault.configured, !vault.locked,
+              FileManager.default.fileExists(atPath: storage.privateFiles.appendingPathComponent("furthest-positions.json").path)
+        else { return }
+        let plaintext = storage.load("furthest-positions.json", fallback: [String: FurthestPosition]())
+        let result = SealedFurthest.migrate(furthestPositions, plaintext: plaintext, key: furthestSealKey) { data in
+            try writeSealedFurthest(data, storage: storage)
+        }
+        furthestPositions = result.store
+        if result.sealed { storage.remove("furthest-positions.json") }
+    }
     func clearHistory() {
         let keys = Array(history.keys)
         history = [:]
@@ -1790,6 +1846,9 @@ final class AppModel: ObservableObject {
         genreEnrichmentInFlight = []
         genreEnrichmentAttempted = []
         becauseYouWatchedTask?.cancel()
+        furthestPositions = [:]
+        storage?.remove("furthest-positions.json")
+        storage?.remove(SealedFurthest.fileName)
         if vault.configured {
             storage?.remove("watch-history.json")
             storage?.remove("recent-watches.json")
@@ -2474,6 +2533,7 @@ final class AppModel: ObservableObject {
             activeExternalSaveBusy = false
             activeExternalSaved = false
             activeDiscoverChapters = resolved.chapters
+            activeDiscoverStoryboard = resolved.storyboard
 
             let recentId = "disc:\(sourceName):\(itemKeySuffix)"
             let resumeMs: Int64 = {
@@ -2511,6 +2571,14 @@ final class AppModel: ObservableObject {
             upsertRecentWatch(recentItem, forcePersist: true)
             let sf2 = soundfontPresent ? storage?.soundfont.path : nil
             player.open(entry, at: Double(resumeMs), soundfont: sf2)
+            if resolved.storyboard == nil, sourceName.lowercased() == "youtube", !webpageUrl.isEmpty {
+                let key = entry.key
+                Task { [weak self] in
+                    guard let found = try? await api.discoverStoryboard(url: webpageUrl) else { return }
+                    guard let self, self.player.entry?.key == key, self.activeDiscoverStoryboard == nil else { return }
+                    self.activeDiscoverStoryboard = found
+                }
+            }
             showSettings = false
         } catch {
             if let expectedToken, Task.isCancelled || self.videoQueuePlayToken != expectedToken { return }
@@ -4217,6 +4285,7 @@ final class AppModel: ObservableObject {
         )
         cancelVideoAutoAdvance(resetEndedKey: true)
         activeDiscoverChapters = []
+        activeDiscoverStoryboard = nil
         let rawImdbForQueue = CatalogText.matchIMDb(canonicalId)?.imdb ?? RecentWatchLogic.normalizeImdbId(canonicalId)
         let queueImdb = rawImdbForQueue.hasPrefix("tt") ? rawImdbForQueue : ""
         let isSeriesEpisode = season != nil && episode != nil
@@ -4448,6 +4517,8 @@ final class AppModel: ObservableObject {
                     "slotLabel": "\(UIDevice.current.name) (\(VaultKeychain.biometryLabel))"
                 ])
                 vault = VaultStatus(res.object("status"))
+                furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
+                sealPlaintextFurthestIfNeeded()
             } catch {
                 VaultKeychain.deleteKey()
                 throw error
@@ -4483,6 +4554,9 @@ final class AppModel: ObservableObject {
             let res = try await worker.vaultUnlock(["vmkHex": vmkHex])
             pendingVaultLock = false
             vault = VaultStatus(res.object("status"))
+            furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
+            loadSealedFurthest()
+            sealPlaintextFurthestIfNeeded()
             let pendingCount = res.objects("pending").count
             await migrateLocalStateToAccountStoreIfNeeded()
             await pullAccountSync()
@@ -4584,6 +4658,9 @@ final class AppModel: ObservableObject {
 
         storage.remove("watch-history.json")
         storage.remove("recent-watches.json")
+        // Furthest positions never sync, so the account store has no record for them; they stay on this device,
+        // sealed under the vault-derived key.
+        sealPlaintextFurthestIfNeeded()
         storage.remove("visited-shelves.json")
         storage.remove("music-state.json")
         settings.mnemonic = ""

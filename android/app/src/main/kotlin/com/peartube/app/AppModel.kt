@@ -1072,6 +1072,37 @@ class AppModel(private val app: Application) {
     val showLinkDeviceSheet = MutableStateFlow(false)
     val showLinkTvSheet = MutableStateFlow(false)
     val linkTvState = MutableStateFlow<PhoneLinkTvStep>(PhoneLinkTvStep.Scan)
+
+    private val linkTvController by lazy {
+        PhoneLinkTvController(
+            scope = scope,
+            sheetOpen = showLinkTvSheet,
+            stepFlow = linkTvState,
+            host = object : PhoneLinkTvHost {
+                override fun isVaultLocked(): Boolean =
+                    vaultStatus.value.configured && vaultStatus.value.locked
+
+                override fun defaultDeviceName(): String = this@AppModel.defaultDeviceName()
+
+                override suspend fun pairAccept(uri: String, phoneName: String): Result<PairAcceptResult> =
+                    loopbackApi.pairAccept(uri = uri, phoneName = phoneName)
+
+                override suspend fun pairApprove(requestId: String): Result<PairCandidateApproveResult> =
+                    loopbackApi.pairApprove(requestId)
+
+                override suspend fun pairDeny(requestId: String, reason: String): Result<JSONObject> =
+                    loopbackApi.pairDeny(requestId, reason = reason)
+
+                override suspend fun pairCancel(reason: String): Result<PairStatus> =
+                    loopbackApi.pairCancel(reason)
+
+                override suspend fun onLinkedSuccess() {
+                    refresh()
+                    refreshPairStatus()
+                }
+            },
+        )
+    }
     val linkDeviceInitialCode = MutableStateFlow("")
     val pendingLocalMigration = MutableStateFlow<PendingLocalMigration?>(null)
     val entries = MutableStateFlow<List<Entry>>(emptyList())
@@ -5414,9 +5445,7 @@ class AppModel(private val app: Application) {
                         pairStatus.value = event.status
                     }
                     is Worker.Event.PairUpdate -> {
-                        if (showLinkTvSheet.value) {
-                            linkTvState.value = PhoneLinkTvLogic.onRemotePairEvent(linkTvState.value, event.event)
-                        }
+                        linkTvController.onRemotePairEvent(event.event)
                     }
                     is Worker.Event.Fatal -> error.value = event.message
                     Worker.Event.Exited -> error.value = "The P2P worker stopped"
@@ -8881,74 +8910,27 @@ class AppModel(private val app: Application) {
     }
 
     fun openLinkTvSheet() {
-        val locked = vaultStatus.value.configured && vaultStatus.value.locked
-        linkTvState.value = PhoneLinkTvLogic.initialStep(vaultLocked = locked)
-        showLinkTvSheet.value = true
+        linkTvController.open()
     }
 
     fun closeLinkTvSheet() {
-        val cur = linkTvState.value
-        showLinkTvSheet.value = false
-        linkTvState.value = PhoneLinkTvStep.Scan
-        if (cur is PhoneLinkTvStep.ConfirmSas || cur is PhoneLinkTvStep.Connecting) {
-            scope.launch {
-                runCatching { loopbackApi.pairCancel("cancelled") }
-            }
-        }
+        linkTvController.close()
     }
 
     fun retryLinkTvScan() {
-        val locked = vaultStatus.value.configured && vaultStatus.value.locked
-        linkTvState.value = PhoneLinkTvLogic.initialStep(vaultLocked = locked)
+        linkTvController.retryScan()
     }
 
     fun onLinkTvQrScanned(rawQr: String) {
-        val locked = vaultStatus.value.configured && vaultStatus.value.locked
-        val (nextStep, parsed) = PhoneLinkTvLogic.onQrScanned(rawQr, vaultLocked = locked)
-        linkTvState.value = nextStep
-        val valid = parsed ?: return
-        scope.launch {
-            val res = loopbackApi.pairAccept(
-                uri = valid.uri,
-                phoneName = defaultDeviceName(),
-            )
-            if (!showLinkTvSheet.value) return@launch
-            res.onSuccess { accepted ->
-                linkTvState.value = PhoneLinkTvLogic.onAcceptSucceeded(accepted)
-            }.onFailure { err ->
-                linkTvState.value = PhoneLinkTvLogic.mapErrorToStep(err.message)
-            }
-        }
+        linkTvController.onQrScanned(rawQr)
     }
 
     fun approveLinkTv() {
-        val sas = linkTvState.value as? PhoneLinkTvStep.ConfirmSas ?: return
-        linkTvState.value = PhoneLinkTvLogic.onApproveStarted(sas)
-        scope.launch {
-            val res = loopbackApi.pairApprove(sas.requestId)
-            if (!showLinkTvSheet.value) return@launch
-            res.onSuccess { approved ->
-                val next = PhoneLinkTvLogic.onApproveResult(linkTvState.value, approved)
-                linkTvState.value = next
-                if (next is PhoneLinkTvStep.Success) {
-                    refresh()
-                    refreshPairStatus()
-                }
-            }.onFailure { err ->
-                linkTvState.value = PhoneLinkTvLogic.mapErrorToStep(err.message)
-            }
-        }
+        linkTvController.approve()
     }
 
     fun denyLinkTv(reason: String = "mismatch") {
-        val sas = linkTvState.value as? PhoneLinkTvStep.ConfirmSas
-        showLinkTvSheet.value = false
-        linkTvState.value = PhoneLinkTvStep.Scan
-        if (sas != null) {
-            scope.launch {
-                runCatching { loopbackApi.pairDeny(sas.requestId, reason = reason) }
-            }
-        }
+        linkTvController.deny(reason)
     }
 
     fun startAddDevice(deviceName: String = defaultDeviceName(), ttlMs: Long = 300_000L) {

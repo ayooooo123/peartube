@@ -195,6 +195,7 @@ fun TvAccountScreen(model: TvModel) {
                                     text = if (vaultStatus.configured && vaultStatus.locked) "Locked" else "Linked",
                                     color = if (vaultStatus.configured && vaultStatus.locked) TvWarn else TvAccent,
                                     background = if (vaultStatus.configured && vaultStatus.locked) TvWarnSoft else TvAccentSoft,
+                                    fontSize = 15.sp,
                                 )
                             }
                             if (showChannelDetails) {
@@ -276,6 +277,7 @@ fun TvAccountScreen(model: TvModel) {
                                     text = "This TV",
                                     color = TvWarn,
                                     background = TvWarnSoft,
+                                    fontSize = 15.sp,
                                 )
                             }
                             if (showChannelDetails) {

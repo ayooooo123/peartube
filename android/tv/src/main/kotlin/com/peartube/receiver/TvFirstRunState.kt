@@ -1,7 +1,22 @@
 package com.peartube.receiver
 
+import com.peartube.app.AccountSyncStatus
+import com.peartube.app.Entry
+import com.peartube.app.IdentityInfo
 import com.peartube.app.PairEvent
+import com.peartube.app.PairStatus
 import com.peartube.app.Settings
+import com.peartube.app.Status
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
@@ -184,6 +199,8 @@ data class TvFirstRunState(
     val accountName: String = "",
     val hasKeptGuestData: Boolean = false,
     val resumeLinkAfterVaultUnlock: Boolean = false,
+    val activeAttemptId: Long = 0L,
+    val activeSessionId: String = "",
 ) {
     val isFullScreenActive: Boolean
         get() = activeStep != null || accountMode == TvAccountMode.Unset
@@ -191,6 +208,18 @@ data class TvFirstRunState(
     val effectiveStep: TvFirstRunStep?
         get() = activeStep ?: if (accountMode == TvAccountMode.Unset) TvFirstRunStep.Welcome else null
 }
+
+data class TvPairEventOutcome(
+    val state: TvFirstRunState,
+    val accepted: Boolean,
+)
+
+data class TvLinkedVerification(
+    val ok: Boolean,
+    val verifiedChannelKey: String = "",
+    val verifiedAccountKey: String = "",
+    val failureReason: String = "",
+)
 
 object TvFirstRunLogic {
     const val FINISHING_TIMEOUT_MS: Long = 60_000L
@@ -251,6 +280,8 @@ object TvFirstRunLogic {
             priorModeBeforeLinking = TvAccountMode.Guest,
             activeStep = null,
             resumeLinkAfterVaultUnlock = false,
+            activeAttemptId = state.activeAttemptId + 1L,
+            activeSessionId = "",
         )
 
     fun openStartNewChannelConfirm(state: TvFirstRunState): TvFirstRunState =
@@ -277,6 +308,8 @@ object TvFirstRunLogic {
             activeStep = null,
             hasKeptGuestData = false,
             resumeLinkAfterVaultUnlock = false,
+            activeAttemptId = state.activeAttemptId + 1L,
+            activeSessionId = "",
         )
 
     fun startLinking(state: TvFirstRunState, vaultLocked: Boolean): TvFirstRunState {
@@ -285,12 +318,15 @@ object TvFirstRunLogic {
         } else {
             state.accountMode
         }
+        val nextAttemptId = state.activeAttemptId + 1L
         if (vaultLocked) {
             return state.copy(
                 accountMode = TvAccountMode.Linking,
                 priorModeBeforeLinking = basePrior,
                 activeStep = TvFirstRunStep.ShowQr(subState = TvLinkQrSubState.VaultLocked),
                 resumeLinkAfterVaultUnlock = true,
+                activeAttemptId = nextAttemptId,
+                activeSessionId = "",
             )
         }
         return state.copy(
@@ -298,6 +334,8 @@ object TvFirstRunLogic {
             priorModeBeforeLinking = basePrior,
             activeStep = TvFirstRunStep.ShowQr(subState = TvLinkQrSubState.Preparing),
             resumeLinkAfterVaultUnlock = false,
+            activeAttemptId = nextAttemptId,
+            activeSessionId = "",
         )
     }
 
@@ -306,25 +344,37 @@ object TvFirstRunLogic {
         sessionId: String,
         qrPayload: String,
         expiresAtMs: Long,
-    ): TvFirstRunState = state.copy(
-        accountMode = TvAccountMode.Linking,
-        activeStep = TvFirstRunStep.ShowQr(
-            subState = TvLinkQrSubState.Waiting,
-            sessionId = sessionId,
-            qrPayload = qrPayload,
-            expiresAtMs = expiresAtMs,
-        ),
-        resumeLinkAfterVaultUnlock = false,
-    )
+        attemptId: Long = state.activeAttemptId,
+    ): TvFirstRunState {
+        if (state.accountMode != TvAccountMode.Linking || state.activeAttemptId != attemptId) {
+            return state
+        }
+        return state.copy(
+            accountMode = TvAccountMode.Linking,
+            activeSessionId = sessionId,
+            activeStep = TvFirstRunStep.ShowQr(
+                subState = TvLinkQrSubState.Waiting,
+                sessionId = sessionId,
+                qrPayload = qrPayload,
+                expiresAtMs = expiresAtMs,
+            ),
+            resumeLinkAfterVaultUnlock = false,
+        )
+    }
 
     fun onQrStartFailed(
         state: TvFirstRunState,
         vaultLocked: Boolean,
         detail: String? = null,
+        attemptId: Long = state.activeAttemptId,
     ): TvFirstRunState {
+        if (state.accountMode != TvAccountMode.Linking || state.activeAttemptId != attemptId) {
+            return state
+        }
         val sub = if (vaultLocked) TvLinkQrSubState.VaultLocked else TvLinkQrSubState.NoNetwork
         return state.copy(
             accountMode = TvAccountMode.Linking,
+            activeSessionId = "",
             activeStep = TvFirstRunStep.ShowQr(
                 subState = sub,
                 qrPayload = "",
@@ -335,9 +385,17 @@ object TvFirstRunLogic {
         )
     }
 
-    fun onQrExpired(state: TvFirstRunState): TvFirstRunState {
+    fun onQrExpired(
+        state: TvFirstRunState,
+        attemptId: Long = state.activeAttemptId,
+        sessionId: String = state.activeSessionId,
+    ): TvFirstRunState {
+        if (state.accountMode != TvAccountMode.Linking || state.activeAttemptId != attemptId) return state
         val cur = state.activeStep as? TvFirstRunStep.ShowQr ?: return state
         if (cur.subState != TvLinkQrSubState.Waiting) return state
+        if (sessionId.isNotBlank() && state.activeSessionId.isNotBlank() && sessionId != state.activeSessionId) {
+            return state
+        }
         return state.copy(
             activeStep = cur.copy(
                 subState = TvLinkQrSubState.Expired,
@@ -357,13 +415,36 @@ object TvFirstRunLogic {
             accountMode = restored,
             activeStep = if (restored == TvAccountMode.Unset) TvFirstRunStep.Welcome else null,
             resumeLinkAfterVaultUnlock = false,
+            activeAttemptId = state.activeAttemptId + 1L,
+            activeSessionId = "",
         )
     }
 
-    fun onPairEvent(state: TvFirstRunState, event: PairEvent): TvFirstRunState {
-        if (state.accountMode != TvAccountMode.Linking) return state
-        val step = state.activeStep ?: return state
-        return when (event.type.lowercase(Locale.ROOT)) {
+    fun matchesActivePairSession(state: TvFirstRunState, event: PairEvent): Boolean {
+        if (state.accountMode != TvAccountMode.Linking) return false
+        if (state.activeStep == null) return false
+        val activeSid = state.activeSessionId.trim()
+        val eventSid = event.sessionId.trim()
+        if (activeSid.isNotEmpty()) {
+            // Once a sessionId is assigned to the active attempt, every event must carry that exact sessionId.
+            return eventSid == activeSid
+        }
+        // Before pairStart assigns a sessionId (Preparing/VaultLocked), reject stray events from prior sessions.
+        val step = state.activeStep
+        if (step is TvFirstRunStep.ShowQr &&
+            (step.subState == TvLinkQrSubState.Preparing || step.subState == TvLinkQrSubState.VaultLocked)
+        ) {
+            return false
+        }
+        return true
+    }
+
+    fun onPairEventChecked(state: TvFirstRunState, event: PairEvent): TvPairEventOutcome {
+        if (!matchesActivePairSession(state, event)) {
+            return TvPairEventOutcome(state = state, accepted = false)
+        }
+        val step = state.activeStep ?: return TvPairEventOutcome(state = state, accepted = false)
+        val next = when (event.type.lowercase(Locale.ROOT)) {
             "phoneconnected" -> {
                 if (step is TvFirstRunStep.ShowQr) {
                     state.copy(
@@ -380,7 +461,7 @@ object TvFirstRunLogic {
             }
             "sas" -> state.copy(
                 activeStep = TvFirstRunStep.CheckSas(
-                    sessionId = event.sessionId,
+                    sessionId = event.sessionId.ifBlank { state.activeSessionId },
                     sasCode = event.code,
                     phoneName = event.phoneName,
                     failure = TvSasFailure.None,
@@ -388,7 +469,7 @@ object TvFirstRunLogic {
             )
             "reopening" -> state.copy(
                 activeStep = TvFirstRunStep.Finishing(
-                    sessionId = event.sessionId,
+                    sessionId = event.sessionId.ifBlank { state.activeSessionId },
                     stage = TvLinkingFinishStage.Connecting,
                     completedStages = emptySet(),
                     pendingChannelKey = event.channelKey,
@@ -398,7 +479,7 @@ object TvFirstRunLogic {
                 val prev = step as? TvFirstRunStep.Finishing
                 state.copy(
                     activeStep = TvFirstRunStep.Finishing(
-                        sessionId = event.sessionId.ifBlank { prev?.sessionId.orEmpty() },
+                        sessionId = event.sessionId.ifBlank { prev?.sessionId.orEmpty().ifBlank { state.activeSessionId } },
                         stage = TvLinkingFinishStage.CheckingChannel,
                         completedStages = setOf(TvLinkingFinishStage.Connecting),
                         pendingChannelKey = event.channelKey.ifBlank { prev?.pendingChannelKey.orEmpty() },
@@ -409,7 +490,7 @@ object TvFirstRunLogic {
                 val prev = step as? TvFirstRunStep.Finishing
                 state.copy(
                     activeStep = TvFirstRunStep.Finishing(
-                        sessionId = event.sessionId.ifBlank { prev?.sessionId.orEmpty() },
+                        sessionId = event.sessionId.ifBlank { prev?.sessionId.orEmpty().ifBlank { state.activeSessionId } },
                         stage = TvLinkingFinishStage.LoadingLibrary,
                         completedStages = setOf(
                             TvLinkingFinishStage.Connecting,
@@ -420,11 +501,11 @@ object TvFirstRunLogic {
                 )
             }
             "linked" -> {
-                // Hold S4 at LoadingLibrary until TV reopen + refresh finishes all 3 steps.
+                // Hold S4 at LoadingLibrary until TV reopen + verification + library refresh succeed.
                 val prev = step as? TvFirstRunStep.Finishing
                 state.copy(
                     activeStep = TvFirstRunStep.Finishing(
-                        sessionId = event.sessionId.ifBlank { prev?.sessionId.orEmpty() },
+                        sessionId = event.sessionId.ifBlank { prev?.sessionId.orEmpty().ifBlank { state.activeSessionId } },
                         stage = TvLinkingFinishStage.LoadingLibrary,
                         completedStages = setOf(
                             TvLinkingFinishStage.Connecting,
@@ -436,9 +517,13 @@ object TvFirstRunLogic {
                 )
             }
             "failed" -> handlePairFailure(state, step, event)
-            else -> state
+            else -> return TvPairEventOutcome(state = state, accepted = false)
         }
+        return TvPairEventOutcome(state = next, accepted = true)
     }
+
+    fun onPairEvent(state: TvFirstRunState, event: PairEvent): TvFirstRunState =
+        onPairEventChecked(state, event).state
 
     private fun handlePairFailure(
         state: TvFirstRunState,
@@ -449,7 +534,7 @@ object TvFirstRunLogic {
         val failStep = event.step.trim().lowercase(Locale.ROOT)
         if (reason == "replaced") return state
         if (reason == "vault_locked") {
-            return onQrStartFailed(state, vaultLocked = true)
+            return onQrStartFailed(state, vaultLocked = true, attemptId = state.activeAttemptId)
         }
         if (reason == "expired" || failStep == "timeout") {
             return state.copy(
@@ -530,7 +615,13 @@ object TvFirstRunLogic {
         reason: String,
         rolledBack: Boolean,
         timedOut: Boolean = false,
+        attemptId: Long = state.activeAttemptId,
+        sessionId: String = state.activeSessionId,
     ): TvFirstRunState {
+        if (state.accountMode != TvAccountMode.Linking || state.activeAttemptId != attemptId) return state
+        if (sessionId.isNotBlank() && state.activeSessionId.isNotBlank() && sessionId != state.activeSessionId) {
+            return state
+        }
         val cur = state.activeStep as? TvFirstRunStep.Finishing ?: return state
         return state.copy(
             activeStep = cur.copy(
@@ -546,14 +637,62 @@ object TvFirstRunLogic {
     }
 
     /**
-     * Transitions from S4 Finishing to S5 Linked ONLY when all 3 steps have succeeded.
+     * Strictly verifies the reopened TV engine actually opened the expected linked channel and account
+     * and loaded its library without falling back to event fields or ignoring errors.
+     */
+    fun verifyReopenedLinkedState(
+        expectedChannelKey: String,
+        expectedAccountKey: String,
+        reopenedStatus: Status,
+        reopenedIdentity: IdentityInfo,
+        reopenedSyncStatus: AccountSyncStatus,
+        libraryLoaded: Boolean,
+    ): TvLinkedVerification {
+        if (reopenedStatus.guest) {
+            return TvLinkedVerification(ok = false, failureReason = "still_guest")
+        }
+        val actualChannel = reopenedStatus.channel.trim().lowercase(Locale.ROOT)
+        if (actualChannel.isBlank()) {
+            return TvLinkedVerification(ok = false, failureReason = "missing_channel")
+        }
+        val expectedCh = expectedChannelKey.trim().lowercase(Locale.ROOT)
+        if (expectedCh.isNotBlank() && actualChannel != expectedCh) {
+            return TvLinkedVerification(ok = false, failureReason = "channel_mismatch")
+        }
+        val idChannel = reopenedIdentity.channel.trim().lowercase(Locale.ROOT)
+        if (idChannel.isNotBlank() && idChannel != actualChannel) {
+            return TvLinkedVerification(ok = false, failureReason = "identity_channel_mismatch")
+        }
+        val actualAccount = reopenedSyncStatus.accountKey.trim().lowercase(Locale.ROOT)
+        val expectedAcc = expectedAccountKey.trim().lowercase(Locale.ROOT)
+        if (expectedAcc.isNotBlank() && actualAccount != expectedAcc) {
+            return TvLinkedVerification(ok = false, failureReason = "account_mismatch")
+        }
+        if (!libraryLoaded) {
+            return TvLinkedVerification(ok = false, failureReason = "library_load_failed")
+        }
+        return TvLinkedVerification(
+            ok = true,
+            verifiedChannelKey = actualChannel,
+            verifiedAccountKey = actualAccount,
+        )
+    }
+
+    /**
+     * Transitions from S4 Finishing to S5 Linked ONLY when all 3 steps have succeeded for the active attempt.
      */
     fun onFinishingAllStepsPassed(
         state: TvFirstRunState,
         accountName: String,
         deviceName: String,
         guestDataSummary: TvGuestDataSummary,
+        attemptId: Long = state.activeAttemptId,
+        sessionId: String = state.activeSessionId,
     ): TvFirstRunState {
+        if (state.accountMode != TvAccountMode.Linking || state.activeAttemptId != attemptId) return state
+        if (sessionId.isNotBlank() && state.activeSessionId.isNotBlank() && sessionId != state.activeSessionId) {
+            return state
+        }
         val cur = state.activeStep as? TvFirstRunStep.Finishing ?: return state
         if (cur.failure != null) return state
         val cleanAccount = accountName.trim().ifBlank { "your account" }
@@ -562,6 +701,7 @@ object TvFirstRunLogic {
             accountMode = TvAccountMode.Linked,
             priorModeBeforeLinking = TvAccountMode.Linked,
             accountName = cleanAccount,
+            activeSessionId = "",
             activeStep = TvFirstRunStep.Linked(
                 accountName = cleanAccount,
                 deviceName = cleanDevice,
@@ -632,10 +772,344 @@ object TvFirstRunLogic {
         val secs = clamped % 60
         return String.format(Locale.ROOT, "%d:%02d", mins, secs)
     }
+}
 
-    fun countdownAnnouncementOrNull(remainingSeconds: Int): String? = when (remainingSeconds) {
-        QR_ANNOUNCE_ONE_MIN_SEC -> "Code works for 1 minute."
-        QR_ANNOUNCE_THIRTY_SEC -> "Code works for 30 seconds."
-        else -> null
+/**
+ * Engine callbacks for [TvCandidateLinkingController] so both [TvModel] and pure-JVM unit tests
+ * exercise the exact same serialized attempt, cancellation, S4 reopen/verification, and timeout logic.
+ */
+interface TvCandidateLinkingHost {
+    fun isVaultLocked(): Boolean
+    fun defaultDeviceName(): String
+    fun currentSettings(): Settings
+    fun currentStatus(): Status?
+    fun guestDataSummary(): TvGuestDataSummary
+    fun onBeforeStartLinking() {}
+    fun onVaultLockedRequired() {}
+    fun onPairStatusUpdated(status: PairStatus) {}
+    suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus
+    suspend fun pairCancel(reason: String): PairStatus
+    suspend fun reopenLinkedNode(
+        settings: Settings,
+        deviceName: String,
+        keepCurrentStorage: Boolean,
+        skipAutoMigrate: Boolean,
+    ): Pair<Status, String?>
+    suspend fun fetchStatus(): Status
+    suspend fun fetchIdentity(): IdentityInfo
+    suspend fun fetchAccountSyncStatus(): AccountSyncStatus
+    suspend fun fetchLibraryEntries(): List<Entry>
+    suspend fun onLinkedVerified(
+        verifiedChannelKey: String,
+        settings: Settings,
+        status: Status,
+        identity: IdentityInfo,
+        syncStatus: AccountSyncStatus,
+        entries: List<Entry>,
+        newState: TvFirstRunState,
+    )
+}
+
+/**
+ * Serialized controller for TV candidate QR linking (`S2`–`S5`).
+ * Guarantees that Back / New code immediately invalidates in-flight coroutines and stale events,
+ * reopens the exact committed store without auto-migration, verifies actual channel/account/library
+ * load before showing S5 Linked, and never fabricates `rolledBack = true` on local timeout.
+ */
+class TvCandidateLinkingController(
+    private val scope: CoroutineScope,
+    private val stateFlow: MutableStateFlow<TvFirstRunState>,
+    private val host: TvCandidateLinkingHost,
+    private val finishingTimeoutMs: Long = TvFirstRunLogic.FINISHING_TIMEOUT_MS,
+) {
+    val state: StateFlow<TvFirstRunState> = stateFlow.asStateFlow()
+
+    private val rpcMutex = Mutex()
+    private var startJob: Job? = null
+    private var finishingTimeoutJob: Job? = null
+    private var finalizeLinkJob: Job? = null
+
+    fun startLinkCandidate() {
+        if (host.isVaultLocked()) {
+            cancelInFlightJobs()
+            stateFlow.value = TvFirstRunLogic.startLinking(stateFlow.value, vaultLocked = true)
+            host.onVaultLockedRequired()
+            return
+        }
+        host.onBeforeStartLinking()
+        cancelInFlightJobs()
+        val next = TvFirstRunLogic.startLinking(stateFlow.value, vaultLocked = false)
+        val myAttemptId = next.activeAttemptId
+        stateFlow.value = next
+
+        startJob = scope.launch {
+            rpcMutex.withLock {
+                if (!isAttemptActive(myAttemptId)) return@withLock
+                try {
+                    runCatching { host.pairCancel("replaced") }
+                    if (!isAttemptActive(myAttemptId)) return@withLock
+                    val st = host.pairStartCandidate(
+                        deviceName = host.defaultDeviceName(),
+                        ttlMs = 300_000L,
+                    )
+                    if (!isAttemptActive(myAttemptId)) {
+                        runCatching { host.pairCancel("cancelled") }
+                        return@withLock
+                    }
+                    host.onPairStatusUpdated(st)
+                    val payload = st.effectiveQrPayload
+                    if (payload.isBlank()) {
+                        stateFlow.value = TvFirstRunLogic.onQrStartFailed(
+                            state = stateFlow.value,
+                            vaultLocked = false,
+                            detail = "Empty QR payload",
+                            attemptId = myAttemptId,
+                        )
+                        return@withLock
+                    }
+                    stateFlow.value = TvFirstRunLogic.onQrReady(
+                        state = stateFlow.value,
+                        sessionId = st.sessionId,
+                        qrPayload = payload,
+                        expiresAtMs = st.expiresAt,
+                        attemptId = myAttemptId,
+                    )
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    if (!isAttemptActive(myAttemptId)) return@withLock
+                    val msg = e.message.orEmpty()
+                    val isLocked = msg.contains("vault_locked", ignoreCase = true) ||
+                        msg.contains("vault is locked", ignoreCase = true) ||
+                        msg.contains("unlock", ignoreCase = true)
+                    stateFlow.value = TvFirstRunLogic.onQrStartFailed(
+                        state = stateFlow.value,
+                        vaultLocked = isLocked,
+                        detail = msg.takeIf { it.isNotBlank() },
+                        attemptId = myAttemptId,
+                    )
+                    if (isLocked) {
+                        host.onVaultLockedRequired()
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelLinkCandidate() {
+        cancelInFlightJobs()
+        val cancelled = TvFirstRunLogic.cancelLinking(stateFlow.value)
+        val cancelEpoch = cancelled.activeAttemptId
+        stateFlow.value = cancelled
+        scope.launch {
+            rpcMutex.withLock {
+                if (stateFlow.value.activeAttemptId != cancelEpoch) return@withLock
+                runCatching { host.pairCancel("cancelled") }.onSuccess(host::onPairStatusUpdated)
+            }
+        }
+    }
+
+    fun reportSasMismatch() {
+        val cur = stateFlow.value
+        val myAttemptId = cur.activeAttemptId
+        stateFlow.value = TvFirstRunLogic.onReportLocalSasMismatch(cur)
+        scope.launch {
+            rpcMutex.withLock {
+                if (stateFlow.value.activeAttemptId != myAttemptId) return@withLock
+                runCatching { host.pairCancel("mismatch") }.onSuccess(host::onPairStatusUpdated)
+            }
+        }
+    }
+
+    fun onQrCodeExpired() {
+        val cur = stateFlow.value
+        val myAttemptId = cur.activeAttemptId
+        val mySessionId = cur.activeSessionId
+        val next = TvFirstRunLogic.onQrExpired(cur, attemptId = myAttemptId, sessionId = mySessionId)
+        if (next == cur) return
+        stateFlow.value = next
+        scope.launch {
+            rpcMutex.withLock {
+                if (stateFlow.value.activeAttemptId != myAttemptId) return@withLock
+                runCatching { host.pairCancel("expired") }.onSuccess(host::onPairStatusUpdated)
+            }
+        }
+    }
+
+    fun onBackFromFinishing() {
+        val cur = stateFlow.value
+        val step = cur.activeStep as? TvFirstRunStep.Finishing ?: return
+        if (step.failure != null) {
+            cancelLinkCandidate()
+        } else {
+            stateFlow.value = TvFirstRunLogic.onBackDuringFinishing(cur)
+        }
+    }
+
+    fun handlePairEvent(event: PairEvent) {
+        val before = stateFlow.value
+        val outcome = TvFirstRunLogic.onPairEventChecked(before, event)
+        if (!outcome.accepted) return
+        val next = outcome.state
+        stateFlow.value = next
+        val attemptId = next.activeAttemptId
+        val sessionId = next.activeSessionId.ifBlank { event.sessionId }
+        when (event.type.lowercase(Locale.ROOT)) {
+            "reopening", "verifying", "refreshing" ->
+                startFinishingTimeoutWatchdog(attemptId = attemptId, sessionId = sessionId)
+            "linked" -> {
+                startFinishingTimeoutWatchdog(attemptId = attemptId, sessionId = sessionId)
+                finalizeCandidateLink(attemptId = attemptId, sessionId = sessionId, event = event)
+            }
+            "failed" -> {
+                finishingTimeoutJob?.cancel()
+                finishingTimeoutJob = null
+                if (event.reason.equals("vault_locked", ignoreCase = true)) {
+                    host.onVaultLockedRequired()
+                }
+            }
+        }
+    }
+
+    private fun isAttemptActive(attemptId: Long): Boolean {
+        val cur = stateFlow.value
+        return cur.accountMode == TvAccountMode.Linking && cur.activeAttemptId == attemptId
+    }
+
+    private fun isSessionActive(attemptId: Long, sessionId: String): Boolean {
+        val cur = stateFlow.value
+        if (cur.accountMode != TvAccountMode.Linking || cur.activeAttemptId != attemptId) return false
+        return sessionId.isBlank() || cur.activeSessionId.isBlank() || cur.activeSessionId == sessionId
+    }
+
+    private fun cancelInFlightJobs() {
+        startJob?.cancel()
+        startJob = null
+        finishingTimeoutJob?.cancel()
+        finishingTimeoutJob = null
+        finalizeLinkJob?.cancel()
+        finalizeLinkJob = null
+    }
+
+    private fun startFinishingTimeoutWatchdog(attemptId: Long, sessionId: String) {
+        if (finishingTimeoutJob?.isActive == true) return
+        finishingTimeoutJob = scope.launch {
+            delay(finishingTimeoutMs)
+            if (!isSessionActive(attemptId, sessionId)) return@launch
+            val curStep = stateFlow.value.activeStep
+            if (curStep is TvFirstRunStep.Finishing && curStep.failure == null) {
+                finalizeLinkJob?.cancel()
+                finalizeLinkJob = null
+                runCatching {
+                    rpcMutex.withLock {
+                        if (isSessionActive(attemptId, sessionId)) {
+                            host.pairCancel("timeout")
+                        }
+                    }
+                }
+                if (!isSessionActive(attemptId, sessionId)) return@launch
+                // Never fabricate rolledBack = true on a local timeout: protocol cancel emits rolledBack = false.
+                stateFlow.value = TvFirstRunLogic.onFinishingFailed(
+                    state = stateFlow.value,
+                    step = "timeout",
+                    reason = "timeout",
+                    rolledBack = false,
+                    timedOut = true,
+                    attemptId = attemptId,
+                    sessionId = sessionId,
+                )
+            }
+        }
+    }
+
+    private fun finalizeCandidateLink(attemptId: Long, sessionId: String, event: PairEvent) {
+        if (finalizeLinkJob?.isActive == true) return
+        finalizeLinkJob = scope.launch {
+            try {
+                if (!isSessionActive(attemptId, sessionId)) return@launch
+                val expectedChannel = event.channelKey.trim().lowercase(Locale.ROOT)
+                val expectedAccount = event.accountKey.trim().lowercase(Locale.ROOT)
+                val baseSettings = host.currentSettings()
+                val nextSettings = baseSettings.copy(
+                    tracker = expectedChannel.ifBlank { baseSettings.tracker },
+                    mnemonic = "",
+                )
+                val curStatus = host.currentStatus()
+                val needsReopen = event.reopenNeeded ||
+                    curStatus?.guest == true ||
+                    (expectedChannel.isNotBlank() && curStatus?.channel?.lowercase(Locale.ROOT) != expectedChannel)
+                if (needsReopen) {
+                    host.reopenLinkedNode(
+                        settings = nextSettings,
+                        deviceName = host.defaultDeviceName(),
+                        keepCurrentStorage = true,
+                        skipAutoMigrate = true,
+                    )
+                }
+                if (!isSessionActive(attemptId, sessionId)) return@launch
+
+                // Fetch actual post-reopen status, identity, account sync status, and library entries.
+                val latestStatus = host.fetchStatus()
+                val latestIdentity = host.fetchIdentity()
+                val latestSync = host.fetchAccountSyncStatus()
+                val entries = host.fetchLibraryEntries()
+                if (!isSessionActive(attemptId, sessionId)) return@launch
+
+                val verification = TvFirstRunLogic.verifyReopenedLinkedState(
+                    expectedChannelKey = expectedChannel,
+                    expectedAccountKey = expectedAccount,
+                    reopenedStatus = latestStatus,
+                    reopenedIdentity = latestIdentity,
+                    reopenedSyncStatus = latestSync,
+                    libraryLoaded = true,
+                )
+                if (!verification.ok) {
+                    throw IllegalStateException(verification.failureReason)
+                }
+
+                finishingTimeoutJob?.cancel()
+                finishingTimeoutJob = null
+
+                val finalSettings = nextSettings.copy(tracker = verification.verifiedChannelKey)
+                val accountLabel = event.inviterName.trim().ifBlank { "your phone" }
+                val selfAlias = latestIdentity.writers
+                    .firstOrNull { it.selfDevice }
+                    ?.alias
+                    ?.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
+                    ?: host.defaultDeviceName()
+                val summary = host.guestDataSummary()
+                val done = TvFirstRunLogic.onFinishingAllStepsPassed(
+                    state = stateFlow.value,
+                    accountName = accountLabel,
+                    deviceName = selfAlias,
+                    guestDataSummary = summary,
+                    attemptId = attemptId,
+                    sessionId = sessionId,
+                )
+                if (done.accountMode != TvAccountMode.Linked) return@launch
+                stateFlow.value = done
+                host.onLinkedVerified(
+                    verifiedChannelKey = verification.verifiedChannelKey,
+                    settings = finalSettings,
+                    status = latestStatus,
+                    identity = latestIdentity,
+                    syncStatus = latestSync,
+                    entries = entries,
+                    newState = done,
+                )
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                finishingTimeoutJob?.cancel()
+                finishingTimeoutJob = null
+                if (!isSessionActive(attemptId, sessionId)) return@launch
+                stateFlow.value = TvFirstRunLogic.onFinishingFailed(
+                    state = stateFlow.value,
+                    step = "refreshing",
+                    reason = e.message ?: "reopen_failed",
+                    rolledBack = false,
+                    attemptId = attemptId,
+                    sessionId = sessionId,
+                )
+            }
+        }
     }
 }

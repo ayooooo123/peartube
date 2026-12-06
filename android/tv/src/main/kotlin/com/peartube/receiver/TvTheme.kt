@@ -70,6 +70,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -494,11 +495,12 @@ fun TvBadge(
     color: Color = TvInk,
     background: Color = TvSurface,
     modifier: Modifier = Modifier,
+    fontSize: TextUnit = 11.sp,
 ) {
     Text(
         text = text,
         color = color,
-        fontSize = 11.sp,
+        fontSize = fontSize,
         fontWeight = FontWeight.SemiBold,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,

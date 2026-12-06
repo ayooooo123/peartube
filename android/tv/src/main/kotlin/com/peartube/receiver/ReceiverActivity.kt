@@ -834,6 +834,7 @@ private fun TvAppRoot(
                     settings = model.settings.value,
                     forceRefreshStorage = true,
                     guest = model.shouldBootAsGuest(),
+                    skipAutoMigrate = model.hasKeptGuestData(),
                 )
             }.onFailure { openError = it.message }
         }

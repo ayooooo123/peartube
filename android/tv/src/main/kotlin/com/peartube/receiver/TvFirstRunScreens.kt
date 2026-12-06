@@ -384,7 +384,7 @@ private fun TvLinkQrScreen(
                             lineHeight = 26.sp,
                         )
                         Text(
-                            text = "2. Go to Settings → Account & Devices → Link a TV.",
+                            text = "2. Go to Settings → Linked Devices → Link a TV.",
                             color = TvInk,
                             fontSize = 18.sp,
                             lineHeight = 26.sp,

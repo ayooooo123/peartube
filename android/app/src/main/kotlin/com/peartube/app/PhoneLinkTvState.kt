@@ -1,6 +1,13 @@
 package com.peartube.app
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface PhoneLinkTvStep {
     data object Scan : PhoneLinkTvStep
@@ -124,8 +131,14 @@ object PhoneLinkTvLogic {
     fun onRemotePairEvent(
         current: PhoneLinkTvStep,
         event: PairEvent,
+        activeSessionId: String = "",
     ): PhoneLinkTvStep {
         if (current is PhoneLinkTvStep.Scan || current is PhoneLinkTvStep.Success || current is PhoneLinkTvStep.Error) {
+            return current
+        }
+        val activeSid = activeSessionId.trim()
+        val eventSid = event.sessionId.trim()
+        if (activeSid.isEmpty() || eventSid != activeSid) {
             return current
         }
         return when (event.type.lowercase(Locale.ROOT)) {
@@ -140,6 +153,191 @@ object PhoneLinkTvLogic {
             )
             "failed" -> mapErrorToStep(event.reason)
             else -> current
+        }
+    }
+}
+
+interface PhoneLinkTvHost {
+    fun isVaultLocked(): Boolean
+    fun defaultDeviceName(): String
+    suspend fun pairAccept(uri: String, phoneName: String): Result<PairAcceptResult>
+    suspend fun pairApprove(requestId: String): Result<PairCandidateApproveResult>
+    suspend fun pairDeny(requestId: String, reason: String): Result<JSONObject>
+    suspend fun pairCancel(reason: String): Result<PairStatus>
+    suspend fun onLinkedSuccess() {}
+}
+
+/**
+ * Attempt-scoped controller for Android Phone `Link a TV`.
+ * Assigns a monotonic `attemptId` + `activeSessionId` to every scan/open/close lifecycle so closing and
+ * reopening the sheet can never surface a stale TV's SAS or apply stale events/approvals, and any stale
+ * `pairAccept` that resolves late immediately cancels its own orphaned session.
+ */
+class PhoneLinkTvController(
+    private val scope: CoroutineScope,
+    private val sheetOpen: MutableStateFlow<Boolean>,
+    private val stepFlow: MutableStateFlow<PhoneLinkTvStep>,
+    private val host: PhoneLinkTvHost,
+) {
+    private val attemptSeq = AtomicLong(0L)
+    @Volatile private var activeSessionId: String = ""
+    private var acceptJob: Job? = null
+    private var approveJob: Job? = null
+
+    fun open() {
+        invalidateAttempt(cancelEngineReason = null)
+        stepFlow.value = PhoneLinkTvLogic.initialStep(vaultLocked = host.isVaultLocked())
+        sheetOpen.value = true
+    }
+
+    fun close() {
+        val cur = stepFlow.value
+        val staleRequestId = (cur as? PhoneLinkTvStep.ConfirmSas)?.requestId.orEmpty()
+        val shouldCancel = cur is PhoneLinkTvStep.ConfirmSas || cur is PhoneLinkTvStep.Connecting
+        sheetOpen.value = false
+        stepFlow.value = PhoneLinkTvStep.Scan
+        invalidateAttempt(
+            cancelEngineReason = if (shouldCancel) "cancelled" else null,
+            staleRequestId = staleRequestId,
+        )
+    }
+
+    fun retryScan() {
+        val cur = stepFlow.value
+        val staleRequestId = (cur as? PhoneLinkTvStep.ConfirmSas)?.requestId.orEmpty()
+        val shouldCancel = cur is PhoneLinkTvStep.ConfirmSas || cur is PhoneLinkTvStep.Connecting
+        invalidateAttempt(
+            cancelEngineReason = if (shouldCancel) "cancelled" else null,
+            staleRequestId = staleRequestId,
+        )
+        stepFlow.value = PhoneLinkTvLogic.initialStep(vaultLocked = host.isVaultLocked())
+    }
+
+    fun onQrScanned(rawQr: String) {
+        val prev = stepFlow.value
+        val staleReq = (prev as? PhoneLinkTvStep.ConfirmSas)?.requestId.orEmpty()
+        val (nextStep, parsed) = PhoneLinkTvLogic.onQrScanned(rawQr, vaultLocked = host.isVaultLocked())
+        val myAttemptId = invalidateAttempt(
+            cancelEngineReason = if (staleReq.isNotEmpty()) "cancelled" else null,
+            staleRequestId = staleReq,
+        )
+        stepFlow.value = nextStep
+        val valid = parsed ?: return
+        acceptJob = scope.launch {
+            val res = try {
+                host.pairAccept(uri = valid.uri, phoneName = host.defaultDeviceName())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            if (!isAttemptCurrent(myAttemptId)) {
+                res.onSuccess { stale ->
+                    cancelStaleAcceptedSession(stale)
+                }
+                return@launch
+            }
+            res.onSuccess { accepted ->
+                val confirmedStep = PhoneLinkTvLogic.onAcceptSucceeded(accepted)
+                if (confirmedStep is PhoneLinkTvStep.ConfirmSas) {
+                    activeSessionId = accepted.sessionId.trim()
+                }
+                stepFlow.value = confirmedStep
+            }.onFailure { err ->
+                stepFlow.value = PhoneLinkTvLogic.mapErrorToStep(err.message)
+            }
+        }
+    }
+
+    fun approve() {
+        val sas = stepFlow.value as? PhoneLinkTvStep.ConfirmSas ?: return
+        val myAttemptId = attemptSeq.get()
+        val mySessionId = sas.sessionId.trim()
+        stepFlow.value = PhoneLinkTvLogic.onApproveStarted(sas)
+        approveJob?.cancel()
+        approveJob = scope.launch {
+            val res = try {
+                host.pairApprove(sas.requestId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            if (!isAttemptCurrent(myAttemptId) || (mySessionId.isNotEmpty() && activeSessionId != mySessionId)) {
+                return@launch
+            }
+            res.onSuccess { approved ->
+                val next = PhoneLinkTvLogic.onApproveResult(stepFlow.value, approved)
+                stepFlow.value = next
+                if (next is PhoneLinkTvStep.Success) {
+                    activeSessionId = ""
+                    host.onLinkedSuccess()
+                }
+            }.onFailure { err ->
+                stepFlow.value = PhoneLinkTvLogic.mapErrorToStep(err.message)
+            }
+        }
+    }
+
+    fun deny(reason: String = "mismatch") {
+        val sas = stepFlow.value as? PhoneLinkTvStep.ConfirmSas
+        sheetOpen.value = false
+        stepFlow.value = PhoneLinkTvStep.Scan
+        invalidateAttempt(
+            cancelEngineReason = if (sas != null) reason else null,
+            staleRequestId = sas?.requestId.orEmpty(),
+        )
+    }
+
+    fun onRemotePairEvent(event: PairEvent) {
+        if (!sheetOpen.value) return
+        val cur = stepFlow.value
+        val next = PhoneLinkTvLogic.onRemotePairEvent(
+            current = cur,
+            event = event,
+            activeSessionId = activeSessionId,
+        )
+        if (next != cur) {
+            stepFlow.value = next
+            if (next is PhoneLinkTvStep.Success || next is PhoneLinkTvStep.Error || next is PhoneLinkTvStep.VaultLocked) {
+                activeSessionId = ""
+            }
+        }
+    }
+
+    private fun isAttemptCurrent(attemptId: Long): Boolean =
+        sheetOpen.value && attemptSeq.get() == attemptId
+
+    private fun invalidateAttempt(
+        cancelEngineReason: String?,
+        staleRequestId: String = "",
+    ): Long {
+        val nextId = attemptSeq.incrementAndGet()
+        activeSessionId = ""
+        // Keep any in-flight acceptJob alive so if pairAccept resolves late it can explicitly
+        // tear down its own stale requestId via pairDeny without mutating UI state.
+        acceptJob = null
+        approveJob?.cancel()
+        approveJob = null
+        if (!cancelEngineReason.isNullOrBlank()) {
+            scope.launch {
+                if (staleRequestId.isNotBlank()) {
+                    runCatching { host.pairDeny(staleRequestId, reason = cancelEngineReason) }
+                } else {
+                    runCatching { host.pairCancel(cancelEngineReason) }
+                }
+            }
+        }
+        return nextId
+    }
+
+    private fun cancelStaleAcceptedSession(stale: PairAcceptResult) {
+        scope.launch {
+            if (stale.requestId.isNotBlank()) {
+                runCatching { host.pairDeny(stale.requestId, reason = "cancelled") }
+            } else if (!sheetOpen.value) {
+                runCatching { host.pairCancel("cancelled") }
+            }
         }
     }
 }

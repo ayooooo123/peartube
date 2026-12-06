@@ -152,6 +152,7 @@ class ReceiverWorkletSession(
     private val storeDir: File,
     transport: EngineTransport,
     private val pickPeerDir: () -> File = { File(storeDir, "cast").apply { mkdirs() } },
+    private val listExternalPeerDirs: () -> List<File> = { listOf(pickPeerDir()) },
     private val onCommandWake: ((TvCommand) -> Unit)? = null,
     private val autoRead: Boolean = false,
 ) {
@@ -216,14 +217,40 @@ class ReceiverWorkletSession(
         return linkedIdentity.isFile
     }
 
-    internal fun hasExistingIdentityOnDisk(): Boolean {
-        val dirs = listOf(
+    internal fun findExistingIdentityDir(): File? {
+        val internalDirs = listOf(
             File(storeDir, "trackers/linked"),
             File(storeDir, "trackers/channels-v2"),
             File(storeDir, "cast"),
         )
-        return dirs.any { dir -> hasPersistedIdentityInDir(dir) }
+        val externalDirs = runCatching { listExternalPeerDirs() }.getOrDefault(emptyList())
+        val seen = LinkedHashSet<String>()
+        for (dir in internalDirs + externalDirs) {
+            val key = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+            if (seen.add(key) && hasPersistedIdentityInDir(dir)) {
+                return dir
+            }
+        }
+        return null
     }
+
+    internal fun findLegacyReceiverIdentityDir(): File? {
+        if (hasLinkedAccountStorage() || hasPersistedIdentityInDir(File(storeDir, "trackers/channels-v2"))) {
+            return null
+        }
+        val candidates = listOf(File(storeDir, "cast")) +
+            runCatching { listExternalPeerDirs() }.getOrDefault(emptyList())
+        val seen = LinkedHashSet<String>()
+        for (dir in candidates) {
+            val key = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+            if (seen.add(key) && hasPersistedIdentityInDir(dir)) {
+                return dir
+            }
+        }
+        return null
+    }
+
+    internal fun hasExistingIdentityOnDisk(): Boolean = findExistingIdentityDir() != null
 
     private fun hasPersistedIdentityInDir(dir: File): Boolean {
         if (!dir.isDirectory) return false
@@ -287,8 +314,10 @@ class ReceiverWorkletSession(
         masterSeed: String? = null,
         forceRefreshStorage: Boolean = false,
         guest: Boolean = false,
+        skipAutoMigrate: Boolean = false,
     ): TvReceiverInfo = startLock.withLock {
-        val chosenPeer = pickPeerDir().path
+        val legacyIdentityDir = if (!guest) findLegacyReceiverIdentityDir() else null
+        val chosenPeer = legacyIdentityDir?.path ?: pickPeerDir().path
         val existing = _info.value
         if (existing != null && (accountModeActive || guestModeActive || isStreaming || !forceRefreshStorage || chosenPeer == activePeerDir)) {
             if ((accountModeActive || guestModeActive) && forceRefreshStorage && chosenPeer != castDir) {
@@ -306,10 +335,12 @@ class ReceiverWorkletSession(
                 masterSeed = if (guest) null else masterSeed,
                 vaultKey = if (guest) null else vaultKey,
                 guest = guest,
+                storageDirOverride = if (guest) null else legacyIdentityDir?.path,
+                skipAutoMigrate = skipAutoMigrate,
             ).second
         }
         activePeerDir = chosenPeer
-        ensureInit()
+        ensureInit(peerStorage = chosenPeer)
         val res = receiverStartLocked(
             peerStorage = chosenPeer,
             name = name,
@@ -329,6 +360,9 @@ class ReceiverWorkletSession(
         masterSeed: String? = null,
         vaultKey: String? = null,
         guest: Boolean = false,
+        storageDirOverride: String? = null,
+        keepCurrentStorage: Boolean = false,
+        skipAutoMigrate: Boolean = false,
     ): Pair<Status, TvReceiverInfo> = startLock.withLock {
         startNodeAndReceiverLocked(
             settings = settings,
@@ -337,6 +371,9 @@ class ReceiverWorkletSession(
             masterSeed = masterSeed,
             vaultKey = vaultKey,
             guest = guest,
+            storageDirOverride = storageDirOverride,
+            keepCurrentStorage = keepCurrentStorage,
+            skipAutoMigrate = skipAutoMigrate,
         )
     }
 
@@ -347,8 +384,11 @@ class ReceiverWorkletSession(
         masterSeed: String?,
         vaultKey: String?,
         guest: Boolean = false,
+        storageDirOverride: String? = null,
+        keepCurrentStorage: Boolean = false,
+        skipAutoMigrate: Boolean = false,
     ): Pair<Status, TvReceiverInfo> {
-        val peerDir = pickPeerDir().path
+        val peerDir = storageDirOverride?.takeIf { it.isNotBlank() } ?: pickPeerDir().path
         activePeerDir = peerDir
         ensureInit(peerStorage = peerDir)
         val st = startLocked(
@@ -358,6 +398,9 @@ class ReceiverWorkletSession(
             useReceiverKey = true,
             peerStorage = peerDir,
             guest = guest,
+            storageDirOverride = storageDirOverride,
+            keepCurrentStorage = keepCurrentStorage,
+            skipAutoMigrate = skipAutoMigrate,
         )
         val recInfo = receiverStartLocked(
             peerStorage = peerDir,
@@ -380,11 +423,24 @@ class ReceiverWorkletSession(
         vaultKey: String? = null,
         useReceiverKey: Boolean = true,
         guest: Boolean = false,
+        storageDirOverride: String? = null,
+        keepCurrentStorage: Boolean = false,
+        skipAutoMigrate: Boolean = false,
     ): Status = startLock.withLock {
-        val peerDir = pickPeerDir().path
+        val peerDir = storageDirOverride?.takeIf { it.isNotBlank() } ?: pickPeerDir().path
         activePeerDir = peerDir
         ensureInit(peerStorage = peerDir)
-        startLocked(settings, masterSeed, vaultKey, useReceiverKey, peerDir, guest)
+        startLocked(
+            settings = settings,
+            masterSeed = masterSeed,
+            vaultKey = vaultKey,
+            useReceiverKey = useReceiverKey,
+            peerStorage = peerDir,
+            guest = guest,
+            storageDirOverride = storageDirOverride,
+            keepCurrentStorage = keepCurrentStorage,
+            skipAutoMigrate = skipAutoMigrate,
+        )
     }
 
     private suspend fun startLocked(
@@ -394,6 +450,9 @@ class ReceiverWorkletSession(
         useReceiverKey: Boolean,
         peerStorage: String? = null,
         guest: Boolean = false,
+        storageDirOverride: String? = null,
+        keepCurrentStorage: Boolean = false,
+        skipAutoMigrate: Boolean = false,
     ): Status {
         val trackersDir = File(storeDir, "trackers")
         val hasSeed = !masterSeed.isNullOrBlank()
@@ -410,6 +469,9 @@ class ReceiverWorkletSession(
             params.put("peerStorage", peerStorage)
             params.put("legacyExternalStorageDirs", JSONArray().put(peerStorage))
         }
+        if (!storageDirOverride.isNullOrBlank()) params.put("storageDir", storageDirOverride)
+        if (keepCurrentStorage) params.put("keepCurrentStorage", true)
+        if (skipAutoMigrate) params.put("skipAutoMigrate", true)
         if (!guest && !masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)
         if (!guest && !vaultKey.isNullOrBlank()) params.put("vaultKey", vaultKey)
         val res = Status.from(callRaw("start", params) as? JSONObject ?: JSONObject())
@@ -677,6 +739,7 @@ class ReceiverWorker(private val appContext: Context) {
         storeDir = appContext.noBackupFilesDir,
         transport = if (native) NativeTransport() else IpcTransport(ready) { worklet },
         pickPeerDir = ::pickPeerStorageDir,
+        listExternalPeerDirs = ::listExternalPeerStorageDirs,
         onCommandWake = ::wakeActivityForCast,
         autoRead = false,
     )
@@ -748,6 +811,22 @@ class ReceiverWorker(private val appContext: Context) {
         }
     }
 
+    /** Lists mounted external `peer-seed` directories without creating new ones (for legacy identity probing). */
+    fun listExternalPeerStorageDirs(): List<File> {
+        val candidates = buildList {
+            runCatching { appContext.getExternalFilesDirs(null) }.getOrNull()?.filterNotNull()?.let(::addAll)
+            runCatching { appContext.externalMediaDirs }.getOrNull()?.filterNotNull()?.let(::addAll)
+        }
+        return buildList {
+            for (base in candidates) {
+                val state = runCatching { Environment.getExternalStorageState(base) }.getOrDefault("")
+                if (state != Environment.MEDIA_MOUNTED) continue
+                val dir = File(base, "peer-seed")
+                if (dir.isDirectory) add(dir)
+            }
+        }
+    }
+
     /** Picks the mounted external SSD / expanded volume with the most free space for P2P seed storage. */
     fun pickPeerStorageDir(): File {
         val internal = File(appContext.noBackupFilesDir, "cast").apply { mkdirs() }
@@ -779,6 +858,7 @@ class ReceiverWorker(private val appContext: Context) {
         masterSeed: String? = null,
         forceRefreshStorage: Boolean = false,
         guest: Boolean = false,
+        skipAutoMigrate: Boolean = false,
     ): TvReceiverInfo = session.ensureStarted(
         name = name,
         openAuth = openAuth,
@@ -787,6 +867,7 @@ class ReceiverWorker(private val appContext: Context) {
         masterSeed = masterSeed,
         forceRefreshStorage = forceRefreshStorage,
         guest = guest,
+        skipAutoMigrate = skipAutoMigrate,
     )
 
     suspend fun startNodeAndReceiver(
@@ -796,6 +877,9 @@ class ReceiverWorker(private val appContext: Context) {
         masterSeed: String? = null,
         vaultKey: String? = null,
         guest: Boolean = false,
+        storageDirOverride: String? = null,
+        keepCurrentStorage: Boolean = false,
+        skipAutoMigrate: Boolean = false,
     ): Pair<Status, TvReceiverInfo> = session.startNodeAndReceiver(
         settings = settings,
         name = name,
@@ -803,6 +887,9 @@ class ReceiverWorker(private val appContext: Context) {
         masterSeed = masterSeed,
         vaultKey = vaultKey,
         guest = guest,
+        storageDirOverride = storageDirOverride,
+        keepCurrentStorage = keepCurrentStorage,
+        skipAutoMigrate = skipAutoMigrate,
     )
 
     suspend fun start(
@@ -811,7 +898,19 @@ class ReceiverWorker(private val appContext: Context) {
         vaultKey: String? = null,
         useReceiverKey: Boolean = true,
         guest: Boolean = false,
-    ): Status = session.start(settings, masterSeed, vaultKey, useReceiverKey, guest)
+        storageDirOverride: String? = null,
+        keepCurrentStorage: Boolean = false,
+        skipAutoMigrate: Boolean = false,
+    ): Status = session.start(
+        settings = settings,
+        masterSeed = masterSeed,
+        vaultKey = vaultKey,
+        useReceiverKey = useReceiverKey,
+        guest = guest,
+        storageDirOverride = storageDirOverride,
+        keepCurrentStorage = keepCurrentStorage,
+        skipAutoMigrate = skipAutoMigrate,
+    )
 
     suspend fun normalizeSettings(raw: JSONObject, requireChannel: Boolean = false): Settings =
         session.normalizeSettings(raw, requireChannel)

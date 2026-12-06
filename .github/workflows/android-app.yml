@@ -70,6 +70,8 @@ jobs:
           --tests com.peartube.app.ExternalDiscoveryApiTest
           --tests com.peartube.app.NoticeBannerTest
           --tests com.peartube.app.ChapterNavTest
+          :tv:testDebugUnitTest
+          --tests com.peartube.receiver.TvPlaybackContinuityTest
       - name: Build Phone & TV Receiver APKs
         working-directory: android
         run: ./gradlew --console=plain :app:assembleDebug :tv:assembleDebug

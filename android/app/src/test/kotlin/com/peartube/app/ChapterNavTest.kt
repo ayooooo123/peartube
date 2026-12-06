@@ -222,7 +222,8 @@ class ChapterNavTest {
         val key = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
         val disk = mutableListOf<Map<String, Long>>()
         var failWrites = true
-        val store = com.peartube.shared.SealedFurthestStore(key = { key }) { map ->
+        var keyUsable = true
+        val store = com.peartube.shared.SealedFurthestStore(key = { if (keyUsable) key else null }) { map ->
             if (failWrites) false else { disk += map; true }
         }
         store.load(mapOf("a" to 10_000L))
@@ -239,7 +240,15 @@ class ChapterNavTest {
 
         // A second lock with the disk still failing keeps the same marks.
         assertFalse(store.lock())
-        // Unlock with the disk working again: the mark is back and reaches the sealed file.
+        // An unlock while the key cannot open them leaves them sealed, and a lock with no key keeps them too.
+        keyUsable = false
+        assertEquals(mapOf("a" to 10_000L), store.load(mapOf("a" to 10_000L)))
+        assertTrue(store.heldWhileLocked != null)
+        store.raise("b", 2_000L)
+        assertFalse(store.lock())
+        assertEquals(mapOf("a" to 545_000L), com.peartube.shared.SealedFurthest.open(store.heldWhileLocked!!, key))
+        // Unlock with the key and the disk working again: the mark is back and reaches the sealed file.
+        keyUsable = true
         failWrites = false
         assertEquals(mapOf("a" to 545_000L), store.load(mapOf("a" to 10_000L)))
         assertNull(store.heldWhileLocked)

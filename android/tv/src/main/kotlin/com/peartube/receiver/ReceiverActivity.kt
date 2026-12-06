@@ -108,9 +108,13 @@ import kotlin.math.roundToInt
 
 class ReceiverActivity : ComponentActivity() {
     private lateinit var player: PlayerHost
-    @Volatile internal var activePlayerHandle: Long = 0L
-    @Volatile internal var userPaused: Boolean = false
-    @Volatile internal var suspendedByStop: Boolean = false
+    internal val playerLifecycle = TvPlayerLifecycle()
+    internal val activePlayerHandle: Long
+        get() = playerLifecycle.activeHandle
+    internal val userPaused: Boolean
+        get() = playerLifecycle.userPaused
+    internal val suspendedByStop: Boolean
+        get() = playerLifecycle.suspendedByStop
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -228,11 +232,7 @@ class ReceiverActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        val h = activePlayerHandle
-        if (h != 0L && suspendedByStop && !userPaused) {
-            suspendedByStop = false
-            runCatching { NativePlayer.resume(h) }
-        }
+        playerLifecycle.onActivityStart()
     }
 
     override fun onResume() {
@@ -262,21 +262,14 @@ class ReceiverActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        val h = activePlayerHandle
-        if (h != 0L) {
-            runCatching { NativePlayer.pause(h) }
-            runCatching { NativePlayer.suspend(h) }
-            suspendedByStop = true
-        }
+        playerLifecycle.onActivityStop()
         super.onStop()
     }
 
     override fun onDestroy() {
         val app = application as ReceiverApp
         app.model.remoteKeyInjector = null
-        activePlayerHandle = 0L
-        userPaused = false
-        suspendedByStop = false
+        playerLifecycle.onActivityDestroy()
         player.destroy()
         super.onDestroy()
     }
@@ -615,20 +608,23 @@ private fun TvAppRoot(
         val h = handle
         if (h == 0L) return
         val act = activity as? ReceiverActivity
-        act?.userPaused = false
-        if (act?.suspendedByStop == true) {
-            act.suspendedByStop = false
-            runCatching { NativePlayer.resume(h) }
+        if (act != null && act.activePlayerHandle == h) {
+            act.playerLifecycle.onUserPlay()
+        } else {
+            NativePlayer.play(h)
         }
-        NativePlayer.play(h)
         syncStateSoon()
     }
 
     fun pauseActiveStream() {
         val h = handle
         if (h == 0L) return
-        (activity as? ReceiverActivity)?.userPaused = true
-        NativePlayer.pause(h)
+        val act = activity as? ReceiverActivity
+        if (act != null && act.activePlayerHandle == h) {
+            act.playerLifecycle.onUserPause()
+        } else {
+            NativePlayer.pause(h)
+        }
         syncStateSoon()
     }
 
@@ -727,11 +723,7 @@ private fun TvAppRoot(
         }
         handle = 0L
         loadedPlayback = null
-        (activity as? ReceiverActivity)?.apply {
-            activePlayerHandle = 0L
-            userPaused = false
-            suspendedByStop = false
-        }
+        (activity as? ReceiverActivity)?.playerLifecycle?.onStreamClosing()
         overlaySheet = null
         upNextCountdown = null
         pendingSeekMs = null
@@ -850,7 +842,9 @@ private fun TvAppRoot(
             if (handle != 0L) closeStream(clearModelPlayback = false, reportCastIdle = true)
             return@LaunchedEffect
         }
-        closeStream(clearModelPlayback = false, reportCastIdle = true)
+        if (handle != 0L) {
+            closeStream(clearModelPlayback = false, reportCastIdle = true)
+        }
         worker.isStreaming = true
         openError = null
         recoveryTriggeredForSession = null
@@ -865,16 +859,22 @@ private fun TvAppRoot(
             val entry = play.entry
             if (bridge != null && entry != null && isP2PMediaTarget(entry.key, play.streamUrl, entry.locked, entry.sourceKind)) {
                 NativePlayer.openWithSource(
-                    entry.size.takeIf { it > 0L } ?: -1L,
-                    null,
-                    null,
-                    "auto",
-                    "exact",
-                    false,
-                    IpcByteSource(bridge, entry.key),
+                    knownSize = entry.size.takeIf { it > 0L } ?: -1L,
+                    extensionHint = null,
+                    soundfont = null,
+                    audioMode = "auto",
+                    frameRateMode = "exact",
+                    preferFel12Bit = false,
+                    source = IpcByteSource(bridge, entry.key),
                 )
             } else {
-                NativePlayer.openWithOptions(play.streamUrl, null, "auto", "exact", false)
+                NativePlayer.openWithOptions(
+                    url = play.streamUrl,
+                    soundfont = null,
+                    audioMode = "auto",
+                    frameRateMode = "exact",
+                    preferFel12Bit = false,
+                )
             }
         }
             .onFailure {
@@ -885,11 +885,7 @@ private fun TvAppRoot(
         if (opened != 0L) {
             loadedPlayback = play
             handle = opened
-            (activity as? ReceiverActivity)?.apply {
-                activePlayerHandle = opened
-                userPaused = false
-                suspendedByStop = false
-            }
+            (activity as? ReceiverActivity)?.playerLifecycle?.onStreamOpened(opened)
             runCatching { worker.setPlayerActive(true) }
         } else {
             loadedPlayback = null
@@ -1159,33 +1155,31 @@ private fun TvAppRoot(
                         lastAppliedPromptKey = snapPromptKey
                         state = snap
                     }
-                    val seek = pendingSeekMs
-                    if (seek != null && snap.durationMs != null) {
-                        pendingSeekMs = null
-                        stallTracker.notifySeek(SystemClock.uptimeMillis())
-                        NativePlayer.seek(h, seek)
-                    }
-                    if (canAutoMigrateOnStall &&
+                    val canCheckStall = canAutoMigrateOnStall &&
                         snap.error == null &&
                         !playbackRecovery.active &&
                         !playbackRecovery.exhausted &&
                         recoveryTriggeredForSession != curPlay.sessionId
-                    ) {
-                        val isPaused = (activity as? ReceiverActivity)?.userPaused == true
-                        val isSeeking = pendingSeekMs != null || quickSeekTargetMs != null
-                        val stallReason = stallTracker.onSample(
-                            nowMs = SystemClock.uptimeMillis(),
-                            buffering = snap.buffering,
-                            positionMs = snap.positionMs,
-                            paused = isPaused,
-                            seeking = isSeeking,
-                            ended = snap.ended,
-                        )
-                        if (stallReason != null) {
-                            recoveryTriggeredForSession = curPlay.sessionId
-                            val resumePos = snap.positionMs.takeIf { it > 0L } ?: curPlay.startPositionMs
-                            model.recoverFromPlaybackError(curPlay, stallReason, resumePos)
-                        }
+                    val isPaused = (activity as? ReceiverActivity)?.playerLifecycle?.isPlaybackPausedForStallCheck == true
+                    val stallReason = TvPlayerLifecycle.sampleBufferingStall(
+                        nowMs = SystemClock.uptimeMillis(),
+                        pendingSeekMs = pendingSeekMs,
+                        durationMs = snap.durationMs,
+                        quickSeekTargetMs = quickSeekTargetMs,
+                        buffering = snap.buffering,
+                        positionMs = snap.positionMs,
+                        paused = isPaused,
+                        ended = snap.ended,
+                        canAutoMigrateOnStall = canCheckStall,
+                        stallTracker = stallTracker,
+                    ) { seekTarget ->
+                        pendingSeekMs = null
+                        NativePlayer.seek(h, seekTarget)
+                    }
+                    if (stallReason != null) {
+                        recoveryTriggeredForSession = curPlay.sessionId
+                        val resumePos = snap.positionMs.takeIf { it > 0L } ?: curPlay.startPositionMs
+                        model.recoverFromPlaybackError(curPlay, stallReason, resumePos)
                     }
                     if (curPlay.entry != null && curPlay.kind == TvPlaybackKind.Local && ticks % 20 == 0 && snap.positionMs > 0L) {
                         model.recordWatchProgress(curPlay.entry, snap.positionMs, snap.durationMs ?: 0L)

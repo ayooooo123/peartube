@@ -11,6 +11,8 @@ import { RECEIVER_HTML, RECEIVER_JS } from './chromecast-receiver.js'
 import { MEDIA_FILE, ipv6Groups, mediaFormat, parseUri, safeEqual } from './protocol.js'
 
 const MAX_BODY = 64 * 1024
+// A route returns this for an empty answer: 204 with no body.
+const NO_CONTENT = Symbol('no content')
 // Loopback, RFC 1918, CGNAT/Tailscale (100.64/10), link-local, and IPv6 ULA/link-local, plain or IPv4-mapped.
 const PRIVATE_ADDR =
   /^(::ffff:)?(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.)|^(::1$|f[cd][0-9a-f]{2}:|fe80:)/i
@@ -593,8 +595,15 @@ export function createApi(state) {
       }
       const titleMatch = path.match(/^\/v1\/catalog\/title\/([^/]+)$/)
       if (titleMatch && req.method === 'GET') {
-        return state.external.titleDetail(decodeURIComponent(titleMatch[1]), {
+        const detail = state.external.titleDetail(decodeURIComponent(titleMatch[1]), {
           type: url.searchParams.get('type') || ''
+        })
+        // optional=1, as for art: a page that only adds details asks this way, and a title that no source
+        // knows is an empty answer, not a 404 in the browser console.
+        if (url.searchParams.get('optional') !== '1') return detail
+        return detail.catch((err) => {
+          if (err.status === 404) return NO_CONTENT
+          throw err
         })
       }
       const similarMatch = path.match(/^\/v1\/catalog\/similar\/([^/]+)$/)
@@ -1259,6 +1268,11 @@ export function createApi(state) {
     let payload
     try {
       payload = await route(req, url)
+      if (payload === NO_CONTENT) {
+        res.writeHead(204, isWrite(req) || ownerPath(url.pathname) ? CORP : CORS)
+        res.end()
+        return
+      }
       if (payload === undefined || payload === null) {
         status = 404
         payload = { error: 'not found' }

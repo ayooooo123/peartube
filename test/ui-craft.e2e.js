@@ -102,7 +102,19 @@ async function launchBrowser () {
     '--no-sandbox',
     '--disable-dev-shm-usage',
     'about:blank'
-  ], { stdio: 'ignore' })
+  ], { stdio: 'ignore', detached: true })
+  // detached makes Chrome lead its own process group. Kill the whole group: helper processes that outlive the
+  // main process keep writing to the profile, and rmSync then fails with ENOTEMPTY (seen on CI, also after retries).
+  const stop = async () => {
+    const exited = proc.exitCode === null && proc.signalCode === null && new Promise(resolve => proc.once('exit', resolve))
+    try {
+      process.kill(-proc.pid, 'SIGKILL')
+    } catch (err) {
+      if (err.code !== 'ESRCH') throw err // ESRCH: the group has already gone.
+    }
+    if (exited) await exited
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  }
   const portFile = join(dir, 'DevToolsActivePort')
   let ws = null
   try {
@@ -117,9 +129,7 @@ async function launchBrowser () {
       ws.onerror = reject
     })
   } catch (err) {
-    proc.kill('SIGKILL')
-    await sleep(300)
-    rmSync(dir, { recursive: true, force: true })
+    await stop()
     throw err
   }
 
@@ -176,12 +186,7 @@ async function launchBrowser () {
   }
   const close = async () => {
     try { ws.close() } catch (err) { void err }
-    proc.kill('SIGTERM')
-    await new Promise(resolve => {
-      const t = setTimeout(() => { proc.kill('SIGKILL'); resolve() }, 3000)
-      proc.once('exit', () => { clearTimeout(t); resolve() })
-    })
-    rmSync(dir, { recursive: true, force: true })
+    await stop()
   }
   return { send, evaluate, waitFor, issues, close }
 }
@@ -193,6 +198,7 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
   let node = null
   let apiSrv = null
   let browser = null
+  let failure = null
 
   try {
     node = await createNode({
@@ -237,7 +243,13 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
       extraStatus: () => statusOverride || {},
       cast: { status: () => ({ receivers: [], active: null }) },
       chromecast: { devices: () => [], status: () => ({ active: null }) },
-      external: { getConfig: () => ({ capabilities: { ready: false }, providers: [], indexers: [] }) },
+      // An empty catalog with the same methods as src/external/manager.js: Home asks it for shelves and titles.
+      external: {
+        getConfig: () => ({ capabilities: { ready: false }, providers: [], indexers: [] }),
+        browseCatalog: async () => ({ items: [], source: 'cinemeta' }),
+        titleDetail: async () => { throw Object.assign(new Error('Title metadata not found'), { status: 404 }) },
+        similarCatalog: async () => ({ items: [] })
+      },
       discover: {
         listCreators: () => ({ creators: [] }),
         feed: async () => ({ creators: [], items: [], errors: [], updatedAt: Date.now() }),
@@ -273,13 +285,18 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     await waitFor(`document.body?.classList.contains('loaded') && document.querySelectorAll('#albums .album-card').length === 1`, 'album card rendered on Listen')
 
     // 1. Optical Frame styling & zero resting corner play buttons on album cards (both dark & light color schemes)
-    const readSleeveFrame = () => evaluate(`(() => {
-      const sleeve = document.querySelector('#albums .album-card .sleeve')
-      const shadow = getComputedStyle(sleeve).boxShadow
-      const afterShadow = getComputedStyle(sleeve, '::after').boxShadow
-      const cornerPlays = document.querySelectorAll('#albums .album-card .album-play').length
-      return { shadow, afterShadow, cornerPlays }
-    })()`)
+    // Listen can render its album grid again just after the first paint, so the card read here may be gone for a
+    // moment (CI: "getComputedStyle ... parameter 1 is not of type 'Element'"). Read again until a sleeve is there.
+    const readSleeveFrame = async () => {
+      await waitFor(`document.querySelector('#albums .album-card .sleeve')`, 'album sleeve rendered')
+      return evaluate(`(() => {
+        const sleeve = document.querySelector('#albums .album-card .sleeve')
+        const shadow = getComputedStyle(sleeve).boxShadow
+        const afterShadow = getComputedStyle(sleeve, '::after').boxShadow
+        const cornerPlays = document.querySelectorAll('#albums .album-card .album-play').length
+        return { shadow, afterShadow, cornerPlays }
+      })()`)
+    }
     const frameCheck = await readSleeveFrame()
     assert.equal(frameCheck.cornerPlays, 0, 'no resting corner play badges on album cards')
     assert.ok(
@@ -708,16 +725,29 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
 
     // 8. Zero uncaught page errors or console errors
     assert.deepEqual(issues, [], 'zero uncaught page or console errors')
-  } finally {
-    if (browser) await browser.close()
-    if (apiSrv) {
-      apiSrv.closeAllConnections()
-      await new Promise(resolve => apiSrv.close(resolve))
-    }
-    if (node) await node.close()
-    await testnet.destroy()
-    artStub.srv.closeAllConnections()
-    artStub.srv.close()
-    rmSync(storage, { recursive: true, force: true })
+  } catch (err) {
+    failure = err
   }
+  // Each close runs even when an earlier one throws: a skipped close leaves a handle open, and the process then
+  // hangs to the job timeout. Cleanup errors are not lost: they fail the test next to the body's own error.
+  const cleanupErrors = []
+  const cleanup = async fn => {
+    try { await fn() } catch (err) { cleanupErrors.push(err) }
+  }
+  await cleanup(() => browser?.close())
+  await cleanup(async () => {
+    if (!apiSrv) return
+    apiSrv.closeAllConnections()
+    await new Promise(resolve => apiSrv.close(resolve))
+  })
+  await cleanup(() => node?.close())
+  await cleanup(() => testnet.destroy())
+  await cleanup(() => {
+    artStub.srv.closeAllConnections()
+    return new Promise(resolve => artStub.srv.close(resolve))
+  })
+  await cleanup(() => rmSync(storage, { recursive: true, force: true }))
+  if (failure && cleanupErrors.length) throw new AggregateError([failure, ...cleanupErrors], failure.message)
+  if (failure) throw failure
+  if (cleanupErrors.length) throw new AggregateError(cleanupErrors, 'cleanup failed: ' + cleanupErrors.map(e => e.message).join('; '))
 })

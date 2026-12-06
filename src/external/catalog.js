@@ -9,6 +9,7 @@ const CATALOG_TTL_MS = 10 * 60_000
 const DETAIL_TTL_MS = 15 * 60_000
 const IMDB_RE = /^tt\d{5,10}$/
 const MAX_WRITE_THROUGH_ART_BYTES = 256 * 1024
+const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 
 function parseRatingX10(raw) {
   const n = Number(raw)
@@ -330,18 +331,52 @@ export function createCatalogService({
     }
 
     const base = clearnetBase()
+    // Absence (404, or a reply with no named meta) is "not found". A failed lookup (error, timeout, other status,
+    // unparseable body) is not: when nothing answered, it stays an error (502), so ?optional=1 cannot hide an outage.
+    let failure = null
     const needsEnrich = !meta || !p2pDetail || (meta.type === 'series' && !meta.episodes?.length)
     if (needsEnrich && base) {
       const types = type === 'series' ? ['series', 'movie'] : ['movie', 'series']
       for (const t of types) {
-        const res = await httpJson(`${base}/meta/${t}/${imdbId}.json`, {
-          timeoutMs: 10_000,
-          allowPrivate
-        }).catch(() => null)
-        const m = res?.status === 200 ? res.data?.meta : null
-        if (!m || !m.name) continue
+        let res
+        try {
+          res = await httpJson(`${base}/meta/${t}/${imdbId}.json`, {
+            timeoutMs: 10_000,
+            allowPrivate
+          })
+        } catch (err) {
+          failure = err.message || String(err)
+          continue
+        }
+        if (res.status === 404) continue
+        const d = res.data
+        if (res.status !== 200 || !isPlainObject(d)) {
+          failure = `HTTP ${res.status}${d ? ', not a JSON object' : ', no JSON body'}`
+          continue
+        }
+        // Cinemeta answers a title it does not know with 200 and {}, { meta: null } or a meta without a name: a miss.
+        // Anything else that is not a usable meta (an error envelope, with or without a meta, a meta that is not an
+        // object, or one without a valid IMDb id) is a malformed reply, so it counts as a failure.
+        if (d.error != null) {
+          failure = 'error reply: ' + JSON.stringify(d.error).slice(0, 120)
+          continue
+        }
+        if (!('meta' in d)) {
+          if (Object.keys(d).length) failure = 'malformed reply: ' + JSON.stringify(d).slice(0, 120)
+          continue
+        }
+        const m = d.meta
+        if (m === null) continue
+        if (!isPlainObject(m)) {
+          failure = 'malformed reply: meta is not an object'
+          continue
+        }
+        if (!m.name) continue
         const normalized = normalizeCatalogItem(m, t)
-        if (!normalized) continue
+        if (!normalized) {
+          failure = 'malformed reply: meta has no valid IMDb id'
+          continue
+        }
         const enriched = {
           ...normalized,
           cast: Array.isArray(m.cast) ? m.cast.slice(0, 12) : [],
@@ -365,6 +400,9 @@ export function createCatalogService({
       }
     }
 
+    if (!meta && failure) {
+      throw Object.assign(new Error('Title metadata source failed: ' + failure), { status: 502 })
+    }
     if (!meta) {
       throw Object.assign(new Error('Title metadata not found'), { status: 404 })
     }

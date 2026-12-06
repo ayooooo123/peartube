@@ -3586,12 +3586,13 @@ function paintCinemaStage (box, item, libTile, albumsCount) {
   const imdb = normCatalogId(item)
   const title = item.title || (libTile && libTile.title) || 'PearTube'
   const bg = imdb
-    ? h('img', { class: 'cinema-stage-bg', src: '/v1/backdrop/' + encodeURIComponent(imdb), alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } })
+    ? h('img', { class: 'cinema-stage-bg', src: '/v1/backdrop/' + encodeURIComponent(imdb) + '?optional=1', alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } })
     : null
   const logoEl = imdb
     ? h('img', {
       class: 'cinema-stage-logo',
-      src: '/v1/logo/' + encodeURIComponent(imdb),
+      // Art is optional: optional=1 answers a missing logo with 204, not a 404 that the console reports.
+      src: '/v1/logo/' + encodeURIComponent(imdb) + '?optional=1',
       alt: title,
       onerror: ev => { ev.currentTarget.replaceWith(h('h2', { class: 'cinema-stage-title' }, title)) }
     })
@@ -3612,8 +3613,8 @@ function paintCinemaStage (box, item, libTile, albumsCount) {
   if (albumsCount > 0) acts.push(h('a', { class: 'btn', href: '#listen' }, 'Listen (' + albumsCount + ')'))
   box.hidden = false
   box.className = 'cinema-stage'
-  box.replaceChildren(
-    bg,
+  // replaceChildren prints a null argument as the text "null"; a title with no IMDb id has no backdrop.
+  box.replaceChildren(...(bg ? [bg] : []),
     h('div', { class: 'cinema-stage-body' },
       logoEl,
       facts ? h('div', { class: 'cinema-stage-facts' }, facts) : null,
@@ -3691,7 +3692,7 @@ async function openCatalogTitleSheet (item, opener) {
   let resolved = item
   if (imdb) {
     try {
-      const det = await api('/v1/catalog/title/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(item.type || 'movie'))
+      const det = await api('/v1/catalog/title/' + encodeURIComponent(imdb) + '?optional=1&type=' + encodeURIComponent(item.type || 'movie'))
       if (det && dlg.open && seq === catSheetSeq) {
         resolved = { ...item, ...det }
         paint(resolved)
@@ -8198,7 +8199,7 @@ function renderTitlePage (box, t) {
     ;(async () => {
       let target = baseTarget
       if (t.imdb) {
-        const det = await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?type=' + encodeURIComponent(mediaType)).catch(() => null)
+        const det = await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?optional=1&type=' + encodeURIComponent(mediaType)).catch(() => null)
         if (det) target = { ...baseTarget, ...det, type: mediaType }
       }
       const sim = await loadSimilarTitles(target).catch(() => [])
@@ -10473,7 +10474,7 @@ async function searchExternalCatalog (words) {
     const [m, s, detail] = await Promise.all([
       api('/v1/catalog/browse?type=movie&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
       api('/v1/catalog/browse?type=series&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
-      parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId)).catch(() => null) : Promise.resolve(null)
+      parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId) + '?optional=1').catch(() => null) : Promise.resolve(null)
     ])
     const items = [...(m.items || []).slice(0, 6), ...(s.items || []).slice(0, 6)]
     if (detail && detail.imdbId && !items.some(i => i.imdbId === detail.imdbId)) {

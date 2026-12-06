@@ -209,9 +209,9 @@ object TvImageCache {
 
     /**
      * Loads [primaryUrl] (falling back to [fallbackUrl] on miss), and when a virtual `peartube.ipc`
-     * artwork load runs before [ActiveEngineBridge] attaches, waits on [ActiveEngineBridge.epoch]
-     * and automatically retries once a binary HRPC bridge attaches — even if a cold-start fallback
-     * or clearnet stand-in was shown in the meantime.
+     * artwork load runs before both [ActiveEngineBridge] and the peer API are ready, waits on
+     * [ActiveEngineBridge.epoch] and automatically retries once the peer can serve `/v1/...` art —
+     * even if a cold-start fallback or clearnet stand-in was shown in the meantime.
      */
     internal suspend fun loadImageResolvingBridgeAttach(
         primaryUrl: String,
@@ -236,7 +236,7 @@ object TvImageCache {
         }
 
         val epochBefore = ActiveEngineBridge.epoch.value
-        val bridgeReadyBefore = ActiveEngineBridge.current()?.isBinaryRpc == true
+        val bridgeReadyBefore = ActiveEngineBridge.isBinaryApiReady()
         val primaryLoaded = fetchUrl(primaryUrl)
         val initial = primaryLoaded ?: if (fallbackUrl.isNotBlank() && fallbackUrl != primaryUrl) {
             fetchUrl(fallbackUrl)
@@ -255,8 +255,8 @@ object TvImageCache {
         val shouldRetryFallback = initial == null && fallbackIsIpc && !bridgeReadyBefore
         if (!shouldRetryPrimary && !shouldRetryFallback) return
 
-        if (ActiveEngineBridge.current()?.isBinaryRpc != true) {
-            ActiveEngineBridge.epoch.first { ActiveEngineBridge.current()?.isBinaryRpc == true }
+        if (!ActiveEngineBridge.isBinaryApiReady()) {
+            ActiveEngineBridge.epoch.first { ActiveEngineBridge.isBinaryApiReady() }
         } else if (ActiveEngineBridge.epoch.value == epochBefore) {
             return
         }

@@ -14,8 +14,10 @@ import com.peartube.shared.parseIpcArtUrl
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -49,6 +51,7 @@ class ExternalImageCacheLoopbackTest {
         ExternalImageCache.diskReadHook = null
         ExternalImageCache.connectionFactoryForTesting = null
         ExternalImageCache.clearNegativeCache()
+        ExternalDiscoveryApi.clearImdbArtUrlCachesForTesting()
         ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = null, failClosed = false)
     }
 
@@ -441,10 +444,13 @@ class ExternalImageCacheLoopbackTest {
             try {
                 val deferred = async(Dispatchers.IO) { ExternalImageCache.loadBitmap(ipcUrl) }
                 assertTrue("Engine artGet must be in flight before toggle", started.await(5, TimeUnit.SECONDS))
+                val startCancelNs = System.nanoTime()
                 ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = true)
-                allowReply.countDown()
-                val res = deferred.await()
-                assertNull("In-flight proxied discover-thumb must be discarded after fail-closed toggles on", res)
+                // Must cancel immediately while the engine reply is still blocked (before allowReply.countDown()).
+                val res = withTimeout(2_000L) { deferred.await() }
+                val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startCancelNs)
+                assertNull("In-flight proxied discover-thumb must be canceled after fail-closed toggles on", res)
+                assertTrue("Expected immediate mid-flight cancellation instead of waiting for engine reply (elapsed=${elapsedMs}ms)", elapsedMs < 1_500L)
                 assertFalse(
                     "In-flight proxied discover-thumb bytes must not be written to disk after fail-closed toggles on",
                     ExternalImageCache.diskFileFor(ipcUrl)?.exists() == true,
@@ -573,5 +579,122 @@ class ExternalImageCacheLoopbackTest {
             runCatching { server.close() }
             serverThread.join(1_000)
         }
+    }
+
+    @Test
+    fun configureLocalMetaPreservesP2pArtHashesThroughNullApiOrigin() = runBlocking {
+        val posterHash = "1".repeat(64)
+        val backdropHash = "2".repeat(64)
+        val body = """{"id":"imdb:tt0133093","kind":"movie","title":"The Matrix","posterHash":"$posterHash","backdropHash":"$backdropHash","posterUrl":"/v1/art/$posterHash","backdropUrl":"/v1/art/$backdropHash"}"""
+        val server = ServerSocket(0)
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                try {
+                    server.accept().use { sock ->
+                        val reader = sock.getInputStream().bufferedReader()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val out = sock.getOutputStream()
+                        val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\n\r\n$body"
+                        out.write(resp.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val originA = "http://127.0.0.1:${server.localPort}"
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = originA, failClosed = false)
+            assertEquals("$originA/v1/poster/tt0133093?hash=$posterHash", ExternalDiscoveryApi.resolveImdbPosterUrl("tt0133093"))
+
+            // Engine stops/restarts and clears apiUrl to null before reporting originB.
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = null, failClosed = true)
+            assertNull("Relative P2P path must not leak while apiUrl is null and no bridge is attached", ExternalDiscoveryApi.cachedImdbPosterUrl("tt0133093"))
+
+            // When originB arrives, verified 64-hex P2P hashes must survive rebased onto originB.
+            val originB = "http://peartube.ipc"
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = originB, failClosed = true)
+            assertEquals("$originB/v1/poster/tt0133093?hash=$posterHash", ExternalDiscoveryApi.cachedImdbPosterUrl("tt0133093"))
+            assertEquals("$originB/v1/backdrop/tt0133093?hash=$backdropHash", ExternalDiscoveryApi.cachedImdbBackdropUrl("tt0133093"))
+        } finally {
+            runCatching { server.close() }
+            serverThread.join(1_000)
+        }
+    }
+
+    @Test
+    fun failClosedRaceRightBeforeConnectPreventsClearnetSocketConnect() = runBlocking {
+        val accepts = AtomicInteger(0)
+        val server = ServerSocket(0)
+        val acceptThread = Thread {
+            while (!server.isClosed) {
+                try {
+                    server.accept().use { sock ->
+                        accepts.incrementAndGet()
+                        val out = sock.getOutputStream()
+                        out.write("HTTP/1.1 200 OK\r\nContent-Length: ${samplePngBytes.size}\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        out.write(samplePngBytes)
+                        out.flush()
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = false)
+            ExternalImageCache.connectionFactoryForTesting = { _ ->
+                URL("http://127.0.0.1:${server.localPort}/race.png").openConnection() as HttpURLConnection
+            }
+            // Toggle fail-closed on after registration and immediately before opened.connect().
+            ExternalDiscoveryApi.clearnetRequestHook = { _ ->
+                ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = true)
+            }
+            val result = ExternalImageCache.loadBitmap("https://images.metahub.space/poster/medium/tt0133093/img")
+            assertNull("Clearnet fetch must abort when fail-closed turns on right before connect", result)
+            assertEquals("Zero TCP connections may reach clearnet once fail-closed activates before connect", 0, accepts.get())
+        } finally {
+            ExternalImageCache.connectionFactoryForTesting = null
+            runCatching { server.close() }
+            acceptThread.join(1_000)
+        }
+    }
+
+    @Test
+    fun disablingP2pOnlyMetadataClearsFailClosedImmediatelyWithoutStaleSettingsRead() {
+        val settingsFlow = MutableStateFlow(Settings(p2pOnlyMetadata = true, privateRouting = false))
+        val metaSourcesFlow = MutableStateFlow(MetaSourcesState(p2pOnlyMetadata = true))
+        ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = true)
+        assertTrue("Precondition: fail-closed must start enabled", ExternalDiscoveryApi.isFailClosed())
+
+        val changed = applyAndConfigureMetaSourcesState(
+            settingsFlow = settingsFlow,
+            metaSourcesFlow = metaSourcesFlow,
+            apiUrl = "http://peartube.ipc",
+            updated = MetaSourcesState(p2pOnlyMetadata = false),
+        )
+
+        assertNotNull("Expected settings update for disk persistence", changed)
+        assertFalse("Settings.p2pOnlyMetadata must update before configureLocalMeta", settingsFlow.value.p2pOnlyMetadata)
+        assertFalse("MetaSourcesState.p2pOnlyMetadata must update", metaSourcesFlow.value.p2pOnlyMetadata)
+        assertFalse("Disabling P2P-only metadata must immediately clear fail-closed policy", ExternalDiscoveryApi.isFailClosed())
+
+        // If Private Routing is enabled, disabling P2P-only metadata must keep fail-closed active.
+        val privateSettingsFlow = MutableStateFlow(Settings(p2pOnlyMetadata = true, privateRouting = true))
+        val privateMetaFlow = MutableStateFlow(MetaSourcesState(p2pOnlyMetadata = true))
+        applyAndConfigureMetaSourcesState(
+            settingsFlow = privateSettingsFlow,
+            metaSourcesFlow = privateMetaFlow,
+            apiUrl = "http://peartube.ipc",
+            updated = MetaSourcesState(p2pOnlyMetadata = false),
+        )
+        assertFalse(privateSettingsFlow.value.p2pOnlyMetadata)
+        assertTrue("Private routing must keep fail-closed enabled when P2P-only is toggled off", ExternalDiscoveryApi.isFailClosed())
     }
 }

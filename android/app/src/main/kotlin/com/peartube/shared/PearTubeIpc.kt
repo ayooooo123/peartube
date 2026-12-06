@@ -242,9 +242,13 @@ data class EventMsg(
  */
 object ActiveEngineBridge {
     private val ref = AtomicReference<EngineBridge?>(null)
+    private val apiReadyRef = AtomicBoolean(false)
     private val _epoch = MutableStateFlow(0L)
 
-    /** Monotonic signal incremented whenever a bridge attaches or detaches, so UI loaders retry cold-start IPC art. */
+    /**
+     * Monotonic signal incremented whenever a bridge attaches/detaches or the peer API
+     * transitions ready, so UI loaders retry cold-start IPC artwork only when the peer can serve it.
+     */
     val epoch: StateFlow<Long> = _epoch.asStateFlow()
 
     fun set(bridge: EngineBridge) {
@@ -254,9 +258,21 @@ object ActiveEngineBridge {
 
     fun clearIf(bridge: EngineBridge) {
         if (ref.compareAndSet(bridge, null)) {
+            apiReadyRef.set(false)
             _epoch.value = _epoch.value + 1L
         }
     }
+
+    fun setApiReady(ready: Boolean) {
+        if (apiReadyRef.getAndSet(ready) != ready) {
+            _epoch.value = _epoch.value + 1L
+        }
+    }
+
+    fun isApiReady(): Boolean = apiReadyRef.get()
+
+    /** True only once a binary HRPC bridge is attached AND the peer API has reported ready. */
+    fun isBinaryApiReady(): Boolean = ref.get()?.isBinaryRpc == true && apiReadyRef.get()
 
     fun current(): EngineBridge? = ref.get()
 }

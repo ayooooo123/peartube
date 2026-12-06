@@ -20,6 +20,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -34,6 +35,8 @@ import java.net.URL
 import java.nio.file.Files
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
@@ -49,6 +52,7 @@ class TvRecentWatchThumbnailTest {
         ExternalImageCache.diskReadHook = null
         ExternalImageCache.connectionFactoryForTesting = null
         ExternalImageCache.clearNegativeCache()
+        ExternalDiscoveryApi.clearImdbArtUrlCachesForTesting()
         ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = null, failClosed = false)
     }
 
@@ -172,7 +176,8 @@ class TvRecentWatchThumbnailTest {
         )
         try {
             ExternalImageCache.setDiskDirectoryForTesting(tempDir)
-            // Simulate previous run recording its loopback origin + writing raw-URL disk cache file.
+            // Simulate a prior run that journaled its loopback origin in loopback-origins.txt
+            // alongside a pre-upgrade raw-URL disk cache file.
             ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = oldOrigin, failClosed = false)
             File(tempDir, "${ExternalImageCache.sha256Hex(oldRawUrl)}.img").writeBytes(samplePngBytes)
 
@@ -355,6 +360,189 @@ class TvRecentWatchThumbnailTest {
                 stop()
             }
         } finally {
+            ExternalImageCache.setDiskDirectoryForTesting(prevDir)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun coldStartVirtualIpcRetryWaitsForPeerApiReadinessAfterBridgeAttach() = runBlocking {
+        val tempDir = Files.createTempDirectory("pt-tv-peer-ready-retry-test").toFile()
+        val prevDir = ExternalImageCache.diskDirectory()
+        val token = "13579bdf02468ace1357"
+        val ipcUrl = "http://peartube.ipc/v1/discover/thumb/$token"
+        val peerApiReady = AtomicBoolean(false)
+        try {
+            ExternalImageCache.setDiskDirectoryForTesting(tempDir)
+            // Cold start: peer API has not reported apiUrl yet.
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = null, failClosed = false)
+
+            // 1. EngineBridge attaches FIRST while peer API is still starting up (apiReady == false).
+            val (_, received, stop) = startMockHrpcBridge(supportsTitleArt = false) { req ->
+                if (peerApiReady.get() && req == ArtGetReq("discover-thumb", token, "")) {
+                    ArtGetRes(true, "image/png", "", samplePngBytes)
+                } else {
+                    ArtGetRes(false, "", "", ByteArray(0))
+                }
+            }
+            try {
+                assertNotNull("Precondition: HRPC bridge attached first", ActiveEngineBridge.current())
+                assertFalse("Precondition: peer API must not be ready yet", ActiveEngineBridge.isApiReady())
+
+                val firstMiss = CompletableDeferred<Unit>()
+                val recoveredBitmap = CompletableDeferred<ImageBitmap>()
+                val job = launch(Dispatchers.IO) {
+                    TvImageCache.loadImageResolvingBridgeAttach(
+                        primaryUrl = ipcUrl,
+                        maxWidthPx = TvImageCache.THUMB_16_9_MAX_W,
+                        maxHeightPx = TvImageCache.THUMB_16_9_MAX_H,
+                        opaque = false,
+                    ) { bmp ->
+                        if (bmp == null && !firstMiss.isCompleted) {
+                            firstMiss.complete(Unit)
+                        } else if (bmp != null && !recoveredBitmap.isCompleted) {
+                            recoveredBitmap.complete(bmp)
+                        }
+                    }
+                }
+
+                withTimeout(5_000L) { firstMiss.await() }
+                assertEquals(
+                    "Initial load before peer API readiness saw empty engine reply and must not poison negative cache",
+                    listOf(ArtGetReq("discover-thumb", token, "")),
+                    received.toList(),
+                )
+
+                // 2. Peer API finishes starting and reports apiUrl SECOND.
+                peerApiReady.set(true)
+                ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = false)
+
+                val bmp = withTimeout(5_000L) { recoveredBitmap.await() }
+                job.join()
+                assertEquals(1, bmp.width)
+                assertEquals(1, bmp.height)
+                assertEquals(
+                    listOf(
+                        ArtGetReq("discover-thumb", token, ""),
+                        ArtGetReq("discover-thumb", token, ""),
+                    ),
+                    received.toList(),
+                )
+            } finally {
+                stop()
+            }
+        } finally {
+            ExternalImageCache.setDiskDirectoryForTesting(prevDir)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun unjournaledLegacyEphemeralPortMissesDiskAndFallsBackCleanly() = runBlocking {
+        val tempDir = Files.createTempDirectory("pt-tv-unjournaled-upgrade-test").toFile()
+        val prevDir = ExternalImageCache.diskDirectory()
+        val token = "2468ace013579bdf2468"
+        // Older build persisted neither its ephemeral port nor loopback-origins.txt.
+        val unjournaledOldUrl = "http://127.0.0.1:54321/v1/discover/thumb/$token"
+        val relativeThumbPath = "/v1/discover/thumb/$token"
+        val ytItem = TvRecentWatchItem(
+            id = "ext:https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            kind = "external_video",
+            title = "Direct Upgrade YouTube Demo",
+            mediaType = "video",
+            externalUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            source = "youtube",
+            thumbnailUrl = relativeThumbPath,
+        )
+        val serverHits = AtomicInteger(0)
+        val server = ServerSocket(0)
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                try {
+                    server.accept().use { sock ->
+                        serverHits.incrementAndGet()
+                        val reader = sock.getInputStream().bufferedReader()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val out = sock.getOutputStream()
+                        val header = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ${samplePngBytes.size}\r\n\r\n"
+                        out.write(header.toByteArray(Charsets.US_ASCII))
+                        out.write(samplePngBytes)
+                        out.flush()
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            ExternalImageCache.setDiskDirectoryForTesting(tempDir)
+            // Seed a pre-upgrade disk cache file for an unjournaled ephemeral port (no loopback-origins.txt).
+            File(tempDir, "${ExternalImageCache.sha256Hex(unjournaledOldUrl)}.img").writeBytes(samplePngBytes)
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = false)
+            ExternalImageCache.connectionFactoryForTesting = { _ ->
+                URL("http://127.0.0.1:${server.localPort}/yt.png").openConnection() as HttpURLConnection
+            }
+
+            val legacyUrls = TvImageCache.legacyLoopbackUrlsFor(ytItem)
+            assertFalse("Unjournaled ephemeral port cannot be guessed from disk hashes", legacyUrls.contains(unjournaledOldUrl))
+
+            val (primaryNormal, fallbackNormal) = TvImageCache.resolveRecentWatchImageUrls(
+                item = ytItem,
+                apiUrl = "http://peartube.ipc",
+                failClosed = false,
+            )
+            assertEquals("http://peartube.ipc$relativeThumbPath", primaryNormal)
+            assertEquals("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", fallbackNormal)
+
+            // Engine returns miss for expired token; normal mode cleanly falls back to allowlisted YouTube thumbnail.
+            val (_, _, stop) = startMockHrpcBridge(supportsTitleArt = false) {
+                ArtGetRes(false, "", "", ByteArray(0))
+            }
+            try {
+                assertNull(ExternalImageCache.readDiskBytes(primaryNormal, legacyCacheUrls = legacyUrls))
+                var loadedNormal: ImageBitmap? = null
+                TvImageCache.loadImageResolvingBridgeAttach(
+                    primaryUrl = primaryNormal,
+                    fallbackUrl = fallbackNormal,
+                    legacyCacheUrls = legacyUrls,
+                    maxWidthPx = TvImageCache.THUMB_16_9_MAX_W,
+                    maxHeightPx = TvImageCache.THUMB_16_9_MAX_H,
+                    opaque = false,
+                ) { bmp -> loadedNormal = bmp }
+                assertNotNull("Unjournaled direct upgrade must cleanly fall back to YouTube thumbnail when not fail-closed", loadedNormal)
+                assertEquals(1, loadedNormal?.width)
+                assertEquals(1, serverHits.get())
+
+                // In fail-closed mode, unjournaled direct upgrade misses cleanly with zero clearnet requests.
+                ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = true)
+                val (primaryPrivate, fallbackPrivate) = TvImageCache.resolveRecentWatchImageUrls(
+                    item = ytItem,
+                    apiUrl = "http://peartube.ipc",
+                    failClosed = true,
+                )
+                assertEquals("", fallbackPrivate)
+                var loadedPrivate: ImageBitmap? = null
+                TvImageCache.loadImageResolvingBridgeAttach(
+                    primaryUrl = primaryPrivate,
+                    fallbackUrl = fallbackPrivate,
+                    legacyCacheUrls = legacyUrls,
+                    maxWidthPx = TvImageCache.THUMB_16_9_MAX_W,
+                    maxHeightPx = TvImageCache.THUMB_16_9_MAX_H,
+                    opaque = false,
+                ) { bmp -> loadedPrivate = bmp }
+                assertNull("Fail-closed mode must not dial clearnet fallback on unjournaled miss", loadedPrivate)
+                assertEquals("Fail-closed mode must not make any clearnet HTTP requests", 1, serverHits.get())
+            } finally {
+                stop()
+            }
+        } finally {
+            ExternalImageCache.connectionFactoryForTesting = null
+            runCatching { server.close() }
+            serverThread.join(1_000)
             ExternalImageCache.setDiskDirectoryForTesting(prevDir)
             tempDir.deleteRecursively()
         }

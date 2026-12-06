@@ -7700,15 +7700,15 @@ class AppModel(private val app: Application) {
     }
 
     private suspend fun persistMetaSettings(updated: MetaSourcesState) {
-        val next = settings.value.copy(
-            metaSources = updated.sources.map { it.key }.filter { it.isNotBlank() },
-            p2pOnlyMetadata = updated.p2pOnlyMetadata,
-            seedFullMetadata = updated.seedFullMetadata,
+        val changed = applyAndConfigureMetaSourcesState(
+            settingsFlow = settings,
+            metaSourcesFlow = _metaSourcesState,
+            apiUrl = status.value?.apiUrl,
+            updated = updated,
         )
-        if (next != settings.value) {
-            settings.value = next
+        if (changed != null) {
             withContext(Dispatchers.IO) {
-                runCatching { saveSettingsToDisk(next) }
+                runCatching { saveSettingsToDisk(changed) }
             }
         }
     }
@@ -7719,13 +7719,12 @@ class AppModel(private val app: Application) {
             runCatching { loopbackApi.getMetaSources() }
                 .onSuccess { loaded ->
                     val prevP2p = _metaSourcesState.value.p2pOnlyMetadata
-                    _metaSourcesState.value = loaded
                     metaError.value = null
                     if (prevP2p != loaded.p2pOnlyMetadata) {
                         cinemaDiscoverCache.clear()
                         resetCatalogShelvesForPrivacy()
                     }
-                    syncLocalMetaConfig()
+                    persistMetaSettings(loaded)
                     if (!catalogShelvesBlockedByPrivacy()) {
                         refreshHomeCatalogShelves(force = false)
                         refreshBecauseYouWatchedShelves(force = false)
@@ -7749,13 +7748,11 @@ class AppModel(private val app: Application) {
         scope.launch {
             runCatching { loopbackApi.addMetaSource(clean, alias = alias, seedFull = seedFull) }
                 .onSuccess { updated ->
-                    _metaSourcesState.value = updated
                     persistMetaSettings(updated)
                     metaBusy.value = false
                     metaMessage.value = "Added P2P metadata source."
                     cinemaDiscoverCache.clear()
                     resetCatalogShelvesForPrivacy()
-                    syncLocalMetaConfig()
                     if (!catalogShelvesBlockedByPrivacy()) {
                         refreshHomeCatalogShelves(force = true)
                         refreshBecauseYouWatchedShelves(force = true)
@@ -7777,13 +7774,11 @@ class AppModel(private val app: Application) {
         scope.launch {
             runCatching { loopbackApi.removeMetaSource(clean) }
                 .onSuccess { updated ->
-                    _metaSourcesState.value = updated
                     persistMetaSettings(updated)
                     metaBusy.value = false
                     metaMessage.value = "Removed metadata source."
                     cinemaDiscoverCache.clear()
                     resetCatalogShelvesForPrivacy()
-                    syncLocalMetaConfig()
                     if (!catalogShelvesBlockedByPrivacy()) {
                         refreshHomeCatalogShelves(force = true)
                         refreshBecauseYouWatchedShelves(force = true)
@@ -7806,8 +7801,6 @@ class AppModel(private val app: Application) {
         scope.launch {
             runCatching { loopbackApi.setMetaToggles(p2pOnlyMetadata = on) }
                 .onSuccess { updated ->
-                    _metaSourcesState.value = updated
-                    syncLocalMetaConfig()
                     persistMetaSettings(updated)
                     metaBusy.value = false
                     metaMessage.value = if (updated.p2pOnlyMetadata) {
@@ -7837,7 +7830,6 @@ class AppModel(private val app: Application) {
         scope.launch {
             runCatching { loopbackApi.setMetaToggles(seedFullMetadata = on) }
                 .onSuccess { updated ->
-                    _metaSourcesState.value = updated
                     persistMetaSettings(updated)
                     metaBusy.value = false
                     metaMessage.value = if (updated.seedFullMetadata) {
@@ -7845,7 +7837,6 @@ class AppModel(private val app: Application) {
                     } else {
                         "Sparse on-demand metadata mode active."
                     }
-                    syncLocalMetaConfig()
                 }
                 .onFailure { err ->
                     metaBusy.value = false
@@ -11724,4 +11715,35 @@ class AppModel(private val app: Application) {
             }
         }
     }
+}
+
+/**
+ * Synchronously updates [metaSourcesFlow] and [settingsFlow] with [updated], then pushes the
+ * recomputed fail-closed policy to [ExternalDiscoveryApi] before any disk write suspends —
+ * ensuring disabling `p2pOnlyMetadata` never reads stale [Settings.p2pOnlyMetadata].
+ */
+internal fun applyAndConfigureMetaSourcesState(
+    settingsFlow: MutableStateFlow<Settings>,
+    metaSourcesFlow: MutableStateFlow<MetaSourcesState>,
+    apiUrl: String?,
+    updated: MetaSourcesState,
+): Settings? {
+    metaSourcesFlow.value = updated
+    val next = settingsFlow.value.copy(
+        metaSources = updated.sources.map { it.key }.filter { it.isNotBlank() },
+        p2pOnlyMetadata = updated.p2pOnlyMetadata,
+        seedFullMetadata = updated.seedFullMetadata,
+    )
+    val changed = if (next != settingsFlow.value) {
+        settingsFlow.value = next
+        next
+    } else {
+        null
+    }
+    val failClosed = next.privateRouting || next.p2pOnlyMetadata || updated.p2pOnlyMetadata
+    ExternalDiscoveryApi.configureLocalMeta(
+        apiBaseUrl = apiUrl?.takeIf { it.isNotBlank() },
+        failClosed = failClosed,
+    )
+    return changed
 }

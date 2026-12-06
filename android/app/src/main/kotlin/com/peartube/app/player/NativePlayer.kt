@@ -25,61 +25,21 @@ object NativePlayer {
         System.loadLibrary("peartube")
     }
 
-    fun openWithOptions(
+    @JvmStatic external fun openWithOptions(
         url: String,
         soundfont: String?,
         audioMode: String?,
         frameRateMode: String?,
         preferFel12Bit: Boolean,
-        startPaused: Boolean = false,
-    ): Long = openWithOptionsNative(
-        url = url,
-        soundfont = soundfont,
-        audioMode = audioMode,
-        frameRateMode = frameRateMode,
-        preferFel12Bit = preferFel12Bit,
-        startPaused = startPaused,
-    )
-
-    fun openWithSource(
-        knownSize: Long,
-        extensionHint: String?,
-        soundfont: String?,
-        audioMode: String?,
-        frameRateMode: String?,
-        preferFel12Bit: Boolean,
-        source: ByteSourceCallback,
-        startPaused: Boolean = false,
-    ): Long = openWithSourceNative(
-        knownSize = knownSize,
-        extensionHint = extensionHint,
-        soundfont = soundfont,
-        audioMode = audioMode,
-        frameRateMode = frameRateMode,
-        preferFel12Bit = preferFel12Bit,
-        startPaused = startPaused,
-        source = source,
-    )
-
-    @JvmStatic
-    private external fun openWithOptionsNative(
-        url: String,
-        soundfont: String?,
-        audioMode: String?,
-        frameRateMode: String?,
-        preferFel12Bit: Boolean,
-        startPaused: Boolean,
     ): Long
 
-    @JvmStatic
-    private external fun openWithSourceNative(
+    @JvmStatic external fun openWithSource(
         knownSize: Long,
         extensionHint: String?,
         soundfont: String?,
         audioMode: String?,
         frameRateMode: String?,
         preferFel12Bit: Boolean,
-        startPaused: Boolean,
         source: ByteSourceCallback,
     ): Long
     @JvmStatic external fun close(handle: Long)

@@ -48,7 +48,6 @@ fn parse_player_options(
     audio_mode: &JString,
     frame_rate_mode: &JString,
     prefer_fel_12bit: jboolean,
-    start_paused: jboolean,
 ) -> PlayerOptions {
     let soundfont = if soundfont.is_null() {
         None
@@ -80,7 +79,6 @@ fn parse_player_options(
         frame_rate_mode,
         prefer_fel_12bit: prefer_fel_12bit != 0,
         steep_dsd_filter: true,
-        start_paused: start_paused != 0,
         ..PlayerOptions::default()
     }
 }
@@ -204,10 +202,9 @@ impl Drop for JniByteSource {
 }
 
 /// Opens `url` with explicit audio routing (`"auto"`, `"passthrough"`, `"bitperfect"`, `"stereo"`),
-/// display frame-rate matching (`"seamless"`, `"exact"`, `"off"`), optional 12-bit DV FEL mode,
-/// and optional `start_paused` flag (pauses before spawning the pipeline thread).
+/// display frame-rate matching (`"seamless"`, `"exact"`, `"off"`), and optional 12-bit DV FEL mode.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithOptionsNative(
+pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithOptions(
     mut env: JNIEnv,
     _class: JClass,
     url: JString,
@@ -215,7 +212,6 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithOptions
     audio_mode: JString,
     frame_rate_mode: JString,
     prefer_fel_12bit: jboolean,
-    start_paused: jboolean,
 ) -> jlong {
     let url: String = match env.get_string(&url) {
         Ok(url) => url.into(),
@@ -224,14 +220,7 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithOptions
             return 0;
         }
     };
-    let options = parse_player_options(
-        &mut env,
-        &soundfont,
-        &audio_mode,
-        &frame_rate_mode,
-        prefer_fel_12bit,
-        start_paused,
-    );
+    let options = parse_player_options(&mut env, &soundfont, &audio_mode, &frame_rate_mode, prefer_fel_12bit);
     let backend = BACKEND.clone();
     let player = Player::open(&url, backend, CODECS.clone(), options, |_| {});
     Box::into_raw(Box::new(player)) as jlong
@@ -239,7 +228,7 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithOptions
 
 /// Opens a custom host-supplied `ByteSourceCallback` directly without loopback HTTP.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithSourceNative(
+pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithSource(
     mut env: JNIEnv,
     _class: JClass,
     known_size: jlong,
@@ -248,7 +237,6 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithSourceN
     audio_mode: JString,
     frame_rate_mode: JString,
     prefer_fel_12bit: jboolean,
-    start_paused: jboolean,
     source: JObject,
 ) -> jlong {
     if source.is_null() {
@@ -301,14 +289,7 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithSourceN
         .then(|| env.get_string(&extension_hint).ok().map(String::from))
         .flatten()
         .filter(|s| !s.is_empty());
-    let options = parse_player_options(
-        &mut env,
-        &soundfont,
-        &audio_mode,
-        &frame_rate_mode,
-        prefer_fel_12bit,
-        start_paused,
-    );
+    let options = parse_player_options(&mut env, &soundfont, &audio_mode, &frame_rate_mode, prefer_fel_12bit);
     let byte_source = Arc::new(JniByteSource {
         vm,
         source: global,

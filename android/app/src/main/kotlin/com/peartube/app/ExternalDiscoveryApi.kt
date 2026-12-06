@@ -531,7 +531,7 @@ object ExternalImageCache {
     /** Test hook: overrides [HttpURLConnection] creation for testing mid-flight disconnects against local sockets. */
     @Volatile internal var connectionFactoryForTesting: ((String) -> HttpURLConnection)? = null
 
-    private class ClearnetAttempt(val conn: HttpURLConnection) {
+    private class ClearnetAttempt(val conn: HttpURLConnection, val abortJob: Job) {
         @Volatile var canceled: Boolean = false
         val sockets = LinkedHashSet<Socket>()
     }
@@ -539,6 +539,7 @@ object ExternalImageCache {
     private val clearnetLock = Any()
     private val activeClearnetAttempts = LinkedHashSet<ClearnetAttempt>()
     private val activeProxiedJobs = LinkedHashSet<Job>()
+    private val clearnetAbortScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var failClosedEnforced = false
     private val legacyOriginsLock = Any()
     private val rememberedLoopbackOrigins = LinkedHashSet<String>()
@@ -722,19 +723,26 @@ object ExternalImageCache {
             socketsToClose = attempt.sockets.toList()
             attempt.sockets.clear()
         }
+        attempt.abortJob.cancel(CancellationException("Clearnet connection aborted by fail-closed policy"))
         for (sock in socketsToClose) {
             runCatching { sock.close() }
         }
-        runCatching { attempt.conn.disconnect() }
+        if (socketsToClose.isNotEmpty()) {
+            runCatching { attempt.conn.disconnect() }
+        } else {
+            // Plain HttpURLConnection.disconnect() on OpenJDK acquires MeteredStream.readLock,
+            // which can block until readTimeout if another thread is inside input.read().
+            clearnetAbortScope.launch { runCatching { attempt.conn.disconnect() } }
+        }
     }
 
-    private fun registerClearnetAttempt(conn: HttpURLConnection): ClearnetAttempt? {
+    private fun registerClearnetAttempt(conn: HttpURLConnection, parentJob: Job?): ClearnetAttempt? {
         synchronized(clearnetLock) {
             if (failClosedEnforced || ExternalDiscoveryApi.isFailClosed()) {
                 runCatching { conn.disconnect() }
                 return null
             }
-            val attempt = ClearnetAttempt(conn)
+            val attempt = ClearnetAttempt(conn, Job(parentJob))
             activeClearnetAttempts.add(attempt)
             return attempt
         }
@@ -745,6 +753,29 @@ object ExternalImageCache {
         synchronized(clearnetLock) {
             activeClearnetAttempts.remove(attempt)
             attempt.sockets.clear()
+        }
+    }
+
+    private suspend fun <T> runAbortableForAttempt(
+        attempt: ClearnetAttempt?,
+        block: () -> T,
+    ): T? {
+        if (attempt == null) return block()
+        val deferred = CompletableDeferred<Result<T>>()
+        clearnetAbortScope.launch {
+            val res = try {
+                Result.success(block())
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            deferred.complete(res)
+        }
+        return try {
+            val outcome = withContext(attempt.abortJob) { deferred.await() }
+            outcome.getOrThrow()
+        } catch (e: CancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+            null
         }
     }
 
@@ -1290,6 +1321,7 @@ object ExternalImageCache {
                     if (cached != null) return@withContext Fetched(cached, standIn = true)
                 }
                 unregisterClearnetAttempt(registeredClearnetAttempt)
+                registeredClearnetAttempt?.abortJob?.cancel()
                 registeredClearnetAttempt = null
                 conn?.let { runCatching { it.disconnect() } }
                 val opened = (connectionFactoryForTesting?.invoke(currentUrl)
@@ -1310,7 +1342,7 @@ object ExternalImageCache {
                     isClearnetProxiedLocalArt(url) ||
                     isClearnetProxiedLocalArt(currentUrl)
                 if (requiresFailClosedAbort) {
-                    val attempt = registerClearnetAttempt(opened) ?: return@withContext null
+                    val attempt = registerClearnetAttempt(opened, coroutineContext[Job]) ?: return@withContext null
                     registeredClearnetAttempt = attempt
                     if (opened is HttpsURLConnection) {
                         opened.sslSocketFactory = failClosedSocketFactoryFor(opened.sslSocketFactory, attempt)
@@ -1324,7 +1356,7 @@ object ExternalImageCache {
                     }
                     // Explicitly connect and re-check policy immediately before responseCode sends HTTP headers;
                     // for HTTPS, failClosedSocketFactoryFor also blocks/closes sockets atomically under clearnetLock.
-                    opened.connect()
+                    runAbortableForAttempt(attempt) { opened.connect() } ?: return@withContext null
                     if (attempt.canceled || failClosedActiveLocked()) {
                         abortClearnetAttempt(attempt)
                         return@withContext null
@@ -1332,7 +1364,8 @@ object ExternalImageCache {
                 } else if (blockedNow(currentUrl) || blockedProxiedArtNow(url) || blockedProxiedArtNow(currentUrl)) {
                     return@withContext null
                 }
-                val code = opened.responseCode
+                val code = runAbortableForAttempt(registeredClearnetAttempt) { opened.responseCode }
+                    ?: return@withContext null
                 if (requiresFailClosedAbort && (registeredClearnetAttempt?.canceled == true || failClosedActiveLocked())) {
                     registeredClearnetAttempt?.let(::abortClearnetAttempt) ?: runCatching { opened.disconnect() }
                     return@withContext null
@@ -1377,25 +1410,35 @@ object ExternalImageCache {
             if (blockedNow(finalUrl) || blockedProxiedArtNow(url) || blockedProxiedArtNow(finalUrl)) {
                 return@withContext null
             }
-            val bytes = activeConn.inputStream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
-                var total = 0
-                while (true) {
-                    if (blockedNow(finalUrl) || blockedProxiedArtNow(url) || blockedProxiedArtNow(finalUrl)) {
-                        return@withContext null
+            val bytes = runAbortableForAttempt(registeredClearnetAttempt) {
+                activeConn.inputStream.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    while (true) {
+                        if (registeredClearnetAttempt?.canceled == true ||
+                            blockedNow(finalUrl) ||
+                            blockedProxiedArtNow(url) ||
+                            blockedProxiedArtNow(finalUrl)
+                        ) {
+                            return@runAbortableForAttempt null
+                        }
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (registeredClearnetAttempt?.canceled == true ||
+                            blockedNow(finalUrl) ||
+                            blockedProxiedArtNow(url) ||
+                            blockedProxiedArtNow(finalUrl)
+                        ) {
+                            return@runAbortableForAttempt null
+                        }
+                        total += n
+                        if (total > 5 * 1024 * 1024) return@runAbortableForAttempt null
+                        out.write(buf, 0, n)
                     }
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (blockedNow(finalUrl) || blockedProxiedArtNow(url) || blockedProxiedArtNow(finalUrl)) {
-                        return@withContext null
-                    }
-                    total += n
-                    if (total > 5 * 1024 * 1024) return@withContext null
-                    out.write(buf, 0, n)
+                    out.toByteArray()
                 }
-                out.toByteArray()
-            }
+            } ?: return@withContext null
             if (blockedNow(finalUrl) || blockedProxiedArtNow(url) || blockedProxiedArtNow(finalUrl)) {
                 return@withContext null
             }
@@ -1417,8 +1460,12 @@ object ExternalImageCache {
             if (e is CancellationException) throw e
             null
         } finally {
-            unregisterClearnetAttempt(registeredClearnetAttempt)
-            runCatching { conn?.disconnect() }
+            val attemptToClean = registeredClearnetAttempt
+            unregisterClearnetAttempt(attemptToClean)
+            attemptToClean?.abortJob?.cancel()
+            if (attemptToClean?.canceled != true) {
+                runCatching { conn?.disconnect() }
+            }
         }
     }
 

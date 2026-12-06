@@ -54,6 +54,7 @@ object NativePlayer {
     @JvmStatic external fun selectSubtitle(handle: Long, stream: Int)
     @JvmStatic external fun suspend(handle: Long)
     @JvmStatic external fun resume(handle: Long)
+    @JvmStatic external fun resumePaused(handle: Long)
     @JvmStatic external fun setBackgroundAudio(handle: Long, enabled: Boolean)
     @JvmStatic external fun state(handle: Long): String
 

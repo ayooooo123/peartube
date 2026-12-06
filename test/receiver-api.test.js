@@ -251,7 +251,9 @@ test(
     assert.equal(putCfg.status, 200)
     assert.equal(putCfg.json.ranking.maxResolution, '1080p')
     if (process.platform !== 'win32') {
-      assert.equal(statSync(join(castStorage, 'external-providers.json')).mode & 0o777, 0o600)
+      const extCfgPath = join(castStorage, 'external-providers.json')
+      assert.equal(existsSync(extCfgPath), true)
+      assert.equal(statSync(extCfgPath).mode & 0o777, 0o600)
     }
 
     // Owner guard blocks DNS-rebinding Host and cross-origin reads on /v1/external/config.

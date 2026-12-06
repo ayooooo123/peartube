@@ -91,7 +91,7 @@ fun TvAccountScreen(model: TvModel) {
 
     val writers = identity?.writers.orEmpty()
     val deviceCount = writers.size.coerceAtLeast(1)
-    val guestSummary = remember(firstRun.hasKeptGuestData, firstRun.accountMode) {
+    val guestSummary = remember(firstRun.hasKeptGuestData, firstRun.hasPendingGuestImport, firstRun.accountMode) {
         model.guestDataSummary()
     }
     val accountLabel = firstRun.accountName.ifBlank { "your phone" }
@@ -221,7 +221,7 @@ fun TvAccountScreen(model: TvModel) {
                                     )
                                 }
                             }
-                            if (firstRun.hasKeptGuestData && guestSummary.hasAny) {
+                            if (TvFirstRunLogic.shouldShowGuestImportInAccount(firstRun, guestSummary)) {
                                 Row(
                                     Modifier
                                         .fillMaxWidth()

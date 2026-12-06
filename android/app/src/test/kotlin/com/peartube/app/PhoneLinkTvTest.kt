@@ -1,7 +1,9 @@
 package com.peartube.app
 
 import com.peartube.shared.mapLoopbackRouteToHrpc
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -279,6 +281,122 @@ class PhoneLinkTvTest {
             stepFlow.first { it is PhoneLinkTvStep.Success } as PhoneLinkTvStep.Success
         }
         assertEquals("New TV", done.tvName)
+    }
+
+    @Test
+    fun closeDuringApprovalHoldsDialerMutexUntilApproveSettlesBeforeScanBStarts(): Unit = runBlocking {
+        val tvAUri = "peartube://pair/$validToken?m=c&pk=$validPk"
+        val tvBUri = "peartube://pair/${"B".repeat(64)}?m=c&pk=${"f".repeat(64)}"
+        val approveAEntered = CompletableDeferred<Unit>()
+        val approveAGate = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+
+        var inFlightDialerCalls = 0
+        var maxConcurrentDialerCalls = 0
+        var approveWasCancelled = false
+        var acceptBStarted = false
+        var linkedSuccessCallbacks = 0
+
+        val sheetOpen = MutableStateFlow(false)
+        val stepFlow = MutableStateFlow<PhoneLinkTvStep>(PhoneLinkTvStep.Scan)
+        val host = object : PhoneLinkTvHost {
+            override fun isVaultLocked() = false
+            override fun defaultDeviceName() = "Phone"
+            override suspend fun pairAccept(uri: String, phoneName: String): Result<PairAcceptResult> {
+                inFlightDialerCalls++
+                if (inFlightDialerCalls > maxConcurrentDialerCalls) maxConcurrentDialerCalls = inFlightDialerCalls
+                try {
+                    return if (uri == tvAUri) {
+                        events += "accept-a"
+                        Result.success(
+                            PairAcceptResult(
+                                requestId = "req-tv-a",
+                                sessionId = "sess-a",
+                                sasCode = "1111",
+                                deviceName = "Old TV",
+                                peerKey = validPk,
+                                state = "sas",
+                            ),
+                        )
+                    } else {
+                        acceptBStarted = true
+                        events += "accept-b-start"
+                        val res = PairAcceptResult(
+                            requestId = "req-tv-b",
+                            sessionId = "sess-b",
+                            sasCode = "9999",
+                            deviceName = "New TV",
+                            peerKey = "f".repeat(64),
+                            state = "sas",
+                        )
+                        events += "accept-b-done"
+                        Result.success(res)
+                    }
+                } finally {
+                    inFlightDialerCalls--
+                }
+            }
+            override suspend fun pairApprove(requestId: String): Result<PairCandidateApproveResult> {
+                inFlightDialerCalls++
+                if (inFlightDialerCalls > maxConcurrentDialerCalls) maxConcurrentDialerCalls = inFlightDialerCalls
+                events += "approve-$requestId-start"
+                if (!approveAEntered.isCompleted) approveAEntered.complete(Unit)
+                return try {
+                    approveAGate.await()
+                    events += "approve-$requestId-done"
+                    Result.success(PairCandidateApproveResult(approved = true, linked = true, deviceName = "Old TV"))
+                } catch (e: CancellationException) {
+                    approveWasCancelled = true
+                    throw e
+                } finally {
+                    inFlightDialerCalls--
+                }
+            }
+            override suspend fun pairDeny(requestId: String, reason: String) =
+                Result.success(JSONObject().put("denied", true))
+            override suspend fun pairCancel(reason: String) = Result.success(PairStatus())
+            override suspend fun onLinkedSuccess() {
+                linkedSuccessCallbacks++
+            }
+        }
+
+        val controller = PhoneLinkTvController(this, sheetOpen, stepFlow, host)
+
+        // 1. Scan TV A -> ConfirmSas -> tap Link (approve suspends in deliver).
+        controller.open()
+        controller.onQrScanned(tvAUri)
+        withTimeout(2_000L) {
+            stepFlow.first { it is PhoneLinkTvStep.ConfirmSas }
+        }
+        controller.approve()
+        approveAEntered.await()
+        assertTrue(stepFlow.value is PhoneLinkTvStep.Linking)
+
+        // 2. Dismiss sheet during approval, reopen, and scan TV B -> scan B MUST wait on dialerMutex!
+        controller.close()
+        assertEquals(PhoneLinkTvStep.Scan, stepFlow.value)
+        controller.open()
+        controller.onQrScanned(tvBUri)
+        assertEquals(PhoneLinkTvStep.Connecting, stepFlow.value)
+        delay(30L)
+        assertEquals(false, acceptBStarted)
+        assertEquals(false, approveWasCancelled)
+
+        // 3. Release TV A's approval -> settles without mutating UI -> THEN TV B's pairAccept runs cleanly.
+        approveAGate.complete(Unit)
+        val sasB = withTimeout(2_000L) {
+            stepFlow.first { it is PhoneLinkTvStep.ConfirmSas } as PhoneLinkTvStep.ConfirmSas
+        }
+        assertEquals("req-tv-b", sasB.requestId)
+        assertEquals("sess-b", sasB.sessionId)
+        assertEquals("9999", sasB.sasCode)
+        assertEquals(1, maxConcurrentDialerCalls)
+        assertEquals(false, approveWasCancelled)
+        assertEquals(0, linkedSuccessCallbacks)
+        assertEquals(
+            listOf("accept-a", "approve-req-tv-a-start", "approve-req-tv-a-done", "accept-b-start", "accept-b-done"),
+            events,
+        )
     }
 
     @Test

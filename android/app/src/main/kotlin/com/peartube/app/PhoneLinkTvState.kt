@@ -3,10 +3,12 @@ package com.peartube.app
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
@@ -259,19 +261,20 @@ class PhoneLinkTvController(
         val myAttemptId = attemptSeq.get()
         val mySessionId = sas.sessionId.trim()
         stepFlow.value = PhoneLinkTvLogic.onApproveStarted(sas)
-        approveJob?.cancel()
         approveJob = scope.launch {
             var shouldNotifySuccess = false
             dialerMutex.withLock {
                 if (!isAttemptCurrent(myAttemptId) || (mySessionId.isNotEmpty() && activeSessionId != mySessionId)) {
                     return@withLock
                 }
-                val res = try {
-                    host.pairApprove(sas.requestId)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Result.failure(e)
+                val res = withContext(NonCancellable) {
+                    try {
+                        host.pairApprove(sas.requestId)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
                 }
                 if (!isAttemptCurrent(myAttemptId) || (mySessionId.isNotEmpty() && activeSessionId != mySessionId)) {
                     return@withLock
@@ -328,10 +331,9 @@ class PhoneLinkTvController(
     ): Long {
         val nextId = attemptSeq.incrementAndGet()
         activeSessionId = ""
-        // Keep any in-flight acceptJob alive so it holds dialerMutex until pairAccept settles and
-        // tears down its own stale requestId before a subsequent scan can acquire the dialer.
+        // Keep in-flight acceptJob and approveJob alive so dialerMutex stays held until the active
+        // dialer RPC (pairAccept+cleanup or pairApprove deliver) settles before any new scan starts.
         acceptJob = null
-        approveJob?.cancel()
         approveJob = null
         if (!cancelEngineReason.isNullOrBlank() && staleRequestId.isNotBlank()) {
             scope.launch {

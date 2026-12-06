@@ -2209,6 +2209,7 @@ class TvModel(
     private var preLinkSourcesSnapshot: List<SourceSpec> = emptyList()
     private var preLinkStandaloneItemCount: Int = 0
     private var preLinkWasStandalone: Boolean = false
+    private var deferredRemoteNetworkPrefs: Pair<AccountNetworkPrefs, String?>? = null
 
     private val candidateLinkingController by lazy {
         TvCandidateLinkingController(
@@ -2227,6 +2228,7 @@ class TvModel(
                 override fun guestDataSummary(): TvGuestDataSummary = this@TvModel.guestDataSummary()
 
                 override fun onBeforeStartLinking() {
+                    deferredRemoteNetworkPrefs = null
                     snapshotPreLinkGuestData()
                     _pairError.value = null
                 }
@@ -2275,6 +2277,18 @@ class TvModel(
 
                 override suspend fun fetchLibraryEntries(): List<Entry> = worker.search()
 
+                override suspend fun persistLinkedChoice(
+                    newState: TvFirstRunState,
+                    guestDataSummary: TvGuestDataSummary,
+                ) {
+                    withContext(diskIo) {
+                        if (guestDataSummary.hasAny) {
+                            writeKeptGuestSnapshotToDisk()
+                        }
+                        writeAccountChoiceToDisk(newState)
+                    }
+                }
+
                 override suspend fun onLinkedVerified(
                     verifiedChannelKey: String,
                     settings: Settings,
@@ -2291,15 +2305,12 @@ class TvModel(
                     _accountSyncStatus.value = syncStatus
                     _entries.value = entries
                     _catalog.value = withContext(Dispatchers.Default) { LibraryCatalog.build(entries) }
-                    if (guestDataSummary().hasAny) {
-                        saveKeptGuestSnapshotToDisk()
-                    }
-                    persistAccountChoice(newState)
                     runCatching { worker.vaultStatus() }.onSuccess { vst ->
                         _vaultStatus.value = vst
                         if (vst.configured) scrubLocalPersonalFiles()
                     }
                     runCatching { syncFromAccountInternal() }
+                    replayDeferredRemoteNetworkPrefs()
                     loadExternalConfig()
                 }
             },
@@ -2565,7 +2576,9 @@ class TvModel(
                         }
                     }
                     ReceiverEvent.Account -> {
-                        if (!applyingRemoteSync) {
+                        if (!applyingRemoteSync &&
+                            !TvFirstRunLogic.shouldDeferRemoteNetworkReopen(_firstRunState.value)
+                        ) {
                             syncFromAccount()
                             loadExternalConfig()
                         }
@@ -6702,6 +6715,7 @@ class TvModel(
     }
 
     fun cancelLinkCandidate() {
+        deferredRemoteNetworkPrefs = null
         candidateLinkingController.cancelLinkCandidate()
     }
 
@@ -6823,7 +6837,7 @@ class TvModel(
         preLinkStandaloneItemCount = if (preLinkWasStandalone) localOwnPublishedEntries().size else 0
     }
 
-    private fun persistAccountChoice(state: TvFirstRunState) {
+    private fun writeAccountChoiceToDisk(state: TvFirstRunState) {
         val settled = when (state.accountMode) {
             TvAccountMode.Guest, TvAccountMode.Linked, TvAccountMode.Standalone -> state.accountMode
             else -> return
@@ -6832,37 +6846,44 @@ class TvModel(
             mode = settled,
             accountName = state.accountName,
             hasKeptGuestData = state.hasKeptGuestData,
+            hasPendingGuestImport = state.hasPendingGuestImport,
             linkedStorageDir = state.linkedStorageDir,
         )
+        TvPersistedAccountChoice.save(castDir, choice)
+    }
+
+    private fun persistAccountChoice(state: TvFirstRunState) {
         scope.launch(diskIo) {
-            runCatching { TvPersistedAccountChoice.save(castDir, choice) }
+            runCatching { writeAccountChoiceToDisk(state) }
         }
     }
 
-    private fun saveKeptGuestSnapshotToDisk() {
+    private fun writeKeptGuestSnapshotToDisk() {
         val watchSnap = preLinkWatchSnapshot
         val sourcesSnap = preLinkSourcesSnapshot
         val standaloneCount = preLinkStandaloneItemCount
         val wasStandalone = preLinkWasStandalone
+        castDir.mkdirs()
+        val watchObj = JSONObject()
+        for ((k, v) in watchSnap) watchObj.put(k, v.json())
+        val sourcesArr = JSONArray()
+        for (s in sourcesSnap) sourcesArr.put(s.toJson())
+        val out = JSONObject()
+            .put("watch", watchObj)
+            .put("sources", sourcesArr)
+            .put("standaloneItemCount", standaloneCount)
+            .put("fromStandalone", wasStandalone)
+        val tmp = File(castDir, "guest-data-snapshot.json.tmp")
+        tmp.writeText(out.toString())
+        if (!tmp.renameTo(keptGuestSnapshotFile)) {
+            keptGuestSnapshotFile.writeText(out.toString())
+            tmp.delete()
+        }
+    }
+
+    private fun saveKeptGuestSnapshotToDisk() {
         scope.launch(diskIo) {
-            runCatching {
-                castDir.mkdirs()
-                val watchObj = JSONObject()
-                for ((k, v) in watchSnap) watchObj.put(k, v.json())
-                val sourcesArr = JSONArray()
-                for (s in sourcesSnap) sourcesArr.put(s.toJson())
-                val out = JSONObject()
-                    .put("watch", watchObj)
-                    .put("sources", sourcesArr)
-                    .put("standaloneItemCount", standaloneCount)
-                    .put("fromStandalone", wasStandalone)
-                val tmp = File(castDir, "guest-data-snapshot.json.tmp")
-                tmp.writeText(out.toString())
-                if (!tmp.renameTo(keptGuestSnapshotFile)) {
-                    keptGuestSnapshotFile.writeText(out.toString())
-                    tmp.delete()
-                }
-            }
+            runCatching { writeKeptGuestSnapshotToDisk() }
         }
     }
 
@@ -7025,7 +7046,21 @@ class TvModel(
         }
     }
 
+    private suspend fun replayDeferredRemoteNetworkPrefs() {
+        val pending = deferredRemoteNetworkPrefs ?: return
+        deferredRemoteNetworkPrefs = null
+        runCatching { mergeRemoteNetworkPrefs(pending.first, pending.second) }
+    }
+
     private suspend fun mergeRemoteNetworkPrefs(prefs: AccountNetworkPrefs, unlockVaultKey: String? = null) {
+        val reopenOpts = TvFirstRunLogic.resolveNodeReopenOptions(
+            state = _firstRunState.value,
+            hasPendingGuestData = guestDataSummary().hasAny,
+        )
+        if (reopenOpts.deferReopen) {
+            deferredRemoteNetworkPrefs = prefs to unlockVaultKey
+            return
+        }
         val cur = _settings.value
         if (cur.privateRouting == prefs.privateRouting &&
             cur.relayThrough == prefs.relayThrough &&
@@ -7050,8 +7085,8 @@ class TvModel(
                     name = defaultTvName(),
                     openAuth = true,
                     vaultKey = effectiveVaultKey,
-                    storageDirOverride = linkedStorageDirOrNull(),
-                    skipAutoMigrate = shouldSkipAutoMigrate(),
+                    storageDirOverride = reopenOpts.storageDirOverride,
+                    skipAutoMigrate = reopenOpts.skipAutoMigrate,
                 )
             }.onSuccess { (st, rec) ->
                 _status.value = st

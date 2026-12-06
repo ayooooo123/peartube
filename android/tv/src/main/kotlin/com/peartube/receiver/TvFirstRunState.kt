@@ -45,12 +45,14 @@ data class TvPersistedAccountChoice(
     val mode: TvAccountMode? = null,
     val accountName: String = "",
     val hasKeptGuestData: Boolean = false,
+    val hasPendingGuestImport: Boolean = false,
     val linkedStorageDir: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("mode", mode?.wireName.orEmpty())
         .put("accountName", accountName)
         .put("hasKeptGuestData", hasKeptGuestData)
+        .put("hasPendingGuestImport", hasPendingGuestImport)
         .put("linkedStorageDir", linkedStorageDir)
 
     companion object {
@@ -67,6 +69,7 @@ data class TvPersistedAccountChoice(
                 mode = settled,
                 accountName = json.optString("accountName").trim(),
                 hasKeptGuestData = json.optBoolean("hasKeptGuestData", false),
+                hasPendingGuestImport = json.optBoolean("hasPendingGuestImport", false),
                 linkedStorageDir = json.optString("linkedStorageDir").trim(),
             )
         }
@@ -203,6 +206,7 @@ data class TvFirstRunState(
     val activeStep: TvFirstRunStep? = null,
     val accountName: String = "",
     val hasKeptGuestData: Boolean = false,
+    val hasPendingGuestImport: Boolean = false,
     val linkedStorageDir: String = "",
     val resumeLinkAfterVaultUnlock: Boolean = false,
     val activeAttemptId: Long = 0L,
@@ -225,6 +229,12 @@ data class TvLinkedVerification(
     val verifiedChannelKey: String = "",
     val verifiedAccountKey: String = "",
     val failureReason: String = "",
+)
+
+data class TvNodeReopenOptions(
+    val storageDirOverride: String? = null,
+    val skipAutoMigrate: Boolean = false,
+    val deferReopen: Boolean = false,
 )
 
 object TvFirstRunLogic {
@@ -268,7 +278,7 @@ object TvFirstRunLogic {
         state: TvFirstRunState,
         hasPendingGuestData: Boolean = false,
     ): Boolean {
-        if (state.hasKeptGuestData || hasPendingGuestData) return true
+        if (state.hasKeptGuestData || state.hasPendingGuestImport || hasPendingGuestData) return true
         return when (val step = state.activeStep) {
             is TvFirstRunStep.Finishing -> true
             is TvFirstRunStep.Linked -> step.hasGuestDataToPrompt
@@ -276,6 +286,32 @@ object TvFirstRunLogic {
             else -> false
         }
     }
+
+    /**
+     * Surfaces `"Guest history on this TV" -> Add to my account` in Account whenever the user either
+     * chose "Keep separate" OR restarted the app while S5/S6 guest-data import was still pending.
+     */
+    fun shouldShowGuestImportInAccount(
+        state: TvFirstRunState,
+        guestSummary: TvGuestDataSummary,
+    ): Boolean = (state.hasKeptGuestData || state.hasPendingGuestImport) && guestSummary.hasAny
+
+    /**
+     * Defers remote-network-preference node reopens while candidate linking / S4 is active so an
+     * early `ReceiverEvent.Account` during S4 verification cannot replace the active store before
+     * S4 commits and pins `linkedStorageDir`.
+     */
+    fun shouldDeferRemoteNetworkReopen(state: TvFirstRunState): Boolean =
+        state.accountMode == TvAccountMode.Linking || state.activeStep is TvFirstRunStep.Finishing
+
+    fun resolveNodeReopenOptions(
+        state: TvFirstRunState,
+        hasPendingGuestData: Boolean = false,
+    ): TvNodeReopenOptions = TvNodeReopenOptions(
+        storageDirOverride = state.linkedStorageDir.takeIf { it.isNotBlank() },
+        skipAutoMigrate = shouldSkipAutoMigrate(state, hasPendingGuestData = hasPendingGuestData),
+        deferReopen = shouldDeferRemoteNetworkReopen(state),
+    )
 
     fun initialState(
         persisted: TvPersistedAccountChoice,
@@ -295,6 +331,7 @@ object TvFirstRunLogic {
             activeStep = if (mode == TvAccountMode.Unset) TvFirstRunStep.Welcome else null,
             accountName = persisted.accountName,
             hasKeptGuestData = persisted.hasKeptGuestData,
+            hasPendingGuestImport = persisted.hasPendingGuestImport,
             linkedStorageDir = persisted.linkedStorageDir,
         )
     }
@@ -335,6 +372,7 @@ object TvFirstRunLogic {
             priorModeBeforeLinking = TvAccountMode.Standalone,
             activeStep = null,
             hasKeptGuestData = false,
+            hasPendingGuestImport = false,
             linkedStorageDir = storageDir.trim().ifBlank { state.linkedStorageDir },
             resumeLinkAfterVaultUnlock = false,
             activeAttemptId = state.activeAttemptId + 1L,
@@ -751,6 +789,7 @@ object TvFirstRunLogic {
             accountMode = TvAccountMode.Linked,
             priorModeBeforeLinking = TvAccountMode.Linked,
             accountName = cleanAccount,
+            hasPendingGuestImport = guestDataSummary.hasAny,
             linkedStorageDir = linkedStorageDir.trim().ifBlank { state.linkedStorageDir },
             activeSessionId = "",
             activeStep = TvFirstRunStep.Linked(
@@ -797,6 +836,7 @@ object TvFirstRunLogic {
             priorModeBeforeLinking = TvAccountMode.Linked,
             activeStep = null,
             hasKeptGuestData = false,
+            hasPendingGuestImport = false,
         )
 
     fun onImportGuestDataFailed(state: TvFirstRunState): TvFirstRunState {
@@ -815,6 +855,7 @@ object TvFirstRunLogic {
             priorModeBeforeLinking = TvAccountMode.Linked,
             activeStep = null,
             hasKeptGuestData = true,
+            hasPendingGuestImport = false,
         )
 
     fun formatCountdown(remainingSeconds: Int): String {
@@ -850,6 +891,15 @@ interface TvCandidateLinkingHost {
     suspend fun fetchIdentity(): IdentityInfo
     suspend fun fetchAccountSyncStatus(): AccountSyncStatus
     suspend fun fetchLibraryEntries(): List<Entry>
+    /**
+     * Durably persists the exact committed `linkedStorageDir` and any pending S6 guest-data snapshot
+     * BEFORE transitioning UI to S5 `Linked` and BEFORE writing the new `tracker` setting.
+     * Implementations MUST throw on persistence failure so S4 fails instead of advancing.
+     */
+    suspend fun persistLinkedChoice(
+        newState: TvFirstRunState,
+        guestDataSummary: TvGuestDataSummary,
+    ) {}
     suspend fun onLinkedVerified(
         verifiedChannelKey: String,
         settings: Settings,
@@ -1122,9 +1172,6 @@ class TvCandidateLinkingController(
                     throw IllegalStateException(verification.failureReason)
                 }
 
-                finishingTimeoutJob?.cancel()
-                finishingTimeoutJob = null
-
                 val finalSettings = nextSettings.copy(tracker = verification.verifiedChannelKey)
                 val accountLabel = event.inviterName.trim().ifBlank { "your phone" }
                 val selfAlias = latestIdentity.writers
@@ -1146,6 +1193,11 @@ class TvCandidateLinkingController(
                     sessionId = sessionId,
                 )
                 if (done.accountMode != TvAccountMode.Linked) return@launch
+                // Durably commit store pin + pending S6 guard BEFORE showing S5 or writing `tracker`.
+                host.persistLinkedChoice(done, summary)
+                if (!isSessionActive(attemptId, sessionId)) return@launch
+                finishingTimeoutJob?.cancel()
+                finishingTimeoutJob = null
                 stateFlow.value = done
                 host.onLinkedVerified(
                     verifiedChannelKey = verification.verifiedChannelKey,

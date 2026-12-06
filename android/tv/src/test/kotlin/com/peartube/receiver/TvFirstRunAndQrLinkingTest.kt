@@ -9,6 +9,7 @@ import com.peartube.app.Settings
 import com.peartube.app.Status
 import com.peartube.app.TrafficRoutes
 import com.peartube.shared.EngineTransport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.channels.Channel
@@ -24,6 +25,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 
 private class FirstRunFakeTransport(
@@ -149,6 +151,7 @@ class TvFirstRunAndQrLinkingTest {
                 mode = TvAccountMode.Linked,
                 accountName = "Phone",
                 hasKeptGuestData = true,
+                hasPendingGuestImport = true,
                 linkedStorageDir = "/data/tv/linked-store",
             )
             TvPersistedAccountChoice.save(dir, saved)
@@ -466,6 +469,7 @@ class TvFirstRunAndQrLinkingTest {
         val stateFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
         val reopenStarted = CompletableDeferred<Unit>()
         val reopenBlocked = CompletableDeferred<Unit>()
+        val reopenCancelled = CompletableDeferred<Boolean>()
         var pairCancelDuringTimeoutCalls = 0
         var reopenCalls = 0
         var verifiedCalls = 0
@@ -493,7 +497,12 @@ class TvFirstRunAndQrLinkingTest {
             ): Pair<Status, String?> {
                 reopenCalls++
                 if (!reopenStarted.isCompleted) reopenStarted.complete(Unit)
-                reopenBlocked.await()
+                try {
+                    reopenBlocked.await()
+                } catch (e: CancellationException) {
+                    if (!reopenCancelled.isCompleted) reopenCancelled.complete(true)
+                    throw e
+                }
                 return fakeStatus(expectedChannel) to null
             }
             override suspend fun fetchStatus() = fakeStatus(expectedChannel)
@@ -537,6 +546,7 @@ class TvFirstRunAndQrLinkingTest {
         val timedOut = withTimeout(2_000L) {
             stateFlow.first { (it.activeStep as? TvFirstRunStep.Finishing)?.failure != null }
         }
+        assertTrue(withTimeout(2_000L) { reopenCancelled.await() })
         val failure = (timedOut.activeStep as TvFirstRunStep.Finishing).failure
         assertEquals(0, pairCancelDuringTimeoutCalls)
         assertEquals("", timedOut.activeSessionId)
@@ -598,6 +608,8 @@ class TvFirstRunAndQrLinkingTest {
             File(tempRoot, "trackers/channels-v2/corestore").mkdirs()
 
             val stateFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
+            val lifecycleOrder = mutableListOf<String>()
+            var trackerWritten = false
             var persistedState: TvFirstRunState? = null
             val host = object : TvCandidateLinkingHost {
                 override fun isVaultLocked() = false
@@ -613,12 +625,37 @@ class TvFirstRunAndQrLinkingTest {
                     deviceName: String,
                     keepCurrentStorage: Boolean,
                     skipAutoMigrate: Boolean,
-                ) = fakeStatus(expectedChannel, guest = false, storageDir = committedStore.path) to "http://127.0.0.1:18500"
+                ): Pair<Status, String?> {
+                    // During S4, remote network preference reopen MUST be deferred until S4 settles.
+                    assertTrue(TvFirstRunLogic.shouldDeferRemoteNetworkReopen(stateFlow.value))
+                    assertTrue(TvFirstRunLogic.resolveNodeReopenOptions(stateFlow.value, hasPendingGuestData = true).deferReopen)
+                    return fakeStatus(expectedChannel, guest = false, storageDir = committedStore.path) to "http://127.0.0.1:18500"
+                }
                 override suspend fun fetchStatus() =
                     fakeStatus(expectedChannel, guest = false, storageDir = committedStore.path)
                 override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
                 override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
                 override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+                override suspend fun persistLinkedChoice(
+                    newState: TvFirstRunState,
+                    guestDataSummary: TvGuestDataSummary,
+                ) {
+                    // Store pin + pending S6 guard MUST be durably persisted BEFORE S5 Linked UI and BEFORE writing tracker.
+                    assertTrue(stateFlow.value.activeStep is TvFirstRunStep.Finishing)
+                    assertFalse(trackerWritten)
+                    lifecycleOrder += "persistLinkedChoice"
+                    persistedState = newState
+                    TvPersistedAccountChoice.save(
+                        castDir,
+                        TvPersistedAccountChoice(
+                            mode = newState.accountMode,
+                            accountName = newState.accountName,
+                            hasKeptGuestData = newState.hasKeptGuestData,
+                            hasPendingGuestImport = newState.hasPendingGuestImport,
+                            linkedStorageDir = newState.linkedStorageDir,
+                        ),
+                    )
+                }
                 override suspend fun onLinkedVerified(
                     verifiedChannelKey: String,
                     settings: Settings,
@@ -628,16 +665,9 @@ class TvFirstRunAndQrLinkingTest {
                     entries: List<Entry>,
                     newState: TvFirstRunState,
                 ) {
-                    persistedState = newState
-                    TvPersistedAccountChoice.save(
-                        castDir,
-                        TvPersistedAccountChoice(
-                            mode = newState.accountMode,
-                            accountName = newState.accountName,
-                            hasKeptGuestData = newState.hasKeptGuestData,
-                            linkedStorageDir = newState.linkedStorageDir,
-                        ),
-                    )
+                    assertTrue(stateFlow.value.activeStep is TvFirstRunStep.Linked)
+                    trackerWritten = true
+                    lifecycleOrder += "onLinkedVerified"
                 }
             }
 
@@ -658,8 +688,16 @@ class TvFirstRunAndQrLinkingTest {
             val linkedState = withTimeout(2_000L) {
                 stateFlow.first { it.activeStep is TvFirstRunStep.Linked }
             }
+            assertEquals(listOf("persistLinkedChoice", "onLinkedVerified"), lifecycleOrder)
             assertEquals(committedStore.path, linkedState.linkedStorageDir)
             assertEquals(committedStore.path, persistedState?.linkedStorageDir)
+            assertTrue(linkedState.hasPendingGuestImport)
+
+            // Post-S4 network reopen helper must NOT defer, MUST pass linkedStorageDir, and MUST suppress auto-migrate.
+            val postS4Reopen = TvFirstRunLogic.resolveNodeReopenOptions(linkedState, hasPendingGuestData = true)
+            assertFalse(postS4Reopen.deferReopen)
+            assertEquals(committedStore.path, postS4Reopen.storageDirOverride)
+            assertTrue(postS4Reopen.skipAutoMigrate)
 
             // Auto-migrate MUST stay suppressed during S5 (pending S6), S6 prompt, cold restart with pending guest data, and Keep separate.
             assertTrue(TvFirstRunLogic.shouldSkipAutoMigrate(linkedState, hasPendingGuestData = true))
@@ -667,10 +705,12 @@ class TvFirstRunAndQrLinkingTest {
             assertTrue(TvFirstRunLogic.shouldSkipAutoMigrate(s6Prompt, hasPendingGuestData = true))
             val keptSeparate = TvFirstRunLogic.onKeepGuestDataSeparate(s6Prompt)
             assertTrue(TvFirstRunLogic.shouldSkipAutoMigrate(keptSeparate, hasPendingGuestData = false))
+            assertTrue(TvFirstRunLogic.shouldShowGuestImportInAccount(keptSeparate, TvGuestDataSummary(watchedCount = 2)))
             val imported = TvFirstRunLogic.onImportGuestDataSucceeded(s6Prompt)
             assertFalse(TvFirstRunLogic.shouldSkipAutoMigrate(imported, hasPendingGuestData = false))
+            assertFalse(TvFirstRunLogic.shouldShowGuestImportInAccount(imported, TvGuestDataSummary(watchedCount = 2)))
 
-            // Simulate cold restart loading persisted choice while guest snapshot is still pending.
+            // Simulate cold restart while S5/S6 was still pending (before user tapped Add or Keep separate).
             val reloaded = TvPersistedAccountChoice.load(castDir)
             val coldState = TvFirstRunLogic.initialState(
                 persisted = reloaded,
@@ -680,8 +720,14 @@ class TvFirstRunAndQrLinkingTest {
             )
             assertEquals(TvAccountMode.Linked, coldState.accountMode)
             assertEquals(committedStore.path, coldState.linkedStorageDir)
-            val skipAutoMigrate = TvFirstRunLogic.shouldSkipAutoMigrate(coldState, hasPendingGuestData = true)
-            assertTrue(skipAutoMigrate)
+            assertTrue(coldState.hasPendingGuestImport)
+            assertFalse(coldState.hasKeptGuestData)
+            // Account MUST still expose "Guest history on this TV" -> Add to my account and suppress auto-migrate.
+            assertTrue(TvFirstRunLogic.shouldShowGuestImportInAccount(coldState, TvGuestDataSummary(watchedCount = 2)))
+            val coldReopen = TvFirstRunLogic.resolveNodeReopenOptions(coldState, hasPendingGuestData = false)
+            assertFalse(coldReopen.deferReopen)
+            assertEquals(committedStore.path, coldReopen.storageDirOverride)
+            assertTrue(coldReopen.skipAutoMigrate)
 
             val transport = FirstRunFakeTransport { method, _ ->
                 when (method) {
@@ -707,14 +753,76 @@ class TvFirstRunAndQrLinkingTest {
                 openAuth = true,
                 settings = Settings(tracker = expectedChannel),
                 guest = TvFirstRunLogic.shouldBootAsGuest(coldState.accountMode),
-                storageDirOverride = coldState.linkedStorageDir,
-                skipAutoMigrate = skipAutoMigrate,
+                storageDirOverride = coldReopen.storageDirOverride,
+                skipAutoMigrate = coldReopen.skipAutoMigrate,
             )
             val startCall = transport.calls.first { it.first == "start" }
             assertEquals(committedStore.path, startCall.second.getString("storageDir"))
             assertFalse(startCall.second.getBoolean("guest"))
             assertTrue(startCall.second.getBoolean("skipAutoMigrate"))
             transport.close()
+
+            // Persistence failure MUST fail S4 without ever advancing to S5 Linked or writing tracker.
+            val failFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
+            var failOnLinkedVerifiedCalls = 0
+            val failingHost = object : TvCandidateLinkingHost {
+                override fun isVaultLocked() = false
+                override fun defaultDeviceName() = "Living Room TV"
+                override fun currentSettings() = Settings()
+                override fun currentStatus() = fakeStatus("", guest = true, storageDir = committedStore.path)
+                override fun guestDataSummary() = TvGuestDataSummary(watchedCount = 2)
+                override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
+                    PairStatus(active = true, mode = "candidate", sessionId = "sess-persist-fail", qrPayload = qr, expiresAt = 999_999L)
+                override suspend fun pairCancel(reason: String) = PairStatus()
+                override suspend fun reopenLinkedNode(
+                    settings: Settings,
+                    deviceName: String,
+                    keepCurrentStorage: Boolean,
+                    skipAutoMigrate: Boolean,
+                ) = fakeStatus(expectedChannel, guest = false, storageDir = committedStore.path) to "http://127.0.0.1:18500"
+                override suspend fun fetchStatus() =
+                    fakeStatus(expectedChannel, guest = false, storageDir = committedStore.path)
+                override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
+                override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
+                override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+                override suspend fun persistLinkedChoice(
+                    newState: TvFirstRunState,
+                    guestDataSummary: TvGuestDataSummary,
+                ) {
+                    throw IOException("disk_full")
+                }
+                override suspend fun onLinkedVerified(
+                    verifiedChannelKey: String,
+                    settings: Settings,
+                    status: Status,
+                    identity: IdentityInfo,
+                    syncStatus: AccountSyncStatus,
+                    entries: List<Entry>,
+                    newState: TvFirstRunState,
+                ) {
+                    failOnLinkedVerifiedCalls++
+                }
+            }
+            val failController = TvCandidateLinkingController(this, failFlow, failingHost)
+            failController.startLinkCandidate()
+            withTimeout(2_000L) {
+                failFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
+            }
+            failController.handlePairEvent(
+                PairEvent(
+                    type = "linked",
+                    sessionId = "sess-persist-fail",
+                    channelKey = expectedChannel,
+                    accountKey = expectedAccount,
+                    reopenNeeded = true,
+                ),
+            )
+            val failedPersist = withTimeout(2_000L) {
+                failFlow.first { (it.activeStep as? TvFirstRunStep.Finishing)?.failure != null }
+            }
+            assertEquals(TvAccountMode.Linking, failedPersist.accountMode)
+            assertEquals("disk_full", (failedPersist.activeStep as TvFirstRunStep.Finishing).failure?.reason)
+            assertEquals(0, failOnLinkedVerifiedCalls)
         } finally {
             tempRoot.deleteRecursively()
         }
@@ -722,57 +830,72 @@ class TvFirstRunAndQrLinkingTest {
 
     @Test
     fun legacyNonCandidatePairStartIsCancelledAndShowsUnsupportedEngineWithoutQr(): Unit = runBlocking {
-        val stateFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Unset))
-        val cancelReasons = mutableListOf<String>()
-        val host = object : TvCandidateLinkingHost {
-            override fun isVaultLocked() = false
-            override fun defaultDeviceName() = "Living Room TV"
-            override fun currentSettings() = Settings()
-            override fun currentStatus() = fakeStatus("", guest = true)
-            override fun guestDataSummary() = TvGuestDataSummary()
-            override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) = PairStatus(
-                active = true,
-                mode = "inviter",
-                sessionId = "legacy-sess",
-                // Legacy inviter URI (missing m=c and pk)
-                qrPayload = "peartube://pair/${"A".repeat(64)}",
-                expiresAt = 999_999L,
-            )
-            override suspend fun pairCancel(reason: String): PairStatus {
-                cancelReasons += reason
-                return PairStatus()
+        // Case 1: Actual pinned Rust legacy wire shape — `uri` only, NO `mode` field, NO `qrPayload`.
+        // Case 2: Candidate-shaped `uri` with invalid `pk` (no `mode`, no `qrPayload`).
+        val payloads = listOf(
+            PairStatus.from(
+                JSONObject()
+                    .put("active", true)
+                    .put("uri", "peartube://pair/${"A".repeat(64)}")
+                    .put("code", "ABCD-1234")
+                    .put("expiresAt", 999_999L),
+            ),
+            PairStatus.from(
+                JSONObject()
+                    .put("active", true)
+                    .put("uri", "peartube://pair/${"A".repeat(64)}?m=c&pk=shortbad")
+                    .put("expiresAt", 999_999L),
+            ),
+        )
+        for (legacyStatus in payloads) {
+            assertEquals("", legacyStatus.mode)
+            assertEquals("", legacyStatus.qrPayload)
+            assertTrue(legacyStatus.uri.isNotBlank())
+            val stateFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Unset))
+            val cancelReasons = mutableListOf<String>()
+            val host = object : TvCandidateLinkingHost {
+                override fun isVaultLocked() = false
+                override fun defaultDeviceName() = "Living Room TV"
+                override fun currentSettings() = Settings()
+                override fun currentStatus() = fakeStatus("", guest = true)
+                override fun guestDataSummary() = TvGuestDataSummary()
+                override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) = legacyStatus
+                override suspend fun pairCancel(reason: String): PairStatus {
+                    cancelReasons += reason
+                    return PairStatus()
+                }
+                override suspend fun reopenLinkedNode(
+                    settings: Settings,
+                    deviceName: String,
+                    keepCurrentStorage: Boolean,
+                    skipAutoMigrate: Boolean,
+                ) = fakeStatus("a".repeat(64)) to null
+                override suspend fun fetchStatus() = fakeStatus("a".repeat(64))
+                override suspend fun fetchIdentity() = IdentityInfo(channel = "a".repeat(64))
+                override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true)
+                override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+                override suspend fun onLinkedVerified(
+                    verifiedChannelKey: String,
+                    settings: Settings,
+                    status: Status,
+                    identity: IdentityInfo,
+                    syncStatus: AccountSyncStatus,
+                    entries: List<Entry>,
+                    newState: TvFirstRunState,
+                ) {}
             }
-            override suspend fun reopenLinkedNode(
-                settings: Settings,
-                deviceName: String,
-                keepCurrentStorage: Boolean,
-                skipAutoMigrate: Boolean,
-            ) = fakeStatus("a".repeat(64)) to null
-            override suspend fun fetchStatus() = fakeStatus("a".repeat(64))
-            override suspend fun fetchIdentity() = IdentityInfo(channel = "a".repeat(64))
-            override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true)
-            override suspend fun fetchLibraryEntries() = emptyList<Entry>()
-            override suspend fun onLinkedVerified(
-                verifiedChannelKey: String,
-                settings: Settings,
-                status: Status,
-                identity: IdentityInfo,
-                syncStatus: AccountSyncStatus,
-                entries: List<Entry>,
-                newState: TvFirstRunState,
-            ) {}
-        }
 
-        val controller = TvCandidateLinkingController(this, stateFlow, host)
-        controller.startLinkCandidate()
-        val unsupported = withTimeout(2_000L) {
-            stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.UnsupportedEngine }
+            val controller = TvCandidateLinkingController(this, stateFlow, host)
+            controller.startLinkCandidate()
+            val unsupported = withTimeout(2_000L) {
+                stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.UnsupportedEngine }
+            }
+            val showQr = unsupported.activeStep as TvFirstRunStep.ShowQr
+            assertEquals(TvLinkQrSubState.UnsupportedEngine, showQr.subState)
+            assertEquals("", showQr.qrPayload)
+            assertEquals("", unsupported.activeSessionId)
+            assertTrue(cancelReasons.contains("unsupported_mode"))
         }
-        val showQr = unsupported.activeStep as TvFirstRunStep.ShowQr
-        assertEquals(TvLinkQrSubState.UnsupportedEngine, showQr.subState)
-        assertEquals("", showQr.qrPayload)
-        assertEquals("", unsupported.activeSessionId)
-        assertTrue(cancelReasons.contains("unsupported_mode"))
     }
 
     @Test

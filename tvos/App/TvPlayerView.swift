@@ -182,8 +182,9 @@ struct TvPlayerView: View {
                         if let pending = scrubPendingMs {
                             scrubPreview(targetMs: pending)
                         }
-                        scrubBar
 
+                        // The seek bar sits under the buttons: Down from a button lands on it, and Down on it
+                        // (nothing below) opens the chapter rail; Up goes back to the buttons.
                         HStack(spacing: 16) {
                             Button(controller.isPlaying ? "Pause" : "Play") {
                                 controller.togglePlayPause()
@@ -230,12 +231,8 @@ struct TvPlayerView: View {
                             }
                             .buttonStyle(TvActionPillButtonStyle(compact: true))
                         }
-                        .onMoveCommand { direction in
-                            // Design C: Down from the transport bar opens the chapter rail.
-                            guard direction == .down, hasChapters else { return }
-                            hudAutoHideTask?.cancel()
-                            showChapterRail = true
-                        }
+
+                        scrubBar
                     }
                     .padding(.horizontal, 80)
                     .padding(.bottom, 48)
@@ -624,10 +621,22 @@ struct TvPlayerView: View {
         .buttonStyle(.plain)
         .focused($focusedTarget, equals: .scrubBar)
         .onMoveCommand { direction in
+            let move: TvChapterNav.Move
             switch direction {
-            case .left: scrubPress(forward: false)
-            case .right: scrubPress(forward: true)
-            default: break
+            case .left: move = .left
+            case .right: move = .right
+            case .down: move = .down
+            default: move = .up
+            }
+            switch TvChapterNav.scrubBarAction(move, hasChapters: hasChapters) {
+            case .step(let forward):
+                scrubPress(forward: forward)
+            case .openRail:
+                cancelScrub()
+                hudAutoHideTask?.cancel()
+                showChapterRail = true
+            case .focusEngine:
+                break
             }
         }
     }

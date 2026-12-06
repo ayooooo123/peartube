@@ -783,6 +783,8 @@ private fun TvAppRoot(
         closeAction.saveWatchEntry?.let { entry ->
             model.recordWatchProgress(entry, closeAction.savePositionMs, closeAction.saveDurationMs)
         }
+        // Watched marks raised since the last timed save reach disk on close.
+        model.persistChapterFurthest()
         if (closingPlay != null) {
             model.recordRecentPlaybackProgress(
                 playback = closingPlay,

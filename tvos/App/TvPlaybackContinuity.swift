@@ -481,6 +481,20 @@ enum TvChapterNav {
         return next
     }
 
+    enum Move: Equatable { case up, down, left, right }
+    enum ScrubBarAction: Equatable { case step(forward: Bool), openRail, focusEngine }
+
+    /// A move on the focused HUD seek bar. The bar sits under the transport buttons, so Up leaves it through
+    /// the focus engine and Down, with nothing below, opens the chapter rail its hint advertises.
+    static func scrubBarAction(_ move: Move, hasChapters: Bool) -> ScrubBarAction {
+        switch move {
+        case .left: return .step(forward: false)
+        case .right: return .step(forward: true)
+        case .down: return hasChapters ? .openRail : .focusEngine
+        case .up: return .focusEngine
+        }
+    }
+
     /// A scrub press on the HUD seek bar. A single press snaps to the next or previous chapter start (the
     /// start, or 0, when there is none further back); presses in quick succession (a hold) step finely.
     static func scrubTarget(

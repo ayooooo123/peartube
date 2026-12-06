@@ -62,3 +62,74 @@ object SealedFurthest {
         return out
     }
 }
+
+/**
+ * The sealed map of one device and the raises that have not reached disk yet. [raise] is cheap and safe from any
+ * thread. [load], [flush] and [lock] touch disk through [write], so run them in order on one serial context.
+ * A failed write keeps the raises pending for the next flush; [lock] writes them before it forgets both maps.
+ */
+class SealedFurthestStore(
+    private val limit: Int = Int.MAX_VALUE,
+    private val write: (Map<String, Long>) -> Boolean,
+) {
+    private var saved: Map<String, Long>? = null
+    private var pending: Map<String, Long> = emptyMap()
+
+    /** False before the post-unlock [load] and after [lock]. */
+    val loaded: Boolean @Synchronized get() = saved != null
+
+    /** The map on disk plus the pending raises, or null when not [loaded]. */
+    @Synchronized fun current(): Map<String, Long>? = saved?.let { SealedFurthest.merge(it, pending) }
+
+    @Synchronized fun raise(key: String, ms: Long) {
+        if (key.isBlank() || ms <= 0L || ms <= (pending[key] ?: 0L) || ms <= (saved?.get(key) ?: 0L)) return
+        pending = pending + (key to ms)
+    }
+
+    /** After an unlock: [disk] is what the sealed file holds. Returns [current]. */
+    @Synchronized fun load(disk: Map<String, Long>): Map<String, Long> {
+        saved = disk
+        return SealedFurthest.merge(disk, pending)
+    }
+
+    /** True once every raise so far is on disk. False before [load] or when the write fails. */
+    fun flush(): Boolean {
+        val base: Map<String, Long>
+        val raised: Map<String, Long>
+        synchronized(this) {
+            base = saved ?: return false
+            raised = pending
+        }
+        if (raised.isEmpty()) return true
+        // A raised title moves to the end, so over the limit the title raised longest ago goes first.
+        val next = LinkedHashMap(base)
+        for ((k, v) in raised) {
+            val ms = maxOf(v, next.remove(k) ?: 0L)
+            next[k] = ms
+        }
+        while (next.size > limit) next.remove(next.keys.first())
+        if (!write(next)) return false
+        synchronized(this) {
+            if (saved != null) saved = next
+            // Keep only what was raised further while the write ran.
+            pending = pending.filter { (k, v) -> v > (raised[k] ?: 0L) }
+        }
+        return true
+    }
+
+    /** History cleared: nothing is pending and the loaded map is empty. The caller deletes the file. */
+    @Synchronized fun clear() {
+        if (saved != null) saved = emptyMap()
+        pending = emptyMap()
+    }
+
+    /** Before or at a vault lock: write what is pending, then forget both maps. */
+    fun lock(): Boolean {
+        val ok = flush()
+        synchronized(this) {
+            saved = null
+            pending = emptyMap()
+        }
+        return ok
+    }
+}

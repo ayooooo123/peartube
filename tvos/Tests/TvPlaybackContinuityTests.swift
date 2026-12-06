@@ -214,6 +214,14 @@ final class TvPlaybackContinuityTests: XCTestCase {
         XCTAssertNil(TvFallbackFrameSource().frame(for: navChapters[0], durationMs: 1_000_000), "tvOS tiles fall back")
     }
 
+    func testDownOnTheFocusedSeekBarOpensTheChapterRail() {
+        XCTAssertEqual(TvChapterNav.scrubBarAction(.down, hasChapters: true), .openRail, "the bar advertises ▼ All chapters")
+        XCTAssertEqual(TvChapterNav.scrubBarAction(.down, hasChapters: false), .focusEngine)
+        XCTAssertEqual(TvChapterNav.scrubBarAction(.up, hasChapters: true), .focusEngine, "Up reaches the transport buttons")
+        XCTAssertEqual(TvChapterNav.scrubBarAction(.left, hasChapters: true), .step(forward: false))
+        XCTAssertEqual(TvChapterNav.scrubBarAction(.right, hasChapters: false), .step(forward: true))
+    }
+
     func testFurthestPositionOnlyRises() {
         var store = TvChapterNav.recordFurthest([:], key: "a", positionMs: 50_000, now: 1)
         store = TvChapterNav.recordFurthest(store, key: "a", positionMs: 20_000, now: 2)

@@ -2661,6 +2661,7 @@ function renderPreview (url, r) {
     const source = { url, page: isPage, ...(isPage && audioOnly ? { audio: true } : {}) }
     await act($('confirmAdd'), async () => {
       await api('/v1/acquire', { body: { id, title: finalTitle, private: privOnly, source, ...(music ? { music } : {}) } })
+      if (isPage && !audioOnly) rememberEntrySource(id, url)
       p.hidden = true
       $('addInput').value = ''
       say('addMsg', 'Adding “' + finalTitle + '”.')
@@ -6134,6 +6135,7 @@ async function acquireDiscoverItem (item, audioOnly, btn) {
   try {
     await act(btn, async () => {
       const job = await api('/v1/acquire', { body: payload })
+      if (!useAudio && item.source === 'youtube') rememberEntrySource(item.acquireId, item.url)
       if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
       toast('Adding “' + item.title + '” to PearTube')
       refresh()
@@ -11187,11 +11189,111 @@ function chapterTag (title) {
 }
 // chapter-nav:end
 
-// Web chapter tiles show the fallback only (the chapter number on a tint). Storyboard frames reach the phone
-// and iOS players, which open Discover YouTube videos by URL; the web plays library entries, which carry no
-// source URL to ask for a storyboard, so web YouTube frames are out of scope here.
+// chapter-frames:begin
+// Where a library entry came from: the Discover YouTube page it was added from, kept in this browser only
+// (entry id, which is the acquire id, to the page URL). With it the player can ask the relay for the storyboard
+// of that video; entries added elsewhere or before have no source and keep the fallback tiles.
+const ENTRY_SOURCE_KEY = 'peartube-entry-source'
+const ENTRY_SOURCE_MAX = 500
+function entrySources () {
+  try {
+    const v = JSON.parse(localStorage.getItem(ENTRY_SOURCE_KEY) || '{}')
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {}
+  } catch { return {} }
+}
+function isYoutubePageUrl (url) {
+  try {
+    const u = new URL(url)
+    return u.protocol === 'https:' && ['www.youtube.com', 'youtube.com', 'm.youtube.com', 'youtu.be'].includes(u.hostname)
+  } catch { return false }
+}
+function rememberEntrySource (acquireId, url) {
+  if (typeof acquireId !== 'string' || !acquireId || !isYoutubePageUrl(url)) return
+  const all = entrySources()
+  const id = acquireId.toLowerCase()
+  delete all[id]
+  all[id] = url
+  const keys = Object.keys(all)
+  for (let i = 0; i < keys.length - ENTRY_SOURCE_MAX; i++) delete all[keys[i]]
+  try { localStorage.setItem(ENTRY_SOURCE_KEY, JSON.stringify(all)) } catch {}
+}
+function entrySourceUrl (entry) {
+  const id = entry && typeof entry.id === 'string' ? entry.id.toLowerCase() : ''
+  const url = id ? entrySources()[id] : ''
+  return isYoutubePageUrl(url) ? url : ''
+}
+// A frame a little into the chapter skips the fade at its first second.
+function chapterFrameTime (ch) { return ch.start + Math.min(5, (ch.end - ch.start) / 4) }
+// One cell of a storyboard sprite sheet: sheet path, grid cell, and the pixel crop inside the sheet.
+function storyboardFrame (sb, tSec) {
+  if (!sb || !(sb.intervalMs > 0) || !(sb.count > 0) || !(sb.cols > 0) || !(sb.rows > 0) || !Array.isArray(sb.sheets)) return null
+  const per = sb.cols * sb.rows
+  const idx = Math.min(sb.count - 1, Math.max(0, Math.floor((tSec * 1000) / sb.intervalMs)))
+  const sheet = Math.floor(idx / per)
+  if (!sb.sheets[sheet]) return null
+  const cell = idx % per
+  const col = cell % sb.cols
+  const row = Math.floor(cell / sb.cols)
+  return { url: sb.sheets[sheet], col, row, cols: sb.cols, x: col * sb.width, y: row * sb.height, w: sb.width, h: sb.height }
+}
+// After playback starts: one storyboardOnly watch call for an entry with a known source. The relay answers null
+// while a privacy mode blocks clearnet metadata; every sheet must be a relay path.
+async function loadEntryStoryboard (p, onReady) {
+  const url = entrySourceUrl(p.entry)
+  if (!url || p.storyboardAsked) return
+  p.storyboardAsked = true
+  let res = null
+  try { res = await api('/v1/discover/watch', { body: { url, storyboardOnly: true } }) } catch { return }
+  const sb = res && res.storyboard
+  if (!sb || !Array.isArray(sb.sheets) || sb.sheets.length === 0 || !sb.sheets.every(isRelayThumbPath)) return
+  p.storyboard = sb
+  onReady()
+}
+// Sheets are owner-only on the relay, so a plain img src fails behind a token: each sheet is fetched once with the
+// token and shown from a blob URL. Null until it loads (or when it fails); onReady runs once it is there.
+function chapterSheetUrl (p, path, onReady) {
+  if (!p.sheetUrls) p.sheetUrls = new Map()
+  if (p.sheetUrls.has(path)) return p.sheetUrls.get(path)
+  p.sheetUrls.set(path, null)
+  fetch(path, { headers: authHeaders() })
+    .then(res => res.status === 200 ? res.blob() : null)
+    .then(blob => {
+      if (!blob) return
+      const u = URL.createObjectURL(blob)
+      if (p.sheetsClosed) { URL.revokeObjectURL(u); return }
+      p.sheetUrls.set(path, u)
+      onReady()
+    })
+    .catch(() => {})
+  return null
+}
+function releaseChapterSheets (p) {
+  p.sheetsClosed = true
+  for (const u of p.sheetUrls ? p.sheetUrls.values() : []) if (u) URL.revokeObjectURL(u)
+}
+// The frame source for a chapter tile: storyboard sprites (Discover YouTube). A relay chapter sheet or a one-frame
+// decode answers here later. Null means the tile keeps its fallback (the chapter number on a tint).
+const chapterFrameSource = {
+  frameFor (p, ch) { return storyboardFrame(p && p.storyboard, chapterFrameTime(ch)) }
+}
+// chapter-frames:end
+function refreshChapterFrames (p) {
+  if (player !== p) return
+  p.chapterUiKey = ''
+  updateChapterUi(p, p.currentMediaTime())
+}
 function chapterFrameEl (p, ch, done) {
   const el = h('div', { class: 'p-ch-frame' }, h('span', { class: 'p-ch-num' }, String(ch.index + 1)))
+  const f = chapterFrameSource.frameFor(p, ch)
+  const src = f ? chapterSheetUrl(p, f.url, () => refreshChapterFrames(p)) : null
+  if (f) el.style.aspectRatio = f.w + ' / ' + f.h
+  if (src) {
+    // The sheet is scaled so one cell fills the tile; the layout never waits for it to load.
+    const img = h('img', { alt: '', decoding: 'async', src })
+    img.style.cssText = 'position:absolute;max-width:none;height:auto;width:' + (f.cols * 100) + '%;left:' + (-f.col * 100) + '%;top:' + (-f.row * 100) + '%'
+    img.onerror = () => img.remove()
+    el.append(img)
+  }
   el.append(h('span', { class: 'p-ch-at' }, fmtClock(ch.start)))
   if (done) el.append(h('span', { class: 'p-ch-check', 'aria-label': 'Watched' }, '✓'))
   return el
@@ -11402,6 +11504,7 @@ function closePlayer (opts = {}) {
     saveResume(p.entry, at, p.duration, Math.max(p.furthest || 0, at))
   }
   player = null
+  releaseChapterSheets(p)
   $('playerModal').classList.remove('open')
   cancelAnimationFrame(p.raf)
   clearInterval(p.creditTimer)
@@ -11995,6 +12098,8 @@ function openPlayer (entry, at = 0) {
       const mf = m.manifest
       p.manifest = mf
       p.duration = mf.duration || 0
+      // Playback has started: a chaptered entry added from Discover YouTube asks for its storyboard now.
+      if (playerChapters(p).length >= 2) loadEntryStoryboard(p, () => refreshChapterFrames(p))
       if (p.duration > 0) {
         const initClk = fmtClock(p.startAt) + ' / ' + fmtClock(p.duration)
         $('pClock').textContent = initClk

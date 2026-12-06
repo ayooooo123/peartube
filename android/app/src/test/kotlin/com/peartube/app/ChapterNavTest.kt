@@ -180,4 +180,40 @@ class ChapterNavTest {
         assertNull("another key cannot open the file", com.peartube.shared.SealedFurthest.open(sealed, other))
         assertNull("damaged bytes read as nothing", com.peartube.shared.SealedFurthest.open(sealed.copyOf(sealed.size - 1), key))
     }
+
+    @Test
+    fun aVaultLockWritesTheWatchedMarksStillQueuedAndAFailedWriteStaysQueued() {
+        val disk = mutableListOf<Map<String, Long>>()
+        var failWrites = false
+        val store = com.peartube.shared.SealedFurthestStore(limit = 2) { map ->
+            if (failWrites) false else { disk += map; true }
+        }
+        store.raise("early", 5_000L)
+        assertFalse("nothing reaches disk before the post-unlock load", store.flush())
+        assertEquals(mapOf("a" to 10_000L, "early" to 5_000L), store.load(mapOf("a" to 10_000L)))
+
+        // Cross the end of a chapter, seek back, and lock before the timed save.
+        store.raise("a", 545_000L)
+        store.raise("a", 60_000L)
+        failWrites = true
+        assertFalse("a failed write reports failure", store.flush())
+        assertTrue("nothing written yet", disk.isEmpty())
+        failWrites = false
+        assertTrue(store.lock())
+        assertEquals("the lock writes the highest queued position", mapOf("a" to 545_000L, "early" to 5_000L), disk.last())
+        assertFalse(store.loaded)
+        assertNull("the lock forgets the map", store.current())
+
+        // Unlock again: the sealed file holds the mark and nothing is left to write.
+        store.load(disk.last())
+        assertTrue(store.flush())
+        assertEquals(1, disk.size)
+        // Over the limit, the title raised longest ago goes first.
+        store.raise("b", 1_000L)
+        assertTrue(store.flush())
+        assertEquals(mapOf("a" to 545_000L, "b" to 1_000L), disk.last())
+
+        store.clear()
+        assertEquals(emptyMap<String, Long>(), store.current())
+    }
 }

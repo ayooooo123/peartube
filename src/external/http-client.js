@@ -172,7 +172,13 @@ export function httpFetch(url, opts = {}) {
     redirects = 0,
     allowPrivate = privateUrlsAllowed(),
     binary = false,
-    agent = false
+    agent = false,
+    // Optional policy check before every follow-up dispatch: each redirect hop and the stale
+    // socket retry (e.g. a privacy switch that turned on mid-request). Returning false fails
+    // the request instead of sending again.
+    allowHop = null,
+    // One deadline for the whole redirect chain; each hop gets only the time left.
+    deadlineAt = Date.now() + timeoutMs
   } = opts
 
   return new Promise((resolve, reject) => {
@@ -187,7 +193,6 @@ export function httpFetch(url, opts = {}) {
     const baseHeaders = { 'user-agent': DEFAULT_UA, accept: '*/*', ...headers }
     const { payload, headers: reqHeaders } = encodeRequestBody(body, baseHeaders)
     const fn = u.protocol === 'https:' ? httpsRequest : httpRequest
-    const startedAt = Date.now()
     let settled = false
     let gotResponse = false
     let timedOut = false
@@ -208,6 +213,10 @@ export function httpFetch(url, opts = {}) {
         if (REDIRECT_CODES.has(code) && res.headers.location && redirects < MAX_REDIRECTS) {
           res.resume?.()
           const nextUrl = new URL(res.headers.location, u)
+          if (allowHop && !allowHop(nextUrl.href)) {
+            done(Object.assign(new Error('Redirect blocked by request policy'), { status: 451 }))
+            return
+          }
           const nextHeaders = nextUrl.origin === u.origin ? headers : stripCrossOriginAuth(headers)
           const nextMethod = code === 307 || code === 308 ? method : 'GET'
           const nextBody = code === 307 || code === 308 ? body : null
@@ -219,6 +228,7 @@ export function httpFetch(url, opts = {}) {
               headers: nextHeaders,
               body: nextBody,
               redirects: redirects + 1,
+              deadlineAt,
               _staleRetry: false
             })
           )
@@ -250,12 +260,15 @@ export function httpFetch(url, opts = {}) {
         res.on('error', (err) => done(err))
       }
     )
-    const timer = setTimeout(() => {
-      timedOut = true
-      req.destroy(
-        Object.assign(new Error(`Request timed out after ${timeoutMs} ms`), { status: 504 })
-      )
-    }, timeoutMs)
+    const timer = setTimeout(
+      () => {
+        timedOut = true
+        req.destroy(
+          Object.assign(new Error(`Request timed out after ${timeoutMs} ms`), { status: 504 })
+        )
+      },
+      Math.max(0, deadlineAt - Date.now())
+    )
     timer.unref?.()
     req.on('error', (err) => {
       const upperMethod = String(method || 'GET').toUpperCase()
@@ -268,9 +281,13 @@ export function httpFetch(url, opts = {}) {
         !opts._staleRetry &&
         isStaleSocketError(err)
       if (canRetryStale) {
-        const remainingMs = timeoutMs - (Date.now() - startedAt)
-        if (remainingMs > 0) {
-          done(null, httpFetch(url, { ...opts, timeoutMs: remainingMs, _staleRetry: true }))
+        // The retry shares this request's deadline.
+        if (deadlineAt > Date.now()) {
+          if (allowHop && !allowHop(url)) {
+            done(Object.assign(new Error('Retry blocked by request policy'), { status: 451 }))
+            return
+          }
+          done(null, httpFetch(url, { ...opts, deadlineAt, _staleRetry: true }))
           return
         }
       }

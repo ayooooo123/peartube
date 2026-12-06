@@ -237,12 +237,14 @@ actor TvMediaClient {
         return await fetchCinemetaDetail(imdbId: cleanImdb, type: type)
     }
 
+    /// Relay Similar list. `provisional` is true when the engine's list is not final (film-series
+    /// lookup pending, sources degraded); nil means the relay was not reached.
     func fetchSimilarCatalog(
         relayUrl: String?,
         imdbId: String,
         type: String,
         limit: Int = 18
-    ) async -> [TvCatalogItem]? {
+    ) async -> (items: [TvCatalogItem], provisional: Bool)? {
         let cleanImdb = TvArtworkURL.extractImdbId(imdbId) ?? imdbId
         guard !cleanImdb.isEmpty, let relay = cleanBase(relayUrl) else { return nil }
         return await fetchRelaySimilar(relay: relay, imdbId: cleanImdb, type: type, limit: limit)
@@ -433,7 +435,12 @@ actor TvMediaClient {
         return rows.compactMap { parseCatalogItem($0, fallbackType: type, relayUrl: relay) }
     }
 
-    private func fetchRelaySimilar(relay: String, imdbId: String, type: String, limit: Int) async -> [TvCatalogItem]? {
+    private func fetchRelaySimilar(
+        relay: String,
+        imdbId: String,
+        type: String,
+        limit: Int
+    ) async -> (items: [TvCatalogItem], provisional: Bool)? {
         guard var comps = URLComponents(string: "\(relay)/v1/catalog/similar/\(imdbId)") else { return nil }
         var items = [URLQueryItem(name: "type", value: type)]
         if limit > 0 { items.append(URLQueryItem(name: "limit", value: String(limit))) }
@@ -443,7 +450,8 @@ actor TvMediaClient {
               let rows = json["items"] as? [[String: Any]] else {
             return nil
         }
-        return rows.compactMap { parseCatalogItem($0, fallbackType: type, relayUrl: relay) }
+        let parsed = rows.compactMap { parseCatalogItem($0, fallbackType: type, relayUrl: relay) }
+        return (parsed, (json["provisional"] as? Bool) ?? false)
     }
 
     private func fetchRelayDetail(relay: String, imdbId: String, type: String) async -> TvCatalogDetail? {

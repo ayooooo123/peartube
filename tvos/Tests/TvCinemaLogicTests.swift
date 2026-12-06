@@ -254,6 +254,12 @@ final class TvCinemaLogicTests: XCTestCase {
         XCTAssertEqual(merged.count, Set(merged.map(TvShelfLogic.normalizedKey)).count)
     }
 
+    func testTvSimilarListsArePinnedOnlyAfterAFinalEngineAnswer() {
+        XCTAssertFalse(TvSimilarTitlesLogic.canPinSimilar(engineProvisional: true))
+        XCTAssertFalse(TvSimilarTitlesLogic.canPinSimilar(engineProvisional: nil))
+        XCTAssertTrue(TvSimilarTitlesLogic.canPinSimilar(engineProvisional: false))
+    }
+
     func testTvSimilarTitlesQuerySpecsAndRanking() {
         XCTAssertEqual(TvSimilarTitlesLogic.canonicalGenre(for: "Science Fiction"), "Sci-Fi")
         XCTAssertEqual(TvSimilarTitlesLogic.canonicalGenre(for: "Romance"), "Romance")

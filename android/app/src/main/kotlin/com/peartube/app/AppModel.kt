@@ -1175,6 +1175,9 @@ class AppModel(private val app: Application) {
     }
     val searchAutoFocus = MutableStateFlow(false)
     val notice = MutableStateFlow<String?>(null)
+
+    fun dismissNotice(expected: String? = null): Boolean =
+        dismissNoticeState(notice, expected)
     val streamingSaveJobs = MutableStateFlow<Map<String, String>>(emptyMap())
     val streamingSubmittingKeys = MutableStateFlow<Set<String>>(emptySet())
     val streamingSavedKeys = MutableStateFlow<Set<String>>(emptySet())
@@ -6656,12 +6659,6 @@ class AppModel(private val app: Application) {
                         promptedForCurrentLock = false
                         updateVaultStatus(unlocked.status)
                         vaultError.value = null
-                        val count = unlocked.pending.size
-                        notice.value = if (count > 0) {
-                            "Vault unlocked ($count queued update${if (count == 1) "" else "s"} synced)"
-                        } else {
-                            "Vault unlocked"
-                        }
                         // Unblock the UI immediately; refresh catalog and account sync in the background.
                         vaultBusy.value = false
                         scope.launch {
@@ -9859,15 +9856,21 @@ class AppModel(private val app: Application) {
             }
         }
         return try {
+            // null: engine not reached; then the fallback list must not be pinned either.
+            var engineProvisional: Boolean? = null
             if (normImdb.isNotEmpty()) {
-                val engineItems = loopbackApi.getSimilarCatalog(
+                val engine = loopbackApi.getSimilarCatalog(
                     imdbId = normImdb,
                     type = normType,
                     limit = 18,
-                ).getOrNull()?.items.orEmpty()
+                ).getOrNull()
+                engineProvisional = engine?.provisional
+                val engineItems = engine?.items.orEmpty()
                 if (engineItems.isNotEmpty()) {
-                    synchronized(similarCacheLock) {
-                        similarTitlesCache[cacheKey] = SimilarCacheEntry(genreKey = genreKey, items = engineItems)
+                    if (SimilarTitlesLogic.canPinSimilar(hasImdb = true, engineProvisional = engineProvisional)) {
+                        synchronized(similarCacheLock) {
+                            similarTitlesCache[cacheKey] = SimilarCacheEntry(genreKey = genreKey, items = engineItems)
+                        }
                     }
                     return engineItems
                 }
@@ -9904,7 +9907,9 @@ class AppModel(private val app: Application) {
                     sessionSeed = catalogSessionSeed,
                 )
             }
-            if (ranked.isNotEmpty()) {
+            if (ranked.isNotEmpty() &&
+                SimilarTitlesLogic.canPinSimilar(hasImdb = normImdb.isNotEmpty(), engineProvisional = engineProvisional)
+            ) {
                 synchronized(similarCacheLock) {
                     similarTitlesCache[cacheKey] = SimilarCacheEntry(genreKey = genreKey, items = ranked)
                 }

@@ -3522,12 +3522,19 @@ async function loadSimilarTitles (target) {
   const imdb = normCatalogId(target)
   const cacheKey = mt + ':' + (imdb || String((target && target.title) || '').trim().toLowerCase())
   if (similarTitlesCache.has(cacheKey)) return similarTitlesCache.get(cacheKey)
+  // Pin a list only when the engine gave a final answer. A provisional engine list (series
+  // lookup still pending, sources degraded) or a fallback built after a relay failure is shown
+  // but not kept, so the next open asks the engine again.
+  let final = !imdb
   if (imdb) {
     const simRes = await api('/v1/catalog/similar/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(mt) + '&limit=18').catch(() => null)
     const simItems = simRes && Array.isArray(simRes.items) ? simRes.items : []
+    final = Boolean(simRes) && !simRes.provisional
     if (simItems.length) {
-      if (similarTitlesCache.size > 48) similarTitlesCache.clear()
-      similarTitlesCache.set(cacheKey, simItems)
+      if (final) {
+        if (similarTitlesCache.size > 48) similarTitlesCache.clear()
+        similarTitlesCache.set(cacheKey, simItems)
+      }
       return simItems
     }
   }
@@ -3541,8 +3548,11 @@ async function loadSimilarTitles (target) {
     for (const item of list) flat.push(item)
   }
   const ranked = rankSimilarTitles(target, flat, 18)
-  if (similarTitlesCache.size > 48) similarTitlesCache.clear()
-  similarTitlesCache.set(cacheKey, ranked)
+  // An empty list usually means the genre rows failed too: never pin it.
+  if (final && ranked.length) {
+    if (similarTitlesCache.size > 48) similarTitlesCache.clear()
+    similarTitlesCache.set(cacheKey, ranked)
+  }
   return ranked
 }
 function renderSimilarSection (items, mediaType, headingTag) {
@@ -3576,12 +3586,13 @@ function paintCinemaStage (box, item, libTile, albumsCount) {
   const imdb = normCatalogId(item)
   const title = item.title || (libTile && libTile.title) || 'PearTube'
   const bg = imdb
-    ? h('img', { class: 'cinema-stage-bg', src: '/v1/backdrop/' + encodeURIComponent(imdb), alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } })
+    ? h('img', { class: 'cinema-stage-bg', src: '/v1/backdrop/' + encodeURIComponent(imdb) + '?optional=1', alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } })
     : null
   const logoEl = imdb
     ? h('img', {
       class: 'cinema-stage-logo',
-      src: '/v1/logo/' + encodeURIComponent(imdb),
+      // Art is optional: optional=1 answers a missing logo with 204, not a 404 that the console reports.
+      src: '/v1/logo/' + encodeURIComponent(imdb) + '?optional=1',
       alt: title,
       onerror: ev => { ev.currentTarget.replaceWith(h('h2', { class: 'cinema-stage-title' }, title)) }
     })
@@ -3602,8 +3613,8 @@ function paintCinemaStage (box, item, libTile, albumsCount) {
   if (albumsCount > 0) acts.push(h('a', { class: 'btn', href: '#listen' }, 'Listen (' + albumsCount + ')'))
   box.hidden = false
   box.className = 'cinema-stage'
-  box.replaceChildren(
-    bg,
+  // replaceChildren prints a null argument as the text "null"; a title with no IMDb id has no backdrop.
+  box.replaceChildren(...(bg ? [bg] : []),
     h('div', { class: 'cinema-stage-body' },
       logoEl,
       facts ? h('div', { class: 'cinema-stage-facts' }, facts) : null,
@@ -3681,7 +3692,7 @@ async function openCatalogTitleSheet (item, opener) {
   let resolved = item
   if (imdb) {
     try {
-      const det = await api('/v1/catalog/title/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(item.type || 'movie'))
+      const det = await api('/v1/catalog/title/' + encodeURIComponent(imdb) + '?optional=1&type=' + encodeURIComponent(item.type || 'movie'))
       if (det && dlg.open && seq === catSheetSeq) {
         resolved = { ...item, ...det }
         paint(resolved)
@@ -8188,7 +8199,7 @@ function renderTitlePage (box, t) {
     ;(async () => {
       let target = baseTarget
       if (t.imdb) {
-        const det = await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?type=' + encodeURIComponent(mediaType)).catch(() => null)
+        const det = await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?optional=1&type=' + encodeURIComponent(mediaType)).catch(() => null)
         if (det) target = { ...baseTarget, ...det, type: mediaType }
       }
       const sim = await loadSimilarTitles(target).catch(() => [])
@@ -10463,7 +10474,7 @@ async function searchExternalCatalog (words) {
     const [m, s, detail] = await Promise.all([
       api('/v1/catalog/browse?type=movie&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
       api('/v1/catalog/browse?type=series&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
-      parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId)).catch(() => null) : Promise.resolve(null)
+      parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId) + '?optional=1').catch(() => null) : Promise.resolve(null)
     ])
     const items = [...(m.items || []).slice(0, 6), ...(s.items || []).slice(0, 6)]
     if (detail && detail.imdbId && !items.some(i => i.imdbId === detail.imdbId)) {

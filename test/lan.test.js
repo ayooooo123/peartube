@@ -254,7 +254,13 @@ test('a peer whose topics change back stays visible on the network', async () =>
 // Roaming off Wi-Fi onto cellular must never strand a peer that Hyperswarm saw while LAN was up,
 // live `setAllowedPeers` updates must unban newly admitted keys and sever revoked ones, and `suspend`/`resume`
 // must park and wake both Hyperswarm and Corestore cleanly.
-test('roaming from LAN to public DHT, live setAllowedPeers unban, and node suspend/resume recover cleanly', async t => {
+// QUARANTINED (flaky). File: test/lan.test.js. Rate: 6 of 76 main CI runs (regression review, 2026-12-05); it is in
+// 5 of the last 100 failed CI runs. Reason: after setAllowedPeers re-admits b, the two peers sometimes do not reconnect
+// within 20 s ('newly allowlisted peer unbanned and reconnected', 4 of 5), once 'resumed node synced new entry'.
+// Cause not found yet; Hyperswarm retry backoff on b after a's firewall refused its knock is the first suspect.
+// Run on demand: npm run test:quarantine (or the Quarantined tests workflow).
+// Tracking and exit criteria: https://github.com/ayooooo123/peartube/issues/737
+test('roaming from LAN to public DHT, live setAllowedPeers unban, and node suspend/resume recover cleanly', { skip: process.env.PEARTUBE_QUARANTINE !== '1' && 'quarantined: flaky, see the note above the test' }, async t => {
   const testnet = await createTestnet(3)
   const bus = mdnsBus()
   const mkTmp = () => mkdtempSync(join(tmpdir(), 'peartube-lan-roam-'))

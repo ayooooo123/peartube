@@ -1553,16 +1553,19 @@ struct CatalogBrowseResult: Decodable, Hashable {
     var source: String
     var note: String?
     var error: String?
+    /// Similar engine only: the list is not final (series lookup pending, sources degraded).
+    var provisional: Bool
 
     enum CodingKeys: String, CodingKey {
-        case items, source, note, error
+        case items, source, note, error, provisional
     }
 
-    init(items: [CatalogItem] = [], source: String = "", note: String? = nil, error: String? = nil) {
+    init(items: [CatalogItem] = [], source: String = "", note: String? = nil, error: String? = nil, provisional: Bool = false) {
         self.items = items
         self.source = source
         self.note = note
         self.error = error
+        self.provisional = provisional
     }
 
     init(from decoder: Decoder) throws {
@@ -1571,6 +1574,7 @@ struct CatalogBrowseResult: Decodable, Hashable {
         self.source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? ""
         self.note = try? c.decodeIfPresent(String.self, forKey: .note)
         self.error = try? c.decodeIfPresent(String.self, forKey: .error)
+        self.provisional = (try? c.decodeIfPresent(Bool.self, forKey: .provisional)) ?? false
     }
 }
 

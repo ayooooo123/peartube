@@ -1011,12 +1011,17 @@ final class TvAppModel: ObservableObject {
 
         activeSimilarTask = Task { [weak self, client] in
             guard let self else { return }
-            if let engineItems = await client.fetchSimilarCatalog(relayUrl: relay, imdbId: imdbId, type: normType, limit: 18),
-               !engineItems.isEmpty {
+            let engine = await client.fetchSimilarCatalog(relayUrl: relay, imdbId: imdbId, type: normType, limit: 18)
+            // Keep a list only after a final engine answer; a provisional list or a fallback built
+            // after a relay failure is shown but asked for again on the next open.
+            let pin = TvSimilarTitlesLogic.canPinSimilar(engineProvisional: engine?.provisional)
+            if let engineItems = engine?.items, !engineItems.isEmpty {
                 guard !Task.isCancelled,
                       self.activeDetailRouteKey == routeKey,
                       self.isCurrentDetailRoute(key: routeKey) else { return }
-                self.storeSimilarInCache(engineItems, forKey: routeKey)
+                if pin {
+                    self.storeSimilarInCache(engineItems, forKey: routeKey)
+                }
                 self.similarItems = engineItems
                 self.similarLoading = false
                 return
@@ -1054,7 +1059,7 @@ final class TvAppModel: ObservableObject {
                 sessionSeed: seed,
                 limit: 18
             )
-            if !ranked.isEmpty {
+            if !ranked.isEmpty && pin {
                 self.storeSimilarInCache(ranked, forKey: routeKey)
             }
             self.similarItems = ranked

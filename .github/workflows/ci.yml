@@ -82,6 +82,8 @@ jobs:
       - run: npm run lint
       # The generated wire codecs and design tokens must stay in sync with spec/ and design/.
       - run: npm run schema && test -z "$(git status --porcelain spec/)"
+      # The local IPC codecs, their Swift packages and the hex vectors that Rust and Kotlin test against.
+      - run: npm run schema:ipc && test -z "$(git status --porcelain spec/ ios/Packages/PearTubeIPC/)"
       - run: npm run tokens:check
 
   # The browsing design of the relay page (the "one library" test in test/ui.e2e.js): every room and page at
@@ -103,7 +105,9 @@ jobs:
       - run: node --test --test-name-pattern='one library' test/ui.e2e.js
         env:
           PUPPETEER_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
+      # The test closes every handle itself; a hang is a bug, so it fails the step in minutes, not at the job timeout.
       - run: node test/ui-craft.e2e.js
+        timeout-minutes: 5
         env:
           PUPPETEER_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
       - uses: actions/upload-artifact@v4

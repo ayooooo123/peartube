@@ -1,0 +1,116 @@
+name: Compile gates
+
+# Each app surface must still compile on every PR: the iPhone app (unsigned, simulator), the tvOS app, the macOS
+# desktop app and receiver (JS engine, as native.lock pins), and the Android app's Kotlin unit tests.
+# No path filters: a required check must report on every PR. The repo is public, so macOS runners cost nothing.
+# Cargo runs here, on CI runners, only where no prebuilt artifact exists (ios/native, desktop); none runs for tvOS or
+# the Kotlin tests.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compile-gates-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  # ios/prepare.mjs, run by the target's pre-build script, builds bare-kit (once per cache key), packs the worklet
+  # and builds the Rust player (ios/native) for the simulator.
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+      - run: npm ci
+      - run: npm install --global cmake-runtime@4.3.1 ninja-runtime@1.13.2
+      - run: rustup target add aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ios/native -> ../build/cargo
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/peartube
+          key: bare-kit-ios-sim-${{ hashFiles('worklet/bare-kit.sh', 'worklet/patches/*') }}
+      # XcodeGen writes the Info.plist files that the project reads from ios/build (gitignored).
+      - run: brew install xcodegen
+      - run: node ios/project.mjs
+      # prepare.mjs builds ios/native for aarch64-apple-ios-sim only, so link arm64 only (the generic simulator
+      # destination also asks for x86_64).
+      - name: Build PearTube for the iOS simulator, unsigned
+        run: >-
+          xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug
+          -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
+          ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+
+  # Pure SwiftUI: no bare-kit, no Rust.
+  tvos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # XcodeGen writes tvos/build/Info.plist (gitignored), which the project reads.
+      - run: brew install xcodegen
+      - run: node tvos/project.mjs
+      - name: Build PearTubeTV for the tvOS simulator, unsigned
+        run: >-
+          xcodebuild -project tvos/PearTubeTV.xcodeproj -scheme PearTubeTV -configuration Debug
+          -destination 'generic/platform=tvOS Simulator' -derivedDataPath tvos/build/derived
+          CODE_SIGNING_ALLOWED=NO build
+
+  # The same bundle steps as release.yml's macos job, for the JS engine, without the zip.
+  desktop:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - run: npm ci
+      - run: npm install --global cmake-runtime@4.3.1 ninja-runtime@1.13.2
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/peartube
+          key: bare-kit-darwin-${{ hashFiles('worklet/bare-kit.sh', 'worklet/patches/*') }}
+      - run: sh worklet/bare-kit.sh darwin
+      - run: sh desktop/bundle.sh --engine js
+      - run: sh desktop/bundle.sh --receiver --engine js
+
+  # Every Kotlin unit test of the phone app. Gradle's task graph for :app:testDebugUnitTest has no cargo, NDK or
+  # worklet task, so this job needs neither Rust nor bare-kit.
+  android-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 17
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-unit-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+      - name: Kotlin unit tests
+        working-directory: android
+        run: ./gradlew --console=plain :app:testDebugUnitTest
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: android-unit-test-report
+          path: android/app/build/reports/tests/testDebugUnitTest

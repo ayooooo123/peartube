@@ -1697,6 +1697,7 @@ class TvModel(
 
     private val _activePlayback = MutableStateFlow<TvActivePlayback?>(null)
     val activePlayback: StateFlow<TvActivePlayback?> = _activePlayback.asStateFlow()
+    internal val playbackPauseState = TvPlaybackPauseState()
 
     private val _playbackRecovery = MutableStateFlow(TvPlaybackRecoveryState())
     val playbackRecovery: StateFlow<TvPlaybackRecoveryState> = _playbackRecovery.asStateFlow()
@@ -4250,6 +4251,7 @@ class TvModel(
         seriesQueuePopulateJob = null
         localRetryAttempt = 0
         _activePlayback.value = null
+        playbackPauseState.clearAll()
         if (_videoQueue.value.isActive) {
             prewarmJob?.cancel()
             prewarmJob = null

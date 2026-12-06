@@ -34,6 +34,39 @@ internal object RealTvNativePlayerOps : TvNativePlayerOps {
 }
 
 /**
+ * Process-scoped holder for the active playback session's user-pause state.
+ * Lives in memory on [TvModel] so it survives Activity recreation within the same process,
+ * clears when the session ends or another session opens, and is never persisted across
+ * process death.
+ */
+internal class TvPlaybackPauseState {
+    @Volatile
+    private var pausedSessionId: Long? = null
+
+    fun isPaused(sessionId: Long?): Boolean =
+        sessionId != null && pausedSessionId == sessionId
+
+    fun setPaused(sessionId: Long?, paused: Boolean) {
+        if (sessionId == null) return
+        if (paused) {
+            pausedSessionId = sessionId
+        } else if (pausedSessionId == sessionId) {
+            pausedSessionId = null
+        }
+    }
+
+    fun clearSession(sessionId: Long?) {
+        if (sessionId != null && pausedSessionId == sessionId) {
+            pausedSessionId = null
+        }
+    }
+
+    fun clearAll() {
+        pausedSessionId = null
+    }
+}
+
+/**
  * Main-thread coordinator between TV Activity lifecycle (`onStart`/`onStop`/`onDestroy`),
  * user pause/play controls, and `NativePlayer.suspend`/`resume`/`resumePaused`.
  *
@@ -41,13 +74,18 @@ internal object RealTvNativePlayerOps : TvNativePlayerOps {
  * suspended handle simply drops its scope without restarting audio/decoders against a
  * dying surface. Returning to a foreground paused stream calls `resumePaused` so surfaces
  * and seeking recover cleanly without unpausing playback. `userPaused` lives strictly on
- * the live in-process session and is never persisted across process death, so a stale
- * pause can never survive into a fresh process or new stream.
+ * the live in-process session ([TvPlaybackPauseState]) so Activity recreation in the same
+ * process reopens the same session paused, while process death or a new session always
+ * starts fresh and never inherits a stale pause.
  */
 internal class TvPlayerLifecycle(
     private val ops: TvNativePlayerOps = RealTvNativePlayerOps,
+    private val sessionPause: TvPlaybackPauseState = TvPlaybackPauseState(),
 ) {
     var activeHandle: Long = 0L
+        private set
+
+    var activeSessionId: Long? = null
         private set
 
     var userPaused: Boolean = false
@@ -62,15 +100,26 @@ internal class TvPlayerLifecycle(
     val isPlaybackPausedForStallCheck: Boolean
         get() = userPaused || suspendedByStop || activityStopped
 
-    fun onStreamOpened(handle: Long) {
+    fun onStreamOpened(handle: Long, sessionId: Long? = null) {
         activeHandle = handle
-        userPaused = false
         suspendedByStop = false
-        if (handle == 0L) return
+        if (handle == 0L) {
+            activeSessionId = null
+            userPaused = false
+            return
+        }
+        activeSessionId = sessionId
+        val reopenPaused = sessionPause.isPaused(sessionId)
+        if (!reopenPaused) {
+            sessionPause.clearAll()
+        }
+        userPaused = reopenPaused
         if (activityStopped) {
             ops.pause(handle)
             ops.suspend(handle)
             suspendedByStop = true
+        } else if (userPaused) {
+            ops.pause(handle)
         }
     }
 
@@ -78,6 +127,7 @@ internal class TvPlayerLifecycle(
         val h = activeHandle
         if (h == 0L) return
         userPaused = true
+        sessionPause.setPaused(activeSessionId, true)
         ops.pause(h)
     }
 
@@ -85,6 +135,7 @@ internal class TvPlayerLifecycle(
         val h = activeHandle
         if (h == 0L) return
         userPaused = false
+        sessionPause.setPaused(activeSessionId, false)
         if (activityStopped) {
             // Stay suspended until onActivityStart() brings the Activity and surface back.
             return
@@ -120,19 +171,27 @@ internal class TvPlayerLifecycle(
 
     /**
      * Clears active handle tracking before `NativePlayer.close` drops the handle and its
-     * native suspend scope.
+     * native suspend scope. Pass [clearSessionPause] = false when closing the view for
+     * Activity recreation while the model's playback session stays active.
      */
-    fun onStreamClosing() {
+    fun onStreamClosing(clearSessionPause: Boolean = true) {
+        if (clearSessionPause) {
+            sessionPause.clearSession(activeSessionId)
+        }
         activeHandle = 0L
+        activeSessionId = null
         userPaused = false
         suspendedByStop = false
     }
 
     /**
-     * Clears tracking during `onDestroy` before `PlayerHost.destroy` and Compose dispose run.
+     * Clears Activity-scoped handle tracking during `onDestroy` before `PlayerHost.destroy`
+     * and Compose dispose run, while keeping the retained in-process session pause intact
+     * so a recreated Activity reopens the same session paused.
      */
     fun onActivityDestroy() {
         activeHandle = 0L
+        activeSessionId = null
         userPaused = false
         suspendedByStop = false
     }

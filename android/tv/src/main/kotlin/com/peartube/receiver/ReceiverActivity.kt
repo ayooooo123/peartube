@@ -108,7 +108,9 @@ import kotlin.math.roundToInt
 
 class ReceiverActivity : ComponentActivity() {
     private lateinit var player: PlayerHost
-    internal val playerLifecycle = TvPlayerLifecycle()
+    internal val playerLifecycle by lazy {
+        TvPlayerLifecycle(sessionPause = (application as ReceiverApp).model.playbackPauseState)
+    }
     internal val activePlayerHandle: Long
         get() = playerLifecycle.activeHandle
     internal val userPaused: Boolean
@@ -721,9 +723,14 @@ private fun TvAppRoot(
                 }
             }
         }
+        val preserveSessionPause = !clearModelPlayback &&
+            model.activePlayback.value?.sessionId != null &&
+            model.activePlayback.value?.sessionId == closingPlay?.sessionId
         handle = 0L
         loadedPlayback = null
-        (activity as? ReceiverActivity)?.playerLifecycle?.onStreamClosing()
+        (activity as? ReceiverActivity)?.playerLifecycle?.onStreamClosing(
+            clearSessionPause = !preserveSessionPause,
+        )
         overlaySheet = null
         upNextCountdown = null
         pendingSeekMs = null
@@ -885,7 +892,13 @@ private fun TvAppRoot(
         if (opened != 0L) {
             loadedPlayback = play
             handle = opened
-            (activity as? ReceiverActivity)?.playerLifecycle?.onStreamOpened(opened)
+            val lifecycle = (activity as? ReceiverActivity)?.playerLifecycle
+            lifecycle?.onStreamOpened(opened, play.sessionId)
+            if (lifecycle?.userPaused == true) {
+                val pausedState = state.copy(playing = false)
+                state = pausedState
+                model.updateRemoteVideoSnapshot(play, pausedState)
+            }
             runCatching { worker.setPlayerActive(true) }
         } else {
             loadedPlayback = null

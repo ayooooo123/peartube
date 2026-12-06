@@ -136,18 +136,13 @@ export function reconcileSyncImport(state, remote, parseConfig) {
     void err
     return null
   }
-  const remoteClearDebrid = remote.debridCleared === true || remote.clearDebrid === true
-  const remoteClearIndexers = remote.indexersCleared === true || remote.clearIndexers === true
   const canClear = remoteAt > 0 && remoteAt > localAt
-  if (!canClear && (remoteClearDebrid || remoteClearIndexers) && !hasProviderData(next)) {
-    return null
-  }
   const debrid = reconcileSyncedList(state.debrid, state.debridCleared, next.debrid, {
-    remoteClear: remoteClearDebrid,
+    remoteClear: remote.debridCleared === true || remote.clearDebrid === true,
     canClear
   })
   const indexers = reconcileSyncedList(state.indexers, state.indexersCleared, next.indexers, {
-    remoteClear: remoteClearIndexers,
+    remoteClear: remote.indexersCleared === true || remote.clearIndexers === true,
     canClear
   })
   next.debrid = debrid.list
@@ -155,5 +150,6 @@ export function reconcileSyncImport(state, remote, parseConfig) {
   next.indexers = indexers.list
   next.indexersCleared = indexers.cleared
   next.updatedAt = remoteAt > 0 ? remoteAt : localAt
+  if (JSON.stringify(next) === JSON.stringify(state)) return null
   return next
 }

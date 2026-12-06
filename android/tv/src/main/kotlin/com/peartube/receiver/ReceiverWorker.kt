@@ -240,7 +240,6 @@ class ReceiverWorkletSession(
                 bridge.call("init", params)
                 initSent = true
             }
-            activePeerDir = candidate
         } catch (err: CancellationException) {
             throw err
         } catch (err: Exception) {
@@ -266,7 +265,7 @@ class ReceiverWorkletSession(
         val chosenPeer = pickPeerDir().path
         val existing = _info.value
         if (existing != null && (accountModeActive || isStreaming || !forceRefreshStorage || chosenPeer == activePeerDir)) {
-            if (accountModeActive && forceRefreshStorage && chosenPeer != activePeerDir && chosenPeer != castDir) {
+            if (accountModeActive && forceRefreshStorage && chosenPeer != castDir) {
                 syncStoragePathsLocked(chosenPeer)
             }
             return@withLock existing

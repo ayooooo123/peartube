@@ -457,6 +457,35 @@ test('importFromSync rejects missing or zero updatedAt clears while keeping non-
   assert.equal(populated.get().debridCleared, false)
   assert.equal(populated.get().indexers[0].apiKey, 'ix-keep-me')
   assert.equal(populated.get().indexersCleared, false)
+  assert.equal(populated.get().updatedAt, 1_000)
+
+  // Mixed timestamp-less payload: ignore ONLY the unauthorized clear while reconciling unrelated settings.
+  assert.equal(
+    populated.importFromSync({
+      allowExternalOverClearnet: true,
+      debrid: [],
+      debridCleared: true,
+      updatedAt: 0
+    }),
+    true
+  )
+  assert.equal(populated.get().allowExternalOverClearnet, true)
+  assert.equal(populated.get().debrid[0].apiKey, 'tb-keep-me')
+  assert.equal(populated.get().debridCleared, false)
+  assert.equal(populated.get().indexers[0].apiKey, 'ix-keep-me')
+  assert.equal(populated.get().indexersCleared, false)
+  assert.equal(populated.get().updatedAt, 1_000)
+
+  // Re-importing the exact same mixed payload is a no-op and returns false.
+  assert.equal(
+    populated.importFromSync({
+      allowExternalOverClearnet: true,
+      debrid: [],
+      debridCleared: true,
+      updatedAt: 0
+    }),
+    false
+  )
 
   // Missing or zero updatedAt MUST NOT persist clear markers on an empty store.
   const empty = createExternalStore(dirEmpty)

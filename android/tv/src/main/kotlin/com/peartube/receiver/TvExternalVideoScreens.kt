@@ -732,6 +732,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                 }
 
                                 // Action buttons: Watch Now, Save to PearTube, Save Audio
+                                val isGuest = model.firstRunState.collectAsState().value.accountMode.isGuestLike
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -747,36 +748,41 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                             model.playExternalVideoStream(data, qualityId = activeQualityId)
                                         },
                                     )
-                                    if (isInLibrary) {
-                                        TvBadge(
-                                            text = "In PearTube Library",
-                                            color = TvAccent,
-                                            background = TvAccentSoft,
-                                        )
-                                    } else {
+                                    if (!isGuest) {
+                                        if (isInLibrary) {
+                                            TvBadge(
+                                                text = "In PearTube Library",
+                                                color = TvAccent,
+                                                background = TvAccentSoft,
+                                            )
+                                        } else {
+                                            TvFocusButton(
+                                                label = if (isSaving) "Saving…" else "Save to PearTube",
+                                                busy = isSaving,
+                                                onClick = {
+                                                    model.saveExternalVideo(
+                                                        url = targetUrl,
+                                                        title = cleanTitle,
+                                                        audioOnly = false,
+                                                    )
+                                                },
+                                            )
+                                        }
                                         TvFocusButton(
-                                            label = if (isSaving) "Saving…" else "Save to PearTube",
+                                            label = "Save Audio",
                                             busy = isSaving,
                                             onClick = {
                                                 model.saveExternalVideo(
                                                     url = targetUrl,
                                                     title = cleanTitle,
-                                                    audioOnly = false,
+                                                    audioOnly = true,
                                                 )
                                             },
                                         )
                                     }
-                                    TvFocusButton(
-                                        label = "Save Audio",
-                                        busy = isSaving,
-                                        onClick = {
-                                            model.saveExternalVideo(
-                                                url = targetUrl,
-                                                title = cleanTitle,
-                                                audioOnly = true,
-                                            )
-                                        },
-                                    )
+                                }
+                                if (isGuest) {
+                                    TvGuestChannelGate(onLinkTv = model::startLinkCandidate)
                                 }
 
                                 // Quality selector chips

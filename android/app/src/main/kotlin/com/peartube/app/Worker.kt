@@ -30,6 +30,7 @@ class Worker(context: Context) {
         data class Vault(val status: VaultStatus) : Event
         data object Account : Event
         data class Pair(val status: PairStatus) : Event
+        data class PairUpdate(val event: PairEvent) : Event
         data class Fatal(val message: String) : Event
         data object Exited : Event
     }
@@ -207,24 +208,42 @@ class Worker(context: Context) {
     suspend fun accountDelete(key: String): JSONObject =
         (call("accountDelete", JSONObject().put("key", key)) as? JSONObject) ?: JSONObject()
 
-    suspend fun pairStart(deviceName: String = "", ttlMs: Long? = null): PairStatus {
-        val params = JSONObject()
+    suspend fun ensureVault(): JSONObject =
+        (call("ensureVault", JSONObject()) as? JSONObject) ?: JSONObject()
+
+    suspend fun pairStart(
+        deviceName: String = "",
+        ttlMs: Long? = null,
+        mode: String = "inviter",
+    ): PairStatus {
+        val params = JSONObject().put("mode", mode)
         if (deviceName.isNotBlank()) params.put("deviceName", deviceName)
         if (ttlMs != null && ttlMs > 0L) params.put("ttlMs", ttlMs)
         return PairStatus.from(call("pairStart", params) as? JSONObject)
     }
 
-    suspend fun pairCancel(): PairStatus =
-        PairStatus.from(call("pairCancel") as? JSONObject)
+    suspend fun pairCancel(reason: String = "cancelled"): PairStatus =
+        PairStatus.from(call("pairCancel", JSONObject().put("reason", reason)) as? JSONObject)
 
     suspend fun pairStatus(): PairStatus =
         PairStatus.from(call("pairStatus") as? JSONObject)
 
+    suspend fun pairAccept(
+        uri: String,
+        phoneName: String = "",
+        timeoutMs: Long? = null,
+    ): PairAcceptResult {
+        val params = JSONObject().put("uri", uri.trim())
+        if (phoneName.isNotBlank()) params.put("phoneName", phoneName)
+        if (timeoutMs != null && timeoutMs > 0L) params.put("timeoutMs", timeoutMs)
+        return PairAcceptResult.from(call("pairAccept", params) as? JSONObject)
+    }
+
     suspend fun pairApprove(requestId: String): JSONObject =
         (call("pairApprove", JSONObject().put("requestId", requestId)) as? JSONObject) ?: JSONObject()
 
-    suspend fun pairDeny(requestId: String): JSONObject =
-        (call("pairDeny", JSONObject().put("requestId", requestId)) as? JSONObject) ?: JSONObject()
+    suspend fun pairDeny(requestId: String, reason: String = "denied"): JSONObject =
+        (call("pairDeny", JSONObject().put("requestId", requestId).put("reason", reason)) as? JSONObject) ?: JSONObject()
 
     suspend fun pairJoin(uriOrCode: String, deviceName: String = "", applyNow: Boolean = true): PairJoinResult {
         val trimmed = uriOrCode.trim()
@@ -356,6 +375,9 @@ class Worker(context: Context) {
             "vault" -> _events.tryEmit(Event.Vault(VaultStatus.from(msg.optJSONObject("vault"))))
             "account" -> _events.tryEmit(Event.Account)
             "pair" -> _events.tryEmit(Event.Pair(PairStatus.from(msg.optJSONObject("pair"))))
+            "pairEvent" -> PairEvent.from(msg.optJSONObject("pairEvent"))?.let {
+                _events.tryEmit(Event.PairUpdate(it))
+            }
             "fatal" -> _events.tryEmit(Event.Fatal(msg.optString("error")))
         }
     }

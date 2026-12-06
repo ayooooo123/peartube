@@ -103,8 +103,12 @@ private val DISCOVER_GENRES = listOf(
 )
 
 @Composable
-fun TvRootScreen(model: TvModel) {
+fun TvRootScreen(
+    model: TvModel,
+    onExitApp: () -> Unit = {},
+) {
     val navState by model.navState.collectAsState()
+    val firstRunState by model.firstRunState.collectAsState()
     val info by model.worker.info.collectAsState()
     val status by model.status.collectAsState()
     val notice by model.notice.collectAsState()
@@ -195,6 +199,25 @@ fun TvRootScreen(model: TvModel) {
             }
         }
     }
+    val activeFirstRunStep = firstRunState.effectiveStep
+    if (activeFirstRunStep != null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(TvBg),
+        ) {
+            TvFirstRunHost(
+                step = activeFirstRunStep,
+                model = model,
+                onExitApp = onExitApp,
+            )
+            if (navState.overlay == TvOverlay.VaultUnlock) {
+                TvVaultUnlockOverlay(model = model)
+            }
+        }
+        return
+    }
+
     val hasAnyModal = quickMenu != null || navState.overlay != TvOverlay.None || musicExpanded
     BackHandler(enabled = hasAnyModal || navState.backStack.size > 1 || navState.activeTab != TvTab.Home || !topNavFocused) {
         when {
@@ -310,6 +333,8 @@ fun TvRootScreen(model: TvModel) {
                 downTarget = contentFocusRequester,
                 musicState = musicState,
                 onOpenMusicPlayer = model::expandMusicPlayer,
+                showLinkTv = firstRunState.accountMode == TvAccountMode.Guest,
+                onLinkTv = model::startLinkCandidate,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .onFocusChanged { topNavFocused = it.hasFocus },
@@ -377,10 +402,8 @@ fun TvRootScreen(model: TvModel) {
             TvOverlay.CastQr -> TvCastQrOverlay(model = model, onDismiss = model::dismissOverlay)
             TvOverlay.SourcesPicker -> TvSourcesPickerOverlay(model = model)
             TvOverlay.VideoQueue -> TvVideoQueueOverlay(model = model, onDismiss = model::dismissOverlay)
-            TvOverlay.PairJoin -> TvPairJoinOverlay(model = model)
             TvOverlay.PairApprove -> TvPairApproveOverlay(model = model)
             TvOverlay.VaultUnlock -> TvVaultUnlockOverlay(model = model)
-            TvOverlay.PendingMigration -> TvPendingMigrationOverlay(model = model)
         }
     }
 }
@@ -1268,6 +1291,7 @@ private fun TvLibraryScreen(
     onQuickMenu: (TvQuickActionMenu) -> Unit,
 ) {
     val catalog by model.catalog.collectAsState()
+    val firstRunState by model.firstRunState.collectAsState()
     val watchHistory by model.watchHistory.collectAsState()
     val recentlyWatched by model.recentlyWatched.collectAsState()
     val filter by model.libraryFilter.collectAsState()
@@ -1402,12 +1426,16 @@ private fun TvLibraryScreen(
                         .border(1.dp, TvLine, RoundedCornerShape(18.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("No ${filter.label.lowercase()} in your library yet", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text("Link your PearTube account or discover & save titles to watch here.", color = TvDim, fontSize = 14.sp)
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            TvFocusButton("Discover", onClick = { model.selectTab(TvTab.Discover) }, primary = true)
-                            TvFocusButton("Account & Pairing", onClick = { model.selectTab(TvTab.Account) })
+                    if (firstRunState.accountMode.isGuestLike) {
+                        TvGuestChannelGate(onLinkTv = model::startLinkCandidate)
+                    } else {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("No ${filter.label.lowercase()} in your library yet", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            Text("Link your PearTube account or discover & save titles to watch here.", color = TvDim, fontSize = 15.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                TvFocusButton("Discover", onClick = { model.selectTab(TvTab.Discover) }, primary = true)
+                                TvFocusButton("Account", onClick = { model.selectTab(TvTab.Account) })
+                            }
                         }
                     }
                 }
@@ -2535,6 +2563,8 @@ private fun TvSearchScreen(
         }
 
         val trendingNow by model.discoverItems.collectAsState()
+        val firstRunState by model.firstRunState.collectAsState()
+        val isGuest = firstRunState.accountMode.isGuestLike
         val quickQueries = remember { listOf("Sci-Fi", "Action", "Comedy", "Thriller", "Documentary", "Animation", "4K") }
         val matchingHistory = remember(searchHistory, query) {
             TvSearchHistoryLogic.matchingSuggestions(searchHistory, query, limit = 8)
@@ -2814,16 +2844,21 @@ private fun TvSearchScreen(
                     TvSectionHeader("Streams & Magnets (${catSearch.externalCandidates.size})")
                     Spacer(Modifier.height(8.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (isGuest) {
+                            TvGuestChannelGate(onLinkTv = model::startLinkCandidate)
+                        }
                         catSearch.externalCandidates.take(15).forEach { cand ->
                             val localTorrentOnly = cand.kind.equals("magnet", ignoreCase = true) && !cand.cached && tvDebridCount == 0
-                            val canSaveRelay = homeRelayConfigured && !localTorrentOnly
+                            val canSaveRelay = !isGuest && homeRelayConfigured && !localTorrentOnly
                             TvExternalCandidateRow(
                                 candidate = cand,
                                 resolving = resolvingId == cand.id,
                                 saving = savingId == cand.id,
                                 homeRelayConfigured = canSaveRelay,
                                 onPlay = { model.playExternalCandidate(cand, usePickerTarget = false) },
-                                onSaveLocal = { model.saveExternalCandidate(cand, target = "local", usePickerTarget = false) },
+                                onSaveLocal = if (isGuest) null else {
+                                    { model.saveExternalCandidate(cand, target = "local", usePickerTarget = false) }
+                                },
                                 onSaveRelay = if (canSaveRelay) {
                                     { model.saveExternalCandidate(cand, target = "relay", usePickerTarget = false) }
                                 } else null,

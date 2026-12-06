@@ -149,6 +149,7 @@ fun App(model: AppModel, player: PlayerHost) {
     val pairBusy by model.pairBusy.collectAsState()
     val showAddDevice by model.showAddDeviceSheet.collectAsState()
     val showLinkDevice by model.showLinkDeviceSheet.collectAsState()
+    val showLinkTv by model.showLinkTvSheet.collectAsState()
     val pendingMigration by model.pendingLocalMigration.collectAsState()
     val externalSearchState by model.externalSearchState.collectAsState()
     val error by model.error.collectAsState()
@@ -242,11 +243,12 @@ fun App(model: AppModel, player: PlayerHost) {
     val showCinemaDetailOverlay = cinemaDetailItem != null && screen !is Screen.Play && screen != Screen.Settings
     BackHandler(
         enabled = !videoFullscreen && !videoPip && !showMusicPlayer &&
-            (showAddDevice || showLinkDevice || externalSearchState.target != null || trackMenuTarget != null || showCinemaDetailOverlay || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || navExpanded || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
+            (showAddDevice || showLinkDevice || showLinkTv || externalSearchState.target != null || trackMenuTarget != null || showCinemaDetailOverlay || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || navExpanded || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
     ) {
         when {
             showAddDevice -> model.closeAddDeviceSheet()
             showLinkDevice -> model.closeLinkDeviceSheet()
+            showLinkTv -> model.closeLinkTvSheet()
             externalSearchState.target != null -> model.closeSourcesPicker()
             trackMenuTarget != null -> model.closeTrackMenu()
             showCinemaDetailOverlay -> model.closeCinemaDetail()
@@ -865,6 +867,12 @@ fun App(model: AppModel, player: PlayerHost) {
             LinkDeviceSheet(
                 model = model,
                 onClose = model::closeLinkDeviceSheet,
+            )
+        }
+        if (showLinkTv) {
+            LinkTvSheet(
+                model = model,
+                onClose = model::closeLinkTvSheet,
             )
         }
         val incomingRequest = pairStatus.pendingRequest

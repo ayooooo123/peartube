@@ -51,8 +51,13 @@ import com.peartube.app.AppModel
 import com.peartube.app.MainActivity
 import com.peartube.app.PairPendingRequest
 import com.peartube.app.PendingLocalMigration
+import com.peartube.app.PhoneLinkTvStep
 import com.peartube.app.findFragmentActivity
+import com.peartube.app.formatSasAccessible
+import com.peartube.app.formatSasSpaced
 import com.peartube.shared.QrCodeView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -638,8 +643,250 @@ fun LocalMigrationDialog(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LinkTvSheet(
+    model: AppModel,
+    onClose: () -> Unit,
+) {
+    val step by model.linkTvState.collectAsState()
+    val vault by model.vaultStatus.collectAsState()
+    val vaultBusy by model.vaultBusy.collectAsState()
+    val context = LocalContext.current
+    val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
+
+    LaunchedEffect(vault.locked, step) {
+        if (step is PhoneLinkTvStep.VaultLocked && !vault.locked) {
+            model.retryLinkTvScan()
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onClose,
+        containerColor = CardBg,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        when (val cur = step) {
+            PhoneLinkTvStep.Scan -> {
+                androidx.activity.compose.BackHandler { onClose() }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Link a TV",
+                                color = Ink,
+                                fontSize = 21.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "Point your camera at the QR code shown on your TV.",
+                                color = Dim,
+                                fontSize = 13.sp,
+                            )
+                        }
+                        CinemaIcon(CloseIcon, "Close", Ink, onClick = onClose)
+                    }
+                    QrScannerView(
+                        onScanned = { scanned -> model.onLinkTvQrScanned(scanned) },
+                        onClose = onClose,
+                    )
+                }
+            }
+
+            else -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .navigationBarsPadding()
+                        .padding(horizontal = 24.dp)
+                        .padding(bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Link a TV",
+                            color = Ink,
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (cur !is PhoneLinkTvStep.Linking) {
+                            CinemaIcon(CloseIcon, "Close", Ink, onClick = onClose)
+                        }
+                    }
+
+                    when (cur) {
+                        PhoneLinkTvStep.Connecting -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 24.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CircularProgressIndicator(
+                                    color = Brand,
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                                Spacer(Modifier.size(12.dp))
+                                Text("Connecting to your TV…", color = Dim, fontSize = 14.sp)
+                            }
+                        }
+
+                        is PhoneLinkTvStep.ConfirmSas -> {
+                            Text(
+                                text = "Does your TV show these numbers?",
+                                color = Ink,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (cur.tvName.isNotBlank()) {
+                                Text(
+                                    text = cur.tvName,
+                                    color = Dim,
+                                    fontSize = 13.sp,
+                                )
+                            }
+                            SasCodeBanner(code = cur.sasCode)
+                            PrimaryBrandButton(
+                                text = "Link TV",
+                                icon = CheckIcon,
+                                onClick = model::approveLinkTv,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            QuietActionButton(
+                                text = "Numbers don't match",
+                                onClick = { model.denyLinkTv(reason = "mismatch") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        is PhoneLinkTvStep.Linking -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 24.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CircularProgressIndicator(
+                                    color = Brand,
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                                Spacer(Modifier.size(12.dp))
+                                Text(
+                                    text = "Linking… keep the TV on this screen.",
+                                    color = Ink,
+                                    fontSize = 15.sp,
+                                )
+                            }
+                        }
+
+                        is PhoneLinkTvStep.Success -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(CardShape)
+                                    .background(CardElevated)
+                                    .border(1.dp, Accent.copy(alpha = 0.45f), CardShape)
+                                    .padding(18.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "Linked. Your TV is ready.",
+                                    color = Ink,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                if (cur.tvName.isNotBlank()) {
+                                    Text(
+                                        text = cur.tvName,
+                                        color = Dim,
+                                        fontSize = 13.sp,
+                                    )
+                                }
+                            }
+                            PrimaryBrandButton(
+                                text = "Done",
+                                icon = CheckIcon,
+                                onClick = onClose,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        PhoneLinkTvStep.VaultLocked -> {
+                            Text(
+                                text = "Unlock your vault to link a TV to your account.",
+                                color = Ink,
+                                fontSize = 15.sp,
+                                lineHeight = 22.sp,
+                            )
+                            PrimaryBrandButton(
+                                text = if (vaultBusy) "Unlocking…" else "Unlock Vault",
+                                icon = LockOpenIcon,
+                                enabled = !vaultBusy && activity != null,
+                                onClick = { activity?.let(model::unlockVaultWithBiometrics) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        is PhoneLinkTvStep.Error -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(CardShape)
+                                    .background(Danger.copy(alpha = 0.14f))
+                                    .border(1.dp, Danger.copy(alpha = 0.45f), CardShape)
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = cur.message,
+                                    color = Ink,
+                                    fontSize = 14.sp,
+                                    lineHeight = 20.sp,
+                                )
+                            }
+                            if (cur.canRescan) {
+                                PrimaryBrandButton(
+                                    text = "Scan again",
+                                    icon = QrCodeScannerIcon,
+                                    onClick = model::retryLinkTvScan,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            QuietActionButton(
+                                text = "Close",
+                                onClick = onClose,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        PhoneLinkTvStep.Scan -> Unit
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun SasCodeBanner(code: String) {
+    val spaced = formatSasSpaced(code).ifBlank { code }
+    val accessible = formatSasAccessible(code).ifBlank { code }
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -650,12 +897,13 @@ private fun SasCodeBanner(code: String) {
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = code.toCharArray().joinToString("  "),
+            text = spaced,
             color = Accent,
             fontSize = 30.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace,
             textAlign = TextAlign.Center,
+            modifier = Modifier.semantics { contentDescription = accessible },
         )
     }
 }
